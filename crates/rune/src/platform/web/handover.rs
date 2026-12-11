@@ -94,6 +94,7 @@ impl Browser {
                 r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
                 r.in_canvas.release_gpu();
+                r.app.rt_mut().reset_shader_statuses();
                 return false;
             }
             web_math::LossAction::FallbackToCpu { .. } => {}
@@ -184,6 +185,7 @@ impl Browser {
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
             r.in_canvas.release_gpu();
+            r.app.rt_mut().reset_shader_statuses();
             r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
     r.app.cancel_after_presented();
             r.teardown_terminal_input(window.as_ref());
@@ -368,12 +370,22 @@ impl Browser {
                     (effects, false)
                 }
                 Draw::Gpu(side) => {
-                    let settled = side.renderer.poll_breaker_checks(&side.gpu.device);
-                    let redraw = should_redraw_after_gpu_check(
-                        side.renderer.checking_gpu(),
-                        settled,
-                        r.last_presented.is_some(),
+                    let settled = side.renderer.poll_breaker_checks(&side.gpu.device)
+                        | r.in_canvas.poll_gpu_checks(&side.gpu);
+                    let shaders_changed = crate::frame::host_step::flush_element_shader_statuses(
+                        &mut side.renderer,
+                        &side.gpu,
+                        r.app.rt_mut(),
                     );
+                    if shaders_changed {
+                        r.frame_touch.mark_full();
+                    }
+                    let redraw = shaders_changed
+                        || should_redraw_after_gpu_check(
+                            side.renderer.checking_gpu(),
+                            settled,
+                            r.last_presented.is_some(),
+                        );
                     (crate::machine::Effects::none(), redraw)
                 }
                 _ => (crate::machine::Effects::none(), false),

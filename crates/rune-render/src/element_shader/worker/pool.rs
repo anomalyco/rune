@@ -94,6 +94,9 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
             if let Some(active) = state.in_flight.as_mut()
                 && active.key == key
             {
+                if priority == Priority::Demand {
+                    active.priority = Priority::Demand;
+                }
                 if wake.is_some() {
                     active.wake = wake;
                 }
@@ -241,6 +244,31 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
         false
     }
 
+    /// Detaches wakes from queued or in-flight `Prewarm` jobs whose content hash is no longer in
+    /// `watched_hashes`, preserving `Demand` wakes for visible `El::shader` nodes.
+    pub fn detach_unwatched_prewarm_wakes(&self, watched_hashes: &[u64]) {
+        let mut dropped = Vec::new();
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = state.in_flight.as_mut()
+                && active.priority == Priority::Prewarm
+                && !watched_hashes.contains(&active.key.content_hash)
+                && let Some(wake) = active.wake.take()
+            {
+                dropped.push(wake);
+            }
+            for queued in &mut state.pending {
+                if queued.priority == Priority::Prewarm
+                    && !watched_hashes.contains(&queued.key.content_hash)
+                    && let Some(wake) = queued.wake.take()
+                {
+                    dropped.push(wake);
+                }
+            }
+        }
+        drop(dropped);
+    }
+
     pub fn drain_completed(&mut self) -> Vec<CompletedJob<P>> {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.completed.is_empty() {
@@ -352,8 +380,12 @@ fn run_worker_jobs<J, P, F>(
                     return;
                 }
                 if let Some(job) = state.pending.pop_front() {
-                    state.in_flight =
-                        Some(InFlight { key: job.key, wake: job.wake.clone(), worker_id });
+                    state.in_flight = Some(InFlight {
+                        key: job.key,
+                        priority: job.priority,
+                        wake: job.wake.clone(),
+                        worker_id,
+                    });
                     break job;
                 }
                 let now = rune_core::time::now();

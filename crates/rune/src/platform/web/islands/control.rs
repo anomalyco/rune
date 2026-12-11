@@ -30,6 +30,11 @@ impl IslandManager {
             if loss.is_device_loss() && !loss.is_webgl() && matches_shared {
                 *shared_webgpu = None;
             }
+            if loss.is_device_loss()
+                && let Some(r) = &mut *slot.running.borrow_mut()
+            {
+                r.app.rt_mut().reset_shader_statuses();
+            }
             loss.emit_diagnostic(key.as_deref());
         }
     }

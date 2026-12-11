@@ -249,7 +249,7 @@ impl IslandManager {
             let wake: crate::Waker = Arc::new(move || { wake_proxy.send_event(Wake::Islands).ok(); });
             let live_proxy = proxy.clone();
             let live_wake: crate::Waker = Arc::new(move || { live_proxy.send_event(Wake::Live).ok(); });
-            let StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability } = pending.start(
+            let StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability, prewarm_shaders } = pending.start(
                 fonts,
                 (size.width as f32 / scale, size.height as f32 / scale),
                 Env::new(dark, scale),
@@ -350,7 +350,7 @@ impl IslandManager {
                 #[cfg(debug_assertions)]
                 _dev_state,
                 _font_watch, _location_watch, _menus: menus, shortcuts, input,
-                web_images: Default::default(), clipboard, frame_capture, in_canvas: Default::default(),
+                web_images: Default::default(), clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
             });
             slot.window.request_redraw();
         }

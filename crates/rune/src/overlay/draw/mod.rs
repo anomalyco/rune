@@ -357,6 +357,9 @@ impl OverlayCore {
         commit_layer: impl FnOnce(&mut Self),
     ) -> bool {
         self.take_window_requests(app.rt_mut());
+        if let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut()) {
+            crate::frame::host_step::watch_element_shaders(renderer, gpu, app.rt_mut());
+        }
         self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         crate::haptics::flush_live(app.rt_mut(), true);

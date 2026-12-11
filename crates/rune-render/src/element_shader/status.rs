@@ -3,30 +3,25 @@
 use super::{Cache, CompileState, ShaderSpec, ShaderStatus};
 
 impl Cache {
-    /// Non-blocking readiness status for `hash` in this cache or the shared per-device cache.
+    /// Non-blocking readiness status for `hash` in this cache or the shared per-device cache
+    /// (covering both `Ready` and `Failed` outcomes published by sibling renderers).
     pub fn status_of_hash(&self, device: &wgpu::Device, hash: u64) -> ShaderStatus {
         if let Some(entry) = self.entries.iter().find(|e| e.hash == hash) {
-            return match entry.state {
-                CompileState::Working(_) => ShaderStatus::Ready,
-                CompileState::Broken => ShaderStatus::Failed,
+            match entry.state {
+                CompileState::Working(_) => return ShaderStatus::Ready,
+                CompileState::Broken => return ShaderStatus::Failed,
                 #[cfg(target_arch = "wasm32")]
-                CompileState::Checking(_) => ShaderStatus::Pending,
+                CompileState::Checking(_) => {}
                 #[cfg(not(target_arch = "wasm32"))]
-                CompileState::Checking => ShaderStatus::Pending,
-            };
+                CompileState::Checking => {}
+            }
         }
         let key = crate::pipelines::cache::ElementShaderPipelineKey {
             content_hash: hash,
             format: self.format,
         };
-        if crate::pipelines::cache::for_device(device)
-            .and_then(|c| c.get_element_shader_pipeline(key))
-            .is_some()
-        {
-            ShaderStatus::Ready
-        } else {
-            ShaderStatus::Pending
-        }
+        crate::pipelines::cache::for_device(device)
+            .map_or(ShaderStatus::Pending, |c| c.element_shader_status(key))
     }
 
     /// Yields every settled (`Ready` or `Failed`) shader content hash stored in this cache.
@@ -59,14 +54,8 @@ impl crate::Renderer {
             content_hash: hash,
             format: self.layer_format(),
         };
-        if crate::pipelines::cache::for_device(device)
-            .and_then(|c| c.get_element_shader_pipeline(key))
-            .is_some()
-        {
-            ShaderStatus::Ready
-        } else {
-            ShaderStatus::Pending
-        }
+        crate::pipelines::cache::for_device(device)
+            .map_or(ShaderStatus::Pending, |c| c.element_shader_status(key))
     }
 
     fn drain_element_shaders(&mut self) {
@@ -102,23 +91,29 @@ impl crate::Renderer {
         }
     }
 
-    /// Updates the watched shader hashes on this renderer's background worker, attaches
-    /// `frame_wake` to any matching queued or in-flight prewarm jobs, and reports any watched
-    /// hash that is already settled (`Ready` or `Failed`).
+    /// Synchronizes the watched shader hashes on this renderer's background worker and the shared
+    /// per-device cache: detaches wakes when readers unsubscribe, attaches `frame_wake` to any
+    /// matching queued, in-flight, or cross-window compilations, and reports any watched hash that
+    /// is already settled (`Ready` or `Failed`).
     pub fn watch_element_shaders(
         &mut self,
         device: &wgpu::Device,
         watched: &[u64],
         report: &mut dyn FnMut(u64, ShaderStatus),
     ) {
+        let layer_fmt = self.layer_format();
         #[cfg(not(target_arch = "wasm32"))]
         self.element_shader_worker.set_watched_hashes(watched);
+        self.element_shader_worker.sync_shared_watchers(
+            device,
+            layer_fmt,
+            watched,
+            self.frame_wake.as_ref(),
+        );
         if watched.is_empty() {
             return;
         }
         self.drain_element_shaders();
-        #[cfg(not(target_arch = "wasm32"))]
-        let layer_fmt = self.layer_format();
         for &hash in watched {
             #[cfg(not(target_arch = "wasm32"))]
             let status = {

@@ -586,6 +586,7 @@ impl Host {
         crate::window::host::create::evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
         drop(old_gpu);
+        self.app.rt_mut().reset_shader_statuses();
         crate::window::host::create::apply_reattach_failure_render_tier(self.app.rt_mut(), false);
         w.request_redraw();
     }
@@ -639,6 +640,7 @@ impl Host {
         {
             let rt = self.app.rt_mut();
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.reset_shader_statuses();
             crate::window::host::create::apply_reattach_failure_render_tier(rt, permanently_failed);
         }
         w.request_redraw();

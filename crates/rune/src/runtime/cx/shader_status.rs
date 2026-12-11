@@ -52,6 +52,12 @@ impl ShaderStatusStore {
     fn clear(&mut self) {
         self.entries.clear();
     }
+
+    fn clear_checking(&mut self, watched: &[u64]) -> bool {
+        let watched_changed = self.entries.iter().any(|&(h, _)| watched.contains(&h));
+        self.entries.clear();
+        watched_changed
+    }
 }
 
 /// Shared per-runtime table of settled element shader statuses, cloned cheaply into `CxCore` and
@@ -74,6 +80,11 @@ impl ShaderStatusCell {
     #[inline]
     pub(crate) fn clear(&self) {
         self.0.borrow_mut().clear();
+    }
+
+    #[inline]
+    pub(crate) fn clear_checking(&self, watched: &[u64]) -> bool {
+        self.0.borrow_mut().clear_checking(watched)
     }
 
     #[inline]
@@ -204,6 +215,18 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn clear_shader_statuses(&self) {
         self.host.shader_statuses.clear();
+    }
+
+    /// Clears all settled shader statuses and marks the view dirty when at least one shader
+    /// watched by the last committed view transitioned back to `Pending` (used on overlay
+    /// teardown and GPU-to-CPU fallback so views rebuild off stale `Ready` branches).
+    pub(crate) fn reset_shader_statuses(&mut self) -> bool {
+        let watched_changed =
+            self.host.shader_statuses.clear_checking(&self.host.shader_status_reads);
+        if watched_changed {
+            self.commit.dirty = true;
+        }
+        watched_changed
     }
 }
 

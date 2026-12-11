@@ -375,6 +375,9 @@ impl WindowFrame<'_> {
             menu_scheme,
         );
         crate::haptics::flush_live(self.host.app.rt_mut(), !self.state.hidden);
+        if let Some((gpu, renderer)) = &mut self.host.gpu {
+            crate::frame::host_step::watch_element_shaders(renderer, gpu, self.host.app.rt_mut());
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.host.sync_wayland_drop();
         let now = self.state.now.unwrap_or_else(crate::time::now);

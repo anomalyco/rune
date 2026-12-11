@@ -307,7 +307,13 @@ impl IslandManager {
             if let Some(r) = &mut *slot.running.borrow_mut()
                 && let Some(side) = r.draw.gpu_mut()
             {
-                if side.renderer.poll_breaker_checks(&side.gpu.device) {
+                let settled = side.renderer.poll_breaker_checks(&side.gpu.device);
+                let shaders_changed = crate::frame::host_step::flush_element_shader_statuses(
+                    &mut side.renderer,
+                    &side.gpu,
+                    r.app.rt_mut(),
+                );
+                if settled || shaders_changed {
                     r.frame_touch.mark_full();
                     slot.window.request_redraw();
                 }

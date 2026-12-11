@@ -210,7 +210,6 @@ impl Renderer {
             watched: &[u64],
             report: &mut dyn FnMut(u64, crate::ShaderStatus)
         );
-        #[cfg(not(target_arch = "wasm32"))]
         core_mut pub(crate) fn warm_element_shaders(&mut self, device: &wgpu::Device);
         core_mut pub(crate) fn set_sync_element_shaders(&mut self, sync: bool);
         #[doc(hidden)]

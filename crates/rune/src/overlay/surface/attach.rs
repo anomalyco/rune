@@ -308,7 +308,9 @@ impl OverlayCore {
                     }
                 };
                 // The old renderer's buffers live on the old device; a new one was built above.
-                self.renderer = None;
+                if self.renderer.take().is_some() {
+                    app.rt_mut().reset_shader_statuses();
+                }
                 let gpu = Arc::new(gpu);
                 self.attach_terminal_gpu_latch(&gpu);
                 *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);

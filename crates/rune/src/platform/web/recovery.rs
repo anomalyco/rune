@@ -87,6 +87,7 @@ impl Browser {
         rt.transparent = self.transparent;
         crate::window::cpu_takes_atlases_back(rt);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
+        rt.reset_shader_statuses();
         if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
         if let Some(w) = window { w.request_redraw(); }
         CpuCanvasFallback::Switched
@@ -191,6 +192,7 @@ impl Browser {
                         drop(side);
                         r.app.release_compositor_gpu();
                         r.in_canvas.release_gpu();
+                        r.app.rt_mut().reset_shader_statuses();
                     }
                     web_math::LossAction::FallbackToCpu { .. } => {
                         let warn = format!("rune: the WebGPU device was lost ({why}); drawing on CPU while recovering");
@@ -409,6 +411,7 @@ impl Browser {
                     r.note_retained_present_device_lost();
                     r.app.release_compositor_gpu();
                     r.in_canvas.release_gpu();
+                    r.app.rt_mut().reset_shader_statuses();
                 }
             }
             rune_core::diagnostic::emit(

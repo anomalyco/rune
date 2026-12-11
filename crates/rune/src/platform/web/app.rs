@@ -23,6 +23,7 @@ pub(super) struct StartedWebApp {
     pub(super) shortcuts: crate::shortcuts::Guard,
     pub(super) fonts: &'static [&'static [u8]],
     pub(super) observability: crate::frame::stage::HostObservability,
+    pub(super) prewarm_shaders: Vec<crate::ShaderSpec>,
 }
 
 pub(super) type StartFn = Box<dyn FnOnce(Vec<Vec<u8>>, (f32, f32), Env, Waker, Waker) -> StartedWebApp>;
@@ -333,6 +334,7 @@ impl<S: 'static> TypedWebApp<S> {
     ) -> StartFn {
         let use_shared = app.compositor.is_none() && app.on_frame_drawn.is_none() && app.playground.is_none();
         let initial_shared = std::mem::take(&mut app.web_islands);
+        let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let families = app.spec.families;
         let srgb_blend = app.runtime.srgb_blend;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
@@ -400,6 +402,7 @@ impl<S: 'static> TypedWebApp<S> {
                 shortcuts,
                 fonts: spec_fonts,
                 observability,
+                prewarm_shaders,
             }
         })
     }

@@ -158,13 +158,20 @@ impl Cache {
         stamp: u64,
     ) -> PipelineStatus {
         let state = compile_pipeline_sync(device, &self.pipeline_layout, self.format, spec);
-        let status = if let CompileState::Working(ref pipeline) = state {
-            if let Some(c) = device_cache {
-                c.put_element_shader_pipeline(key, pipeline.clone());
+        let status = match &state {
+            CompileState::Working(pipeline) => {
+                if let Some(c) = device_cache {
+                    c.put_element_shader_pipeline(key, pipeline.clone());
+                }
+                PipelineStatus::Ready(key.content_hash)
             }
-            PipelineStatus::Ready(key.content_hash)
-        } else {
-            PipelineStatus::Broken
+            CompileState::Broken => {
+                if let Some(c) = device_cache {
+                    c.put_element_shader_failed(key);
+                }
+                PipelineStatus::Broken
+            }
+            CompileState::Checking => PipelineStatus::Pending,
         };
         self.upsert_local(key.content_hash, stamp, state);
         status
@@ -202,15 +209,21 @@ impl Cache {
             self.upsert_local(hash, stamp, CompileState::Working(pipeline));
             return PipelineStatus::Ready(hash);
         }
+        if device_cache.as_ref().is_some_and(|c| c.is_element_shader_failed(key)) {
+            self.upsert_local(hash, stamp, CompileState::Broken);
+            return PipelineStatus::Broken;
+        }
 
         #[cfg(target_arch = "wasm32")]
         {
             let weak_cache = device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade);
             let state = compile_pipeline_web(device, &self.pipeline_layout, self.format, spec, wake, weak_cache);
-            if let CompileState::Working(ref pipeline) = state
-                && let Some(c) = &device_cache
-            {
-                c.put_element_shader_pipeline(key, pipeline.clone());
+            if let Some(c) = &device_cache {
+                match &state {
+                    CompileState::Working(pipeline) => c.put_element_shader_pipeline(key, pipeline.clone()),
+                    CompileState::Broken => c.put_element_shader_failed(key),
+                    CompileState::Checking(_) => {}
+                }
             }
             let status = status_of_state(hash, &state);
             self.upsert_local(hash, stamp, state);
@@ -277,6 +290,10 @@ impl Cache {
             self.upsert_local(hash, stamp, CompileState::Working(pipeline));
             return PipelineStatus::Ready(hash);
         }
+        if device_cache.as_ref().is_some_and(|c| c.is_element_shader_failed(key)) {
+            self.upsert_local(hash, stamp, CompileState::Broken);
+            return PipelineStatus::Broken;
+        }
 
         let weak_cache = device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade);
         match worker.enqueue_demand(key, device, &self.pipeline_layout, spec, weak_cache, wake) {
@@ -336,6 +353,10 @@ impl Cache {
             self.upsert_local(hash, stamp, CompileState::Working(pipeline));
             return PipelineStatus::Ready(hash);
         }
+        if device_cache.as_ref().is_some_and(|c| c.is_element_shader_failed(key)) {
+            self.upsert_local(hash, stamp, CompileState::Broken);
+            return PipelineStatus::Broken;
+        }
 
         match worker.wait_for(key) {
             worker::WaitOutcome::Settled => {
@@ -356,6 +377,10 @@ impl Cache {
                 {
                     self.upsert_local(hash, stamp, CompileState::Working(pipeline));
                     return PipelineStatus::Ready(hash);
+                }
+                if device_cache.as_ref().is_some_and(|c| c.is_element_shader_failed(key)) {
+                    self.upsert_local(hash, stamp, CompileState::Broken);
+                    return PipelineStatus::Broken;
                 }
             }
             worker::WaitOutcome::CompileLocally | worker::WaitOutcome::NotTracked => {}
@@ -391,6 +416,11 @@ impl Cache {
         {
             self.stamp = self.stamp.wrapping_add(1);
             self.upsert_local(hash, self.stamp, CompileState::Working(pipeline));
+            return;
+        }
+        if device_cache.as_ref().is_some_and(|c| c.is_element_shader_failed(key)) {
+            self.stamp = self.stamp.wrapping_add(1);
+            self.upsert_local(hash, self.stamp, CompileState::Broken);
             return;
         }
         let weak_cache = device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade);
@@ -467,6 +497,18 @@ impl Cache {
                         }
                         entry.state = CompileState::Working(pipeline);
                     }
+                    (CompileState::Checking(checking), Some(why)) => {
+                        report_compile_error(&why);
+                        if let Some(cache) = checking.device_cache.and_then(|w| w.upgrade()) {
+                            cache.put_element_shader_failed(
+                                super::pipelines::cache::ElementShaderPipelineKey {
+                                    content_hash: entry.hash,
+                                    format: self.format,
+                                },
+                            );
+                        }
+                        entry.state = CompileState::Broken;
+                    }
                     (_, Some(why)) => {
                         report_compile_error(&why);
                         entry.state = CompileState::Broken;
@@ -540,29 +582,41 @@ fn status_of_state(hash: u64, state: &CompileState) -> PipelineStatus {
 }
 
 impl super::Renderer {
-    /// Registers custom [`ShaderSpec`]s to compile in the background after this renderer's first
-    /// frame completes (alongside [`Self::set_prewarm_effects`]), so their pipelines are already
-    /// cached before first display. Ignored on `wasm32`.
+    /// Registers custom [`ShaderSpec`]s to compile ahead of first display (off-thread on native,
+    /// async WebGPU error scopes or synchronous WebGL2 compilation on `wasm32`).
     pub fn set_prewarm_shaders(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
         self.element_shader_worker.set_prewarm_specs(specs);
     }
 
-    /// Custom [`ShaderSpec`]s registered for background prewarming ([`Self::set_prewarm_shaders`]).
+    /// Custom [`ShaderSpec`]s registered for prewarming ([`Self::set_prewarm_shaders`]).
     pub fn prewarm_shaders(&self) -> &[ShaderSpec] {
         self.element_shader_worker.prewarm_specs()
     }
 
-    /// Immediately schedules `spec` for low-priority off-thread compilation for this renderer's
-    /// current layer format so it is ready in the shared per-device pipeline cache before first
-    /// display. No-op when already cached, broken, in-flight, lost, or on `wasm32`.
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &ShaderSpec) {
+    #[inline]
+    fn is_element_shader_host_lost(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.is_host_lost_or_terminal_failed() {
-                return;
-            }
-            let layer_fmt = self.layer_format();
+            self.is_host_lost_or_terminal_failed()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.host_hooks.as_ref().is_some_and(|h| h.is_lost())
+        }
+    }
+
+    /// Immediately schedules or compiles `spec` for this renderer's current layer format so it is
+    /// ready in the shared per-device pipeline cache before first display. On native this queues
+    /// a low-priority off-thread compile; on `wasm32` this starts browser WebGPU async validation
+    /// (waking `uber_check_wake` on settlement) or compiles synchronously on WebGL2. No-op when
+    /// already cached, broken, in-flight, or lost.
+    pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &ShaderSpec) {
+        if self.is_element_shader_host_lost() {
+            return;
+        }
+        let layer_fmt = self.layer_format();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
             let cache = self
                 .layers
                 .element_shaders
@@ -574,28 +628,50 @@ impl super::Renderer {
                 self.frame_wake.as_ref(),
             );
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let wake = self.uber_check_wake.clone();
+            let cache = self
+                .layers
+                .element_shaders
+                .get_or_insert_with(|| Cache::new(device, layer_fmt));
+            match cache.prepare_pipeline_status(device, spec, &wake) {
+                PipelineStatus::Ready(_) | PipelineStatus::Pending | PipelineStatus::Broken => {}
+            }
+        }
     }
 
-    /// Post-first-frame hook called by `warm_effects` (and overlay startup prewarming):
+    /// Post-first-frame hook called by `warm_effects` (and overlay / web startup prewarming):
     /// dispatches registered custom `ShaderSpec`s once per active `layer_format()`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn warm_element_shaders(&mut self, device: &wgpu::Device) {
+        if self.is_element_shader_host_lost() {
+            return;
+        }
         let layer_fmt = self.layer_format();
         let batch = self.element_shader_worker.take_prewarm_batch_for(layer_fmt);
         if batch.is_empty() {
             return;
         }
-        let cache = self
-            .layers
-            .element_shaders
-            .get_or_insert_with(|| Cache::new(device, layer_fmt));
-        for spec in &batch {
-            cache.prewarm_pipeline(
-                device,
-                spec,
-                &mut self.element_shader_worker,
-                self.frame_wake.as_ref(),
-            );
+        #[cfg(target_arch = "wasm32")]
+        {
+            for spec in &batch {
+                self.prewarm_shader(device, spec);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cache = self
+                .layers
+                .element_shaders
+                .get_or_insert_with(|| Cache::new(device, layer_fmt));
+            for spec in &batch {
+                cache.prewarm_pipeline(
+                    device,
+                    spec,
+                    &mut self.element_shader_worker,
+                    self.frame_wake.as_ref(),
+                );
+            }
         }
     }
 

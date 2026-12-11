@@ -21,7 +21,37 @@ impl Running {
     /// queued. Every path that lands a frame's requests goes through here.
     pub(super) fn commit_requests(&mut self, window: &Window) {
         self.apply_frame_requests(window);
+        self.sync_prewarm_shaders();
         self.clipboard.flush_core(self.app.rt_mut());
+    }
+
+    /// Drains runtime `Tx::prewarm_shader` requests, merges them into this canvas's retained
+    /// prewarm list, and drives compilation on the active GPU renderer so views waiting on
+    /// `Cx::shader_status` settle to `Ready` or `Failed` on web.
+    pub(super) fn sync_prewarm_shaders(&mut self) {
+        let rt = self.app.rt_mut();
+        let incoming = rt.take_prewarm_shaders();
+        if !incoming.is_empty() {
+            rune_render::element_shader::merge_prewarm_specs(
+                &mut self.prewarm_shaders,
+                incoming.iter().cloned(),
+            );
+        }
+        if let Draw::Gpu(side) = &mut self.draw {
+            if !self.prewarm_shaders.is_empty()
+                && side.renderer.prewarm_shaders() != self.prewarm_shaders.as_slice()
+            {
+                side.renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
+            }
+            if !self.prewarm_shaders.is_empty() {
+                side.renderer.set_frame_wake(rt.live_wake());
+                side.renderer.warm_element_shaders(&side.gpu.device);
+                for spec in &incoming {
+                    side.renderer.prewarm_shader(&side.gpu.device, spec);
+                }
+                crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
+            }
+        }
     }
 
     fn apply_frame_requests(&mut self, window: &Window) {
@@ -174,6 +204,13 @@ impl FrameHost for WebFrameHost<'_> {
     fn on_unchanged(&mut self, info: &StepInfo) {
         let mut info = *info;
         self.sync_after_step(&mut info);
+        if let Draw::Gpu(side) = &mut self.r.draw {
+            crate::frame::host_step::watch_element_shaders(
+                &mut side.renderer,
+                &side.gpu,
+                self.r.app.rt_mut(),
+            );
+        }
         let saved = self.frame_scope.saved_attempt();
         self.frame_scope.end();
         self.r.frame_reports.record_unchanged_no_report(saved);
@@ -330,6 +367,7 @@ impl FrameHost for WebFrameHost<'_> {
             }
             return RenderPrep::Abort;
         }
+        self.r.sync_prewarm_shaders();
         if let Draw::Gpu(side) = &self.r.draw {
             let size = (side.config.width, side.config.height);
             let (fid, pose_only) = self.r.prepare_retained_pose_for_render(self.pose_plan.take(), size);
