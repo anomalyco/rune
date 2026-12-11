@@ -18,7 +18,7 @@ mod patch;
 #[path = "bin_tests.rs"]
 mod tests;
 
-pub(super) use patch::{may_occlude_full_tile, pack_edit};
+pub(super) use patch::{MAX_PATCH_TILES, may_occlude_full_tile, pack_edit};
 
 pub(super) const TILE_W: u32 = 64;
 /// `Bins::within` for an instance that draws straight into the window.

@@ -53,6 +53,11 @@ pub struct CpuPainter {
     prev: Option<scroll::Prev>,
     /// The atlas's evictions last frame (`Atlas::resets`).
     resets: u64,
+    /// Bitmask of valid bitmap glyph atlas pages observed last frame (`None` when `> 64` pages or
+    /// invalidated), guarding `localized_patch` against dropped glyph page backing.
+    glyph_pages: Option<u64>,
+    /// Whether the last frame supplied an outline store (`Scene::outlines.is_some()`).
+    has_outlines: bool,
     /// The last frame's clear colour bit pattern (`Scene::clear`).
     clear: [u32; 4],
     /// The last frame's scene-wide switches (`Scene::flags`), from a frame the CPU could draw.
@@ -129,6 +134,8 @@ impl CpuPainter {
             peak_flats: 0,
             prev: None,
             resets: 0,
+            glyph_pages: None,
+            has_outlines: false,
             clear: [0; 4],
             flags: None,
             changed: Vec::new(),
@@ -171,6 +178,8 @@ impl CpuPainter {
         self.rect_scratch.clear();
         self.prev = None;
         self.flags = None;
+        self.glyph_pages = None;
+        self.has_outlines = false;
         self.changed.clear();
         self.marked.clear();
         self.patch_scratch.clear();
@@ -251,6 +260,8 @@ impl CpuPainter {
             self.flags = None;
             self.size = (0, 0);
             self.stride = 0;
+            self.glyph_pages = None;
+            self.has_outlines = false;
             self.clear = [0; 4];
         } else if self.hashes.capacity() > self.hashes.len().saturating_mul(2).max(256) {
             self.hashes.shrink_to_fit();
@@ -362,8 +373,9 @@ impl CpuPainter {
         let by_hash = redo.iter().filter(|&&d| d).count();
         // Only a frame that changed many tiles can be a scroll; and a move is kept only when it
         // leaves fewer tiles to paint than the hashes alone do.
+        let clear_changed = self.clear != scene.clear.map(f32::to_bits);
         let planning = crate::time::now();
-        let mut shift = if all || resized || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
+        let mut shift = if all || resized || clear_changed || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
         let touched = |s: &scroll::Shift<'_>, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
             tx * super::bin::TILE_W < s.rect[2] && (tx + 1) * super::bin::TILE_W > s.rect[0] && ty * super::bin::TILE_H < s.rect[3] && (ty + 1) * super::bin::TILE_H > s.rect[1]
@@ -393,6 +405,8 @@ impl CpuPainter {
         self.size = scene.size;
         self.stride = target.stride;
         self.resets = scene.atlas_resets;
+        self.glyph_pages = patch::glyph_page_mask(scene);
+        self.has_outlines = scene.outlines.is_some();
         self.clear = scene.clear.map(f32::to_bits);
         self.image_stamps.observe_scene(scene);
         let hashed = crate::time::now();

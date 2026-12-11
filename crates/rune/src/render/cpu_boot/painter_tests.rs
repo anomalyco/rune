@@ -876,7 +876,7 @@ fn localized_patch_moving_glyph_rect_image_and_occluded_primitive_match_full_fra
         (14.0, 10.0, 10.0, true, false),  // glyph, rect, image cross tile boundaries
         (14.0, 10.0, 58.0, true, true),   // occluded inst 0 straddles 2 tiles (culled_delta = +1), 0 dirty
         (28.0, 22.0, 58.0, false, false), // image -> hidden_slot (`remove_image_hash`) + glyph/rect move
-        (2.0, 4.0, 120.0, true, false),   // occluded inst 0 returns to 1 tile (culled_delta = -1) + image returns
+        (2.0, 4.0, 140.0, true, false),   // occluded inst 0 strictly inside tile 2 (culled_delta = -1) + image returns
     ];
     for (idx, (dx, dy, occ_x, show_img, expect_zero_dirty)) in steps.into_iter().enumerate() {
         let insts = make_scene(dx, dy, occ_x, show_img);
@@ -893,6 +893,17 @@ fn localized_patch_moving_glyph_rect_image_and_occluded_primitive_match_full_fra
         paint(&scene, &mut Target::new(&mut expected, size.0, size.1), 1).unwrap();
         assert_eq!(buf, expected, "step {idx}: moving glyph/rect/image drifted");
     }
+    // Dropping glyph page backing with unchanged `atlas_resets == 0` and an unchanged glyph on a
+    // dirty tile must bail out to `NeedsGpu::OutlineGlyph` instead of silently omitting the glyph.
+    let empty_atlas = Atlas::new();
+    let mut sibling_only = make_scene(2.0, 4.0, 140.0, true);
+    sibling_only[2].rect[0] += 2.0;
+    let missing_scene = Scene::new(&sibling_only, &empty_atlas, &images, size, CLEAR).srgb_blend(true);
+    assert_eq!(
+        painter.paint(&missing_scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap_err(),
+        super::super::NeedsGpu::OutlineGlyph,
+        "missing glyph page backing must never silently drop an unchanged glyph",
+    );
 }
 
 #[test]
@@ -955,4 +966,25 @@ fn localized_patch_bails_on_opaque_box_clip_layer_tile_cap_and_clear_change() {
     let mut expected = vec![0u8; (big.0 * big.1 * 4) as usize];
     paint(&s2, &mut Target::new(&mut expected, big.0, big.1), 1).unwrap();
     assert_eq!(big_buf, expected, "clear colour change drifted");
+
+    // 4. Clear-colour change with 16 scrolling rects (no opaque backdrop) must disable ScrollBlit reuse.
+    let s_size = (384u32, 320u32);
+    let s_clip = [0.0, 0.0, 384.0, 320.0];
+    let mut s_painter = CpuPainter::new(2);
+    let mut s_buf = vec![0u8; (s_size.0 * s_size.1 * 4) as usize];
+    let scroll_rows = |sy: f32| -> Vec<Instance> {
+        (0..16u32)
+            .map(|r| rect_clipped([8.0, r as f32 * 24.0 + sy, 160.0, 14.0], [0.2 + r as f32 * 0.04, 0.5, 0.85, 1.0], s_clip))
+            .collect()
+    };
+    let sf0 = scroll_rows(0.0);
+    s_painter.paint(&Scene::new(&sf0, &atlas, &images, s_size, CLEAR).srgb_blend(true), &mut Target::new(&mut s_buf, s_size.0, s_size.1)).unwrap();
+    let sf1 = scroll_rows(-32.0);
+    let sc1 = Scene::new(&sf1, &atlas, &images, s_size, [0.78, 0.24, 0.12, 1.0]).srgb_blend(true);
+    let sp1 = s_painter.paint(&sc1, &mut Target::new(&mut s_buf, s_size.0, s_size.1)).unwrap();
+    assert!(sp1.scrolled.is_none(), "clear-colour change must disable scroll pixel reuse");
+    assert!(s_painter.upload_plan(&sp1, s_size).blit.is_none());
+    let mut s_expected = vec![0u8; (s_size.0 * s_size.1 * 4) as usize];
+    paint(&sc1, &mut Target::new(&mut s_expected, s_size.0, s_size.1), 1).unwrap();
+    assert_eq!(s_buf, s_expected, "scrolling frame with clear-colour change drifted");
 }

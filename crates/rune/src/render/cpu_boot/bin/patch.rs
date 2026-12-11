@@ -4,6 +4,9 @@
 use super::{Bins, covers_any_full_tile, opaque_box};
 use crate::render::{Instance, Kind};
 
+/// Exclusive upper bound on tile indices encodable in the 31-bit tile field of [`pack_edit`].
+pub(in super::super) const MAX_PATCH_TILES: u32 = 1u32 << 31;
+
 /// Packs a single tile-bin membership edit into a sortable `u64`:
 /// `(tile << 33) | (inst << 1) | u64::from(add)`.
 ///
@@ -11,6 +14,7 @@ use crate::render::{Instance, Kind};
 /// painter order.
 #[inline]
 pub(in super::super) const fn pack_edit(tile: u32, inst: u32, add: bool) -> u64 {
+    debug_assert!(tile < MAX_PATCH_TILES);
     ((tile as u64) << 33) | ((inst as u64) << 1) | (add as u64)
 }
 
@@ -72,6 +76,7 @@ impl Bins {
             return;
         }
         let tiles = self.tile_count();
+        debug_assert!(tiles < MAX_PATCH_TILES as usize);
         debug_assert_eq!(self.start.len(), tiles + 1);
         let mut delta: isize = 0;
         for &e in edits {

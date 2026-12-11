@@ -21,10 +21,29 @@ pub(super) const LOCALIZED_MAX: usize = 1024;
 const LOCALIZED_MAX_TILES: usize = 128;
 /// Maximum packed `(tile, inst)` CSR membership edits accepted before falling back to full binning.
 const LOCALIZED_MAX_EDITS: usize = 4096;
+/// Maximum occluded tile visits scanned before bailing out so huge primitives moving behind a
+/// full-screen cover never spend unbounded time in tile loops.
+const CULLED_SCAN_MAX: usize = 8192;
 /// Minimum vertical-shift `Glyph`/`Rect` voters before a `>= MIN_SCROLL_TILES` geometry patch
 /// yields to the full path so `scroll::plan` + `move_tiles` / `ScrollBlit` can run (matching
 /// `scroll::plan`'s `count < 8` threshold).
 const MIN_SCROLL_VOTERS: usize = 8;
+
+/// Bitmask of `scene.glyph_pages` indices whose CPU mask backing is present and non-empty
+/// (`len() >= ATLAS_SIZE`), or `None` when more than 64 pages exist (conservative bailout).
+#[inline]
+pub(super) fn glyph_page_mask(scene: &Scene<'_>) -> Option<u64> {
+    if scene.glyph_pages.len() > 64 {
+        return None;
+    }
+    let mut mask = 0u64;
+    for (idx, page) in scene.glyph_pages.iter().enumerate() {
+        if page.len() >= crate::text::ATLAS_SIZE as usize {
+            mask |= 1u64 << idx;
+        }
+    }
+    Some(mask)
+}
 
 #[derive(Clone, Copy)]
 struct PatchEntry {
@@ -106,8 +125,10 @@ impl CpuPainter {
     /// Preserves exact bit-for-bit parity with the full `Bins::refill_with_cache` + `damage::hashes`
     /// path: updates only changed instances in `prev.instances` / `prev.bins.bounds` / `self.each`,
     /// patches only modified tile bins via `Bins::patch_tiles` in strict ascending painter order,
-    /// rehashes and rasterizes only dirty tiles, and bails cleanly (with zero mutation to `prev`,
-    /// `self.hashes`, or `self.each`) whenever any eligibility or soundness invariant fails.
+    /// and rehashes/rasterizes only dirty tiles. Transient scratch buffers (`self.changed`,
+    /// `self.marked`, `self.dirty`, `self.patch_scratch`) may be overwritten before a bailout,
+    /// while persistent retained state (`prev`, `self.hashes`, `self.each`, `self.layer_cache`,
+    /// `self.generation`) stays untouched until every eligibility and soundness check passes.
     pub(super) fn localized_patch(
         &mut self,
         scene: &Scene<'_>,
@@ -115,6 +136,8 @@ impl CpuPainter {
         start: Instant,
     ) -> Option<Painted> {
         let prev = self.prev.as_mut()?;
+        let prev_glyph_pages = self.glyph_pages?;
+        let cur_glyph_pages = glyph_page_mask(scene)?;
         let clear_bits = scene.clear.map(f32::to_bits);
         if self.hashes.is_empty()
             || self.size != scene.size
@@ -123,6 +146,8 @@ impl CpuPainter {
             || self.each.len() != scene.instances.len()
             || self.hashes.len() != prev.bins.tile_count()
             || self.resets != scene.atlas_resets
+            || (prev_glyph_pages & !cur_glyph_pages) != 0
+            || (self.has_outlines && scene.outlines.is_none())
             || self.clear != clear_bits
         {
             return None;
@@ -161,6 +186,9 @@ impl CpuPainter {
         self.patch_scratch.entries.clear();
         let mut has_geom_change = false;
         let mut dy_votes = [(0i32, 0u16); 4];
+        let mut dy_decrements = 0usize;
+        let mut layer_cur = 0usize;
+        let mut tc_layer_cur = 0usize;
 
         for (n, (new, old)) in scene.instances.iter().zip(&prev.instances).enumerate() {
             let n_u32 = n as u32;
@@ -169,7 +197,7 @@ impl CpuPainter {
                     && new.kind() == Some(Kind::Image)
                     && self.image_stamps.page_changed(scene, new)
                 {
-                    if in_turned_or_cached_layer(layers, n_u32) {
+                    if in_turned_or_cached_layer(layers, &mut tc_layer_cur, n_u32) {
                         return None;
                     }
                     let b = prev.bins.bounds[n];
@@ -197,7 +225,7 @@ impl CpuPainter {
             // Case A: recolour-only (identical bounds, tile coverage, and opaque-box status).
             if recolour(new, old) {
                 // Inside a turned or cached layer it draws through the layer's end, which bins don't say.
-                if in_turned_or_cached_layer(layers, n_u32) {
+                if in_turned_or_cached_layer(layers, &mut tc_layer_cur, n_u32) {
                     return None;
                 }
                 self.changed.push(n_u32);
@@ -218,7 +246,7 @@ impl CpuPainter {
             }
             // Must sit outside every layer scope so `prev.bins.layers`, `scope`, `within`, and
             // scissor clips stay bit-for-bit identical to a fresh `Bins::refill_with_cache`.
-            if in_any_layer(layers, n_u32) {
+            if in_any_layer(layers, &mut layer_cur, n_u32) {
                 return None;
             }
             let old_b = prev.bins.bounds[n];
@@ -230,7 +258,7 @@ impl CpuPainter {
                 return None;
             }
             if let Some(dy) = vertical_scroll_dy(new, old, h) {
-                record_dy_vote(&mut dy_votes, dy);
+                record_dy_vote(&mut dy_votes, &mut dy_decrements, dy);
             }
             has_geom_change = true;
             self.changed.push(n_u32);
@@ -256,13 +284,17 @@ impl CpuPainter {
 
         let bins = &prev.bins;
         let tiles = bins.tile_count();
+        if tiles >= bin::MAX_PATCH_TILES as usize {
+            return None;
+        }
         self.marked.clear();
         self.marked.resize(tiles, false);
         self.dirty.clear();
         self.patch_scratch.edits.clear();
 
         let mut dirty_count = 0usize;
-        let mut culled_delta: isize = 0;
+        let mut culled_scans = 0usize;
+        let mut culled_delta: i64 = 0;
 
         for (&n, entry) in self.changed.iter().zip(&self.patch_scratch.entries) {
             let old_r = tile_range(bins.bounds[n as usize], cols, rows);
@@ -274,6 +306,10 @@ impl CpuPainter {
                     for tx in old_r.0..old_r.1 {
                         let t = row + tx as usize;
                         if bins.is_culled_in_tile(t, n) {
+                            culled_scans += 1;
+                            if culled_scans > CULLED_SCAN_MAX {
+                                return None;
+                            }
                             continue;
                         }
                         if !self.marked[t] {
@@ -297,6 +333,10 @@ impl CpuPainter {
                     let t = row + tx as usize;
                     let in_new = in_new_y && tx >= new_r.0 && tx < new_r.1;
                     if bins.is_culled_in_tile(t, n) {
+                        culled_scans += 1;
+                        if culled_scans > CULLED_SCAN_MAX {
+                            return None;
+                        }
                         if !in_new {
                             culled_delta -= 1;
                         }
@@ -329,6 +369,10 @@ impl CpuPainter {
                     }
                     let t = row + tx as usize;
                     if bins.is_culled_in_tile(t, n) {
+                        culled_scans += 1;
+                        if culled_scans > CULLED_SCAN_MAX {
+                            return None;
+                        }
                         culled_delta += 1;
                         continue;
                     }
@@ -365,13 +409,18 @@ impl CpuPainter {
             self.dirty.sort_unstable();
         }
 
-        // Yield vertical scroll frames to the full path so `scroll::plan` + `move_tiles` / `ScrollBlit` run.
-        let max_dy_votes = dy_votes
+        // Yield vertical scroll frames conservatively to the full path so `scroll::plan` +
+        // `move_tiles` / `ScrollBlit` run (`best_count + dy_decrements` upper-bounds every `dy`).
+        let max_possible_dy_votes = dy_votes
             .iter()
             .map(|&(_, c)| usize::from(c))
             .max()
-            .unwrap_or(0);
-        if has_geom_change && dirty_count >= MIN_SCROLL_TILES && max_dy_votes >= MIN_SCROLL_VOTERS {
+            .unwrap_or(0)
+            + dy_decrements;
+        if has_geom_change
+            && dirty_count >= MIN_SCROLL_TILES
+            && max_possible_dy_votes >= MIN_SCROLL_VOTERS
+        {
             return None;
         }
 
@@ -389,8 +438,15 @@ impl CpuPainter {
         for (&n, entry) in self.changed.iter().zip(&self.patch_scratch.entries) {
             bins.bounds[n as usize] = entry.new_b;
         }
-        debug_assert!(bins.culled.checked_add_signed(culled_delta).is_some());
-        bins.culled = bins.culled.saturating_add_signed(culled_delta);
+        if culled_delta >= 0 {
+            let add = culled_delta as u64;
+            debug_assert!(usize::try_from(add).is_ok());
+            bins.culled = bins.culled.saturating_add(add as usize);
+        } else {
+            let sub = culled_delta.unsigned_abs();
+            debug_assert!(sub <= bins.culled as u64);
+            bins.culled = bins.culled.saturating_sub(sub as usize);
+        }
 
         if !self.patch_scratch.edits.is_empty() {
             self.patch_scratch.edits.sort_unstable();
@@ -459,6 +515,11 @@ impl CpuPainter {
             &mut self.dirty_rects,
         );
         let rects = self.dirty_rects.to_vec();
+        if has_geom_change {
+            self.layer_cache.touch_active(&prev.bins.layers);
+        }
+        self.glyph_pages = Some(cur_glyph_pages);
+        self.has_outlines = scene.outlines.is_some();
         self.image_stamps.observe_scene(scene);
         self.generation = next_generation(self.generation);
         Some(Painted {
@@ -525,19 +586,32 @@ fn is_safe_leaf_kind(kind: Option<Kind>) -> bool {
     }
 }
 
-/// Whether `n` lies strictly inside any turned or cached layer scope.
+/// Monotonic cursor check for whether `n` lies strictly inside any turned or cached layer scope.
+///
+/// Requires `n` to be queried in non-decreasing order; relies on `Bins::layers` being ordered by
+/// strictly ascending `begin` with properly nested `[begin, end]` spans (`plan_layers_inner`).
 #[inline]
-fn in_turned_or_cached_layer(layers: &[Layer], n: u32) -> bool {
-    layers
-        .iter()
-        .any(|l| (l.turn.is_some() || l.cache_ref.is_some()) && l.begin < n && n < l.end)
+fn in_turned_or_cached_layer(layers: &[Layer], cursor: &mut usize, n: u32) -> bool {
+    while *cursor < layers.len()
+        && ((layers[*cursor].turn.is_none() && layers[*cursor].cache_ref.is_none())
+            || layers[*cursor].end <= n)
+    {
+        *cursor += 1;
+    }
+    layers.get(*cursor).is_some_and(|l| l.begin < n)
 }
 
-/// Whether `n` lies inside any planned layer scope (including unclosed hidden layers whose `end`
-/// is the inclusive last instance index).
+/// Monotonic cursor check for whether `n` lies inside any planned layer scope (including unclosed
+/// hidden layers whose `end` is the inclusive last instance index).
+///
+/// Requires `n` to be queried in non-decreasing order; relies on `Bins::layers` being ordered by
+/// strictly ascending `begin` with properly nested `[begin, end]` spans (`plan_layers_inner`).
 #[inline]
-fn in_any_layer(layers: &[Layer], n: u32) -> bool {
-    layers.iter().any(|l| l.begin <= n && n <= l.end)
+fn in_any_layer(layers: &[Layer], cursor: &mut usize, n: u32) -> bool {
+    while *cursor < layers.len() && layers[*cursor].end < n {
+        *cursor += 1;
+    }
+    layers.get(*cursor).is_some_and(|l| l.begin <= n)
 }
 
 /// Half-open tile range `(tx0, tx1, ty0, ty1)` matching `Bins::refill_with_cache`'s tile loop.
@@ -568,10 +642,10 @@ fn vertical_scroll_dy(new: &Instance, old: &Instance, height: u32) -> Option<i32
     (dy != 0.0 && dy.fract() == 0.0 && dy.abs() < height as f32).then_some(dy as i32)
 }
 
-/// 4-slot Misra-Gries stack counter so a shared vertical scroll `dy` always reaches
-/// `MIN_SCROLL_VOTERS` while unrelated independent per-primitive jumps stay below threshold.
+/// 4-slot Misra-Gries stack counter tracking per-`dy` votes plus `decrements` so
+/// `max(count) + decrements` is a sound upper bound on every shift's true vote count.
 #[inline]
-fn record_dy_vote(votes: &mut [(i32, u16); 4], dy: i32) {
+fn record_dy_vote(votes: &mut [(i32, u16); 4], decrements: &mut usize, dy: i32) {
     for slot in votes.iter_mut() {
         if slot.1 > 0 && slot.0 == dy {
             slot.1 = slot.1.saturating_add(1);
@@ -587,4 +661,5 @@ fn record_dy_vote(votes: &mut [(i32, u16); 4], dy: i32) {
     for slot in votes.iter_mut() {
         slot.1 -= 1;
     }
+    *decrements += 1;
 }
