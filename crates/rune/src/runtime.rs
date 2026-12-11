@@ -138,7 +138,7 @@ pub(crate) use commit::why::CommitWhy;
 use commit::layout_diagnostics;
 #[cfg(test)]
 use commit::{prune, relayout, text_layout};
-use commit::{Measured, Measurement, flatten, measure};
+use commit::{Measured, Measurement, flatten};
 use commit::flatten::*;
 use commit::text_layout::*;
 

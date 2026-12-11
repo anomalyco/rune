@@ -45,6 +45,7 @@ macro_rules! noop_wayland_dispatch {
         })+
     };
 }
+#[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
 pub(in crate::platform::wayland) use noop_wayland_dispatch;
 
 /// Liveness flag for a per-display foreign Wayland queue (`Rc<Cell<bool>>` vs `Arc<AtomicBool>`).

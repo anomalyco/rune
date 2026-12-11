@@ -59,30 +59,7 @@ impl Src {
     }
 }
 
-/// Blends `s` over B, G, R, A pixel `p`.
-#[inline]
-pub(super) fn over(p: &mut [u8], s: &Src) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is part of x86-64; `p` holds at least four bytes (checked).
-    unsafe {
-        use std::arch::x86_64::*;
-        assert!(p.len() >= 4);
-        let zero = _mm_setzero_si128();
-        let px = _mm_cvtsi32_si128(i32::from_ne_bytes([p[0], p[1], p[2], p[3]]));
-        let d = _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(px, zero), zero));
-        let src = _mm_loadu_ps(s.bgra.as_ptr());
-        let r = _mm_add_ps(src, _mm_mul_ps(d, _mm_set1_ps(s.keep)));
-        let r = _mm_add_ps(_mm_min_ps(_mm_max_ps(r, _mm_setzero_ps()), _mm_set1_ps(255.0)), _mm_set1_ps(MAGIC));
-        let bytes = _mm_and_si128(_mm_castps_si128(r), _mm_set1_epi32(0xff));
-        let packed = _mm_packus_epi16(_mm_packs_epi32(bytes, zero), zero);
-        p[..4].copy_from_slice(&_mm_cvtsi128_si32(packed).to_ne_bytes());
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    lanes::scalar::over_px(p, s);
-}
-
-/// Blends premultiplied RGBA `c` (0..=1) over B, G, R, A pixel `p`: `over(p, &Src::new(c))` in
-/// one go.
+/// Blends premultiplied RGBA `c` (0..=1) over B, G, R, A pixel `p` in one go.
 #[inline]
 pub(super) fn over_rgba(p: &mut [u8], c: [f32; 4]) {
     #[cfg(target_arch = "x86_64")]
@@ -106,7 +83,7 @@ pub(super) fn over_rgba(p: &mut [u8], c: [f32; 4]) {
         p[..4].copy_from_slice(&_mm_cvtsi128_si32(packed).to_ne_bytes());
     }
     #[cfg(not(target_arch = "x86_64"))]
-    over(p, &Src::new(c));
+    lanes::scalar::over_rgba_px(p, c);
 }
 
 /// The B, G, R, A bytes an opaque premultiplied RGBA `c` (`c[3] == 1`) writes over any pixel.
