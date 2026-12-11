@@ -32,6 +32,8 @@
 //! # ;
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod bundle;
 pub mod capture;
 mod clip;
@@ -42,6 +44,8 @@ mod track;
 
 #[cfg(test)]
 mod fast_tests;
+#[cfg(test)]
+mod ring_tests;
 #[cfg(test)]
 mod tests;
 
@@ -164,7 +168,8 @@ impl Rewind {
         self.lock().record_slot_deltas(writer_id, t, viewport, deltas)
     }
 
-    /// Active soft trim: O(1) 2× hysteresis shrink of slack capacities without O(words) compaction.
+    /// Active soft trim (30 s cadence): compacts dead element IDs past threshold and tightens
+    /// slack buffer capacities.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn trim_unused(&self) {
         self.lock().trim_unused();

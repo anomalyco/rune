@@ -132,9 +132,9 @@ fn rec_state_transitions_and_tape_record_unchanged_match_full_recording() {
         t.sample_tagged(2, q2, false, None, || "badge".to_owned());
         t.end_for(1);
     }
-    let words_before = dfast.words.len();
+    let bytes_before = dfast.ring.len();
     assert!(!dfast.record_slot_deltas(1, 0.02, vp_a, &[(1, q1_moved, false), (999, q3, false)]));
-    assert_eq!(dfast.words.len(), words_before, "rejected delta must not partially mutate tape");
+    assert_eq!(dfast.ring.len(), bytes_before, "rejected delta must not partially mutate tape");
     assert!(dfast.record_slot_deltas(1, 0.02, vp_a, &[(1, q1_moved, false)]));
     dfull.begin(0.02, vp_a);
     dfull.sample_tagged(1, q1_moved, false, Some("title"), || unreachable!());
@@ -878,7 +878,7 @@ fn rewind_gauge_tracks_heap_bytes_shrinks_on_trim_unused_and_compacts_on_rest() 
     );
     rt.frame(0.0);
     rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
-    // Generate a burst of delta frames so `words` allocates a large ring buffer.
+    // Generate a burst of delta frames so the tape allocates ring chunks and per-frame buffers.
     for step in 1..=12u32 {
         rt.update(|s, tx| {
             s.offset = step as f32;
@@ -887,8 +887,8 @@ fn rewind_gauge_tracks_heap_bytes_shrinks_on_trim_unused_and_compacts_on_rest() 
         rt.frame(1.0 / 60.0);
     }
 
-    // Switch to 1 steady element and advance past the 0.25 s window so `words` drains to empty
-    // while retaining peak `words.capacity()` and all 201 interned names.
+    // Switch to 1 steady element and advance past the 0.25 s window so the ring drains to empty
+    // while retaining peak scratch capacities and all 201 interned names.
     rt.update(|s, tx| {
         s.phase = 1;
         tx.instant();
@@ -911,7 +911,7 @@ fn rewind_gauge_tracks_heap_bytes_shrinks_on_trim_unused_and_compacts_on_rest() 
         );
     }
 
-    // Active `trim_unused()` shrinks slack `words` capacity with 2× hysteresis WITHOUT O(words) compact().
+    // Active `trim_unused()` shrinks slack capacities while skipping compaction below the dead-ID threshold.
     #[cfg(not(target_arch = "wasm32"))]
     rt.core_mut().trim_unused();
     #[cfg(target_arch = "wasm32")]
@@ -925,7 +925,7 @@ fn rewind_gauge_tracks_heap_bytes_shrinks_on_trim_unused_and_compacts_on_rest() 
     assert_eq!(
         rt.state.rewind.lock().names.len(),
         names_before_trim,
-        "active trim_unused must skip O(words) compact() during active drawing"
+        "active trim_unused must skip compact() below the dead-ID threshold"
     );
     if procwatch::gauges_enabled() {
         assert_eq!(rt.state.rewind.gauge_bytes(), trimmed_heap);

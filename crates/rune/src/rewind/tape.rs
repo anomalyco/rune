@@ -1,12 +1,20 @@
 //! The recording: one entry per presented frame, each the elements whose rect or opacity changed
-//! since the frame before, in a ring that drops frames older than the window (or over its byte
-//! budget) into a base state, so any kept frame can be rebuilt.
+//! since the frame before, in a segmented `16 KiB`-chunk zigzag-LEB128 delta ring that drops
+//! frames older than the window (or over its byte budget) into a base state, so any kept frame
+//! can be rebuilt.
+
+#![forbid(unsafe_code)]
+
+pub(crate) mod ring;
 
 use std::collections::VecDeque;
+use std::mem::size_of;
 
 use zeroize::Zeroize;
 
 use crate::runtime::HashMap;
+
+pub(crate) use self::ring::{DeltaRing, FrameClock, Mark};
 
 /// An element's presented state, quantized: x, y, w, h in hundredths of a point and opacity in
 /// thousandths.
@@ -14,9 +22,22 @@ pub(crate) type Q = [i32; 5];
 
 pub(crate) const FIELDS: usize = 5;
 /// The delta header's low bits: which fields follow. Zero says the element went away.
-const MASK_BITS: u32 = 5;
-/// Elements known before the first compaction (`Tape::compact`).
-const COMPACT_AT: usize = 4096;
+pub(crate) const MASK_BITS: u32 = 5;
+/// Maximum interned element ID packable into `Clip`'s `u32` `(id << MASK_BITS) | mask` words.
+pub(crate) const MAX_ID: u32 = (1u32 << (32 - MASK_BITS)) - 1;
+/// Elements known before the first frame-end compaction (`Tape::compact`).
+const COMPACT_AT: usize = 2048;
+/// Dead element slots past which active 30 s [`Tape::trim_unused`] runs compaction.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+const TRIM_COMPACT_DEAD_SLOTS: usize = 512;
+/// Minimum interned table size for the 25% dead-slot ratio trigger in [`Tape::trim_unused`].
+#[cfg(any(test, not(target_arch = "wasm32")))]
+const TRIM_COMPACT_MIN_NAMES: usize = 1024;
+
+#[inline]
+fn next_compact_at(live: usize) -> usize {
+    live.saturating_add(live / 2).max(COMPACT_AT)
+}
 
 /// Interned element name on a [`Tape`] or [`Clip`](super::Clip).
 ///
@@ -29,7 +50,7 @@ pub(crate) enum TapeName {
     Dyn(Box<str>),
 }
 
-const _: () = assert!(std::mem::size_of::<TapeName>() <= std::mem::size_of::<String>());
+const _: () = assert!(size_of::<TapeName>() <= size_of::<String>());
 
 impl TapeName {
     pub(crate) const EMPTY: Self = Self::Static("");
@@ -79,39 +100,24 @@ impl TapeName {
 
 impl std::ops::Deref for TapeName {
     type Target = str;
-
     #[inline(always)]
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
+    fn deref(&self) -> &str { self.as_str() }
 }
-
 impl AsRef<str> for TapeName {
     #[inline(always)]
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
+    fn as_ref(&self) -> &str { self.as_str() }
 }
-
 impl PartialEq for TapeName {
     #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
+    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
 }
-
 impl PartialEq<str> for TapeName {
     #[inline]
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
+    fn eq(&self, other: &str) -> bool { self.as_str() == other }
 }
-
 impl PartialEq<&str> for TapeName {
     #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
 }
 
 /// Rust-heap capacity held by live [`Rewind`](super::Rewind) tapes.
@@ -168,31 +174,38 @@ fn retain_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
     });
 }
 
-fn shrink_vec_2x<T>(vec: &mut Vec<T>, floor: usize) {
-    let cap = vec.len().saturating_mul(2).max(floor);
-    if vec.capacity() > cap {
-        vec.shrink_to(cap);
+fn shrink_vec_slack<T>(vec: &mut Vec<T>, floor: usize) {
+    let len = vec.len();
+    let trigger = len.saturating_add(len / 2).max(floor);
+    if vec.capacity() > trigger {
+        let target = len.saturating_add(len / 4).max(floor);
+        vec.shrink_to(target);
     }
 }
 
-fn shrink_deque_2x<T>(deque: &mut VecDeque<T>, floor: usize) {
-    let cap = deque.len().saturating_mul(2).max(floor);
-    if deque.capacity() > cap {
-        deque.shrink_to(cap);
+fn shrink_deque_slack<T>(deque: &mut VecDeque<T>, floor: usize) {
+    let len = deque.len();
+    let trigger = len.saturating_add(len / 2).max(floor);
+    if deque.capacity() > trigger {
+        let target = len.saturating_add(len / 4).max(floor);
+        deque.shrink_to(target);
     }
+}
+
+#[inline]
+fn vec_bytes<T>(vec: &Vec<T>) -> usize {
+    vec.capacity().saturating_mul(size_of::<T>())
 }
 
 pub(crate) fn quantize(rect: [f32; 4], opacity: f32) -> Q {
     let q = |v: f32, k: f32| (v * k).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-    [q(rect[0], 100.0), q(rect[1], 100.0), q(rect[2], 100.0), q(rect[3], 100.0), q(opacity, 1000.0)]
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Mark {
-    /// Seconds on the window's clock.
-    pub t: f64,
-    /// Words this frame's deltas take in `words`.
-    pub len: u32,
+    [
+        q(rect[0], 100.0),
+        q(rect[1], 100.0),
+        q(rect[2], 100.0),
+        q(rect[3], 100.0),
+        q(opacity, 1000.0),
+    ]
 }
 
 pub(crate) struct Tape {
@@ -227,12 +240,22 @@ pub(crate) struct Tape {
     next_present: Vec<u32>,
     serial: u32,
     open: Option<(f64, usize)>,
+    pub clock: FrameClock,
     pub frames: VecDeque<Mark>,
-    pub words: VecDeque<u32>,
+    pub ring: DeltaRing,
     /// Each id's state just before the oldest kept frame (None: not on screen).
     pub base: Vec<Option<Q>>,
+    /// Exact count of `Some(_)` slots in `base`, maintained in O(1) for `trim_unused()` and
+    /// `compact()`.
+    live_base_count: usize,
     /// Known elements past which the next frame's end forgets those nothing kept refers to.
     compact_at: usize,
+    /// Evicted frames with `byte_len > 0` (evicting unchanged frames cannot free element IDs).
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    evicted_nonempty_frames: u64,
+    /// `(names.len(), evicted_nonempty_frames)` from the last no-op active `trim_unused()` scan.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    last_trim_scan: (usize, u64),
     lease: procwatch::Lease,
 }
 
@@ -241,11 +264,14 @@ impl Tape {
         Tape {
             window, max_bytes, rec: RecState::NeedsSync, privacy_safe: false, viewport: (0.0, 0.0),
             ids: HashMap::default(), node_ids: Vec::new(), names: Vec::new(), static_names: Vec::new(),
-            name_bytes: 0, name_heap_bytes: 0,
-            evicted_frames: 0, omitted_dynamic_names: 0,
-            last: Vec::new(), seen: Vec::new(), present: Vec::new(), next_present: Vec::new(), serial: 0,
-            open: None, frames: VecDeque::new(), words: VecDeque::new(), base: Vec::new(),
-            compact_at: COMPACT_AT,
+            name_bytes: 0, name_heap_bytes: 0, evicted_frames: 0, omitted_dynamic_names: 0,
+            last: Vec::new(), seen: Vec::new(), present: Vec::new(), next_present: Vec::new(),
+            serial: 0, open: None, clock: FrameClock::default(), frames: VecDeque::new(),
+            ring: DeltaRing::new(), base: Vec::new(), live_base_count: 0, compact_at: COMPACT_AT,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            evicted_nonempty_frames: 0,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            last_trim_scan: (0, 0),
             lease: procwatch::Lease::empty(&REWIND_GAUGE),
         }
     }
@@ -262,9 +288,17 @@ impl Tape {
 
     /// Starts a frame presented at `t` seconds.
     pub(crate) fn begin(&mut self, t: f64, viewport: (f32, f32)) {
-        self.serial = self.serial.wrapping_add(1).max(1);
+        if self.serial == u32::MAX {
+            self.seen.fill(0);
+            for &id in &self.present {
+                self.seen[id as usize] = 1;
+            }
+            self.serial = 2;
+        } else {
+            self.serial += 1;
+        }
         self.viewport = viewport;
-        self.open = Some((t, self.words.len()));
+        self.open = Some((t, self.ring.len()));
         self.next_present.clear();
     }
 
@@ -335,6 +369,10 @@ impl Tape {
     }
 
     fn intern(&mut self, node: u64, name: TapeName, is_static: bool) -> u32 {
+        assert!(
+            self.names.len() <= MAX_ID as usize,
+            "rewind tape exceeded 27-bit element ID limit ({MAX_ID})"
+        );
         let id = self.names.len() as u32;
         self.name_bytes = self.name_bytes.saturating_add(name.len() as u64);
         self.name_heap_bytes = self.name_heap_bytes.saturating_add(name.heap_bytes());
@@ -350,41 +388,43 @@ impl Tape {
 
     fn record_sample(&mut self, id: u32, q: Q) {
         let i = id as usize;
-        if self.seen[i] == self.serial { return; }
+        if self.seen[i] == self.serial {
+            return;
+        }
         // On screen last frame: sampled in the frame before this one.
         let was = self.seen[i] != 0 && self.seen[i] == self.serial.wrapping_sub(1);
         self.seen[i] = self.serial;
         self.next_present.push(id);
-        let old = self.last[i];
-        let mut mask = 0u32;
-        for (f, (&o, &n)) in old.iter().zip(&q).enumerate() {
-            if !was || o != n { mask |= 1 << f; }
+        // Decoders start from `[0; FIELDS]` on appearance (brand-new or after `mask == 0`).
+        let prev = if was { self.last[i] } else { [0; FIELDS] };
+        if self.ring.push_q_delta(id, prev, q, !was) {
+            self.last[i] = q;
         }
-        if mask == 0 { return; }
-        self.words.push_back(id << MASK_BITS | mask);
-        for (f, &value) in q.iter().enumerate() {
-            if mask & (1 << f) != 0 { self.words.push_back(value as u32); }
-        }
-        self.last[i] = q;
     }
 
     /// Ends the frame: elements on screen last frame and not this one went away.
     pub(crate) fn end_for(&mut self, writer_id: u64) {
-        let Some((t, start)) = self.open.take() else { return };
+        let Some((t, start)) = self.open.take() else {
+            return;
+        };
         for &id in &self.present {
             if self.seen[id as usize] != self.serial {
-                self.words.push_back(id << MASK_BITS);
+                self.ring.push_entry(id, 0, &[0; FIELDS]);
             }
         }
+        let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
+            // Unreachable in practice: 27-bit `MAX_ID` with one entry per ID caps valid frames
+            // below `u32::MAX` (~3.75 GiB for 2^27 * 30 B); roll back rather than desyncing `ring`.
+            self.ring.truncate_tail(start);
+            self.next_present.clear();
+            self.rec.step(RecEvent::MarkNeedsSync);
+            self.sync_gauge();
+            return;
+        };
         std::mem::swap(&mut self.present, &mut self.next_present);
-        let len = (self.words.len() - start) as u32;
-        self.frames.push_back(Mark { t, len });
-        self.evict(t);
-        if self.names.len() >= self.compact_at {
-            self.compact();
-            self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
-            self.shrink_slack_2x();
-        }
+        self.next_present.clear();
+        self.push_frame(t, byte_len);
+        self.maybe_compact_after_frame();
         self.rec.step(RecEvent::EndFullFrame {
             writer_id,
             viewport_bits: viewport_bits(self.viewport),
@@ -412,38 +452,22 @@ impl Tape {
 
     /// Records a frame whose keyed/trace-named elements are bit-identical to the previous frame
     /// in O(1) time without modifying `serial`, `seen`, `present`, or `last`.
-    ///
-    /// Returns `true` if handled (recorded, or skipped while paused), or `false` when the tape
-    /// requires a full `begin`/`sample_tagged`/`end_for` pass (before frame 0, after `resume` or
-    /// recorder re-attachment, when another window wrote last, or when `viewport` changed).
     pub(crate) fn record_unchanged(&mut self, writer_id: u64, t: f64, viewport: (f32, f32)) -> bool {
-        match self.rec {
-            RecState::Paused => return true,
-            RecState::Synced { writer_id: w, viewport_bits: v }
-                if w == writer_id && v == viewport_bits(viewport) && !self.frames.is_empty() => {}
-            _ => return false,
+        if self.rec.is_paused() {
+            return true;
+        }
+        if !self.can_record_unchanged(writer_id, viewport) {
+            return false;
         }
         self.viewport = viewport;
-        self.frames.push_back(Mark { t, len: 0 });
-        self.evict(t);
-        if self.names.len() >= self.compact_at {
-            self.compact();
-            self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
-            self.shrink_slack_2x();
-        }
+        self.push_frame(t, 0);
+        self.maybe_compact_after_frame();
         self.sync_gauge();
         true
     }
 
     /// Records an incremental O(slots) frame when only a known subset of already-present tagged
-    /// nodes changed their quantized rect or opacity since the previous frame (no appearances,
-    /// disappearances, or writer/viewport changes).
-    ///
-    /// Each item in `deltas` is `(node_id, q, secure)` in ascending node preorder order, matching
-    /// a full `record_rewind` walk. Returns `true` if handled (recorded, or skipped while paused),
-    /// or `false` when the tape requires a full `begin`/`sample_tagged`/`end_for` pass (before
-    /// frame 0, after `resume` or re-attachment, on writer/viewport change, or when any delta node
-    /// is not currently present on the tape).
+    /// nodes changed their quantized rect or opacity since the previous frame.
     pub(crate) fn record_slot_deltas(
         &mut self,
         writer_id: u64,
@@ -451,11 +475,11 @@ impl Tape {
         viewport: (f32, f32),
         deltas: &[(u64, Q, bool)],
     ) -> bool {
-        match self.rec {
-            RecState::Paused => return true,
-            RecState::Synced { writer_id: w, viewport_bits: v }
-                if w == writer_id && v == viewport_bits(viewport) && !self.frames.is_empty() => {}
-            _ => return false,
+        if self.rec.is_paused() {
+            return true;
+        }
+        if !self.can_record_unchanged(writer_id, viewport) {
+            return false;
         }
         debug_assert!(
             (0..deltas.len()).all(|a| (a + 1..deltas.len()).all(|b| deltas[a].0 != deltas[b].0)),
@@ -470,81 +494,111 @@ impl Tape {
             }
         }
         self.viewport = viewport;
-        let start = self.words.len();
+        let start = self.ring.len();
         for &(node, q, secure) in deltas {
             let id = self.ids[&node];
             if secure {
                 self.scrub_name(id);
             }
             let i = id as usize;
-            let old = self.last[i];
-            let mut mask = 0u32;
-            for (f, (&o, &n)) in old.iter().zip(&q).enumerate() {
-                if o != n {
-                    mask |= 1 << f;
-                }
+            if self.ring.push_q_delta(id, self.last[i], q, false) {
+                self.last[i] = q;
             }
-            if mask == 0 {
-                continue;
-            }
-            self.words.push_back(id << MASK_BITS | mask);
-            for (f, &value) in q.iter().enumerate() {
-                if mask & (1 << f) != 0 {
-                    self.words.push_back(value as u32);
-                }
-            }
-            self.last[i] = q;
         }
-        let len = (self.words.len() - start) as u32;
-        self.frames.push_back(Mark { t, len });
-        self.evict(t);
-        if self.names.len() >= self.compact_at {
-            self.compact();
-            self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
-            self.shrink_slack_2x();
-        }
+        let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
+            self.ring.truncate_tail(start);
+            self.rec.step(RecEvent::MarkNeedsSync);
+            self.sync_gauge();
+            return false;
+        };
+        self.push_frame(t, byte_len);
+        self.maybe_compact_after_frame();
         self.sync_gauge();
         true
     }
 
-    fn shrink_slack_2x(&mut self) {
-        let ids_cap = self.ids.len().saturating_mul(2).max(32);
-        if self.ids.capacity() > ids_cap {
-            self.ids.shrink_to(ids_cap);
+    fn maybe_compact_after_frame(&mut self) {
+        if self.names.len() >= self.compact_at {
+            self.compact_with_min_dead(1);
+            self.compact_at = next_compact_at(self.names.len());
+            self.shrink_slack();
         }
-        shrink_deque_2x(&mut self.words, 256);
-        shrink_deque_2x(&mut self.frames, 64);
-        shrink_vec_2x(&mut self.present, 32);
-        shrink_vec_2x(&mut self.next_present, 32);
-        shrink_vec_2x(&mut self.node_ids, 32);
-        shrink_vec_2x(&mut self.names, 32);
-        shrink_vec_2x(&mut self.static_names, 32);
-        shrink_vec_2x(&mut self.last, 32);
-        shrink_vec_2x(&mut self.seen, 32);
-        shrink_vec_2x(&mut self.base, 32);
     }
 
-    /// Active soft trim: fast O(1) 2× hysteresis capacity shrinking on slack buffers (skipping
-    /// O(words) `compact()` during active 120–165 Hz drawing) and syncs `REWIND_GAUGE`.
+    fn shrink_slack(&mut self) {
+        let ids_len = self.ids.len();
+        let ids_trigger = ids_len.saturating_add(ids_len / 2).max(32);
+        if self.ids.capacity() > ids_trigger {
+            let ids_target = ids_len.saturating_add(ids_len / 4).max(32);
+            self.ids.shrink_to(ids_target);
+        }
+        self.ring.shrink_chunk_table();
+        self.clock.shrink_slack();
+        shrink_deque_slack(&mut self.frames, 64);
+        shrink_vec_slack(&mut self.present, 32);
+        shrink_vec_slack(&mut self.next_present, 32);
+        shrink_vec_slack(&mut self.node_ids, 32);
+        shrink_vec_slack(&mut self.names, 32);
+        shrink_vec_slack(&mut self.static_names, 32);
+        shrink_vec_slack(&mut self.last, 32);
+        shrink_vec_slack(&mut self.seen, 32);
+        shrink_vec_slack(&mut self.base, 32);
+    }
+
+    /// O(1) upper bound on dead element slots (`names.len() - max(live_base_count, present.len())`).
+    ///
+    /// May over-count when `base` and `present` hold disjoint live elements or when recently
+    /// disappeared elements are still referenced in `ring`; [`Self::trim_unused`] verifies the
+    /// exact dead count before rewriting the ring.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn dead_slots_upper_bound(&self) -> usize {
+        let live_floor = self.live_base_count.max(self.present.len());
+        self.names.len().saturating_sub(live_floor)
+    }
+
+    /// Active soft trim (30 s cadence): compacts forgotten dead element IDs once actual dead slots
+    /// reach the threshold (`>= 512`, or `names.len() >= 1024 && dead_slots * 4 >= names.len()`),
+    /// tightens slack capacities on all tables, and syncs `REWIND_GAUGE`.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn trim_unused(&mut self) {
-        if self.rec.is_paused() {
+        if self.rec.is_paused() || self.open.is_some() {
             return;
         }
-        self.shrink_slack_2x();
+        let total = self.names.len();
+        let ratio_min = if total >= TRIM_COMPACT_MIN_NAMES {
+            total.div_ceil(4)
+        } else {
+            usize::MAX
+        };
+        let min_dead = TRIM_COMPACT_DEAD_SLOTS.min(ratio_min);
+        if self.dead_slots_upper_bound() >= min_dead
+            && (total, self.evicted_nonempty_frames) != self.last_trim_scan
+        {
+            if self.compact_with_min_dead(min_dead) {
+                self.compact_at = next_compact_at(self.names.len());
+                self.last_trim_scan = (0, 0);
+            } else {
+                self.last_trim_scan = (total, self.evicted_nonempty_frames);
+            }
+        }
+        self.shrink_slack();
         self.sync_gauge();
     }
 
-    /// A window at rest: forgets the elements nothing kept refers to now, not at the next
-    /// `compact_at` (each session or terminal opened and closed adds its own, and frames past
-    /// the window have gone into the base since), and gives back the space the ring grew to.
+    /// A window at rest: forgets the elements nothing kept refers to now and gives back the space
+    /// the ring and element tables grew to.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn rest(&mut self) {
-        if self.rec.is_paused() { return; }
-        self.compact();
-        self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
+        if self.rec.is_paused() || self.open.is_some() {
+            return;
+        }
+        self.compact_with_min_dead(1);
+        self.compact_at = next_compact_at(self.names.len());
+        self.last_trim_scan = (0, 0);
         self.ids.shrink_to_fit();
-        self.words.shrink_to_fit();
+        self.ring.shrink_to_fit();
+        self.clock.shrink_to_fit();
         self.frames.shrink_to_fit();
         self.present.shrink_to_fit();
         self.next_present.shrink_to_fit();
@@ -557,127 +611,147 @@ impl Tape {
         self.sync_gauge();
     }
 
-    /// Forgets the elements nothing kept refers to: not on screen, with no state before the
-    /// oldest kept frame, and in no kept frame. Without it every element a window ever showed
-    /// keeps its name and state for good (each session opened and closed adds its own), and
-    /// past `max_bytes` those alone evict every frame. The rest are numbered afresh.
-    fn compact(&mut self) {
-        if self.names.is_empty() {
+    /// Forgets elements nothing kept refers to (not on screen, not in `base`, and in no kept frame)
+    /// when at least `min_dead` slots can be reclaimed. Returns `true` if compaction ran.
+    fn compact_with_min_dead(&mut self, min_dead: usize) -> bool {
+        if self.open.is_some() {
+            return false;
+        }
+        if self.names.is_empty()
+            || self.live_base_count == self.names.len()
+            || self.present.len() == self.names.len()
+        {
             self.next_present.clear();
-            return;
+            return false;
         }
         let mut keep = vec![false; self.names.len()];
-        for &id in &self.present { keep[id as usize] = true; }
-        for (k, b) in keep.iter_mut().zip(&self.base) { *k |= b.is_some(); }
-        Tape::decode(self.words.make_contiguous(), |id, _, _| keep[id as usize] = true);
-        if keep.iter().all(|&k| k) {
+        for &id in &self.present {
+            keep[id as usize] = true;
+        }
+        for (k, b) in keep.iter_mut().zip(&self.base) {
+            *k |= b.is_some();
+        }
+        // Check `present ∪ base` before scanning `ring`: disjoint live sets exit in O(names).
+        let unkept_before_ring = keep.iter().filter(|&&k| !k).count();
+        if unkept_before_ring < min_dead {
             self.next_present.clear();
-            return;
+            return false;
+        }
+        self.ring.mark_live_ids(&self.frames, &mut keep);
+        let actual_dead = keep.iter().filter(|&&k| !k).count();
+        if actual_dead < min_dead {
+            self.next_present.clear();
+            return false;
         }
         let mut map = vec![u32::MAX; keep.len()];
         let mut next = 0u32;
         for (m, k) in map.iter_mut().zip(&keep) {
-            if *k { *m = next; next += 1; }
+            if *k {
+                *m = next;
+                next += 1;
+            }
         }
         retain_by_mask(&mut self.node_ids, &keep);
         retain_by_mask(&mut self.names, &keep);
         retain_by_mask(&mut self.static_names, &keep);
-        self.name_bytes = self.names.iter().fold(0u64, |acc, n| acc.saturating_add(n.len() as u64));
+        self.name_bytes = self
+            .names
+            .iter()
+            .fold(0u64, |acc, n| acc.saturating_add(n.len() as u64));
         self.name_heap_bytes = self.names.iter().map(TapeName::heap_bytes).sum();
         retain_by_mask(&mut self.last, &keep);
         retain_by_mask(&mut self.seen, &keep);
         retain_by_mask(&mut self.base, &keep);
-        self.ids.retain(|_, id| { *id = map[*id as usize]; *id != u32::MAX });
-        for id in &mut self.present { *id = map[*id as usize]; }
-        self.next_present.clear();
-        let words = self.words.make_contiguous();
-        let mut k = 0;
-        while k < words.len() {
-            let mask = words[k] & ((1 << MASK_BITS) - 1);
-            words[k] = map[(words[k] >> MASK_BITS) as usize] << MASK_BITS | mask;
-            k += 1 + mask.count_ones() as usize;
+        debug_assert_eq!(
+            self.live_base_count,
+            self.base.iter().filter(|b| b.is_some()).count()
+        );
+        self.ids.retain(|_, id| {
+            *id = map[*id as usize];
+            *id != u32::MAX
+        });
+        for id in &mut self.present {
+            *id = map[*id as usize];
         }
+        self.next_present.clear();
+        self.ring.remap_ids(&mut self.frames, &map);
+        true
+    }
+
+    fn push_frame(&mut self, t: f64, byte_len: u32) {
+        let t = self.clock.sanitize(t, self.frames.is_empty());
+        // Fold prior clock-domain frames into `base` on a genuine backwards jump (> 10 us) so
+        // kept timestamps stay strictly monotonic without falsely tripping on sub-us rounding.
+        if !self.frames.is_empty() && t + 1e-5 < self.clock.last_time() {
+            while !self.frames.is_empty() {
+                self.evict_front_frame();
+            }
+        }
+        let dt_us = self.clock.push(t, self.frames.is_empty());
+        self.frames.push_back(Mark { dt_us, byte_len });
+        self.evict(t);
+    }
+
+    fn evict_front_frame(&mut self) {
+        let Some(mark) = self.frames.pop_front() else { return };
+        self.evicted_frames = self.evicted_frames.saturating_add(1);
+        #[cfg(any(test, not(target_arch = "wasm32")))]
+        if mark.byte_len > 0 {
+            self.evicted_nonempty_frames = self.evicted_nonempty_frames.saturating_add(1);
+        }
+        self.ring.drain_frame_into_base(mark.byte_len as usize, &mut self.base, &mut self.live_base_count);
+        self.clock.on_pop_front(self.frames.front_mut());
     }
 
     fn evict(&mut self, now: f64) {
-        while self.frames.len() > 1 && (self.frames[0].t < now - self.window || self.bytes() > self.max_bytes) {
-            let Some(mark) = self.frames.pop_front() else { break };
-            self.evicted_frames = self.evicted_frames.saturating_add(1);
-            let mut k = 0;
-            while k < mark.len as usize {
-                let head = self.words[k];
-                let (id, mask) = ((head >> MASK_BITS) as usize, head & ((1 << MASK_BITS) - 1));
-                k += 1;
-                if mask == 0 { self.base[id] = None; continue; }
-                let mut q = self.base[id].unwrap_or([0; FIELDS]);
-                for (f, v) in q.iter_mut().enumerate() {
-                    if mask & (1 << f) != 0 { *v = self.words[k] as i32; k += 1; }
-                }
-                self.base[id] = Some(q);
-            }
-            self.words.drain(..mark.len as usize);
-        }
-        // Prevent a single oversized frame from permanently pinning a 2×+ `words` allocation above
-        // the tape's byte budget once eviction has brought `words.len()` back under `max_bytes`,
-        // while keeping 25% incoming-frame headroom above `cap_ceiling` so steady full-ring frames
-        // never oscillate between doubling and shrinking.
-        let cap_ceiling = self.max_bytes / std::mem::size_of::<u32>();
-        let target_cap = cap_ceiling.saturating_add(cap_ceiling / 4).max(256);
-        let slack_trigger = cap_ceiling.saturating_add(cap_ceiling / 2).max(256);
-        if self.words.capacity() > slack_trigger && self.words.len() <= cap_ceiling {
-            self.words.shrink_to(target_cap);
+        while self.frames.len() > 1 {
+            let front_t = self.clock.base_t;
+            let expired = now.is_finite()
+                && (!front_t.is_finite() || front_t > now + 1e-5 || now - front_t > self.window);
+            if !expired && self.bytes() <= self.max_bytes { break; }
+            self.evict_front_frame();
         }
     }
 
     /// What the recording holds, roughly: deltas, frame marks, names and per-element state.
     pub(crate) fn bytes(&self) -> usize {
         let name_bytes = usize::try_from(self.name_bytes).unwrap_or(usize::MAX);
-        self.words.len().saturating_mul(4)
-            .saturating_add(self.frames.len().saturating_mul(std::mem::size_of::<Mark>()))
+        let per_slot = size_of::<TapeName>() + 2 * size_of::<Q>() + 16;
+        self.ring
+            .len()
+            .saturating_add(self.frames.len().saturating_mul(size_of::<Mark>()))
+            .saturating_add(self.clock.bytes())
             .saturating_add(name_bytes)
-            .saturating_add(self.node_ids.len().saturating_mul(std::mem::size_of::<u64>()))
+            .saturating_add(self.node_ids.len().saturating_mul(size_of::<u64>()))
             .saturating_add(self.static_names.len())
-            .saturating_add(
-                self.names
-                    .len()
-                    .saturating_mul(std::mem::size_of::<TapeName>() + 2 * std::mem::size_of::<Q>() + 16),
-            )
+            .saturating_add(self.names.len().saturating_mul(per_slot))
     }
 
     /// Estimated retained Rust-heap capacity of this tape in bytes (O(1), for `procwatch::Gauge::heap`).
-    ///
-    /// Uses exact `.capacity() * size_of::<T>()` for contiguous buffers and interned string buffers,
-    /// plus hashbrown's physical bucket-table estimate (`buckets * (size_of::<(u64, u32)>() + 1) + 16`)
-    /// for `ids`.
     pub(crate) fn heap_bytes(&self) -> usize {
-        let id_cap = self.ids.capacity();
-        let id_buckets = if id_cap == 0 {
-            0
-        } else if id_cap < 8 {
-            (id_cap + 1).next_power_of_two()
-        } else {
-            (id_cap.saturating_mul(8) / 7).next_power_of_two()
+        let id_buckets = match self.ids.capacity() {
+            0 => 0,
+            c if c < 8 => (c + 1).next_power_of_two(),
+            c => (c.saturating_mul(8) / 7).next_power_of_two(),
         };
         let ids_bytes = if id_buckets == 0 {
             0
         } else {
-            id_buckets
-                .saturating_mul(std::mem::size_of::<(u64, u32)>() + 1)
-                .saturating_add(16)
+            id_buckets.saturating_mul(size_of::<(u64, u32)>() + 1).saturating_add(16)
         };
-        self.words
-            .capacity()
-            .saturating_mul(std::mem::size_of::<u32>())
-            .saturating_add(self.frames.capacity().saturating_mul(std::mem::size_of::<Mark>()))
+        self.ring
+            .heap_bytes()
+            .saturating_add(self.frames.capacity().saturating_mul(size_of::<Mark>()))
+            .saturating_add(self.clock.heap_bytes())
             .saturating_add(self.name_heap_bytes)
-            .saturating_add(self.names.capacity().saturating_mul(std::mem::size_of::<TapeName>()))
-            .saturating_add(self.node_ids.capacity().saturating_mul(std::mem::size_of::<u64>()))
-            .saturating_add(self.static_names.capacity().saturating_mul(std::mem::size_of::<bool>()))
-            .saturating_add(self.last.capacity().saturating_mul(std::mem::size_of::<Q>()))
-            .saturating_add(self.seen.capacity().saturating_mul(std::mem::size_of::<u32>()))
-            .saturating_add(self.base.capacity().saturating_mul(std::mem::size_of::<Option<Q>>()))
-            .saturating_add(self.present.capacity().saturating_mul(std::mem::size_of::<u32>()))
-            .saturating_add(self.next_present.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(vec_bytes(&self.names))
+            .saturating_add(vec_bytes(&self.node_ids))
+            .saturating_add(vec_bytes(&self.static_names))
+            .saturating_add(vec_bytes(&self.last))
+            .saturating_add(vec_bytes(&self.seen))
+            .saturating_add(vec_bytes(&self.base))
+            .saturating_add(vec_bytes(&self.present))
+            .saturating_add(vec_bytes(&self.next_present))
             .saturating_add(ids_bytes)
     }
 
@@ -690,28 +764,20 @@ impl Tape {
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn gauge_bytes(&self) -> usize {
-        self.lease.bytes()
-    }
-
+    pub(crate) fn gauge_bytes(&self) -> usize { self.lease.bytes() }
     #[cfg(test)]
     #[inline]
-    pub(crate) fn name_heap_bytes(&self) -> usize {
-        self.name_heap_bytes
-    }
+    pub(crate) fn name_heap_bytes(&self) -> usize { self.name_heap_bytes }
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn live_base_count(&self) -> usize { self.live_base_count }
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn compact_at(&self) -> usize { self.compact_at }
 
-    /// Decodes a frame's words into `(id, mask, values)` deltas.
-    pub(crate) fn decode(words: &[u32], mut each: impl FnMut(u32, u32, &Q)) {
-        let mut k = 0;
-        while k < words.len() {
-            let head = words[k];
-            let (id, mask) = (head >> MASK_BITS, head & ((1 << MASK_BITS) - 1));
-            k += 1;
-            let mut q = [0; FIELDS];
-            for (f, v) in q.iter_mut().enumerate() {
-                if mask & (1 << f) != 0 { *v = words[k] as i32; k += 1; }
-            }
-            each(id, mask, &q);
-        }
+    /// Decodes a frozen [`Clip`](super::Clip) frame's expanded absolute words into
+    /// `(id, mask, values)` entries.
+    pub(crate) fn decode(words: &[u32], each: impl FnMut(u32, u32, &Q)) {
+        ring::decode_words(words, each);
     }
 }
