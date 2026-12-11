@@ -7,6 +7,7 @@ use crate::{ImageError, ImageLimits};
 mod codec;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "avif")), allow(dead_code))]
 mod limits;
+mod orientation;
 
 /// An AVIF brand an ISO-BMFF `ftyp` box declares.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,9 +60,10 @@ pub(super) fn is_avif(bytes: &[u8]) -> bool {
 #[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(super) fn rgba_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let icc = limits::inspect_with(bytes, limits)?;
+    let orientation = orientation::parse_orientation(bytes).unwrap_or_default();
     let (w, h, mut pixels) = codec::decode_avif(bytes, limits)?;
     super::icc::convert_rgba_to_srgb(icc, &mut pixels);
-    Ok((w, h, pixels))
+    crate::scaled::apply_orientation_rgba(w, h, pixels, orientation.to_image_orientation())
 }
 
 #[cfg(not(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown")))))]
@@ -112,6 +114,20 @@ pub(super) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Resul
     limits::dimensions_with(bytes, limits)
 }
 
+/// Returns display `[width, height]` for an AVIF still from its primary item's `irot` and `imir`
+/// properties, or `None` for AVIF sequences (`avis`) or malformed/unbounded containers.
+pub(super) fn upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
+    if ftyp_brand(bytes) != Some(FtypBrand::Still) {
+        return None;
+    }
+    let orientation = orientation::parse_orientation(bytes)?;
+    Some(orientation.upright_dimensions(w, h))
+}
+
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "orientation_tests.rs"]
+mod orientation_tests;
