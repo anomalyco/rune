@@ -18,6 +18,8 @@ pub mod pipeline;
 mod plan;
 mod prepare;
 #[cfg(test)]
+mod lcd_fade_tests;
+#[cfg(test)]
 mod tests;
 
 use std::ops::Range;
@@ -32,9 +34,11 @@ use crate::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
 #[cfg(not(target_arch = "wasm32"))]
 pub use build::{CompactGlyphBuilding, WorkerDrain};
 pub use build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
-pub use gpu::{CompactGlyphGpu, CompactGpuSync, CompactSyncEffect, CompactSyncEvent};
-pub use pipeline::supports_compact_glyphs;
-pub use plan::CompactGlyphPlan;
+pub use gpu::{
+    CompactGlyphGpu, CompactGpuSync, CompactLcdPipeline, CompactSyncEffect, CompactSyncEvent,
+};
+pub use pipeline::{supports_compact_glyphs, supports_compact_lcd_glyphs};
+pub use plan::{CompactGlyphPlan, CompactSyncBasis};
 
 /// Minimum contiguous eligible gray-glyph run length routed through the `24 B` compact GPU stream.
 /// Shorter runs stay on the wide `128 B` stream to avoid paying an extra pipeline + vertex-buffer
@@ -72,7 +76,7 @@ pub struct CompactGlyphStyle {
     pub fill: [f32; 4],
     /// Hard rectangular clip `[x0, y0, x1, y1]` (`Instance::clip`).
     pub clip: [f32; 4],
-    /// Reserved fade words (`[0; 4]` for plain gray-glyph draws).
+    /// Packed soft clip-fade and rounded-clip words (`Instance::fade`).
     pub fade: [u32; 4],
     /// `[gamma, 0.0, 0.0, 0.0]` (`Instance::params[3]` in `.x`).
     pub gamma_and_pad: [f32; 4],
@@ -183,8 +187,8 @@ const _: () = {
     assert!(COMPACT_MAX_STYLES <= u8::MAX as usize);
 };
 
-/// One contiguous root-level eligible gray-glyph run backed by the `24 B` compact vertex buffer
-/// and a single `4 KiB` dynamic uniform style block.
+/// One contiguous root-level eligible gray or LCD atlas glyph run backed by the `24 B` compact
+/// vertex buffer and a single `4 KiB` dynamic uniform style block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactGlyphRun {
     /// Inclusive start index in the frame's logical `instances` slice.
@@ -197,6 +201,9 @@ pub struct CompactGlyphRun {
     pub style_block: u32,
     /// Expected glyph atlas page (`0` for page 0, `page + 1` for overflow page `page`).
     pub page: u32,
+    /// `true` for 3-texel dual-source subpixel LCD atlas runs (`glyph_compact_lcd.wgsl`);
+    /// `false` for 1-texel gray atlas runs (`glyph_compact.wgsl`).
+    pub is_lcd: bool,
 }
 
 impl CompactGlyphRun {
@@ -221,11 +228,12 @@ impl CompactGlyphRun {
 pub enum DrawSegment {
     /// Non-compact subrange drawn from the wide `128 B` instance buffer.
     Wide(Range<u32>),
-    /// Compact gray-glyph subrange drawn from the `24 B` compact vertex buffer + style block.
+    /// Compact glyph subrange drawn from the `24 B` compact vertex buffer + style block.
     Compact {
         wide: Range<u32>,
         compact: Range<u32>,
         style_block: u32,
+        is_lcd: bool,
     },
 }
 
@@ -261,6 +269,7 @@ pub fn for_each_draw_segment(
                 wide: o0..o1,
                 compact: c0..c1,
                 style_block: r.style_block,
+                is_lcd: r.is_lcd,
             });
             cursor = o1;
         }
@@ -301,7 +310,44 @@ pub fn has_compact_glyph_candidate(instances: &[Instance]) -> bool {
     false
 }
 
-/// Whether `inst` can participate in or alter the `24 B` compact gray-glyph plan
+/// Fast pre-check: whether `instances` contains any root-level (`layer_depth == 0`) contiguous
+/// run of `>= MIN_COMPACT_GLYPH_RUN` LCD atlas `Kind::Glyph` records (`radii[0] > 0.5`,
+/// `radii[3] == 0.0`).
+#[inline]
+pub fn has_compact_lcd_candidate(instances: &[Instance]) -> bool {
+    if instances.len() < MIN_COMPACT_GLYPH_RUN {
+        return false;
+    }
+    let mut depth = 0u32;
+    let mut run = 0usize;
+    for inst in instances {
+        let bits = inst.params[1].to_bits();
+        if bits == KIND_GLYPH_BITS
+            && depth == 0
+            && inst.radii[3] == 0.0
+            && inst.radii[0] > crate::shader_consts::FLAG_ON_THRESHOLD
+            && inst.params[0] == 0.0
+            && inst.uv[2] == 0.0
+            && inst.uv[3] == 0.0
+            && inst.params[3] >= 0.0
+        {
+            run += 1;
+            if run >= MIN_COMPACT_GLYPH_RUN {
+                return true;
+            }
+        } else {
+            run = 0;
+            if bits == KIND_LAYER_BITS {
+                depth = depth.saturating_add(1);
+            } else if bits == KIND_LAYER_END_BITS {
+                depth = depth.saturating_sub(1);
+            }
+        }
+    }
+    false
+}
+
+/// Whether `inst` can participate in or alter the `24 B` compact glyph plan
 /// (`Kind::Glyph` records and `Kind::Layer` / `Kind::LayerEnd` depth boundaries).
 #[inline]
 pub(crate) fn affects_compact_plan(inst: &Instance) -> bool {

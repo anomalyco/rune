@@ -166,6 +166,7 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
             compact_start: 0,
             style_block: 0,
             page: 0,
+            is_lcd: false,
         }
     );
     assert_eq!(plan.glyphs.len(), MIN_COMPACT_GLYPH_RUN);
@@ -260,8 +261,8 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
 #[test]
 fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
     let runs = [
-        CompactGlyphRun { wide_start: 10, wide_end: 30, compact_start: 0, style_block: 0, page: 0 },
-        CompactGlyphRun { wide_start: 40, wide_end: 55, compact_start: 20, style_block: 1, page: 0 },
+        CompactGlyphRun { wide_start: 10, wide_end: 30, compact_start: 0, style_block: 0, page: 0, is_lcd: false },
+        CompactGlyphRun { wide_start: 40, wide_end: 55, compact_start: 20, style_block: 1, page: 0, is_lcd: true },
     ];
 
     let mut segs = Vec::new();
@@ -270,9 +271,9 @@ fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
         segs,
         vec![
             DrawSegment::Wide(0..10),
-            DrawSegment::Compact { wide: 10..30, compact: 0..20, style_block: 0 },
+            DrawSegment::Compact { wide: 10..30, compact: 0..20, style_block: 0, is_lcd: false },
             DrawSegment::Wide(30..40),
-            DrawSegment::Compact { wide: 40..55, compact: 20..35, style_block: 1 },
+            DrawSegment::Compact { wide: 40..55, compact: 20..35, style_block: 1, is_lcd: true },
             DrawSegment::Wide(55..60),
         ],
     );
@@ -282,9 +283,9 @@ fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
     assert_eq!(
         segs,
         vec![
-            DrawSegment::Compact { wide: 15..30, compact: 5..20, style_block: 0 },
+            DrawSegment::Compact { wide: 15..30, compact: 5..20, style_block: 0, is_lcd: false },
             DrawSegment::Wide(30..40),
-            DrawSegment::Compact { wide: 40..45, compact: 20..25, style_block: 1 },
+            DrawSegment::Compact { wide: 40..45, compact: 20..25, style_block: 1, is_lcd: true },
         ],
     );
 
@@ -495,7 +496,7 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         }
         let compact_stats = compact_r.take_glyph_pack_stats();
         assert_eq!(compact_stats.compact_drawn_runs, 2, "{format:?}: expected 2 compact runs (page 0 + page 1)");
-        assert_eq!(compact_stats.compact_drawn_glyphs, 26, "{format:?}: expected 14 + 12 compact glyphs");
+        assert_eq!(compact_stats.compact_drawn_glyphs, 27, "{format:?}: expected 14 + 13 compact glyphs (including rounded-clip)");
         assert_eq!(
             compact_pixels, wide_pixels,
             "{format:?} (ui={use_ui_prepare}): 24 B compact gray-glyph stream must match independent 128 B wide renderer 0-LSB",
@@ -507,7 +508,7 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         let repaired_compact = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &broken, use_ui_prepare);
         let repair_stats = compact_r.take_glyph_pack_stats();
         assert_eq!(repair_stats.compact_drawn_runs, 2);
-        assert_eq!(repair_stats.compact_drawn_glyphs, 21);
+        assert_eq!(repair_stats.compact_drawn_glyphs, 22);
 
         let repaired_wide = render_pixels(&gpu, &mut wide_r, &mut text_wide.atlas, &target_wide, &broken, use_ui_prepare);
         assert_eq!(

@@ -1,16 +1,16 @@
-//! Pure per-instance `24 B` compact gray-glyph eligibility classifier matching `shader.wgsl`'s
-//! `gray_mask` predicate and omitted-field defaults.
+//! Pure per-instance `24 B` compact glyph eligibility classifier matching `shader.wgsl` /
+//! `outline.wgsl`'s gray and LCD atlas mask predicates and omitted-field defaults.
 
 use rune_text::ATLAS_SIZE;
 
-use crate::{Instance, Kind};
+use crate::{Instance, Kind, shader_consts};
 
 /// Size of one wide [`Instance`] record in bytes (`size_of::<Instance>() == 128`).
 pub const WIDE_INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
-/// Hypothetical packed gray-glyph vertex record size:
+/// Packed compact-glyph vertex record size:
 /// `rect: [f32; 4]` @ 0 (16 B) + `uv_origin: [u16; 2]` @ 16 (4 B) + `style_index: u32` @ 20 (4 B).
 pub const COMPACT_GLYPH_BYTES: u64 = 24;
-/// Gross vertex-byte reduction per replaced gray-glyph instance (`128 - 24 = 104`).
+/// Gross vertex-byte reduction per replaced compact glyph instance (`128 - 24 = 104`).
 pub const GLYPH_PACK_SAVED_BYTES_PER_GLYPH: u64 = WIDE_INSTANCE_BYTES - COMPACT_GLYPH_BYTES;
 /// Size of one deduplicated uniform style-table entry (`fill`, `clip`, `fade`, `gamma_and_pad`).
 pub const COMPACT_STYLE_ENTRY_BYTES: u64 = 64;
@@ -26,7 +26,7 @@ const _: () = {
     assert!(ATLAS_SIZE <= u16::MAX as u32);
 };
 
-/// Bit-exact deduplication key for a compact gray-glyph draw's uniform style entry
+/// Bit-exact deduplication key for a compact glyph draw's uniform style entry
 /// (`fill`, `clip`, `fade`, `gamma`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlyphStyleKey {
@@ -55,17 +55,23 @@ impl GlyphStyleKey {
     }
 }
 
-/// Per-instance classification used by the compact gray-glyph eligibility gate.
+/// Per-instance classification used by the compact glyph eligibility gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlyphInstanceClass {
-    /// Plain gray atlas mask eligible for `24 B` packing + 64 B style-table entry.
+    /// Gray atlas mask (plain, scroll-faded, or rounded-clip) eligible for `24 B` packing +
+    /// `64 B` style-table entry.
     EligibleGrayGlyph(GlyphStyleKey),
-    /// Subpixel / dual-source LCD glyph (`radii[0] != 0` atlas mask or `OUTLINE_MODE_RGB` outline).
+    /// Subpixel LCD atlas mask (`radii[0] > 0.5`, non-rotated, non-filtered, non-outline; plain,
+    /// scroll-faded, or rounded-clip) eligible for `24 B` compact LCD packing + `64 B` style entry.
+    EligibleLcdGlyph(GlyphStyleKey),
+    /// Non-compactable subpixel / dual-source LCD glyph (`OUTLINE_MODE_RGB`/`BGR` outline or
+    /// sub-threshold non-zero `radii[0]`).
     SubpixelLcd,
     /// Rotated (`params[0] != 0`), scaled/filtered (`uv[2..4] != 0`), or non-RGB outline
     /// (`radii[3] != 0`) glyph.
     RotatedOrTransformed,
-    /// Gray atlas glyph with soft clip-fade or rounded-clip radius (`fade != [0; 4]`).
+    /// Retained for compatibility; scroll-faded and rounded-clip atlas glyphs now classify as
+    /// [`Self::EligibleGrayGlyph`] or [`Self::EligibleLcdGlyph`].
     ClipFade,
     /// Other ineligible `Kind::Glyph` (negative-gamma atlas fill, non-finite inputs, non-integral
     /// or out-of-range UV origin, mismatched atlas page, or non-zero omitted fields).
@@ -74,8 +80,21 @@ pub enum GlyphInstanceClass {
     NonGlyph(Option<Kind>),
 }
 
-/// Classifies one [`Instance`] against the exact `24 B` gray-glyph eligibility predicate matching
-/// `shader.wgsl`'s `gray_mask` branch and omitted-field defaults.
+impl GlyphInstanceClass {
+    /// Returns `(style_key, is_lcd)` when `self` is eligible for `24 B` compact packing under
+    /// `allow_lcd`.
+    #[inline]
+    pub const fn eligible_style(self, allow_lcd: bool) -> Option<(GlyphStyleKey, bool)> {
+        match self {
+            Self::EligibleGrayGlyph(key) => Some((key, false)),
+            Self::EligibleLcdGlyph(key) if allow_lcd => Some((key, true)),
+            _ => None,
+        }
+    }
+}
+
+/// Classifies one [`Instance`] against the exact `24 B` compact gray and LCD atlas glyph
+/// eligibility predicates matching `shader.wgsl` (`gray_mask`) and `outline.wgsl` (`lcd_mask`).
 ///
 /// When `expected_page` is `Some(page)`, also verifies `params[2]` matches the bound glyph atlas
 /// page (`0` for `BatchBind::Image(_)`, `page + 1` for `BatchBind::Glyph(page)`).
@@ -89,30 +108,29 @@ pub fn classify_glyph_instance(
         return GlyphInstanceClass::NonGlyph(kind);
     }
 
-    // 1. Subpixel / dual-source LCD glyphs (atlas `lcd_mask` or outline `OUTLINE_MODE_RGB`).
-    if inst.is_lcd_glyph() {
-        return GlyphInstanceClass::SubpixelLcd;
+    // 1. Outline glyphs (`radii[3] != 0`): RGB/BGR outlines stay in `SubpixelLcd`; all other
+    //    outlines stay in `RotatedOrTransformed`.
+    if inst.radii[3] > 0.0 {
+        return if inst.is_lcd_glyph() {
+            GlyphInstanceClass::SubpixelLcd
+        } else {
+            GlyphInstanceClass::RotatedOrTransformed
+        };
+    }
+    if inst.radii[3] != 0.0 && inst.radii[3].is_finite() {
+        return GlyphInstanceClass::RotatedOrTransformed;
     }
 
-    // 2. Rotated (`params[0] != 0`), scaled/filtered (`uv[2..4] != 0`), or non-RGB outline
-    //    (`radii[3] != 0`) glyphs. Checked before `radii[0] != 0` because rotated/filtered atlas
-    //    glyphs bypass `lcd_mask` in `shader.wgsl`.
+    // 2. Rotated (`params[0] != 0`) or scaled/filtered (`uv[2..4] != 0`) atlas glyphs.
+    //    Checked before `radii[0]` because rotated/filtered atlas glyphs bypass `lcd_mask`.
     if (inst.params[0] != 0.0 && inst.params[0].is_finite())
         || (inst.uv[2] != 0.0 && inst.uv[2].is_finite())
         || (inst.uv[3] != 0.0 && inst.uv[3].is_finite())
-        || (inst.radii[3] != 0.0 && inst.radii[3].is_finite())
     {
         return GlyphInstanceClass::RotatedOrTransformed;
     }
 
-    // Sub-threshold non-zero `radii[0]` violates `shader.wgsl`'s `gray_mask` (`i.radii.x == 0.0`).
-    if inst.radii[0] != 0.0 && inst.radii[0].is_finite() {
-        return GlyphInstanceClass::SubpixelLcd;
-    }
-
-    // 3. Finite inputs, non-negative gamma (`params[3] >= 0.0`, excluding atlas-fill passes),
-    //    plain omitted-field defaults (`radii == [0; 4]`, `border == [0; 4]`), integral in-range
-    //    `u16` atlas texel origin (`0..ATLAS_SIZE`), and matching bound glyph atlas page.
+    // 3. Finite inputs across all fields.
     let finite_core = inst.rect.iter().all(|v| v.is_finite())
         && inst.fill.iter().all(|v| v.is_finite())
         && inst.clip.iter().all(|v| v.is_finite())
@@ -124,7 +142,26 @@ pub fn classify_glyph_instance(
         return GlyphInstanceClass::InvalidOrOtherGlyph;
     }
 
-    if inst.radii != [0.0; 4] || inst.border != [0.0; 4] || inst.params[3] < 0.0 {
+    // 4. Distinguish plain gray (`radii[0] == 0.0`) from LCD atlas (`radii[0] > 0.5`).
+    //    Sub-threshold non-zero `radii[0]` violates `shader.wgsl`'s `gray_mask` (`i.radii.x == 0.0`)
+    //    without triggering `lcd_mask` (`i.radii.x > 0.5`).
+    let is_lcd = if inst.radii[0] == 0.0 {
+        false
+    } else if inst.radii[0] > shader_consts::FLAG_ON_THRESHOLD {
+        true
+    } else {
+        return GlyphInstanceClass::SubpixelLcd;
+    };
+
+    // 5. Non-negative gamma (`params[3] >= 0.0`, excluding atlas-fill passes), plain omitted-field
+    //    defaults (`radii[1..4] == 0`, `border == [0; 4]`), integral in-range `u16` atlas texel
+    //    origin (`0..ATLAS_SIZE`), and matching bound glyph atlas page.
+    if inst.radii[1] != 0.0
+        || inst.radii[2] != 0.0
+        || inst.radii[3] != 0.0
+        || inst.border != [0.0; 4]
+        || inst.params[3] < 0.0
+    {
         return GlyphInstanceClass::InvalidOrOtherGlyph;
     }
 
@@ -148,13 +185,12 @@ pub fn classify_glyph_instance(
         return GlyphInstanceClass::InvalidOrOtherGlyph;
     }
 
-    // 4. Soft clip-fade or rounded-clip radii (`fade != [0; 4]`): requires `clip_alpha_stops`
-    //    instead of plain rectangular clipping.
-    if inst.fade != [0; 4] {
-        return GlyphInstanceClass::ClipFade;
+    let key = GlyphStyleKey::from_instance(inst);
+    if is_lcd {
+        GlyphInstanceClass::EligibleLcdGlyph(key)
+    } else {
+        GlyphInstanceClass::EligibleGrayGlyph(key)
     }
-
-    GlyphInstanceClass::EligibleGrayGlyph(GlyphStyleKey::from_instance(inst))
 }
 
 /// Logical (pre-cull, pre-draw) instance counts, kept separate from draw-weighted emitted counts
@@ -164,6 +200,7 @@ pub struct LogicalGlyphStats {
     pub instances: u64,
     pub glyph_instances: u64,
     pub eligible_gray_glyph_instances: u64,
+    pub eligible_lcd_glyph_instances: u64,
 }
 
 impl LogicalGlyphStats {
@@ -172,6 +209,7 @@ impl LogicalGlyphStats {
             instances: 0,
             glyph_instances: 0,
             eligible_gray_glyph_instances: 0,
+            eligible_lcd_glyph_instances: 0,
         }
     }
 
@@ -179,21 +217,23 @@ impl LogicalGlyphStats {
         self.instances += other.instances;
         self.glyph_instances += other.glyph_instances;
         self.eligible_gray_glyph_instances += other.eligible_gray_glyph_instances;
+        self.eligible_lcd_glyph_instances += other.eligible_lcd_glyph_instances;
     }
 }
 
 /// Classifies a logical (pre-cull, pre-draw) slice of painter [`Instance`]s.
 pub fn classify_logical_instances(instances: &[Instance]) -> LogicalGlyphStats {
-    let mut out = LogicalGlyphStats {
-        instances: instances.len() as u64,
-        glyph_instances: 0,
-        eligible_gray_glyph_instances: 0,
-    };
+    let mut out = LogicalGlyphStats::new();
+    out.instances = instances.len() as u64;
     for inst in instances {
         match classify_glyph_instance(inst, None) {
             GlyphInstanceClass::EligibleGrayGlyph(_) => {
                 out.glyph_instances += 1;
                 out.eligible_gray_glyph_instances += 1;
+            }
+            GlyphInstanceClass::EligibleLcdGlyph(_) => {
+                out.glyph_instances += 1;
+                out.eligible_lcd_glyph_instances += 1;
             }
             GlyphInstanceClass::SubpixelLcd
             | GlyphInstanceClass::RotatedOrTransformed

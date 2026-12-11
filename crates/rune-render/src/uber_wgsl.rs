@@ -18,13 +18,41 @@ pub fn classic() -> &'static str {
 pub fn windfoil() -> &'static str {
     static WINDFOIL: OnceLock<String> = OnceLock::new();
     WINDFOIL
-        .get_or_init(|| [CLIP, "\n", SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1).as_str(), "\n", OUTLINE].concat())
+        .get_or_init(|| {
+            [
+                CLIP,
+                "\n",
+                SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1).as_str(),
+                "\n",
+                OUTLINE,
+            ]
+            .concat()
+        })
         .as_str()
 }
 
-/// Specialized 24 B compact gray-glyph WGSL (`src/shaders/glyph_compact.wgsl`).
+/// Specialized 24 B compact gray-glyph WGSL (`clip.wgsl` + `glyph_compact.wgsl`).
 pub fn glyph_compact() -> &'static str {
-    GLYPH_COMPACT
+    static COMPACT: OnceLock<String> = OnceLock::new();
+    COMPACT.get_or_init(|| [CLIP, "\n", GLYPH_COMPACT].concat()).as_str()
+}
+
+/// Specialized 24 B compact dual-source LCD-glyph WGSL (`enable dual_source_blending;` +
+/// `clip.wgsl` + `glyph_compact_lcd.wgsl`).
+pub fn glyph_compact_lcd() -> &'static str {
+    static COMPACT_LCD: OnceLock<String> = OnceLock::new();
+    COMPACT_LCD
+        .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_COMPACT_LCD].concat())
+        .as_str()
+}
+
+/// Specialized outline-free dual-source LCD atlas glyph WGSL (`enable dual_source_blending;` +
+/// `clip.wgsl` + `glyph_lcd_atlas.wgsl`).
+pub fn glyph_lcd_atlas() -> &'static str {
+    static LCD_ATLAS: OnceLock<String> = OnceLock::new();
+    LCD_ATLAS
+        .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_LCD_ATLAS].concat())
+        .as_str()
 }
 
 /// Build-time digest covering Rune's built-in WGSL shaders so persisted Vulkan pipeline caches
@@ -39,6 +67,8 @@ pub fn vulkan_shader_fingerprint() -> String {
         RECT_OPAQUE,
         RECT_FAST,
         GLYPH_COMPACT,
+        GLYPH_COMPACT_LCD,
+        GLYPH_LCD_ATLAS,
         LAYER_BLUR,
         BACKDROP_BLUR,
         BACKDROP_COMPOSITE,
@@ -54,10 +84,14 @@ pub fn vulkan_shader_fingerprint() -> String {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub const fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() { return false; }
+    if a.len() != b.len() {
+        return false;
+    }
     let mut i = 0;
     while i < a.len() {
-        if a[i] != b[i] { return false; }
+        if a[i] != b[i] {
+            return false;
+        }
         i += 1;
     }
     true

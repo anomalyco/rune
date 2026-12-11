@@ -6,7 +6,9 @@ use rune_present::{PosePlan, PoseSubmit};
 
 use super::types::PoseBindMode;
 use super::{ArmedPoseDraw, PoseArmInput};
-use crate::draw::{RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask};
+use crate::draw::{
+    RunKind, RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask,
+};
 use crate::{BatchBind, Renderer, pass, variant};
 
 impl Renderer {
@@ -251,10 +253,11 @@ impl Renderer {
             return;
         }
         let frame_pipeline = self.draw_pipeline(format, None);
-        let lcd_pipeline = match &self.lcd {
-            variant::Lcd::Built(lcd) => Some(lcd),
-            _ => None,
-        };
+        let lcd_pipeline = self.lcd.uber();
+        let lcd_atlas_pipeline = self.lcd.atlas();
+        #[cfg(feature = "frame-profile")]
+        let lcd_atlas_pipeline =
+            lcd_atlas_pipeline.filter(|_| crate::pinned_forced() != Some(false));
         let is_lcd_pass = lcd_pipeline.is_some_and(|lcd| std::ptr::eq(frame_pipeline, lcd));
         let pinned_enabled = can_use_pinned(
             std::ptr::eq(frame_pipeline, &self.pipeline),
@@ -337,8 +340,23 @@ impl Renderer {
                 is_lcd_pass,
                 force_split,
                 |run, slot| {
+                    let resolve_lcd = |r: &Range<u32>| {
+                        if let Some(atlas_pipe) = lcd_atlas_pipeline
+                            && self
+                                .kinds
+                                .get(r.start as usize..r.end as usize)
+                                .is_some_and(|ks| {
+                                    !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph)
+                                })
+                        {
+                            atlas_pipe
+                        } else {
+                            lcd_pipeline.unwrap_or(frame_pipeline)
+                        }
+                    };
                     let pipeline = match (pinned_slice, slot) {
                         (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
+                        (None, RunPipeline::Lcd) => resolve_lcd(&run),
                         (None, _) => frame_pipeline,
                         (Some(p), RunPipeline::PinnedRect) => p
                             .get(variant::PINNED_SLOT_RECT)
@@ -377,7 +395,7 @@ impl Renderer {
                             .and_then(Option::as_ref)
                             .unwrap_or(&self.pipeline),
                         (Some(_), RunPipeline::General) => &self.pipeline,
-                        (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
+                        (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
                     };
                     if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
                         pass.set_pipeline(pipeline);

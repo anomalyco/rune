@@ -257,21 +257,27 @@ fn splittable_rect_and_glyph_runs_count_only_the_pure_glyph_draw() {
 
 #[test]
 fn lcd_subpixel_glyphs_are_rejected_under_subpixel_lcd_bucket() {
-    // Pure LCD atlas draw.
+    // Pure LCD atlas draw on an LCD pass is eligible for `24 B` compact LCD packing.
     let pure_lcd: Vec<Instance> = (0..10).map(|i| lcd_atlas_glyph(i as f32 * 10.0)).collect();
     let stats = emit_and_record(&pure_lcd, Some(pinned_dx12()), true, true, 0);
-    assert_eq!(stats.eligible_whole_draw_runs, 0);
+    assert_eq!(stats.eligible_whole_draw_runs, 1);
+    assert_eq!(stats.eligible_whole_draw_glyphs, 10);
     assert_eq!(stats.eligible_gray_glyph_instances, 0);
-    assert_eq!(stats.non_eligible_glyph_draws, 1);
-    assert_eq!(stats.non_eligible_glyph_instances, 10);
+    assert_eq!(stats.non_eligible_glyph_draws, 0);
+    assert_eq!(stats.reject_reasons.subpixel_lcd, GlyphPackReasonBucket::default());
+    assert_eq!(stats.gross_glyph_bytes_saved, 10 * GLYPH_PACK_SAVED_BYTES_PER_GLYPH);
+
+    // Pure LCD atlas draw on a non-LCD pass (`lcd_pass == false`) still falls back to wide.
+    let stats_non_lcd = emit_and_record(&pure_lcd, Some(pinned_dx12()), false, true, 0);
+    assert_eq!(stats_non_lcd.eligible_whole_draw_runs, 0);
+    assert_eq!(stats_non_lcd.non_eligible_glyph_draws, 1);
     assert_eq!(
-        stats.reject_reasons.subpixel_lcd,
+        stats_non_lcd.reject_reasons.subpixel_lcd,
         GlyphPackReasonBucket {
             draws: 1,
             glyphs: 10
         },
     );
-    assert_eq!(stats.gross_glyph_bytes_saved, 0);
 
     // Single LCD glyph inside a 20-glyph non-LCD-pass run disqualifies the whole draw.
     let mut mixed_lcd: Vec<Instance> = (0..19)
@@ -363,7 +369,7 @@ fn rotated_scaled_outline_and_clipped_fade_glyphs_hit_exact_reason_buckets() {
         }
     );
 
-    // Soft clip-fade glyph (`fade != [0; 4]`).
+    // Soft clip-fade glyph (`fade != [0; 4]`) is now eligible for `24 B` compact packing.
     let clip = [0.0, 0.0, 200.0, 100.0];
     let faded = [Instance {
         clip,
@@ -371,28 +377,18 @@ fn rotated_scaled_outline_and_clipped_fade_glyphs_hit_exact_reason_buckets() {
         ..gray_glyph(10.0, 8.0, [1.0; 4])
     }];
     let s_fade = emit_and_record(&faded, Some(pinned_dx12()), false, true, 0);
-    assert_eq!(s_fade.eligible_whole_draw_runs, 0);
-    assert_eq!(
-        s_fade.reject_reasons.gradient_clip_fade,
-        GlyphPackReasonBucket {
-            draws: 1,
-            glyphs: 1
-        }
-    );
+    assert_eq!(s_fade.eligible_whole_draw_runs, 1);
+    assert_eq!(s_fade.eligible_whole_draw_glyphs, 1);
+    assert_eq!(s_fade.reject_reasons.gradient_clip_fade, GlyphPackReasonBucket::default());
 
-    // Rounded-clip glyph (`fade[3] != 0`).
+    // Rounded-clip glyph (`fade[3] != 0`) is now eligible for `24 B` compact packing.
     let mut rounded = gray_glyph(10.0, 8.0, [1.0; 4]);
     rounded.clip = clip;
     rounded.round_clip(8.0, ClipCurve::Circular);
     let s_round = emit_and_record(&[rounded], Some(pinned_dx12()), false, true, 0);
-    assert_eq!(s_round.eligible_whole_draw_runs, 0);
-    assert_eq!(
-        s_round.reject_reasons.gradient_clip_fade,
-        GlyphPackReasonBucket {
-            draws: 1,
-            glyphs: 1
-        }
-    );
+    assert_eq!(s_round.eligible_whole_draw_runs, 1);
+    assert_eq!(s_round.eligible_whole_draw_glyphs, 1);
+    assert_eq!(s_round.reject_reasons.gradient_clip_fade, GlyphPackReasonBucket::default());
 
     // Gradient mixed with gray glyph hits both `gradient_clip_fade` and `mixed_with_non_glyph`.
     let grad = Instance {
@@ -583,6 +579,7 @@ fn empty_frame_and_disabled_recorder_have_zero_overhead_and_clean_summary() {
     assert_eq!(logical.instances, 3);
     assert_eq!(logical.glyph_instances, 2);
     assert_eq!(logical.eligible_gray_glyph_instances, 1);
+    assert_eq!(logical.eligible_lcd_glyph_instances, 1);
 
     // Recorder starts cleanly with empty counters and zero-cost toggle.
     let recorder = GlyphPackRecorder::default();

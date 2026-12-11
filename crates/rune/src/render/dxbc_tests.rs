@@ -262,6 +262,57 @@ fn pass_dxbc_is_fresh() {
         assert!(fast_vs == super::RECT_FAST[0], "rect_fast.vs.dxbc: {STALE}");
         assert!(fast_fs == super::RECT_FAST[1], "rect_fast.fs.dxbc: {STALE}");
     }
+
+    if gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+        let start = logged_here().len();
+        super::with_dxbc_enabled(false, || renderer.make_compact_glyph_lcd(&gpu.device));
+        let logged = logged_here();
+        let (lcd_vs, lcd_fs) = (
+            fxc(&stage(&logged[start..], "vs_glyph_compact_lcd"), "vs_glyph_compact_lcd", "vs_5_1"),
+            fxc(&stage(&logged[start..], "fs_glyph_compact_lcd"), "fs_glyph_compact_lcd", "ps_5_1"),
+        );
+        assert!(!lcd_vs.is_empty() && !lcd_fs.is_empty(), "FXC produced empty bytecode for glyph_compact_lcd");
+        if super::GLYPH_COMPACT_LCD[0].is_empty() && super::GLYPH_COMPACT_LCD[1].is_empty() {
+            assert!(!super::GLYPH_COMPACT_LCD_FRESH, "absent glyph_compact_lcd DXBC must not be marked fresh");
+            assert!(
+                super::glyph_compact_lcd(&gpu.device, crate::render::uber_wgsl::glyph_compact_lcd(), |_| ()).is_none(),
+                "absent glyph_compact_lcd DXBC must fall back cleanly",
+            );
+        } else {
+            assert!(super::GLYPH_COMPACT_LCD_FRESH, "glyph_compact_lcd: {STALE}");
+            assert_eq!(wgsl_hash(crate::render::uber_wgsl::glyph_compact_lcd()), super::GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3, "glyph_compact_lcd WGSL: {STALE}");
+            assert_eq!(crate::render::glyph_compact_abi_hash(), super::GLYPH_COMPACT_LCD_DXBC_ABI_FNV64, "glyph_compact_lcd ABI: {STALE}");
+            assert_eq!(blake3::hash(&lcd_vs).to_hex().as_str(), super::GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3, "glyph_compact_lcd.vs.dxbc hash: {STALE}");
+            assert_eq!(blake3::hash(&lcd_fs).to_hex().as_str(), super::GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3, "glyph_compact_lcd.fs.dxbc hash: {STALE}");
+            assert!(lcd_vs == super::GLYPH_COMPACT_LCD[0], "glyph_compact_lcd.vs.dxbc: {STALE}");
+            assert!(lcd_fs == super::GLYPH_COMPACT_LCD[1], "glyph_compact_lcd.fs.dxbc: {STALE}");
+        }
+
+        let start = logged_here().len();
+        super::with_dxbc_enabled(false, || renderer.make_glyph_lcd_atlas(&gpu.device));
+        let logged = logged_here();
+        let (atlas_vs, atlas_fs) = (
+            fxc(&stage(&logged[start..], "vs_glyph_lcd_atlas"), "vs_glyph_lcd_atlas", "vs_5_1"),
+            fxc(&stage(&logged[start..], "fs_glyph_lcd_atlas"), "fs_glyph_lcd_atlas", "ps_5_1"),
+        );
+        assert!(!atlas_vs.is_empty() && !atlas_fs.is_empty(), "FXC produced empty bytecode for glyph_lcd_atlas");
+        if super::GLYPH_LCD_ATLAS[0].is_empty() && super::GLYPH_LCD_ATLAS[1].is_empty() {
+            assert!(!super::GLYPH_LCD_ATLAS_FRESH, "absent glyph_lcd_atlas DXBC must not be marked fresh");
+            assert!(
+                super::glyph_lcd_atlas(&gpu.device, crate::render::uber_wgsl::glyph_lcd_atlas(), |_| ()).is_none(),
+                "absent glyph_lcd_atlas DXBC must fall back cleanly",
+            );
+        } else {
+            assert!(super::GLYPH_LCD_ATLAS_FRESH, "glyph_lcd_atlas: {STALE}");
+            assert_eq!(wgsl_hash(crate::render::uber_wgsl::glyph_lcd_atlas()), super::GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3, "glyph_lcd_atlas WGSL: {STALE}");
+            assert_eq!(crate::render::variant::windfoil_abi_hash(), super::GLYPH_LCD_ATLAS_DXBC_ABI_FNV64, "glyph_lcd_atlas ABI: {STALE}");
+            assert_eq!(blake3::hash(&atlas_vs).to_hex().as_str(), super::GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3, "glyph_lcd_atlas.vs.dxbc hash: {STALE}");
+            assert_eq!(blake3::hash(&atlas_fs).to_hex().as_str(), super::GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3, "glyph_lcd_atlas.fs.dxbc hash: {STALE}");
+            assert!(atlas_vs == super::GLYPH_LCD_ATLAS[0], "glyph_lcd_atlas.vs.dxbc: {STALE}");
+            assert!(atlas_fs == super::GLYPH_LCD_ATLAS[1], "glyph_lcd_atlas.fs.dxbc: {STALE}");
+        }
+
+    }
 }
 
 /// rune-media's video pass (native surfaces): its two stages and the hash of the WGSL they came
@@ -357,6 +408,33 @@ fn renderers_load_the_precompiled_uber_shader() {
             "rect_fast loads",
         );
     }
+    if super::GLYPH_COMPACT_LCD[0].is_empty() && super::GLYPH_COMPACT_LCD[1].is_empty() {
+        assert!(!super::GLYPH_COMPACT_LCD_FRESH, "absent glyph_compact_lcd must not be fresh");
+        assert!(
+            super::glyph_compact_lcd(&gpu.device, crate::render::uber_wgsl::glyph_compact_lcd(), |_| ()).is_none(),
+            "absent compact LCD glyph falls back cleanly",
+        );
+    } else {
+        assert!(super::GLYPH_COMPACT_LCD_FRESH, "present glyph_compact_lcd must be fresh");
+        assert!(
+            super::glyph_compact_lcd(&gpu.device, crate::render::uber_wgsl::glyph_compact_lcd(), |_| ()).is_some(),
+            "compact LCD glyph loads",
+        );
+    }
+    if super::GLYPH_LCD_ATLAS[0].is_empty() && super::GLYPH_LCD_ATLAS[1].is_empty() {
+        assert!(!super::GLYPH_LCD_ATLAS_FRESH, "absent glyph_lcd_atlas must not be fresh");
+        assert!(
+            super::glyph_lcd_atlas(&gpu.device, crate::render::uber_wgsl::glyph_lcd_atlas(), |_| ()).is_none(),
+            "absent LCD atlas glyph falls back cleanly",
+        );
+    } else {
+        assert!(super::GLYPH_LCD_ATLAS_FRESH, "present glyph_lcd_atlas must be fresh");
+        assert!(
+            super::glyph_lcd_atlas(&gpu.device, crate::render::uber_wgsl::glyph_lcd_atlas(), |_| ()).is_some(),
+            "LCD atlas glyph loads",
+
+        );
+    }
     assert!(
         super::with_dxbc_enabled(false, || {
             super::glyph_compact(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ())
@@ -371,7 +449,19 @@ fn renderers_load_the_precompiled_uber_shader() {
     );
     assert!(
         super::with_dxbc_enabled(false, || {
+            super::glyph_compact_lcd(&gpu.device, crate::render::uber_wgsl::glyph_compact_lcd(), |_| ())
+        })
+        .is_none()
+    );
+    assert!(
+        super::with_dxbc_enabled(false, || {
             super::rect_fast(&gpu.device, crate::render::variant::rect_fast_wgsl(), |_| ())
+        })
+        .is_none()
+    );
+    assert!(
+        super::with_dxbc_enabled(false, || {
+            super::glyph_lcd_atlas(&gpu.device, crate::render::uber_wgsl::glyph_lcd_atlas(), |_| ())
         })
         .is_none()
     );

@@ -368,7 +368,7 @@ impl Renderer {
     pub fn draw_pipeline(&self, format: wgpu::TextureFormat, target: Option<usize>) -> &wgpu::RenderPipeline {
         if self.layer_blend(target) == Blend::PlusLighter {
             &self.layers.additive.as_ref().expect("prepared dissolve").0
-        } else if let (variant::Lcd::Built(lcd), true, None) = (&self.lcd, self.lcd_frame && format == self.format, target) {
+        } else if let (Some(lcd), true, None) = (self.lcd.uber(), self.lcd_frame && format == self.format, target) {
             // Subpixel text blends by channel over the window; inside layers it draws grayscale.
             lcd
         } else if format == self.format {
@@ -471,6 +471,7 @@ impl Renderer {
     /// GPU rejects the pipeline for `format`.
     pub fn try_set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<(), ShaderError> {
         if self.format == format { return Ok(()); }
+        let from_extra = self.extra.iter().any(|(f, _)| *f == format);
         let next = match self.extra.iter().position(|(f, _)| *f == format) {
             Some(i) => self.extra.swap_remove(i).1,
             None => {
@@ -512,13 +513,21 @@ impl Renderer {
                 }
             }
         };
+        let old_format = self.format;
+        if !self.promote_compact_glyph_format(device, old_format, format) {
+            if from_extra {
+                self.extra.push((format, next));
+            }
+            return Err(ShaderError {
+                kind: crate::shader_check::ShaderErrorKind::Rejected,
+                message: format!("compact glyph format promotion failed for {format:?} with skipped wide uploads"),
+            });
+        }
         let old_layer_fmt = self.layer_format();
         self.layers.note_explicit_format(self.format);
         self.layers.note_explicit_format(format);
-        let old_format = self.format;
         let old = std::mem::replace(&mut self.pipeline, next);
         self.extra.push((old_format, old));
-        self.promote_compact_glyph_format(device, old_format, format);
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.
         if let Some(pinned) = self.pinned.take() { self.pinned_extra.push((self.format, pinned)); }
         self.format = format;

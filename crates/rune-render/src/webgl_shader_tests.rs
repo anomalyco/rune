@@ -245,7 +245,7 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
         ("minified backdrop_composite".into(), format!("{clip}\n{comp}"), Vec::new()),
         ("minified backdrop_composite_filter".into(), format!("{clip}\n{}", minify(backdrop_blur::FILTER_COMPOSITE_WGSL)), Vec::new()),
         ("minified surface_alpha".into(), salpha, Vec::new()),
-        ("minified glyph_compact".into(), minify(uber_wgsl::GLYPH_COMPACT), Vec::new()),
+        ("minified glyph_compact".into(), format!("{clip}\n{}", minify(uber_wgsl::GLYPH_COMPACT)), Vec::new()),
         ("minified rect_opaque".into(), minify(uber_wgsl::RECT_OPAQUE), Vec::new()),
         ("minified rect_fast".into(), minify(uber_wgsl::RECT_FAST), Vec::new()),
     ];
@@ -293,11 +293,28 @@ fn outline_rgb_subpixel_translates_to_valid_webgl2_glsl_and_naga() {
     check_webgl2_shader("windfoil_subpixel_outline_rgb", &subpixel_live, &[])
         .unwrap_or_else(|err| panic!("{err}"));
 
-    // Also validate the full dual-source subpixel shader (`variant::dual_wgsl`) through Naga.
+    // Also validate all dual-source subpixel shaders through Naga (raw + minified).
+    let clip_min = super::wgsl_minify::minify(uber_wgsl::CLIP);
+    let compact_lcd_min = format!(
+        "enable dual_source_blending;\n{clip_min}\n{}",
+        super::wgsl_minify::minify(uber_wgsl::GLYPH_COMPACT_LCD),
+    );
+    let lcd_atlas_min = format!(
+        "enable dual_source_blending;\n{clip_min}\n{}",
+        super::wgsl_minify::minify(uber_wgsl::GLYPH_LCD_ATLAS),
+    );
     let dual = variant::dual_wgsl().expect("dual_wgsl");
-    let module = wgsl::parse_str(&dual)
-        .unwrap_or_else(|e| panic!("dual_wgsl parse failed:\n{}", e.emit_to_string(&dual)));
-    Validator::new(ValidationFlags::all(), Capabilities::all())
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("dual_wgsl Naga validation failed: {e}"));
+    for (name, src) in [
+        ("dual_wgsl", dual.as_str()),
+        ("glyph_compact_lcd", uber_wgsl::glyph_compact_lcd()),
+        ("glyph_compact_lcd (minified)", compact_lcd_min.as_str()),
+        ("glyph_lcd_atlas", uber_wgsl::glyph_lcd_atlas()),
+        ("glyph_lcd_atlas (minified)", lcd_atlas_min.as_str()),
+    ] {
+        let module = wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name} parse failed:\n{}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} Naga validation failed: {e}"));
+    }
 }

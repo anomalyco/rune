@@ -243,6 +243,7 @@ fn single_run_other_unknown_and_empty_spans_route_correctly() {
         (RunKind::AtlasGlyph, RunPipeline::PinnedGlyph, RunPipeline::PinnedGlyph),
         (RunKind::OutlineGlyph, RunPipeline::PinnedGlyph, RunPipeline::PinnedGlyph),
         (RunKind::LcdGlyph, RunPipeline::Lcd, RunPipeline::PinnedGlyph),
+        (RunKind::LcdOutlineGlyph, RunPipeline::Lcd, RunPipeline::PinnedGlyph),
         (RunKind::Triangle, RunPipeline::General, RunPipeline::General),
         (RunKind::Other, RunPipeline::General, RunPipeline::General),
         (RunKind::Unknown, RunPipeline::Lcd, RunPipeline::General),
@@ -316,7 +317,7 @@ fn prepare_rebatches_when_glyph_lcd_classification_changes() {
     // Toggle outline coverage mode (`border[3]`) to `OUTLINE_MODE_RGB` (`write_span` path).
     instances[4].border[3] = shader_consts::OUTLINE_MODE_RGB as f32;
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
-    assert_eq!(renderer.kinds[4], RunKind::LcdGlyph);
+    assert_eq!(renderer.kinds[4], RunKind::LcdOutlineGlyph);
 
     // Transition outline glyph back to atlas glyph (`radii[3] = 0.0`) and resize rect across
     // `LARGE_IMAGE_MIN_AREA` (`write_span` path).

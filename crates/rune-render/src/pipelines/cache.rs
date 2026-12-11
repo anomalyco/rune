@@ -135,7 +135,8 @@ struct Store {
     uber_pipelines: BoundedList<UberPipelineKey, wgpu::RenderPipeline>,
     fill_pipelines: BoundedList<UberKey, wgpu::RenderPipeline>,
     lcd_shaders: BoundedList<bool, dxbc::Shaders>,
-    lcd_pipelines: BoundedList<LcdPipelineKey, wgpu::RenderPipeline>,
+    lcd_atlas_shaders: BoundedList<bool, dxbc::Shaders>,
+    lcd_pipelines: BoundedList<LcdPipelineKey, CachedLcdPipelines>,
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pinned: BoundedList<(wgpu::TextureFormat, bool), Vec<Option<wgpu::RenderPipeline>>>,
     layer_blur: BoundedList<(wgpu::TextureFormat, bool), layer_blur::Pipeline>,
@@ -156,6 +157,7 @@ struct Store {
     surface_alpha: BoundedList<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
     compact_glyph_base: BoundedList<UberKey, CompactGlyphBase>,
     compact_glyph_pipelines: BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
+    compact_glyph_lcd_pipelines: BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
     element_shader_base: Option<ElementShaderBase>,
     element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, wgpu::RenderPipeline, MAX_SHADER_PIPELINES>,
     element_shader_failed: BoundedLru<ElementShaderPipelineKey, (), MAX_SHADER_PIPELINES>,
@@ -235,7 +237,8 @@ cached_pipelines! {
     uber_pipelines: get_uber_pipeline / put_uber_pipeline (key: UberPipelineKey) -> wgpu::RenderPipeline;
     fill_pipelines: get_fill_pipeline / put_fill_pipeline (key: UberKey) -> wgpu::RenderPipeline;
     lcd_shaders: get_lcd_shader / put_lcd_shader (precompiled: bool) -> dxbc::Shaders;
-    lcd_pipelines: get_lcd_pipeline / put_lcd_pipeline (key: LcdPipelineKey) -> wgpu::RenderPipeline;
+    lcd_atlas_shaders: get_lcd_atlas_shader / put_lcd_atlas_shader (precompiled: bool) -> dxbc::Shaders;
+    lcd_pipelines: get_lcd_pipeline / put_lcd_pipeline (key: LcdPipelineKey) -> CachedLcdPipelines;
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pinned: get_pinned / put_pinned (format: wgpu::TextureFormat, precompiled: bool) -> Vec<Option<wgpu::RenderPipeline>>;
     layer_blur: get_layer_blur / put_layer_blur (format: wgpu::TextureFormat, precompiled: bool) -> layer_blur::Pipeline;
@@ -251,6 +254,7 @@ cached_pipelines! {
     surface_alpha: get_surface_alpha / put_surface_alpha (format: wgpu::TextureFormat, precompiled: bool) -> wgpu::RenderPipeline;
     compact_glyph_base: get_compact_glyph_base / put_compact_glyph_base (uber: UberKey) -> CompactGlyphBase;
     compact_glyph_pipelines: get_compact_glyph_pipeline / put_compact_glyph_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
+    compact_glyph_lcd_pipelines: get_compact_glyph_lcd_pipeline / put_compact_glyph_lcd_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     =>
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> dxbc::TrackedShader;
@@ -439,9 +443,15 @@ impl DevicePipelineCache {
         self.write(|s| {
             for (_, u) in &mut s.ubers.entries { if let Some(sh) = u.shader.take() { dropped_shaders.push(sh); } }
             for (_, sh) in s.lcd_shaders.entries.drain(..) { dropped_shaders.push(sh); }
+            for (_, sh) in s.lcd_atlas_shaders.entries.drain(..) { dropped_shaders.push(sh); }
             for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { dropped_shaders.push(sh); } }
             for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } }
-            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } b.shaders_precompiled = false; }
+            for (_, b) in &mut s.compact_glyph_base.entries {
+                if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); }
+                b.shaders_precompiled = false;
+                if let Some(sh) = b.lcd_shaders.take() { dropped_shaders.push(sh); }
+                b.lcd_shaders_precompiled = false;
+            }
             if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
             if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
             if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped_modules.push(m); }

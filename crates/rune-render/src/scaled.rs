@@ -228,10 +228,18 @@ impl Renderer {
         self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
         self.set_layer_drop_shadows(&scaled.layer_drop_shadows);
         self.set_backdrop_filters(&scaled.backdrop_filters);
-        self.prepare(device, queue, atlas, &scaled.instances, scaled.size);
-        if scaled.grayscale_text {
-            self.lcd_frame = false;
-        }
+        self.prepare_inner_impl(
+            device,
+            queue,
+            atlas,
+            &scaled.instances,
+            scaled.size,
+            false,
+            false,
+            false,
+            false,
+            !scaled.grayscale_text,
+        );
     }
 
     /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view` (registering
@@ -285,17 +293,18 @@ impl Renderer {
                 format,
                 wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
             );
-        self.prepare_with_precision(
+        self.prepare_inner_impl(
             device,
             queue,
             atlas,
             &scaled.instances,
             scaled.size,
             byte_source,
+            false,
+            false,
+            false,
+            !scaled.grayscale_text,
         );
-        if scaled.grayscale_text {
-            self.lcd_frame = false;
-        }
         if self.layer_stats().targets > 0 {
             self.add_format(device, format);
         }
@@ -405,15 +414,18 @@ impl Renderer {
                 target_format,
                 wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
             );
-        self.prepare_with_precision(
+        self.prepare_inner_impl(
             device,
             queue,
             atlas,
             &capture.instances,
             (w, h),
             byte_source,
+            false,
+            false,
+            false,
+            false,
         );
-        self.lcd_frame = false;
         if self.layer_stats().targets > 0 {
             self.add_format(device, target_format);
         }

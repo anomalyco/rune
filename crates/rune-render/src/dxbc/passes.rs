@@ -31,6 +31,10 @@ pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = [
 /// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): `[vs_glyph_compact, fs_glyph_compact]`,
 /// empty slices until `regen_dxbc` generates `glyph_compact.vs.dxbc` / `glyph_compact.fs.dxbc`.
 pub const GLYPH_COMPACT: [&[u8]; 2] = crate::uber_wgsl::GLYPH_COMPACT_DXBC_BYTES;
+/// The 24 B compact dual-source LCD-glyph pass (`shaders/glyph_compact_lcd.wgsl`): `[vs, fs]`.
+pub const GLYPH_COMPACT_LCD: [&[u8]; 2] = crate::uber_wgsl::GLYPH_COMPACT_LCD_DXBC_BYTES;
+/// The outline-free wide dual-source LCD atlas glyph pass (`shaders/glyph_lcd_atlas.wgsl`): `[vs, fs]`.
+pub const GLYPH_LCD_ATLAS: [&[u8]; 2] = crate::uber_wgsl::GLYPH_LCD_ATLAS_DXBC_BYTES;
 /// The write-only flat opaque `Kind::Rect` pass (`shaders/rect_opaque.wgsl`): `[vs, fs]`,
 /// empty slices until `regen_dxbc` generates `rect_opaque.vs.dxbc` / `rect_opaque.fs.dxbc`.
 pub const RECT_OPAQUE: [&[u8]; 2] = crate::uber_wgsl::RECT_OPAQUE_DXBC_BYTES;
@@ -145,6 +149,14 @@ pub fn layer_blur<T>(
 pub const GLYPH_COMPACT_ABI_MATCHES: bool =
     crate::draw::compact_glyph::glyph_compact_abi_hash() == GLYPH_COMPACT_DXBC_ABI_FNV64;
 
+/// Whether the shipped `glyph_compact_lcd` DXBC matches compact-glyph's pipeline ABI.
+pub const GLYPH_COMPACT_LCD_ABI_MATCHES: bool =
+    crate::draw::compact_glyph::glyph_compact_abi_hash() == GLYPH_COMPACT_LCD_DXBC_ABI_FNV64;
+
+/// Whether the shipped `glyph_lcd_atlas` DXBC matches Windfoil's group-0 + `UBER_VERTEX_ATTRS` ABI.
+pub const GLYPH_LCD_ATLAS_ABI_MATCHES: bool =
+    crate::variant::windfoil_abi_hash() == GLYPH_LCD_ATLAS_DXBC_ABI_FNV64;
+
 /// Whether the shipped `rect_opaque` DXBC matches Windfoil's group-0 + `UBER_VERTEX_ATTRS` ABI.
 pub const RECT_OPAQUE_ABI_MATCHES: bool =
     crate::variant::windfoil_abi_hash() == RECT_OPAQUE_DXBC_ABI_FNV64;
@@ -167,6 +179,38 @@ pub const GLYPH_COMPACT_FRESH: bool = {
         && same(crate::uber_wgsl::GLYPH_COMPACT_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_WGSL_BLAKE3)
         && same(crate::uber_wgsl::GLYPH_COMPACT_VS_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3)
         && same(crate::uber_wgsl::GLYPH_COMPACT_FS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3)
+};
+
+/// Compile-time freshness of `glyph_compact_lcd.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
+pub const GLYPH_COMPACT_LCD_FRESH: bool = {
+    use crate::uber_wgsl::same;
+    glyph_compact_ready(
+        GLYPH_COMPACT_LCD[0],
+        GLYPH_COMPACT_LCD[1],
+        GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3,
+        GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3,
+        GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3,
+        GLYPH_COMPACT_LCD_DXBC_ABI_FNV64,
+    ) && GLYPH_COMPACT_LCD_ABI_MATCHES
+        && same(crate::uber_wgsl::GLYPH_COMPACT_LCD_WGSL_BLAKE3, GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3)
+        && same(crate::uber_wgsl::GLYPH_COMPACT_LCD_VS_BLAKE3, GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3)
+        && same(crate::uber_wgsl::GLYPH_COMPACT_LCD_FS_BLAKE3, GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3)
+};
+
+/// Compile-time freshness of `glyph_lcd_atlas.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
+pub const GLYPH_LCD_ATLAS_FRESH: bool = {
+    use crate::uber_wgsl::same;
+    glyph_compact_ready(
+        GLYPH_LCD_ATLAS[0],
+        GLYPH_LCD_ATLAS[1],
+        GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3,
+        GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3,
+        GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3,
+        GLYPH_LCD_ATLAS_DXBC_ABI_FNV64,
+    ) && GLYPH_LCD_ATLAS_ABI_MATCHES
+        && same(crate::uber_wgsl::GLYPH_LCD_ATLAS_WGSL_BLAKE3, GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3)
+        && same(crate::uber_wgsl::GLYPH_LCD_ATLAS_VS_BLAKE3, GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3)
+        && same(crate::uber_wgsl::GLYPH_LCD_ATLAS_FS_BLAKE3, GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3)
 };
 
 /// Compile-time freshness of `rect_opaque.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
@@ -321,6 +365,50 @@ pub fn glyph_compact<T>(
         GLYPH_COMPACT_DXBC_VS_BLAKE3,
         GLYPH_COMPACT_DXBC_FS_BLAKE3,
         GLYPH_COMPACT_DXBC_ABI_FNV64,
+        make_pipeline,
+    )
+}
+
+/// The 24 B compact dual-source LCD-glyph pass (`shaders/glyph_compact_lcd.wgsl`): from
+/// precompiled DXBC when present, matching both stage hashes, `wgsl`, and compact-glyph's ABI.
+pub fn glyph_compact_lcd<T>(
+    device: &wgpu::Device,
+    wgsl: &str,
+    make_pipeline: impl FnOnce(&Shaders) -> T,
+) -> Option<(Shaders, T)> {
+    load_paired_pass(
+        device,
+        GLYPH_COMPACT_LCD,
+        ["vs_glyph_compact_lcd", "fs_glyph_compact_lcd"],
+        "compact LCD glyph",
+        wgsl,
+        crate::draw::compact_glyph::glyph_compact_abi_hash(),
+        GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3,
+        GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3,
+        GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3,
+        GLYPH_COMPACT_LCD_DXBC_ABI_FNV64,
+        make_pipeline,
+    )
+}
+
+/// The outline-free wide dual-source LCD atlas glyph pass (`shaders/glyph_lcd_atlas.wgsl`): from
+/// precompiled DXBC when present, matching both stage hashes, `wgsl`, and Windfoil's uber ABI.
+pub fn glyph_lcd_atlas<T>(
+    device: &wgpu::Device,
+    wgsl: &str,
+    make_pipeline: impl FnOnce(&Shaders) -> T,
+) -> Option<(Shaders, T)> {
+    load_paired_pass(
+        device,
+        GLYPH_LCD_ATLAS,
+        ["vs_glyph_lcd_atlas", "fs_glyph_lcd_atlas"],
+        "LCD atlas glyph",
+        wgsl,
+        crate::variant::windfoil_abi_hash(),
+        GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3,
+        GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3,
+        GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3,
+        GLYPH_LCD_ATLAS_DXBC_ABI_FNV64,
         make_pipeline,
     )
 }

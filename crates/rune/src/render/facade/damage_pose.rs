@@ -238,6 +238,10 @@ impl Renderer {
         #[doc(hidden)]
         core pub fn make_rect_fast(&self, device: &wgpu::Device);
         #[doc(hidden)]
+        core pub fn make_compact_glyph_lcd(&self, device: &wgpu::Device);
+        #[doc(hidden)]
+        core pub fn make_glyph_lcd_atlas(&self, device: &wgpu::Device);
+        #[doc(hidden)]
         core pub fn first_use_ms(&self, device: &wgpu::Device) -> Vec<(&'static str, f64)>;
         core pub(crate) fn pose_epochs(&self) -> (u64, u64);
         core_mut pub(crate) fn disarm_pose(&mut self);

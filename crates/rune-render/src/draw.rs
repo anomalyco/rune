@@ -237,10 +237,10 @@ impl Renderer {
             && !self.layer_has_shader(target)
             && !self.uploads.occlusion.is_empty();
         let frame_pipeline = self.draw_pipeline(format, target);
-        let lcd_pipeline = match &self.lcd {
-            variant::Lcd::Built(lcd) => Some(lcd),
-            _ => None,
-        };
+        let lcd_pipeline = self.lcd.uber();
+        let lcd_atlas_pipeline = self.lcd.atlas();
+        #[cfg(feature = "frame-profile")]
+        let lcd_atlas_pipeline = lcd_atlas_pipeline.filter(|_| pinned_forced() != Some(false));
         let is_lcd_pass = lcd_pipeline.is_some_and(|lcd| std::ptr::eq(frame_pipeline, lcd));
         // Pinned pipelines draw runs of one kind (`variant::PINNED`) in paint order on plain
         // `SourceOver` passes matching `self.format` (window and SDR layers) and window LCD passes
@@ -279,16 +279,18 @@ impl Renderer {
         let shadow_instances = local_glyph_pack.is_some().then(|| self.uploads.shadow_instances()).flatten();
         let eligible_window_pass = pinned_enabled && target.is_none() && self.vertex_entry == "vs";
         let compact_gpu = self.compact_glyphs.active();
-        let compact_active = compact_gpu
-            .filter(|cg| {
-                target.is_none()
-                    && self.vertex_entry == "vs"
-                    && self.layer_blend(target) != Blend::PlusLighter
-                    && !cg.plan.is_empty()
-                    && cg.sync.is_synced()
-            })
-            .and_then(|cg| cg.pipeline_for(format).map(|pipe| (cg, pipe)));
-        let compact_runs = compact_active.map_or(&[][..], |(cg, _)| &cg.plan.runs[..]);
+        let compact_active = compact_gpu.filter(|cg| {
+            target.is_none()
+                && self.vertex_entry == "vs"
+                && self.layer_blend(target) != Blend::PlusLighter
+                && !cg.plan.is_empty()
+                && cg.sync.is_synced()
+                && cg.pipeline_for(format).is_some()
+                && (!cg.plan.has_lcd_runs()
+                    || (is_lcd_pass && cg.lcd_pipeline_for(format).is_some())
+                    || (!is_lcd_pass && cg.lcd_gray_pipeline_for(format).is_some()))
+        });
+        let compact_runs = compact_active.map_or(&[][..], |cg| &cg.plan.runs[..]);
         let wide_skipped_guard: &[std::ops::Range<u32>] = match (compact_active, compact_gpu) {
             (None, Some(cg)) if target.is_none() && !cg.wide_skipped.is_empty() => {
                 debug_assert!(
@@ -361,8 +363,23 @@ impl Renderer {
                             // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
                             // per run cost more than the smaller shader saves.
                             let wide_split = emit_span_draws(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, |run, slot| {
+                            let resolve_lcd = |r: &std::ops::Range<u32>| {
+                                if let Some(atlas_pipe) = lcd_atlas_pipeline
+                                    && self
+                                        .kinds
+                                        .get(r.start as usize..r.end as usize)
+                                        .is_some_and(|ks| {
+                                            !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph)
+                                        })
+                                {
+                                    atlas_pipe
+                                } else {
+                                    lcd_pipeline.unwrap_or(frame_pipeline)
+                                }
+                            };
                             let pipeline = match (pinned_slice, slot) {
                                 (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
+                                (None, RunPipeline::Lcd) => resolve_lcd(&run),
                                 (None, _) => frame_pipeline,
                                 (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
@@ -374,7 +391,7 @@ impl Renderer {
                                 (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(_), RunPipeline::General) => &self.pipeline,
-                                (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
+                                (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
                             };
                             if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
                                 pass.set_pipeline(pipeline);
@@ -403,8 +420,18 @@ impl Renderer {
                             is_split |= wide_split;
                         });
                     }
-                    compact_glyph::DrawSegment::Compact { wide, compact, style_block } => {
-                        let Some((cg, compact_pipe)) = compact_active else { return };
+                    compact_glyph::DrawSegment::Compact { wide, compact, style_block, is_lcd } => {
+                        let Some(cg) = compact_active else { return };
+                        let compact_pipe = if is_lcd {
+                            if is_lcd_pass {
+                                cg.lcd_pipeline_for(format)
+                            } else {
+                                cg.lcd_gray_pipeline_for(format)
+                            }
+                        } else {
+                            cg.pipeline_for(format)
+                        };
+                        let Some(compact_pipe) = compact_pipe else { return };
                         is_split = true;
                         if !bound.is_some_and(|b| std::ptr::eq(b, compact_pipe)) {
                             pass.set_pipeline(compact_pipe);
@@ -432,10 +459,15 @@ impl Renderer {
                             stats.compact_drawn_runs += 1;
                             stats.compact_drawn_glyphs += compact.len() as u64;
                             if let Some(instances) = shadow_instances {
+                                let telemetry_slot = if is_lcd && is_lcd_pass {
+                                    RunPipeline::Lcd
+                                } else {
+                                    RunPipeline::PinnedGlyphAtlas
+                                };
                                 stats.record_emitted_draw(
                                     instances,
                                     wide,
-                                    RunPipeline::PinnedGlyphAtlas,
+                                    telemetry_slot,
                                     eligible_window_pass,
                                     expected_page,
                                 );
