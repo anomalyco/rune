@@ -370,19 +370,19 @@ impl<S: 'static> NodeGraph<S> {
         }
 
         let grid_layer = canvas_live(state.grid_shape())
-            .key(format!("{}:grid", self.key))
+            .key([self.key.as_str(), ":grid"].concat())
             .absolute(0.0, 0.0)
             .size(vw, vh)
             .a11y_hidden();
 
         let edges_layer = canvas_live(state.edges_shape())
-            .key(format!("{}:edges", self.key))
+            .key([self.key.as_str(), ":edges"].concat())
             .absolute(0.0, 0.0)
             .size(vw, vh)
             .a11y_hidden();
 
         let world_layer = el()
-            .key(format!("{}:world", self.key))
+            .key([self.key.as_str(), ":world"].concat())
             .absolute(ox, oy)
             .size(1.0, 1.0)
             .origin(0.0, 0.0)
@@ -391,7 +391,7 @@ impl<S: 'static> NodeGraph<S> {
             .children(world_children);
 
         let overlay_layer = canvas_live(state.overlay_shape())
-            .key(format!("{}:overlay", self.key))
+            .key([self.key.as_str(), ":overlay"].concat())
             .absolute(0.0, 0.0)
             .size(vw, vh)
             .paint_order(200)

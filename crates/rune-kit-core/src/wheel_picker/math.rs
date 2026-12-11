@@ -114,7 +114,7 @@ pub fn edge_enabled_index(
         return None;
     }
     if last {
-        (0..len).rev().find(|&i| !is_disabled(i))
+        (0..len).rfind(|&i| !is_disabled(i))
     } else {
         (0..len).find(|&i| !is_disabled(i))
     }
@@ -185,7 +185,7 @@ fn step_enabled_index_inner(
     }
     // Past the end, fall back inward to the furthest enabled item (which may be `base`).
     if dir > 0 {
-        (0..=max as usize).rev().find(|&i| !is_disabled(i))
+        (0..=max as usize).rfind(|&i| !is_disabled(i))
     } else {
         (0..=max as usize).find(|&i| !is_disabled(i))
     }
@@ -263,8 +263,8 @@ pub(crate) fn compute_row_look(
 
     let (scale, vertical_scale, y_factor) = if tilt {
         let angle = (distance / (span + 1.0)).clamp(-1.0, 1.0) * TILT_MAX_ANGLE;
-        let cos_a = angle.cos().max(0.35);
-        let sin_a = angle.sin();
+        let (sin_a, cos_a) = angle.sin_cos();
+        let cos_a = cos_a.max(0.35);
         let radius = (span + 1.0) / TILT_MAX_ANGLE.sin();
         let s = 1.0 - (1.0 - min_scale) * (1.0 - cos_a);
         (s, cos_a, sin_a * radius)

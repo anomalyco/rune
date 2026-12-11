@@ -6,7 +6,7 @@
 //! read that moved.
 
 #[cfg(debug_assertions)]
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// Committing frames one source may take in a scroll, and the share of the scroll's frames
 /// (one in this many), before it warns. A list loading its next page commits a few times.
@@ -57,11 +57,11 @@ struct Meter {
     sources: Vec<Source>,
     /// Frames of the scroll underway, and how many of them each site committed.
     frames: u32,
-    counts: HashMap<String, u32>,
+    counts: FxHashMap<String, u32>,
     /// Frames in a row that ran the view and asked for an instant scroll.
     instant: u32,
     /// The elements each hover handler committed for, by where it was set, until it warns.
-    hover_rows: HashMap<&'static std::panic::Location<'static>, Vec<String>>,
+    hover_rows: FxHashMap<&'static std::panic::Location<'static>, Vec<String>>,
 }
 
 impl CommitMeter {
@@ -100,7 +100,7 @@ impl CommitMeter {
     /// A view's layout read of `key`, made at `at`, moved, so the view runs again.
     #[cfg(debug_assertions)]
     pub(crate) fn read(&mut self, key: &str, at: Option<&'static std::panic::Location<'static>>) {
-        self.meter.sources.push(Source { site: format!("read {key}"), cause: Cause::Read, subject: Some(key.to_owned()), at });
+        self.meter.sources.push(Source { site: ["read ", key].concat(), cause: Cause::Read, subject: Some(key.to_owned()), at });
     }
 
     /// The frame's commits are done. `scrolling`: a hand, momentum or a glide moves a viewport;
@@ -113,7 +113,7 @@ impl CommitMeter {
         match instant.filter(|_| committed) {
             Some(key) => {
                 m.instant += 1;
-                if m.instant == INSTANT_FRAMES { super::warn_once(format!("instant scroll {key}"), || instant_message(key)); }
+                if m.instant == INSTANT_FRAMES { super::warn_once(["instant scroll ", key].concat(), || instant_message(key)); }
             }
             None => m.instant = 0,
         }
@@ -124,15 +124,24 @@ impl CommitMeter {
         }
         m.frames += 1;
         if !committed { return; }
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: Vec<&str> = Vec::with_capacity(sources.len());
         for s in &sources {
             if seen.contains(&s.site.as_str()) { continue; }
             seen.push(&s.site);
-            let count = m.counts.entry(s.site.clone()).or_default();
-            *count += 1;
-            if *count >= COMMITS && *count * SHARE >= m.frames {
-                let (count, frames) = (*count, m.frames);
-                super::warn_once(format!("scroll commit {}", s.site), || message(s, count, frames));
+            // Probe by `&str` first: only a site's first committing frame clones its name.
+            let count = match m.counts.get_mut(s.site.as_str()) {
+                Some(count) => {
+                    *count += 1;
+                    *count
+                }
+                None => {
+                    m.counts.insert(s.site.clone(), 1);
+                    1
+                }
+            };
+            if count >= COMMITS && count * SHARE >= m.frames {
+                let frames = m.frames;
+                super::warn_once(["scroll commit ", s.site.as_str()].concat(), || message(s, count, frames));
             }
         }
     }
@@ -163,7 +172,7 @@ fn message(s: &Source, count: u32, frames: u32) -> String {
                     (None, key) => format!("the view's layout read of {key:?}{at}"),
                 },
             };
-            (format!("{read} moved and"),
+            (read + " moved and",
              if window.is_some() { "read `Cx::layout_size` or `Cx::layout` (unscrolled) unless the view needs where the \
                  element is in the window, and then only through `window_layout_with` and what it computes" }
              else { "read only what the view needs (`Cx::layout_size`, `Cx::layout_with`), or follow it with \

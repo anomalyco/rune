@@ -27,18 +27,35 @@ pub(crate) struct Memo {
 }
 
 impl Memo {
-    /// This memo for a layout of nodes named `ids`, each where the node of its name was.
+    /// This memo for a layout of nodes named `ids`, each where the node of its name was. The
+    /// placer it goes to only reads ranks and places, so it leaves `ids` empty rather than
+    /// cloning every name ([`layout`] stores the new layout's own names in the memo it keeps).
     fn renamed(&self, ids: &[String]) -> Memo {
         if ids.is_empty() || self.ids.is_empty() {
-            return self.clone();
+            return Memo {
+                rank: self.rank.clone(),
+                along: self.along.clone(),
+                depth: self.depth.clone(),
+                ids: Vec::new(),
+            };
         }
-        let was: HashMap<&str, usize> = self.ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
-        let old: Vec<Option<usize>> = ids.iter().map(|id| was.get(id.as_str()).copied()).collect();
+        let was: HashMap<&str, usize> = self
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        let (mut rank, mut along) = (Vec::with_capacity(ids.len()), Vec::with_capacity(ids.len()));
+        for id in ids {
+            let o = was.get(id.as_str()).copied();
+            rank.push(o.and_then(|o| self.rank.get(o).copied()).unwrap_or(0));
+            along.push(o.and_then(|o| self.along.get(o).copied().flatten()));
+        }
         Memo {
-            rank: old.iter().map(|o| o.and_then(|o| self.rank.get(o).copied()).unwrap_or(0)).collect(),
-            along: old.iter().map(|o| o.and_then(|o| self.along.get(o).copied().flatten())).collect(),
+            rank,
+            along,
             depth: self.depth.clone(),
-            ids: ids.to_vec(),
+            ids: Vec::new(),
         }
     }
 }

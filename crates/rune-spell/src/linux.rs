@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -132,7 +133,7 @@ impl LinuxBackend {
         };
 
         let catalog = self.catalog();
-        let mut next: Vec<LoadedDict> = Vec::new();
+        let mut next: Vec<LoadedDict> = Vec::with_capacity(active.len().min(MAX_LOADED_DICTS));
         let mut newly_created: Vec<Arc<RwLock<spellbook::Dictionary>>> = Vec::new();
         let mut total_bytes: usize = 0;
 
@@ -173,16 +174,18 @@ impl LinuxBackend {
 
         let (result, extra_learned) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let extra = if state.learned.len() > learned.len() { state.learned[learned.len()..].to_vec() } else { Vec::new() };
+            // Words learned while this thread parsed: copied only on the paths that apply them.
+            let extra = |state: &LoadedState| state.learned.get(learned.len()..).map_or_else(Vec::new, <[String]>::to_vec);
             if state.generation == generation {
                 (state.dicts.iter().map(|d| Arc::clone(&d.dict)).collect(), Vec::new())
             } else if current_generation() == generation {
                 let handles: Vec<Arc<RwLock<spellbook::Dictionary>>> = next.iter().map(|d| Arc::clone(&d.dict)).collect();
+                let extra = extra(&state);
                 state.generation = generation;
                 state.dicts = next;
                 (handles, extra)
             } else {
-                (next.into_iter().map(|d| d.dict).collect(), extra)
+                (next.into_iter().map(|d| d.dict).collect(), extra(&state))
             }
         };
 
@@ -306,25 +309,19 @@ pub(crate) fn normalize_tag(raw: &str) -> Option<String> {
             if !(2..=8).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_alphabetic()) {
                 return None;
             }
-            for b in part.bytes() {
-                out.push(b.to_ascii_lowercase() as char);
-            }
+            out.extend(part.bytes().map(|b| char::from(b.to_ascii_lowercase())));
         } else {
             out.push('-');
             if idx == 1 && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
                 // BCP 47 script subtag (e.g. Hans, Hant, Latn).
                 let mut bytes = part.bytes();
                 if let Some(first) = bytes.next() {
-                    out.push(first.to_ascii_uppercase() as char);
+                    out.push(char::from(first.to_ascii_uppercase()));
                 }
-                for b in bytes {
-                    out.push(b.to_ascii_lowercase() as char);
-                }
+                out.extend(bytes.map(|b| char::from(b.to_ascii_lowercase())));
             } else if (idx == 1 || idx == 2) && part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
                 // BCP 47 ISO 3166-1 alpha-2 region subtag (e.g. US, GB, DE).
-                for b in part.bytes() {
-                    out.push(b.to_ascii_uppercase() as char);
-                }
+                out.extend(part.bytes().map(|b| char::from(b.to_ascii_uppercase())));
             } else {
                 out.push_str(part);
             }
@@ -351,22 +348,30 @@ pub(crate) fn search_dirs_from(var: impl Fn(&str) -> Option<OsString>) -> Vec<Pa
     }
 
     let xdg_data_home = var("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| is_xdg_absolute(p));
-    if let Some(data_home) = xdg_data_home {
-        push_unique(data_home.join("hunspell"));
-    } else if let Some(home) = var("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
-        push_unique(home.join(".local").join("share").join("hunspell"));
+    // Each base path is owned already: push onto it instead of `join`ing a fresh copy per part.
+    if let Some(mut data_home) = xdg_data_home {
+        data_home.push("hunspell");
+        push_unique(data_home);
+    } else if let Some(mut home) = var("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        home.extend([".local", "share", "hunspell"]);
+        push_unique(home);
     }
 
     if let Some(data_dirs) = var("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
-        for p in std::env::split_paths(&data_dirs) {
+        for mut p in std::env::split_paths(&data_dirs) {
             if is_xdg_absolute(&p) {
-                push_unique(p.join("hunspell"));
+                p.push("hunspell");
+                push_unique(p);
             }
         }
     }
 
-    for sys in SYSTEM_DIRS {
-        push_unique(PathBuf::from(sys));
+    // Probe each fixed system directory by borrow: one already listed (from `DICPATH`, say)
+    // never allocates a `PathBuf` only to drop it.
+    for sys in SYSTEM_DIRS.iter().map(Path::new) {
+        if !dirs.iter().any(|d| d == sys) {
+            dirs.push(sys.to_path_buf());
+        }
     }
 
     dirs
@@ -407,8 +412,9 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<DictEntry> {
         // Collect per-stem .aff and .dic paths in deterministic stem order.
         let mut pairs: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
         for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            let file_name = entry.file_name();
+            let name = Path::new(&file_name);
+            let Some(ext) = name.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
             let is_aff = ext.eq_ignore_ascii_case("aff");
@@ -416,23 +422,35 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<DictEntry> {
             if !is_aff && !is_dic {
                 continue;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(stem) = name.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let is_file = match entry.file_type() {
-                Ok(ft) if ft.is_file() => true,
-                Ok(ft) if ft.is_symlink() => path.is_file(),
-                Ok(_) => false,
-                Err(_) => path.is_file(),
+            let path = match entry.file_type() {
+                Ok(ft) if ft.is_file() => entry.path(),
+                Ok(ft) if !ft.is_symlink() => continue,
+                Ok(_) | Err(_) => {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    path
+                }
             };
-            if !is_file {
-                continue;
-            }
-            let slot = pairs.entry(stem.to_owned()).or_insert((None, None));
-            if is_aff {
-                slot.0 = Some(path);
-            } else {
-                slot.1 = Some(path);
+            let fill = |slot: &mut (Option<PathBuf>, Option<PathBuf>)| {
+                if is_aff {
+                    slot.0 = Some(path);
+                } else {
+                    slot.1 = Some(path);
+                }
+            };
+            // Probe by borrow first: a pair's second file finds its stem without a new `String`.
+            match pairs.get_mut(stem) {
+                Some(slot) => fill(slot),
+                None => {
+                    let mut slot = (None, None);
+                    fill(&mut slot);
+                    pairs.insert(stem.to_owned(), slot);
+                }
             }
         }
         for (stem, (aff, dic)) in pairs {
@@ -459,11 +477,18 @@ fn is_xdg_absolute(path: &Path) -> bool {
 }
 
 fn read_bounded(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_DICT_FILE_BYTES {
         return None;
     }
-    std::fs::read(path).ok()
+    let cap = if meta.len() > 0 { (meta.len() as usize).saturating_add(1) } else { 0 };
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_DICT_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_DICT_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
 }
 
 fn read_pair(aff: &Path, dic: &Path) -> Option<(Vec<u8>, Vec<u8>)> {

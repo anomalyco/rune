@@ -98,7 +98,7 @@ pub fn next_enabled_after_close(
     if let Some(right) = ((closed + 1)..len).find(|&i| !is_disabled(i)) {
         return Some(right - 1);
     }
-    (0..closed).rev().find(|&i| !is_disabled(i))
+    (0..closed).rfind(|&i| !is_disabled(i))
 }
 
 /// ID-based wrapper over [`next_active_after_close`]: returns the tab ID that should become
@@ -129,7 +129,7 @@ pub fn partition_bounds(
     let (base_lo, base_hi) = if is_pinned { (0, pinned) } else { (pinned, count) };
     let i = index.clamp(base_lo, base_hi.saturating_sub(1));
     let has_barrier = |j: usize| barriers.get(j).copied().unwrap_or(false);
-    let lo = (base_lo..=i).rev().find(|&j| has_barrier(j)).unwrap_or(base_lo);
+    let lo = (base_lo..=i).rfind(|&j| has_barrier(j)).unwrap_or(base_lo);
     let hi = ((i + 1)..base_hi).find(|&j| has_barrier(j)).unwrap_or(base_hi);
     lo..hi
 }
@@ -143,7 +143,8 @@ pub fn normalize_group_ranges(ranges: &mut [Range<usize>], pinned: usize, count:
         let end = r.end.clamp(start, count);
         *r = start..end;
     }
-    ranges.sort_by_key(|r| (r.start, r.end));
+    // Ranges equal under `(start, end)` are identical values, so an unstable sort is exact.
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
     let mut cursor = pinned;
     for r in ranges.iter_mut() {
         let start = r.start.max(cursor);

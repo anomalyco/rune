@@ -424,7 +424,10 @@ impl ActiveEventLoop {
     ///
     /// ## Platform-specific
     ///
-    /// - **Wayland / macOS / iOS / Android / Orbital:** Unsupported.
+    /// - **macOS:** Filters eligible AppKit events delivered to this process (`WhenFocused` checks
+    ///   whether the application has a key window; `Always` forwards eligible AppKit events
+    ///   delivered to this process).
+    /// - **Wayland / iOS / Android / Orbital:** Unsupported.
     ///
     /// [`DeviceEvent`]: crate::event::DeviceEvent
     pub fn listen_device_events(&self, allowed: DeviceEvents) {

@@ -29,7 +29,7 @@ pub(crate) fn ui_rich(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     let items = args.get(0);
     if !ctx.is_array(items) {
         let what = props::with_value(ctx, items, name);
-        return Err(ctx.error(&format!("ui.rich needs a list of segments, got {what}")));
+        return Err(not_a_list_err(ctx, what));
     }
     let a1 = args.get(1);
     let a2 = args.get(2);
@@ -58,9 +58,7 @@ pub(crate) fn read_segments(
     const MAX_SEGMENTS: usize = 100_000;
     let len = ctx.array_len(arr).unwrap_or(0);
     if len > MAX_SEGMENTS {
-        return Err(format!(
-            "ui.rich: too many segments ({len}; max {MAX_SEGMENTS})"
-        ));
+        return Err(too_many_segments_err(len, MAX_SEGMENTS));
     }
     for i in 0..len {
         let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
@@ -89,10 +87,7 @@ pub(crate) fn read_segments(
                 props::push_num(&mut content, n);
                 Ok(())
             }
-            other => Err(format!(
-                "ui.rich: segment {i} must be a string, number or object, got {}",
-                name(other)
-            )),
+            other => Err(segment_type_error(i, "must be a string, number or object", other)),
         })?;
     }
     #[cfg(test)]
@@ -109,6 +104,34 @@ pub(crate) fn read_segments(
         links,
     };
     Ok((content, rich))
+}
+
+/// `ui.rich needs a list of segments, got <type>`, built off the call path.
+#[cold]
+#[inline(never)]
+fn not_a_list_err(ctx: &mut HostCtx<'_>, what: &str) -> Val {
+    ctx.error(&format!("ui.rich needs a list of segments, got {what}"))
+}
+
+/// `ui.rich: too many segments (<len>; max <max>)`, built off the call path.
+#[cold]
+#[inline(never)]
+fn too_many_segments_err(len: usize, max: usize) -> String {
+    format!("ui.rich: too many segments ({len}; max {max})")
+}
+
+/// `ui.rich: segment <i> <rule>, got <type>`, built off the per-segment hot path.
+#[cold]
+#[inline(never)]
+fn segment_type_error(i: usize, rule: &str, got: Value<'_>) -> String {
+    format!("ui.rich: segment {i} {rule}, got {}", name(got))
+}
+
+/// `ui.rich: segment <i> <detail>`, built off the per-segment hot path.
+#[cold]
+#[inline(never)]
+fn segment_err(i: usize, detail: &str) -> String {
+    format!("ui.rich: segment {i} {detail}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,17 +172,15 @@ fn read_segment(
                     text = Some(format_num(n));
                     Ok(())
                 }
-                other => Err(format!(
-                    "ui.rich: segment {i} text must be a string, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "text must be a string", other)),
             },
             "color" => match v {
                 Value::Nil => Ok(()),
                 Value::Str(s) => env.resolve(s).map(|c| color = Some(c)),
-                other => Err(format!(
-                    "ui.rich: segment {i} color must be a color token or ui.hex(...), got {}",
-                    name(other)
+                other => Err(segment_type_error(
+                    i,
+                    "color must be a color token or ui.hex(...)",
+                    other,
                 )),
             },
             "bold" => match v {
@@ -168,16 +189,13 @@ fn read_segment(
                     Ok(())
                 }
                 Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} bold must be a boolean, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "bold must be a boolean", other)),
             },
             "weight" => match v {
                 Value::Nil => Ok(()),
                 other => parse_weight(env.weights, other)
                     .map(|w| weight = Some(w))
-                    .map_err(|e| format!("ui.rich: segment {i} {e}")),
+                    .map_err(|e| segment_err(i, &e)),
             },
             "italic" => match v {
                 Value::Bool(b) => {
@@ -185,10 +203,7 @@ fn read_segment(
                     Ok(())
                 }
                 Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} italic must be a boolean, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "italic must be a boolean", other)),
             },
             "mono" => match v {
                 Value::Bool(b) => {
@@ -196,16 +211,13 @@ fn read_segment(
                     Ok(())
                 }
                 Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} mono must be a boolean, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "mono must be a boolean", other)),
             },
             "size" => match v {
                 Value::Nil => Ok(()),
                 other => positive("size", other)
                     .map(|n| size = Some(n))
-                    .map_err(|e| format!("ui.rich: segment {i} {e}")),
+                    .map_err(|e| segment_err(i, &e)),
             },
             "underline" => match v {
                 Value::Bool(true) => {
@@ -218,10 +230,7 @@ fn read_segment(
                     underline = Some(c);
                     default_underline = false;
                 }),
-                other => Err(format!(
-                    "ui.rich: segment {i} underline must be a boolean or color, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "underline must be a boolean or color", other)),
             },
             "strike" => match v {
                 Value::Bool(true) => {
@@ -230,10 +239,7 @@ fn read_segment(
                 }
                 Value::Bool(false) | Value::Nil => Ok(()),
                 Value::Str(s) => env.resolve(s).map(|c| strike = Some(Some(c))),
-                other => Err(format!(
-                    "ui.rich: segment {i} strike must be a boolean or color, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "strike must be a boolean or color", other)),
             },
             "href" => match v {
                 Value::Nil => Ok(()),
@@ -241,13 +247,8 @@ fn read_segment(
                     href = Some(s.to_owned());
                     Ok(())
                 }
-                Value::Str(_) => Err(format!(
-                    "ui.rich: segment {i} href must be a non-empty string"
-                )),
-                other => Err(format!(
-                    "ui.rich: segment {i} href must be a string, got {}",
-                    name(other)
-                )),
+                Value::Str(_) => Err(segment_err(i, "href must be a non-empty string")),
+                other => Err(segment_type_error(i, "href must be a string", other)),
             },
             unknown => super::unknown_prop(env, Some("rich"), unknown),
         });
@@ -260,7 +261,7 @@ fn read_segment(
         return Err(e);
     }
 
-    let seg_text = text.ok_or_else(|| format!("ui.rich: segment {i} needs a text string"))?;
+    let seg_text = text.ok_or_else(|| segment_err(i, "needs a text string"))?;
     let start = content.len();
     content.push_str(&seg_text);
     let end = content.len();

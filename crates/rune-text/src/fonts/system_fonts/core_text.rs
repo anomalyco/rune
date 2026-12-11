@@ -7,6 +7,7 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -128,7 +129,7 @@ pub(super) fn try_cached_fallback_family_files(chars: &[char], _: Option<&str>) 
 
 /// The files of the installed families `names`, in order, each file once.
 pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::with_capacity(names.len());
     for name in names {
         for path in family_paths(name) {
             if !out.contains(&path) {
@@ -168,7 +169,9 @@ fn system_face_paths(face: SystemFace<'_>) -> Vec<PathBuf> {
     let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    [suffix.clone(), format!("{suffix}Italic")]
+    let italic = format!("{suffix}Italic");
+    // Move the owned `suffix` instead of cloning it.
+    [suffix, italic]
         .into_iter()
         .map(|s| file.with_file_name(sibling_file(stem, &s)))
         .filter(|p| p.exists())
@@ -289,7 +292,11 @@ impl ChineseStore<'_> {
     ) -> Option<Vec<PathBuf>> {
         match self {
             ChineseStore::Global => {
-                if let Some(hit) = CHINESE.lock().unwrap_or_else(|e| e.into_inner()).cached_family(candidates) {
+                let hit = {
+                    let guard = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.cached_family(candidates)
+                };
+                if let Some(hit) = hit {
                     return hit;
                 }
                 let chosen = candidates.iter().map(|name| files_of(name)).find(|files| !files.is_empty());
@@ -308,7 +315,11 @@ impl ChineseStore<'_> {
     ) -> Vec<CascadeFont> {
         match self {
             ChineseStore::Global => {
-                if let Some(hit) = CHINESE.lock().unwrap_or_else(|e| e.into_inner()).cached_cascade(locale) {
+                let hit = {
+                    let guard = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.cached_cascade(locale)
+                };
+                if let Some(hit) = hit {
                     return hit;
                 }
                 let built = build();
@@ -468,39 +479,42 @@ const MAX_PUBLIC_FAMILY_BYTES: usize = 16 * 1024;
 /// Bounded cache mapping a hidden-family font file path to the first public family name in that
 /// file, so later fallback calls for the same hidden family avoid re-reading its descriptors.
 struct PublicFamilyCache {
-    entries: Vec<(String, Option<String>)>,
+    entries: VecDeque<(Box<str>, Option<Box<str>>)>,
     bytes: usize,
 }
 
 impl PublicFamilyCache {
     const fn new() -> Self {
-        Self { entries: Vec::new(), bytes: 0 }
+        Self { entries: VecDeque::new(), bytes: 0 }
     }
 
-    fn entry_bytes(key: &str, value: &Option<String>) -> usize {
-        std::mem::size_of::<(String, Option<String>)>()
-            + key.len()
-            + value.as_deref().map_or(0, str::len)
+    fn entry_bytes(key: &str, value: Option<&str>) -> usize {
+        std::mem::size_of::<(Box<str>, Option<Box<str>>)>() + key.len() + value.map_or(0, str::len)
     }
 
     fn get(&self, key: &str) -> Option<Option<String>> {
-        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        self.entries
+            .iter()
+            .find(|(k, _)| &**k == key)
+            .map(|(_, v)| v.as_deref().map(str::to_owned))
     }
 
     fn insert(&mut self, key: String, value: Option<String>) {
-        if self.entries.iter().any(|(k, _)| k == &key) {
+        if self.entries.iter().any(|(k, _)| &**k == key) {
             return;
         }
-        let cost = Self::entry_bytes(&key, &value);
+        let cost = Self::entry_bytes(&key, value.as_deref());
         if cost > MAX_PUBLIC_FAMILY_BYTES {
             return;
         }
         while self.entries.len() >= MAX_PUBLIC_FAMILY_ENTRIES || self.bytes + cost > MAX_PUBLIC_FAMILY_BYTES {
-            let (old_key, old_val) = self.entries.remove(0);
-            self.bytes -= Self::entry_bytes(&old_key, &old_val);
+            let Some((old_key, old_val)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= Self::entry_bytes(&old_key, old_val.as_deref());
         }
         self.bytes += cost;
-        self.entries.push((key, value));
+        self.entries.push_back((key.into_boxed_str(), value.map(String::into_boxed_str)));
     }
 }
 
@@ -512,11 +526,16 @@ fn public_family(font: &CTFont) -> Option<String> {
     let Some(key) = url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle).map(|p| p.to_string()) else {
         return scan_public_family(&url);
     };
-    if let Some(hit) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    let hit = {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&key)
+    };
+    if let Some(hit) = hit {
         return hit;
     }
     let found = scan_public_family(&url);
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found.clone());
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, found.clone());
     found
 }
 

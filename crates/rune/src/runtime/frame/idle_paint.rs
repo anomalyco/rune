@@ -68,10 +68,11 @@ impl RuntimeCore {
         };
         self.tree.built
             && self.tree.built_matches()
+            && !self.text.atlas.missed_this_frame()
             && self.paint.idle_paint_state_ready()
             && !self.tracing()
             && !raster_check::on()
-            && self.motion.rewind().is_none()
+            && self.motion.rewind_can_record_unchanged(self.viewport)
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
             && !self.motion.loops_active()
@@ -326,6 +327,7 @@ impl RuntimeCore {
                 self.schedule_wakes([after]);
             }
             self.motion.set_anim_sources(0);
+            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
             let mut next_stamp = cur;
             next_stamp.active_shape_hash = self.active_shape_hash(true);
             self.paint.fast.idle_stamp = Some(next_stamp);
@@ -352,6 +354,7 @@ impl RuntimeCore {
             }
             self.paint.record_idle_skip_hits(self.tree.nodes.len());
             self.motion.set_anim_sources(0);
+            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
             #[cfg(test)]
             {
                 self.paint.fast.pixels_build_skips += 1;
@@ -363,6 +366,7 @@ impl RuntimeCore {
         }
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         self.motion.set_anim_sources(0);
+        self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         #[cfg(test)]
         {
             self.paint.fast.idle_build_skips += 1;
@@ -385,6 +389,15 @@ impl RuntimeCore {
         } else {
             None
         };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_skip_counts(&self) -> (u64, u64, u64) {
+        (
+            self.paint.fast.idle_build_skips,
+            self.paint.fast.pixels_build_skips,
+            self.paint.fast.active_shape_splices,
+        )
     }
 }
 

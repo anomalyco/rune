@@ -37,11 +37,28 @@ pub(in crate::video) enum Stage {
     Bare,
     /// A player that can't play yet.
     Loading { created: Instant, muted: bool, volume: f32, output: u64 },
-    /// A player that can. `rate` was last applied to it (0 = paused); `shown` is the item time
-    /// of the frame on the surface; `cursor` tracks whether the native item's current time stands
-    /// on that frame's exact start.
-    Ready { created: Instant, muted: bool, volume: f32, output: u64, rate: f32, settle: Settle, shown: Option<f64>, cursor: FrameCursor },
+    /// A player that can. `rate` was last applied to it (0 = paused); `has_shown` + `shown_at`
+    /// pack the presented frame's item time without `Option<f64>`'s extra 8-byte alignment tag;
+    /// `cursor` tracks whether the native item's current time stands on that frame's exact start.
+    Ready {
+        created: Instant,
+        output: u64,
+        shown_at: f64,
+        settle: Settle,
+        volume: f32,
+        rate: f32,
+        muted: bool,
+        has_shown: bool,
+        cursor: FrameCursor,
+    },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Settle>() <= std::mem::size_of::<Instant>() + 24);
+    assert!(std::mem::size_of::<Stage>() <= 2 * std::mem::size_of::<Instant>() + 56);
+    assert!(std::mem::size_of::<Stage>() <= 88);
+};
 
 /// Whether the native player's current time stands on the presented frame's exact start
 /// (`Aligned`, as after native `stepByCount`) or may lie inside a frame (`OffBoundary`, as after
@@ -70,6 +87,15 @@ impl Stage {
     /// Snapping an off-boundary player back to the presented frame's exact start before stepping.
     pub(in crate::video) fn snapping(self) -> bool {
         matches!(self, Stage::Ready { settle: Settle::Snapping { .. }, .. })
+    }
+
+    /// Item time of the frame currently on the surface, if any.
+    #[inline]
+    pub(in crate::video) const fn shown(self) -> Option<f64> {
+        match self {
+            Self::Ready { has_shown: true, shown_at, .. } => Some(shown_at),
+            _ => None,
+        }
     }
 }
 

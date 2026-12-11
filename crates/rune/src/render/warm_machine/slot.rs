@@ -2,9 +2,36 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use super::*;
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 struct Inner<T> {
     state: State,
     payload: Option<T>,
+    running_hardware_only: bool,
+    build_seq: u64,
+    discard_seq: u64,
+    #[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
+    last_build: Option<(u64, BuildFinish)>,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+type PrepareBox<T> = Box<dyn FnOnce(&T) -> bool + Send>;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitReason {
+    Discarded,
+    HardwareOnly,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+enum StartWarm<T, F> {
+    Joined(Option<u64>),
+    WaitAndRetry {
+        reason: WaitReason,
+        discard_seq: u64,
+        make: F,
+        prepare: Option<PrepareBox<T>>,
+    },
 }
 
 struct Settle<T> {
@@ -64,7 +91,14 @@ impl<H: SlotHandle<T, C>, T: Send + 'static, C: Clock + 'static> Drop for Worker
 impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     pub(crate) const fn new(clock: C) -> Self {
         Self {
-            inner: Mutex::new(Inner { state: State::NotStarted { draining: 0 }, payload: None }),
+            inner: Mutex::new(Inner {
+                state: State::NotStarted { draining: 0 },
+                payload: None,
+                running_hardware_only: false,
+                build_seq: 0,
+                discard_seq: 0,
+                last_build: None,
+            }),
             changed: Condvar::new(),
             clock,
         }
@@ -221,6 +255,10 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
 
     /// Like [`Self::start_warm`], except `prepare` returns whether the built payload is still
     /// healthy to park: returning `false` drops the payload immediately instead of parking it.
+    ///
+    /// When a stricter `hardware_only` build is currently in flight, waits on a tracked background
+    /// worker for it to finish and retries with `make` and `prepare` intact (leaving discarded
+    /// builds untouched so speculative warm-up never revives an explicit `discard()`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn start_warm_checked<H: SlotHandle<T, C>>(
         handle: H,
@@ -228,35 +266,116 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         make: impl FnOnce() -> Option<T> + Send + 'static,
         prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>,
     ) {
-        if let Err(unused_make) = Self::try_start_warm_checked(handle, linger, make, prepare) {
-            drop(unused_make);
+        let make = move || match make() {
+            Some(value) => BuildOutcome::Ready(value),
+            None => BuildOutcome::Failed,
+        };
+        if let StartWarm::WaitAndRetry {
+            reason: WaitReason::HardwareOnly,
+            discard_seq,
+            make,
+            prepare,
+        } = Self::try_start_warm_outcome(handle.clone(), linger, false, None, make, prepare)
+        {
+            let worker_handle = handle.clone();
+            Self::spawn_attached(handle, "rune-gpu-warm", move || {
+                let slot = worker_handle.slot();
+                let mut pending = Some((make, prepare));
+                while let Some((build, prep)) = pending.take() {
+                    {
+                        let mut inner = slot.lock();
+                        while matches!(inner.state, State::Running { discarded: false, .. })
+                            && inner.running_hardware_only
+                            && inner.discard_seq == discard_seq
+                        {
+                            inner = slot.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if inner.state.is_stopped() || inner.discard_seq != discard_seq {
+                            return;
+                        }
+                    }
+                    match Self::try_start_warm_outcome(
+                        worker_handle.clone(),
+                        linger,
+                        false,
+                        Some(discard_seq),
+                        build,
+                        prep,
+                    ) {
+                        StartWarm::Joined(_)
+                        | StartWarm::WaitAndRetry { reason: WaitReason::Discarded, .. } => return,
+                        StartWarm::WaitAndRetry {
+                            reason: WaitReason::HardwareOnly,
+                            make,
+                            prepare,
+                            ..
+                        } => {
+                            pending = Some((make, prepare));
+                        }
+                    }
+                }
+            })
+            .ok();
         }
     }
 
-    /// Starts a warm-up build if the slot is idle, or returns `Err(make)` without consuming
-    /// `make` when an explicitly discarded build is still draining so [`Self::warm_then`] can
-    /// wait for it and launch a fresh build instead of reporting a spurious failure.
-    #[allow(clippy::type_complexity)]
-    fn try_start_warm_checked<H: SlotHandle<T, C>, F: FnOnce() -> Option<T> + Send + 'static>(
+    /// Starts a warm-up build if the slot is idle, joins a compatible in-flight build, or returns
+    /// `StartWarm::WaitAndRetry` without consuming `make` or `prepare` when a discarded build or a
+    /// stricter `hardware_only` build is draining while this caller permits software GPUs.
+    fn try_start_warm_outcome<
+        H: SlotHandle<T, C>,
+        F: FnOnce() -> BuildOutcome<T> + Send + 'static,
+    >(
         handle: H,
         linger: Duration,
+        hardware_only: bool,
+        expected_discard_seq: Option<u64>,
         make: F,
-        prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>,
-    ) -> Result<(), F> {
-        let spawn = {
+        prepare: Option<PrepareBox<T>>,
+    ) -> StartWarm<T, F> {
+        let (spawn, seq) = {
             let slot = handle.slot();
             let now = slot.clock.now();
             let mut inner = slot.lock();
-            if matches!(inner.state, State::Running { discarded: true, .. }) {
-                return Err(make);
+            if expected_discard_seq.is_some_and(|seq| inner.discard_seq != seq) {
+                return StartWarm::Joined(None);
             }
-            step(&mut inner.state, Event::Start { linger, now })
+            if matches!(inner.state, State::Running { discarded: true, .. }) {
+                return StartWarm::WaitAndRetry {
+                    reason: WaitReason::Discarded,
+                    discard_seq: inner.discard_seq,
+                    make,
+                    prepare,
+                };
+            }
+            if matches!(inner.state, State::Running { discarded: false, .. })
+                && inner.running_hardware_only
+                && !hardware_only
+            {
+                return StartWarm::WaitAndRetry {
+                    reason: WaitReason::HardwareOnly,
+                    discard_seq: inner.discard_seq,
+                    make,
+                    prepare,
+                };
+            }
+            let spawn = step(&mut inner.state, Event::Start { linger, now })
                 .into_iter()
-                .any(|e| e == Effect::SpawnWorker)
+                .any(|e| e == Effect::SpawnWorker);
+            if spawn {
+                inner.running_hardware_only = hardware_only;
+                inner.build_seq = inner.build_seq.wrapping_add(1);
+                (true, Some(inner.build_seq))
+            } else if matches!(inner.state, State::Running { .. }) {
+                (false, Some(inner.build_seq))
+            } else {
+                (false, None)
+            }
         };
         if !spawn {
-            return Ok(());
+            return StartWarm::Joined(seq);
         }
+        let my_seq = seq.expect("spawned build has sequence number");
         let thread_handle = handle.clone();
         let spawned = std::thread::Builder::new().name("rune-gpu-warm".into()).spawn(move || {
             let _guard = WorkerGuard::new(thread_handle.clone());
@@ -264,7 +383,11 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             if slot.is_stopped() {
                 return;
             }
-            let mut made = make();
+            let (mut made, finish_kind) = match make() {
+                BuildOutcome::Ready(val) => (Some(val), BuildFinish::Ready),
+                BuildOutcome::NoHardwareAdapter => (None, BuildFinish::NoHardwareAdapter),
+                BuildOutcome::Failed => (None, BuildFinish::Failed),
+            };
             let mut prepare_ok = true;
             if let (Some(warmed), Some(prepare)) = (&made, prepare)
                 && !slot.is_stopped()
@@ -276,6 +399,16 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             }
             let now = slot.clock.now();
             let mut inner = slot.lock();
+            let was_discarded = matches!(inner.state, State::Running { discarded: true, .. });
+            inner.running_hardware_only = false;
+            let recorded = if made.is_some() && !was_discarded {
+                BuildFinish::Ready
+            } else if finish_kind == BuildFinish::NoHardwareAdapter && !was_discarded {
+                BuildFinish::NoHardwareAdapter
+            } else {
+                BuildFinish::Failed
+            };
+            inner.last_build = Some((my_seq, recorded));
             let fx = step(&mut inner.state, Event::BuildFinished { ok: made.is_some(), now });
             let settle = slot.apply_effects(&mut inner, fx, &mut made);
             if !settle.stored {
@@ -295,11 +428,13 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             let slot = handle.slot();
             let now = slot.clock.now();
             let mut inner = slot.lock();
+            inner.running_hardware_only = false;
+            inner.last_build = Some((my_seq, BuildFinish::Failed));
             for _ in step(&mut inner.state, Event::BuildFinished { ok: false, now }) {}
             for _ in step(&mut inner.state, Event::WorkerExited) {}
             slot.changed.notify_all();
         }
-        Ok(())
+        StartWarm::Joined(seq)
     }
 
     /// Runs `start_warm` (if not already running/parked), waits for the device, draws `frame`
@@ -315,24 +450,65 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         frame: impl FnOnce(T) -> Option<T> + Send + 'static,
         done: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<()> {
+        Self::warm_then_checked(
+            handle,
+            linger,
+            false,
+            move || match make() {
+                Some(value) => BuildOutcome::Ready(value),
+                None => BuildOutcome::Failed,
+            },
+            frame,
+            move |_| done(),
+        )
+    }
+
+    /// Requirement-aware variant of [`Self::warm_then`]: when `hardware_only` is true and `make`
+    /// returns [`BuildOutcome::NoHardwareAdapter`], invokes `done(WarmOutcome::NoHardwareAdapter)`
+    /// without poisoning concurrent or subsequent `hardware_only == false` requests on this slot.
+    #[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
+    pub(crate) fn warm_then_checked<H: SlotHandle<T, C>>(
+        handle: H,
+        linger: Duration,
+        hardware_only: bool,
+        make: impl FnOnce() -> BuildOutcome<T> + Send + 'static,
+        frame: impl FnOnce(T) -> Option<T> + Send + 'static,
+        done: impl FnOnce(WarmOutcome) + Send + 'static,
+    ) -> std::io::Result<()> {
         let worker_handle = handle.clone();
         Self::spawn_attached(handle, "rune-gpu-window", move || {
             let slot = worker_handle.slot();
             let mut make = Some(make);
+            let mut joined_seq = None;
             let mut inner = loop {
-                if let Some(build) = make.take()
-                    && let Err(build) =
-                        Self::try_start_warm_checked(worker_handle.clone(), linger, build, None)
-                {
-                    make = Some(build);
-                    let mut inner = slot.lock();
-                    while matches!(inner.state, State::Running { discarded: true, .. }) {
-                        inner = slot.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
+                if let Some(build) = make.take() {
+                    match Self::try_start_warm_outcome(
+                        worker_handle.clone(),
+                        linger,
+                        hardware_only,
+                        None,
+                        build,
+                        None,
+                    ) {
+                        StartWarm::WaitAndRetry { make: build, .. } => {
+                            make = Some(build);
+                            let mut inner = slot.lock();
+                            while matches!(inner.state, State::Running { discarded: true, .. })
+                                || (matches!(inner.state, State::Running { discarded: false, .. })
+                                    && inner.running_hardware_only
+                                    && !hardware_only)
+                            {
+                                inner = slot.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if inner.state.is_stopped() {
+                                return;
+                            }
+                            continue;
+                        }
+                        StartWarm::Joined(seq) => {
+                            joined_seq = seq;
+                        }
                     }
-                    if inner.state.is_stopped() {
-                        return;
-                    }
-                    continue;
                 }
                 let mut inner = slot.lock();
                 while matches!(inner.state, State::Running { .. }) {
@@ -343,6 +519,9 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             if inner.state.is_stopped() {
                 return;
             }
+            let no_hw = hardware_only
+                && joined_seq.is_some()
+                && inner.last_build == joined_seq.map(|s| (s, BuildFinish::NoHardwareAdapter));
             let keep = match inner.state {
                 State::Parked { until, .. } => {
                     let now = slot.clock.now();
@@ -366,10 +545,10 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                 if !settle.notify_done {
                     return;
                 }
-                done();
+                done(if settle.stored { WarmOutcome::Ready } else { WarmOutcome::Failed });
                 slot.wait_for_surface(slot.lock());
             } else if !slot.is_stopped() {
-                done();
+                done(if no_hw { WarmOutcome::NoHardwareAdapter } else { WarmOutcome::Failed });
             }
         })?;
         Ok(())
@@ -437,6 +616,8 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     /// completion without waiting.
     pub(crate) fn discard(&self) {
         let mut inner = self.lock();
+        inner.discard_seq = inner.discard_seq.wrapping_add(1);
+        inner.last_build = None;
         let fx = step(&mut inner.state, Event::Discard);
         let settle = self.apply_effects(&mut inner, fx, &mut None);
         drop(inner);
@@ -448,6 +629,8 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     /// to skip follow-up shader/frame/done work while the event loop tears down.
     pub(crate) fn cancel(&self) {
         let mut inner = self.lock();
+        inner.running_hardware_only = false;
+        inner.last_build = None;
         let fx = step(&mut inner.state, Event::Cancel);
         let settle = self.apply_effects(&mut inner, fx, &mut None);
         drop(inner);
@@ -460,6 +643,8 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     pub(crate) fn shutdown(&self, timeout: Duration) -> ShutdownOutcome {
         let deadline = self.clock.now() + timeout;
         let mut inner = self.lock();
+        inner.running_hardware_only = false;
+        inner.last_build = None;
         let fx = step(&mut inner.state, Event::Shutdown { deadline });
         let settle = self.apply_effects(&mut inner, fx, &mut None);
         if let Some(dropped) = settle.dropped {
@@ -496,6 +681,8 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     /// Re-opens a cleanly drained slot for a subsequent event loop run in the same process.
     pub(crate) fn reopen(&self) {
         let mut inner = self.lock();
-        let _ = step(&mut inner.state, Event::Reopen);
+        inner.running_hardware_only = false;
+        inner.last_build = None;
+        for _ in step(&mut inner.state, Event::Reopen) {}
     }
 }

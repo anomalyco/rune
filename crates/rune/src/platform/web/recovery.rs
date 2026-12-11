@@ -80,6 +80,7 @@ impl Browser {
         }
         side.gpu.device.destroy();
         drop(side);
+        r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
         r.in_canvas.release_gpu();
         let rt = r.app.rt_mut();
@@ -348,13 +349,7 @@ impl Browser {
                             let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else {
                                 unreachable!("checked above")
                             };
-                            r.draw = Draw::HandingOver {
-                                cpu,
-                                side,
-                                seq: crate::machine::Seq::default(),
-                                state: web_math::handover_machine::HandoverState::default(),
-                                barrier: Some(barrier),
-                            };
+                            r.draw = Draw::handing_over(cpu, side, Some(barrier));
                             if restored { crate::marks::mark("web.gpu.restored"); }
                             crate::marks::mark("web.gpu.ready");
                         }
@@ -410,12 +405,12 @@ impl Browser {
             if let Some(r) = &mut *self.running.borrow_mut() {
                 r.last_presented = None;
                 if r.draw.release_gpu_on_exhausted_fatal() {
+                    r.note_retained_present_device_lost();
                     r.app.release_compositor_gpu();
                     r.in_canvas.release_gpu();
                 }
             }
-            let message = format!("The GPU device was lost ({reason}). Reload the page to draw again.");
-            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::DeviceLost, reason, &message);
+            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::DeviceLost, reason, &device_lost_message(reason));
             return true;
         }
         let fell_back_to_cpu = match self.fall_back_to_cpu_canvas(
@@ -432,8 +427,7 @@ impl Browser {
             }
         };
         if !fell_back_to_cpu {
-            let message = format!("The GPU device was lost ({reason}). Reload the page to draw again.");
-            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::DeviceLost, reason, &message);
+            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::DeviceLost, reason, &device_lost_message(reason));
             return true;
         }
         web_sys::console::warn_1(&format!("rune: WebGPU recovery exhausted ({reason}); the page draws on the CPU").into());
@@ -441,4 +435,12 @@ impl Browser {
         let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, reason);
         false
     }
+}
+
+/// The fatal device-loss page message, outlined so both exhausted-recovery exits share one cold
+/// formatter instead of inlining two copies into `finish_webgpu_exhausted`.
+#[cold]
+#[inline(never)]
+fn device_lost_message(reason: &str) -> String {
+    format!("The GPU device was lost ({reason}). Reload the page to draw again.")
 }

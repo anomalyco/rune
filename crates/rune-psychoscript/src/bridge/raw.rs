@@ -78,6 +78,36 @@ impl ObjEntries {
     }
 }
 
+/// Key of one own property captured by [`UiPropEntries`]: either a pre-decoded built-in
+/// [`Atom`](crate::ui::atoms::Atom) (zero name copy) or a byte slice in `UiPropEntries::names`.
+#[derive(Clone, Copy)]
+pub(crate) enum UiPropKey {
+    Atom(crate::ui::atoms::Atom),
+    Name(usize, usize),
+}
+
+/// Own property snapshot specialized for `@rune/ui` prop decoding: standard prop names resolve to
+/// [`Atom`](crate::ui::atoms::Atom) during the VM walk without copying into `names`, while unknown
+/// or custom host prop names buffer in `names` for exact string parity.
+pub(crate) struct UiPropEntries {
+    pub(crate) names: String,
+    pub(crate) entries: Vec<(UiPropKey, Val)>,
+}
+
+impl UiPropEntries {
+    pub(crate) fn new() -> Self {
+        UiPropEntries {
+            names: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.names.clear();
+        self.entries.clear();
+    }
+}
+
 const INLINE_VALS: usize = 16;
 
 struct ValBuf<'a> {
@@ -170,6 +200,9 @@ impl<'a, 'b> RawCtx<'a, 'b> {
         if let Some(n) = v.as_f64() {
             return Val::Num(n);
         }
+        if let Some(tok) = v.as_token() {
+            return Val::from_raw_token(tok);
+        }
         let kind = match self.inner.type_of(v) {
             "string" => SlotKind::Str,
             "function" => SlotKind::Function,
@@ -201,6 +234,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
             Val::Null => psychoscript::Val::null(),
             Val::Bool(b) => psychoscript::Val::bool(b),
             Val::Num(n) => psychoscript::Val::num(n),
+            Val::Token(bits) => psychoscript::Val::token(bits.raw()),
             Val::Slot(fgen, idx, _) => {
                 debug_assert_eq!(
                     fgen, self.frame_gen,
@@ -228,7 +262,8 @@ pub(crate) trait RawHost {
     fn format_val(&mut self, v: Val) -> String;
     fn parse_json(&mut self, text: &str) -> Result<Val, Val>;
     fn new_str(&mut self, s: &str) -> Val;
-    fn new_object(&mut self) -> Val;
+    fn new_object(&mut self, capacity: usize) -> Val;
+    fn new_array_with_capacity(&mut self, capacity: usize) -> Val;
     fn new_array_from(&mut self, items: &[Val]) -> Val;
     fn new_bytes(&mut self, bytes: &[u8]) -> Val;
     fn error(&mut self, msg: &str) -> Val;
@@ -236,6 +271,7 @@ pub(crate) trait RawHost {
     fn obj_get(&mut self, o: Val, name: &str) -> Option<Val>;
     fn obj_set(&mut self, o: Val, name: &str, v: Val);
     fn fill_obj_entries(&mut self, o: Val, out: &mut ObjEntries);
+    fn fill_ui_prop_entries(&mut self, o: Val, out: &mut UiPropEntries);
     fn obj_is_frozen(&self, o: Val) -> bool;
     fn obj_freeze(&mut self, o: Val) -> bool;
     fn obj_id(&self, o: Val) -> Option<u64>;
@@ -326,12 +362,20 @@ impl RawHost for RawCtx<'_, '_> {
         self.intern_with_kind(v, SlotKind::Str)
     }
 
-    fn new_object(&mut self) -> Val {
-        let v = self.inner.object();
+    fn new_object(&mut self, capacity: usize) -> Val {
+        let v = self.inner.object_with_capacity(capacity);
         self.intern_with_kind(v, SlotKind::Object)
     }
 
+    fn new_array_with_capacity(&mut self, capacity: usize) -> Val {
+        let v = self.inner.array_with_capacity(capacity);
+        self.intern_with_kind(v, SlotKind::Array)
+    }
+
     fn new_array_from(&mut self, items: &[Val]) -> Val {
+        if items.is_empty() {
+            return self.new_array_with_capacity(0);
+        }
         let mut stack = [psychoscript::Val::undefined(); INLINE_VALS];
         let v = if items.len() <= stack.len() {
             for (dst, &src) in stack[..items.len()].iter_mut().zip(items) {
@@ -339,9 +383,15 @@ impl RawHost for RawCtx<'_, '_> {
             }
             self.inner.array(&stack[..items.len()])
         } else {
-            let vals: Vec<psychoscript::Val<'_>> =
-                items.iter().map(|&v| self.to_inner(v)).collect();
-            self.inner.array(&vals)
+            let arr = self.inner.array_with_capacity(items.len());
+            for &item in items {
+                let iv = self.to_inner(item);
+                match self.inner.array_push(arr, iv) {
+                    Ok(ok) => debug_assert!(ok),
+                    Err(_) => break,
+                }
+            }
+            arr
         };
         self.intern_with_kind(v, SlotKind::Array)
     }
@@ -405,6 +455,41 @@ impl RawHost for RawCtx<'_, '_> {
         }
     }
 
+    fn fill_ui_prop_entries(&mut self, o: Val, out: &mut UiPropEntries) {
+        out.clear();
+        let io = self.to_inner(o);
+        let mut raw_inline = [(UiPropKey::Name(0, 0), psychoscript::Val::undefined()); INLINE_VALS];
+        let mut raw_len = 0usize;
+        let mut raw_overflow: Vec<(UiPropKey, psychoscript::Val<'_>)> = Vec::new();
+        self.inner
+            .for_each_own(io, |name, val| {
+                let key = match crate::ui::atoms::atom(name) {
+                    Some(atom) => UiPropKey::Atom(atom),
+                    None => {
+                        let start = out.names.len();
+                        out.names.push_str(name);
+                        let end = out.names.len();
+                        UiPropKey::Name(start, end)
+                    }
+                };
+                if raw_len < INLINE_VALS {
+                    raw_inline[raw_len] = (key, val);
+                } else {
+                    raw_overflow.push((key, val));
+                }
+                raw_len += 1;
+                Ok(())
+            })
+            .ok();
+        out.entries.reserve(raw_len);
+        for &(key, iv) in &raw_inline[..raw_len.min(INLINE_VALS)] {
+            out.entries.push((key, self.intern(iv)));
+        }
+        for (key, iv) in raw_overflow {
+            out.entries.push((key, self.intern(iv)));
+        }
+    }
+
     fn obj_is_frozen(&self, o: Val) -> bool {
         self.inner.is_frozen(self.to_inner(o))
     }
@@ -419,6 +504,9 @@ impl RawHost for RawCtx<'_, '_> {
 
     fn array_len(&mut self, a: Val) -> Option<usize> {
         let ia = self.to_inner(a);
+        if let Some(len) = self.inner.array_len(ia) {
+            return Some(len);
+        }
         let len = self.inner.get(ia, "length").ok()?.as_f64()?;
         (len.is_finite() && len >= 0.0 && len <= u32::MAX as f64).then_some(len as usize)
     }

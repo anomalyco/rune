@@ -4,7 +4,7 @@
 //! Kept free of D-Bus handles so layout, nesting depth bounds, disabled-submenu propagation, and
 //! shortcut formatting compile and run under unit tests on every platform.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{MAX_SUBMENU_DEPTH, ResolvedTrayItem, TrayItem};
 use crate::{PhysicalKeyCode, Shortcut};
@@ -116,7 +116,15 @@ fn dbusmenu_keysym(shortcut: &Shortcut) -> String {
         key if (F1..=F24).contains(&key) => {
             return format!("F{}", (key as u32) - (F1 as u32) + 1);
         }
-        _ => return shortcut.menu_keycaps().pop().unwrap_or_default().to_lowercase(),
+        _ => {
+            // Lower an ASCII keycap in place; only a non-ASCII one needs `str::to_lowercase`'s copy.
+            let mut cap = shortcut.menu_keycaps().pop().unwrap_or_default();
+            if !cap.is_ascii() {
+                return cap.to_lowercase();
+            }
+            cap.make_ascii_lowercase();
+            return cap;
+        }
     };
     static_name.to_owned()
 }
@@ -173,7 +181,7 @@ struct DbusMenuEntry {
 /// existing id's separator/action/submenu type across `LayoutUpdated`).
 pub(super) struct DbusMenu {
     entries: Vec<DbusMenuEntry>,
-    index_by_id: HashMap<i32, usize>,
+    index_by_id: FxHashMap<i32, usize>,
     root_children: Vec<i32>,
     next_id: i32,
     revision: u32,
@@ -183,7 +191,7 @@ impl DbusMenu {
     pub(super) fn new(items: Vec<TrayItem>) -> Self {
         let mut menu = Self {
             entries: Vec::new(),
-            index_by_id: HashMap::new(),
+            index_by_id: FxHashMap::default(),
             root_children: Vec::new(),
             next_id: 1,
             revision: 1,
@@ -291,11 +299,19 @@ impl DbusMenu {
     }
 
     fn assign(&mut self, items: &[TrayItem]) -> bool {
-        let mut previous: HashMap<DbusMenuKey, i32> =
-            self.entries.iter().map(|entry| (entry.key.clone(), entry.id)).collect();
-        let mut reserved: HashSet<i32> = previous.values().copied().collect();
+        // Keys and ids are app-defined menu items and ids this menu assigned (trusted internal
+        // keys), so the maps hash with Fx and are presized; none is iterated, so order is moot.
+        let old = self.entries.len();
+        let mut previous: FxHashMap<DbusMenuKey, i32> =
+            FxHashMap::with_capacity_and_hasher(old, Default::default());
+        let mut reserved: FxHashSet<i32> =
+            FxHashSet::with_capacity_and_hasher(old, Default::default());
+        for entry in &self.entries {
+            previous.insert(entry.key.clone(), entry.id);
+            reserved.insert(entry.id);
+        }
         let mut entries = Vec::with_capacity(items.len());
-        let mut index_by_id = HashMap::with_capacity(items.len());
+        let mut index_by_id = FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
         let root_children = self.assign_level(
             DBUSMENU_ROOT,
             items,
@@ -322,14 +338,14 @@ impl DbusMenu {
         items: &[TrayItem],
         depth: usize,
         ancestors_enabled: bool,
-        previous: &mut HashMap<DbusMenuKey, i32>,
-        reserved: &mut HashSet<i32>,
+        previous: &mut FxHashMap<DbusMenuKey, i32>,
+        reserved: &mut FxHashSet<i32>,
         entries: &mut Vec<DbusMenuEntry>,
-        index_by_id: &mut HashMap<i32, usize>,
+        index_by_id: &mut FxHashMap<i32, usize>,
     ) -> Vec<i32> {
-        let mut action_counts: HashMap<&str, usize> = HashMap::new();
-        let mut check_counts: HashMap<&str, usize> = HashMap::new();
-        let mut submenu_counts: HashMap<&str, usize> = HashMap::new();
+        let mut action_counts: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut check_counts: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut submenu_counts: FxHashMap<&str, usize> = FxHashMap::default();
         let mut separators = 0usize;
         let mut sibling_ids = Vec::with_capacity(items.len());
 
@@ -404,7 +420,7 @@ impl DbusMenu {
         sibling_ids
     }
 
-    fn alloc_id(&mut self, reserved: &mut HashSet<i32>) -> i32 {
+    fn alloc_id(&mut self, reserved: &mut FxHashSet<i32>) -> i32 {
         loop {
             let id = self.next_id;
             self.next_id = if id == i32::MAX { 1 } else { id + 1 };

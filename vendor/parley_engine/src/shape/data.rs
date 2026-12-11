@@ -51,6 +51,9 @@ impl ShapedClusterFlags {
     /// [`Whitespace`] class of the cluster's first character (3 bits).
     const WHITESPACE_SHIFT: u16 = 12;
     const WHITESPACE_MASK: u16 = 0b111 << Self::WHITESPACE_SHIFT;
+    /// Bit 8 (high bit) of the cluster's character length (`0..=511` when combined with the low 8
+    /// bits packed in [`ShapedCluster::char_start_and_len`]).
+    const CHAR_LEN_HIGH: u16 = 1 << 15;
 
     #[inline(always)]
     pub(crate) const fn new(glyph_len: u8) -> Self {
@@ -130,6 +133,17 @@ impl ShapedClusterFlags {
     const fn is_safe_to_break_before(self) -> bool {
         self.0 & Self::SAFE_TO_BREAK_BEFORE != 0
     }
+
+    #[inline(always)]
+    pub(crate) const fn with_char_len_high(mut self, set: bool) -> Self {
+        self.0 = self.0 & !Self::CHAR_LEN_HIGH | if set { Self::CHAR_LEN_HIGH } else { 0 };
+        self
+    }
+
+    #[inline(always)]
+    const fn char_len_high(self) -> bool {
+        self.0 & Self::CHAR_LEN_HIGH != 0
+    }
 }
 
 /// A span of characters and the glyphs they shaped into.
@@ -147,12 +161,10 @@ impl ShapedClusterFlags {
 /// [harfbuzz]: https://harfbuzz.github.io/working-with-harfbuzz-clusters.html
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ShapedCluster {
-    /// The characters of this cluster, as a range into
-    /// [`ShapedText::characters`](crate::ShapedText::characters).
-    //
-    // TODO: this currently stores the full range, but perhaps we could store only the start index.
-    // See <https://github.com/linebender/parley/pull/715#discussion_r3693794119>.
-    pub(crate) chars_range: (u32, u32),
+    /// Packed character range: low 24 bits hold `char_start` (up to `16_777_215`) and high 8 bits
+    /// hold the low 8 bits of `char_len`; bit 15 of [`Self::flags`] holds bit 8 of `char_len`
+    /// (`0..=511` characters per cluster).
+    pub(crate) char_start_and_len: u32,
 
     /// Style index for this cluster.
     pub style_index: u16,
@@ -171,14 +183,70 @@ pub struct ShapedCluster {
     pub advance: f32,
 }
 
+const _: () = assert!(
+    size_of::<ShapedCluster>() == 16,
+    "ShapedCluster must stay packed at 16 bytes"
+);
+
 impl ShapedCluster {
+    const CHAR_LEN_LOW_SHIFT: u32 = 24;
+    /// Maximum representable cluster character boundary (`(1 << 24) - 1`, 16,777,215).
+    pub(crate) const CHAR_START_MASK: u32 = (1 << Self::CHAR_LEN_LOW_SHIFT) - 1;
+    const CHAR_LEN_LOW_MASK: u32 = 0xFF;
+    const CHAR_LEN_HIGH_BIT: u32 = 0x100;
+    const MAX_CHAR_LEN_U32: u32 = 0x1FF;
+    /// Maximum representable character count per cluster (`0..=511`).
+    pub(crate) const MAX_CHAR_LEN: usize = 0x1FF;
+
+    /// Constructs a packed [`ShapedCluster`].
+    ///
+    /// Represents character ranges up to `16_777_215` (`Self::CHAR_START_MASK`) in a single
+    /// shaped paragraph. Any range crossing or starting past `CHAR_START_MASK` saturates
+    /// monotonically with `chars_range().end <= CHAR_START_MASK` instead of wrapping 24-bit
+    /// offsets back to 0 or moving backward.
+    #[inline(always)]
+    pub(crate) const fn new(
+        char_start: u32,
+        char_len: u32,
+        style_index: u16,
+        glyph_offset: u32,
+        flags: ShapedClusterFlags,
+        advance: f32,
+    ) -> Self {
+        let (packed_start, packed_len) = if char_start <= Self::CHAR_START_MASK {
+            let remaining = Self::CHAR_START_MASK - char_start;
+            let max_len = if remaining < Self::MAX_CHAR_LEN_U32 {
+                remaining
+            } else {
+                Self::MAX_CHAR_LEN_U32
+            };
+            let clamped_len = if char_len <= max_len {
+                char_len
+            } else {
+                max_len
+            };
+            (char_start, clamped_len)
+        } else {
+            (Self::CHAR_START_MASK, 0)
+        };
+        Self {
+            char_start_and_len: packed_start
+                | ((packed_len & Self::CHAR_LEN_LOW_MASK) << Self::CHAR_LEN_LOW_SHIFT),
+            style_index,
+            glyph_offset,
+            flags: flags.with_char_len_high((packed_len & Self::CHAR_LEN_HIGH_BIT) != 0),
+            advance,
+        }
+    }
+
     /// The characters of this cluster, as a range into [`ShapedText::characters`](crate::ShapedText::characters).
     ///
     /// This is also the range of character positions in the source text (in the Unicode scalar
     /// value sense).
     #[inline(always)]
     pub fn chars_range(&self) -> Range<u32> {
-        self.chars_range.0..self.chars_range.1
+        let start = self.char_start_and_len & Self::CHAR_START_MASK;
+        start..start + self.char_len()
     }
 
     /// The number of glyphs of this cluster.
@@ -236,16 +304,24 @@ impl ShapedCluster {
     /// The number of characters in this cluster.
     #[inline(always)]
     pub fn char_len(self) -> u32 {
-        self.chars_range.1 - self.chars_range.0
+        (self.char_start_and_len >> Self::CHAR_LEN_LOW_SHIFT)
+            | if self.flags.char_len_high() {
+                Self::CHAR_LEN_HIGH_BIT
+            } else {
+                0
+            }
     }
 
     /// The number of graphemes this cluster overlaps.
     pub(crate) fn graphemes_overlapped(&self, characters: &[Character]) -> u32 {
-        let start = self.chars_range().start as usize + 1;
-        let end = self.chars_range().end as usize;
+        let range = self.chars_range();
+        let start = range.start as usize + 1;
+        let end = range.end as usize;
         let mut graphemes = 1;
-        for character in &characters[start..end] {
-            graphemes += u32::from(character.grapheme_start);
+        if start < end {
+            for character in &characters[start..end] {
+                graphemes += u32::from(character.grapheme_start);
+            }
         }
         graphemes
     }
@@ -389,5 +465,134 @@ mod tests {
                 assert!(flags.is_grapheme_start());
             }
         }
+    }
+
+    #[test]
+    fn packed_shaped_cluster_size_and_round_trip() {
+        assert_eq!(
+            size_of::<ShapedCluster>(),
+            16,
+            "ShapedCluster must be 16 bytes"
+        );
+        let whitespaces = [
+            Whitespace::None,
+            Whitespace::Space,
+            Whitespace::NoBreakSpace,
+            Whitespace::IdeographicSpace,
+            Whitespace::OtherSpaceSeparator,
+            Whitespace::Tab,
+            Whitespace::Newline,
+            Whitespace::ControlWhitespace,
+        ];
+        for start in [0_u32, 1, 42, 65_535, ShapedCluster::CHAR_START_MASK - 511] {
+            for len in [0_u32, 1, 2, 127, 255, 256, 257, 510, 511] {
+                for (i, &whitespace) in whitespaces.iter().enumerate() {
+                    let soft_wrap = i % 2 == 1;
+                    let inline_glyph = i % 3 == 0;
+                    let glyph_len = if inline_glyph { 1 } else { 3 };
+                    let flags = ShapedClusterFlags::new(glyph_len)
+                        .with_inline_glyph(inline_glyph)
+                        .with_grapheme_start(true)
+                        .with_safe_to_break_before(soft_wrap)
+                        .with_first_char(soft_wrap, whitespace);
+                    let cluster = ShapedCluster::new(start, len, 7, 99, flags, 12.5);
+                    assert_eq!(
+                        cluster.chars_range(),
+                        start..start + len,
+                        "chars_range round-trip for start={start}, len={len}"
+                    );
+                    assert_eq!(
+                        cluster.char_len(),
+                        len,
+                        "char_len round-trip for start={start}, len={len}"
+                    );
+                    assert_eq!(cluster.style_index, 7, "style_index preserved");
+                    assert_eq!(cluster.glyph_offset, 99, "glyph_offset preserved");
+                    assert_eq!(cluster.advance, 12.5, "advance preserved");
+                    assert_eq!(
+                        cluster.has_inline_glyph(),
+                        inline_glyph,
+                        "inline_glyph preserved"
+                    );
+                    assert_eq!(cluster.glyph_len(), glyph_len, "glyph_len preserved");
+                    assert!(cluster.is_grapheme_start(), "grapheme_start preserved");
+                    assert_eq!(
+                        cluster.is_safe_to_break_before(),
+                        soft_wrap,
+                        "safe_to_break_before preserved"
+                    );
+                    assert_eq!(
+                        cluster.is_soft_wrap_opportunity_before(),
+                        soft_wrap,
+                        "soft_wrap preserved"
+                    );
+                    assert_eq!(cluster.whitespace(), whitespace, "whitespace preserved");
+                }
+            }
+        }
+
+        // Lengths above 511 clamp to MAX_CHAR_LEN instead of wrapping into char_start.
+        let clamped_len = ShapedCluster::new(100, 900, 0, 0, ShapedClusterFlags::new(1), 4.0);
+        assert_eq!(
+            clamped_len.chars_range(),
+            100..611,
+            "oversized char_len clamps cleanly to 511"
+        );
+        assert_eq!(clamped_len.char_len(), 511, "clamped char_len is 511");
+
+        // Ranges straddling or starting past 24-bit CHAR_START_MASK saturate monotonically
+        // with `chars_range().end <= CHAR_START_MASK` so endpoints never move backward.
+        let straddling = ShapedCluster::new(
+            ShapedCluster::CHAR_START_MASK - 10,
+            25,
+            0,
+            0,
+            ShapedClusterFlags::new(1),
+            1.0,
+        );
+        assert_eq!(
+            straddling.chars_range(),
+            (ShapedCluster::CHAR_START_MASK - 10)..ShapedCluster::CHAR_START_MASK,
+            "straddling cluster clamps end to CHAR_START_MASK"
+        );
+        assert_eq!(straddling.char_len(), 10, "straddling char_len is 10");
+
+        let at_mask = ShapedCluster::new(
+            ShapedCluster::CHAR_START_MASK,
+            5,
+            0,
+            0,
+            ShapedClusterFlags::new(0),
+            0.0,
+        );
+        assert_eq!(
+            at_mask.chars_range(),
+            ShapedCluster::CHAR_START_MASK..ShapedCluster::CHAR_START_MASK,
+            "cluster at CHAR_START_MASK saturates without extending past mask"
+        );
+        assert!(
+            straddling.chars_range().end <= at_mask.chars_range().end,
+            "straddling end must not exceed following saturated cluster end"
+        );
+
+        let past_mask = ShapedCluster::new(
+            ShapedCluster::CHAR_START_MASK + 1,
+            5,
+            0,
+            0,
+            ShapedClusterFlags::new(0),
+            0.0,
+        );
+        assert_eq!(
+            past_mask.chars_range(),
+            ShapedCluster::CHAR_START_MASK..ShapedCluster::CHAR_START_MASK,
+            "overflowing char_start saturates monotonically"
+        );
+        assert_eq!(past_mask.char_len(), 0, "saturated char_len is 0");
+        assert_eq!(
+            past_mask.graphemes_overlapped(&[]),
+            1,
+            "empty saturated cluster does not panic in graphemes_overlapped"
+        );
     }
 }

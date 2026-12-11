@@ -25,13 +25,14 @@ impl Target {
                 Ok(Self::Local { path, ext })
             }
             MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => Ok(Self::Remote(HSTRING::from(url.as_str()))),
-            MediaSource::Url(url) => Err(format!("unsupported URL: {url}")),
+            MediaSource::Url(url) => Err(url_err_cold("unsupported URL", url)),
             MediaSource::Stream(stream) => {
-                let ext = stream.ext().to_ascii_lowercase();
+                // Validate the borrowed extension first; lowercase it into an owned `String` once.
+                let ext = stream.ext();
                 if ext.is_empty() {
                     return Err("in-memory media has no container extension".into());
                 }
-                Ok(Self::Stream { stream: stream.clone(), ext })
+                Ok(Self::Stream { stream: stream.clone(), ext: ext.to_ascii_lowercase() })
             }
         }
     }
@@ -42,49 +43,62 @@ impl Target {
 /// embedded URL schemes, NTFS alternate data streams, reserved DOS device names, trailing
 /// dots/spaces, and shortcut/playlist redirectors (`.url`, `.lnk`, `.asx`, `.m3u8`, etc.).
 fn validate_local_file(path: &Path) -> Result<(HSTRING, String), String> {
-    let raw = path.to_str().ok_or_else(|| format!("unsupported local path: {}", path.display()))?;
+    let raw = path.to_str().ok_or_else(|| path_err_cold("unsupported local path", path))?;
     if raw.is_empty() || raw.chars().any(char::is_control) || raw.contains(['?', '*']) {
-        return Err(format!("unsupported local path: {}", path.display()));
+        return Err(path_err_cold("unsupported local path", path));
     }
     if has_unc_or_device_prefix(raw) || has_unc_or_device_prefix(raw.trim_start()) {
-        return Err(format!("local media must be a plain local file path: {}", path.display()));
+        return Err(path_err_cold("local media must be a plain local file path", path));
     }
     if !has_valid_local_colons(raw) {
-        return Err(format!("local media must be a plain local file path: {}", path.display()));
+        return Err(path_err_cold("local media must be a plain local file path", path));
     }
     for component in Path::new(raw).components() {
         match component {
             Component::Prefix(prefix) if matches!(prefix.kind(), Prefix::Disk(_)) => {}
-            Component::Prefix(_) => return Err(format!("local media must be a plain local file path: {}", path.display())),
+            Component::Prefix(_) => return Err(path_err_cold("local media must be a plain local file path", path)),
             Component::Normal(seg) => {
                 let Some(seg) = seg.to_str() else {
-                    return Err(format!("unsupported local path: {}", path.display()));
+                    return Err(path_err_cold("unsupported local path", path));
                 };
                 if seg.ends_with(['.', ' ']) || is_dos_device_name(seg) {
-                    return Err(format!("unsupported local path: {}", path.display()));
+                    return Err(path_err_cold("unsupported local path", path));
                 }
             }
             Component::RootDir | Component::CurDir | Component::ParentDir => {}
         }
     }
     let ext = local_media_extension(Path::new(raw))
-        .ok_or_else(|| format!("unsupported local media file type: {}", path.display()))?;
+        .ok_or_else(|| path_err_cold("unsupported local media file type", path))?;
     let abs = std::path::absolute(path).map_err(|e| format!("invalid local path: {e}"))?;
-    let abs_str = abs.to_str().ok_or_else(|| format!("unsupported local path: {}", path.display()))?;
+    let abs_str = abs.to_str().ok_or_else(|| path_err_cold("unsupported local path", path))?;
     let mut abs_components = abs.components();
     let is_plain_disk = matches!(abs_components.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
         && matches!(abs_components.next(), Some(Component::RootDir));
     if !is_plain_disk || has_unc_or_device_prefix(abs_str) || !has_valid_local_colons(abs_str) {
-        return Err(format!("local media must be a plain local file path: {}", path.display()));
+        return Err(path_err_cold("local media must be a plain local file path", path));
     }
     let meta = std::fs::metadata(&abs).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("no such file: {}", path.display()),
+        std::io::ErrorKind::NotFound => path_err_cold("no such file", path),
         _ => format!("can't open {}: {e}", path.display()),
     })?;
     if !meta.is_file() {
-        return Err(format!("not a file: {}", path.display()));
+        return Err(path_err_cold("not a file", path));
     }
     Ok((HSTRING::from(abs.as_os_str()), ext))
+}
+
+/// `{what}: {path}` rejection messages, outlined off the validation fast path.
+#[cold]
+#[inline(never)]
+fn path_err_cold(what: &str, path: &Path) -> String {
+    format!("{what}: {}", path.display())
+}
+
+#[cold]
+#[inline(never)]
+fn url_err_cold(what: &str, url: &str) -> String {
+    [what, ": ", url].concat()
 }
 
 fn has_unc_or_device_prefix(s: &str) -> bool {
@@ -112,12 +126,22 @@ fn has_valid_local_colons(s: &str) -> bool {
 
 fn is_dos_device_name(segment: &str) -> bool {
     let stem = segment.split('.').next().unwrap_or(segment).trim_end_matches(' ');
+    let bytes = stem.as_bytes();
+    if bytes.len() <= 7 {
+        let mut upper = [0u8; 7];
+        let dst = &mut upper[..bytes.len()];
+        dst.copy_from_slice(bytes);
+        dst.make_ascii_uppercase();
+        if matches!(
+            &*dst,
+            b"CON" | b"PRN" | b"AUX" | b"NUL" | b"CONIN$" | b"CONOUT$" | b"CLOCK$"
+                | b"COM1" | b"COM2" | b"COM3" | b"COM4" | b"COM5" | b"COM6" | b"COM7" | b"COM8" | b"COM9"
+                | b"LPT1" | b"LPT2" | b"LPT3" | b"LPT4" | b"LPT5" | b"LPT6" | b"LPT7" | b"LPT8" | b"LPT9"
+        ) {
+            return true;
+        }
+    }
     matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    ) || matches!(
         stem,
         "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
             | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³"
@@ -130,16 +154,29 @@ fn is_dos_device_name(segment: &str) -> bool {
 /// `.ism`, `.isml`, `.f4m`, `.sdp`) are refused before touching Media Foundation.
 fn local_media_extension(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
-    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "mp4" | "m4v" | "mp4v" | "mov" | "webm" | "mkv" | "mk3d" | "avi" | "wmv"
-            | "mpg" | "mpeg" | "mp2v" | "m2t" | "m2ts" | "mts" | "ts" | "tts" | "vob" | "mod" | "tod"
-            | "3gp" | "3g2" | "3gp2" | "3gpp" | "uvu" | "ogv"
-            | "mp3" | "mpa" | "m4a" | "aac" | "adt" | "adts" | "ac3" | "ec3" | "amr"
-            | "wav" | "aif" | "aiff" | "flac" | "ogg" | "oga" | "opus" | "mka" | "weba" | "wma"
-    )
-    .then_some(ext)
+    let raw_ext = name.rsplit_once('.')?.1;
+    let bytes = raw_ext.as_bytes();
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
+    }
+    let mut lower = [0u8; 4];
+    let dst = &mut lower[..bytes.len()];
+    dst.copy_from_slice(bytes);
+    dst.make_ascii_lowercase();
+    let known = matches!(
+        &*dst,
+        b"mp4" | b"m4v" | b"mp4v" | b"mov" | b"webm" | b"mkv" | b"mk3d" | b"avi" | b"wmv"
+            | b"mpg" | b"mpeg" | b"mp2v" | b"m2t" | b"m2ts" | b"mts" | b"ts" | b"tts" | b"vob" | b"mod" | b"tod"
+            | b"3gp" | b"3g2" | b"3gp2" | b"3gpp" | b"uvu" | b"ogv"
+            | b"mp3" | b"mpa" | b"m4a" | b"aac" | b"adt" | b"adts" | b"ac3" | b"ec3" | b"amr"
+            | b"wav" | b"aif" | b"aiff" | b"flac" | b"ogg" | b"oga" | b"opus" | b"mka" | b"weba" | b"wma"
+    );
+    // Every known extension is ASCII, so the lowercased stack bytes are the owned extension: one
+    // copy, with no second lowercase pass over `raw_ext`.
+    if !known {
+        return None;
+    }
+    std::str::from_utf8(dst).ok().map(str::to_owned)
 }
 
 /// Converts a local `file:///X:/...` or `file://localhost/X:/...` URL to a local Windows path,
@@ -149,22 +186,27 @@ fn parse_file_url(url: &str) -> Result<PathBuf, String> {
         .get(..7)
         .filter(|p| p.eq_ignore_ascii_case("file://"))
         .map(|_| &url[7..])
-        .ok_or_else(|| format!("unsupported file URL: {url}"))?;
+        .ok_or_else(|| url_err_cold("unsupported file URL", url))?;
     let after_host = if let Some(s) = rest.strip_prefix('/') {
         s
     } else if rest.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("localhost/")) {
         &rest[10..]
     } else {
-        return Err(format!("remote file URL isn't supported: {url}"));
+        return Err(url_err_cold("remote file URL isn't supported", url));
     };
     if after_host.starts_with(['/', '\\']) || after_host.contains(['?', '#']) {
-        return Err(format!("unsupported file URL: {url}"));
+        return Err(url_err_cold("unsupported file URL", url));
     }
-    let decoded = percent_decode(after_host).ok_or_else(|| format!("invalid file URL encoding: {url}"))?;
+    let decoded = percent_decode(after_host).ok_or_else(|| url_err_cold("invalid file URL encoding", url))?;
     if decoded.starts_with(['/', '\\']) {
-        return Err(format!("remote file URL isn't supported: {url}"));
+        return Err(url_err_cold("remote file URL isn't supported", url));
     }
-    Ok(PathBuf::from(decoded.replace('/', "\\")))
+    let path = if decoded.as_bytes().contains(&b'/') {
+        decoded.replace('/', "\\")
+    } else {
+        decoded
+    };
+    Ok(PathBuf::from(path))
 }
 
 fn percent_decode(input: &str) -> Option<String> {

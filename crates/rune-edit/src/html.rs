@@ -31,23 +31,26 @@ enum ListKind {
 /// controls and spaces, so `java\tscript:` is checked as `javascript:`; anything else with a
 /// scheme (`javascript:`, `data:`, `file:`, app-specific schemes) is rejected.
 fn is_safe_href(url: &str) -> bool {
-    let cleaned: String = url
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .take(64)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if cleaned.is_empty() {
-        return false;
+    // Max allowed scheme is 6 bytes (`mailto`); a 7-byte stack buffer captures any longer scheme
+    // as a non-match with zero heap allocation.
+    let mut scheme = [0u8; 7];
+    let mut scheme_len = 0usize;
+    let mut saw_any = false;
+    for c in url.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(64) {
+        saw_any = true;
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') {
+            if scheme_len < scheme.len() {
+                scheme[scheme_len] = (c as u8).to_ascii_lowercase();
+                scheme_len += 1;
+            }
+        } else if c == ':' {
+            return matches!(&scheme[..scheme_len], b"http" | b"https" | b"mailto" | b"tel");
+        } else {
+            // No scheme: a relative path, `www.example.com` or `#fragment`.
+            return true;
+        }
     }
-    let scheme_len = cleaned
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-        .unwrap_or(cleaned.len());
-    if !cleaned[scheme_len..].starts_with(':') {
-        // No scheme: a relative path, `www.example.com` or `#fragment`.
-        return true;
-    }
-    matches!(&cleaned[..scheme_len], "http" | "https" | "mailto" | "tel")
+    saw_any
 }
 
 /// Decodes HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, `&#123;`, `&#x1F600;`).
@@ -112,15 +115,20 @@ pub(crate) fn decode_entities(input: &str) -> String {
 }
 
 fn escape_html(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
+    let mut last = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
     }
+    out.push_str(&s[last..]);
 }
 
 /// Extracts an HTML attribute's value from a tag tail (`href="..."`, `style='...'`, `href=foo`).
@@ -187,14 +195,16 @@ fn parse_style_marks(style: &str, add: &mut Vec<Mark>, remove: &mut Vec<Mark>) {
         let val = val.trim();
         if prop.eq_ignore_ascii_case("font-weight") {
             let v = val.split_whitespace().next().unwrap_or("");
+            // Parse a numeric weight once: `400` (common in pasted Docs/Word HTML) reached both arms.
+            let weight = v.parse::<f32>().ok();
             if v.eq_ignore_ascii_case("bold")
                 || v.eq_ignore_ascii_case("bolder")
-                || v.parse::<f32>().is_ok_and(|w| w >= 600.0)
+                || weight.is_some_and(|w| w >= 600.0)
             {
                 add.push(Mark::Bold);
             } else if v.eq_ignore_ascii_case("normal")
                 || v.eq_ignore_ascii_case("lighter")
-                || v.parse::<f32>().is_ok_and(|w| w < 600.0)
+                || weight.is_some_and(|w| w < 600.0)
             {
                 remove.push(Mark::Bold);
             }

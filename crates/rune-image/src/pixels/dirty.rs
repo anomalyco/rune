@@ -50,9 +50,7 @@ impl DirtyHistory {
             self.entries.drain(..cut);
             self.base_generation = drop_gen;
         }
-        for &r in rects {
-            self.entries.push((generation, r));
-        }
+        self.entries.extend(rects.iter().map(|&r| (generation, r)));
     }
 
     /// Deduplicated dirty rectangles modified after `since_generation`, or `None` when the caller

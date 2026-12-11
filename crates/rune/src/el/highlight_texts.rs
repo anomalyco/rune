@@ -55,7 +55,7 @@ impl El {
         scratch: &mut Vec<crate::text::TextHighlight>,
     ) {
         // A memo placeholder stands for a shared, cached subtree: leave it as it was cached.
-        let shown = self.memo.is_none() && self.cold.input.is_none();
+        let shown = !self.cold.has_memo() && self.cold.input.is_none();
         if let Some(t) = self.text.as_mut().filter(|t| shown && !t.redacted && t.cold.live.is_none()) {
             scratch.clear();
             f(t.content_str(), scratch);

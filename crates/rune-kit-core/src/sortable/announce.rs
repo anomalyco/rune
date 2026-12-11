@@ -44,8 +44,9 @@ fn format_target(
         Some(g) if target.group.as_deref() == from_group => g.items.len().max(1),
         Some(g) => g.items.len() + 1,
     };
-    let group = target.group.as_deref().and_then(|gid| {
-        layout.group(Some(gid)).map(|g| if g.label.is_empty() { gid } else { g.label.as_str() }).or(Some(gid))
+    let group = target.group.as_deref().map(|gid| match layout.group(Some(gid)) {
+        Some(g) if !g.label.is_empty() => g.label.as_str(),
+        _ => gid,
     });
     format_announcement(kind, item, group, target.index + 1, total, labels)
 }

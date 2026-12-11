@@ -609,7 +609,7 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     assert_eq!(thumb.intrinsic_size(), Some([64.0, 32.0]));
 
     let mip_bytes = |img: &Image| -> usize {
-        img.decoded().unwrap().unwrap().mips.iter().map(|m| m.pixels.len()).sum()
+        img.decoded().unwrap().unwrap().mips.materialized_bytes()
     };
     let thumb_bytes = mip_bytes(&thumb);
     let full_bytes = mip_bytes(&full);

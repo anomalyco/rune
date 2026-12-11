@@ -216,7 +216,7 @@ impl FileDiff {
         }
         out.push('\n');
         for hunk in &self.hunks {
-            out.push_str(&hunk.header());
+            hunk.push_header(out);
             out.push('\n');
             for line in &hunk.lines {
                 out.push(match line.kind {

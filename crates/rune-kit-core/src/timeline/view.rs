@@ -25,7 +25,7 @@ type ValidatorRc = Rc<dyn Fn(&TimelineDragPreview) -> Result<(), String>>;
 
 /// Stable element key for a track header row inside a [`Timeline`].
 pub fn track_header_el_key(timeline_key: &str, track_id: &TrackId) -> String {
-    format!("{timeline_key}:header:{}", track_id.as_str())
+    [timeline_key, ":header:", track_id.as_str()].concat()
 }
 
 /// Virtualized, frame-accurate timeline surface backed by [`TimelineState`].
@@ -279,7 +279,7 @@ impl<S: 'static> Timeline<S> {
 
         // Fixed left column: timecode / live Δ frames corner + vertically culled track headers.
         let mut corner = row()
-            .key(format!("{}:corner", self.key))
+            .key([self.key.as_str(), ":corner"].concat())
             .w(header_w)
             .h(ruler_h)
             .px(8.0)
@@ -292,7 +292,7 @@ impl<S: 'static> Timeline<S> {
             corner = corner
                 .child(
                     text(format_timecode(state.playhead(), state.fps()))
-                        .key(format!("{}:playhead-readout", self.key))
+                        .key([self.key.as_str(), ":playhead-readout"].concat())
                         .min_w(0.0)
                         .grow(1.0)
                         .h(16.0)
@@ -302,7 +302,7 @@ impl<S: 'static> Timeline<S> {
                 )
                 .child(
                     text(state.active_delta_readout().unwrap_or_default())
-                        .key(format!("{}:delta-readout", self.key))
+                        .key([self.key.as_str(), ":delta-readout"].concat())
                         .w(60.0)
                         .h(16.0)
                         .shrink()
@@ -332,7 +332,7 @@ impl<S: 'static> Timeline<S> {
         }
 
         let headers_pane = el()
-            .key(format!("{}:headers", self.key))
+            .key([self.key.as_str(), ":headers"].concat())
             .w(header_w)
             .h(lane_h)
             .fill(k.c.layer_01)
@@ -340,7 +340,7 @@ impl<S: 'static> Timeline<S> {
             .children(header_els);
 
         let left_column = col()
-            .key(format!("{}:header-col", self.key))
+            .key([self.key.as_str(), ":header-col"].concat())
             .w(header_w)
             .h(vh)
             .shrink()
@@ -351,7 +351,7 @@ impl<S: 'static> Timeline<S> {
 
         // Right column: virtualized GPU-painted ruler + bounded major tick labels + GPU lanes.
         let ruler_canvas = canvas_live(state.ruler_shape())
-            .key(format!("{}:ruler-canvas", self.key))
+            .key([self.key.as_str(), ":ruler-canvas"].concat())
             .absolute(0.0, 0.0)
             .size(lane_w, ruler_h)
             .a11y_hidden();
@@ -379,7 +379,7 @@ impl<S: 'static> Timeline<S> {
         let ruler_magnify = shared.clone();
 
         let ruler_pane = el()
-            .key(format!("{}:ruler", self.key))
+            .key([self.key.as_str(), ":ruler"].concat())
             .role("slider")
             .role_description("time ruler")
             .label("Timeline ruler")
@@ -414,13 +414,13 @@ impl<S: 'static> Timeline<S> {
             .children(ruler_children);
 
         let lanes_canvas = canvas_live(state.lanes_shape())
-            .key(format!("{}:lanes-canvas", self.key))
+            .key([self.key.as_str(), ":lanes-canvas"].concat())
             .absolute(0.0, 0.0)
             .size(lane_w, lane_h)
             .a11y_hidden();
 
         let overlay_canvas = canvas_live(state.overlay_shape())
-            .key(format!("{}:overlay-canvas", self.key))
+            .key([self.key.as_str(), ":overlay-canvas"].concat())
             .absolute(0.0, 0.0)
             .size(lane_w, lane_h)
             .paint_order(100)
@@ -445,7 +445,7 @@ impl<S: 'static> Timeline<S> {
         let lane_hover = shared.clone();
 
         let lanes_pane = el()
-            .key(format!("{}:lanes", self.key))
+            .key([self.key.as_str(), ":lanes"].concat())
             .role("group")
             .role_description("timeline lanes")
             .label("Timeline lanes")
@@ -559,7 +559,7 @@ impl<S: 'static> Timeline<S> {
             .child(overlay_canvas);
 
         let right_column = col()
-            .key(format!("{}:lane-col", self.key))
+            .key([self.key.as_str(), ":lane-col"].concat())
             .w(lane_w)
             .h(vh)
             .grow(1.0)

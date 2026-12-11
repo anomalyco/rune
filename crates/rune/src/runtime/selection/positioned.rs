@@ -22,11 +22,11 @@ pub(crate) struct PositionedTransform {
 impl PositionedTransform {
     /// Transform from `pt` source coordinates to window points for border box `rect`
     /// (`[x0, y0, x1, y1]`) drawn at scale `z` (pass `1.0` for layout-space queries).
-    pub(crate) fn from_window_box(n: &Node, pt: &PositionedText, rect: [f32; 4], z: f32) -> Self {
-        let ox = rect[0] + n.inset[0] * z;
-        let oy = rect[1] + n.inset[1] * z;
-        let cw = (rect[2] - rect[0] - (n.inset[0] + n.inset[2]) * z).max(0.0);
-        let ch = (rect[3] - rect[1] - (n.inset[1] + n.inset[3]) * z).max(0.0);
+    pub(crate) fn from_window_box(inset: [f32; 4], pt: &PositionedText, rect: [f32; 4], z: f32) -> Self {
+        let ox = rect[0] + inset[0] * z;
+        let oy = rect[1] + inset[1] * z;
+        let cw = (rect[2] - rect[0] - (inset[0] + inset[2]) * z).max(0.0);
+        let ch = (rect[3] - rect[1] - (inset[1] + inset[3]) * z).max(0.0);
         let [sx, sy] = match pt.view_box_size() {
             Some(_) => pt.scale_for(cw, ch),
             None => [z, z],
@@ -36,11 +36,11 @@ impl PositionedTransform {
 
     /// Transform from `pt` source coordinates to device pixels for device-pixel border box `zr`
     /// (`[x0, y0, x1, y1]`) at box scale `zk` and display scale `s`.
-    pub(crate) fn from_device_box(n: &Node, pt: &PositionedText, zr: [f32; 4], zk: f32, s: f32) -> Self {
-        let ox = zr[0] + n.inset[0] * zk * s;
-        let oy = zr[1] + n.inset[1] * zk * s;
-        let cw = (zr[2] - zr[0] - (n.inset[0] + n.inset[2]) * zk * s).max(0.0);
-        let ch = (zr[3] - zr[1] - (n.inset[1] + n.inset[3]) * zk * s).max(0.0);
+    pub(crate) fn from_device_box(inset: [f32; 4], pt: &PositionedText, zr: [f32; 4], zk: f32, s: f32) -> Self {
+        let ox = zr[0] + inset[0] * zk * s;
+        let oy = zr[1] + inset[1] * zk * s;
+        let cw = (zr[2] - zr[0] - (inset[0] + inset[2]) * zk * s).max(0.0);
+        let ch = (zr[3] - zr[1] - (inset[1] + inset[3]) * zk * s).max(0.0);
         let [sx, sy] = match pt.view_box_size() {
             Some(_) => pt.scale_for(cw, ch),
             None => [zk * s, zk * s],
@@ -112,7 +112,7 @@ impl RuntimeCore {
             None => (b.sc, b.r),
         };
         let tk = if b.cover.is_some() { 1.0 } else { b.sc };
-        let tf = PositionedTransform::from_device_box(n, pt, zr, zk, s);
+        let tf = PositionedTransform::from_device_box(self.tree.tables.node_inset(n), pt, zr, zk, s);
         if tf.sx <= 1e-6 || tf.sy <= 1e-6 {
             return;
         }

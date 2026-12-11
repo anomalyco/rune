@@ -141,7 +141,7 @@ impl RuntimeCore {
         self.edit.selectable.goal_x = None;
         self.edit.selectable.affinity = parley::Affinity::Downstream;
         self.cancel_pending_caret();
-        self.edit.selectable.phase = phase::Phase::Placed(sel);
+        self.edit.selectable.phase = phase::Phase::Placed(Box::new(sel));
         self.edit.selectable.bump_revision();
         self.sync_selection_pins();
         self.sync_frozen_selection();
@@ -649,7 +649,7 @@ impl RuntimeCore {
         let zoom = self.host.zoom.k.max(1e-4);
         let (x, y) = (window_x / zoom, window_y / zoom);
         let group_path = self.tree.nodes[g].path.clone();
-        self.edit.handle_drag = HandleDrag::Host { group_path: group_path.to_string(), pos: (x, y) };
+        self.edit.handle_drag = HandleDrag::host(group_path.as_str(), (x, y));
         self.edge_scroll_moved(x, y);
         let delta = std::mem::take(&mut self.edit.selectable.host_scroll_delta);
         VirtualEdgeScrollStatus {

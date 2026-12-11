@@ -47,22 +47,18 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    // Read full blocks directly from the input; only the tail needs a padding buffer.
+    let (blocks, remainder) = data.as_chunks::<64>();
+    let mut padding = [0u8; 128];
+    let len = if remainder.len() < 56 { 64 } else { 128 };
+    let tail = &mut padding[..len];
+    tail[..remainder.len()].copy_from_slice(remainder);
+    tail[remainder.len()] = 0x80;
+    tail[len - 8..].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in blocks.iter().chain(tail.as_chunks::<64>().0) {
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
+        for (slot, word) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -98,18 +94,34 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         }
     }
     let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *slot = word.to_be_bytes();
     }
     out
 }
 
 fn hex(bytes: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(64);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+    for &b in bytes {
+        s.push(DIGITS[(b >> 4) as usize] as char);
+        s.push(DIGITS[(b & 0x0f) as usize] as char);
     }
     s
+}
+
+/// `read {path}: {error}`: out of line, since a checkout with every guest source formats none.
+#[cold]
+#[inline(never)]
+fn read_failed(path: &Path, error: &std::io::Error) -> ! {
+    panic!("read {}: {error}", path.display())
+}
+
+/// `missing KaTeX font {file}`: out of line, as the font crate ships every name in `FONT_NAMES`.
+#[cold]
+#[inline(never)]
+fn missing_font(file: &str) -> ! {
+    panic!("missing KaTeX font {file}")
 }
 
 fn hash_guest_sources(guest_dir: &Path) -> String {
@@ -121,14 +133,14 @@ fn hash_guest_sources(guest_dir: &Path) -> String {
         "src/lib.rs",
     ] {
         let p = guest_dir.join(rel);
-        let raw = std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+        let raw = std::fs::read(&p).unwrap_or_else(|e| read_failed(&p, &e));
+        buf.reserve(rel.len() + raw.len() + 2);
         buf.extend_from_slice(rel.as_bytes());
         buf.push(0);
-        // Normalize CRLF -> LF so Windows and Unix checkouts hash identically.
-        for &b in &raw {
-            if b != b'\r' {
-                buf.push(b);
-            }
+        // Normalize CRLF -> LF so Windows and Unix checkouts hash identically: copy the runs
+        // between `\r`s whole rather than a byte at a time.
+        for run in raw.split(|&b| b == b'\r') {
+            buf.extend_from_slice(run);
         }
         buf.push(0);
     }
@@ -163,10 +175,9 @@ fn build_wasm_deflate(repo_root: &Path, guest_dir: &Path) -> Vec<u8> {
     }
     let status = cmd.status().expect("spawn cargo build for ratex-math-wasm");
     assert!(status.success(), "cargo build for ratex-math-wasm failed");
-    let wasm_path = target_dir
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("ratex_math_wasm.wasm");
+    // `target_dir` is done with: extend it in place rather than `join` a copy per component.
+    let mut wasm_path = target_dir;
+    wasm_path.extend(["wasm32-unknown-unknown", "release", "ratex_math_wasm.wasm"]);
     let wasm = std::fs::read(&wasm_path).expect("read compiled ratex_math_wasm.wasm");
     let deflated = miniz_oxide::deflate::compress_to_vec(&wasm, 9);
     eprintln!(
@@ -182,10 +193,14 @@ fn build_fonts_pack_deflate() -> Vec<u8> {
     pack.extend_from_slice(b"KF01");
     pack.extend_from_slice(&(FONT_NAMES.len() as u32).to_le_bytes());
     let mut raw_total = 0usize;
+    // One file-name buffer, refilled per font, rather than a fresh `format!` for each of 20.
+    let mut file = String::with_capacity("KaTeX_.ttf".len() + 24);
     for name in FONT_NAMES {
-        let file = format!("KaTeX_{name}.ttf");
-        let data = ratex_katex_fonts::ttf_bytes(&file)
-            .unwrap_or_else(|| panic!("missing KaTeX font {file}"));
+        file.clear();
+        file.push_str("KaTeX_");
+        file.push_str(name);
+        file.push_str(".ttf");
+        let data = ratex_katex_fonts::ttf_bytes(&file).unwrap_or_else(|| missing_font(&file));
         let data = data.as_ref();
         raw_total += data.len();
         pack.push(name.len() as u8);
@@ -243,8 +258,14 @@ fn main() {
             cur_fonts, fonts_deflate,
             "katex-fonts.pack.deflate differs from fresh build"
         );
+        // Normalize CRLF only when the checkout has any: an LF file compares as read.
+        let cur_hash = if cur_hash.contains('\r') {
+            std::borrow::Cow::Owned(cur_hash.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(cur_hash.as_str())
+        };
         assert_eq!(
-            cur_hash.replace("\r\n", "\n"),
+            cur_hash,
             hash_rs,
             "wasm_hash.rs differs from fresh build"
         );

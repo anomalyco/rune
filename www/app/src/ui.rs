@@ -49,7 +49,7 @@ pub fn button(key: &str, label: &str, href: &str, kind: Button) -> El {
     if !primary {
         b = b.border(1.0, line());
     }
-    b.child(text(label.to_owned()).font(TEXT_14_MEDIUM).color(ink))
+    b.child(text(label).font(TEXT_14_MEDIUM).color(ink))
 }
 
 /// `s` with `[label](url)` links in it, the links at full strength.
@@ -80,7 +80,7 @@ pub fn linked(key: &str, s: &str, style: TextStyle, color: Color) -> El {
 /// A text link in a row of them: quiet until hovered.
 pub fn nav_link(key: &str, label: &str, href: &str, style: TextStyle) -> El {
     row().key(key).href(href).hover_group()
-        .child(text(label.to_owned()).font(style).color(fg2()).group_color(fg()))
+        .child(text(label).font(style).color(fg2()).group_color(fg()))
 }
 
 /// GitHub's mark, 16 points.
@@ -93,9 +93,9 @@ fn mark_path() -> Path {
     svg_path("M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8")
 }
 
-/// The numbers in an SVG path's data, in order.
-fn numbers(d: &str) -> Vec<f32> {
-    let mut out = Vec::new();
+/// The numbers in an SVG path's data, in order, replacing what `out` held.
+fn numbers(d: &str, out: &mut Vec<f32>) {
+    out.clear();
     let mut cur = String::new();
     let flush = |cur: &mut String, out: &mut Vec<f32>| {
         if let Ok(v) = cur.parse() {
@@ -107,19 +107,18 @@ fn numbers(d: &str) -> Vec<f32> {
         match c {
             '0'..='9' => cur.push(c),
             '.' if cur.contains('.') => {
-                flush(&mut cur, &mut out);
+                flush(&mut cur, out);
                 cur.push(c);
             }
             '.' => cur.push(c),
             '-' => {
-                flush(&mut cur, &mut out);
+                flush(&mut cur, out);
                 cur.push(c);
             }
-            _ => flush(&mut cur, &mut out),
+            _ => flush(&mut cur, out),
         }
     }
-    flush(&mut cur, &mut out);
-    out
+    flush(&mut cur, out);
 }
 
 /// A path from SVG path data with the commands GitHub's mark uses (M, C, c, s, A as a straight
@@ -129,19 +128,21 @@ pub fn svg_path(d: &str) -> Path {
     let mut at = [0.0f32; 2];
     let mut start = at;
     let mut ctrl = at;
-    let mut cmds = Vec::new();
-    let mut piece = String::new();
-    for c in d.chars() {
-        if c.is_ascii_alphabetic() && !piece.is_empty() {
-            cmds.push(std::mem::take(&mut piece));
+    // Borrowed command slices: a new one starts at each letter after a non-empty run.
+    let mut cmds = Vec::with_capacity(d.bytes().filter(u8::is_ascii_alphabetic).count() + 1);
+    let mut n = Vec::new();
+    let mut from = 0;
+    for (i, c) in d.char_indices() {
+        if c.is_ascii_alphabetic() && i > from {
+            cmds.push(&d[from..i]);
+            from = i;
         }
-        piece.push(c);
     }
-    cmds.push(piece);
+    cmds.push(&d[from..]);
     for cmd in cmds {
         let mut chars = cmd.chars();
         let Some(op) = chars.next() else { continue };
-        let n = numbers(chars.as_str());
+        numbers(chars.as_str(), &mut n);
         let rel = op.is_ascii_lowercase();
         let off = |p: [f32; 2], at: [f32; 2]| if rel { [p[0] + at[0], p[1] + at[1]] } else { p };
         match op.to_ascii_uppercase() {
@@ -204,8 +205,8 @@ pub fn svg_path(d: &str) -> Path {
 pub fn shape_dot(center: [f32; 2], r: f32, color: Color, shape: Shape) -> Shape {
     let pts: Vec<[f32; 2]> = (0..12)
         .map(|i| {
-            let a = i as f32 / 12.0 * std::f32::consts::TAU;
-            [center[0] + r * a.cos(), center[1] + r * a.sin()]
+            let (sin, cos) = (i as f32 / 12.0 * std::f32::consts::TAU).sin_cos();
+            [center[0] + r * cos, center[1] + r * sin]
         })
         .collect();
     shape.fill(pts, color)

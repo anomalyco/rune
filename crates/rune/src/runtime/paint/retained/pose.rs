@@ -137,6 +137,23 @@ impl RuntimeCore {
             return false;
         }
 
+        // Keep the scroll hover-hold wake in sync with `st.hand_moved(now)` so active `PoseOnly`
+        // wheel bursts slide the trailing hover-resolve deadline forward instead of expiring the
+        // stale deadline from the arming frame 100 ms into a continuous scroll gesture.
+        if moved {
+            let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
+                .then(|| self.scroll.wheel_phased_hover_hold_due(self.now_clock()))
+                .flatten();
+            let earliest_hold_due = self
+                .scroll
+                .scrolls
+                .values()
+                .flat_map(|st| [st.nudge.due(), st.hand.due()])
+                .flatten()
+                .chain(phased_hold_due)
+                .min_by(f64::total_cmp);
+            self.wake_for_scroll_hold(earliest_hold_due);
+        }
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return false;
         };
@@ -286,7 +303,13 @@ impl RuntimeCore {
             return Err(PoseRejectReason::DragOrResizeActive);
         }
         let now_clock = self.now_clock();
-        let timer_or_loop_due = self.caret_blink_eligible()
+        let caret_blink_due = self.edit.caret_blink.is_pulsing()
+            || self
+                .edit
+                .caret_blink
+                .due()
+                .is_some_and(|(_, due)| due <= now_clock);
+        let timer_or_loop_due = caret_blink_due
             || self.motion.loop_wake().is_some_and(|w| w.0 <= now_clock)
             || self
                 .poll_wake_deadline()
@@ -308,6 +331,7 @@ impl RuntimeCore {
         if !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
             || !self.paint.layer_masks.is_empty()
+            || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
             || !self.images.dirty_images().is_none()
         {
@@ -378,7 +402,6 @@ impl RuntimeCore {
 
     /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
     /// wheel or presenter frame fell back to `FrameDecision::Full` at `WindowFrame::gate`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn record_pose_gate_rejection(
         &mut self,
         wheel_only: bool,

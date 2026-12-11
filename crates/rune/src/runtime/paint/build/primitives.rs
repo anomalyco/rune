@@ -83,18 +83,7 @@ impl RuntimeCore {
         // Subtree blur runs once after rasterization, never on each primitive as well.
         let (blur, k_px, target_s) = (0.0, sc * s, s * scale_ratio);
         let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio { (scale_ratio, 1.0) } else if scale_ratio == 1.0 { (sc, sc) } else { (sc, sc / scale_ratio) };
-        let material_cand = n.material.is_some().then(|| {
-            cold::record_node_material_cold(
-                &mut self.paint, n, effective_opacity, (r, w, h, radii), (clip, hit_clip, vp), turn_index, in_cache,
-            )
-        });
-        let native_material = material_cand.as_ref().and_then(|m| m.native_hole);
-        let stuck_k = self.stuck_shadow_alpha(i);
-        let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
-            Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
-            _ => (0.0, &[]),
-        };
-        // `El::focus_within_flat`: focus inside drops its own shadows and hover fill.
+        // `El::focus_within_flat`: focus inside drops its own shadows and hover paint.
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let hov_v = if !focus_flat && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C)) {
             self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
@@ -106,10 +95,28 @@ impl RuntimeCore {
         } else {
             0.0
         };
-        let (group_fill, group_border) = n.vis.cold.get().map_or((None, None), |c| (c.group_fill, c.group_border));
-        let grp_v = if group_fill.is_some() || group_border.is_some() {
+        let (group_fill, group_border, group_radius, hover_radius) =
+            n.vis.cold.get().map_or((None, None, None, None), |c| (c.group_fill, c.group_border, c.group_radius, c.hover_radius));
+        let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
         } else { 0.0 };
+        let radii = paint_tracks::resolve_radius(
+            radii,
+            (group_radius, grp_v),
+            (if focus_flat { None } else { hover_radius }, hov_v),
+            k_px,
+        );
+        let material_cand = n.material.is_some().then(|| {
+            cold::record_node_material_cold(
+                &mut self.paint, n, effective_opacity, (r, w, h, radii), (clip, hit_clip, vp), turn_index, in_cache,
+            )
+        });
+        let native_material = material_cand.as_ref().and_then(|m| m.native_hole);
+        let stuck_k = self.stuck_shadow_alpha(i);
+        let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
+            Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
+            _ => (0.0, &[]),
+        };
         let fill_tracks = (
             (group_fill, grp_v),
             (if focus_flat { None } else { n.vis.hover_fill }, hov_v),
@@ -385,7 +392,7 @@ impl RuntimeCore {
                     && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
                     && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
                     && n.vis.paint_alpha == 1.0 && bw == 0.0 && raw_border_a == 0.0 && overlay == [0.0; 4]
-                    && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none()
+                    && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none() && group_radius.is_none()
                     && self.instances.len() == primitive_start && n.text().is_none() && n.vis.icon.is_none()
                     && n.vis.grid.is_none() && n.vis.outline.is_none() && n.input.is_none()
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
@@ -400,7 +407,7 @@ impl RuntimeCore {
                     && base[3] * (base_own * pinh.paint_opacity * hairline_alpha) * min_stop > 0.0005
                 {
                     let paint_scale = base_own * pinh.paint_opacity;
-                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect);
+                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect, n.key.is_some() || n.trace_name.is_some());
                     recorded_plain_rect = true;
                 }
                 self.instances.push(Instance { fill, ..ring });
@@ -627,6 +634,7 @@ impl RuntimeCore {
                 pos_gliding,
                 rot_in_layer,
                 rot_eligible,
+                loop_vis,
                 caret,
                 shown: if !turned && !in_cache { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
                 shown_x: if !turned && !in_cache { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },
@@ -683,3 +691,7 @@ mod slant_tests;
 #[cfg(test)]
 #[path = "shadow_outside_tests.rs"]
 mod shadow_outside_tests;
+
+#[cfg(test)]
+#[path = "hover_radius_tests.rs"]
+mod hover_radius_tests;

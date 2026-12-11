@@ -3,7 +3,7 @@
 //! Deterministic in-memory assembly, symlink-safe bounded disk serialization, and offline
 //! `blake3` integrity verification for story preview bundles.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::diff::{ViewportDiffInput, compute_viewport_diff, count_html_elements};
@@ -13,17 +13,19 @@ use super::fs_safe::{
 };
 use super::manifest::{
     ActionStep, AssetRole, BundleDiffSummary, CapabilitiesSpec, FORMAT_ID, HandoffMeasurement,
-    HashedAsset, InteractiveSpec, JSPI_MIN_BROWSERS, MAX_ACTIONS, MAX_ASSET_DEPTH, MAX_ASSETS,
-    MAX_MANIFEST_BYTES, MAX_NOTES, MAX_SINGLE_ASSET_BYTES, MAX_TOTAL_BUNDLE_BYTES, MAX_VIEWPORTS,
-    PreviewManifest, RECOMMENDED_INTERACTIVE_WARN_BYTES, SCHEMA_VERSION, ScenarioMetadata,
-    ViewportAssets, content_hash, hashed_asset_rel_path, hex_prefix, is_safe_relative_asset_path,
-    is_safe_relative_subpath, sanitize_ext,
+    HashedAsset, JSPI_MIN_BROWSERS, MAX_ACTIONS, MAX_MANIFEST_BYTES, MAX_NOTES,
+    MAX_SINGLE_ASSET_BYTES, MAX_TOTAL_BUNDLE_BYTES, MAX_VIEWPORTS, PreviewManifest, SCHEMA_VERSION,
+    ScenarioMetadata, ViewportAssets, content_hash, is_safe_relative_asset_path,
 };
 use super::render::{
-    build_security_policy, render_chrome_css, render_index_html, render_interactive_loader_js,
-    render_snapshot_frame_html,
+    build_security_policy, render_chrome_css, render_index_html, render_snapshot_frame_html,
 };
 use super::sanitize::{sanitize_html_fragment, validate_svg_still};
+use interactive::insert_interactive_tree;
+use pool::AssetPool;
+
+mod interactive;
+mod pool;
 
 /// Named raw asset bytes supplied to [`build_bundle`].
 ///
@@ -87,164 +89,39 @@ pub struct RenderedBundle {
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
-struct AssetPool {
-    /// Keyed by `(blake3_hex, normalized_ext)` so empty/identical files of distinct MIME types
-    /// (for example `.css` vs `.js`) never alias under `X-Content-Type-Options: nosniff`.
-    by_digest_ext: BTreeMap<(String, String), String>,
-    entries: BTreeMap<String, HashedAsset>,
-    lower_paths: BTreeSet<String>,
-    files: BTreeMap<String, Vec<u8>>,
-    total_bytes: u64,
-    reused_count: usize,
-    reused_bytes: u64,
-}
-
-impl AssetPool {
-    fn new() -> Self {
-        Self {
-            by_digest_ext: BTreeMap::new(),
-            entries: BTreeMap::new(),
-            lower_paths: BTreeSet::new(),
-            files: BTreeMap::new(),
-            total_bytes: 0,
-            reused_count: 0,
-            reused_bytes: 0,
-        }
-    }
-
-    fn insert(
-        &mut self,
-        role: AssetRole,
-        slug: &str,
-        ext: &str,
-        media_type: &str,
-        bytes: Vec<u8>,
-    ) -> Result<String, String> {
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if len > MAX_SINGLE_ASSET_BYTES {
-            return Err(format!(
-                "asset '{slug}' size {len} bytes exceeds limit {MAX_SINGLE_ASSET_BYTES}"
-            ));
-        }
-        let digest = content_hash(&bytes);
-        let clean_ext = sanitize_ext(ext);
-        let key = (digest.clone(), clean_ext.clone());
-        if let Some(existing) = self.by_digest_ext.get(&key) {
-            self.reused_count = self.reused_count.saturating_add(1);
-            self.reused_bytes = self.reused_bytes.saturating_add(len);
-            return Ok(existing.clone());
-        }
-        let mut path = hashed_asset_rel_path(&digest, slug, &clean_ext);
-        let mut suffix = 1u32;
-        while self.entries.contains_key(&path)
-            || self.lower_paths.contains(&path.to_ascii_lowercase())
-        {
-            path = hashed_asset_rel_path(&digest, &format!("{slug}-{suffix}"), &clean_ext);
-            suffix = suffix.saturating_add(1);
-        }
-        self.record_asset(role, path.clone(), digest, len, media_type, bytes)?;
-        self.by_digest_ext.insert(key, path.clone());
-        Ok(path)
-    }
-
-    fn insert_exact(
-        &mut self,
-        role: AssetRole,
-        path: String,
-        media_type: &str,
-        bytes: Vec<u8>,
-    ) -> Result<String, String> {
-        if !is_safe_relative_asset_path(&path) {
-            return Err(format!("unsafe relative asset path {path:?}"));
-        }
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if len > MAX_SINGLE_ASSET_BYTES {
-            return Err(format!(
-                "asset {path:?} size {len} bytes exceeds limit {MAX_SINGLE_ASSET_BYTES}"
-            ));
-        }
-        if self.entries.contains_key(&path) || self.lower_paths.contains(&path.to_ascii_lowercase())
-        {
-            return Err(format!(
-                "duplicate or case-colliding interactive asset path {path:?}"
-            ));
-        }
-        let digest = content_hash(&bytes);
-        self.record_asset(role, path.clone(), digest, len, media_type, bytes)?;
-        Ok(path)
-    }
-
-    fn record_asset(
-        &mut self,
-        role: AssetRole,
-        path: String,
-        digest: String,
-        len: u64,
-        media_type: &str,
-        bytes: Vec<u8>,
-    ) -> Result<(), String> {
-        if self.entries.len() >= MAX_ASSETS {
-            return Err(format!("bundle asset count exceeds maximum {MAX_ASSETS}"));
-        }
-        let next_total = self
-            .total_bytes
-            .checked_add(len)
-            .ok_or_else(|| "bundle asset byte total overflowed u64".to_owned())?;
-        if next_total > MAX_TOTAL_BUNDLE_BYTES {
-            return Err(format!(
-                "bundle total size {next_total} bytes exceeds limit {MAX_TOTAL_BUNDLE_BYTES}"
-            ));
-        }
-        self.total_bytes = next_total;
-        self.lower_paths.insert(path.to_ascii_lowercase());
-        self.entries.insert(
-            path.clone(),
-            HashedAsset {
-                path: path.clone(),
-                blake3: digest,
-                bytes: len,
-                media_type: media_type.to_owned(),
-                role,
-            },
-        );
-        self.files.insert(path, bytes);
-        Ok(())
-    }
-}
-
 /// Assembles, sanitizes, content-addresses, renders, and validates a complete preview bundle in
 /// memory.
 pub fn build_bundle(mut input: PreviewBuildInput) -> Result<RenderedBundle, String> {
     if input.viewports.is_empty() || input.viewports.len() > MAX_VIEWPORTS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "preview bundle requires 1..={MAX_VIEWPORTS} viewports; got {}",
             input.viewports.len()
-        ));
+        )));
     }
     if input.handoff.len() > MAX_VIEWPORTS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "handoff length {} exceeds maximum {MAX_VIEWPORTS}",
             input.handoff.len()
-        ));
+        )));
     }
     if input.notes.len() > MAX_NOTES {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "notes length {} exceeds maximum {MAX_NOTES}",
             input.notes.len()
-        ));
+        )));
     }
     // Duplicate widths are rejected immediately below, so valid inputs have unique keys.
     input.viewports.sort_unstable_by_key(|v| v.width_px);
     for pair in input.viewports.windows(2) {
         if pair[0].width_px == pair[1].width_px {
-            return Err(format!("duplicate viewport width {}px", pair[0].width_px));
+            return Err(invalid(format_args!("duplicate viewport width {}px", pair[0].width_px)));
         }
     }
     if input.actions.len() > MAX_ACTIONS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "action script length {} exceeds maximum {MAX_ACTIONS}",
             input.actions.len()
-        ));
+        )));
     }
 
     let security = build_security_policy(input.interactive.is_some());
@@ -487,116 +364,6 @@ fn is_svg_asset(media_type: &str, ext: &str) -> bool {
             .any(|w| w.eq_ignore_ascii_case(b"svg"))
 }
 
-/// Inserts an interactive `wasm-bindgen` artifact tree under a single content-addressed root
-/// `assets/<tree-hash>-interactive/...`, preserving nested relative paths (such as
-/// `snippets/<hash>/src/platform/web/bridge.js`) so relative ES module imports resolve intact.
-fn insert_interactive_tree(
-    pool: &mut AssetPool,
-    mut inter: InteractiveInput,
-) -> Result<InteractiveSpec, String> {
-    let loader_text = render_interactive_loader_js();
-    let loader_js = pool.insert(
-        AssetRole::InteractiveLoader,
-        "preview-loader",
-        "js",
-        "text/javascript; charset=utf-8",
-        loader_text.into_bytes(),
-    )?;
-
-    // One segment is used by `<tree-hash>-interactive` directly beneath `assets/`.
-    let max_sub_depth = MAX_ASSET_DEPTH.saturating_sub(1);
-    let entry_rel = normalize_interactive_rel(&inter.entry_js.name, max_sub_depth)?;
-    let wasm_rel = normalize_interactive_rel(&inter.wasm.name, max_sub_depth)?;
-    let mut normalized_support: Vec<(String, NamedBytes)> =
-        Vec::with_capacity(inter.support_files.len());
-    for file in inter.support_files.drain(..) {
-        let rel = normalize_interactive_rel(&file.name, max_sub_depth)?;
-        if is_svg_asset(&file.media_type, split_name_ext(&rel, "asset", "").1) {
-            validate_svg_still(&file.bytes)?;
-        }
-        normalized_support.push((rel, file));
-    }
-    normalized_support.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut digest_items: Vec<(&str, &[u8])> = Vec::with_capacity(2 + normalized_support.len());
-    digest_items.push((&entry_rel, &inter.entry_js.bytes));
-    digest_items.push((&wasm_rel, &inter.wasm.bytes));
-    for (rel, file) in &normalized_support {
-        digest_items.push((rel.as_str(), &file.bytes));
-    }
-    digest_items.sort_by(|a, b| a.0.cmp(b.0));
-
-    let mut hasher = blake3::Hasher::new();
-    for (rel, bytes) in digest_items {
-        let rlen = u64::try_from(rel.len()).unwrap_or(u64::MAX);
-        let blen = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        hasher.update(&rlen.to_le_bytes());
-        hasher.update(rel.as_bytes());
-        hasher.update(&blen.to_le_bytes());
-        hasher.update(bytes);
-    }
-    let tree_root = format!(
-        "assets/{}-interactive",
-        hex_prefix(hasher.finalize().to_hex().as_str())
-    );
-
-    let mut inter_bytes = 0u64;
-    inter_bytes = checked_add_len(inter_bytes, inter.wasm.bytes.len())?;
-    let wasm_asset = pool.insert_exact(
-        AssetRole::InteractiveWasm,
-        format!("{tree_root}/{wasm_rel}"),
-        &inter.wasm.media_type,
-        inter.wasm.bytes,
-    )?;
-    inter_bytes = checked_add_len(inter_bytes, inter.entry_js.bytes.len())?;
-    let entry_js = pool.insert_exact(
-        AssetRole::InteractiveGlue,
-        format!("{tree_root}/{entry_rel}"),
-        &inter.entry_js.media_type,
-        inter.entry_js.bytes,
-    )?;
-    for (rel, file) in normalized_support {
-        inter_bytes = checked_add_len(inter_bytes, file.bytes.len())?;
-        pool.insert_exact(
-            AssetRole::InteractiveSupport,
-            format!("{tree_root}/{rel}"),
-            &file.media_type,
-            file.bytes,
-        )?;
-    }
-
-    Ok(InteractiveSpec {
-        entry_js,
-        wasm_asset,
-        loader_js,
-        total_bytes: inter_bytes,
-        requires_jspi: inter.requires_jspi,
-        requires_webgpu: inter.requires_webgpu,
-        supports_webgl2: inter.supports_webgl2,
-        oversized_warning: inter_bytes > RECOMMENDED_INTERACTIVE_WARN_BYTES,
-        mount_id: "rune-interactive-stage".to_owned(),
-    })
-}
-
-fn normalize_interactive_rel(raw: &str, max_segments: usize) -> Result<String, String> {
-    if raw.contains('\\') {
-        return Err(format!(
-            "interactive asset relative path must use '/' separators: {raw:?}"
-        ));
-    }
-    let trimmed = raw.strip_prefix("./").unwrap_or(raw);
-    if !is_safe_relative_subpath(trimmed, max_segments) {
-        return Err(format!("unsafe interactive asset relative path {raw:?}"));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn checked_add_len(acc: u64, len: usize) -> Result<u64, String> {
-    let add = u64::try_from(len).unwrap_or(u64::MAX);
-    acc.checked_add(add)
-        .ok_or_else(|| "interactive payload byte size overflowed u64".to_owned())
-}
-
 /// Writes a rendered preview bundle (`index.html`, `manifest.json`, and `assets/...`) to
 /// `out_dir`, rejecting symlinks/junctions for `out_dir`, `assets/`, any nested interactive
 /// subdirectories, and every destination file.
@@ -606,14 +373,14 @@ pub fn write_bundle(out_dir: &Path, bundle: &RenderedBundle) -> Result<(), Strin
 
     for (rel_path, bytes) in &bundle.files {
         if !is_safe_relative_asset_path(rel_path) {
-            return Err(format!("refusing to write unsafe asset path {rel_path:?}"));
+            return Err(invalid(format_args!("refusing to write unsafe asset path {rel_path:?}")));
         }
         let (parent_rel, file_name) = match rel_path.rsplit_once('/') {
             Some((dir, name)) if !dir.is_empty() && !name.is_empty() => (dir, name),
             _ => {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "refusing to write malformed asset path {rel_path:?}"
-                ));
+                )));
             }
         };
         let parent_dir = ensure_dir_no_symlink(out_dir, parent_rel)?;
@@ -652,17 +419,17 @@ pub fn verify_bundle_assets(bundle_dir: &Path, manifest: &PreviewManifest) -> Re
         let bytes = read_file_with_budget(&full, MAX_SINGLE_ASSET_BYTES, &mut budget)?;
         let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if actual_len != asset.bytes {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "asset {} size mismatch: expected {} bytes, found {actual_len}",
                 asset.path, asset.bytes
-            ));
+            )));
         }
         let actual = content_hash(&bytes);
         if actual != asset.blake3 {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "asset {} blake3 digest mismatch: expected {}, found {actual}",
                 asset.path, asset.blake3
-            ));
+            )));
         }
     }
     Ok(())
@@ -681,4 +448,11 @@ fn split_name_ext<'a>(
         _ if !base.is_empty() => (base, fallback_ext),
         _ => (fallback_stem, fallback_ext),
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

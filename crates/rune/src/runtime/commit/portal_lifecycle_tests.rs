@@ -166,7 +166,7 @@ fn logical_owner_rtl_direction_and_focus_within_flow_across_portal() {
     let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
     settle(&mut rt);
     let pop_idx = node_index_by_key(&rt, "pop").unwrap();
-    assert_eq!(rt.core().tree.nodes[pop_idx].flow, crate::el::Flow::Rtl);
+    assert_eq!(rt.core().tree.nodes[pop_idx].flow(), crate::el::Flow::Rtl);
 
     press_key(&mut rt, Key::Tab);
     assert_eq!(focused_key(&rt).as_deref(), Some("trig"));
@@ -583,7 +583,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
         rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()]
             .portal_meta()
             .unwrap()
-            .fallback
+            .fallback()
     );
     assert_a11y_single_parent_invariant(&rt.accessibility_tree());
 
@@ -606,7 +606,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
         !rt.core().tree.nodes[pop_idx]
             .portal_meta()
             .unwrap()
-            .fallback
+            .fallback()
     );
 
     rt.update(|s, tx| {
@@ -639,7 +639,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
         rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()]
             .portal_meta()
             .unwrap()
-            .fallback
+            .fallback()
     );
     assert_a11y_single_parent_invariant(&rt.accessibility_tree());
 

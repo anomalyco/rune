@@ -311,6 +311,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
             shown: [10.0, 150.0],
             shown_x: [10.0, 210.0],
             text_fades: false,
+            loop_vis: true,
             input_caret: None,
             caret: None,
             selected_ink: None,
@@ -341,7 +342,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
 #[test]
 fn unshaped_waiting_paragraphs_in_text_input_shrink_coverage_until_shaped() {
     // Unfocused multi-line `text_input` with hundreds of paragraphs leaves off-screen `Lazy`
-    // paragraphs unshaped (`!q.shaped`) on frame 0 (`fill_visible_by_line` skips `input.is_some()`).
+    // paragraphs unshaped (`!q.is_shaped()`) on frame 0 (`fill_visible_by_line` skips `input.is_some()`).
     // Verify `record_captured_text_coverage` shrinks `painted_interval` strictly before the first
     // unshaped waiting paragraph instead of claiming full `PopulatedRange`!
     struct DraftState {

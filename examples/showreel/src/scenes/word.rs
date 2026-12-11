@@ -1,6 +1,8 @@
 //! ᚱUNE, the wordmark from the site's pixel grid, built from liquid-metal tiles that spring in
 //! along the letters and then flow as one surface. `card` adds the repository line under it.
 
+use std::sync::LazyLock;
+
 use rune::{Cx, El, el};
 
 use crate::gfx::CHROME;
@@ -14,55 +16,60 @@ const GLYPHS: [&str; 4] = [
     "######|######|##....|##....|#####.|#####.|##....|##....|##....|######|######",
 ];
 
-fn ink(rows: &[&str], dx: i32) -> Vec<(i32, i32)> {
+fn ink(glyph: &str) -> Vec<(i32, i32)> {
     let mut v = Vec::new();
-    for (y, r) in rows.iter().enumerate() {
+    for (y, r) in glyph.split('|').enumerate() {
         for (x, ch) in r.chars().enumerate() {
             if ch == '#' {
-                v.push((x as i32 + dx, y as i32));
+                v.push((x as i32, y as i32));
             }
         }
     }
     v
 }
 
+struct Wordmark {
+    cells: Box<[(i32, i32, usize)]>,
+    width: i32,
+}
+
 /// Every inked cell of the wordmark, letters fitted one clear pixel apart (diagonals included).
-pub fn cells() -> (Vec<(i32, i32, usize)>, i32) {
+static WORDMARK: LazyLock<Wordmark> = LazyLock::new(|| {
     let mut out: Vec<(i32, i32, usize)> = Vec::new();
     let mut at = 0;
     let mut width = 0;
     let mut prev: Option<Vec<(i32, i32)>> = None;
     for (g, glyph) in GLYPHS.iter().enumerate() {
-        let rows: Vec<&str> = glyph.split('|').collect();
-        let b = ink(&rows, 0);
+        let mut cells = ink(glyph);
         if let Some(a) = &prev {
             let mut x = at + 1;
-            while a.iter().any(|(ax, ay)| b.iter().any(|(bx, by)| (bx + x - ax).abs() <= 1 && (by - ay).abs() <= 1)) {
+            while a.iter().any(|(ax, ay)| cells.iter().any(|(bx, by)| (bx + x - ax).abs() <= 1 && (by - ay).abs() <= 1)) {
                 x += 1;
             }
             at = x;
         }
-        let placed = ink(&rows, at);
-        out.extend(placed.iter().map(|&(x, y)| (x, y, g)));
-        width = at + rows[0].len() as i32;
-        prev = Some(placed);
+        for (x, y) in &mut cells {
+            *x += at;
+            out.push((*x, *y, g));
+        }
+        width = at + glyph.find('|').unwrap_or(glyph.len()) as i32;
+        prev = Some(cells);
     }
-    (out, width)
-}
+    Wordmark { cells: out.into_boxed_slice(), width }
+});
 
 pub fn view(s: &State, _: &mut Cx<State>, card: bool) -> El {
     let t = s.t;
-    let (cells, width) = cells();
     let cell = if card { 19.0 } else { 25.0 };
     let tile = cell - 1.0;
-    let total_w = width as f32 * cell;
+    let total_w = WORDMARK.width as f32 * cell;
     let total_h = 11.0 * cell;
     // A slow push in, about the frame's centre.
     let zoom = if card { 1.0 } else { 1.0 + 0.05 * ease(t, 0.0, 4.0) };
     let ox = (W - total_w * zoom) / 2.0;
     let oy = if card { 168.0 } else { (H - total_h * zoom) / 2.0 };
     let mut root = el().w(W).h(H).fill(c(0x000000));
-    for &(x, y, g) in &cells {
+    for &(x, y, g) in &WORDMARK.cells {
         // A wave left to right, each letter a beat behind the last, rows rippling down.
         let delay = 0.08 + g as f64 * 0.11 + x as f64 * 0.012 + y as f64 * 0.018;
         let k = track(t, 0.0, &[(delay, 1.0, sp(0.55, 0.38))]);

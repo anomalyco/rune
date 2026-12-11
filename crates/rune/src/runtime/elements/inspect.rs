@@ -11,7 +11,10 @@ use taffy::style::{
     FlexDirection as TaffyFlexDirection, FlexWrap as TaffyFlexWrap, FlexboxContainerStyle,
 };
 
-use super::super::{Node, RuntimeCore, step_up};
+use super::super::{
+    Color, HashMap, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
+    group_paint_lit, over, paint, paint_tracks, premul, step_up, types,
+};
 
 /// Main-axis direction of a flex element ([`FlexInfo::direction`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -309,10 +312,11 @@ pub(super) fn margin_and_flex(
     style: &rune_taffy::CompactStyle,
     node: &Node,
     parent: Option<&Node>,
+    tables: &types::NodeTables,
     viewport_w: f32,
 ) -> ([f32; 4], Option<FlexInfo>) {
     let margin_basis = parent
-        .map_or(viewport_w, |p| p.local.w - p.inset[0] - p.inset[2])
+        .map_or(viewport_w, |p| { let pins = tables.node_inset(p); p.local.w - pins[0] - pins[2] })
         .max(0.0);
     let m = CoreStyle::margin(style);
     let mut margin = [
@@ -321,13 +325,14 @@ pub(super) fn margin_and_flex(
         resolve_compact(m.right.into_raw(), margin_basis),
         resolve_compact(m.bottom.into_raw(), margin_basis),
     ];
-    if parent.is_some_and(|p| p.flow == crate::el::Flow::Rtl && node.pin() == crate::el::Pin::Flowing) {
+    if parent.is_some_and(|p| p.flow() == crate::el::Flow::Rtl && node.pin() == crate::el::Pin::Flowing) {
         margin.swap(0, 2);
     }
     let layout = (style.display() == Display::Flex).then(|| {
         let g = style.gap();
-        let inner_w = (node.local.w - node.inset[0] - node.inset[2]).max(0.0);
-        let inner_h = (node.local.h - node.inset[1] - node.inset[3]).max(0.0);
+        let nins = tables.node_inset(node);
+        let inner_w = (node.local.w - nins[0] - nins[2]).max(0.0);
+        let inner_h = (node.local.h - nins[1] - nins[3]).max(0.0);
         FlexInfo {
             direction: style.flex_direction().into(),
             wrap: style.flex_wrap().into(),
@@ -412,6 +417,158 @@ impl RuntimeCore {
             Some(rects) => self.record_presented_damage_i32(rects),
             None => self.record_presented_damage_whole(whole_why.unwrap_or("whole")),
         }
+    }
+}
+
+impl types::TreeState {
+    /// Authored geometry goals, before scroll and spring sampling, in parent space.
+    pub(crate) fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
+        self.nodes.iter().map(|n| (n.path.as_str(), [n.local.x, n.local.y, n.local.w, n.local.h, n.vis.offset[0], n.vis.offset[1], n.static_scale]))
+    }
+
+    /// Elements that draw nothing and hold nothing: no paint of their own, no text, no field,
+    /// no focus, no children. Hit and hover zones, spacers. A trace flags them: nobody can see
+    /// them come, go or move.
+    pub(crate) fn blank_leaves(&self) -> HashSet<&str> {
+        let mut parents = vec![false; self.nodes.len()];
+        for n in &self.nodes {
+            if let Some(p) = n.parent() { parents[p] = true; }
+        }
+        self.nodes.iter().enumerate().filter(|&(i, n)| {
+            let v = &n.vis;
+            !parents[i] && n.text().is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none() && n.native_view.is_none()
+                && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
+                && v.shadows.is_empty() && v.surface.is_none() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
+                && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
+                && v.hover().a == 0.0 && v.press().a == 0.0
+        }).map(|(_, n)| n.path.as_str()).collect()
+    }
+
+    /// Video elements' playback state by element path, for `--tree`.
+    pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
+        self.nodes.iter()
+            .filter_map(|n| Some((n.path.to_string(), n.vis.surface.as_ref()?.0.video()?.snapshot())))
+            .collect()
+    }
+
+    /// Whether node `i` in `nodes` is secure itself or lies inside a secure ancestor (or a
+    /// portal owned by one), matching accessibility subtree suppression.
+    pub(crate) fn node_is_secure_in(nodes: &[Node], i: usize) -> bool {
+        let limit = nodes.len();
+        let mut steps = 0usize;
+        std::iter::successors(Some(i), |&j| {
+            steps += 1;
+            (steps < limit)
+                .then(|| nodes.get(j).and_then(Node::parent))
+                .flatten()
+        })
+        .any(|j| nodes.get(j).is_some_and(|n| n.in_secure() || n.is_secure()))
+    }
+
+    /// Whether node `i` is secure itself or lies inside a secure ancestor (or a portal owned
+    /// by one), matching accessibility subtree suppression.
+    #[inline]
+    pub(crate) fn node_is_secure(&self, i: usize) -> bool {
+        Self::node_is_secure_in(&self.nodes, i)
+    }
+
+    /// Whether an element path is secure itself or lies inside a secure ancestor, hidden or
+    /// revealed. Accessibility adapters and inspector queries use this alongside
+    /// [`Runtime::elements`] to protect sensitive content. Unknown paths (including synthetic
+    /// flight paths) return false.
+    pub(crate) fn element_is_secure(&self, path: &str) -> bool {
+        let idx = self.find_path(path, |_| true).or_else(|| {
+            let base = path
+                .rsplit_once("#link-")
+                .or_else(|| path.rsplit_once("#mark-"))
+                .map(|(head, _)| head)?;
+            self.find_path(base, |_| true)
+        });
+        idx.is_some_and(|i| self.node_is_secure(i))
+    }
+
+    /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
+    /// multiplied by every ancestor's, clamped to `0.0..=1.0`.
+    pub(crate) fn effective_layer_opacity(&self, i: usize) -> f32 {
+        std::iter::successors(Some(i), |&j| self.nodes[j].parent())
+            .map(|j| self.nodes[j].vis.layer_opacity)
+            .product::<f32>()
+            .clamp(0.0, 1.0)
+    }
+}
+
+impl RuntimeCore {
+    /// Effective resolved surface fill for node `i`, including `El::system_material` fallback,
+    /// `group_fill` / `hover_fill` / `press_fill` replacements, and composited `focus_highlight` /
+    /// `focus_fill` / `hover` / `press` overlays, prior to element opacity. Returns `None` when
+    /// transparent (`alpha <= 0.0005`).
+    pub(super) fn effective_surface_fill(&self, i: usize) -> Option<Color> {
+        let n = &self.tree.nodes[i];
+        let node_id = n.id;
+        let focus_flat = n.focus.flat_within && self.focus_within(i);
+        let store = self.scene.store();
+        let hov_v = if !focus_flat
+            && (n.vis.tracks_hover_paint() || store.is_animating(node_id, P_HOVER_C))
+        {
+            self.scene.get(node_id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let prs_v = if n.vis.tracks_press() || store.is_animating(node_id, P_PRESS_C) {
+            self.scene.get(node_id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let group_fill = n.vis.cold.get().and_then(|c| c.group_fill);
+        let grp_v = if group_fill.is_some() {
+            let parent_group = n
+                .parent()
+                .and_then(|p| self.paint.inh_scratch.get(p))
+                .map_or(0.0, |h| h.group);
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, parent_group)
+        } else {
+            0.0
+        };
+        let is_native_material =
+            n.material.is_some() && self.paint.tracks_native_materials() && !self.paint.material_fallback(node_id);
+        let rest_fill = if is_native_material {
+            Color::TRANSPARENT
+        } else if n.material.is_some() {
+            let fallback = crate::system_material::fallback_fill(n.vis.fill, self.env.system_dark);
+            self.color(node_id, P_FILL, fallback)
+        } else {
+            self.color(node_id, P_FILL, n.vis.fill)
+        };
+        let (resolved_fill, _) = paint_tracks::replace_color(
+            rest_fill,
+            (group_fill, grp_v),
+            (if focus_flat { None } else { n.vis.hover_fill }, hov_v),
+            (n.vis.press_fill, prs_v),
+        );
+        let srgb = self.paint.srgb_blend;
+        let mut overlay = [0.0f32; 4];
+        if let Some(c) = n.focus.highlight && self.highlight_visible(i) {
+            overlay = over(premul(c, 1.0, srgb), overlay);
+        }
+        if let Some(c) = n.focus.fill && self.focus_ring_visible(i) {
+            overlay = over(premul(c, 1.0, srgb), overlay);
+        }
+        if !focus_flat
+            && (n.vis.hover().a > 0.0 || store.is_animating(node_id, P_HOVER_C))
+            && hov_v > 0.0
+        {
+            overlay = over(premul(self.color(node_id, P_HOVER_C, n.vis.hover()), hov_v, srgb), overlay);
+        }
+        if (n.vis.press().a > 0.0 || store.is_animating(node_id, P_PRESS_C)) && prs_v > 0.0 {
+            overlay = over(premul(self.color(node_id, P_PRESS_C, n.vis.press()), prs_v, srgb), overlay);
+        }
+        let final_fill = if overlay[3] <= 0.0 {
+            resolved_fill
+        } else {
+            let base_pre = premul(resolved_fill, 1.0, srgb);
+            paint::blend::unpremul_to_color(over(overlay, base_pre), srgb)
+        };
+        (final_fill.a > 0.0005).then_some(final_fill)
     }
 }
 

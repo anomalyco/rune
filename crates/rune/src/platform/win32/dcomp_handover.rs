@@ -12,9 +12,16 @@
 #![allow(unsafe_code)]
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::DirectComposition::{IDCompositionDevice, IDCompositionTarget, IDCompositionVisual};
 use windows::core::{GUID, HRESULT, Interface};
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) struct Handover {
     /// The UI's visual, which the wgpu surface goes on.
@@ -25,8 +32,12 @@ pub(crate) struct Handover {
     device: IDCompositionDevice,
     /// Which of the HWND's two documented DirectComposition target slots (`topmost = false` or
     /// `topmost = true`) `target` currently occupies.
-    #[cfg_attr(not(feature = "windows-system-material"), allow(dead_code))]
     topmost: bool,
+    /// Monotonic non-zero generation for this composition device/target pair.
+    generation: u64,
+    /// Latched once `CheckDeviceState` reports invalid or a commit fails, so an old-generation
+    /// device/visual is never reused on recovery.
+    invalidated: AtomicBool,
 }
 
 // SAFETY: DirectComposition objects can be used from any thread one at a time; a `Handover` is
@@ -48,17 +59,19 @@ impl Handover {
         unsafe {
             let target = device
                 .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)
-                .map_err(|e| format!("CreateTargetForHwnd(topmost={topmost}): {e}"))?;
-            let root = device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            let visual = device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            root.AddVisual(&visual, true, None).map_err(|e| format!("AddVisual: {e}"))?;
-            target.SetRoot(&root).map_err(|e| format!("SetRoot: {e}"))?;
+                .map_err(|e| target_err(topmost, e))?;
+            let root = device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
+            let visual = device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
+            root.AddVisual(&visual, true, None).map_err(|e| com_err("AddVisual", e))?;
+            target.SetRoot(&root).map_err(|e| com_err("SetRoot", e))?;
             Ok(Handover {
                 device,
                 target,
                 root,
                 visual,
                 topmost,
+                generation: next_generation(),
+                invalidated: AtomicBool::new(false),
             })
         }
     }
@@ -80,18 +93,18 @@ impl Handover {
             let next_target = self
                 .device
                 .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)
-                .map_err(|e| format!("CreateTargetForHwnd(topmost={topmost}): {e}"))?;
+                .map_err(|e| target_err(topmost, e))?;
             self.target
                 .SetRoot(None)
-                .map_err(|e| format!("SetRoot(None): {e}"))?;
+                .map_err(|e| com_err("SetRoot(None)", e))?;
             if let Err(err) = next_target.SetRoot(&self.root) {
                 // Best-effort restore of the previous target root before returning the error.
                 drop(self.target.SetRoot(&self.root));
-                return Err(format!("SetRoot(root): {err}"));
+                return Err(com_err("SetRoot(root)", err));
             }
             self.device
                 .Commit()
-                .map_err(|e| format!("IDCompositionDevice::Commit: {e}"))?;
+                .map_err(|e| com_err("IDCompositionDevice::Commit", e))?;
             let old_target = std::mem::replace(&mut self.target, next_target);
             self.topmost = topmost;
             drop(old_target);
@@ -102,11 +115,42 @@ impl Handover {
     /// The visual a wgpu surface goes on (`SurfaceTargetUnsafe::CompositionVisual`).
     pub(crate) fn visual(&self) -> *mut std::ffi::c_void { self.visual.as_raw() }
 
+    /// Monotonic generation identifying this DirectComposition device/target pair.
+    pub(crate) fn generation(&self) -> u64 { self.generation }
+
+    /// Which of the HWND's DirectComposition target slots (`topmost = false` or `topmost = true`)
+    /// this handover currently occupies.
+    pub(crate) fn topmost(&self) -> bool { self.topmost }
+
+    /// Fast, zero-COM check for whether this handover has already been marked old-generation.
+    pub(crate) fn is_invalidated(&self) -> bool { self.invalidated.load(Ordering::Acquire) }
+
+    /// Marks this handover as old-generation state so the next recovery tears it down and
+    /// reconstructs a fresh composition device/target instead of reusing its visual.
+    pub(crate) fn invalidate(&self) { self.invalidated.store(true, Ordering::Release); }
+
+    /// Queries `IDCompositionDevice::CheckDeviceState` to verify that this composition device and
+    /// visual tree remain valid in the active DWM/RDP session. Latches `invalidated` on failure.
+    pub(crate) fn is_device_valid(&self) -> bool {
+        if self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        // SAFETY: COM call on our live `IDCompositionDevice`.
+        let valid = unsafe { self.device.CheckDeviceState() }.is_ok_and(|state| state.as_bool());
+        if !valid {
+            self.invalidated.store(true, Ordering::Release);
+        }
+        valid
+    }
+
     /// The visual's swap chain, with the frame it presented, replaces the window's own content
     /// at DWM's next composition.
     pub(crate) fn commit(&self) -> Result<(), String> {
         // SAFETY: a COM call on our device.
-        unsafe { self.device.Commit() }.map_err(|e| format!("IDCompositionDevice::Commit: {e}"))
+        unsafe { self.device.Commit() }.map_err(|e| {
+            self.invalidate();
+            com_err("IDCompositionDevice::Commit", e)
+        })
     }
 
     /// A visual under the UI's that shows the DirectComposition surface `handle` (a playing clip's
@@ -115,10 +159,10 @@ impl Handover {
         // SAFETY: COM calls on our device and visuals; the handle is a live composition surface
         // handle its owner keeps open while the visual shows it.
         unsafe {
-            let surface = self.device.CreateSurfaceFromHandle(windows::Win32::Foundation::HANDLE(handle as *mut _)).map_err(|e| format!("CreateSurfaceFromHandle: {e}"))?;
-            let visual = self.device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            visual.SetContent(&surface).map_err(|e| format!("SetContent: {e}"))?;
-            self.root.AddVisual(&visual, false, &self.visual).map_err(|e| format!("AddVisual: {e}"))?;
+            let surface = self.device.CreateSurfaceFromHandle(windows::Win32::Foundation::HANDLE(handle as *mut _)).map_err(|e| com_err("CreateSurfaceFromHandle", e))?;
+            let visual = self.device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
+            visual.SetContent(&surface).map_err(|e| com_err("SetContent", e))?;
+            self.root.AddVisual(&visual, false, &self.visual).map_err(|e| com_err("AddVisual", e))?;
             Ok(visual)
         }
     }
@@ -134,7 +178,10 @@ impl Handover {
     pub(crate) fn commit_and_wait(&self) -> Result<(), String> {
         self.commit()?;
         // SAFETY: a COM call on our device.
-        unsafe { self.device.WaitForCommitCompletion() }.map_err(|e| format!("IDCompositionDevice::WaitForCommitCompletion: {e}"))
+        unsafe { self.device.WaitForCommitCompletion() }.map_err(|e| {
+            self.invalidate();
+            com_err("IDCompositionDevice::WaitForCommitCompletion", e)
+        })
     }
 
     /// Detaches the root visual from the window's DirectComposition target and waits for DWM to
@@ -142,7 +189,7 @@ impl Handover {
     /// synchronized drag resize).
     pub(crate) fn detach_root(&self) -> Result<(), String> {
         // SAFETY: `SetRoot(None)` is documented to detach the visual tree from `target`.
-        unsafe { self.target.SetRoot(None) }.map_err(|e| format!("SetRoot(None): {e}"))?;
+        unsafe { self.target.SetRoot(None) }.map_err(|e| com_err("SetRoot(None)", e))?;
         self.commit_and_wait()
     }
 
@@ -150,9 +197,22 @@ impl Handover {
     /// take the commit, restoring normal flip-model DirectComposition presentation.
     pub(crate) fn attach_root(&self) -> Result<(), String> {
         // SAFETY: `self.root` is a live visual created on `self.device`.
-        unsafe { self.target.SetRoot(&self.root) }.map_err(|e| format!("SetRoot(root): {e}"))?;
+        unsafe { self.target.SetRoot(&self.root) }.map_err(|e| com_err("SetRoot(root)", e))?;
         self.commit_and_wait()
     }
+}
+
+/// `what` failed with `e`, as one message; outlined off the COM call paths.
+#[cold]
+#[inline(never)]
+fn com_err(what: &str, e: windows::core::Error) -> String {
+    format!("{what}: {e}")
+}
+
+#[cold]
+#[inline(never)]
+fn target_err(topmost: bool, e: windows::core::Error) -> String {
+    format!("CreateTargetForHwnd(topmost={topmost}): {e}")
 }
 
 /// Runs the DirectComposition teardown sequence in order: clear visual content, remove child
@@ -222,7 +282,7 @@ fn create_device() -> Result<IDCompositionDevice, String> {
         let mut raw = std::ptr::null_mut();
         create(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut raw)
             .ok()
-            .map_err(|e| format!("DCompositionCreateDevice2: {e}"))?;
+            .map_err(|e| com_err("DCompositionCreateDevice2", e))?;
         if raw.is_null() {
             return Err("DCompositionCreateDevice2 returned null".into());
         }

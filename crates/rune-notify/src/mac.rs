@@ -52,7 +52,12 @@ unsafe fn center() -> *mut AnyObject {
 }
 
 pub(super) unsafe fn ns(s: &str) -> *mut AnyObject {
-    let c = std::ffi::CString::new(s.replace('\0', "")).unwrap_or_default();
+    let c = if s.as_bytes().contains(&0) {
+        std::ffi::CString::new(s.replace('\0', ""))
+    } else {
+        std::ffi::CString::new(s)
+    }
+    .unwrap_or_default();
     // SAFETY: `c` is a NUL-terminated UTF-8 C string that outlives the call; caller holds an
     // autorelease pool for the returned autoreleased `NSString`.
     unsafe { msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()] }
@@ -315,7 +320,7 @@ pub(super) unsafe fn click(response: *mut AnyObject) -> Click {
                     pairs.push((string(key).unwrap_or_default(), string(value).unwrap_or_default()));
                 }
             }
-            pairs.sort();
+            pairs.sort_unstable();
         }
         // A button: its identifier (not the notification's own default or dismiss action), and a
         // text box's words.

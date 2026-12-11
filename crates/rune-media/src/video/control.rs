@@ -335,7 +335,7 @@ impl Default for Control {
 fn push_placeholder(surface: &NativeSurface) {
     let (w, h) = (32, 18);
     let grey = [0x46u8, 0x46, 0x46, 0xff];
-    let rgba: Vec<u8> = grey.iter().copied().cycle().take(w * h * 4).collect();
+    let rgba: Vec<u8> = grey.repeat(w * h);
     let frame = ByteFrame {
         width: w as u32,
         height: h as u32,

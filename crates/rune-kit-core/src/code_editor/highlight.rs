@@ -9,7 +9,7 @@ use std::rc::Rc;
 use rune::Span;
 
 use crate::budget::Budget;
-use crate::syntax::{Highlighter, SyntaxTheme, hash_of};
+use crate::syntax::{Highlighter, SharedSource, SyntaxTheme, hash_of};
 
 /// Maximum bytes retained in the resolved-span cache beyond the last two commits.
 const SPAN_CACHE_BYTES: usize = 1 << 20;
@@ -36,35 +36,32 @@ struct SpanEntry {
     id: u64,
     lang: Option<Box<str>>,
     theme_hash: u64,
-    src: String,
+    src: Rc<SharedSource>,
     spans: Rc<[Span]>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<SpanEntry>() <= 64);
+
 thread_local! {
-    // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest.
+    // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest,
+    // and soft-trimmed (stale entries swept, sparse capacity shrunk) while preserving live sibling windows.
     static SPAN_CACHE: RefCell<Budget<u64, SpanEntry>> = {
-        rune::register_thread_rest_hook(rest_span_cache);
-        rune::register_thread_trim_hook(trim_span_cache);
+        rune::register_thread_rest_hook(|| with_span_cache(Budget::rest));
+        rune::register_thread_trim_hook(|| with_span_cache(Budget::trim_unused));
         RefCell::new(Budget::with_gauge(SPAN_CACHE_BYTES, &crate::syntax::SYNTAX_GAUGE))
     };
 }
 
-fn rest_span_cache() {
-    SPAN_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.rest();
-        }
-    }).ok();
-}
-
-/// Soft-trims the resolved code-editor syntax span cache on this thread, sweeping stale entries
-/// and shrinking sparse backing capacity while preserving live sibling windows.
-fn trim_span_cache() {
-    SPAN_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.trim_unused();
-        }
-    }).ok();
+/// Runs `f` on this thread's span cache unless it's torn down or borrowed.
+fn with_span_cache(f: fn(&mut Budget<u64, SpanEntry>)) {
+    SPAN_CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                f(&mut c);
+            }
+        })
+        .ok();
 }
 
 /// Resolves syntax spans for `code`, cached per highlighter identity, language, theme, and buffer
@@ -79,92 +76,100 @@ pub(super) fn resolve_spans(
     if code.is_empty() {
         return Rc::from([]);
     }
-    match source {
+    let builtin;
+    let highlighter = match source {
         None => {
-            let Some(lang) = lang.filter(|l| !l.trim().is_empty()) else {
-                return Rc::from([]);
-            };
-            cached_syntax_spans(&Highlighter::builtin(), extra_key, Some(lang), theme, code)
+            builtin = Highlighter::builtin();
+            &builtin
         }
-        Some(HighlightSource::Syntax(h)) => {
-            if h.is_builtin() && lang.is_none_or(|l| l.trim().is_empty()) {
-                return Rc::from([]);
-            }
-            cached_syntax_spans(h, extra_key, lang, theme, code)
-        }
+        Some(HighlightSource::Syntax(h)) => h,
         Some(HighlightSource::Spans { f, id }) => {
-            let effective_id = match extra_key {
-                Some(ek) => hash_of((*id, ek)) | 1,
-                None => *id,
-            };
-            cached_custom_spans(effective_id, f.as_ref(), code)
+            let id = extra_key.map_or(*id, |ek| hash_of((*id, ek)) | 1);
+            return cached(hash_of((1u8, id, code)), id, None, 0, code, || {
+                let mut raw = f(code);
+                raw.retain(|s| {
+                    let (a, b) = (s.start as usize, s.end as usize);
+                    a < b && b <= code.len() && code.is_char_boundary(a) && code.is_char_boundary(b)
+                });
+                raw.sort_by_key(|s| s.start);
+                (SharedSource::new(code), raw.into())
+            });
         }
+    };
+    if highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+        return Rc::from([]);
     }
+    let code = crate::syntax::coloured_prefix(code);
+    if code.is_empty() {
+        return Rc::from([]);
+    }
+    let theme_hash = hash_of(*theme);
+    let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
+    cached(hash_of((0u8, hl_id, lang, theme_hash, code)), hl_id, lang, theme_hash, code, || {
+        let (src, highlights) = match extra_key {
+            Some(ek) => highlighter.clone().key(ek).highlight_with_src(lang, code),
+            None => highlighter.highlight_with_src(lang, code),
+        };
+        (src, theme.spans(&highlights, 0).into())
+    })
 }
 
-fn cached_syntax_spans(
+/// The spans cached under `key` for exactly this highlighter `id`, `lang`, `theme_hash` and
+/// `code`, or `compute`'s `(src, spans)`, cached for the next call.
+///
+/// Charges `src.len()` against `SPAN_CACHE`'s 1 MiB eviction cap while reporting only disjoint
+/// span bytes on `SPAN_CACHE`'s `Budget` lease; `SharedSource` leases `src.len()` directly on
+/// `SYNTAX_GAUGE` once for the lifetime of the shared `Rc`.
+fn cached(
+    key: u64,
+    id: u64,
+    lang: Option<&str>,
+    theme_hash: u64,
+    code: &str,
+    compute: impl FnOnce() -> (Rc<SharedSource>, Rc<[Span]>),
+) -> Rc<[Span]> {
+    if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
+        c.get(&key)
+            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_str() == code)
+            .map(|e| Rc::clone(&e.spans))
+    }) {
+        return hit;
+    }
+    let (src, spans) = compute();
+    let disjoint_bytes = lang.map_or(0, str::len) + spans.len() * size_of::<Span>() + 96;
+    let budget_bytes = src.len() + disjoint_bytes;
+    let entry = SpanEntry { id, lang: lang.map(Into::into), theme_hash, src, spans: Rc::clone(&spans) };
+    SPAN_CACHE.with_borrow_mut(|c| c.insert_with_weights(key, entry, budget_bytes, disjoint_bytes));
+    spans
+}
+
+#[cfg(test)]
+pub(super) fn rest_span_cache() {
+    with_span_cache(Budget::rest);
+}
+
+#[cfg(test)]
+pub(super) fn span_cache_stats() -> (usize, usize, usize, usize) {
+    SPAN_CACHE.with_borrow(|c| (c.keys().count(), c.bytes(), c.gauge_payload_bytes(), c.gauge_bytes()))
+}
+
+#[cfg(test)]
+pub(super) fn cached_syntax_src(
     highlighter: &Highlighter,
     extra_key: Option<u64>,
     lang: Option<&str>,
     theme: &SyntaxTheme,
     code: &str,
-) -> Rc<[Span]> {
+) -> Option<Rc<SharedSource>> {
+    let code = crate::syntax::coloured_prefix(code);
     let theme_hash = hash_of(*theme);
     let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
     let key = hash_of((0u8, hl_id, lang, theme_hash, code));
-    if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
-        c.get(&key)
-            .filter(|e| e.id == hl_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src == code)
-            .map(|e| e.spans.clone())
-    }) {
-        return hit;
-    }
-    let highlights = match extra_key {
-        Some(ek) => highlighter.clone().key(ek).highlight(lang, code),
-        None => highlighter.highlight(lang, code),
-    };
-    let spans: Rc<[Span]> = theme.spans(&highlights, 0).into();
-    let bytes = code.len() + spans.len() * size_of::<Span>() + 96;
-    SPAN_CACHE.with_borrow_mut(|c| {
-        c.insert(
-            key,
-            SpanEntry {
-                id: hl_id,
-                lang: lang.map(Into::into),
-                theme_hash,
-                src: code.to_owned(),
-                spans: spans.clone(),
-            },
-            bytes,
-        );
-    });
-    spans
-}
-
-fn cached_custom_spans(id: u64, f: &HighlightSpanFn, code: &str) -> Rc<[Span]> {
-    let key = hash_of((1u8, id, code));
-    if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
-        c.get(&key)
-            .filter(|e| e.id == id && e.lang.is_none() && e.theme_hash == 0 && e.src == code)
-            .map(|e| e.spans.clone())
-    }) {
-        return hit;
-    }
-    let mut raw = f(code);
-    raw.retain(|s| {
-        let a = s.start as usize;
-        let b = s.end as usize;
-        a < b && b <= code.len() && code.is_char_boundary(a) && code.is_char_boundary(b)
-    });
-    raw.sort_by_key(|s| s.start);
-    let spans: Rc<[Span]> = raw.into();
-    let bytes = code.len() + spans.len() * size_of::<Span>() + 96;
-    SPAN_CACHE.with_borrow_mut(|c| {
-        c.insert(
-            key,
-            SpanEntry { id, lang: None, theme_hash: 0, src: code.to_owned(), spans: spans.clone() },
-            bytes,
-        );
-    });
-    spans
+    SPAN_CACHE.with_borrow(|c| {
+        c.peek(&key)
+            .filter(|e| {
+                e.id == hl_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_str() == code
+            })
+            .map(|e| Rc::clone(&e.src))
+    })
 }

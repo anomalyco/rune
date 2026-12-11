@@ -3,14 +3,15 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
-
 use super::limits::{LottieAnimation, LottieError, LottieLimits};
 use super::lower::parse_lottie_slice_with_resolver;
-use super::parse::{
-    field_array, field_f64, field_i64, field_obj, field_str, parse_bounded_json,
-};
 use super::zip::{ZipEntries, read_zip_archive, validate_relative_path};
+
+mod data_uri;
+mod manifest;
+
+pub(super) use data_uri::{decode_data_uri_image, strip_utf8_bom};
+use manifest::parse_manifest;
 
 /// Strict resource limits enforced when unpacking `.lottie` (dotLottie ZIP) archives and
 /// resolving embedded or inline image assets.
@@ -165,9 +166,9 @@ impl LottieImageAsset {
         let joined = if dir.is_empty() {
             file.to_owned()
         } else if dir.ends_with('/') {
-            format!("{dir}{file}")
+            [dir, file].concat()
         } else {
-            format!("{dir}/{file}")
+            [dir, "/", file].concat()
         };
         validate_relative_path(&joined).ok()
     }
@@ -281,18 +282,16 @@ impl DotLottieArchive {
     /// Returns the raw UTF-8 JSON bytes for animation `id`.
     pub fn animation_json(&self, id: &str) -> Result<&[u8], LottieError> {
         let clean_id = validate_animation_id(id)?;
-        let candidates = match self.manifest.version {
-            DotLottieVersion::V2 => [
-                format!("a/{clean_id}.json"),
-                format!("animations/{clean_id}.json"),
-            ],
-            DotLottieVersion::V1 => [
-                format!("animations/{clean_id}.json"),
-                format!("a/{clean_id}.json"),
-            ],
+        let dirs = match self.manifest.version {
+            DotLottieVersion::V2 => ["a/", "animations/"],
+            DotLottieVersion::V1 => ["animations/", "a/"],
         };
-        for path in &candidates {
-            if let Some(data) = self.entries.files.get(path) {
+        // One buffer for both candidates, sized for the longer directory.
+        let mut path = String::with_capacity("animations/".len() + clean_id.len() + ".json".len());
+        for dir in dirs {
+            path.clear();
+            path.extend([dir, clean_id, ".json"]);
+            if let Some(data) = self.entries.files.get(&path) {
                 return Ok(data);
             }
         }
@@ -322,8 +321,10 @@ impl DotLottieArchive {
             DotLottieVersion::V2 => ["i/", "images/"],
             DotLottieVersion::V1 => ["images/", "i/"],
         };
+        let mut candidate = String::with_capacity("images/".len() + file_name.len());
         for prefix in prefixes {
-            let candidate = format!("{prefix}{file_name}");
+            candidate.clear();
+            candidate.extend([prefix, file_name]);
             if let Some(bytes) = self.entries.files.get(&candidate) {
                 return Ok(Some(Arc::clone(bytes)));
             }
@@ -402,281 +403,6 @@ impl DotLottieArchive {
                 resolver(asset)
             },
         )
-    }
-}
-
-fn parse_manifest(
-    bytes: &[u8],
-    entries: &ZipEntries,
-    limits: &DotLottieLimits,
-) -> Result<DotLottieManifest, LottieError> {
-    let manifest_limits = LottieLimits {
-        max_bytes: limits.max_manifest_bytes,
-        max_json_depth: 32,
-        max_json_values: 32_768,
-        ..limits.lottie
-    };
-    let clean_bytes = strip_utf8_bom(bytes);
-    let val = parse_bounded_json(clean_bytes, &manifest_limits)
-        .map_err(|e| LottieError::InvalidManifest(e.to_string()))?;
-    let root = val
-        .as_object()
-        .ok_or_else(|| LottieError::InvalidManifest("manifest.json root must be an object".into()))?;
-
-    let raw_animations = field_array(root, "animations")
-        .ok_or_else(|| LottieError::InvalidManifest("manifest.json missing `animations` array".into()))?;
-    if raw_animations.is_empty() {
-        return Err(LottieError::InvalidManifest(
-            "manifest.json `animations` array is empty".into(),
-        ));
-    }
-    if raw_animations.len() > limits.max_entries {
-        return Err(LottieError::ArchiveEntryLimitExceeded {
-            count: raw_animations.len(),
-            max: limits.max_entries,
-        });
-    }
-
-    let mut animations = Vec::with_capacity(raw_animations.len());
-    for entry in raw_animations {
-        let obj = entry
-            .as_object()
-            .ok_or_else(|| LottieError::InvalidManifest("animation entry must be an object".into()))?;
-        let raw_id = field_str(obj, "id")
-            .ok_or_else(|| LottieError::InvalidManifest("animation entry missing string `id`".into()))?;
-        let id = validate_animation_id(raw_id)?.to_owned();
-        if animations.iter().any(|a: &DotLottieAnimationInfo| a.id == id) {
-            return Err(LottieError::InvalidManifest(format!(
-                "duplicate animation id in manifest.json: {id}"
-            )));
-        }
-        let name = field_str(obj, "name")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let speed = field_f64(obj, "speed").filter(|s| s.is_finite() && *s > 0.0);
-        let loop_animation = obj.get("loop").map(|v| match v {
-            Value::Bool(b) => *b,
-            Value::Number(n) => n.as_i64().is_some_and(|i| i != 0),
-            _ => false,
-        });
-        let direction = field_i64(obj, "direction").and_then(|d| match d {
-            1 => Some(1i8),
-            -1 => Some(-1i8),
-            _ => None,
-        });
-        let initial_theme = field_str(obj, "initialTheme")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let mut themes = Vec::new();
-        if let Some(arr) = field_array(obj, "themes") {
-            for t in arr {
-                if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    themes.push(s.to_owned());
-                }
-            }
-        }
-        animations.push(DotLottieAnimationInfo {
-            id,
-            name,
-            speed,
-            loop_animation,
-            direction,
-            initial_theme,
-            themes,
-        });
-    }
-
-    let initial_obj = field_obj(root, "initial");
-    let initial_animation = initial_obj
-        .and_then(|o| field_str(o, "animation"))
-        .map(validate_animation_id)
-        .transpose()?
-        .map(str::to_owned);
-    let initial_state_machine = initial_obj
-        .and_then(|o| field_str(o, "stateMachine"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let themes = parse_id_list(root.get("themes"));
-    let state_machines = parse_id_list(root.get("stateMachines"));
-
-    let version_is_v2 = match root.get("version") {
-        Some(Value::String(s)) => s.trim().starts_with('2'),
-        Some(Value::Number(n)) => n.as_u64() == Some(2) || n.as_f64().is_some_and(|v| v >= 2.0),
-        _ => false,
-    };
-    let layout_is_v2 = entries.order.iter().any(|p| p.starts_with("a/"));
-    let version = if version_is_v2 || initial_obj.is_some() || layout_is_v2 {
-        DotLottieVersion::V2
-    } else {
-        DotLottieVersion::V1
-    };
-
-    let generator = field_str(root, "generator")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let author = field_str(root, "author")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    Ok(DotLottieManifest {
-        version,
-        generator,
-        author,
-        initial_animation,
-        initial_state_machine,
-        animations,
-        themes,
-        state_machines,
-    })
-}
-
-fn parse_id_list(val: Option<&Value>) -> Vec<String> {
-    let Some(arr) = val.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            out.push(s.to_owned());
-        } else if let Some(id) = item
-            .as_object()
-            .and_then(|o| field_str(o, "id"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push(id.to_owned());
-        }
-    }
-    out
-}
-
-/// Strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) if present.
-#[inline]
-pub(super) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)
-}
-
-/// Decodes a `data:image/<type>;base64,<payload>` URI under `max_bytes`.
-///
-/// Returns:
-/// - `Ok(Some((mime, bytes)))` for a valid supported image data URI within `max_bytes`
-/// - `Ok(None)` for non-`data:` strings or unsupported/non-base64 MIME types
-/// - `Err(LottieError::ImageAssetLimitExceeded)` when the decoded payload exceeds `max_bytes`
-pub(super) fn decode_data_uri_image(
-    uri: &str,
-    max_bytes: usize,
-) -> Result<Option<(String, Arc<[u8]>)>, LottieError> {
-    let trimmed = uri.trim();
-    if !trimmed.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"data:")) {
-        return Ok(None);
-    }
-    let rest = &trimmed[5..];
-    let Some((header, payload)) = rest.split_once(',') else {
-        return Ok(None);
-    };
-    let mut parts = header.split(';');
-    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-    let is_supported_image = matches!(
-        mime.as_str(),
-        "image/png"
-            | "image/jpeg"
-            | "image/jpg"
-            | "image/webp"
-            | "image/gif"
-            | "image/bmp"
-            | "image/avif"
-            | "image/jxl"
-            | "image/svg+xml"
-    );
-    let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
-    if !is_supported_image || !is_base64 {
-        return Ok(None);
-    }
-    let decoded = decode_base64_bounded(payload, max_bytes)?;
-    Ok(decoded.map(|bytes| (mime, Arc::from(bytes))))
-}
-
-/// Bounded RFC 4648 standard base64 decoder (ignores ASCII whitespace, rejects invalid chars).
-fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, LottieError> {
-    let mut non_ws = 0usize;
-    for &b in input.as_bytes() {
-        if !b.is_ascii_whitespace() {
-            non_ws += 1;
-        }
-    }
-    if non_ws == 0 {
-        return Ok(Some(Vec::new()));
-    }
-    if !non_ws.is_multiple_of(4) {
-        return Ok(None);
-    }
-    let upper_bound = (non_ws / 4).saturating_mul(3);
-    if upper_bound > max_bytes.saturating_add(2) {
-        return Err(LottieError::ImageAssetLimitExceeded { max: max_bytes });
-    }
-
-    let mut out = Vec::with_capacity(upper_bound.min(max_bytes));
-    let mut quad = [0u8; 4];
-    let mut qlen = 0usize;
-    let mut seen_pad = false;
-
-    for &b in input.as_bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        quad[qlen] = b;
-        qlen += 1;
-        if qlen < 4 {
-            continue;
-        }
-        qlen = 0;
-        if seen_pad {
-            return Ok(None);
-        }
-        let Some(v0) = b64_val(quad[0]) else { return Ok(None) };
-        let Some(v1) = b64_val(quad[1]) else { return Ok(None) };
-        let pad2 = quad[2] == b'=';
-        let pad3 = quad[3] == b'=';
-        if pad2 && !pad3 {
-            return Ok(None);
-        }
-        let add = if pad2 { 1 } else if pad3 { 2 } else { 3 };
-        if out.len().saturating_add(add) > max_bytes {
-            return Err(LottieError::ImageAssetLimitExceeded { max: max_bytes });
-        }
-        out.push((v0 << 2) | (v1 >> 4));
-        if pad2 {
-            seen_pad = true;
-            continue;
-        }
-        let Some(v2) = b64_val(quad[2]) else { return Ok(None) };
-        out.push((v1 << 4) | (v2 >> 2));
-        if pad3 {
-            seen_pad = true;
-            continue;
-        }
-        let Some(v3) = b64_val(quad[3]) else { return Ok(None) };
-        out.push((v2 << 6) | v3);
-    }
-
-    Ok(Some(out))
-}
-
-#[inline]
-fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
     }
 }
 

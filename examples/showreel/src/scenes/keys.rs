@@ -15,29 +15,19 @@ const KEYS: [(u32, &str); 16] = [
 ];
 const LIGHT: [u32; 16] = [0, 9, 9, 9, 0, 12, 0, 0, 11, 0, 9, 0, 12, 9, 0, 11];
 
-fn hits(n: i64) -> Vec<usize> {
-    let mut v = Vec::new();
-    let m = n.rem_euclid(16);
-    if [0, 3, 5, 8, 11, 13].contains(&m) {
-        v.push(8);
+fn hits(n: i64, key: usize) -> bool {
+    let step = n.rem_euclid(16);
+    match key {
+        1 => step % 2 == 1,
+        2 => step % 2 == 0,
+        5 => step == 10,
+        6 => matches!(step, 7 | 15),
+        8 => matches!(step, 0 | 3 | 5 | 8 | 11 | 13),
+        12 => step % 4 == 2,
+        13 => step == 6,
+        14 => step == 14,
+        _ => false,
     }
-    if m % 4 == 2 {
-        v.push(12);
-    }
-    v.push(if m % 2 == 0 { 2 } else { 1 });
-    if m == 7 || m == 15 {
-        v.push(6);
-    }
-    if m == 14 {
-        v.push(14);
-    }
-    if m == 10 {
-        v.push(5);
-    }
-    if m == 6 {
-        v.push(13);
-    }
-    v
 }
 
 fn press_of(t: f64, key: usize) -> f32 {
@@ -47,7 +37,7 @@ fn press_of(t: f64, key: usize) -> f32 {
         if n < 0 {
             continue;
         }
-        if hits(n).contains(&key) {
+        if hits(n, key) {
             p = p.max(pressed(t, n as f64 * EIGHTH));
         }
     }
@@ -78,7 +68,8 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         let kx = kx0 + 280.0 + i as f32 * 70.0;
         let ky = by + 46.0;
         let ang = (t_ as f32 * 0.9 + i as f32 * 1.3).sin() * 2.2 - std::f32::consts::FRAC_PI_2;
-        let (dx, dy) = (ang.cos() * 16.0, ang.sin() * 16.0);
+        let (sin, cos) = ang.sin_cos();
+        let (dx, dy) = (cos * 16.0, sin * 16.0);
         root = root.child(fx(PLASTIC, [10.0, 0.35, 0.7, 10.0]).absolute(kx, ky).size(54.0, 54.0).radius(27.0))
             .child(dot(0xf1ece1, 6.0).absolute(kx + 27.0 + dx - 3.0, ky + 27.0 + dy - 3.0));
     }

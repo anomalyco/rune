@@ -30,6 +30,12 @@ use super::{
     TruncationReport, UnsupportedFeature,
 };
 
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 fn parse_timeline_elements(
     cur: &mut JsonCursor<'_>,
 ) -> Result<(Vec<TimelineElement>, HashSet<u32>), String> {
@@ -83,15 +89,15 @@ fn parse_timeline_delta(
             let elem_id = c.parse_u32()?;
             if let Some(known) = declared_ids {
                 if !known.contains(&elem_id) {
-                    return Err(format!(
+                    return Err(invalid(format_args!(
                         "timelineDelta id {elem_id} not declared in timelineElements"
-                    ));
+                    )));
                 }
             } else if !pending_ids.contains(&elem_id) {
                 if pending_ids.len() >= MAX_CAPTURE_ELEMENTS as usize {
-                    return Err(format!(
+                    return Err(invalid(format_args!(
                         "distinct timelineDelta ids exceed MAX_CAPTURE_ELEMENTS ({MAX_CAPTURE_ELEMENTS})"
-                    ));
+                    )));
                 }
                 pending_ids.insert(elem_id);
             }
@@ -228,7 +234,7 @@ fn parse_observed_event<'a>(cur: &mut JsonCursor<'a>) -> Result<ObservedEvent, S
             scale_q: u32::try_from(a).map_err(|_| "bad scale_q".to_owned())?,
         },
         "close_req" => ObservedEventKind::CloseRequested,
-        other => return Err(format!("unknown observedEvent kind {other:?}")),
+        other => return Err(invalid(format_args!("unknown observedEvent kind {other:?}"))),
     };
     Ok(ObservedEvent {
         frame_index: req(frame_index, "observedEvent.frameIndex")?,
@@ -397,9 +403,9 @@ pub(super) fn decode_runecap_payload(bytes: &[u8]) -> Result<Runecap, CaptureErr
         let known = element_ids.as_ref();
         for id in &pending_delta_ids {
             if !known.is_some_and(|set| set.contains(id)) {
-                return Err(CaptureError::InvalidPayload(format!(
+                return Err(CaptureError::InvalidPayload(invalid(format_args!(
                     "timelineDelta id {id} not declared in timelineElements"
-                )));
+                ))));
             }
         }
     }

@@ -20,7 +20,7 @@ pub(crate) fn misspelled(dicts: &[&spellbook::Dictionary], text: &str) -> Vec<(u
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (chunk_at, chunk) in text.split_whitespace().map(|c| (c.as_ptr() as usize - text.as_ptr() as usize, c)) {
+    for (chunk_at, chunk) in text.split_whitespace().map(|c| (c.as_ptr().addr() - text.as_ptr().addr(), c)) {
         // Paths, URLs, addresses and code are not prose.
         if chunk.contains(['/', '@', '`', '_', '\\', '=', '<', '>', '{', '}']) || chunk.contains("::") {
             continue;
@@ -40,19 +40,29 @@ pub(crate) fn misspelled(dicts: &[&spellbook::Dictionary], text: &str) -> Vec<(u
 /// A word worth checking: letters (an apostrophe inside), at least two, no digits, and no
 /// capital after its first letter (an acronym or an identifier).
 pub(crate) fn checked(word: &str) -> bool {
-    let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+    // One pass over the word, not three: every word of every checked text comes through here.
+    let mut letters = 0usize;
+    for (i, c) in word.chars().enumerate() {
+        if c.is_alphabetic() {
+            letters += 1;
+        } else if c != '\'' && c != '\u{2019}' {
+            return false;
+        }
+        if i > 0 && c.is_uppercase() {
+            return false;
+        }
+    }
     letters >= 2
-        && word.chars().all(|c| c.is_alphabetic() || c == '\'' || c == '\u{2019}')
-        && !word.chars().skip(1).any(char::is_uppercase)
 }
 
 /// Suggestions for `word` across `dicts`, deduplicated in dictionary order.
 pub(crate) fn suggest(dicts: &[&spellbook::Dictionary], word: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // One scratch list, drained after each dictionary, rather than a new one per dictionary.
+    let mut found = Vec::new();
     for d in dicts {
-        let mut found = Vec::new();
         d.suggest(word, &mut found);
-        for s in found {
+        for s in found.drain(..) {
             if !out.contains(&s) {
                 out.push(s);
             }
@@ -68,7 +78,8 @@ pub(crate) fn escape_dic_word(word: &str) -> Cow<'_, str> {
     if !word.contains(['/', '\\']) {
         return Cow::Borrowed(word);
     }
-    let mut escaped = String::with_capacity(word.len() + 2);
+    // Exact size: one extra `\` byte per `/` or `\`, so a word with three never regrows.
+    let mut escaped = String::with_capacity(word.len() + word.bytes().filter(|&b| b == b'/' || b == b'\\').count());
     for ch in word.chars() {
         if ch == '/' || ch == '\\' {
             escaped.push('\\');
@@ -136,22 +147,25 @@ fn decode_bytes(bytes: &[u8], enc: Encoding) -> Option<String> {
             let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
             std::str::from_utf8(bytes).ok().map(str::to_owned)
         }
-        Encoding::Iso8859_1 => Some(bytes.iter().map(|&b| b as char).collect()),
-        Encoding::Iso8859_15 => Some(
-            bytes
-                .iter()
-                .map(|&b| match b {
-                    0xA4 => '\u{20AC}',
-                    0xA6 => '\u{0160}',
-                    0xA8 => '\u{0161}',
-                    0xB4 => '\u{017D}',
-                    0xB8 => '\u{017E}',
-                    0xBC => '\u{0152}',
-                    0xBD => '\u{0153}',
-                    0xBE => '\u{0178}',
-                    _ => b as char,
-                })
-                .collect(),
-        ),
+        Encoding::Iso8859_1 => Some(decode_single_byte(bytes, |b| b as char)),
+        Encoding::Iso8859_15 => Some(decode_single_byte(bytes, |b| match b {
+            0xA4 => '\u{20AC}',
+            0xA6 => '\u{0160}',
+            0xA8 => '\u{0161}',
+            0xB4 => '\u{017D}',
+            0xB8 => '\u{017E}',
+            0xBC => '\u{0152}',
+            0xBD => '\u{0153}',
+            0xBE => '\u{0178}',
+            _ => b as char,
+        })),
     }
+}
+
+/// Each byte as `map`'s character, into a `String` sized exactly up front: a multi-megabyte
+/// `.dic` with non-ASCII letters never regrows (and copies) itself on the way.
+fn decode_single_byte(bytes: &[u8], map: impl Fn(u8) -> char) -> String {
+    let mut out = String::with_capacity(bytes.iter().map(|&b| map(b).len_utf8()).sum());
+    out.extend(bytes.iter().map(|&b| map(b)));
+    out
 }

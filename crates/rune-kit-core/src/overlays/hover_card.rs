@@ -27,9 +27,14 @@ pub struct HoverCard {
 }
 
 impl HoverCard {
+    #[inline]
     pub fn new(key: impl Into<String>) -> HoverCard {
+        Self::new_owned(key.into())
+    }
+
+    fn new_owned(key: String) -> HoverCard {
         HoverCard {
-            key: key.into(),
+            key,
             trigger: None,
             body: Vec::new(),
             open: false,

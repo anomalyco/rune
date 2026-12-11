@@ -8,7 +8,9 @@
 # font metrics per font instance and size (`run_metrics_cache`), and `FontMetrics::from_font_instance`
 # keeps a style's per thread (64 entries, cleared by `trim_thread_caches`). Also tightens
 # `ShapedText` reservations (`char_count` exact characters/clusters, on-demand out-of-line `glyphs`,
-# exact capacity 1 for single-run `runs`/`fonts`), bounds `Shaper` LRU caps (12/12/12/16), and
+# exact capacity 1 for single-run `runs`/`fonts`), packs `ShapedCluster` to 16 bytes (24-bit
+# `char_start` + 9-bit `char_len` across `char_start_and_len` and `ShapedClusterFlags` bit 15,
+# splitting >511-char clusters cleanly), bounds `Shaper` LRU caps (12/12/12/16), and
 # exposes `Shaper::retained_bytes` / `Shaper::total_retained_bytes`. Two hooks for a host without ICU's dictionaries or the
 # fonts a script needs (Rune's web build): `dictionary::set_dictionary_segmenter` (the words, and
 # Thai, Lao, Khmer and Burmese line breaks, of runs that need a dictionary; with the

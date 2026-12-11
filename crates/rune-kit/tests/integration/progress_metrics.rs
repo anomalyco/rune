@@ -37,7 +37,7 @@ fn progress_default_fill_stays_a_pill_and_matches_explicit_kit_metrics() {
     ] {
         assert_eq!(
             ProgressMetrics::kit(&base),
-            ProgressMetrics { height: 8.0, border_width: 1.0, fill_radius: 999.0 },
+            ProgressMetrics { height: 8.0, border_width: 1.0, track_radius: 999.0, fill_radius: 999.0 },
             "{name}: default ProgressMetrics",
         );
 
@@ -82,7 +82,7 @@ fn progress_fill_radius_supports_square_and_explicit_radii_clipped_inside_rounde
 
     // Square fill inside a 4pt pill track: leading end is square (0pt), while the track clips
     // the fill to its 2pt capsule ends at 40%, 100%, 2% and indeterminate.
-    let square = ProgressMetrics { height: 4.0, border_width: 0.0, fill_radius: 0.0 };
+    let square = ProgressMetrics { height: 4.0, border_width: 0.0, track_radius: 999.0, fill_radius: 0.0 };
     for value in [Some(0.4), Some(1.0), Some(0.02), None] {
         let mut rt = Runtime::new(Case { metrics: square, value }, view, (240.0, 40.0), Env::new(true, 1.0));
         // Advance indeterminate past t=0 so the sliding bar sits inside the track.
@@ -102,7 +102,7 @@ fn progress_fill_radius_supports_square_and_explicit_radii_clipped_inside_rounde
 
     // Intermediate radius (1.5pt inside an 8pt track with 4pt capsule ends): fill uses 1.5pt
     // corners and stays clipped inside the 4pt track capsule.
-    let subtle = ProgressMetrics { height: 8.0, border_width: 0.0, fill_radius: 1.5 };
+    let subtle = ProgressMetrics { height: 8.0, border_width: 0.0, track_radius: 999.0, fill_radius: 1.5 };
     let mut rt = Runtime::new(Case { metrics: subtle, value: Some(0.5) }, view, (240.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let els = rt.elements();
@@ -113,7 +113,7 @@ fn progress_fill_radius_supports_square_and_explicit_radii_clipped_inside_rounde
     assert_eq!(unpack_clip_radii(inst.fade[3]), [4.0; 4]);
 
     // Radius >= height / 2 is already a full pill and emits no extra rounded clip mask.
-    let pill = ProgressMetrics { height: 8.0, border_width: 0.0, fill_radius: 4.0 };
+    let pill = ProgressMetrics { height: 8.0, border_width: 0.0, track_radius: 999.0, fill_radius: 4.0 };
     let mut rt = Runtime::new(Case { metrics: pill, value: Some(0.5) }, view, (240.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let els = rt.elements();

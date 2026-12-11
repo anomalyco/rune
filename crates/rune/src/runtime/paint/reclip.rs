@@ -6,6 +6,11 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::paint::inh::InhCold;
 use crate::runtime::rect::intersect;
 
+#[path = "reclip/rest.rs"]
+mod rest;
+
+pub(in crate::runtime::paint) use rest::{rest_paint_state, shrink_tight_clear, shrink_tight_vec};
+
 /// Clip edge magnitude at or past which an edge represents open `NO_CLIP` and never shifts.
 pub(super) const OPEN_EDGE: f32 = 1e6;
 
@@ -185,38 +190,185 @@ pub(super) fn near_rect(a: [f32; 4], b: [f32; 4], ref_r: [f32; 4], pow2: bool) -
     if pow2 { (0..4).all(|e| a[e].is_finite() && a[e] == b[e]) } else { (0..4).all(|e| near_coord(a[e], b[e], ref_r[e])) }
 }
 
+impl super::PaintRec {
+    #[inline(always)]
+    pub(super) fn fits(self) -> bool {
+        (self.flags & super::REC_FLAG_FITS) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_fits(&mut self, fits: bool) {
+        if fits { self.flags |= super::REC_FLAG_FITS; } else { self.flags &= !super::REC_FLAG_FITS; }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn own_hit(self) -> bool {
+        (self.flags & super::REC_FLAG_OWN_HIT) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_own_hit(&mut self, own_hit: bool) {
+        if own_hit { self.flags |= super::REC_FLAG_OWN_HIT; } else { self.flags &= !super::REC_FLAG_OWN_HIT; }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn range(self, extras: &[[u32; 2]], bit: u8) -> [u32; 2] {
+        if (self.range_mask & bit) == 0 {
+            [0, 0]
+        } else {
+            let off = (self.range_mask & (bit - 1)).count_ones() as usize;
+            extras[self.extra_base as usize + off]
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn range_mut<'a>(&self, extras: &'a mut [[u32; 2]], bit: u8) -> Option<&'a mut [u32; 2]> {
+        if (self.range_mask & bit) == 0 {
+            None
+        } else {
+            let off = (self.range_mask & (bit - 1)).count_ones() as usize;
+            extras.get_mut(self.extra_base as usize + off)
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn hits(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_HITS) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn wheel(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_WHEEL) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn overlay(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_OVERLAY) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn help(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_HELP) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn drop_hits(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_DROP) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn pages(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_PAGES) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn images(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_IMAGES) }
+
+    /// Start offsets `[hits, wheel, overlay, help, drop, pages, images]` for rebasing descendants.
+    #[inline]
+    pub(super) fn extra_starts(self, extras: &[[u32; 2]]) -> [u32; 7] {
+        [
+            self.hits(extras)[0],
+            self.wheel(extras)[0],
+            self.overlay(extras)[0],
+            self.help(extras)[0],
+            self.drop_hits(extras)[0],
+            self.pages(extras)[0],
+            self.images(extras)[0],
+        ]
+    }
+
+    /// Packs non-empty secondary ranges into `extras`, always preserving `hits` whenever `help`
+    /// or `drop` is non-empty so hit-sequence rebasing has the exact `hits[0]` base.
+    #[inline]
+    pub(super) fn store_ranges(&mut self, extras: &mut Vec<[u32; 2]>, ranges: [[u32; 2]; 7]) {
+        const BITS: [u8; 7] = [
+            super::RANGE_HITS, super::RANGE_WHEEL, super::RANGE_OVERLAY,
+            super::RANGE_HELP, super::RANGE_DROP, super::RANGE_PAGES, super::RANGE_IMAGES,
+        ];
+        let mut mask = 0u8;
+        for (bit, r) in BITS.into_iter().zip(ranges) {
+            if r[1] > r[0] { mask |= bit; }
+        }
+        if (mask & (super::RANGE_HELP | super::RANGE_DROP)) != 0 {
+            mask |= super::RANGE_HITS;
+        }
+        if mask == 0 {
+            self.extra_base = super::NONE;
+            self.range_mask = 0;
+            return;
+        }
+        self.extra_base = extras.len() as u32;
+        self.range_mask = mask;
+        for (bit, r) in BITS.into_iter().zip(ranges) {
+            if (mask & bit) != 0 { extras.push(r); }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rebase(
+        self,
+        root_inst0: u32,
+        root_starts: [u32; 7],
+        b: super::KeepBases,
+        prev_extras: &[[u32; 2]],
+        cur_extras: &mut Vec<[u32; 2]>,
+        o: usize,
+        i: usize,
+        up: u32,
+        inh: u64,
+    ) -> Self {
+        let sh = |a: [u32; 2], from: u32, to: usize| a.map(|v| v - from + to as u32);
+        let extra_base = if self.range_mask == 0 {
+            super::NONE
+        } else {
+            let new_base = cur_extras.len() as u32;
+            let mut src = self.extra_base as usize;
+            let mut rem = self.range_mask;
+            while rem != 0 {
+                let idx = rem.trailing_zeros() as usize;
+                cur_extras.push(sh(prev_extras[src], root_starts[idx], b[idx + 1]));
+                src += 1;
+                rem &= rem - 1;
+            }
+            new_base
+        };
+        super::PaintRec {
+            up,
+            inh,
+            end: self.end - o as u32 + i as u32,
+            inst: sh(self.inst, root_inst0, b[0]),
+            extra_base,
+            capture_slot: if self.capture_slot == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT },
+            ..self
+        }
+    }
+
+    /// Subtracts retained-capture start offsets `[hits, wheel, overlay, help, drop]` from every
+    /// present hit-list range in `extras` (leaving `pages` and `images` untouched).
+    #[inline]
+    pub(in crate::runtime::paint) fn rebase_retained_hit_ranges(&self, extras: &mut [[u32; 2]], bases: [u32; 5]) {
+        let mut rem = self.range_mask & super::RANGE_HIT_ANY;
+        if rem == 0 { return; }
+        let mut slot = self.extra_base as usize;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            let b = bases[idx];
+            let r = &mut extras[slot];
+            r[0] = r[0].saturating_sub(b);
+            r[1] = r[1].saturating_sub(b);
+            slot += 1;
+            rem &= rem - 1;
+        }
+    }
+
+    /// Clamps closing ends of `[hits, wheel, overlay, help, drop]` to the capture start on a
+    /// closing retained capture root.
+    #[inline]
+    pub(in crate::runtime::paint) fn clamp_retained_hit_ends(&self, extras: &mut [[u32; 2]], ends: [u32; 5]) {
+        let mut rem = self.range_mask & super::RANGE_HIT_ANY;
+        if rem == 0 { return; }
+        let mut slot = self.extra_base as usize;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            let r = &mut extras[slot];
+            r[1] = r[1].min(ends[idx]);
+            slot += 1;
+            rem &= rem - 1;
+        }
+    }
+}
+
 impl super::PaintKeep {
-    /// Drops all retained paint-keep swap arenas, records, and scratch buffers when the window
-    /// releases its GPU while hidden (`RuntimeCore::release_hidden`), preserving frame/cycle
-    /// counters and debug/test verification flags.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(in crate::runtime) fn release_hidden(&mut self) {
-        let frame = self.frame;
-        let mut cycles = std::mem::take(&mut self.cycles);
-        cycles.rest();
-        #[cfg(debug_assertions)]
-        let (check_mismatches, verify_mismatches, strict_check) =
-            (self.check_mismatches, self.verify_mismatches, self.strict_check);
-        #[cfg(any(test, debug_assertions))]
-        let force_copy = self.force_copy;
-        #[cfg(test)]
-        let allow_check_mismatch = self.allow_check_mismatch;
-        *self = Self::default();
-        self.frame = frame;
-        self.cycles = cycles;
-        #[cfg(debug_assertions)]
-        {
-            self.check_mismatches = check_mismatches;
-            self.verify_mismatches = verify_mismatches;
-            self.strict_check = strict_check;
-        }
-        #[cfg(any(test, debug_assertions))]
-        {
-            self.force_copy = force_copy;
-        }
-        #[cfg(test)]
-        {
-            self.allow_check_mismatch = allow_check_mismatch;
-        }
+    /// Invalidates cached keep records so the next paint repaints fresh rather than copying
+    /// against discarded side buffers (such as cleared `marks`).
+    #[inline]
+    pub(in crate::runtime) fn invalidate(&mut self) {
+        self.off_once = true;
+        self.key = None;
     }
 }

@@ -11,7 +11,7 @@
 mod staging;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -24,6 +24,7 @@ use objc2::{class, msg_send, sel};
 use objc2_app_kit::NSPasteboardItem;
 use objc2_app_kit::{NSPasteboard, NSView};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSString, NSURL};
+use rustc_hash::FxHashMap;
 
 use crate::platform::macos::{has_subclass, kvo_observed};
 use crate::window::FileStep;
@@ -54,8 +55,9 @@ struct Dest {
 }
 
 thread_local! {
-    /// Each content view's steps since its host last took them, by the view's address.
-    static DESTS: RefCell<HashMap<usize, Dest>> = RefCell::default();
+    /// Each content view's steps since its host last took them, by the view's address (a trusted
+    /// internal pointer key, so Fx-hashed).
+    static DESTS: RefCell<FxHashMap<usize, Dest>> = RefCell::default();
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -69,8 +71,8 @@ pub(crate) struct DropTarget {
 impl Drop for DropTarget {
     fn drop(&mut self) {
         DESTS.try_with(|d| {
-            let mut d = d.borrow_mut();
-            if d.get(&self.key).is_some_and(|dest| dest.token == self.token) { d.remove(&self.key); }
+            // One probe: remove only this registration's entry, not a later window's at the same address.
+            if let Entry::Occupied(dest) = d.borrow_mut().entry(self.key) && dest.get().token == self.token { dest.remove(); }
         }).ok();
     }
 }
@@ -89,7 +91,8 @@ fn register(key: usize) -> DropTarget {
 
 fn with_dest_mut(key: usize, token: Option<u64>, f: impl FnOnce(&mut Dest)) {
     DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key).filter(|dest| token.is_none_or(|t| dest.token == t)) {
+        let mut map = d.borrow_mut();
+        if let Some(dest) = map.get_mut(&key).filter(|dest| token.is_none_or(|t| dest.token == t)) {
             f(dest);
         }
     });
@@ -102,7 +105,11 @@ unsafe fn subclass_view(view: &AnyObject) -> bool {
     // SAFETY: caller guarantees `view` is a live ObjC object on the main thread.
     if unsafe { kvo_observed(view) } { return false; }
     let base = view.class();
-    let Ok(name) = std::ffi::CString::new(format!("RuneDrops_{}", base.name().to_string_lossy())) else { return false };
+    let base_name = base.name().to_bytes();
+    let mut bytes = Vec::with_capacity(b"RuneDrops_".len() + base_name.len() + 1);
+    bytes.extend_from_slice(b"RuneDrops_");
+    bytes.extend_from_slice(base_name);
+    let Ok(name) = std::ffi::CString::new(bytes) else { return false };
     let class = match ClassBuilder::new(&name, base) {
         Some(mut b) => {
             // SAFETY: each signature matches NSDraggingDestination's methods on NSView.

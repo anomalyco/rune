@@ -6,10 +6,9 @@
 
 use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
@@ -18,13 +17,12 @@ use rustc_hash::FxHashMap;
 use super::composite::CompositeShifts;
 use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use super::feedback::PresenterFeedback;
-use super::frame::PresenterConfig;
 use super::geom::{PopulatedRange, PresentRect};
 use super::inline::InlinePresenter;
-use super::pose::{PoseFastPathState, PoseRejectReason, PoseTelemetry};
+use super::pose::{PoseFastPathState, PoseTelemetry};
 use super::registry::TargetRegistry;
 #[cfg(not(target_arch = "wasm32"))]
-use super::threaded::{ThreadedPacing, ThreadedPresenter};
+use super::threaded::ThreadedPresenter;
 use super::types::{
     DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits, ResourceFence,
     RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration, TargetGeneration, TargetId,
@@ -34,7 +32,11 @@ use rune_core::time::Instant;
 
 mod base_sync;
 mod commit;
+mod executor;
 mod host_hit;
+mod pool;
+#[cfg(test)]
+mod pool_tests;
 mod pose;
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
@@ -91,8 +93,8 @@ struct CommittedLayerMeta {
     pinned_for_composition: bool,
     scroll: Option<ScrollConfig>,
     last_scroll_impulse_seq: Option<u64>,
-    resource_fences: Box<[ResourceFence]>,
-    hit_regions: Box<[HitRegion]>,
+    resource_fences: Vec<ResourceFence>,
+    hit_regions: Vec<HitRegion>,
 }
 
 /// Active per-frame paint capture opened when entering an `El::retained_layer` node (either
@@ -214,8 +216,10 @@ pub struct PresentBridge {
     pub chrome_paint_spans: Vec<(NodeId, u32, u32, bool)>,
     /// Retained content entries backing the currently live eligible layers.
     pub contents: Vec<RetainedLayerContent>,
-    /// Cached prior `Arc<[Instance]>` by layer id for zero-copy reuse on unchanged content.
+    /// Cached prior `Arc<Vec<Instance>>` by layer id for fallback pose & remount reuse.
     prev_contents: FxHashMap<RetainedLayerId, RetainedLayerContent>,
+    /// Bounded pool of retired capture buffers reused across steady-state retained commits.
+    capture_pool: pool::CaptureBufferPool,
     /// Preserved live poses for layers currently rendered on the multi-frame fallback path.
     last_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose>,
     /// Monotonic generation counters per retained layer id (survives remove + re-insert).
@@ -351,6 +355,7 @@ impl PresentBridge {
             chrome_paint_spans: Vec::new(),
             contents: Vec::new(),
             prev_contents: FxHashMap::default(),
+            capture_pool: pool::CaptureBufferPool::default(),
             last_fallback_poses: FxHashMap::default(),
             layer_gens: FxHashMap::default(),
             target_gens: FxHashMap::default(),
@@ -389,54 +394,6 @@ impl PresentBridge {
         }
     }
 
-    fn build_config(refresh_hz: f64, virtual_clock: bool) -> PresenterConfig {
-        let cfg = PresenterConfig::default().with_refresh_hz(refresh_hz);
-        if virtual_clock {
-            cfg.with_present_lead_s(0.0)
-        } else {
-            cfg
-        }
-    }
-
-    fn spawn_executor(
-        cfg: PresenterConfig,
-        viewport: PresentRect,
-        dpi_scale: f32,
-        prefer_threaded: bool,
-        epoch: Instant,
-        #[cfg(not(target_arch = "wasm32"))] host_waker: Arc<Mutex<Option<rune_core::Waker>>>,
-        #[cfg(not(target_arch = "wasm32"))] wake_pending: Arc<AtomicBool>,
-    ) -> Executor {
-        #[cfg(not(target_arch = "wasm32"))]
-        if prefer_threaded {
-            let observer: super::threaded::FrameObserver = Box::new(move |_frame| {
-                if wake_pending.load(Ordering::Acquire) {
-                    return;
-                }
-                let cb = host_waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(w) = cb
-                    && !wake_pending.swap(true, Ordering::AcqRel)
-                {
-                    w();
-                }
-            });
-            if let Ok(threaded) = ThreadedPresenter::spawn_with(
-                cfg,
-                viewport,
-                dpi_scale,
-                ThreadedPacing::DisplayClock { epoch },
-                Some(observer),
-            ) {
-                return Executor::Threaded(threaded);
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (prefer_threaded, epoch);
-        Executor::Inline(Box::new(InlinePresenter::with_cpu_timing(
-            cfg, viewport, dpi_scale,
-        )))
-    }
-
     /// Monotonic epoch used to convert host [`Instant`]s to presenter seconds.
     #[doc(hidden)]
     #[inline]
@@ -444,55 +401,16 @@ impl PresentBridge {
         self.epoch
     }
 
-    /// Number of times a native `ThreadedPresenter` worker thread was spawned (tests only).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Current committed scene generation for this bridge.
     #[inline]
-    pub fn threaded_spawn_count(&self) -> u64 {
-        self.threaded_spawn_count
-    }
-
-    /// Forces the native worker channel closed to test dead-worker inline recovery (tests only).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn shutdown_worker_for_test(&mut self) {
-        if let Executor::Threaded(t) = &mut self.executor {
-            t.shutdown();
-        }
+    pub fn scene_gen(&self) -> SceneGeneration {
+        self.scene_gen
     }
 
     /// Converts a monotonic host [`Instant`] to seconds since [`Self::epoch`].
     #[inline]
     pub fn secs_for_instant(&self, at: Instant) -> f64 {
         at.saturating_duration_since(self.epoch).as_secs_f64()
-    }
-
-    /// Returns `true` when backed by the native dedicated-thread `ThreadedPresenter`.
-    #[inline]
-    pub fn is_threaded(&self) -> bool {
-        match &self.executor {
-            Executor::Inline(_) => false,
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(_) => true,
-        }
-    }
-
-    /// Background presenter thread wakeup count (`0` for `InlinePresenter`).
-    #[inline]
-    pub fn worker_wakeups(&self) -> u64 {
-        match &self.executor {
-            Executor::Inline(_) => 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.worker_wakeups(),
-        }
-    }
-
-    /// Number of currently pinned resource lifetime fences inside the executor.
-    #[inline]
-    pub(super) fn active_fence_count(&self) -> usize {
-        match &self.executor {
-            Executor::Inline(p) => p.active_fence_count(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.active_fence_count(),
-        }
     }
 
     /// Returns `true` while any eligible retained layer is live (or manually driven).
@@ -565,16 +483,6 @@ impl PresentBridge {
         self.drained_z_slots.iter().any(|&slot| slot > layer_start)
     }
 
-    /// Returns `true` when the presenter still has active spring motion or unclamped scroll momentum.
-    #[inline]
-    pub fn is_animating(&self) -> bool {
-        match &self.executor {
-            Executor::Inline(p) => !p.is_idle(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => !t.is_idle() || self.has_uncomposited_frame(),
-        }
-    }
-
     /// Returns `true` when the presenter has published a newer `PresentedFrame` than the one last
     /// composited into `RuntimeCore::instances`.
     #[inline]
@@ -584,91 +492,6 @@ impl PresentBridge {
             && self
                 .latest_frame()
                 .is_some_and(|f| Some(f.frame_id) != self.last_composited_frame_id)
-    }
-
-    /// Next required host wake deadline, or `None` when settled (zero idle wakeups).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn next_wake_deadline(&self) -> Option<Instant> {
-        match &self.executor {
-            Executor::Inline(p) => {
-                let due_s = p.next_wake_time()?;
-                if !due_s.is_finite() || due_s < 0.0 {
-                    return Some(self.epoch);
-                }
-                self.epoch.checked_add(Duration::from_secs_f64(due_s))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(_) => None,
-        }
-    }
-
-    /// Installs the native window host's waker in place inside the shared `Mutex` slot without
-    /// destroying or respawning an already-running `ThreadedPresenter`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn attach_host_waker(&mut self, waker: &rune_core::Waker) {
-        let mut slot = self.host_waker.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            *slot = Some(Arc::clone(waker));
-            self.wake_pending.store(false, Ordering::Release);
-        }
-    }
-
-    /// Updates observed display refresh rate (`hz`) for future snapshots/rebuilds.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn set_refresh_hz(&mut self, hz: f64) {
-        if hz.is_finite() && hz > 0.0 && (hz - self.refresh_hz).abs() > 0.5 {
-            self.refresh_hz = hz.clamp(1.0, 1000.0);
-        }
-    }
-
-    /// Checks whether the native swap-chain configure generation changed and invalidates the
-    /// presenter surface generation when it did.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn sync_surface_swap_gen(&mut self, swap_gen: u64) {
-        if let Some(prev) = self.last_surface_swap_gen
-            && prev != swap_gen
-        {
-            self.notify_surface_changed();
-        }
-        self.last_surface_swap_gen = Some(swap_gen);
-    }
-
-    /// Invalidates the current presentation surface and requests a fresh authoritative snapshot.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn notify_surface_changed(&mut self) {
-        self.surface_gen = self.surface_gen.next();
-        self.needs_snapshot = true;
-        self.pending_present.clear();
-        self.last_target_stamped_frame_id = None;
-        if self.pose_state.armed_or_pending().is_some() {
-            let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
-        }
-        match &mut self.executor {
-            Executor::Inline(p) => p.notify_surface_changed(self.surface_gen),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => {
-                t.notify_surface_changed(self.surface_gen).ok();
-            }
-        }
-    }
-
-    /// Invalidates the graphics device on GPU loss and requests a fresh authoritative snapshot.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn notify_device_lost(&mut self) {
-        self.device_gen = self.device_gen.next();
-        self.needs_snapshot = true;
-        self.pending_present.clear();
-        self.last_target_stamped_frame_id = None;
-        if self.pose_state.armed_or_pending().is_some() {
-            let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
-        }
-        match &mut self.executor {
-            Executor::Inline(p) => p.notify_device_lost(self.device_gen),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => {
-                t.notify_device_lost(self.device_gen).ok();
-            }
-        }
     }
 
     /// Restores the non-retained base instance, mark, and overlay-hit streams before
@@ -720,45 +543,5 @@ impl PresentBridge {
         self.chrome_pose_dirty = false;
         self.last_applied_chrome = None;
         self.reset_pose_to_full_quiet();
-    }
-
-    /// Switches executor cleanly between `Inline` and native `Threaded` when `prefer_threaded`
-    /// changes across committed layers.
-    pub(super) fn ensure_executor_mode(&mut self, want_threaded: bool) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if want_threaded != self.is_threaded() {
-            self.rebuild_executor(want_threaded);
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = want_threaded;
-    }
-
-    /// Degrades a dead/disconnected `ThreadedPresenter` worker back onto a fresh `InlinePresenter`
-    /// so drained retained layer instances never render blank.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn fallback_to_inline_executor(&mut self) {
-        self.rebuild_executor(false);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn rebuild_executor(&mut self, prefer_threaded: bool) {
-        self.shutdown_executor_only();
-        let cfg = Self::build_config(self.refresh_hz, self.virtual_clock);
-        self.executor = Self::spawn_executor(
-            cfg,
-            self.viewport,
-            self.dpi_scale,
-            prefer_threaded,
-            self.epoch,
-            Arc::clone(&self.host_waker),
-            Arc::clone(&self.wake_pending),
-        );
-        if matches!(self.executor, Executor::Threaded(_)) {
-            self.threaded_spawn_count = self.threaded_spawn_count.saturating_add(1);
-        }
-        self.needs_snapshot = true;
-        self.last_composited_frame_id = None;
-        self.last_target_stamped_frame_id = None;
-        self.pending_present.clear();
     }
 }

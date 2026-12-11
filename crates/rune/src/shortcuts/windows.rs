@@ -142,6 +142,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     }
 }
 
+/// `"RuneGlobalShortcuts\0"` as UTF-16, widened at compile time instead of on each `new`.
+static CLASS_NAME: [u16; 20] = {
+    let ascii = b"RuneGlobalShortcuts\0";
+    let mut wide = [0u16; 20];
+    let mut i = 0;
+    while i < ascii.len() {
+        wide[i] = ascii[i] as u16;
+        i += 1;
+    }
+    wide
+};
+
+#[cold]
+#[inline(never)]
 fn last_error() -> ShortcutError {
     // SAFETY: Reads this thread's last Win32 status immediately after a failed call.
     native_status(unsafe { GetLastError() }.into(), ERROR_HOTKEY_ALREADY_REGISTERED.into()).unwrap_err()
@@ -149,7 +163,7 @@ fn last_error() -> ShortcutError {
 
 impl Native {
     pub(super) fn new(sink: Sink) -> Result<Self, ShortcutError> {
-        let class: Vec<u16> = "RuneGlobalShortcuts\0".encode_utf16().collect();
+        let class = &CLASS_NAME;
         let mut context = Box::new(Context {
             sink,
             ids: RefCell::default(),

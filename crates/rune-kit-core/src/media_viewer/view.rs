@@ -368,7 +368,7 @@ impl<S: 'static> MediaViewer<S> {
 
         // Top-level GPU chrome layer (stage borders + interactive A/B wipe divider & handle).
         let chrome = canvas_live(state.chrome_shape())
-            .key(format!("{}:chrome", self.key))
+            .key([self.key.as_str(), ":chrome"].concat())
             .absolute(0.0, 0.0)
             .size(vw, vh)
             .paint_order(200)
@@ -455,7 +455,7 @@ fn build_single_stage(
     let mut stage_children = Vec::with_capacity(ghost_frames.len() + 3);
     stage_children.push(
         media
-            .key(format!("{viewer_key}:{slot_name}-media"))
+            .key([viewer_key, ":", slot_name, "-media"].concat())
             .absolute(media_rel_x, media_rel_y)
             .size(pane.media.width, pane.media.height)
             .instant_changes(),
@@ -479,7 +479,7 @@ fn build_single_stage(
 
     stage_children.push(
         canvas_live(overlay)
-            .key(format!("{viewer_key}:{slot_name}-annotations"))
+            .key([viewer_key, ":", slot_name, "-annotations"].concat())
             .absolute(0.0, 0.0)
             .size(pane.stage.width, pane.stage.height)
             .paint_order(100)
@@ -488,7 +488,7 @@ fn build_single_stage(
 
     if let Some(label) = badge {
         stage_children.push(build_corner_badge(
-            format!("{viewer_key}:{slot_name}-badge"),
+            [viewer_key, ":", slot_name, "-badge"].concat(),
             label,
             8.0,
             8.0,
@@ -496,9 +496,9 @@ fn build_single_stage(
         ));
     }
 
-    el().key(format!("{viewer_key}:{slot_name}-stage"))
+    el().key([viewer_key, ":", slot_name, "-stage"].concat())
         .role("region")
-        .label(format!("Media {slot_name} stage"))
+        .label(["Media ", slot_name, " stage"].concat())
         .absolute(pane.stage.x, pane.stage.y)
         .size(pane.stage.width, pane.stage.height)
         .clip_soft(0.0)
@@ -528,7 +528,7 @@ fn build_wipe_stage(
     let mut a_children = Vec::with_capacity(ghost_frames.len() + 2);
     a_children.push(
         media_a
-            .key(format!("{viewer_key}:primary-media"))
+            .key([viewer_key, ":primary-media"].concat())
             .absolute(media_rel_x - clip_a_x, media_rel_y - clip_a_y)
             .size(primary.media.width, primary.media.height)
             .instant_changes(),
@@ -550,14 +550,14 @@ fn build_wipe_stage(
     }
     a_children.push(
         canvas_live(state.overlay_primary())
-            .key(format!("{viewer_key}:primary-annotations"))
+            .key([viewer_key, ":primary-annotations"].concat())
             .absolute(-clip_a_x, -clip_a_y)
             .size(stage.width, stage.height)
             .paint_order(90)
             .a11y_hidden(),
     );
     let clip_a = el()
-        .key(format!("{viewer_key}:wipe-clip-a"))
+        .key([viewer_key, ":wipe-clip-a"].concat())
         .absolute(clip_a_x, clip_a_y)
         .size(primary.clip.width, primary.clip.height)
         .clip_soft(0.0)
@@ -567,21 +567,21 @@ fn build_wipe_stage(
     let clip_b_x = secondary.clip.x - stage.x;
     let clip_b_y = secondary.clip.y - stage.y;
     let clip_b = el()
-        .key(format!("{viewer_key}:wipe-clip-b"))
+        .key([viewer_key, ":wipe-clip-b"].concat())
         .absolute(clip_b_x, clip_b_y)
         .size(secondary.clip.width, secondary.clip.height)
         .clip_soft(0.0)
         .instant_changes()
         .child(
             media_b
-                .key(format!("{viewer_key}:secondary-media"))
+                .key([viewer_key, ":secondary-media"].concat())
                 .absolute(media_rel_x - clip_b_x, media_rel_y - clip_b_y)
                 .size(secondary.media.width, secondary.media.height)
                 .instant_changes(),
         )
         .child(
             canvas_live(state.overlay_secondary())
-                .key(format!("{viewer_key}:secondary-annotations"))
+                .key([viewer_key, ":secondary-annotations"].concat())
                 .absolute(-clip_b_x, -clip_b_y)
                 .size(stage.width, stage.height)
                 .paint_order(90)
@@ -589,7 +589,7 @@ fn build_wipe_stage(
         );
 
     let shared_overlay = canvas_live(state.overlay_shared())
-        .key(format!("{viewer_key}:shared-annotations"))
+        .key([viewer_key, ":shared-annotations"].concat())
         .absolute(0.0, 0.0)
         .size(stage.width, stage.height)
         .paint_order(110)
@@ -598,7 +598,7 @@ fn build_wipe_stage(
     let mut stage_children = vec![clip_a, clip_b, shared_overlay];
     if let Some(label) = badge_a {
         stage_children.push(build_corner_badge(
-            format!("{viewer_key}:primary-badge"),
+            [viewer_key, ":primary-badge"].concat(),
             label,
             8.0,
             8.0,
@@ -608,7 +608,7 @@ fn build_wipe_stage(
     if let Some(label) = badge_b {
         let bx = (stage.width - 36.0).max(8.0);
         stage_children.push(build_corner_badge(
-            format!("{viewer_key}:secondary-badge"),
+            [viewer_key, ":secondary-badge"].concat(),
             label,
             bx,
             8.0,
@@ -616,7 +616,7 @@ fn build_wipe_stage(
         ));
     }
 
-    el().key(format!("{viewer_key}:wipe-stage"))
+    el().key([viewer_key, ":wipe-stage"].concat())
         .role("region")
         .label("A/B wipe comparison stage")
         .absolute(stage.x, stage.y)

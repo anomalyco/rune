@@ -1,0 +1,695 @@
+use std::time::Duration;
+
+use super::{Effect, Event, SYNC_INTERVAL, State, step};
+use crate::a11y::AccessibilityLink;
+use crate::a11y::tests_support::ak_node;
+use crate::{Cx, El, Env, LiveRegion, Runtime, Tx, col, el, text};
+
+#[test]
+fn poll_commit_pacing_coalesces_within_80ms_and_flushes_on_deadline_or_urgent() {
+    let t0 = crate::time::now();
+    let mut state = State::default();
+
+    // First background poll commit syncs immediately (0 ms) and enters CommitCooldown with no
+    // background timer armed (zero wakes for an isolated commit).
+    let fx: Vec<_> = step(
+        &mut state,
+        Event::PollCommit {
+            now: t0,
+            urgent: false,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state, State::CommitCooldown { last_sync: t0 });
+    assert_eq!(state.deadline(), None);
+
+    // Unchanged follow-up turns (e.g. frame_presented or pointer move) inside CommitCooldown
+    // MUST stay in CommitCooldown with deadline() == None (no spurious 80 ms wake timer).
+    let t_idle = t0 + Duration::from_millis(8);
+    assert!(
+        step(
+            &mut state,
+            Event::Turn {
+                now: t_idle,
+                motion: false,
+                streaming: false,
+                urgent: false,
+            },
+        )
+        .is_empty()
+    );
+    assert_eq!(state, State::CommitCooldown { last_sync: t0 });
+    assert_eq!(state.deadline(), None);
+
+    // Consecutive non-urgent poll commits within 80 ms coalesce into HoldingCommit with deadline.
+    let t1 = t0 + Duration::from_millis(16);
+    assert!(
+        step(
+            &mut state,
+            Event::PollCommit {
+                now: t1,
+                urgent: false
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        state,
+        State::HoldingCommit {
+            due: t0 + SYNC_INTERVAL
+        }
+    );
+    assert_eq!(state.deadline(), Some(t0 + SYNC_INTERVAL));
+
+    let t2 = t0 + Duration::from_millis(32);
+    assert!(
+        step(
+            &mut state,
+            Event::PollCommit {
+                now: t2,
+                urgent: false
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(state.deadline(), Some(t0 + SYNC_INTERVAL));
+
+    // Unrelated non-urgent turn (e.g. spinner/animation frame without motion/streaming) inside
+    // 80 ms does not bypass HoldingCommit.
+    let t3 = t0 + Duration::from_millis(48);
+    assert!(
+        step(
+            &mut state,
+            Event::Turn {
+                now: t3,
+                motion: false,
+                streaming: false,
+                urgent: false
+            },
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        state,
+        State::HoldingCommit {
+            due: t0 + SYNC_INTERVAL
+        }
+    );
+
+    // Deadline wake after commits stop flushes trailing state and returns cleanly to Rest.
+    let due = t0 + SYNC_INTERVAL;
+    let fx: Vec<_> = step(
+        &mut state,
+        Event::Turn {
+            now: due,
+            motion: false,
+            streaming: false,
+            urgent: false,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state, State::Rest);
+    assert_eq!(state.deadline(), None);
+
+    // Urgent poll commit inside HoldingCommit flushes immediately (0 ms) and clears deadline.
+    assert_eq!(
+        step(
+            &mut state,
+            Event::PollCommit {
+                now: due,
+                urgent: false
+            }
+        )
+        .into_iter()
+        .collect::<Vec<_>>(),
+        [Effect::SyncNow]
+    );
+    assert!(
+        step(
+            &mut state,
+            Event::PollCommit {
+                now: due + Duration::from_millis(12),
+                urgent: false
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(state.deadline(), Some(due + SYNC_INTERVAL));
+
+    let t_urgent = due + Duration::from_millis(20);
+    let fx: Vec<_> = step(
+        &mut state,
+        Event::PollCommit {
+            now: t_urgent,
+            urgent: true,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(
+        state,
+        State::CommitCooldown {
+            last_sync: t_urgent
+        }
+    );
+    assert_eq!(state.deadline(), None);
+
+    // Urgent non-poll turn (user input, focus, announcement, modal) inside HoldingCommit also
+    // flushes immediately (0 ms) and returns to Rest.
+    assert!(
+        step(
+            &mut state,
+            Event::PollCommit {
+                now: t_urgent + Duration::from_millis(10),
+                urgent: false
+            },
+        )
+        .is_empty()
+    );
+    assert!(state.deadline().is_some());
+    let fx: Vec<_> = step(
+        &mut state,
+        Event::Turn {
+            now: t_urgent + Duration::from_millis(16),
+            motion: false,
+            streaming: false,
+            urgent: true,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state, State::Rest);
+    assert_eq!(state.deadline(), None);
+}
+
+#[test]
+fn paced_link_coalesces_back_to_back_poll_commits_without_reveal_and_flushes_urgent_immediately() {
+    #[derive(Default)]
+    struct PollStreamApp {
+        pending_chunk: Option<&'static str>,
+        pending_focus: Option<&'static str>,
+        pending_announce: Option<&'static str>,
+        pending_modal: Option<bool>,
+        log: String,
+        clicks: u32,
+        modal_open: bool,
+    }
+
+    fn view(s: &PollStreamApp, _: &mut Cx<PollStreamApp>) -> El {
+        let mut root = col()
+            .key("root")
+            .size(320.0, 240.0)
+            .child(text(s.log.clone()).key("log").w_full().h(40.0))
+            .child(
+                el().key("btn")
+                    .role("button")
+                    .label(format!("Clicks {}", s.clicks))
+                    .size(120.0, 32.0)
+                    .focusable(true)
+                    .on_press(|s: &mut PollStreamApp| s.clicks += 1),
+            )
+            .child(
+                el().key("other")
+                    .role("button")
+                    .label("Other")
+                    .size(120.0, 32.0)
+                    .focusable(true)
+                    .on_press(|_: &mut PollStreamApp| {}),
+            );
+        if s.modal_open {
+            root = root.child(
+                el().key("dialog")
+                    .role("dialog")
+                    .label("Alert")
+                    .size(200.0, 100.0)
+                    .modal(true, |s: &mut PollStreamApp| s.modal_open = false),
+            );
+        }
+        root
+    }
+
+    fn poll(s: &mut PollStreamApp, _now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if let Some(chunk) = s.pending_chunk.take() {
+            s.log.push_str(chunk);
+            changed = true;
+        }
+        if let Some(target) = s.pending_focus.take() {
+            tx.focus(target, true);
+            changed = true;
+        }
+        if let Some(msg) = s.pending_announce.take() {
+            tx.announce(msg, LiveRegion::Polite);
+            changed = true;
+        }
+        if let Some(open) = s.pending_modal.take() {
+            s.modal_open = open;
+            changed = true;
+        }
+        changed
+    }
+
+    let mut rt = Runtime::new(
+        PollStreamApp {
+            log: "init".to_owned(),
+            ..Default::default()
+        },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    let t0 = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "PollStream");
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t0)
+            .is_some()
+    );
+    assert!(!rt.core().a11y_motion_active());
+    assert!(!rt.core().a11y_streaming_active());
+
+    // First background poll commit syncs immediately (0 ms) and enters CommitCooldown.
+    rt.state.pending_chunk = Some(" a");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().a11y_motion_active());
+    assert!(!rt.core().a11y_streaming_active());
+    let first = link
+        .update_paced(rt.core_mut(), &mut throttle, t0)
+        .expect("first poll commit flushes immediately");
+    assert!(
+        ak_node(&first, "log")
+            .1
+            .value()
+            .unwrap_or("")
+            .ends_with(" a")
+    );
+    assert_eq!(throttle, State::CommitCooldown { last_sync: t0 });
+    assert_eq!(throttle.deadline(), None);
+
+    // Follow-up non-urgent poll commits within 80 ms coalesce without building a tree update.
+    rt.state.pending_chunk = Some(" b");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(16))
+            .is_none(),
+        "second poll commit within 80 ms must coalesce"
+    );
+    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+
+    rt.state.pending_chunk = Some(" c");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(32))
+            .is_none(),
+        "third poll commit within 80 ms must remain held"
+    );
+    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+
+    // When commits stop, reaching the 80 ms deadline flushes the coalesced text and clears
+    // the timer deadline (zero idle wakes), returning to Rest once the cooldown elapses.
+    let t_due = t0 + SYNC_INTERVAL;
+    let settled = link
+        .update_paced(rt.core_mut(), &mut throttle, t_due)
+        .expect("deadline wake must flush trailing coalesced poll commit");
+    assert!(
+        ak_node(&settled, "log")
+            .1
+            .value()
+            .unwrap_or("")
+            .ends_with(" a b c")
+    );
+    assert_eq!(throttle, State::CommitCooldown { last_sync: t_due });
+    assert_eq!(throttle.deadline(), None);
+
+    let t_rest = t_due + SYNC_INTERVAL;
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_rest)
+            .is_none()
+    );
+    assert_eq!(throttle, State::Rest);
+    assert_eq!(throttle.deadline(), None);
+
+    // Start another burst and verify urgent events bypass the 80 ms cooldown immediately (0 ms):
+    // 1. Focus move during poll commit.
+    rt.state.pending_chunk = Some(" d");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_rest)
+            .is_some()
+    );
+    rt.state.pending_chunk = Some(" e");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(
+            rt.core_mut(),
+            &mut throttle,
+            t_rest + Duration::from_millis(12)
+        )
+        .is_none()
+    );
+    rt.state.pending_chunk = Some(" f");
+    rt.state.pending_focus = Some("other");
+    rt.frame(1.0 / 60.0);
+    let t_focus = t_rest + Duration::from_millis(20);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_focus)
+            .is_some(),
+        "focus change during poll commit must flush immediately"
+    );
+    assert_eq!(throttle.deadline(), None);
+
+    // 2. Live-region announcement during poll commit.
+    rt.state.pending_chunk = Some(" g");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(
+            rt.core_mut(),
+            &mut throttle,
+            t_focus + Duration::from_millis(10)
+        )
+        .is_none()
+    );
+    rt.state.pending_announce = Some("Ready");
+    rt.frame(1.0 / 60.0);
+    let t_ann = t_focus + Duration::from_millis(18);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_ann)
+            .is_some(),
+        "Tx::announce during poll commit must flush immediately"
+    );
+    assert_eq!(throttle.deadline(), None);
+
+    // 3. Modal open during poll commit.
+    rt.state.pending_chunk = Some(" h");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(
+            rt.core_mut(),
+            &mut throttle,
+            t_ann + Duration::from_millis(10)
+        )
+        .is_none()
+    );
+    rt.state.pending_modal = Some(true);
+    rt.frame(1.0 / 60.0);
+    let t_modal = t_ann + Duration::from_millis(18);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_modal)
+            .is_some(),
+        "modal open during poll commit must flush immediately"
+    );
+    assert_eq!(throttle.deadline(), None);
+
+    // 4. User pointer input (CommitWhy::INPUT) inside HoldingCommit flushes immediately.
+    rt.state.pending_modal = Some(false);
+    rt.frame(1.0 / 60.0);
+    let t_close = t_modal + Duration::from_millis(10);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_close)
+            .is_some()
+    );
+    rt.state.pending_chunk = Some(" i");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(
+            rt.core_mut(),
+            &mut throttle,
+            t_close + Duration::from_millis(10)
+        )
+        .is_none()
+    );
+    let btn_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn"))
+        .expect("btn")
+        .rect;
+    let (bx, by) = (
+        btn_rect[0] + btn_rect[2] * 0.5,
+        btn_rect[1] + btn_rect[3] * 0.5,
+    );
+    rt.pointer_move(bx, by);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
+    let t_input = t_close + Duration::from_millis(20);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_input)
+            .is_some(),
+        "CommitWhy::INPUT must bypass poll-commit throttle immediately"
+    );
+    assert_eq!(throttle, State::Rest);
+    assert_eq!(throttle.deadline(), None);
+}
+
+#[test]
+fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_motion_settle() {
+    use crate::ScrollSpec;
+    use crate::TouchPhase;
+
+    #[derive(Default)]
+    struct UrgentPropsApp {
+        pending_chunk: Option<&'static str>,
+        pending_proxy_focus: Option<bool>,
+        pending_a11y_modal: Option<bool>,
+        pending_live: Option<&'static str>,
+        log: String,
+        proxy_focus_second: bool,
+        a11y_modal_open: bool,
+        live_status: String,
+    }
+
+    fn view(s: &UrgentPropsApp, _: &mut Cx<UrgentPropsApp>) -> El {
+        let mut first = el()
+            .key("pf-1")
+            .role("button")
+            .label("One")
+            .size(100.0, 24.0);
+        let mut second = el()
+            .key("pf-2")
+            .role("button")
+            .label("Two")
+            .size(100.0, 24.0);
+        if s.proxy_focus_second {
+            second = second.a11y_focused();
+        } else {
+            first = first.a11y_focused();
+        }
+        let mut scroller_list = col().w(280.0);
+        for i in 0..20 {
+            scroller_list = scroller_list.child(text(format!("Row {i}")).h(30.0));
+        }
+        let mut root = col()
+            .key("root")
+            .size(320.0, 240.0)
+            .child(text(s.log.clone()).key("log").w_full().h(24.0))
+            .child(
+                text(s.live_status.clone())
+                    .key("status")
+                    .live_region(LiveRegion::Polite)
+                    .w_full()
+                    .h(24.0),
+            )
+            .child(first)
+            .child(second)
+            .child(
+                col()
+                    .key("scroller")
+                    .size(280.0, 100.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(scroller_list),
+            );
+        if s.a11y_modal_open {
+            root = root.child(
+                el().key("proxy-modal")
+                    .role("dialog")
+                    .label("Proxy Modal")
+                    .a11y_modal()
+                    .size(200.0, 80.0),
+            );
+        }
+        root
+    }
+
+    fn poll(s: &mut UrgentPropsApp, _now: f64, _tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if let Some(chunk) = s.pending_chunk.take() {
+            s.log.push_str(chunk);
+            changed = true;
+        }
+        if let Some(pf) = s.pending_proxy_focus.take() {
+            s.proxy_focus_second = pf;
+            changed = true;
+        }
+        if let Some(open) = s.pending_a11y_modal.take() {
+            s.a11y_modal_open = open;
+            changed = true;
+        }
+        if let Some(msg) = s.pending_live.take() {
+            s.live_status = msg.to_owned();
+            changed = true;
+        }
+        changed
+    }
+
+    let mut rt = Runtime::new(
+        UrgentPropsApp {
+            log: "init".to_owned(),
+            live_status: "idle".to_owned(),
+            ..Default::default()
+        },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    let t0 = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "UrgentProps");
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t0)
+            .is_some()
+    );
+
+    // Enter CommitCooldown via an isolated poll commit; an unchanged follow-up turn does NOT
+    // arm a HoldingCommit deadline.
+    rt.state.pending_chunk = Some(" x");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t0)
+            .is_some()
+    );
+    assert_eq!(throttle, State::CommitCooldown { last_sync: t0 });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(8))
+            .is_none()
+    );
+    assert_eq!(throttle, State::CommitCooldown { last_sync: t0 });
+    assert_eq!(throttle.deadline(), None);
+
+    // 1. El::a11y_focused() change inside CommitCooldown flushes immediately (0 ms).
+    rt.state.pending_proxy_focus = Some(true);
+    rt.frame(1.0 / 60.0);
+    let t1 = t0 + Duration::from_millis(16);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t1)
+            .is_some(),
+        "El::a11y_focused() change during poll commit must flush immediately"
+    );
+    assert_eq!(throttle.deadline(), None);
+
+    // 2. El::a11y_modal() toggle inside CommitCooldown flushes immediately (0 ms).
+    rt.state.pending_a11y_modal = Some(true);
+    rt.frame(1.0 / 60.0);
+    let t2 = t1 + Duration::from_millis(16);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t2)
+            .is_some(),
+        "El::a11y_modal() toggle during poll commit must flush immediately"
+    );
+    assert_eq!(throttle.deadline(), None);
+
+    // 3. El::live_region content update inside CommitCooldown flushes immediately (0 ms).
+    rt.state.pending_live = Some("3 files updated");
+    rt.frame(1.0 / 60.0);
+    let t3 = t2 + Duration::from_millis(16);
+    let live_upd = link
+        .update_paced(rt.core_mut(), &mut throttle, t3)
+        .expect("El::live_region update during poll commit must flush immediately");
+    assert_eq!(
+        ak_node(&live_upd, "status").1.value(),
+        Some("3 files updated")
+    );
+    assert_eq!(throttle.deadline(), None);
+
+    // 4. Settling out of Holding (scroll motion ends) flushes immediately even when CommitWhy::POLL
+    //    was also accumulated before settle.
+    let t_scroll = t3 + SYNC_INTERVAL;
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_scroll)
+            .is_none()
+    );
+    assert_eq!(throttle, State::Rest);
+
+    rt.touch(1, TouchPhase::Started, 140.0, 200.0, 0.0);
+    rt.frame(1.0 / 60.0);
+    rt.touch(1, TouchPhase::Moved, 140.0, 160.0, 0.016);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_scroll_active());
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_scroll)
+            .is_some()
+    );
+    assert_eq!(
+        throttle,
+        State::Cooldown {
+            last_sync: t_scroll
+        }
+    );
+
+    // Hold a scroll update inside 80 ms, then end scroll and let motion settle while a poll commit
+    // also lands.
+    rt.touch(1, TouchPhase::Moved, 140.0, 130.0, 0.032);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(
+            rt.core_mut(),
+            &mut throttle,
+            t_scroll + Duration::from_millis(16)
+        )
+        .is_none()
+    );
+    assert_eq!(
+        throttle,
+        State::Holding {
+            due: t_scroll + SYNC_INTERVAL
+        }
+    );
+
+    rt.touch(1, TouchPhase::Ended, 140.0, 130.0, 0.048);
+    for _ in 0..360 {
+        rt.frame(1.0 / 60.0);
+        if !rt.core().a11y_scroll_active() {
+            break;
+        }
+    }
+    assert!(!rt.core().a11y_scroll_active());
+    rt.state.pending_chunk = Some(" after-scroll");
+    rt.frame(1.0 / 60.0);
+    let settled = link
+        .update_paced(
+            rt.core_mut(),
+            &mut throttle,
+            t_scroll + Duration::from_millis(24),
+        )
+        .expect("settling out of Holding must flush immediately even with CommitWhy::POLL");
+    assert!(
+        ak_node(&settled, "log")
+            .1
+            .value()
+            .unwrap_or("")
+            .ends_with(" after-scroll")
+    );
+    assert_eq!(throttle, State::Rest);
+    assert_eq!(throttle.deadline(), None);
+}

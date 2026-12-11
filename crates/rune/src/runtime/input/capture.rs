@@ -10,203 +10,13 @@ use rune_motion::NodeId;
 
 mod stamp;
 pub(in crate::runtime) use stamp::InteractionStamp;
+mod press;
+pub(crate) use press::{FirstClick, Held, Hit, HitEvent, Press};
 
 use crate::PointerButton;
+#[cfg(test)]
 use crate::el::Drag;
 use crate::runtime::types::TreeState;
-
-/// Where a held press stands against its element: a browser's `:active` while it's inside.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Hit {
-    /// It follows the pointer: `inside` its element or moved off it (back on, it's inside
-    /// again), and whether it's the `second` press of a double press.
-    Tracking { inside: bool, second: bool },
-    /// A scroll under the press ([`Runtime::scroll_cancels_press`]), or a touch drag off a text
-    /// input, let go of it: the release presses nothing, wherever the pointer is, and pairs with
-    /// no other press.
-    Cancelled,
-}
-
-/// What happens to a held press against its element.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HitEvent {
-    /// The pointer moved, to `inside` the element or off it.
-    Moved { inside: bool },
-    /// Something under the press let go of it.
-    Cancel,
-}
-
-impl Hit {
-    /// A press that just went down, inside its element.
-    pub(crate) const fn down(second: bool) -> Hit { Hit::Tracking { inside: true, second } }
-
-    /// Where the press stands after `event`. A cancelled press stays cancelled.
-    #[must_use]
-    pub(crate) fn step(self, event: HitEvent) -> Hit {
-        match (self, event) {
-            (Hit::Tracking { second, .. }, HitEvent::Moved { inside }) => Hit::Tracking { inside, second },
-            (Hit::Cancelled, HitEvent::Moved { .. }) | (_, HitEvent::Cancel) => Hit::Cancelled,
-        }
-    }
-
-    /// Inside its element (whatever the window).
-    pub(crate) fn inside(self) -> bool { matches!(self, Hit::Tracking { inside: true, .. }) }
-
-    /// The second press of a double press that still follows the pointer.
-    pub(crate) fn second(self) -> bool { matches!(self, Hit::Tracking { second: true, .. }) }
-}
-
-/// The first click of a possible double press: the element, its down time, point and modality.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct FirstClick {
-    pub(crate) path: String,
-    pub(crate) at: f64,
-    pub(crate) point: (f32, f32),
-    pub(crate) touch: bool,
-}
-
-/// A press the pointer holds on element `path`.
-#[derive(Clone)]
-pub(crate) struct Held {
-    pub(crate) path: String,
-    /// The `Phase::Down` its drags carry on from.
-    pub(crate) drag: Drag,
-    pub(crate) button: PointerButton,
-    /// Where (window points) and when (`now_clock`) it went down.
-    pub(crate) at: (f32, f32),
-    pub(crate) down_at: f64,
-    pub(crate) hit: Hit,
-    /// It travelled past its click slop: it isn't a click of a double press, nor a press on an element that drags.
-    pub(crate) moved: bool,
-    /// Its element's `El::click_slop` under a mouse/pen (`None` keeps `CLICK_SLOP`; unused for touch).
-    pub(crate) click_slop: Option<f32>,
-    /// It's on a `drag_out` element and hasn't crossed this threshold (points) yet.
-    pub(crate) drag_out: Option<f32>,
-    /// The pointer left the window while it held; the leave lands on release.
-    pub(crate) left: bool,
-    /// The link of its text it began on: a release on the same link activates it.
-    pub(crate) link: Option<usize>,
-    /// It ran its element's `on_press` as it went down (`El::press_on_down`): its release
-    /// runs nothing.
-    pub(crate) pressed_on_down: bool,
-    pub(crate) touch: bool,
-    /// The `on_drag` handler that began this drag, kept so a cancel still reaches it if the
-    /// element leaves the tree or stops dragging.
-    pub(crate) drag_handler: Option<crate::el::DragFn>,
-    /// Ancestor `El::claims_drag_axis` decision state for this press.
-    pub(crate) claim: super::pointer::claim::DragClaim,
-    /// Whether the mouse press that started this gesture activated the window (`None` for touch).
-    pub(crate) activation: Option<crate::PressActivation>,
-    /// Rolling 2D pointer velocity history in logical window points per second.
-    pub(crate) vel: super::pointer::velocity::DragVelocity,
-}
-
-impl std::fmt::Debug for Held {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Held")
-            .field("path", &self.path)
-            .field("drag", &self.drag)
-            .field("button", &self.button)
-            .field("at", &self.at)
-            .field("down_at", &self.down_at)
-            .field("hit", &self.hit)
-            .field("moved", &self.moved)
-            .field("click_slop", &self.click_slop)
-            .field("drag_out", &self.drag_out)
-            .field("left", &self.left)
-            .field("link", &self.link)
-            .field("pressed_on_down", &self.pressed_on_down)
-            .field("touch", &self.touch)
-            .field("drag_handler", &self.drag_handler.is_some())
-            .field("claim", &self.claim)
-            .field("activation", &self.activation)
-            .field("vel", &self.vel)
-            .finish()
-    }
-}
-
-impl Held {
-    /// A press that just went down at `at`, inside its element and still.
-    pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default(), activation: None, vel: super::pointer::velocity::DragVelocity::new(down_at, down_at, false) }
-    }
-    pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }
-    /// `point` is within this press's movement drift slop (`TOUCH_SLOP` for touch, else `click_slop` or `CLICK_SLOP`).
-    pub(crate) fn within_slop(&self, point: (f32, f32)) -> bool { super::press_run::within_drag_slop_of(self.at, point, self.touch, self.click_slop) }
-    /// Began on link `link` of its text.
-    pub(crate) fn on_link(self, link: Option<usize>) -> Self { Self { link, ..self } }
-    /// Ran its element's `on_press` as it went down.
-    pub(crate) fn pressed_on_down(self, pressed_on_down: bool) -> Self { Self { pressed_on_down, ..self } }
-    /// Started an `on_drag` gesture on `drag_handler`.
-    pub(crate) fn drag_handler(self, drag_handler: Option<crate::el::DragFn>) -> Self { Self { drag_handler, ..self } }
-    /// Records whether the mouse press that started this gesture activated the window.
-    pub(crate) fn activation(self, activation: Option<crate::PressActivation>) -> Self { Self { activation, ..self } }
-    /// Anchors the drag velocity tracker on the active input clock.
-    pub(crate) fn velocity(self, vel: super::pointer::velocity::DragVelocity) -> Self { Self { vel, ..self } }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum Press {
-    Up { first: Option<FirstClick> },
-    Held(Box<Held>),
-}
-
-impl Default for Press {
-    fn default() -> Self { Self::Up { first: None } }
-}
-
-impl Press {
-    pub(crate) fn held(&self) -> Option<&Held> {
-        match self {
-            Self::Held(h) => Some(h),
-            Self::Up { .. } => None,
-        }
-    }
-
-    pub(crate) fn held_mut(&mut self) -> Option<&mut Held> {
-        match self {
-            Self::Held(h) => Some(h),
-            Self::Up { .. } => None,
-        }
-    }
-
-    pub(crate) fn path(&self) -> Option<&str> { self.held().map(|h| h.path.as_str()) }
-
-    pub(crate) fn is_held(&self) -> bool { matches!(self, Self::Held(_)) }
-
-    /// Held, and inside its element.
-    pub(crate) fn inside(&self) -> bool { self.held().is_some_and(Held::inside) }
-
-    /// Lets go of a held press without a click to pair: a cancel, a drag-out taking the pointer,
-    /// a modal opening. Returns it.
-    pub(crate) fn drop_held(&mut self) -> Option<Box<Held>> {
-        match std::mem::take(self) {
-            Self::Held(h) => Some(h),
-            up => {
-                *self = up;
-                None
-            }
-        }
-    }
-
-    /// The release: back up, with `first` the click a next press may pair with. Returns the
-    /// press that was held.
-    pub(crate) fn release(&mut self, first: Option<FirstClick>) -> Option<Box<Held>> {
-        let held = self.drop_held()?;
-        *self = Self::Up { first };
-        Some(held)
-    }
-
-    /// A new press takes the place of whatever came before: the first click it may pair with.
-    pub(crate) fn take_first(&mut self) -> Option<FirstClick> {
-        match self {
-            Self::Up { first } => first.take(),
-            Self::Held(_) => None,
-        }
-    }
-
-    pub(crate) fn hold(&mut self, held: Held) { *self = Self::Held(Box::new(held)); }
-}
 
 /// Which kind of link a secondary press began on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,6 +161,25 @@ pub(in crate::runtime) struct HoveredLink {
     pub(in crate::runtime) handler: crate::el::LinkHoverFn,
 }
 
+/// Active [`crate::El::on_pressing_change`] observer for the current held press.
+#[derive(Clone)]
+pub(in crate::runtime) struct PressingObserver {
+    pub(in crate::runtime) id: u64,
+    pub(in crate::runtime) path: String,
+    pub(in crate::runtime) handler: crate::el::WindowFocusFn,
+    pub(in crate::runtime) activation: Option<crate::PressActivation>,
+    pub(in crate::runtime) delivered: bool,
+}
+
+/// Ended [`crate::El::on_pressing_change`] observer awaiting its paired `false` transition.
+#[derive(Clone)]
+pub(in crate::runtime) struct PressingGone {
+    pub(in crate::runtime) id: u64,
+    pub(in crate::runtime) path: String,
+    pub(in crate::runtime) handler: crate::el::WindowFocusFn,
+    pub(in crate::runtime) delivered: bool,
+}
+
 /// Pointer position, button capture, hover/tooltip tracking, touch, autoscroll, file drops and OS
 /// drag-out sessions owned by [`crate::runtime::RuntimeCore`]. Ordered hot-first under
 /// `#[repr(C)]` so pointer position, press capture and hover state sit together at offset 0.
@@ -384,6 +213,12 @@ pub(in crate::runtime) struct PointerState {
     pub(in crate::runtime) link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
     link_hover_gone: Vec<(String, crate::el::LinkHoverFn)>,
+    /// Monotonic identifier pairing each `PressingChange(_, true, id)` with its `false` transition.
+    next_pressing_id: u64,
+    /// Active `El::on_pressing_change` observer for the current held press.
+    pub(in crate::runtime) pressing_observer: Option<Box<PressingObserver>>,
+    /// `on_pressing_change` handlers whose `false` transition was queued when ownership ended.
+    pressing_gone: Vec<PressingGone>,
     /// `on_drag` handlers of cancelled drags, kept so the queued cancelled `Up` still reaches them.
     drag_gone: Vec<(String, crate::el::DragFn)>,
     /// The presses counted into `Drag::clicks`.
@@ -436,8 +271,9 @@ impl PointerState {
         shrink_vec(&mut self.hover_within, 16);
         shrink_vec(&mut self.hover_gone, 8);
         shrink_vec(&mut self.link_hover_gone, 8);
+        shrink_vec(&mut self.pressing_gone, 8);
         shrink_vec(&mut self.other_buttons_down, 8);
-        shrink_vec(&mut self.hover_hold.shared_hovered, 8);
+        self.hover_hold.rest();
     }
 
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
@@ -462,6 +298,9 @@ impl PointerState {
             hover_gone: Vec::new(),
             link_hover: None,
             link_hover_gone: Vec::new(),
+            next_pressing_id: 0,
+            pressing_observer: None,
+            pressing_gone: Vec::new(),
             drag_gone: Vec::new(),
             hover_delays: Default::default(),
             hover_paused: false,
@@ -696,6 +535,59 @@ impl PointerState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn next_pressing_id(&mut self) -> u64 {
+        self.next_pressing_id = self.next_pressing_id.wrapping_add(1);
+        self.next_pressing_id
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn push_pressing_gone(&mut self, gone: PressingGone) {
+        self.pressing_gone.push(gone);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_pressing_gone(&mut self, id: u64) -> Option<PressingGone> {
+        self.pressing_gone.iter().position(|g| g.id == id).map(|i| self.pressing_gone.remove(i))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_all_pressing_gone(&mut self) -> Vec<PressingGone> {
+        std::mem::take(&mut self.pressing_gone)
+    }
+
+    /// Current path for queued `PressingChange` `id` (following any `rebind_press_path` shift).
+    #[inline]
+    pub(in crate::runtime) fn pressing_path_for(&self, id: u64) -> Option<&str> {
+        if let Some(obs) = self.pressing_observer.as_deref() && obs.id == id {
+            return Some(obs.path.as_str());
+        }
+        self.pressing_gone.iter().find(|g| g.id == id).map(|g| g.path.as_str())
+    }
+
+    /// Marks `id` as having delivered `true` to its `on_pressing_change` handler.
+    #[inline]
+    pub(in crate::runtime) fn mark_pressing_delivered(&mut self, id: u64) {
+        if let Some(obs) = self.pressing_observer.as_deref_mut() && obs.id == id {
+            obs.delivered = true;
+            return;
+        }
+        if let Some(g) = self.pressing_gone.iter_mut().find(|g| g.id == id) {
+            g.delivered = true;
+        }
+    }
+
+    /// Drops observer state for `id` when its queued `true` transition could not be delivered.
+    #[inline]
+    pub(in crate::runtime) fn discard_pressing_id(&mut self, id: u64) {
+        if self.pressing_observer.as_deref().is_some_and(|o| o.id == id) {
+            self.pressing_observer = None;
+        }
+        if let Some(i) = self.pressing_gone.iter().position(|g| g.id == id) {
+            self.pressing_gone.remove(i);
+        }
+    }
+
+    #[inline]
     pub(super) fn push_drag_gone(&mut self, path: String, f: crate::el::DragFn) {
         self.drag_gone.push((path, f));
     }
@@ -717,22 +609,30 @@ impl PointerState {
     }
 
     /// Follows a held press or active `on_long_press_drag` whose path shifted across an unkeyed
-    /// ancestor's sibling change.
-    pub(in crate::runtime) fn rebind_press_path(&mut self, next: &str) {
+    /// ancestor's sibling change. Returns the active `on_pressing_change` observer id when its
+    /// path also shifted so queued `PressingChange` actions can rebind.
+    pub(in crate::runtime) fn rebind_press_path(&mut self, next: &str) -> Option<u64> {
         if let Some(held) = self.press.held_mut() {
             let old = std::mem::replace(&mut held.path, next.to_owned());
+            let rebound_obs = if let Some(obs) = self.pressing_observer.as_deref_mut() && obs.path == old {
+                obs.path = next.to_owned();
+                Some(obs.id)
+            } else {
+                None
+            };
             self.press_repeat.rebind(&old, next);
             self.app_drag.rebind_path(&old, next);
             self.long_press.rebind_path(&old, next);
             self.gesture_arena.rebind_path(&old, next);
             self.hover_dirty = true;
-            return;
+            return rebound_obs;
         }
         if let Some(old) = self.long_press.active_drag_path().map(str::to_owned) {
             self.long_press.rebind_path(&old, next);
             self.gesture_arena.rebind_path(&old, next);
             self.hover_dirty = true;
         }
+        None
     }
 
     #[inline]
@@ -755,6 +655,8 @@ impl PointerState {
     /// swaps views.
     pub(in crate::runtime) fn clear_for_stage(&mut self) {
         self.press = Press::default();
+        self.pressing_observer = None;
+        self.pressing_gone.clear();
         self.end_press_repeat();
         self.secondary = Secondary::Up;
         self.clear_buttons_down();

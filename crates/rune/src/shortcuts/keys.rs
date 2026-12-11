@@ -52,8 +52,14 @@ impl Shortcut {
         let standalone = self.key == PhysicalKeyCode::PrintScreen
             || self.key_name().strip_prefix('f').is_some_and(|n| !n.is_empty());
         if standalone || self.mods & (CTRL | ALT | SUPER) != 0 { return Ok(()); }
+        Err(self.needs_modifier())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn needs_modifier(&self) -> ShortcutError {
         let names = if cfg!(any(target_os = "macos", target_os = "ios")) { "⌘, ⌃ or ⌥" } else { "Ctrl, Alt or Super" };
-        Err(ShortcutError::InvalidAccelerator(format!("{self} needs {names}")))
+        ShortcutError::InvalidAccelerator(format!("{self} needs {names}"))
     }
 
     pub fn modifiers(&self) -> crate::Mods {

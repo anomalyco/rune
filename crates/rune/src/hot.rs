@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
-use crate::tooling::{AppSpec, Args, runtime_for_configured, tree_json_core};
+use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_json_core};
 
 thread_local! {
     static ORIGINAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -281,16 +281,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// removed) is reported, not a panic: the app keeps running and the next request retries.
 fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32)) -> Result<(), String> {
     let temp = png.with_extension("tmp.png");
-    if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?; }
-    let file = std::fs::File::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+    if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?; }
+    let file = std::fs::File::create(&temp).map_err(|e| path_error(&temp, &e))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fastest);
-    encoder.write_header().map_err(|e| format!("{}: {e}", temp.display()))?.write_image_data(pixels).map_err(|e| format!("{}: {e}", temp.display()))?;
-    std::fs::rename(&temp, png).map_err(|e| format!("{}: {e}", png.display()))?;
-    let json = serde_json::to_vec_pretty(tree).map_err(|e| format!("{}: {e}", png.display()))?;
-    atomic_write(&png.with_extension("json"), &json).map_err(|e| format!("{}: {e}", png.with_extension("json").display()))
+    encoder.write_header().map_err(|e| path_error(&temp, &e))?.write_image_data(pixels).map_err(|e| path_error(&temp, &e))?;
+    std::fs::rename(&temp, png).map_err(|e| path_error(png, &e))?;
+    let json = serde_json::to_vec_pretty(tree).map_err(|e| path_error(png, &e))?;
+    let json_path = png.with_extension("json");
+    atomic_write(&json_path, &json).map_err(|e| path_error(&json_path, &e))
 }
 
 #[cfg(test)]
@@ -408,6 +409,7 @@ fn headless_core(
             renderer.set_layer_masks(core.layer_masks());
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
+            renderer.set_backdrop_filters(core.backdrop_filters());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, core.clear_color());

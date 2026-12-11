@@ -193,7 +193,7 @@ impl RuntimeCore {
         let nodes = &self.tree.nodes;
         (off_node + 1..nodes.len())
             .take_while(|&j| self.node_holds(off_node, j))
-            .any(|j| !nodes[j].selection_off && self.node_visible_at(j, x, y))
+            .any(|j| !nodes[j].selection_off() && self.node_visible_at(j, x, y))
     }
 
     /// Whether node `i` must keep primary presses / drags instead of letting an enclosing
@@ -249,13 +249,13 @@ impl RuntimeCore {
         if boxes.is_empty() {
             return None;
         }
-        boxes.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+        boxes.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
         let bands = group_bands(&boxes);
         if let Some(j) = pick_band_text(&boxes, &bands, None, x, y) {
             return Some((j, self.text_index_at(j, x, y)?));
         }
         let texts = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0);
-        let above = bands.iter().rev().find(|b| b.1 <= y);
+        let above = bands.iter().rfind(|b| b.1 <= y);
         let below = bands.iter().find(|b| b.0 > y);
         match (above, below) {
             (None, Some(b)) => texts(b).min().map(|j| (j, 0)),
@@ -291,7 +291,7 @@ impl RuntimeCore {
             let wants_check = n.selection_group()
                 || n.focus.preserve_on_press.selection
                 || n.role() == "button"
-                || (disabled_descendant.is_none() && n.selection_off);
+                || (disabled_descendant.is_none() && n.selection_off());
             if !wants_check || !self.node_visible_at(i, x, y) {
                 continue;
             }
@@ -305,7 +305,7 @@ impl RuntimeCore {
             if n.role() == "button" && blocked_descendant.is_none() {
                 blocked_descendant = Some(i);
             }
-            if disabled_descendant.is_none() && n.selection_off {
+            if disabled_descendant.is_none() && n.selection_off() {
                 disabled_descendant = Some(i);
             }
         }
@@ -315,7 +315,7 @@ impl RuntimeCore {
         }
         let off_node = disabled_descendant
             .filter(|&c| self.node_holds(g, c))
-            .or_else(|| self.tree.nodes[g].selection_off.then_some(g));
+            .or_else(|| self.tree.nodes[g].selection_off().then_some(g));
         if let Some(off) = off_node
             && !self.selection_re_enabled_at(off, x, y)
         {

@@ -197,12 +197,11 @@ fn run_sample(
 
     for f in 0..frames {
         let t = (f + 1) as f32 / frames as f32;
+        let (sin, cos) = (t * std::f32::consts::TAU).sin_cos();
         if case == "pan" {
-            let angle = t * std::f32::consts::TAU;
-            pan.set([angle.cos() * 24.0, angle.sin() * 18.0]);
+            pan.set([cos * 24.0, sin * 18.0]);
         } else {
-            let angle = t * std::f32::consts::TAU;
-            pan.set([angle.cos() * 12.0, angle.sin() * 10.0]);
+            pan.set([cos * 12.0, sin * 10.0]);
             zoom.set(1.0 + 0.25 * t);
         }
         rune::take_frame_phases();
@@ -267,7 +266,7 @@ fn main() {
                 .collect();
             for (m, name) in METRICS.iter().enumerate() {
                 let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-                v.sort_by(f64::total_cmp);
+                v.sort_unstable_by(f64::total_cmp);
                 let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
                 println!(
                     "METRIC mode={mode} case={case} metric={name} median={:.4} p95={p95:.4} n={}",

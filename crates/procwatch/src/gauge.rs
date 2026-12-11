@@ -109,7 +109,7 @@ impl Gauge {
         if self.registered.load(Relaxed) || self.registered.swap(true, Relaxed) {
             return;
         }
-        let me = self as *const Gauge as *mut Gauge;
+        let me = std::ptr::from_ref(self).cast_mut();
         for slot in &REGISTRY {
             if slot.compare_exchange(std::ptr::null_mut(), me, Relaxed, Relaxed).is_ok() {
                 return;
@@ -162,46 +162,38 @@ pub const fn gauges_enabled() -> bool {
     ON
 }
 
-/// Every gauge used so far (both external and heap breakdown), biggest first.
+/// Every registered gauge, in registration order: the one place that turns a registry slot
+/// back into a reference, rather than one `unsafe` block per reader.
 #[allow(unsafe_code)]
-pub fn gauges() -> Vec<(&'static str, i64)> {
-    let mut out: Vec<(&'static str, i64)> = REGISTRY
-        .iter()
-        .map(|slot| slot.load(Relaxed))
-        .take_while(|p| !p.is_null())
-        // SAFETY: only `&'static Gauge`s are ever stored.
-        .map(|p| unsafe { &*p })
-        .map(|g| (g.name, g.get()))
-        .collect();
-    out.sort_by_key(|b| std::cmp::Reverse(b.1));
-    out
-}
-
-/// Every external ([`Gauge::new`]) gauge used so far, biggest first.
-#[allow(unsafe_code)]
-pub fn external_gauges() -> Vec<(&'static str, i64)> {
-    let mut out: Vec<(&'static str, i64)> = REGISTRY
-        .iter()
-        .map(|slot| slot.load(Relaxed))
-        .take_while(|p| !p.is_null())
-        // SAFETY: only `&'static Gauge`s are ever stored.
-        .map(|p| unsafe { &*p })
-        .filter(|g| g.kind == GaugeKind::External)
-        .map(|g| (g.name, g.get()))
-        .collect();
-    out.sort_by_key(|b| std::cmp::Reverse(b.1));
-    out
-}
-
-#[allow(unsafe_code)]
-pub(crate) fn is_heap(name: &str) -> bool {
+fn registered() -> impl Iterator<Item = &'static Gauge> {
     REGISTRY
         .iter()
         .map(|slot| slot.load(Relaxed))
         .take_while(|p| !p.is_null())
         // SAFETY: only `&'static Gauge`s are ever stored.
         .map(|p| unsafe { &*p })
-        .any(|g| g.name == name && g.kind == GaugeKind::Heap)
+}
+
+/// `gauges`' readings, biggest first (ties by name, so the order is deterministic).
+fn biggest_first(mut out: Vec<(&'static str, i64)>) -> Vec<(&'static str, i64)> {
+    out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    out
+}
+
+/// Every gauge used so far (both external and heap breakdown), biggest first.
+pub fn gauges() -> Vec<(&'static str, i64)> {
+    biggest_first(registered().map(|g| (g.name, g.get())).collect())
+}
+
+/// Every external ([`Gauge::new`]) gauge used so far, biggest first.
+pub fn external_gauges() -> Vec<(&'static str, i64)> {
+    biggest_first(
+        registered().filter(|g| g.kind == GaugeKind::External).map(|g| (g.name, g.get())).collect(),
+    )
+}
+
+pub(crate) fn is_heap(name: &str) -> bool {
+    registered().any(|g| g.name == name && g.kind == GaugeKind::Heap)
 }
 
 #[cfg(test)]

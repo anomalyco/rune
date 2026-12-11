@@ -29,7 +29,7 @@ type TabStripRenderFn = Rc<dyn Fn(TabStripItemState<'_>) -> El>;
 pub fn aria_tab_close(button: El, tab_label: &str, tab_stop: bool) -> El {
     button
         .role("button")
-        .label(format!("Close {tab_label}"))
+        .label(["Close ", tab_label].concat())
         .focusable(tab_stop)
 }
 
@@ -130,9 +130,14 @@ pub struct TabStrip {
 
 impl TabStrip {
     /// Creates a horizontal headless tab strip keyed `key`.
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: "Tabs".into(),
             orientation: Orientation::Horizontal,
             activation: TabActivation::Automatic,

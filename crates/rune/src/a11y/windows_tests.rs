@@ -10,9 +10,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SETFOCUS,
 };
 
+use std::time::Duration;
+
 use super::{
-    FocusEffect, FocusEvent, HostFocus, NativeFocus, SharedState, flush_pending_focus,
-    focus_event_for_message, handle_focus_message, step, update_with,
+    FocusEffect, FocusEvent, HostFocus, IDLE_DEACTIVATE_GRACE, IDLE_RECHECK_INTERVAL, IdleProbe,
+    IdleProbeEffect, IdleProbeEvent, NativeFocus, SharedState, flush_pending_focus,
+    focus_event_for_message, handle_focus_message, step, step_idle_probe, try_deactivate_idle_with,
+    update_with,
 };
 use crate::a11y::{Actions, Activation, AccessibilityLink};
 use crate::machine::Effects;
@@ -614,4 +618,260 @@ fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
         drop(events);
     });
     assert_eq!(u3_raises, 1);
+}
+
+#[test]
+fn idle_probe_state_machine_arms_once_disarms_while_listening_and_rechecks_lazily() {
+    let t0 = crate::time::now();
+    let mut probe = IdleProbe::default();
+    assert_eq!(probe, IdleProbe::Inactive);
+    assert_eq!(probe.deadline(), None);
+    assert_eq!(step_idle_probe(&mut probe, IdleProbeEvent::Turn { now: t0 }), Effects::none());
+
+    // First WM_GETOBJECT arms a one-shot wake deadline at t0 + IDLE_DEACTIVATE_GRACE.
+    assert_eq!(step_idle_probe(&mut probe, IdleProbeEvent::GetObject { now: t0 }), Effects::none());
+    let due = t0 + IDLE_DEACTIVATE_GRACE;
+    assert_eq!(probe, IdleProbe::Armed { due });
+    assert_eq!(probe.deadline(), Some(due));
+
+    // Before due: no probe emitted.
+    assert_eq!(
+        step_idle_probe(&mut probe, IdleProbeEvent::Turn { now: due - Duration::from_secs(1) }),
+        Effects::none(),
+    );
+    // At due: emits ProbeNow.
+    assert_eq!(
+        step_idle_probe(&mut probe, IdleProbeEvent::Turn { now: due }),
+        Effects::one(IdleProbeEffect::ProbeNow),
+    );
+
+    // Live UIA client still listening: disarms background timer (deadline == None) and switches
+    // to lazy active-turn checks spaced by IDLE_RECHECK_INTERVAL.
+    assert_eq!(step_idle_probe(&mut probe, IdleProbeEvent::StillActive { now: due }), Effects::none());
+    let next_check = due + IDLE_RECHECK_INTERVAL;
+    assert_eq!(probe, IdleProbe::Listening { next_check });
+    assert_eq!(probe.deadline(), None, "live screen reader must arm zero background timer wakes");
+    assert_eq!(
+        step_idle_probe(&mut probe, IdleProbeEvent::Turn { now: next_check - Duration::from_secs(1) }),
+        Effects::none(),
+    );
+    assert_eq!(
+        step_idle_probe(&mut probe, IdleProbeEvent::Turn { now: next_check }),
+        Effects::one(IdleProbeEffect::ProbeNow),
+    );
+
+    // Deactivation returns to Inactive with no timer armed; later WM_GETOBJECT re-arms cleanly.
+    assert_eq!(step_idle_probe(&mut probe, IdleProbeEvent::Deactivated), Effects::none());
+    assert_eq!(probe, IdleProbe::Inactive);
+    assert_eq!(probe.deadline(), None);
+
+    let t2 = next_check + Duration::from_secs(5);
+    assert_eq!(step_idle_probe(&mut probe, IdleProbeEvent::GetObject { now: t2 }), Effects::none());
+    assert_eq!(probe.deadline(), Some(t2 + IDLE_DEACTIVATE_GRACE));
+}
+
+#[test]
+fn windows_idle_deactivation_releases_runtime_tree_outside_locks_and_reactivates() {
+    let hwnd: isize = 0x5050;
+    let sample = |h: isize| NativeFocus::from_handles(h, hwnd, hwnd);
+    let mut rt = form_rt();
+    let (shared, mut link) = make_shared(hwnd, sample(hwnd));
+
+    // 1. Activate as a one-off WM_GETOBJECT probe does and deliver the initial full tree.
+    let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
+    let t0 = crate::time::now();
+    {
+        let mut s = shared.state.borrow_mut();
+        let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: t0 });
+        assert!(s.adapter.is_active());
+    }
+    assert!(rt.core().host.a11y().is_some());
+    assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t0 + IDLE_DEACTIVATE_GRACE));
+
+    // 2. Before grace period: probe does not fire and runtime stays active.
+    let before = t0 + Duration::from_secs(5);
+    assert!(!try_deactivate_idle_with(
+        &shared,
+        hwnd,
+        before,
+        |a| a.try_deactivate_idle_at(before, IDLE_DEACTIVATE_GRACE, false),
+        &sample,
+        drop,
+    ));
+    assert!(shared.state.borrow().adapter.is_active());
+
+    // 3. At grace deadline with a live UIA client listening: stays active and disarms timer.
+    let t1 = t0 + IDLE_DEACTIVATE_GRACE + Duration::from_secs(1);
+    assert!(!try_deactivate_idle_with(
+        &shared,
+        hwnd,
+        t1,
+        |a| a.try_deactivate_idle_at(t1, IDLE_DEACTIVATE_GRACE, true),
+        &sample,
+        drop,
+    ));
+    assert!(shared.state.borrow().adapter.is_active());
+    assert_eq!(shared.state.borrow().idle_probe.deadline(), None);
+
+    // 4. After IDLE_RECHECK_INTERVAL with no live UIA client: deactivates, calls disconnect
+    //    thunk with RefCell unlocked, and pushes Inbox::deactivate so runtime drops A11yTree.
+    let t2 = t1 + IDLE_RECHECK_INTERVAL;
+    let mut disconnected_unlocked = false;
+    assert!(try_deactivate_idle_with(
+        &shared,
+        hwnd,
+        t2,
+        |a| {
+            a.try_deactivate_idle_at(t2, IDLE_DEACTIVATE_GRACE, false).map(|disconnect| {
+                let shared_ref = &shared;
+                let flag = &mut disconnected_unlocked;
+                move || {
+                    assert!(
+                        shared_ref.state.try_borrow_mut().is_ok(),
+                        "RefCell borrow must be released before UiaDisconnectProvider",
+                    );
+                    disconnect();
+                    *flag = true;
+                }
+            })
+        },
+        &sample,
+        drop,
+    ));
+    assert!(disconnected_unlocked);
+    assert!(!shared.state.borrow().adapter.is_active());
+    assert_eq!(shared.state.borrow().idle_probe, IdleProbe::Inactive);
+
+    assert!(link.service(&mut rt, "Form").is_none(), "deactivation produces no tree update");
+    assert!(rt.core().host.a11y().is_none(), "runtime A11yTree dropped after idle deactivation");
+
+    // 5. Subsequent WM_GETOBJECT (e.g. Narrator/NVDA starting later) cleanly re-activates and
+    //    rebuilds the full tree with preserved host focus.
+    let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
+    assert!(shared.state.borrow().adapter.is_active());
+    assert!(rt.core().host.a11y().is_some());
+    assert!(adapter_is_host_focused(&shared));
+}
+
+#[test]
+fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
+    let hwnd: isize = 0x5051;
+    let sample = |h: isize| NativeFocus::from_handles(h, hwnd, hwnd);
+    let mut rt = form_rt();
+    let (shared, mut link) = make_shared(hwnd, sample(hwnd));
+
+    let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
+    let t0 = crate::time::now();
+    {
+        let mut s = shared.state.borrow_mut();
+        let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: t0 });
+        assert!(s.adapter.is_active() && !s.adapter.is_placeholder());
+    }
+
+    // Idle deactivation runs disconnect() with RefCell unlocked; simulate a nested WM_GETOBJECT
+    // arriving during UiaDisconnectProvider that transitions Inactive -> Placeholder and upgrades
+    // Inbox from Deactivate -> Reactivate.
+    let t1 = t0 + IDLE_DEACTIVATE_GRACE + Duration::from_secs(1);
+    let mut reentered = false;
+    assert!(try_deactivate_idle_with(
+        &shared,
+        hwnd,
+        t1,
+        |a| {
+            a.try_deactivate_idle_at(t1, IDLE_DEACTIVATE_GRACE, false).map(|disconnect| {
+                let shared_ref = &shared;
+                let flag = &mut reentered;
+                move || {
+                    disconnect();
+                    let res = {
+                        let mut s = shared_ref.state.borrow_mut();
+                        let s = &mut *s;
+                        let r = s.adapter.handle_wm_getobject(
+                            WPARAM(0),
+                            LPARAM(OBJID_CLIENT as isize),
+                            &mut s.activation,
+                        );
+                        if r.is_some() {
+                            let _ = step_idle_probe(
+                                &mut s.idle_probe,
+                                IdleProbeEvent::GetObject { now: t1 },
+                            );
+                        }
+                        r
+                    };
+                    assert!(res.is_some());
+                    drop(res);
+                    *flag = true;
+                }
+            })
+        },
+        &sample,
+        drop,
+    ));
+    assert!(reentered);
+    assert!(shared.state.borrow().adapter.is_placeholder());
+
+    // Before receive_core processes Asked::Reactivate, an unrelated frame produces no delta from
+    // AccessibilityLink::update_paced, and even a direct delta (tree: None) passed to update_with
+    // must not panic or transition the fresh Placeholder.
+    rt.update(|s, _| s.presses += 1);
+    rt.frame(1.0 / 60.0);
+    let mut throttle = crate::a11y::throttle::State::default();
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t1).is_none(),
+        "pending Asked::Reactivate must suppress incremental delta emission",
+    );
+    let delta = accesskit::TreeUpdate {
+        nodes: Vec::new(),
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: accesskit::NodeId(0),
+    };
+    let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
+    update_with(&shared, hwnd, delta, &sample, &mut ignore);
+    assert!(
+        shared.state.borrow().adapter.is_placeholder(),
+        "delta update must not corrupt a fresh Placeholder",
+    );
+
+    // Once receive_core runs via link.service, Asked::Reactivate rebuilds a full tree (tree: Some)
+    // and transitions Placeholder -> Active cleanly.
+    let full = link.service(&mut rt, "Form").expect("reactivation full tree");
+    assert!(full.tree.is_some(), "reactivation must emit a full TreeInfo");
+    update_with(&shared, hwnd, full, &sample, &mut ignore);
+    assert!(shared.state.borrow().adapter.is_active());
+    assert!(!shared.state.borrow().adapter.is_placeholder());
+    assert!(adapter_is_host_focused(&shared));
+}
+
+#[test]
+fn vendored_accesskit_windows_idle_deactivation_and_shrink_are_in_patch() {
+    let adapter_rs =
+        include_str!("../../../../vendor/accesskit_windows/src/adapter.rs").replace("\r\n", "\n");
+    let context_rs =
+        include_str!("../../../../vendor/accesskit_windows/src/context.rs").replace("\r\n", "\n");
+    let patch =
+        include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+
+    for needle in ["try_deactivate_idle", "is_placeholder"] {
+        assert!(
+            adapter_rs.contains(needle),
+            "vendor/accesskit_windows/src/adapter.rs must implement `{needle}`",
+        );
+        assert!(
+            patch.contains(needle),
+            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves idle deactivation",
+        );
+    }
+
+    for needle in ["try_take_if_unreferenced", "SHRINK_MIN_CAP"] {
+        assert!(
+            context_rs.contains(needle),
+            "vendor/accesskit_windows/src/context.rs must implement `{needle}`",
+        );
+        assert!(
+            patch.contains(needle),
+            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves refcount gating and 2x shrink",
+        );
+    }
 }

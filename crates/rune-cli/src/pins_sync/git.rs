@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{manifest_at, read_text, short_rev};
-use crate::args::SyncArgs;
+use crate::args::{SyncArgs, error_fmt};
 use crate::config::{canonical_or_self, parse_toml};
 use crate::git_rev;
 use crate::pins::{collect_dep_entries, required_patches_from_manifest};
@@ -27,40 +27,29 @@ pub(super) fn resolve_target(
     if let Some(peer) = &opts.from_peer {
         let manifest = resolve_peer_manifest(peer, cwd)?;
         let rev = peer_rune_rev(&manifest)?;
-        return Ok(TargetRevision {
-            rev,
-            peer_dir: manifest.parent().map(Path::to_path_buf),
-        });
+        let peer_dir = manifest.parent().map(Path::to_path_buf);
+        return Ok(TargetRevision { rev, peer_dir });
     }
-    if let Some(rev) = &opts.rev {
-        return Ok(TargetRevision {
-            rev: rev.clone(),
-            peer_dir: None,
-        });
-    }
-    if let Some(rune_manifest) = rune_manifest {
-        let dir = rune_manifest.parent().unwrap_or(Path::new("."));
-        return Ok(TargetRevision {
-            rev: checkout_rev(dir)?,
-            peer_dir: None,
-        });
-    }
-    let rev = git_rev::resolve_remote_dev_rev(DEFAULT_REPO_URL).ok_or_else(|| {
-        CliError::new(
-            "could not resolve anomalyco/rune dev via git ls-remote; pass --rev or --rune-manifest",
-        )
-    })?;
-    Ok(TargetRevision {
-        rev,
-        peer_dir: None,
-    })
+    let rev = if let Some(rev) = &opts.rev {
+        rev.clone()
+    } else if let Some(rune_manifest) = rune_manifest {
+        checkout_rev(rune_manifest.parent().unwrap_or(Path::new(".")))?
+    } else {
+        git_rev::resolve_remote_dev_rev(DEFAULT_REPO_URL).ok_or_else(|| {
+            CliError::new(
+                "could not resolve anomalyco/rune dev via git ls-remote; pass --rev or --rune-manifest",
+            )
+        })?
+    };
+    let peer_dir = None;
+    Ok(TargetRevision { rev, peer_dir })
 }
 
 /// The rev a local Rune checkout stands for: its `HEAD` when that is on upstream `dev`,
 /// otherwise the newest upstream commit beneath it, so unpushed work is never pinned.
 fn checkout_rev(dir: &Path) -> Result<String, CliError> {
     let head = git_rev::git_head_rev(dir).ok_or_else(|| {
-        CliError::new(format!(
+        error_fmt(format_args!(
             "could not read HEAD from {}; pass --rev",
             dir.display()
         ))
@@ -103,7 +92,7 @@ pub(super) fn required_patches_at(manifest: &Path, rev: &str) -> Result<Vec<Stri
                 .and_then(|name| name.to_str())
                 .unwrap_or("Cargo.toml");
             run_git(dir, &["show", &format!("{rev}:./{file}")]).map_err(|err| {
-                CliError::new(format!(
+                error_fmt(format_args!(
                     "cannot read {file} at {rev} in {}: {}; run `git fetch` there or pass \
                      --rune-manifest for a checkout that has it",
                     dir.display(),
@@ -114,14 +103,14 @@ pub(super) fn required_patches_at(manifest: &Path, rev: &str) -> Result<Vec<Stri
         _ => read_text(manifest)?,
     };
     required_patches_from_manifest(&text)
-        .map_err(|err| CliError::new(format!("{}: {err}", manifest.display())))
+        .map_err(|err| error_fmt(format_args!("{}: {err}", manifest.display())))
 }
 
 /// Reads the single Rune rev pinned by a peer workspace's manifest (dependencies and patches).
 pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
     let text = read_text(peer_manifest)?;
     let doc = parse_toml(&text, peer_manifest)?;
-    let revs: BTreeSet<String> = collect_dep_entries(&doc)
+    let mut revs: Vec<String> = collect_dep_entries(&doc)
         .into_iter()
         .filter(|entry| {
             entry
@@ -131,23 +120,30 @@ pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
         })
         .filter_map(|entry| entry.rev)
         .map(|rev| rev.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let mut revs = revs.into_iter();
-    match (revs.next(), revs.next()) {
-        (None, _) => Err(CliError::new(format!(
+    if revs.len() == 1 {
+        return Ok(revs.swap_remove(0));
+    }
+    Err(peer_rev_error(peer_manifest, &revs))
+}
+
+/// The error for a peer manifest that pins no Rune rev, or more than one.
+#[cold]
+#[inline(never)]
+fn peer_rev_error(peer_manifest: &Path, revs: &[String]) -> CliError {
+    if revs.is_empty() {
+        return error_fmt(format_args!(
             "{} has no anomalyco/rune git dependency with a `rev`; pin the peer first",
             peer_manifest.display()
-        ))),
-        (Some(rev), None) => Ok(rev),
-        (Some(first), Some(second)) => {
-            let listed: Vec<String> = [first, second].into_iter().chain(revs).collect();
-            Err(CliError::new(format!(
-                "{} pins more than one Rune rev ({}); make the peer agree first",
-                peer_manifest.display(),
-                listed.join(", ")
-            )))
-        }
+        ));
     }
+    error_fmt(format_args!(
+        "{} pins more than one Rune rev ({}); make the peer agree first",
+        peer_manifest.display(),
+        revs.join(", ")
+    ))
 }
 
 /// Fetches `Cargo.toml` at `rev` from `url` without downloading the rest of the tree.
@@ -159,7 +155,7 @@ pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
 /// without it.
 pub fn fetch_manifest_at(url: &str, rev: &str) -> Result<String, CliError> {
     let scratch = FetchScratch::new()?;
-    let dir = scratch.path();
+    let dir = scratch.path.as_path();
     run_git(dir, &["init", "-q"])?;
     run_git(dir, &["remote", "add", "origin", url])?;
     run_git(dir, &["config", "remote.origin.promisor", "true"])?;
@@ -185,7 +181,7 @@ pub fn fetch_manifest_at(url: &str, rev: &str) -> Result<String, CliError> {
     }
     let text = run_git(dir, &["show", "FETCH_HEAD:Cargo.toml"])?;
     if text.trim().is_empty() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "fetched an empty Cargo.toml at {rev} from {url}"
         )));
     }
@@ -196,7 +192,7 @@ pub fn fetch_manifest_at(url: &str, rev: &str) -> Result<String, CliError> {
 fn resolve_peer_manifest(path: &Path, cwd: &Path) -> Result<PathBuf, CliError> {
     let manifest = manifest_at(path, cwd);
     if !manifest.is_file() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "peer manifest not found: {}",
             manifest.display()
         )));
@@ -211,16 +207,16 @@ pub(super) fn peer_origin_url(dir: &Path) -> Result<String, CliError> {
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .map_err(|err| CliError::new(format!("failed to run git in {}: {err}", dir.display())))?;
+        .map_err(|err| error_fmt(format_args!("failed to run git in {}: {err}", dir.display())))?;
     if !output.status.success() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "could not read the peer repository's `origin` in {}; --peer-rev needs a git checkout",
             dir.display()
         )));
     }
     let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if url.is_empty() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "peer repository {} has no `origin` URL",
             dir.display()
         )));
@@ -230,28 +226,33 @@ pub(super) fn peer_origin_url(dir: &Path) -> Result<String, CliError> {
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, CliError> {
     let output = Command::new("git")
-        .args([
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=10",
-        ])
+        .args(["-c", "http.lowSpeedLimit=1000"])
+        .args(["-c", "http.lowSpeedTime=10"])
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .map_err(|err| CliError::new(format!("failed to run git: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("failed to run git: {err}")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(3).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
-        return Err(CliError::new(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            tail.join("\n")
-        )));
+        return Err(git_failure(args, &output.stderr));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(utf8_or_lossy(output.stdout))
+}
+
+#[cold]
+#[inline(never)]
+fn git_failure(args: &[&str], stderr: &[u8]) -> CliError {
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut tail: Vec<_> = stderr.lines().rev().take(3).collect();
+    tail.reverse();
+    error_fmt(format_args!("git {} failed: {}", args.join(" "), tail.join("\n")))
+}
+
+/// Takes `bytes` as a `String` without a copy when they are valid UTF-8 (git's usual output),
+/// replacing invalid sequences only when there are some.
+fn utf8_or_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 /// A fresh temporary folder for one fetch, removed on drop.
@@ -275,17 +276,13 @@ impl FetchScratch {
                 Ok(()) => return Ok(Self { path }),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(err) => {
-                    return Err(CliError::new(format!(
+                    return Err(error_fmt(format_args!(
                         "failed to create {}: {err}",
                         path.display()
                     )));
                 }
             }
         }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
     }
 }
 

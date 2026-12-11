@@ -6,11 +6,14 @@
 //! through [`ImageCache`](crate::ImageCache), and strict ZIP-bomb and SSRF URL security guards.
 
 mod cache;
+mod config;
 mod handle;
+mod key;
 mod url;
 mod worker;
 
-pub use cache::{LottieCache, LottieCacheConfig, LottieCacheStats};
+pub use cache::LottieCache;
+pub use config::{LottieCacheConfig, LottieCacheStats};
 pub use handle::{Lottie, LottieId, LottieStatus};
 pub use url::LottieUrlPolicy;
 

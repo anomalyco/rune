@@ -45,7 +45,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         let y = gy + r as f32 * (th + gap) + th / 2.0;
         root = root.child(fx(SHOCK, [x, y, tp as f32 + 0.03, 22.0]).key(format!("shock-{cc}-{r}")).effect_backdrop(true).absolute(0.0, 0.0).size(W, H));
     }
-    let path: Vec<(f64, f32, f32)> = TAPS.iter().map(|(tp, cc, r)| (tp - 0.42, gx + *cc as f32 * (tw + gap) + tw / 2.0, gy + *r as f32 * (th + gap) + th / 2.0)).collect();
-    let taps: Vec<f64> = TAPS.iter().map(|x| x.0).collect();
+    let path = TAPS.map(|(tp, cc, r)| (tp - 0.42, gx + cc as f32 * (tw + gap) + tw / 2.0, gy + r as f32 * (th + gap) + th / 2.0));
+    let taps = TAPS.map(|(tp, _, _)| tp);
     root.child(pointer_at(t_, [700.0, 500.0], &path, &taps))
 }

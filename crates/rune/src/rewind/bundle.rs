@@ -102,9 +102,18 @@ impl Clip {
     /// Up to `TILES` frames: every jump first, then the busiest of the rest, in order.
     fn pick_tiles(&self, range: Range<usize>) -> Vec<usize> {
         let mut picked: Vec<usize> = range.clone().filter(|&k| self.has_jump(k)).take(TILES).collect();
-        let mut rest: Vec<usize> = range.clone().filter(|&k| !self.has_jump(k) && self.activity(k) > 0.0).collect();
-        rest.sort_by(|a, b| self.activity(*b).total_cmp(&self.activity(*a)));
-        picked.extend(rest.into_iter().take(TILES.saturating_sub(picked.len())));
+        let need = TILES.saturating_sub(picked.len());
+        if need > 0 {
+            let mut rest: Vec<usize> = range.clone().filter(|&k| !self.has_jump(k) && self.activity(k) > 0.0).collect();
+            if rest.len() > need {
+                let (top, _, _) = rest.select_nth_unstable_by(need, |a, b| {
+                    self.activity(*b).total_cmp(&self.activity(*a)).then_with(|| a.cmp(b))
+                });
+                picked.extend_from_slice(top);
+            } else {
+                picked.extend(rest);
+            }
+        }
         if picked.is_empty() { picked.push(range.end.saturating_sub(1)); }
         picked.sort_unstable();
         picked
@@ -172,7 +181,18 @@ impl Clip {
                 }
             }
         }
-        most.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (i, m) in most.iter_mut().enumerate() {
+            m.0 = i as u32;
+        }
+        let cmp = |a: &(u32, usize, f32, usize, String), b: &(u32, usize, f32, usize, String)| {
+            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0))
+        };
+        if most.len() > 12 {
+            let (top, _, _) = most.select_nth_unstable_by(12, cmp);
+            top.sort_unstable_by(cmp);
+        } else {
+            most.sort_unstable_by(cmp);
+        }
         if !most.is_empty() {
             writeln!(s, "## Moved most\n").ok();
             for (_, n, _, k, label) in most.iter().take(12) {

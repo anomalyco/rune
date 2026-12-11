@@ -293,14 +293,14 @@ impl Importer {
         // own reference.
         let handle: HANDLE =
             unsafe { device.OpenSharedHandleByName(&HSTRING::from(name), GENERIC_ALL.0) }
-                .map_err(|e| format!("open shared {name:?}: {e}"))?;
+                .map_err(|e| open_shared_err(name, &e))?;
         let mut object: Option<T> = None;
         // SAFETY: `handle` is the live handle opened above; `object` receives a new reference.
         let opened = unsafe { device.OpenSharedHandle(handle, &mut object) };
         // SAFETY: `handle` is ours and closed once; the opened object keeps the resource alive.
         unsafe { CloseHandle(handle) }.ok();
-        opened.map_err(|e| format!("open shared {name:?}: {e}"))?;
-        object.ok_or_else(|| format!("open shared {name:?}: no object"))
+        opened.map_err(|e| open_shared_err(name, &e))?;
+        object.ok_or_else(|| open_shared_err(name, &"no object"))
     }
 
     fn open_handle<T: Interface>(&self, handle: &OwnedHandle) -> Result<T, String> {
@@ -315,6 +315,13 @@ impl Importer {
             .map_err(|e| format!("open shared NT handle: {e}"))?;
         object.ok_or_else(|| "open shared NT handle: no object".into())
     }
+}
+
+/// Formats a failure to open the named shared object `name`; outlined off the import path.
+#[cold]
+#[inline(never)]
+fn open_shared_err(name: &str, why: &dyn std::fmt::Display) -> String {
+    format!("open shared {name:?}: {why}")
 }
 
 /// Keeps `retired` fences alive until an empty wgpu submission placed strictly after every

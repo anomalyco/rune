@@ -122,6 +122,14 @@ impl Default for OutlineStore {
 }
 
 impl OutlineStore {
+    /// Rows the GPU outline texture starts at and shrinks back to when settled (64 KiB).
+    #[doc(hidden)]
+    pub const MIN_ROWS: u32 = 4;
+    /// Active soft ceiling (256 rows = 4 MiB) enforced on unpinned frame boundaries so the store
+    /// never drifts toward [`MAX_ROWS`] (32 MiB) across long sessions while still permitting
+    /// single-frame bursts and pinned text flights up to [`MAX_ROWS`].
+    pub(crate) const ACTIVE_SOFT_ROWS: u32 = 256;
+
     /// An unallocated placeholder store, for [`crate::TextSystem::empty`].
     pub(crate) fn empty() -> Self {
         OutlineStore {
@@ -438,6 +446,14 @@ impl OutlineStore {
         self.hints.iter().find_map(|(&bits, &at)| (at == record).then_some(bits))
     }
 
+    /// Whether live texels grew past [`Self::ACTIVE_SOFT_ROWS`] (4 MiB), signalling a GPU-backed
+    /// [`crate::Atlas`] to promote settled fills into `Residency::GpuMask` and compact the store
+    /// on an unpinned frame boundary without evicting warm masks.
+    #[inline]
+    pub(crate) fn exceeds_active_soft_rows(&self) -> bool {
+        (self.used as u32).div_ceil(WIDTH) > Self::ACTIVE_SOFT_ROWS.min(self.max_rows)
+    }
+
     /// Starts again when a record didn't fit last frame, unless glyphs drawn earlier must stay
     /// (`pinned`); whether it did. Records are valid until then.
     pub(crate) fn begin_frame(&mut self, pinned: bool) -> bool {
@@ -645,6 +661,32 @@ impl OutlineStore {
             }
         };
         (allocated, used, allocated.saturating_sub(evictable), evictable)
+    }
+
+    /// Whether any newly appended outline texels have not yet been uploaded to the GPU.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_dirty_texels(&self) -> bool {
+        self.dirty_texels.is_some()
+    }
+
+    /// Advances the outline generation counter (used when settled GPU-only masks are invalidated
+    /// after the outline store was already released).
+    #[inline]
+    pub(crate) fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn glyph_entries(&self) -> usize {
+        self.glyphs.len()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn hint_entries(&self) -> usize {
+        self.hints.len()
     }
 
     /// Discards pending dirty tracking without uploading (used when rows exceed a device limit).

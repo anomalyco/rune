@@ -51,7 +51,7 @@ fn derived_nested_cold_and_warm_reads_reach_region_with() {
     let cache = guard.finish().0;
     assert_eq!(cache.builds, 3, "warm outer hits must propagate inner dependencies");
     assert_eq!(*outer.get(|| panic!("already recomputed")), 8);
-    assert!(result.memo.is_some());
+    assert!(result.cold.has_memo());
     assert!(!region_warnings().iter().any(|w| w.contains("derived-parent")));
 }
 

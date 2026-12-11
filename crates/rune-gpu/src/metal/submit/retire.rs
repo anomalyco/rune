@@ -186,7 +186,7 @@ impl Shared {
             // Drop the completed command buffer before any object it referenced without retaining.
             drop(cb);
             drop(drawable);
-            keep.clear();
+            keep.clear_for_reuse();
             if keep.capacity() > 0 {
                 emptied = Some(keep);
             }

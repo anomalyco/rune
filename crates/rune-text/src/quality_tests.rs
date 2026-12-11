@@ -185,7 +185,7 @@ fn stale_layouts_stay_within_their_budget_newest_kept() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    // Each 451-byte entry costs 451 * 40 + 1280 = 19,320 B; 600 entries = ~11.05 MiB > 2 MiB.
+    // Each 451-byte entry costs 451 * 40 + 1280 = 19,320 B; 600 entries = ~11.05 MiB > 1 MiB.
     let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
     for label in &labels {
         text.layout_rich(label, &[], style, 2.0, None);
@@ -314,7 +314,7 @@ fn atlas_capacity_never_overwrites_current_or_pinned_placements() {
 #[test]
 fn atlas_eviction_preserves_cached_empty_outlines() {
     let mut atlas = Atlas::new();
-    let key = GlyphKey { font: 0, index: 0, glyph: 0, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false };
+    let key = GlyphKey::new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
     atlas.map.insert(key, super::atlas::fill::Residency::Blank);
     let icon_key = IconKey { icon: IconCacheKey::Static(0), size: 0, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(icon_key, None);
@@ -326,13 +326,13 @@ fn atlas_eviction_preserves_cached_empty_outlines() {
 #[test]
 fn colour_budget_retires_unused_scales_without_flushing_active_images() {
     let mut text = TextSystem::default();
-    let key = GlyphKey { font: 0, index: 0, glyph: 0, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false };
+    let key = GlyphKey::new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
     let pixels = rune_image::pixels::Pixels::new();
     pixels.set(1, 1, vec![255; 4]);
     text.color_pixels = vec![pixels.clone(), pixels];
     let active = ColorGlyph { index: 2, used: true, left: 0, top: 0, w: 4096, h: 4096 };
     text.color_glyphs.insert(key, ColorGlyph { index: 1, used: false, ..active });
-    let active_key = GlyphKey { glyph: 1, ..key };
+    let active_key = key.with_glyph(1);
     text.color_glyphs.insert(active_key, active);
     text.color_bytes = COLOR_GLYPH_BUDGET + 1;
     text.begin_frame();

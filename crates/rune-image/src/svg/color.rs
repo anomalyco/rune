@@ -92,14 +92,14 @@ fn write_srgb_css(out: &mut String, r: u8, g: u8, b: u8, alpha: Option<f64>) {
     let a = alpha.map(|v| v.clamp(0.0, 1.0));
     match a {
         Some(a) if ((a * 255.0).round() as u8) < 255 => {
-            let mut s = format!("{a:.4}");
-            while s.ends_with('0') {
-                s.pop();
+            write!(out, "rgba({r},{g},{b},{a:.4}").ok();
+            while out.ends_with('0') {
+                out.pop();
             }
-            if s.ends_with('.') {
-                s.pop();
+            if out.ends_with('.') {
+                out.pop();
             }
-            write!(out, "rgba({r},{g},{b},{s})").ok();
+            out.push(')');
         }
         _ => {
             write!(out, "rgb({r},{g},{b})").ok();
@@ -225,8 +225,20 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+const IDENT_BYTE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        lut[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        i += 1;
+    }
+    lut
+};
+
+#[inline]
+const fn is_ident_byte(b: u8) -> bool {
+    IDENT_BYTE_LUT[b as usize]
 }
 
 fn is_component_terminator(b: Option<u8>) -> bool {
@@ -238,5 +250,9 @@ fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn find_ascii_icase(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    // `windows(0)` panics, and an empty needle matches nothing here.
+    if needle.is_empty() {
+        return None;
+    }
     haystack.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
 }

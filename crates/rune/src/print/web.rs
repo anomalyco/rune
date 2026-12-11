@@ -41,24 +41,34 @@ pub(super) fn escape_html(text: &str) -> String {
     out
 }
 
+/// Byte offset of the first ASCII case-insensitive match of `needle` (lowercase ASCII) in
+/// `hay`, without lowercasing a copy of `hay`. Same offsets as searching
+/// `hay.to_ascii_lowercase()`, which changes only ASCII bytes; a match starts at an ASCII byte,
+/// so the offset is a char boundary.
+fn find_ascii_ci(hay: &str, needle: &[u8]) -> Option<usize> {
+    hay.as_bytes().windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Wraps an HTML document or fragment with Rune's ` @page ` stylesheet and document title.
 pub(super) fn build_html_document(html: &str, options: &PrintOptions) -> String {
     let css = build_page_css(options);
-    let style_tag = format!("<style data-rune-print>{css}</style>");
-    let lower = html.to_ascii_lowercase();
-    if let Some(pos) = lower.find("</head>") {
-        let mut out = String::with_capacity(html.len() + style_tag.len());
-        out.push_str(&html[..pos]);
-        out.push_str(&style_tag);
-        out.push_str(&html[pos..]);
-        out
-    } else if lower.contains("<html") {
-        format!("{style_tag}{html}")
+    let style_tag = ["<style data-rune-print>", css.as_str(), "</style>"].concat();
+    if let Some(pos) = find_ascii_ci(html, b"</head>") {
+        [&html[..pos], style_tag.as_str(), &html[pos..]].concat()
+    } else if find_ascii_ci(html, b"<html").is_some() {
+        [style_tag.as_str(), html].concat()
     } else {
         let title = escape_html(options.job_name_str());
-        format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title>{style_tag}</head><body>{html}</body></html>"
-        )
+        [
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>",
+            title.as_str(),
+            "</title>",
+            style_tag.as_str(),
+            "</head><body>",
+            html,
+            "</body></html>",
+        ]
+        .concat()
     }
 }
 

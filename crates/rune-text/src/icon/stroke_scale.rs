@@ -614,8 +614,8 @@ fn fmt_f64(v: f64) -> String {
         s.pop();
     }
     if s.is_empty() || s == "-0" {
-        "0".to_owned()
-    } else {
-        s
+        s.clear();
+        s.push('0');
     }
+    s
 }

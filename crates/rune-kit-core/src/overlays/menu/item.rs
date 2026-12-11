@@ -274,7 +274,7 @@ impl MenuItem {
                     row_key: row_key.clone(),
                     action: MnemonicAction::Submenu {
                         toggle: t.set.clone(),
-                        sub_menu_key: format!("{row_key}-sub-menu"),
+                        sub_menu_key: [row_key.as_str(), "-sub-menu"].concat(),
                         already_open: *open,
                     },
                 },
@@ -360,7 +360,7 @@ impl MenuItem {
             h_item = h_item.help(h);
         }
         match (&self.description, &self.badge) {
-            (Some(d), Some(b)) => h_item = h_item.description(format!("{d}, {b}")),
+            (Some(d), Some(b)) => h_item = h_item.description([d.as_str(), ", ", b.as_str()].concat()),
             (Some(d), None) | (None, Some(d)) => h_item = h_item.description(d.as_str()),
             (None, None) => {}
         }
@@ -430,7 +430,7 @@ impl MenuItem {
         let siblings = toggle.as_ref().and_then(|_| row_hover.as_ref().map(|h| (h.index, h.close.clone())));
         if let Some(t) = &toggle {
             let set = t.set.clone();
-            let sub_menu = format!("{key}-sub-menu");
+            let sub_menu = [key.as_str(), "-sub-menu"].concat();
             let siblings = siblings.clone();
             e = (t.key)(
                 e,
@@ -486,7 +486,7 @@ impl MenuItem {
             if open {
                 let min_width = if self.sub_min_width.is_finite() { self.sub_min_width.max(0.0) } else { 0.0 };
                 let label = (!a11y_name.trim().is_empty()).then_some(a11y_name);
-                let sub = Menu { key: format!("{key}-sub"), label, entries, standard, min_width: Some(min_width), look, show_access_keys: Some(show_cues), ..Menu::new("") };
+                let sub = Menu { key: [key.as_str(), "-sub"].concat(), label, entries, standard, min_width: Some(min_width), look, show_access_keys: Some(show_cues), ..Menu::new("") };
                 let mut deeper = Vec::new();
                 let mut surface = sub.surface(k, tree, &mut deeper);
                 if let Some(t) = &toggle {
@@ -533,7 +533,7 @@ impl MenuItem {
         } else if let Some(t) = toggle {
             let SubToggle { set, press, .. } = t;
             let row_key = key;
-            let sub_menu = format!("{row_key}-sub-menu");
+            let sub_menu = [row_key.as_str(), "-sub-menu"].concat();
             e = press(
                 e,
                 Rc::new(move |s: &mut AnyState, tx: &mut Tx| {

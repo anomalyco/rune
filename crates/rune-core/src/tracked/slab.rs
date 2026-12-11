@@ -176,7 +176,7 @@ fn ensure_slot_meta(slot: u32) -> &'static SlotMeta {
         let bucket_start = full - u64::from(FIRST_BUCKET_LEN);
         let remaining = (u64::from(u32::MAX) + 1).saturating_sub(bucket_start);
         let Ok(len) = usize::try_from(full.min(remaining)) else {
-            panic!("Tracked slot bucket exceeds addressable memory");
+            panic_exhausted("Tracked slot bucket exceeds addressable memory");
         };
         let mut v = Vec::with_capacity(len);
         v.resize_with(len, SlotMeta::new);
@@ -211,9 +211,16 @@ fn try_return_to_global(slots: impl IntoIterator<Item = u32>) {
 
 pub(super) fn alloc_id_from(counter: &AtomicU64) -> u64 {
     let Ok(id) = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1)) else {
-        panic!("Tracked cell id space exhausted");
+        panic_exhausted("Tracked cell id space exhausted");
     };
     id
+}
+
+/// Out of line so the allocators' hot paths stay a compare and a branch.
+#[cold]
+#[inline(never)]
+fn panic_exhausted(what: &'static str) -> ! {
+    panic!("{what}")
 }
 
 #[inline]
@@ -227,7 +234,7 @@ fn alloc_slot_global() -> u32 {
         return slot;
     }
     if pool.next > u64::from(u32::MAX) {
-        panic!("Tracked cell slot space exhausted");
+        panic_exhausted("Tracked cell slot space exhausted");
     }
     let slot = pool.next as u32;
     pool.next += 1;

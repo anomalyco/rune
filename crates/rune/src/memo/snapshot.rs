@@ -2,10 +2,12 @@
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
-type Snapshots = HashMap<(TypeId, String), Rc<dyn Any>>;
+use rustc_hash::FxHashMap;
+
+// `TypeId` and component-chosen history keys are trusted internal keys, so Fx skips SipHash.
+type Snapshots = FxHashMap<TypeId, FxHashMap<Rc<str>, Rc<dyn Any>>>;
 
 thread_local! {
     static SCOPES: RefCell<Vec<Snapshots>> = const { RefCell::new(Vec::new()) };
@@ -23,10 +25,19 @@ thread_local! {
 /// share mutable cells with it. This is for component history, not application state or I/O.
 pub fn snapshot<T: Clone + 'static>(key: &str, value: &T) -> Rc<T> {
     SCOPES.with_borrow_mut(|scopes| {
-        let Some(scope) = scopes.last_mut() else { return Rc::new(value.clone()) };
-        scope.entry((TypeId::of::<T>(), key.to_owned()))
-            .or_insert_with(|| Rc::new(value.clone()))
-            .clone().downcast::<T>().expect("snapshot type is part of its key")
+        let Some(scope) = scopes.last_mut() else {
+            return Rc::new(value.clone());
+        };
+        let by_type = scope.entry(TypeId::of::<T>()).or_default();
+        let any = match by_type.get(key) {
+            Some(existing) => existing.clone(),
+            None => {
+                let fresh: Rc<dyn Any> = Rc::new(value.clone());
+                by_type.insert(Rc::from(key), fresh.clone());
+                fresh
+            }
+        };
+        any.downcast::<T>().expect("snapshot type is part of its key")
     })
 }
 
@@ -34,7 +45,7 @@ pub(crate) struct Guard;
 
 /// One scope surrounds every measurement pass, not each invocation of the view.
 pub(crate) fn enter() -> Guard {
-    SCOPES.with_borrow_mut(|scopes| scopes.push(HashMap::new()));
+    SCOPES.with_borrow_mut(|scopes| scopes.push(FxHashMap::default()));
     Guard
 }
 

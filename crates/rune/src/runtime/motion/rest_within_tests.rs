@@ -231,6 +231,6 @@ fn scale_rebuild_updates_env_derived_rest_within() {
 
 #[test]
 fn el_and_tx_sizes_remain_within_budget() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

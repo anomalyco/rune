@@ -794,21 +794,22 @@ fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
     let gen_cell = obs.drawn_gen();
     let start_gen = gen_cell.get();
 
-    // 18 frames at 6 ms intervals (~165 Hz over 102 ms): bumps at t=0, 36, 72 ms (3 total), keeping all 18 bars.
+    // 18 frames at 4 ms intervals (~250 Hz over 68 ms): paced at 7 ms (bumps every 8 ms -> 9 total),
+    // while 60 Hz (16.7 ms) and 120 Hz ProMotion (8.33 ms) advance 1:1 without beat judder.
     for i in 0..18u64 {
-        obs.observe_encoded_parts_for_test(at_ms(base, i * 6), i + 1, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
+        obs.observe_encoded_parts_for_test(at_ms(base, i * 4), i + 1, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
     }
     assert_eq!(panel.live_ring_bars().len(), 18);
-    assert_eq!(gen_cell.get() - start_gen, 3, "165 Hz burst must pace drawn_gen bumps to ~30 Hz (33 ms)");
+    assert_eq!(gen_cell.get() - start_gen, 9, "250 Hz burst must coalesce to 7 ms pacing");
 
-    // Ceiling step-up bumps drawn_gen immediately even inside the 33 ms pacing window (32 ms after t=72 ms).
+    // Ceiling step-up bumps drawn_gen immediately even inside the 7 ms pacing window (2 ms after t=64 ms).
     let before_spike = gen_cell.get();
-    obs.observe_encoded_parts_for_test(at_ms(base, 104), 19, FrameOutcome::Drawn, Some(24.0), Some(2.0), None, None);
+    obs.observe_encoded_parts_for_test(at_ms(base, 66), 19, FrameOutcome::Drawn, Some(24.0), Some(2.0), None, None);
     assert!(panel.ceil_ms() > 8.0);
-    assert_eq!(gen_cell.get(), before_spike + 1, "ceiling step-up must bypass 33 ms pacing");
+    assert_eq!(gen_cell.get(), before_spike + 1, "ceiling step-up must bypass pacing");
 
-    // Trailing frame inside the 33 ms window buffers in Pending, then flushes on Publish.
-    obs.observe_encoded_parts_for_test(at_ms(base, 110), 20, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
+    // Trailing frame inside the 7 ms window buffers in Pending, then flushes on Publish.
+    obs.observe_encoded_parts_for_test(at_ms(base, 68), 20, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
     assert_eq!(gen_cell.get(), before_spike + 1);
     let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
     assert!(pub_out.changed);

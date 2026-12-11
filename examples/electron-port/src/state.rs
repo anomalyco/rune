@@ -380,7 +380,7 @@ impl Workspace {
             Some(i) => i,
             None => {
                 let title = title_from_slug(id);
-                let body = format!("Opened via deep link {URL_SCHEME}://open/{id}.");
+                let body = ["Opened via deep link ", URL_SCHEME, "://open/", id, "."].concat();
                 self.docs.push(Document::new(id, title, &body));
                 self.docs.len() - 1
             }
@@ -391,7 +391,7 @@ impl Workspace {
             self.main_doc = idx;
             WindowSlot::Main
         };
-        self.last_deep_link = Some(format!("{URL_SCHEME}://open/{id}"));
+        self.last_deep_link = Some([URL_SCHEME, "://open/", id].concat());
         self.status = format!("Deep link -> \"{}\" ({})", self.docs[idx].title, target.label());
         target
     }
@@ -501,32 +501,35 @@ pub(crate) fn parse_deep_link(url: &str) -> Option<String> {
 }
 
 fn slug_from_name(name: &str, fallback_num: usize) -> String {
-    let mut out = String::new();
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        } else if matches!(b, b'-' | b'_' | b' ') && !out.is_empty() && !out.ends_with('-') {
             out.push('-');
         }
     }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
+    if out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
         format!("doc-{fallback_num}")
     } else {
-        trimmed.to_owned()
+        out
     }
 }
 
 fn title_from_slug(slug: &str) -> String {
-    slug.split(['-', '_'])
-        .filter(|s| !s.is_empty())
-        .map(|word| {
-            let mut chars = word.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(slug.len());
+    for word in slug.split(['-', '_']).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
 }

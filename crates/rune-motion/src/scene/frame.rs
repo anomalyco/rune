@@ -18,7 +18,7 @@ impl Scene {
         self.exited.begin();
         for i in self.to_remove.drain(..) {
             if let Some(n) = self.nodes.get_mut(i as usize) {
-                n.retiring = false;
+                n.set_retiring(false);
             }
         }
 
@@ -31,13 +31,29 @@ impl Scene {
                 }
                 let Some(&i) = self.index.get(&node.0) else { continue };
                 let idx = i as usize;
-                if !self.presence_settled(idx) {
+                let spatial =
+                    Self::node_track_parts(&self.nodes, &self.hot_tracks, &self.cold_tracks, idx, prop::PRESENCE.id)
+                        .is_none_or(|t| self.store.is_settled(t));
+                let fx = self.presence_opacity_tracks.is_empty()
+                    || self
+                        .presence_opacity_tracks
+                        .get(&self.nodes[idx].id.0)
+                        .copied()
+                        .is_none_or(|t| self.store.is_settled(t));
+                if !(spatial && fx) {
                     continue;
                 }
-                let acts = self.nodes[idx].phase_step(&mut self.exiting, PhaseEvent::Settle);
+                let acts = Self::phase_step_parts(
+                    &mut self.nodes,
+                    &mut self.presences,
+                    &self.transitions,
+                    &mut self.exiting,
+                    idx,
+                    PhaseEvent::Settle,
+                );
                 for act in acts {
-                    if let Act::Retire = act && !self.nodes[idx].retiring {
-                        self.nodes[idx].retiring = true;
+                    if let Act::Retire = act && !self.nodes[idx].is_retiring() {
+                        self.nodes[idx].set_retiring(true);
                         self.to_remove.push(i);
                     }
                 }
@@ -54,17 +70,27 @@ impl Scene {
             }
             let Some(&i) = self.index.get(&node.0) else { continue };
             let idx = i as usize;
-            if !self.nodes[idx].presence.exiting() || self.nodes[idx].retiring {
+            if !Self::presence_exiting_parts(&self.nodes, &self.presences, idx) || self.nodes[idx].is_retiring() {
                 continue;
             }
-            if p == prop::PRESENCE.id && self.presence_opacity_track(idx).is_some() {
+            if p == prop::PRESENCE.id
+                && !self.presence_opacity_tracks.is_empty()
+                && self.presence_opacity_tracks.contains_key(&self.nodes[idx].id.0)
+            {
                 continue;
             }
             let Some(&[presence, ..]) = self.store.values_of(t) else { continue };
-            let acts = self.nodes[idx].phase_step(&mut self.exiting, PhaseEvent::Faded { p: presence });
+            let acts = Self::phase_step_parts(
+                &mut self.nodes,
+                &mut self.presences,
+                &self.transitions,
+                &mut self.exiting,
+                idx,
+                PhaseEvent::Faded { p: presence },
+            );
             for act in acts {
-                if let Act::Retire = act && !self.nodes[idx].retiring {
-                    self.nodes[idx].retiring = true;
+                if let Act::Retire = act && !self.nodes[idx].is_retiring() {
+                    self.nodes[idx].set_retiring(true);
                     retire.push(i);
                 }
             }
@@ -75,7 +101,14 @@ impl Scene {
             if let Some(&i) = self.index.get(&node.0) {
                 let idx = i as usize;
                 if (p.0 as usize) < B {
-                    self.nodes[idx].tracks[p.0 as usize] = Some(tid);
+                    Self::set_node_track_parts(
+                        &mut self.nodes,
+                        &mut self.hot_tracks,
+                        &mut self.cold_tracks,
+                        idx,
+                        p,
+                        tid,
+                    );
                 } else if p == prop::PRESENCE_OPACITY.id {
                     self.presence_opacity_tracks.insert(node.0, tid);
                 }
@@ -88,7 +121,7 @@ impl Scene {
         let mut k = 0;
         while k < self.travelling.len() {
             let i = self.travelling[k] as usize;
-            let travel = self.nodes[i].tracks[prop::TRAVEL.id.0 as usize];
+            let travel = self.node_track(i, prop::TRAVEL.id);
             let arrived = travel.is_none_or(|t| !self.store.is_active(t));
             if arrived && !self.ancestor_moving(i) {
                 let end_local = self.node_path(i).map(|p| p.end_local).unwrap_or(self.nodes[i].frame);
@@ -113,10 +146,10 @@ impl Scene {
         self.present_dirty();
         for k in 0..self.to_remove.len() {
             let i = self.to_remove[k] as usize;
-            if self.nodes[i].alive {
+            if self.nodes[i].is_alive() {
                 self.remove_now(i);
             } else {
-                self.nodes[i].retiring = false;
+                self.nodes[i].set_retiring(false);
             }
         }
         self.to_remove.clear();
@@ -163,6 +196,14 @@ impl Scene {
     /// (`order` puts each parent before its children). A node `dirty` presents its subtree
     /// again; one only `paint_dirty` presents alone.
     fn present_dirty(&mut self) {
+        let scale = self.store.pixel_scale();
+        if scale != self.presented_scale {
+            self.mark_all_dirty();
+            if !self.dirty_all {
+                self.presented_scale = scale;
+                return;
+            }
+        }
         #[cfg(test)]
         let force_full = self.force_full_present;
         #[cfg(not(test))]
@@ -170,7 +211,6 @@ impl Scene {
         if !force_full && !self.dirty_all && self.dirty_slots.is_empty() {
             return;
         }
-        let scale = self.store.pixel_scale();
         let reduced = self.store.reduced_motion();
         let cap = (self.order.len() / 2).max(8);
         if !force_full && !self.dirty_all && self.dirty_slots.len() <= cap {
@@ -178,20 +218,20 @@ impl Scene {
             while k < self.dirty_slots.len() {
                 let i = self.dirty_slots[k] as usize;
                 k += 1;
-                if !self.nodes[i].alive {
+                if !self.nodes[i].is_alive() {
                     continue;
                 }
-                if self.nodes[i].dirty || self.nodes[i].cascades {
+                if self.nodes[i].is_dirty() || self.nodes[i].cascades() {
                     let mut c = self.nodes[i].first_child;
                     while c != NONE {
                         let ci = c as usize;
-                        if !self.nodes[ci].cascades {
-                            if !self.nodes[ci].dirty && self.dirty_slots.len() >= cap {
+                        if !self.nodes[ci].cascades() {
+                            if !self.nodes[ci].is_dirty() && self.dirty_slots.len() >= cap {
                                 self.dirty_all = true;
                                 break;
                             }
-                            self.nodes[ci].cascades = true;
-                            if !self.nodes[ci].dirty {
+                            self.nodes[ci].set_cascades(true);
+                            if !self.nodes[ci].is_dirty() {
                                 self.dirty_slots.push(c);
                             }
                         }
@@ -210,7 +250,7 @@ impl Scene {
             let nodes = &self.nodes;
             self.dirty_slots.retain(|&s| {
                 let i = s as usize;
-                nodes.get(i).is_some_and(|n| n.alive) && order_pos.get(i).copied().unwrap_or(NONE) != NONE
+                nodes.get(i).is_some_and(|n| n.is_alive()) && order_pos.get(i).copied().unwrap_or(NONE) != NONE
             });
             self.dirty_slots.sort_unstable_by_key(|&s| self.order_pos[s as usize]);
             self.dirty_slots.dedup();
@@ -218,41 +258,42 @@ impl Scene {
             for k in 0..self.dirty_slots.len() {
                 let i = self.dirty_slots[k] as usize;
                 let n = &mut self.nodes[i];
-                let parent_dirty = n.cascades;
-                let own = n.dirty || n.paint_dirty;
-                n.cascades = false;
-                n.dirty = false;
-                n.paint_dirty = false;
+                let parent_dirty = n.cascades();
+                let own = n.is_dirty() || n.is_paint_dirty();
+                n.clear_present_dirty();
                 if own || parent_dirty {
                     self.present_node(i, scale, reduced, own, parent_dirty);
                 }
             }
             self.dirty_slots.clear();
+            self.presented_scale = scale;
             return;
         }
         self.dirty_all = false;
         for &s in &self.dirty_slots {
             if let Some(n) = self.nodes.get_mut(s as usize) {
-                n.cascades = false;
+                n.set_cascades(false);
             }
         }
         self.dirty_slots.clear();
         for k in 0..self.order.len() {
             let i = self.order[k] as usize;
             let parent = self.nodes[i].parent;
-            let parent_dirty = parent != NONE && self.nodes[parent as usize].cascades;
+            let parent_dirty = parent != NONE && self.nodes[parent as usize].cascades();
             let n = &mut self.nodes[i];
-            let own = n.dirty || n.paint_dirty;
-            n.cascades = n.dirty || parent_dirty;
-            n.dirty = false;
-            n.paint_dirty = false;
+            let own = n.is_dirty() || n.is_paint_dirty();
+            let cascades = n.is_dirty() || parent_dirty;
+            n.set_cascades(cascades);
+            n.set_dirty(false);
+            n.set_paint_dirty(false);
             if own || parent_dirty {
                 self.present_node(i, scale, reduced, own, parent_dirty);
             }
         }
         for &slot in &self.order {
-            self.nodes[slot as usize].cascades = false;
+            self.nodes[slot as usize].set_cascades(false);
         }
+        self.presented_scale = scale;
     }
 
     #[inline]
@@ -260,11 +301,10 @@ impl Scene {
         let prev = if own {
             None
         } else {
-            let n = &self.nodes[i];
-            n.last.map(|last| (last, n.world, n.origin, self.rests[i]))
+            self.presented_slot(i).map(|last| (last, self.nodes[i].world, self.nodes[i].origin, self.rests[i]))
         };
         let p = self.compute(i, scale, reduced, own, parent_dirty);
-        self.nodes[i].last = Some(p);
+        self.store_last_pose(i, &p);
         self.out.push(p);
         let unchanged = prev.is_some_and(|(last, pw, po, pr)| {
             same_paint_pose(&last, &p, pw, self.nodes[i].world, po, self.nodes[i].origin, pr, self.rests[i])
@@ -277,29 +317,39 @@ impl Scene {
     /// An ancestor still moving or changing how it draws its subtree: a node ending screen travel
     /// under it would jump onto its mid-transition offset, scale, opacity or blur.
     fn ancestor_moving(&self, i: usize) -> bool {
+        const MOVING_MASK: u16 = (1 << prop::FRAME.id.0)
+            | (1 << prop::TRAVEL.id.0)
+            | (1 << prop::OFFSET.id.0)
+            | (1 << prop::PRESENCE.id.0)
+            | (1 << prop::SCALE.id.0)
+            | (1 << prop::OPACITY.id.0)
+            | (1 << prop::BLUR.id.0);
         let mut p = self.nodes[i].parent;
         while p != NONE {
-            let n = &self.nodes[p as usize];
-            for prop in [prop::FRAME.id, prop::TRAVEL.id, prop::OFFSET.id, prop::PRESENCE.id, prop::SCALE.id, prop::OPACITY.id, prop::BLUR.id] {
-                if n.tracks[prop.0 as usize].is_some_and(|t| self.store.is_active(t)) {
+            let pi = p as usize;
+            let mut mask = self.nodes[pi].track_mask & MOVING_MASK;
+            while mask != 0 {
+                let k = mask.trailing_zeros() as u16;
+                mask &= mask - 1;
+                if self.node_track(pi, PropId(k)).is_some_and(|t| self.store.is_active(t)) {
                     return true;
                 }
             }
-            if self.presence_opacity_track(p as usize).is_some_and(|t| self.store.is_active(t)) {
+            if self.presence_opacity_track(pi).is_some_and(|t| self.store.is_active(t)) {
                 return true;
             }
-            p = n.parent;
+            p = self.nodes[pi].parent;
         }
         false
     }
 
     pub(super) fn values(&self, i: usize, p: PropId) -> Option<&[f32]> {
-        self.nodes[i].tracks[p.0 as usize].and_then(|t| self.store.values_of(t))
+        self.node_track(i, p).and_then(|t| self.store.values_of(t))
     }
 
     fn targets<const N: usize>(&self, i: usize, p: PropId) -> Option<[f32; N]> {
         let mut out = [0.0; N];
-        let t = self.nodes[i].tracks[p.0 as usize]?;
+        let t = self.node_track(i, p)?;
         self.store.targets_of(t, &mut out).then_some(out)
     }
 
@@ -333,8 +383,7 @@ impl Scene {
             }
         };
         let p = self.targets::<1>(i, prop::PRESENCE.id).map_or(1.0, |v| v[0]);
-        let (at0, at1) = n.presence.pair();
-        let s = sample_fx_split(at0, at1, p, p, reduced);
+        let s = self.sample_presence_fx(i, p, p, reduced);
         let applied_own = if node_path.is_some() { Vec2::ZERO } else { own };
         let rest_x64 = world_x64 + f64::from(applied_own.x) + f64::from(s[2] + s[4] * world.w);
         let rest_y64 = world_y64 + f64::from(applied_own.y) + f64::from(s[3] + s[5] * world.h);
@@ -365,13 +414,13 @@ impl Scene {
                 let local = self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes);
                 let mut wx64 = parent_origin_x64 + f64::from(local.x);
                 let mut wy64 = parent_origin_y64 + f64::from(local.y);
-                if n.ride_trailing && parent != NONE {
+                if n.ride_trailing() && parent != NONE {
                     let p = &self.nodes[parent as usize];
                     wx64 += f64::from(p.world.w) - f64::from(p.frame.w);
                 }
-                if n.ride_vertical != 0.0 && parent != NONE {
+                if n.has_ride_vertical() && parent != NONE {
                     let p = &self.nodes[parent as usize];
-                    let rv = f64::from(n.ride_vertical);
+                    let rv = f64::from(self.node_ride_vertical(i));
                     wy64 = f64::from(local.y) + ((parent_origin_y64 + f64::from(p.world.h) * rv) - f64::from(p.frame.h) * rv);
                 }
                 (Rect::new(wx64 as f32, wy64 as f32, local.w, local.h), wx64, wy64)
@@ -379,8 +428,7 @@ impl Scene {
         };
         let p = self.values(i, prop::PRESENCE.id).map_or(1.0, |v| v[0]);
         let p_fx = self.presence_opacity_value(i, p);
-        let (at0, at1) = n.presence.pair();
-        let s = sample_fx_split(at0, at1, p, p_fx, reduced);
+        let s = self.sample_presence_fx(i, p, p_fx, reduced);
         let own_opacity = self.values(i, prop::OPACITY.id).map_or(n.opacity, |v| v[0]);
         let own_scale = self.values(i, prop::SCALE.id).map_or(1.0, |v| v[0]);
         let own_rotation = self.values(i, prop::ROTATION.id).map_or(0.0, |v| v[0]);
@@ -392,8 +440,9 @@ impl Scene {
             _ => own_rotation,
         };
         let own_blur = self.values(i, prop::BLUR.id).map_or(0.0, |v| v[0]);
-        let radius = self.values(i, prop::RADIUS.id).map_or(n.radius, Corners::read_lanes);
-        let fill = self.values(i, prop::FILL.id).map_or(n.fill, Color::read_lanes);
+        let (base_radius, base_fill) = self.node_visual(i);
+        let radius = self.values(i, prop::RADIUS.id).map_or(base_radius, Corners::read_lanes);
+        let fill = self.values(i, prop::FILL.id).map_or(base_fill, Color::read_lanes);
         let own_mask = self.values(i, prop::MASK.id).map_or(Sides::ZERO, Sides::read_lanes);
 
         let applied_own = if node_path.is_some() { Vec2::ZERO } else { own_offset };
@@ -406,7 +455,7 @@ impl Scene {
             blur = 0.0;
         }
         let mut mask = Mask { inset: own_mask, feather: Sides::ZERO };
-        if let Some(rv) = n.reveal {
+        if let Some(rv) = self.node_reveal(i) {
             let hidden = s[7].clamp(0.0, 1.0);
             if hidden > 0.0 {
                 let (side, len) = match rv.edge {
@@ -422,12 +471,17 @@ impl Scene {
                 mask.feather.0[opposite] = rv.feather * (hidden * len / rv.feather.max(1e-3)).min(1.0);
             }
         }
-        let anchor = Vec2::new(shown.x + n.anchor.x * shown.w, shown.y + n.anchor.y * shown.h);
+        let node_anchor = self.node_anchor(i);
+        let anchor = Vec2::new(shown.x + node_anchor.x * shown.w, shown.y + node_anchor.y * shown.h);
         let mut fl = 0u32;
         let mut own_bits = 0u32;
-        for (k, t) in n.tracks.iter().enumerate() {
-            if t.is_some_and(|t| self.store.is_active(t)) {
-                own_bits |= Intent::for_prop(PropId(k as u16));
+        let mut mask_bits = n.track_mask;
+        while mask_bits != 0 {
+            let k = mask_bits.trailing_zeros() as u16;
+            mask_bits &= mask_bits - 1;
+            let prop_id = PropId(k);
+            if self.node_track(i, prop_id).is_some_and(|t| self.store.is_active(t)) {
+                own_bits |= Intent::for_prop(prop_id);
             }
         }
         if self.presence_opacity_track(i).is_some_and(|t| self.store.is_active(t)) {
@@ -441,7 +495,7 @@ impl Scene {
         }
         if parent_dirty {
             fl |= flags::ANCESTOR_ANIMATED;
-            let pb = self.nodes[parent as usize].last.map_or(0, |p| (p.flags >> 8) & 0xff | (p.flags >> 16) & 0xff);
+            let pb = self.nodes[parent as usize].last.parent_intent_bits();
             fl |= pb << 16;
         }
         fl |= own_bits << 8;
@@ -451,7 +505,7 @@ impl Scene {
         if blur > 0.0 {
             fl |= flags::FILTERED;
         }
-        let in_flow = !n.presence.exiting() || !self.node_transition(i).pop_layout;
+        let in_flow = !self.presence_exiting(i) || !self.node_transition(i).pop_layout;
         let out = Presented {
             node: n.id,
             parent: (parent != NONE).then(|| self.nodes[parent as usize].id),
@@ -463,21 +517,21 @@ impl Scene {
             radius,
             fill,
             mask,
-            phase: n.presence.public(n.generation),
+            phase: self.presence_public(i),
             in_flow,
             flags: fl,
             draw: s[8].clamp(0.0, 1.0),
         };
         // Where it is is where it rests while nothing that places it is in flight. A node riding
         // its parent's trailing edge also moves with the parent's width.
-        let still = !self.nodes[i].ride_trailing
-            && self.nodes[i].ride_vertical == 0.0
+        let still = !self.nodes[i].ride_trailing()
+            && !self.nodes[i].has_ride_vertical()
             && (parent == NONE
                 || (self.rests[parent as usize].rest_x.to_bits() == self.rests[parent as usize].origin_x.to_bits()
                     && self.rests[parent as usize].rest_y.to_bits() == self.rests[parent as usize].origin_y.to_bits()))
             && [prop::TRAVEL.id, prop::FRAME.id, prop::PRESENCE.id, prop::OFFSET.id]
                 .iter()
-                .all(|p| self.nodes[i].tracks[p.0 as usize].is_none_or(|t| self.store.is_settled(t)));
+                .all(|&p| self.node_track(i, p).is_none_or(|t| self.store.is_settled(t)));
         let (rest, rest_x64, rest_y64) = if still { (shown, shown_x64, shown_y64) } else { self.rest_of(i, reduced) };
         let n = &mut self.nodes[i];
         // `(n.origin, n.world.w, n.world.h)` equals unquantized `shown` and backs `Scene::exact_rect`.

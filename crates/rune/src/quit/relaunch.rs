@@ -42,10 +42,24 @@ pub(crate) fn spawn_with(args: Vec<std::ffi::OsString>, cwd: Option<std::path::P
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_launch_pid(var: &str) -> Option<u32> {
+    std::env::var_os(var)
+        .and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok()))
+        .filter(|pid| *pid != std::process::id())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn relaunched_after_pid() -> Option<u32> {
+    static AFTER_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *AFTER_PID.get_or_init(|| parse_launch_pid(AFTER))
+}
+
 /// The quitting process that handed this launch on (`spawn_with`), once.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(crate) fn handed_from() -> Option<u32> {
-    std::env::var_os(HANDED).and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok())).filter(|pid| *pid != std::process::id())
+    static HANDED_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *HANDED_PID.get_or_init(|| parse_launch_pid(HANDED))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -106,7 +120,7 @@ pub(crate) fn wait_for_previous() {
 /// The process this one was relaunched after (`Tx::relaunch`), if it isn't this one.
 #[cfg(target_os = "windows")]
 pub(crate) fn relaunched_after() -> Option<u32> {
-    std::env::var_os(AFTER).and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok())).filter(|pid| *pid != std::process::id())
+    relaunched_after_pid()
 }
 
 /// [`wait_for_previous`] from the single-instance claim (Windows): the previous process lets go
@@ -123,10 +137,7 @@ fn wait_once(_claim: bool) {
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let Some(pid) = std::env::var_os(AFTER).and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok())) else { return };
-            if pid == std::process::id() {
-                return;
-            }
+            let Some(pid) = relaunched_after_pid() else { return };
             #[cfg(target_os = "windows")]
             wait(pid, _claim);
             #[cfg(not(target_os = "windows"))]

@@ -27,19 +27,19 @@ pub fn hair() -> Color {
     ca(0xffffff, 0.08)
 }
 
-pub fn t(s: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
+pub fn t(s: impl rune::IntoTextStr, size: f32, weight: f32, color: u32) -> El {
     text(s).font(TextStyle::new(size, weight)).color(c(color))
 }
 
-pub fn ta(s: impl Into<String>, size: f32, weight: f32, color: u32, alpha: f32) -> El {
+pub fn ta(s: impl rune::IntoTextStr, size: f32, weight: f32, color: u32, alpha: f32) -> El {
     text(s).font(TextStyle::new(size, weight)).color(ca(color, alpha.clamp(0.0, 1.0)))
 }
 
-pub fn mono_a(s: impl Into<String>, size: f32, color: u32, alpha: f32) -> El {
+pub fn mono_a(s: impl rune::IntoTextStr, size: f32, color: u32, alpha: f32) -> El {
     text(s).font(TextStyle::new(size, 500.0).mono()).color(ca(color, alpha.clamp(0.0, 1.0)))
 }
 
-pub fn mono(s: impl Into<String>, size: f32, color: u32) -> El {
+pub fn mono(s: impl rune::IntoTextStr, size: f32, color: u32) -> El {
     text(s).font(TextStyle::new(size, 500.0).mono()).color(c(color))
 }
 

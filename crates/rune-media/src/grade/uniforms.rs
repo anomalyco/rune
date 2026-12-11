@@ -122,7 +122,10 @@ pub(crate) fn wipe_uniforms(w: &WipeComposite) -> PassUniforms {
             sanitize_clamped(w.divider_width, 0.0, 0.05, 0.0),
             sanitize_clamped(w.difference_gain, 0.0, 64.0, 1.0),
         ],
-        v1: [angle_rad.cos(), angle_rad.sin(), 0.0, 0.0],
+        v1: {
+            let (sin, cos) = angle_rad.sin_cos();
+            [cos, sin, 0.0, 0.0]
+        },
         v2: [
             sanitize_finite(w.divider_color[0], 1.0),
             sanitize_finite(w.divider_color[1], 1.0),

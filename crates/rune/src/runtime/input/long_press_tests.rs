@@ -32,7 +32,7 @@ fn basic_view(_: &BasicState, _: &mut Cx<BasicState>) -> El {
 
 #[test]
 fn el_and_tx_sizes_stay_within_budget() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx must remain <= 400 bytes, got {}",
@@ -751,8 +751,8 @@ fn active_long_press_drag_preserves_capture_hover_within_cursor_and_stamp() {
     assert_eq!(rt.state.card_hover, [true]);
     assert_eq!(rt.cursor(), Cursor::Grabbing);
     let stamp_idle = rt.core().interaction_stamp();
-    assert_eq!(stamp_idle.captured_hash, None);
-    assert_eq!(stamp_idle.hover_captured_hash, None);
+    assert_eq!(stamp_idle.captured_hash(), None);
+    assert_eq!(stamp_idle.hover_captured_hash(), None);
 
     // Activate on_long_press_drag: capture, hover_captured_path, cursor, and InteractionStamp stay bound.
     rt.pointer_down(40.0, 40.0);
@@ -763,9 +763,9 @@ fn active_long_press_drag_preserves_capture_hover_within_cursor_and_stamp() {
     assert!(drag_path.ends_with("/drag-card"), "unexpected captured path: {drag_path}");
     assert_eq!(rt.core().hover_captured_path(), Some(drag_path.as_str()));
     let stamp_active = rt.core().interaction_stamp();
-    assert!(stamp_active.captured_hash.is_some());
-    assert_eq!(stamp_active.hover_captured_hash, stamp_active.captured_hash);
-    assert_ne!(stamp_active.captured_hash, stamp_idle.captured_hash);
+    assert!(stamp_active.captured_hash().is_some());
+    assert_eq!(stamp_active.hover_captured_hash(), stamp_active.captured_hash());
+    assert_ne!(stamp_active.captured_hash(), stamp_idle.captured_hash());
 
     // Drag over background sibling: sibling must not receive hover, hover visuals, or override cursor;
     // ancestor and dragged element keep hover-within retention.
@@ -789,8 +789,8 @@ fn active_long_press_drag_preserves_capture_hover_within_cursor_and_stamp() {
     assert_eq!(rt.core().pointer.captured_path(), None);
     assert_eq!(rt.core().hover_captured_path(), None);
     let stamp_after_drop = rt.core().interaction_stamp();
-    assert_eq!(stamp_after_drop.captured_hash, None);
-    assert_eq!(stamp_after_drop.hover_captured_hash, None);
+    assert_eq!(stamp_after_drop.captured_hash(), None);
+    assert_eq!(stamp_after_drop.hover_captured_hash(), None);
     assert_eq!(rt.state.group_hover, [true, false]);
     assert_eq!(rt.state.card_hover, [true, false]);
     assert_eq!(rt.state.bg_on_hover, 1);
@@ -813,8 +813,8 @@ fn active_long_press_drag_preserves_capture_hover_within_cursor_and_stamp() {
     assert_eq!(rt.core().pointer.captured_path(), None);
     assert_eq!(rt.core().hover_captured_path(), None);
     let stamp_after_esc = rt.core().interaction_stamp();
-    assert_eq!(stamp_after_esc.captured_hash, None);
-    assert_eq!(stamp_after_esc.hover_captured_hash, None);
+    assert_eq!(stamp_after_esc.captured_hash(), None);
+    assert_eq!(stamp_after_esc.hover_captured_hash(), None);
     assert_eq!(rt.cursor(), Cursor::Pointer);
     assert_eq!(bg_hover_target(&rt), 1.0);
     rt.pointer_up(160.0, 40.0);
@@ -836,8 +836,8 @@ fn active_long_press_drag_preserves_capture_hover_within_cursor_and_stamp() {
     assert_eq!(rt.core().pointer.captured_path(), None);
     assert_eq!(rt.core().hover_captured_path(), None);
     let stamp_after_unmount = rt.core().interaction_stamp();
-    assert_eq!(stamp_after_unmount.captured_hash, None);
-    assert_eq!(stamp_after_unmount.hover_captured_hash, None);
+    assert_eq!(stamp_after_unmount.captured_hash(), None);
+    assert_eq!(stamp_after_unmount.hover_captured_hash(), None);
     assert_eq!(rt.cursor(), Cursor::Pointer);
     assert_eq!(bg_hover_target(&rt), 1.0);
     rt.pointer_up(160.0, 40.0);
@@ -896,9 +896,9 @@ fn active_long_press_drag_rebinds_path_across_unkeyed_sibling_shift() {
     assert!(new_path.ends_with("/drag-card"));
     assert_eq!(rt.core().hover_captured_path(), Some(new_path.as_str()));
     let new_stamp = rt.core().interaction_stamp();
-    assert!(new_stamp.captured_hash.is_some());
-    assert_ne!(new_stamp.captured_hash, old_stamp.captured_hash);
-    assert_eq!(new_stamp.hover_captured_hash, new_stamp.captured_hash);
+    assert!(new_stamp.captured_hash().is_some());
+    assert_ne!(new_stamp.captured_hash(), old_stamp.captured_hash());
+    assert_eq!(new_stamp.hover_captured_hash(), new_stamp.captured_hash());
 
     // Dragging over sibling after rebind uses shifted local coords (90 - 40 = 50) and keeps cursor locked.
     rt.pointer_move(150.0, 90.0);

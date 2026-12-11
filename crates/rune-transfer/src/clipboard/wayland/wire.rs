@@ -6,11 +6,12 @@
 //! providers on `send`, fires `ClipboardOffer::on_lost` immediately on `cancelled`, enumerates
 //! advertised MIME types, and reads any MIME type with bounded non-blocking pipe I/O.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use rustc_hash::FxHashMap;
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
@@ -58,26 +59,25 @@ impl ActiveWriter {
 /// Tracks clipboard and primary-selection offers per seat, returning offers to destroy only
 /// once no seat references them in either slot.
 pub(super) struct OfferTable<O> {
-    seats: HashMap<u32, (Option<u32>, Option<u32>)>,
+    seats: FxHashMap<u32, (Option<u32>, Option<u32>)>,
     seat_order: Vec<u32>,
-    offers: HashMap<u32, (O, Vec<String>)>,
+    offers: FxHashMap<u32, (O, Vec<String>)>,
 }
 
 impl<O> OfferTable<O> {
     pub(super) fn new() -> Self {
         Self {
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             seat_order: Vec::new(),
-            offers: HashMap::new(),
+            offers: FxHashMap::default(),
         }
     }
 
     pub(super) fn add_seat(&mut self, seat_id: u32) {
-        if self.seats.contains_key(&seat_id) {
-            return;
+        if let Entry::Vacant(entry) = self.seats.entry(seat_id) {
+            entry.insert((None, None));
+            self.seat_order.push(seat_id);
         }
-        self.seats.insert(seat_id, (None, None));
-        self.seat_order.push(seat_id);
     }
 
     fn referenced(&self, pid: u32) -> bool {
@@ -172,12 +172,12 @@ struct SeatEntry {
 struct OwnedSelection {
     offer: ClipboardOffer,
     secret: bool,
-    sources: HashMap<u64, DataControlSource>,
+    sources: FxHashMap<u64, DataControlSource>,
 }
 
 pub(super) struct WlState {
     manager: DataControlManager,
-    seats: HashMap<u32, SeatEntry>,
+    seats: FxHashMap<u32, SeatEntry>,
     table: OfferTable<DataControlOffer>,
     owned: Option<OwnedSelection>,
     next_source_id: u64,
@@ -194,7 +194,7 @@ impl WlState {
     ) -> Self {
         Self {
             manager,
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             table: OfferTable::new(),
             owned: None,
             next_source_id: 1,
@@ -247,8 +247,11 @@ impl WlState {
             offer.fire_lost();
             return Err("no Wayland seats available".into());
         }
-        let mut sources = HashMap::new();
+        let mut sources =
+            FxHashMap::with_capacity_and_hasher(self.table.seat_order.len(), Default::default());
         let mimes = offer.format_names();
+        // Loop-invariant: scan the formats for the password hint once, not once per seat.
+        let add_hint = secret && !mimes.iter().any(|m| m == MIME_PASSWORD_HINT);
         for &seat_id in &self.table.seat_order {
             let Some(entry) = self.seats.get(&seat_id) else {
                 continue;
@@ -259,7 +262,7 @@ impl WlState {
             for mime in &mimes {
                 source.offer(mime.clone());
             }
-            if secret && !mimes.iter().any(|m| m == MIME_PASSWORD_HINT) {
+            if add_hint {
                 source.offer(MIME_PASSWORD_HINT.to_owned());
             }
             entry.device.set_selection(Some(&source));
@@ -311,11 +314,11 @@ impl WlState {
 
 impl DataControlHandler for WlState {
     fn add_seat(&mut self, seat_id: u32, seat: WlSeat, qh: &QueueHandle<Self>) {
-        if self.seats.contains_key(&seat_id) {
+        let Entry::Vacant(entry) = self.seats.entry(seat_id) else {
             return;
-        }
+        };
         let device = self.manager.get_device(&seat, qh, seat_id);
-        self.seats.insert(seat_id, SeatEntry { seat, device });
+        entry.insert(SeatEntry { seat, device });
         self.table.add_seat(seat_id);
     }
 

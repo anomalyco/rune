@@ -3,13 +3,12 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rune::Color;
-
 use crate::Data;
 use crate::handle::PinGuard;
 
+use super::RecordedColor;
 use super::host::{CachedEntry, HostTemplate, HostTemplates, Prop};
-use super::{Template, Templates};
+use super::templates::{Template, Templates};
 
 const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
 
@@ -71,7 +70,7 @@ impl HostTemplates {
             .capacity()
             .saturating_mul(std::mem::size_of::<(u64, HostTemplate)>() + 1);
         for t in self.entries.values() {
-            if seen_shared.insert(Rc::as_ptr(&t.entries) as *const CachedEntry as usize) {
+            if seen_shared.insert(Rc::as_ptr(&t.entries).cast::<()>().addr()) {
                 bytes = bytes.saturating_add(
                     RC_HEADER.saturating_add(
                         t.entries
@@ -81,11 +80,11 @@ impl HostTemplates {
                 );
                 for entry in t.entries.iter() {
                     bytes = bytes
-                        .saturating_add(entry.name.len())
+                        .saturating_add(entry.name.heap_bytes())
                         .saturating_add(prop_retained_bytes(&entry.prop));
                 }
             }
-            if seen_shared.insert(Rc::as_ptr(&t._pinned) as usize) {
+            if seen_shared.insert(Rc::as_ptr(&t._pinned).addr()) {
                 bytes = bytes
                     .saturating_add(RC_HEADER.saturating_add(std::mem::size_of::<PinGuard>()));
             }
@@ -104,14 +103,14 @@ impl Templates {
             .saturating_mul(std::mem::size_of::<((u64, u8), Template)>() + 1);
         for t in self.nodes.values() {
             bytes = bytes
-                .saturating_add(t.props.retained_bytes())
+                .saturating_add(t.body.retained_bytes())
                 .saturating_add(
                     t.colors
                         .len()
-                        .saturating_mul(std::mem::size_of::<(Box<str>, Color)>()),
+                        .saturating_mul(std::mem::size_of::<(Box<str>, RecordedColor)>()),
                 )
                 .saturating_add(t.colors.iter().map(|(n, _)| n.len()).sum::<usize>());
-            if seen_shared.insert(Rc::as_ptr(&t._pinned) as usize) {
+            if seen_shared.insert(Rc::as_ptr(&t._pinned).addr()) {
                 bytes = bytes
                     .saturating_add(RC_HEADER.saturating_add(std::mem::size_of::<PinGuard>()));
             }

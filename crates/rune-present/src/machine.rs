@@ -277,6 +277,65 @@ fn safe_interval(interval_s: f64) -> f64 {
     }
 }
 
+/// Parks `state` in [`PresentState::NeedsSnapshot`] for `reason`: cancels a pending tick,
+/// pushes `invalidate` (if any), then requests the snapshot.
+fn park_for_snapshot(
+    state: &mut PresentState,
+    effects: &mut Effects<PresentEffect>,
+    invalidate: Option<PresentEffect>,
+    reason: SnapshotReason,
+    (surface_gen, device_gen, expected_seq): (SurfaceGeneration, DeviceGeneration, u64),
+) {
+    if state.is_animating() {
+        effects.push(PresentEffect::CancelTick);
+    }
+    effects.extend(invalidate);
+    effects.push(PresentEffect::RequestSnapshot { reason });
+    *state = PresentState::NeedsSnapshot {
+        reason,
+        surface_gen,
+        device_gen,
+        expected_seq,
+    };
+}
+
+/// Moves `state` to [`PresentState::Animating`] with a freshly fenced tick `interval_s` after
+/// `t` when `moving`, else to [`PresentState::Idle`]. Returns the `ScheduleTick` to emit.
+fn rest_or_animate(
+    seq: &mut Seq,
+    state: &mut PresentState,
+    (scene_gen, surface_gen, device_gen): (SceneGeneration, SurfaceGeneration, DeviceGeneration),
+    (expected_seq, last_frame): (u64, Option<FrameId>),
+    moving: bool,
+    (t, interval_s): (f64, f64),
+) -> Option<PresentEffect> {
+    if !moving {
+        *state = PresentState::Idle {
+            scene_gen,
+            surface_gen,
+            device_gen,
+            expected_seq,
+            last_frame,
+        };
+        return None;
+    }
+    let attempt = seq.next();
+    let next_tick_s = t + safe_interval(interval_s);
+    *state = PresentState::Animating {
+        scene_gen,
+        surface_gen,
+        device_gen,
+        expected_seq,
+        wake_attempt: attempt,
+        next_tick_s,
+        last_frame,
+    };
+    Some(PresentEffect::ScheduleTick {
+        attempt,
+        at_s: next_tick_s,
+    })
+}
+
 /// Pure deterministic transition function for independent presentation.
 ///
 /// Both [`crate::InlinePresenter`] and native `ThreadedPresenter` execute every state
@@ -321,79 +380,33 @@ pub fn step_present(
         PresentEvent::DeviceLost { device_gen } => {
             let (sg, cur_dg, expected_seq) = state.generations();
             if matches!(*state, PresentState::Uninitialized) || device_gen > cur_dg {
+                let invalidate = PresentEffect::InvalidateDevice { device_gen };
                 let reason = SnapshotReason::DeviceLost { device_gen };
-                if was_animating {
-                    effects.push(PresentEffect::CancelTick);
-                }
-                effects.push(PresentEffect::InvalidateDevice { device_gen });
-                effects.push(PresentEffect::RequestSnapshot { reason });
-                *state = PresentState::NeedsSnapshot {
-                    reason,
-                    surface_gen: sg,
-                    device_gen,
-                    expected_seq,
-                };
+                let gens = (sg, device_gen, expected_seq);
+                park_for_snapshot(state, &mut effects, Some(invalidate), reason, gens);
             }
         }
         PresentEvent::SurfaceChanged { surface_gen } => {
             let (cur_sg, dg, expected_seq) = state.generations();
             if matches!(*state, PresentState::Uninitialized) || surface_gen > cur_sg {
+                let invalidate = PresentEffect::InvalidateSurface { surface_gen };
                 let reason = SnapshotReason::SurfaceChanged { surface_gen };
-                if was_animating {
-                    effects.push(PresentEffect::CancelTick);
-                }
-                effects.push(PresentEffect::InvalidateSurface { surface_gen });
-                effects.push(PresentEffect::RequestSnapshot { reason });
-                *state = PresentState::NeedsSnapshot {
-                    reason,
-                    surface_gen,
-                    device_gen: dg,
-                    expected_seq,
-                };
+                let gens = (surface_gen, dg, expected_seq);
+                park_for_snapshot(state, &mut effects, Some(invalidate), reason, gens);
             }
         }
-        PresentEvent::ChannelOverflow => match *state {
-            PresentState::Idle {
-                surface_gen,
-                device_gen,
-                expected_seq,
-                ..
-            }
-            | PresentState::Animating {
-                surface_gen,
-                device_gen,
-                expected_seq,
-                ..
-            } => {
-                let reason = SnapshotReason::ChannelOverflow { expected_seq };
-                if was_animating {
-                    effects.push(PresentEffect::CancelTick);
-                }
-                effects.push(PresentEffect::RequestSnapshot { reason });
-                *state = PresentState::NeedsSnapshot {
-                    reason,
-                    surface_gen,
-                    device_gen,
-                    expected_seq,
+        PresentEvent::ChannelOverflow => {
+            if state.is_idle() || state.is_animating() {
+                let gens = state.generations();
+                let reason = SnapshotReason::ChannelOverflow {
+                    expected_seq: gens.2,
                 };
+                park_for_snapshot(state, &mut effects, None, reason, gens);
             }
-            PresentState::Uninitialized
-            | PresentState::NeedsSnapshot { .. }
-            | PresentState::Stopped => {}
-        },
+        }
         PresentEvent::RequestExplicitSnapshot => {
-            let (surface_gen, device_gen, expected_seq) = state.generations();
-            let reason = SnapshotReason::Explicit;
-            if was_animating {
-                effects.push(PresentEffect::CancelTick);
-            }
-            effects.push(PresentEffect::RequestSnapshot { reason });
-            *state = PresentState::NeedsSnapshot {
-                reason,
-                surface_gen,
-                device_gen,
-                expected_seq,
-            };
+            let gens = state.generations();
+            park_for_snapshot(state, &mut effects, None, SnapshotReason::Explicit, gens);
         }
         PresentEvent::ApplySnapshot {
             snapshot_gen,
@@ -411,38 +424,15 @@ pub fn step_present(
                 }
             }
             let t = if now_s.is_finite() { now_s } else { 0.0 };
-            if has_motion {
-                let attempt = seq.next();
-                let next_tick_s = t + safe_interval(interval_s);
-                *state = PresentState::Animating {
-                    scene_gen: snapshot_gen,
-                    surface_gen,
-                    device_gen,
-                    expected_seq: next_seq,
-                    wake_attempt: attempt,
-                    next_tick_s,
-                    last_frame: None,
-                };
-                effects.push(PresentEffect::CommitSnapshot);
-                effects.push(PresentEffect::EmitFrame { now_s: t });
-                effects.push(PresentEffect::ScheduleTick {
-                    attempt,
-                    at_s: next_tick_s,
-                });
-            } else {
-                if was_animating {
-                    effects.push(PresentEffect::CancelTick);
-                }
-                *state = PresentState::Idle {
-                    scene_gen: snapshot_gen,
-                    surface_gen,
-                    device_gen,
-                    expected_seq: next_seq,
-                    last_frame: None,
-                };
-                effects.push(PresentEffect::CommitSnapshot);
-                effects.push(PresentEffect::EmitFrame { now_s: t });
+            if was_animating && !has_motion {
+                effects.push(PresentEffect::CancelTick);
             }
+            let gens = (snapshot_gen, surface_gen, device_gen);
+            let timing = (t, interval_s);
+            let tick = rest_or_animate(seq, state, gens, (next_seq, None), has_motion, timing);
+            effects.push(PresentEffect::CommitSnapshot);
+            effects.push(PresentEffect::EmitFrame { now_s: t });
+            effects.extend(tick);
         }
         PresentEvent::ApplyPatch {
             seq_start,
@@ -456,13 +446,8 @@ pub fn step_present(
         } => match *state {
             PresentState::Uninitialized => {
                 let reason = SnapshotReason::Uninitialized;
-                *state = PresentState::NeedsSnapshot {
-                    reason,
-                    surface_gen,
-                    device_gen,
-                    expected_seq: seq_start,
-                };
-                effects.push(PresentEffect::RequestSnapshot { reason });
+                let gens = (surface_gen, device_gen, seq_start);
+                park_for_snapshot(state, &mut effects, None, reason, gens);
             }
             PresentState::NeedsSnapshot { .. } | PresentState::Stopped => {}
             PresentState::Idle {
@@ -487,50 +472,19 @@ pub fn step_present(
                         expected: expected_seq,
                         got: seq_start,
                     };
-                    if was_animating {
-                        effects.push(PresentEffect::CancelTick);
-                    }
-                    effects.push(PresentEffect::RequestSnapshot { reason });
-                    *state = PresentState::NeedsSnapshot {
-                        reason,
-                        surface_gen: cur_sg,
-                        device_gen: cur_dg,
-                        expected_seq,
-                    };
+                    let gens = (cur_sg, cur_dg, expected_seq);
+                    park_for_snapshot(state, &mut effects, None, reason, gens);
                     return effects;
                 }
-                let next_expected = seq_end.wrapping_add(1);
                 let t = if now_s.is_finite() { now_s } else { 0.0 };
-                if has_motion {
-                    let attempt = seq.next();
-                    let next_tick_s = t + safe_interval(interval_s);
-                    *state = PresentState::Animating {
-                        scene_gen: next_scene_gen,
-                        surface_gen: cur_sg,
-                        device_gen: cur_dg,
-                        expected_seq: next_expected,
-                        wake_attempt: attempt,
-                        next_tick_s,
-                        last_frame,
-                    };
-                    effects.push(PresentEffect::EmitFrame { now_s: t });
-                    effects.push(PresentEffect::ScheduleTick {
-                        attempt,
-                        at_s: next_tick_s,
-                    });
-                } else {
-                    if was_animating {
-                        effects.push(PresentEffect::CancelTick);
-                    }
-                    *state = PresentState::Idle {
-                        scene_gen: next_scene_gen,
-                        surface_gen: cur_sg,
-                        device_gen: cur_dg,
-                        expected_seq: next_expected,
-                        last_frame,
-                    };
-                    effects.push(PresentEffect::EmitFrame { now_s: t });
+                if was_animating && !has_motion {
+                    effects.push(PresentEffect::CancelTick);
                 }
+                let gens = (next_scene_gen, cur_sg, cur_dg);
+                let next = (seq_end.wrapping_add(1), last_frame);
+                let tick = rest_or_animate(seq, state, gens, next, has_motion, (t, interval_s));
+                effects.push(PresentEffect::EmitFrame { now_s: t });
+                effects.extend(tick);
             }
         },
         PresentEvent::Tick {
@@ -555,32 +509,14 @@ pub fn step_present(
                 return effects;
             }
             let t = if now_s.is_finite() { now_s } else { 0.0 };
-            if still_moving {
-                let next_attempt = seq.next();
-                let next_tick_s = t + safe_interval(interval_s);
-                *state = PresentState::Animating {
-                    scene_gen,
-                    surface_gen,
-                    device_gen,
-                    expected_seq,
-                    wake_attempt: next_attempt,
-                    next_tick_s,
-                    last_frame: Some(frame_id),
-                };
-                effects.push(PresentEffect::ScheduleTick {
-                    attempt: next_attempt,
-                    at_s: next_tick_s,
-                });
-            } else {
-                *state = PresentState::Idle {
-                    scene_gen,
-                    surface_gen,
-                    device_gen,
-                    expected_seq,
-                    last_frame: Some(frame_id),
-                };
-                effects.push(PresentEffect::CancelTick);
-                effects.push(PresentEffect::NotifySettled { frame_id, at_s: t });
+            let gens = (scene_gen, surface_gen, device_gen);
+            let next = (expected_seq, Some(frame_id));
+            match rest_or_animate(seq, state, gens, next, still_moving, (t, interval_s)) {
+                Some(tick) => effects.push(tick),
+                None => {
+                    effects.push(PresentEffect::CancelTick);
+                    effects.push(PresentEffect::NotifySettled { frame_id, at_s: t });
+                }
             }
         }
     }

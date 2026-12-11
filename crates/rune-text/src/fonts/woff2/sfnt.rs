@@ -1,8 +1,10 @@
 //! SFNT (TTF/OTF) and TrueType Collection (`ttcf`) table materialization and assembly for decoded
 //! WOFF2 streams.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
 
 use super::{
     CollectionDirectory, HEAD_CHECKSUM_MAGIC, TTC_V2, TableEntry, Woff2Error, glyf, round4,
@@ -73,9 +75,9 @@ struct HmtxCacheKey {
 /// Caches reconstructed transformed tables (and patched `head` tables) across fonts in a WOFF2
 /// collection and enforces a strict cumulative reconstructed-bytes budget `<= max_bytes`.
 struct ReconstructionCache {
-    glyf: HashMap<(usize, usize), CachedGlyf>,
-    hmtx: HashMap<HmtxCacheKey, SharedBlob>,
-    head: HashMap<(usize, Option<u16>), SharedBlob>,
+    glyf: FxHashMap<(usize, usize), CachedGlyf>,
+    hmtx: FxHashMap<HmtxCacheKey, SharedBlob>,
+    head: FxHashMap<(usize, Option<u16>), SharedBlob>,
     charged_raw: Vec<bool>,
     used_bytes: usize,
     max_bytes: usize,
@@ -85,9 +87,9 @@ struct ReconstructionCache {
 impl ReconstructionCache {
     fn new(num_entries: usize, max_bytes: usize) -> Self {
         Self {
-            glyf: HashMap::new(),
-            hmtx: HashMap::new(),
-            head: HashMap::new(),
+            glyf: FxHashMap::default(),
+            hmtx: FxHashMap::default(),
+            head: FxHashMap::default(),
             charged_raw: vec![false; num_entries],
             used_bytes: 0,
             max_bytes,
@@ -334,7 +336,8 @@ fn materialize_font_tables<'a>(
             data,
         });
     }
-    out.sort_by_key(|t| t.tag);
+    // Tags are unique per font (`mod.rs` rejects duplicate tags), so the unstable sort matches.
+    out.sort_unstable_by_key(|t| t.tag);
     Ok(out)
 }
 
@@ -461,15 +464,14 @@ pub(super) fn assemble_collection(
     }
 
     // Deduplicate identical table payloads across fonts in the collection.
-    let mut shared_offsets: HashMap<PayloadKey, (usize, u32, usize)> = HashMap::new();
+    let mut shared_offsets: FxHashMap<PayloadKey, (usize, u32, usize)> = FxHashMap::default();
     let mut payloads: Vec<&[u8]> = Vec::new();
     let mut payload_off = cursor_off;
     for tables in &per_font {
         for t in tables {
-            let key = t.payload_key();
-            if shared_offsets.contains_key(&key) {
+            let Entry::Vacant(slot) = shared_offsets.entry(t.payload_key()) else {
                 continue;
-            }
+            };
             let slice = t.data.as_slice();
             let padded = round4(slice.len())
                 .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
@@ -479,7 +481,7 @@ pub(super) fn assemble_collection(
             if next_off > max_bytes {
                 return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
             }
-            shared_offsets.insert(key, (payload_off, opentype_checksum(slice), slice.len()));
+            slot.insert((payload_off, opentype_checksum(slice), slice.len()));
             payloads.push(slice);
             payload_off = next_off;
         }

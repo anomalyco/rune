@@ -143,10 +143,10 @@ fn parse_tree_and_snap_validation() {
         panic!("expected snap");
     };
     match req.method {
-        Method::Snap { window, path, rect } => {
-            assert_eq!(window.as_deref(), Some("main"));
-            assert_eq!(path, PathBuf::from("/tmp/out.png"));
-            assert_eq!(rect, Some([10.0, 20.0, 300.0, 200.0]));
+        Method::Snap(m) => {
+            assert_eq!(m.window.as_deref(), Some("main"));
+            assert_eq!(m.path, PathBuf::from("/tmp/out.png"));
+            assert_eq!(m.rect, Some([10.0, 20.0, 300.0, 200.0]));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -176,12 +176,12 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected inline input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, paced, timeout } => {
-            assert_eq!(window.as_deref(), Some("auth"));
-            assert_eq!(events.len(), 3, "tap expands to move + down + up");
-            assert!(await_frame);
-            assert!(!paced);
-            assert_eq!(timeout, Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S));
+        Method::Input(m) => {
+            assert_eq!(m.window.as_deref(), Some("auth"));
+            assert_eq!(m.events.len(), 3, "tap expands to move + down + up");
+            assert!(m.await_frame);
+            assert!(!m.paced);
+            assert_eq!(m.timeout, Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -193,12 +193,12 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected wrapped input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, paced, timeout } => {
-            assert_eq!(window, None);
-            assert_eq!(events.len(), 2);
-            assert!(!await_frame);
-            assert!(!paced);
-            assert_eq!(timeout, Duration::from_secs_f64(2.5));
+        Method::Input(m) => {
+            assert_eq!(m.window, None);
+            assert_eq!(m.events.len(), 2);
+            assert!(!m.await_frame);
+            assert!(!m.paced);
+            assert_eq!(m.timeout, Duration::from_secs_f64(2.5));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -210,7 +210,7 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected events array");
     };
     match req.method {
-        Method::Input { events, .. } => assert_eq!(events.len(), 2),
+        Method::Input(m) => assert_eq!(m.events.len(), 2),
         other => panic!("unexpected {other:?}"),
     }
 
@@ -251,13 +251,13 @@ fn parse_wait_and_clock_validation() {
         panic!("expected wait");
     };
     match req.method {
-        Method::Wait { window, condition, timeout } => {
-            assert_eq!(window, None);
-            assert_eq!(condition.key.as_deref(), Some("gallery"));
-            assert_eq!(condition.text.as_deref(), Some("Ready"));
-            assert!(condition.idle);
-            assert_eq!(condition.frame, Some(5));
-            assert_eq!(timeout, Duration::from_secs(3));
+        Method::Wait(m) => {
+            assert_eq!(m.window, None);
+            assert_eq!(m.condition.key.as_deref(), Some("gallery"));
+            assert_eq!(m.condition.text.as_deref(), Some("Ready"));
+            assert!(m.condition.idle);
+            assert_eq!(m.condition.frame, Some(5));
+            assert_eq!(m.timeout, Duration::from_secs(3));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -283,10 +283,10 @@ fn parse_wait_and_clock_validation() {
         panic!("expected clock");
     };
     match req.method {
-        Method::Clock { mode, advance, await_frame, .. } => {
-            assert_eq!(mode, Some(ClockMode::Virtual));
-            assert_eq!(advance, Some(0.016));
-            assert!(await_frame);
+        Method::Clock(m) => {
+            assert_eq!(m.mode, Some(ClockMode::Virtual));
+            assert_eq!(m.advance, Some(0.016));
+            assert!(m.await_frame);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -497,10 +497,10 @@ fn parse_input_events(raw: &str) -> Vec<crate::tooling::Ev> {
     let ParseOutcome::Request(req) = parse_line(raw) else {
         panic!("expected valid input request for {raw}");
     };
-    let Method::Input { events, .. } = req.method else {
+    let Method::Input(m) = req.method else {
         panic!("expected Method::Input for {raw}");
     };
-    events
+    m.events
 }
 
 fn dispatch_raw<S: 'static>(

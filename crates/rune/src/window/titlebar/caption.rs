@@ -252,12 +252,12 @@ fn restore(g: f32, s: f32, (scale, window): (f32, f32), ink: Color) -> Shape {
     let behind = [front[0] + sep, front[1] - sep, front[2] + sep, front[3] - sep];
     // Only the part of the square behind that clears the front one: from its top-left corner
     // over the top and down the right side, stopping above the front square's top.
-    let back = rounded(behind, [r, 2.0 * r, r, r], pt);
+    let mut back = rounded(behind, [r, 2.0 * r, r, r], pt);
     let clear = |p: &[f32; 2]| p[1] < (front[1] - half) * pt || p[0] > (front[2] + half) * pt;
-    let visible: Vec<[f32; 2]> = back.into_iter().filter(clear).collect();
+    back.retain(clear);
     Shape::new()
         .stroke_with(rounded(front, [r; 4], pt), true, s * pt, LineCap::Round, ink)
-        .stroke_with(visible, false, s * pt, LineCap::Round, ink)
+        .stroke_with(back, false, s * pt, LineCap::Round, ink)
 }
 
 /// A filled rectangle at pixel coordinates, as points.
@@ -270,13 +270,17 @@ fn quad(x: f32, y: f32, w: f32, h: f32, pt: f32) -> Vec<[f32; 2]> {
 /// start, as points.
 fn rounded([l, t, r, b]: [f32; 4], radii: [f32; 4], pt: f32) -> Vec<[f32; 2]> {
     let corners = [([l, t], radii[0], 180.0), ([r, t], radii[1], 270.0), ([r, b], radii[2], 0.0), ([l, b], radii[3], 90.0)];
-    corners.iter().flat_map(|&([x, y], radius, start)| {
+    let cap: usize = corners.iter().map(|&(_, radius, _)| if radius > 0.0 { 5 } else { 1 }).sum();
+    let mut out = Vec::with_capacity(cap);
+    for &([x, y], radius, start) in &corners {
         let (dx, dy) = match start as i32 { 180 => (1.0, 1.0), 270 => (-1.0, 1.0), 0 => (-1.0, -1.0), _ => (1.0, -1.0) };
         let centre = [x + dx * radius, y + dy * radius];
         let steps = if radius > 0.0 { 4 } else { 0 };
-        (0..=steps).map(move |i| {
+        for i in 0..=steps {
             let a = (start + 90.0 * i as f32 / steps.max(1) as f32).to_radians();
-            [(centre[0] + radius * a.cos()) * pt, (centre[1] + radius * a.sin()) * pt]
-        })
-    }).collect()
+            let (sin, cos) = a.sin_cos();
+            out.push([(centre[0] + radius * cos) * pt, (centre[1] + radius * sin) * pt]);
+        }
+    }
+    out
 }

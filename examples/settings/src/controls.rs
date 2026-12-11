@@ -6,8 +6,6 @@ use rune::{Align, Color, ColorScheme, El, MenuItem, Spring, Tx, WindowBackdrop, 
 use crate::{Paint, Settings, apply_color_scheme, speed_of};
 
 pub(crate) fn section(p: Paint, key: &str, title: &str, rows: impl IntoIterator<Item = El>) -> El {
-    let rows: Vec<El> = rows.into_iter().collect();
-    let count = rows.len();
     let mut card = col()
         .key("card")
         .padding(space::S1)
@@ -17,10 +15,10 @@ pub(crate) fn section(p: Paint, key: &str, title: &str, rows: impl IntoIterator<
         .shadow(1.0, 2.0, p.t.shadow)
         .shadow(8.0, 24.0, p.t.shadow_soft);
     for (i, r) in rows.into_iter().enumerate() {
-        card = card.child(r);
-        if i + 1 < count {
-            card = card.child(el().key(format!("sep{i}")).h(p.hair).ml(space::S3).mr(space::S3).fill(p.t.separator).a11y_hidden());
+        if let Some(previous) = i.checked_sub(1) {
+            card = card.child(el().key(format!("sep{previous}")).h(p.hair).ml(space::S3).mr(space::S3).fill(p.t.separator).a11y_hidden());
         }
+        card = card.child(r);
     }
     col()
         .key(key)
@@ -184,10 +182,17 @@ pub(crate) fn speed_control(p: Paint, dark: bool, v: f32) -> El {
 
 pub(crate) fn accent_title(name: &str) -> String {
     let mut chars = name.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-        None => String::new(),
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(name.len());
+    if first.is_ascii() {
+        out.push(first.to_ascii_uppercase());
+    } else {
+        out.extend(first.to_uppercase());
     }
+    out.push_str(chars.as_str());
+    out
 }
 
 pub(crate) fn native_menu_items() -> Vec<MenuItem<Settings>> {
@@ -195,7 +200,12 @@ pub(crate) fn native_menu_items() -> Vec<MenuItem<Settings>> {
         MenuItem::with_action(name, move |s: &mut Settings, tx| {
             apply_color_scheme(s, appearance, tx);
         })
-        .id(format!("appearance-{}", name.to_ascii_lowercase()))
+        .id({
+            // One exact-size buffer folded in place; the prefix is lowercase already.
+            let mut id = ["appearance-", name].concat();
+            id.make_ascii_lowercase();
+            id
+        })
     });
 
     let accent_items = tok::ACCENT_NAMES.iter().enumerate().map(|(index, &name)| {

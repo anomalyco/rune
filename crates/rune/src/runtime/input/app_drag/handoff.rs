@@ -197,10 +197,10 @@ impl RuntimeCore {
         self.pointer_leave();
         for effect in effects {
             if let AppDragEffect::Finish { source_path: end_path, outcome, .. } = effect {
-                self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
                     path: end_path,
                     outcome,
-                }));
+                })));
             }
         }
 

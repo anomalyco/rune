@@ -947,7 +947,7 @@ module.exports = { render() { return null; }, len() { return lib.pad.length; } }
     assert_eq!(alloc_first.total() + host_second, alloc_second.total() + host_first);
     assert_eq!(s1.host_retained_bytes_dedup(&mut seen_a), 0, "revisiting same Script must return 0");
 
-    // trim_idle drops the spare VM and stale-theme templates without running full JS GC.
+    // trim_idle drops the spare VM and stale-theme templates and trims idle VM/thread state.
     s1.trim_idle();
     assert!(!s1.inner.has_spare_for_test());
     let after_trim = s1.host_retained_bytes();
@@ -964,4 +964,34 @@ module.exports = { render() { return null; }, len() { return lib.pad.length; } }
     // Re-entrant query inside with_ctx never panics.
     let reentrant = s1.with_ctx(|_| s1.host_retained_bytes()).expect("with_ctx");
     assert!(reentrant > 0);
+}
+
+#[test]
+fn idle_poll_preserves_elapsed_wall_clock_for_later_timers() {
+    let src = "let f=0;module.exports={schedule(){setTimeout(()=>{f+=1;},200);},fired(){return f;}};";
+    let script = Script::new("idle_wall_clock", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(10.0);
+    // Anchor Sched at 10.0 s, then run an idle poll before sleeping 60 ms.
+    assert_eq!(rt.state.query("fired", []).unwrap().as_i64(), Some(0));
+    let calls_before = rt.state.metrics().vm_calls;
+    rt.frame(0.0);
+    assert_eq!(rt.state.metrics().vm_calls, calls_before);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    rt.state.call("schedule", []).expect("schedule");
+    let due = rt.state.next_deadline().expect("deadline");
+    assert!(due >= 10.25, "expected >= 10.25, got {due}");
+    rt.frame(0.07);
+    assert_eq!(rt.state.query("fired", []).unwrap().as_i64(), Some(0));
+    rt.frame(0.14);
+    assert_eq!(rt.state.query("fired", []).unwrap().as_i64(), Some(0));
+    rt.frame((due - rt.clock + 0.05).max(0.05));
+    assert_eq!(rt.state.query("fired", []).unwrap().as_i64(), Some(1));
 }

@@ -87,6 +87,25 @@ fn unconditionally_unbound(
     })
 }
 
+/// Exact duplicates (bound to different actions) and prefix clashes between each pair in `active`.
+fn pairwise_conflicts(active: &[(usize, &KeyBinding)], platform: KeyPlatform) -> Vec<KeyConflict> {
+    let mut conflicts = Vec::new();
+    for (pos, &(first, a)) in active.iter().enumerate() {
+        for &(second, b) in &active[pos + 1..] {
+            if let Some(kind) = classify_conflict(&a.sequence, &b.sequence, platform)
+                && !(kind == KeyConflictKind::Exact && a.action == b.action)
+            {
+                conflicts.push(KeyConflict {
+                    first,
+                    second,
+                    kind,
+                });
+            }
+        }
+    }
+    conflicts
+}
+
 impl Keymap {
     /// Returns deduplicated reachable next keystrokes extending `prefix` under `context`.
     ///
@@ -111,18 +130,8 @@ impl Keymap {
         root_to_leaf: &[&KeyContext],
     ) -> Vec<ChordContinuation<'_>> {
         let platform = self.effective_platform();
-        self.continuations_for_prefix(
-            prefix.len(),
-            |chords| {
-                prefix
-                    .iter()
-                    .zip(chords)
-                    .all(|(a, b)| a.same_keys(b, platform))
-            },
-            platform,
-            resolved,
-            root_to_leaf,
-        )
+        let matches = |c: &[Chord]| prefix.iter().zip(c).all(|(a, b)| a.same_keys(b, platform));
+        self.continuations_for_prefix(prefix.len(), matches, platform, resolved, root_to_leaf)
     }
 
     /// Returns deduplicated reachable next keystrokes for `machine`'s currently pending strokes
@@ -150,17 +159,12 @@ impl Keymap {
     ) -> Vec<ChordContinuation<'_>> {
         let keys = machine.pending_keys();
         let platform = self.effective_platform();
-        self.continuations_for_prefix(
-            keys.len(),
-            |chords| {
-                keys.iter()
-                    .zip(chords)
-                    .all(|(k, b)| k.as_stroke().matches(b, platform))
-            },
-            platform,
-            resolved,
-            root_to_leaf,
-        )
+        let matches = |c: &[Chord]| {
+            keys.iter()
+                .zip(c)
+                .all(|(k, b)| k.as_stroke().matches(b, platform))
+        };
+        self.continuations_for_prefix(keys.len(), matches, platform, resolved, root_to_leaf)
     }
 
     fn continuations_for_prefix(
@@ -174,63 +178,43 @@ impl Keymap {
         if prefix_len == 0 || self.bindings.is_empty() {
             return Vec::new();
         }
-        struct SeqWinner<'a> {
-            sequence: &'a KeySequence,
-            action: Option<&'a str>,
-            prec: Precedence,
-        }
-        let mut winners: Vec<SeqWinner<'_>> = Vec::new();
+        let mut winners: Vec<(&KeySequence, Option<&str>, Precedence)> = Vec::new();
         for (idx, binding) in self.bindings.iter().enumerate() {
-            if !binding.active_on(platform) {
-                continue;
-            }
             let chords = binding.sequence.chords();
-            if chords.len() <= prefix_len || !matches_prefix(chords) {
-                continue;
-            }
-            if !binding.when.as_ref().is_none_or(|p| p.matches(resolved)) {
+            if !binding.active_on(platform)
+                || chords.len() <= prefix_len
+                || !matches_prefix(chords)
+                || !binding.when.as_ref().is_none_or(|p| p.matches(resolved))
+            {
                 continue;
             }
             let prec = precedence_of(binding, idx, root_to_leaf);
-            if let Some(existing) = winners
+            let winner = (&binding.sequence, binding.action.as_deref(), prec);
+            match winners
                 .iter_mut()
-                .find(|w| w.sequence.same_keys(&binding.sequence, platform))
+                .find(|w| w.0.same_keys(&binding.sequence, platform))
             {
-                if prec > existing.prec {
-                    existing.sequence = &binding.sequence;
-                    existing.action = binding.action.as_deref();
-                    existing.prec = prec;
-                }
-            } else {
-                winners.push(SeqWinner {
-                    sequence: &binding.sequence,
-                    action: binding.action.as_deref(),
-                    prec,
-                });
+                Some(existing) if winner.2 > existing.2 => *existing = winner,
+                Some(_) => {}
+                None => winners.push(winner),
             }
         }
-        let mut out: Vec<ChordContinuation<'_>> = Vec::new();
-        for winner in winners {
-            let Some(action) = winner.action else {
-                continue;
-            };
-            let next_chord = winner.sequence.chords()[prefix_len];
-            let ends = winner.sequence.len() == prefix_len + 1;
-            if let Some(entry) = out
+        let mut out: Vec<ChordContinuation<'_>> = Vec::with_capacity(winners.len());
+        for (sequence, action, _) in winners {
+            let Some(action) = action else { continue };
+            let next_chord = sequence.chords()[prefix_len];
+            let ends = sequence.len() == prefix_len + 1;
+            match out
                 .iter_mut()
                 .find(|e| e.chord.same_keys(&next_chord, platform))
             {
-                if ends {
-                    entry.action = Some(action);
-                } else {
-                    entry.has_more = true;
-                }
-            } else {
-                out.push(ChordContinuation {
+                Some(entry) if ends => entry.action = Some(action),
+                Some(entry) => entry.has_more = true,
+                None => out.push(ChordContinuation {
                     chord: next_chord,
                     action: ends.then_some(action),
                     has_more: !ends,
-                });
+                }),
             }
         }
         out
@@ -244,9 +228,8 @@ impl Keymap {
     /// strict prefix clashes on the same action are still reported because the shorter sequence
     /// shadows or delays the longer one. Entries suppressed by a higher-precedence unconditional
     /// `unbind` (or an `unbind` carrying the exact same predicate) are excluded. Because context
-    /// predicates are not evaluated without
-    /// a concrete [`KeyContext`], pairs with different predicates are still reported conservatively;
-    /// use [`Self::detect_conflicts_in`] to check conflicts inside a specific context.
+    /// predicates are not evaluated without a concrete [`KeyContext`], pairs with different
+    /// predicates are still reported conservatively; use [`Self::detect_conflicts_in`] to check conflicts inside a specific context.
     pub fn detect_conflicts(&self) -> Vec<KeyConflict> {
         self.detect_conflicts_on(self.effective_platform())
     }
@@ -266,21 +249,7 @@ impl Keymap {
                     && !unconditionally_unbound(&self.bindings, idx, b, platform)
             })
             .collect();
-        let mut conflicts = Vec::new();
-        for (pos, &(first, a)) in active.iter().enumerate() {
-            for &(second, b) in &active[pos + 1..] {
-                if let Some(kind) = classify_conflict(&a.sequence, &b.sequence, platform)
-                    && !(kind == KeyConflictKind::Exact && a.action == b.action)
-                {
-                    conflicts.push(KeyConflict {
-                        first,
-                        second,
-                        kind,
-                    });
-                }
-            }
-        }
-        conflicts
+        pairwise_conflicts(&active, platform)
     }
 
     /// Detects exact duplicates and prefix clashes among bindings active in `context` on
@@ -322,20 +291,6 @@ impl Keymap {
             })
             .map(|&(idx, _, b)| (idx, b))
             .collect();
-        let mut conflicts = Vec::new();
-        for (pos, &(first, a)) in active.iter().enumerate() {
-            for &(second, b) in &active[pos + 1..] {
-                if let Some(kind) = classify_conflict(&a.sequence, &b.sequence, platform)
-                    && !(kind == KeyConflictKind::Exact && a.action == b.action)
-                {
-                    conflicts.push(KeyConflict {
-                        first,
-                        second,
-                        kind,
-                    });
-                }
-            }
-        }
-        conflicts
+        pairwise_conflicts(&active, platform)
     }
 }

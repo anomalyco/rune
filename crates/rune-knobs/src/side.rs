@@ -31,8 +31,9 @@ pub(crate) fn section_key(i: usize) -> String {
 fn node_key(n: Node, groups: &[Group]) -> String {
     match n {
         Node::Page(p) => format!("knobs-page-{}", groups.iter().position(|g| g.page() == p).unwrap_or(0)),
-        Node::Group(g) => format!("{}/head", section_key(g)),
-        Node::Knob(g, i) => format!("{}/body/knobs-card/knobs-knob-{i}", section_key(g)),
+        // One formatted key each, not `section_key` built and then copied into a second string.
+        Node::Group(g) => format!("knobs-sec-{g}/head"),
+        Node::Knob(g, i) => format!("knobs-sec-{g}/body/knobs-card/knobs-knob-{i}"),
     }
 }
 
@@ -127,7 +128,7 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
         top = top.child(tabs(st, lens, &plan));
     }
     let scroll = col().key("knobs-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(24.0).child(list(cx, groups, &plan));
-    let keys = plan.clone();
+    let keys = plan;
     col()
         .key("knobs-panel")
         .absolute(0.0, 0.0)
@@ -224,14 +225,14 @@ fn filter<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&
                 k.kbd = true;
                 k.start_filter();
             })
-            .child(text(if typed { k.query.clone() } else { "Press / to filter".to_owned() }).font(LABEL).color(if typed { st.fg } else { st.fg3 }).truncate_fade().shrink());
+            .child(text(if typed { k.query.as_str() } else { "Press / to filter" }).font(LABEL).color(if typed { st.fg } else { st.fg3 }).truncate_fade().shrink());
     }
     if typed {
         let n: usize = plan.sections.iter().flat_map(|s| &s.subs).map(|s| s.knobs.len()).sum();
         if !k.filtering {
             r = r.child(spacer());
         }
-        r = r.child(text(if n == 1 { "1 knob".to_owned() } else { format!("{n} knobs") }).font(VALUE).color(st.fg3));
+        r = r.child(text(if n == 1 { std::borrow::Cow::Borrowed("1 knob") } else { std::borrow::Cow::Owned(format!("{n} knobs")) }).font(VALUE).color(st.fg3));
     }
     r
 }
@@ -261,7 +262,7 @@ fn about(k: &Knobs, groups: &[Group], st: Style) -> El {
                 _ => None,
             };
             match opt.and_then(|j| Some((d.labels.get(j)?, d.hint(j)))) {
-                Some((label, hint)) if !hint.is_empty() => c.child(text(format!("{label}: {hint}")).key("knobs-about-option").font(ABOUT).color(st.fg2).truncate_fade()),
+                Some((label, hint)) if !hint.is_empty() => c.child(text([*label, ": ", hint].concat()).key("knobs-about-option").font(ABOUT).color(st.fg2).truncate_fade()),
                 _ => c,
             }
         }

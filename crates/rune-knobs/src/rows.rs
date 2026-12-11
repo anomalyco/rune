@@ -15,6 +15,8 @@ pub(crate) const TITLE: TextStyle = TextStyle::new(13.0, 600.0).lh(18.0).trackin
 pub(crate) const CHIP: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 /// The number key over each option of the keyboard's choice.
 const DIGIT: TextStyle = TextStyle::new(8.5, 600.0).lh(10.0).features("'tnum' 1");
+/// Labels for the number keys `1`..=`9`, borrowed per frame instead of a fresh `(j + 1).to_string()`.
+pub(crate) const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// Choices with more options than this (or options that don't fit on one row beside the label)
 /// render as a compact single-row dropdown instead of a wide or wrapped strip.
@@ -119,7 +121,8 @@ pub(crate) fn presets<S: 'static>(cx: Ctx<'_, S>, g: &Group) -> El {
     for (i, (name, saved)) in names.into_iter().enumerate() {
         let on = name == active;
         let drifted = on && k.drifted(g, &name);
-        let (g1, g2, n1, n2) = (*g, *g, name.clone(), name.clone());
+        // Only saved presets get a delete handler, so only they pay for its name copy.
+        let (g1, n1, n2) = (*g, name.clone(), saved.then(|| name.clone()));
         let shown = if name == DEFAULT { g.default_label.to_owned() } else { name };
         let mut chip = row()
             .key(format!("knobs-preset-{i}"))
@@ -142,7 +145,8 @@ pub(crate) fn presets<S: 'static>(cx: Ctx<'_, S>, g: &Group) -> El {
         if drifted {
             chip = chip.child(el().key("drift").w(4.0).h(4.0).radius(2.0).fill(st.fg3));
         }
-        if saved {
+        if let Some(n2) = n2 {
+            let g2 = *g;
             chip = chip.help("Right-click to delete").on_secondary_press(move |s: &mut S, _, tx: &mut Tx| {
                 tx.instant();
                 lens(s).delete(&g2, &n2);
@@ -321,7 +325,7 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
                     })
                     .child(text(label).font(CHIP).color(if on { st.fg } else { st.fg2 }).truncate_fade().shrink())
                     .children((settled == Some(j)).then(|| el().key("current").w(4.0).h(4.0).radius(2.0).fill(st.fg3)))
-                    .children((keyed && j < 9).then(|| text((j + 1).to_string()).key("digit").font(DIGIT).color(st.fg3).absolute(1.5, 1.5)));
+                    .children((keyed && j < 9).then(|| text(DIGITS[j]).key("digit").font(DIGIT).color(st.fg3).absolute(1.5, 1.5)));
                 seg = seg.child(opt);
             }
             row()
@@ -344,7 +348,7 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
             let trigger = row()
                 .key(anchor)
                 .role("button")
-                .label(format!("{}: {current_label}", d.title()))
+                .label([d.title(), ": ", current_label].concat())
                 .expanded(open)
                 .h(26.0)
                 .max_w(max_trigger_w)

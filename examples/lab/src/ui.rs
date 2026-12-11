@@ -92,8 +92,8 @@ fn sidebar(s: &Lab, hair: f32) -> El {
     let mut list = el().key("scenes").w_full();
     let mut y = 0.0;
     let mut sel_y = 0.0;
-    let mut items: Vec<El> = Vec::new();
-    for (g, group) in [("Light", &ALL[..5]), ("Effects", &ALL[5..])].iter().enumerate() {
+    let mut items: Vec<El> = Vec::with_capacity(ALL.len() + 2);
+    for (g, group) in [("LIGHT", &ALL[..5]), ("EFFECTS", &ALL[5..])].iter().enumerate() {
         if g > 0 {
             y += GROUP_GAP;
         }
@@ -104,7 +104,7 @@ fn sidebar(s: &Lab, hair: f32) -> El {
                 .size(SIDEBAR_W, GROUP_H)
                 .pl(TEXT_X)
                 .center_y()
-                .child(text(group.0.to_uppercase()).key("label").font(EYEBROW).color(p.faint)),
+                .child(text(group.0).key("label").font(EYEBROW).color(p.faint)),
         );
         y += GROUP_H;
         for sc in group.1.iter().copied() {
@@ -216,7 +216,7 @@ fn panel(s: &Lab, hair: f32) -> El {
 
 fn readout(s: &Lab) -> El {
     let p = pal();
-    let f = |v: Option<f32>| v.map_or("—".to_owned(), |v| format!("{v:.2} ms"));
+    let f = |v: Option<f32>| v.map_or_else(|| "—".to_owned(), |v| format!("{v:.2} ms"));
     let line = |key: &str, name: &str, value: String| {
         row()
             .key(key.to_owned())
@@ -346,7 +346,7 @@ fn swatches(sc: Scene, i: usize, k: &KnobSpec, cur: usize, palette: &'static [u3
             .lead(Spring::new(0.22, 0.0), Spring::new(0.28, 0.0)),
     );
     for (j, hex) in palette.iter().enumerate() {
-        let c = rune::color::hex(&format!("#{hex:06x}")).unwrap_or(Color::WHITE);
+        let c = stage::rgb(*hex).unwrap_or(Color::WHITE);
         r = r.child(
             el().key(format!("c{j}"))
                 .role("swatch")

@@ -4,7 +4,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{Direction, El, col, el, row, text};
+use rune::{Color, Direction, El, TextStyle, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, StageSlice};
 use crate::ui::donut::resolve_stage_slices;
@@ -19,6 +19,35 @@ use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{
     PanelViewCtx, PerfAction, PerfSpanEntry, chart_el, ghost_button, h_rule, hash_spans, sep_dot,
 };
+
+/// One unwrapped left-to-right text run in `font` and `color`.
+fn nowrap_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
+    text(content)
+        .font(font)
+        .color(color)
+        .nowrap()
+        .dir(Direction::Ltr)
+}
+
+/// A left-to-right text run cut with "…" and free to shrink to zero width.
+fn truncate_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
+    text(content)
+        .font(font)
+        .color(color)
+        .truncate()
+        .shrink()
+        .min_w(0.0)
+        .dir(Direction::Ltr)
+}
+
+/// `ms` as a whole percentage of `denom`, or 0 without a positive `denom`.
+fn pct_of(ms: f64, denom: f64) -> u32 {
+    if denom > 0.0 {
+        ((ms / denom) * 100.0).round() as u32
+    } else {
+        0
+    }
+}
 
 fn hash_stage_slices(
     slices: &[StageSlice],
@@ -35,12 +64,7 @@ fn hash_stage_slices(
         sl.key.hash(&mut h);
         sl.ramp.hash(&mut h);
         format_2_key(Some(sl.ms)).hash(&mut h);
-        let pct = if denom > 0.0 {
-            ((sl.ms / denom) * 100.0).round() as u32
-        } else {
-            0
-        };
-        pct.hash(&mut h);
+        pct_of(sl.ms, denom).hash(&mut h);
     }
     h.finish()
 }
@@ -58,23 +82,20 @@ pub(crate) fn render_stage_section<S: 'static>(
     let theme = &ctx.theme;
     let w = &ctx.snapshot.window;
     let mode = ctx.stage_mode;
-    let is_breach = w.latency.verdict == VerdictKind::Breach;
-    let culprit_stage = if is_breach {
-        w.dominant_breach_stage
-    } else {
-        None
-    };
+    let culprit_stage = w
+        .dominant_breach_stage
+        .filter(|_| w.latency.verdict == VerdictKind::Breach);
     let culprit_group = culprit_stage.map(stage_to_group_key);
     let culprit_pretty = culprit_stage.map(stage_pretty_label);
-    let show_culprit = culprit_pretty.is_some()
-        && (if trailing_reserve > 0.0 {
-            section_w >= 250.0
-        } else {
-            section_w >= 205.0
-        });
+    let culprit_min_w = if trailing_reserve > 0.0 { 250.0 } else { 205.0 };
+    let show_culprit = culprit_pretty.is_some() && section_w >= culprit_min_w;
     let narrow_rows = section_w < 235.0;
     let rs = ring_size.round().max(54.0);
-    let sw = if rs >= 78.0 { 7.5 } else { 6.5 };
+    let (sw, center_font) = if rs >= 78.0 {
+        (7.5, typo::RING_CENTER_LG)
+    } else {
+        (6.5, typo::RING_CENTER_SM)
+    };
 
     let mut hdr_left = row()
         .gap(6.0)
@@ -83,26 +104,11 @@ pub(crate) fn render_stage_section<S: 'static>(
         .shrink()
         .min_w(0.0)
         .clip_soft(0.0)
-        .child(
-            text("Stages")
-                .font(typo::SECTION_TITLE)
-                .color(theme.text_muted)
-                .nowrap()
-                .shrink_by(0.0)
-                .dir(Direction::Ltr),
-        );
+        .child(nowrap_ltr("Stages", typo::SECTION_TITLE, theme.text_muted).shrink_by(0.0));
     if show_culprit && let Some(pretty) = culprit_pretty {
         hdr_left = hdr_left
-            .child(sep_dot(&format!("{key_prefix}-cs"), theme))
-            .child(
-                text(pretty)
-                    .font(typo::MICRO_MED)
-                    .color(theme.text_muted)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0)
-                    .dir(Direction::Ltr),
-            );
+            .child(sep_dot(&[key_prefix, "-cs"].concat(), theme))
+            .child(truncate_ltr(pretty, typo::MICRO_MED, theme.text_muted));
     }
 
     let mut hdr_right = row()
@@ -110,7 +116,7 @@ pub(crate) fn render_stage_section<S: 'static>(
         .items_center()
         .shrink_by(0.0)
         .child(ghost_button(
-            &format!("{key_prefix}-avg"),
+            &[key_prefix, "-avg"].concat(),
             ctx,
             "Avg",
             "Average stage durations",
@@ -119,9 +125,9 @@ pub(crate) fn render_stage_section<S: 'static>(
             None,
             PerfAction::SetStageMode(StageMode::Avg),
         ))
-        .child(sep_dot(&format!("{key_prefix}-ms"), theme))
+        .child(sep_dot(&[key_prefix, "-ms"].concat(), theme))
         .child(ghost_button(
-            &format!("{key_prefix}-spike"),
+            &[key_prefix, "-spike"].concat(),
             ctx,
             "Spike",
             "Spike stage durations",
@@ -135,7 +141,7 @@ pub(crate) fn render_stage_section<S: 'static>(
     }
 
     let header = row()
-        .key(format!("{key_prefix}-shdr"))
+        .key([key_prefix, "-shdr"].concat())
         .w_full()
         .h(18.0)
         .items_center()
@@ -149,11 +155,7 @@ pub(crate) fn render_stage_section<S: 'static>(
         Some((sl, t, c)) => (sl, t, Some(c)),
         None => (Vec::new(), 0.0, None),
     };
-    let active_culprit = if !slices.is_empty() {
-        culprit_group
-    } else {
-        None
-    };
+    let active_culprit = culprit_group.filter(|_| !slices.is_empty());
     let denom = center_ms.unwrap_or(0.0).max(total);
     let has_host_spans = max_host_spans > 0 && !ctx.attribution.spans.is_empty();
     let slices_digest = hash_stage_slices(&slices, center_ms, denom, active_culprit);
@@ -182,8 +184,8 @@ pub(crate) fn render_stage_section<S: 'static>(
         .then(|| ctx.fast_paths.as_deref().map(|fp| (*fp, *theme)))
         .flatten();
     let stage_body_ver = (main_ver, spans_ver, caches_ver, fast_paths_ver);
-    let stage_body = rune::memo(format!("{key_prefix}-sbody"), stage_body_ver, || {
-        let main_row = rune::memo(format!("{key_prefix}-smain"), main_ver, || {
+    let stage_body = rune::memo([key_prefix, "-sbody"].concat(), stage_body_ver, || {
+        let main_row = rune::memo([key_prefix, "-smain"].concat(), main_ver, || {
             let ring_opts = ChartOpts {
                 stage_mode: mode,
                 stroke_width: Some(sw),
@@ -191,11 +193,11 @@ pub(crate) fn render_stage_section<S: 'static>(
                 ..ChartOpts::default()
             };
             let ring_box = el()
-                .key(format!("{key_prefix}-ring-box"))
+                .key([key_prefix, "-ring-box"].concat())
                 .size(rs, rs)
                 .shrink_by(0.0)
                 .child(chart_el(
-                    &format!("{key_prefix}-ring"),
+                    &[key_prefix, "-ring"].concat(),
                     ctx,
                     PerfChartKind::StageRing,
                     ring_opts,
@@ -204,50 +206,37 @@ pub(crate) fn render_stage_section<S: 'static>(
                     col()
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                         .center()
-                        .child(
-                            text(center_ms.map_or_else(|| "—".to_owned(), |v| format_1(Some(v))))
-                                .font(if rs >= 78.0 {
-                                    typo::RING_CENTER_LG
-                                } else {
-                                    typo::RING_CENTER_SM
-                                })
-                                .color(theme.text_chrome)
-                                .nowrap()
-                                .dir(Direction::Ltr),
-                        )
-                        .child(
-                            text("ms")
-                                .font(typo::TINY)
-                                .color(theme.text_faint)
-                                .nowrap()
-                                .dir(Direction::Ltr),
-                        ),
+                        .child(nowrap_ltr(
+                            center_ms.map_or_else(|| "—".to_owned(), |v| format_1(Some(v))),
+                            center_font,
+                            theme.text_chrome,
+                        ))
+                        .child(nowrap_ltr("ms", typo::TINY, theme.text_faint)),
                 );
 
             let rows_el = if slices.is_empty() {
-                col().grow(1.0).min_w(0.0).center().child(
-                    text(if mode == StageMode::Spike {
-                        "No spike breakdown yet"
-                    } else {
-                        "Waiting for stage samples"
-                    })
-                    .font(typo::MICRO)
-                    .color(theme.text_faint)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-                )
-            } else {
-                let row_h = if slices.len() >= 8 {
-                    13.0
-                } else if slices.len() >= 7 {
-                    14.0
+                let empty = if mode == StageMode::Spike {
+                    "No spike breakdown yet"
                 } else {
-                    15.0
+                    "Waiting for stage samples"
+                };
+                col().grow(1.0).min_w(0.0).center().child(nowrap_ltr(
+                    empty,
+                    typo::MICRO,
+                    theme.text_faint,
+                ))
+            } else {
+                let row_h = match slices.len() {
+                    8.. => 13.0,
+                    7 => 14.0,
+                    _ => 15.0,
                 };
                 let row_gap = if slices.len() >= 7 { 1.5 } else { 2.5 };
-                let gap_x = if narrow_rows { 4.0 } else { 6.0 };
-                let val_w = if narrow_rows { 42.0 } else { 48.0 };
-                let pct_w = if narrow_rows { 22.0 } else { 27.0 };
+                let (gap_x, val_w, pct_w, val_font) = if narrow_rows {
+                    (4.0, 42.0, 22.0, typo::ROW_VALUE_NARROW)
+                } else {
+                    (6.0, 48.0, 27.0, typo::ROW_VALUE)
+                };
                 let max_rows = if has_host_spans {
                     5
                 } else if show_fast_paths {
@@ -256,7 +245,7 @@ pub(crate) fn render_stage_section<S: 'static>(
                     8
                 };
                 let mut rcol = col()
-                    .key(format!("{key_prefix}-srows"))
+                    .key([key_prefix, "-srows"].concat())
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(row_gap)
@@ -268,21 +257,12 @@ pub(crate) fn render_stage_section<S: 'static>(
                     } else {
                         theme.stages.get(sl.ramp).copied().unwrap_or(theme.bar_calm)
                     };
-                    let pct = if denom > 0.0 {
-                        ((sl.ms / denom) * 100.0).round() as u32
-                    } else {
-                        0
-                    };
-                    let lbl_font = match (narrow_rows, is_culprit) {
-                        (true, true) => typo::ROW_LABEL_NARROW_MED,
-                        (true, false) => typo::ROW_LABEL_NARROW,
-                        (false, true) => typo::ROW_LABEL_MED,
-                        (false, false) => typo::ROW_LABEL,
-                    };
-                    let val_font = if narrow_rows {
-                        typo::ROW_VALUE_NARROW
-                    } else {
-                        typo::ROW_VALUE
+                    let pct = pct_of(sl.ms, denom);
+                    let (lbl_font, lbl_color) = match (narrow_rows, is_culprit) {
+                        (true, true) => (typo::ROW_LABEL_NARROW_MED, theme.text_chrome),
+                        (true, false) => (typo::ROW_LABEL_NARROW, theme.text_muted),
+                        (false, true) => (typo::ROW_LABEL_MED, theme.text_chrome),
+                        (false, false) => (typo::ROW_LABEL, theme.text_muted),
                     };
                     rcol = rcol.child(
                         row()
@@ -292,35 +272,22 @@ pub(crate) fn render_stage_section<S: 'static>(
                             .items_center()
                             .gap(gap_x)
                             .child(el().size(5.0, 5.0).radius(1.5).fill(swatch).shrink_by(0.0))
-                            .child(
-                                text(sl.label)
-                                    .font(lbl_font)
-                                    .color(if is_culprit {
-                                        theme.text_chrome
-                                    } else {
-                                        theme.text_muted
-                                    })
-                                    .truncate()
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .dir(Direction::Ltr),
-                            )
+                            .child(truncate_ltr(sl.label, lbl_font, lbl_color).grow(1.0))
                             .child(right_cell(
                                 val_w,
-                                text(format!("{} ms", format_2(Some(sl.ms))))
-                                    .font(val_font)
-                                    .color(theme.text_chrome)
-                                    .nowrap()
-                                    .dir(Direction::Ltr),
+                                nowrap_ltr(
+                                    {
+                                        let mut ms = format_2(Some(sl.ms));
+                                        ms.push_str(" ms");
+                                        ms
+                                    },
+                                    val_font,
+                                    theme.text_chrome,
+                                ),
                             ))
                             .child(right_cell(
                                 pct_w,
-                                text(format!("{pct}%"))
-                                    .font(typo::AXIS)
-                                    .color(theme.text_faint)
-                                    .nowrap()
-                                    .dir(Direction::Ltr),
+                                nowrap_ltr(format!("{pct}%"), typo::AXIS, theme.text_faint),
                             )),
                     );
                 }
@@ -328,7 +295,7 @@ pub(crate) fn render_stage_section<S: 'static>(
             };
 
             row()
-                .key(format!("{key_prefix}-smain"))
+                .key([key_prefix, "-smain"].concat())
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -339,7 +306,7 @@ pub(crate) fn render_stage_section<S: 'static>(
         });
 
         let mut sec = col()
-            .key(format!("{key_prefix}-sbody"))
+            .key([key_prefix, "-sbody"].concat())
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -347,15 +314,15 @@ pub(crate) fn render_stage_section<S: 'static>(
             .child(main_row);
 
         if let Some(sv) = spans_ver {
-            sec = sec.child(rune::memo(format!("{key_prefix}-hspans"), sv, || {
+            sec = sec.child(rune::memo([key_prefix, "-hspans"].concat(), sv, || {
                 render_host_spans(key_prefix, ctx.attribution.spans, max_host_spans, theme)
             }));
         }
 
         if let Some(cv) = caches_ver {
             sec = sec
-                .child(h_rule(&format!("{key_prefix}-cr"), theme))
-                .child(rune::memo(format!("{key_prefix}-caches"), cv, || {
+                .child(h_rule(&[key_prefix, "-cr"].concat(), theme))
+                .child(rune::memo([key_prefix, "-caches"].concat(), cv, || {
                     let (memo_s, memo_cold) = format_cache_pct(w.caches.memo);
                     let (paint_s, paint_cold) = format_cache_pct(w.caches.paint);
                     let (app_s, app_cold) = format_cache_pct(w.caches.app);
@@ -365,37 +332,29 @@ pub(crate) fn render_stage_section<S: 'static>(
                             .gap(4.0)
                             .items_center()
                             .shrink_by(0.0)
-                            .child(
-                                text(lbl)
-                                    .font(typo::MICRO)
-                                    .color(theme.text_faint)
-                                    .nowrap()
-                                    .dir(Direction::Ltr),
-                            )
-                            .child(
-                                text(val)
-                                    .font(typo::META_MED)
-                                    .color(if cold { theme.amber } else { theme.text_chrome })
-                                    .nowrap()
-                                    .dir(Direction::Ltr),
-                            )
+                            .child(nowrap_ltr(lbl, typo::MICRO, theme.text_faint))
+                            .child(nowrap_ltr(
+                                val,
+                                typo::META_MED,
+                                if cold { theme.amber } else { theme.text_chrome },
+                            ))
                     };
                     let values = row()
                         .gap(6.0)
                         .items_center()
                         .shrink_by(0.0)
-                        .child(pair(format!("{key_prefix}-cm"), "Memo", memo_s, memo_cold))
-                        .child(sep_dot(&format!("{key_prefix}-c1"), theme))
+                        .child(pair([key_prefix, "-cm"].concat(), "Memo", memo_s, memo_cold))
+                        .child(sep_dot(&[key_prefix, "-c1"].concat(), theme))
                         .child(pair(
-                            format!("{key_prefix}-cp"),
+                            [key_prefix, "-cp"].concat(),
                             "Paint",
                             paint_s,
                             paint_cold,
                         ))
-                        .child(sep_dot(&format!("{key_prefix}-c2"), theme))
-                        .child(pair(format!("{key_prefix}-ca"), "App", app_s, app_cold));
+                        .child(sep_dot(&[key_prefix, "-c2"].concat(), theme))
+                        .child(pair([key_prefix, "-ca"].concat(), "App", app_s, app_cold));
                     row()
-                        .key(format!("{key_prefix}-caches"))
+                        .key([key_prefix, "-caches"].concat())
                         .w_full()
                         .h(17.0)
                         .items_center()
@@ -403,22 +362,16 @@ pub(crate) fn render_stage_section<S: 'static>(
                         .gap(6.0)
                         .shrink_by(0.0)
                         .clip_soft(0.0)
-                        .child(
-                            text("Cache")
-                                .font(typo::MICRO)
-                                .color(theme.text_muted)
-                                .nowrap()
-                                .dir(Direction::Ltr),
-                        )
+                        .child(nowrap_ltr("Cache", typo::MICRO, theme.text_muted))
                         .child(values)
                 }));
             if let Some(fpv) = fast_paths_ver
                 && let Some(fp) = ctx.fast_paths.as_deref()
             {
                 sec = sec
-                    .child(h_rule(&format!("{key_prefix}-fpr-rule"), theme))
+                    .child(h_rule(&[key_prefix, "-fpr-rule"].concat(), theme))
                     .child(rune::memo(
-                        format!("{key_prefix}-fast-paths-m"),
+                        [key_prefix, "-fast-paths-m"].concat(),
                         fpv,
                         || render_fast_paths_strip(key_prefix, fp, theme),
                     ));
@@ -429,7 +382,7 @@ pub(crate) fn render_stage_section<S: 'static>(
     });
 
     col()
-        .key(format!("{key_prefix}-stages"))
+        .key([key_prefix, "-stages"].concat())
         .w_full()
         .h_full()
         .gap(6.0)
@@ -456,14 +409,14 @@ fn render_host_spans(
         ranked.sort_unstable_by_key(|&(idx, sp)| (std::cmp::Reverse(sp.duration_us), idx));
     }
     let mut box_col = col()
-        .key(format!("{key_prefix}-hspans"))
+        .key([key_prefix, "-hspans"].concat())
         .w_full()
         .gap(1.5)
         .shrink_by(0.0)
-        .child(h_rule(&format!("{key_prefix}-hsr"), theme));
+        .child(h_rule(&[key_prefix, "-hsr"].concat(), theme));
     for (idx, (_, sp)) in ranked.into_iter().enumerate() {
         let label = match sp.stage {
-            Some(st) => format!("{st}/{}", sp.name),
+            Some(st) => [st, "/", sp.name].concat(),
             None => sp.name.to_owned(),
         };
         let mut r = row()
@@ -472,32 +425,20 @@ fn render_host_spans(
             .h(13.0)
             .items_center()
             .gap(6.0)
-            .child(
-                text(label)
-                    .font(typo::ROW_LABEL_NARROW)
-                    .color(theme.text_muted)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .dir(Direction::Ltr),
-            )
+            .child(truncate_ltr(label, typo::ROW_LABEL_NARROW, theme.text_muted).grow(1.0))
             .child(right_cell(
                 48.0,
-                text(format_span_us(sp.duration_us))
-                    .font(typo::ROW_VALUE_NARROW)
-                    .color(theme.text_chrome)
-                    .nowrap()
-                    .dir(Direction::Ltr),
+                nowrap_ltr(
+                    format_span_us(sp.duration_us),
+                    typo::ROW_VALUE_NARROW,
+                    theme.text_chrome,
+                ),
             ));
         if let Some(pct) = sp.share_pct.filter(|v| v.is_finite()) {
+            let pct = format!("{}%", pct.round().clamp(0.0, 100.0) as u32);
             r = r.child(right_cell(
                 24.0,
-                text(format!("{}%", pct.round().clamp(0.0, 100.0) as u32))
-                    .font(typo::AXIS)
-                    .color(theme.text_faint)
-                    .nowrap()
-                    .dir(Direction::Ltr),
+                nowrap_ltr(pct, typo::AXIS, theme.text_faint),
             ));
         }
         box_col = box_col.child(r);

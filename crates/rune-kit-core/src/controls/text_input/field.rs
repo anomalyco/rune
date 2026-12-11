@@ -26,9 +26,14 @@ pub struct TextField {
 }
 
 impl TextField {
+    #[inline]
     pub fn new(label: impl Into<String>, edit: &TextEdit) -> TextField {
+        Self::new_owned(label.into(), edit)
+    }
+
+    fn new_owned(label: String, edit: &TextEdit) -> TextField {
         TextField {
-            label: label.into(),
+            label,
             description: None,
             edit: edit.clone(),
             placeholder: String::new(),

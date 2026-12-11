@@ -36,6 +36,9 @@ pub struct ElementInfo {
     pub focused: bool,
     pub focus_visible: bool,
     pub inert: bool,
+    /// Whether this element or an ancestor is disabled ([`El::disabled`](crate::El::disabled) or
+    /// [`El::aria_disabled`](crate::El::aria_disabled)).
+    pub disabled: bool,
     /// Playing its exit transition, or inside an element that is. Lookups by key treat it
     /// as gone; it stays listed so tools can watch the exit.
     pub exiting: bool,
@@ -68,6 +71,11 @@ pub struct ElementInfo {
     pub backdrop_blur: f32,
     pub radius: f32,
     pub fill: Color,
+    /// Effective resolved surface fill including `El::system_material` fallback,
+    /// `group_fill` / `hover_fill` / `press_fill`, and composited `focus_highlight` /
+    /// `focus_fill` / `hover` / `press` overlays (prior to element opacity). `None` when
+    /// no visible surface fill resolves.
+    pub effective_fill: Option<Color>,
     /// Presented border colour, when this element has a non-zero border width.
     pub border_color: Option<Color>,
     pub text_color: Option<Color>,
@@ -158,10 +166,11 @@ pub struct ElementInfo {
     /// (`sticky_top`), negative `dy` shifts up (`sticky_bottom`). `[0.0, 0.0]` when not stuck.
     /// `rect` already includes it.
     pub stuck_xy: [f32; 2],
-    /// True when this visible [`El::system_material`](crate::El::system_material) element
-    /// exceeded the window's native material cap ([`App::max_native_materials`](crate::App::max_native_materials),
-    /// default [`MAX_NATIVE_MATERIALS`](crate::MAX_NATIVE_MATERIALS)) on the last frame and drew
-    /// its fallback fill instead.
+    /// True when this visible [`El::system_material`](crate::El::system_material) element fell
+    /// back to its solid fallback fill on the last frame — either because it exceeded the window's
+    /// native material cap ([`App::max_native_materials`](crate::App::max_native_materials),
+    /// default [`MAX_NATIVE_MATERIALS`](crate::MAX_NATIVE_MATERIALS)) or during
+    /// [`Runtime::frame_snapshot`](crate::Runtime::frame_snapshot).
     pub material_fallback: bool,
 }
 
@@ -205,54 +214,6 @@ impl Pose {
     /// A spring or decorative loop still moves its rect, scale, rotation, icon turn or shadows,
     /// or an ancestor's. An active repeating loop does not settle.
     pub fn moving(&self) -> bool { self.moving }
-}
-
-impl types::TreeState {
-    /// Authored geometry goals, before scroll and spring sampling, in parent space.
-    pub(crate) fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
-        self.nodes.iter().map(|n| (n.path.as_str(), [n.local.x, n.local.y, n.local.w, n.local.h, n.vis.offset[0], n.vis.offset[1], n.static_scale]))
-    }
-
-    /// Elements that draw nothing and hold nothing: no paint of their own, no text, no field,
-    /// no focus, no children. Hit and hover zones, spacers. A trace flags them: nobody can see
-    /// them come, go or move.
-    pub(crate) fn blank_leaves(&self) -> HashSet<&str> {
-        let mut parents = vec![false; self.nodes.len()];
-        for n in &self.nodes {
-            if let Some(p) = n.parent() { parents[p] = true; }
-        }
-        self.nodes.iter().enumerate().filter(|&(i, n)| {
-            let v = &n.vis;
-            !parents[i] && n.text().is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none() && n.native_view.is_none()
-                && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
-                && v.shadows.is_empty() && v.surface.is_none() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
-                && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
-                && v.hover().a == 0.0 && v.press().a == 0.0
-        }).map(|(_, n)| n.path.as_str()).collect()
-    }
-
-    /// Video elements' playback state by element path, for `--tree`.
-    pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
-        self.nodes.iter()
-            .filter_map(|n| Some((n.path.to_string(), n.vis.surface.as_ref()?.0.video()?.snapshot())))
-            .collect()
-    }
-
-    /// Whether an element path contains secure text, hidden or revealed. Accessibility
-    /// adapters should use this alongside [`Runtime::elements`] to report protected content.
-    /// Unknown paths (including synthetic flight/link paths) return false.
-    pub(crate) fn element_is_secure(&self, path: &str) -> bool {
-        self.find_path(path, |_| true).is_some_and(|i| self.nodes[i].is_secure())
-    }
-
-    /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
-    /// multiplied by every ancestor's, clamped to `0.0..=1.0`.
-    pub(crate) fn effective_layer_opacity(&self, i: usize) -> f32 {
-        std::iter::successors(Some(i), |&j| self.nodes[j].parent())
-            .map(|j| self.nodes[j].vis.layer_opacity)
-            .product::<f32>()
-            .clamp(0.0, 1.0)
-    }
 }
 
 impl RuntimeCore {
@@ -397,6 +358,7 @@ impl RuntimeCore {
                 let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
                 let visible = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
                 let revealing = flight.is_some() || self.motion.reveal_fading(n.id);
+                let mut disabled = n.a11y.disabled || n.focus.disabled;
                 let mut in_growing_row = false;
                 let mut scrolling = false;
                 let mut scrolled = [0.0; 2];
@@ -412,7 +374,7 @@ impl RuntimeCore {
                     let group = up(self.tree.nodes[gi].parent())
                         .map(|pi| &self.tree.nodes[pi])
                         .find(|g| g.vis.tracks_hover_paint() || g.vis_flags.hover_group());
-                    if group.and_then(|g| g.hover_motion()).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
+                    if group.and_then(|g| g.hover_motion(&self.tree.tables)).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
                         live_intent |= 4 | 16;
                     }
                 }
@@ -461,6 +423,7 @@ impl RuntimeCore {
                     if steps >= self.tree.nodes.len() { break; }
                     let Some(pi) = step_up(&self.tree.nodes, j) else { break };
                     let p = &self.tree.nodes[pi];
+                    disabled |= p.a11y.disabled || p.focus.disabled;
                     moving |= animating(p.id)
                         || self.motion.stacks.get(&p.id).is_some_and(|s| s.moving)
                         || self.scroll.scrolls.get(&p.id).is_some_and(|s| s.slack.moving() || s.glide().is_some());
@@ -469,7 +432,7 @@ impl RuntimeCore {
                     in_growing_row |= self.motion.grows.get(&p.id).is_some_and(|g| g.moving());
                     j = pi;
                 }
-                let secure = n.is_secure();
+                let secure = self.tree.node_is_secure(i);
                 let text_size = (!secure).then(|| {
                     let spec = n.text_spec()?;
                     if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
@@ -494,7 +457,7 @@ impl RuntimeCore {
                     && self.commit.layout.mounted_node_index(n.id.0).is_some()
                 {
                     let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
-                    inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, self.viewport.0)
+                    inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, &self.tree.tables, self.viewport.0)
                 } else {
                     ([0.0; 4], None)
                 };
@@ -509,13 +472,14 @@ impl RuntimeCore {
                     focused: self.kbd.focus.path() == Some(&n.path),
                     focus_visible: self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(&n.path),
                     inert: !self.allowed(i) || exiting,
+                    disabled,
                     exiting,
                     flying: self.motion.launches().flying(n.id),
                     path: n.path.to_string(),
                     key: n.key.as_deref().map(str::to_owned),
                     test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                     role: n.role(),
-                    label: n.label.as_deref().map(str::to_owned),
+                    label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
                     text: match &n.text() {
                         Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
@@ -525,11 +489,12 @@ impl RuntimeCore {
                     target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
                     opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
                     layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
-                    scale: if flight.is_some() { 1.0 } else { self.paint.inh_scratch.get(i).map_or(p.transform.scale.x, |h| h.scale) },
+                    scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
                     blur: if flight.is_some() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
                     backdrop_blur: if flight.is_some() || self.host.system_reduced_transparency { 0.0 } else { n.vis.backdrop_blur },
                     radius: p.radius.0[0],
                     fill: self.color(n.id, P_FILL, n.vis.fill),
+                    effective_fill: self.effective_surface_fill(i),
                     border_color: (n.vis.border_width() > 0.0).then(|| self.color(n.id, P_BORDER, n.vis.border())),
                     text_color: paint_tracks::text_color(n)
                         .map(|c| paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group_lit(&self.scene, n, self.paint.inh_scratch.get(i).map_or(0.0, |h| h.group)))),
@@ -550,14 +515,14 @@ impl RuntimeCore {
                             italic: spec.style.italic,
                         }
                     }),
-                    inset: n.inset,
+                    inset: self.tree.tables.node_inset(n),
                     margin: layout_info.0,
                     layout: layout_info.1,
                     memo: inspect::innermost_memo(&self.tree.nodes, i),
                     text_size,
                     wrap: n.text().is_some_and(|t| t.wrap),
                     truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
-                    text_cut: !secure && n.text_cut(s),
+                    text_cut: !secure && n.text_cut(&self.tree.tables, s),
                     clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
                     scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
                     raised: n.vis_flags.raise(),
@@ -573,10 +538,10 @@ impl RuntimeCore {
                     scrolled,
                     live_intent,
                     caret: self.caret_rect(&self.tree.nodes, i),
-                    edit_range: n.input.as_ref().filter(|inp| inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
                     drag_out: n.handlers.drag_out.is_some(),
-                    help: self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned()),
-                    description: n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned),
+                    help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
+                    description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
                     selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
                         let (a, b) = selectable::range_in(&sel_ranges, i)?;
                         t.copy_slice(a as u32, b as u32)
@@ -602,10 +567,10 @@ impl RuntimeCore {
                 trace_name: None,
                 trace_namespace: None,
                 loop_phase: None,
-                focusable: false, focused: false, focus_visible: false, inert: true, exiting: false, flying: true,
+                focusable: false, focused: false, focus_visible: false, inert: true, disabled: false, exiting: false, flying: true,
                 key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
-                opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
+                opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, effective_fill: None, border_color: None, text_color: None, text_style: None,
                 inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None, text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
@@ -619,7 +584,18 @@ impl RuntimeCore {
         elements
     }
 
+    #[inline]
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+        let Some(cold) = tx.cold() else { return };
+        if cold.pick_reads.is_empty() && cold.highlight_reads.is_empty() && cold.gpu_resource_reads.is_empty() {
+            return;
+        }
+        self.run_pick_reads_cold(app, tx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_pick_reads_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         self.capture_highlight_read_anchors(tx);
         let mut elements: Option<Vec<ElementInfo>> = None;
         let mut frame_damage: Option<FrameDamage> = None;
@@ -746,7 +722,8 @@ impl RuntimeCore {
                     let flow = n.text_layout()?.view();
                     let base_px = flow.first_baseline()?;
                     let th = commit::text_layout::text_height(spec, flow, s) / s;
-                    let oy = commit::text_layout::text_y(spec, n.inset[1], n.local.h - n.inset[3], th);
+                    let ins = self.tree.tables.node_inset(n);
+                    let oy = commit::text_layout::text_y(spec, ins[1], n.local.h - ins[3], th);
                     let b = oy + base_px / s;
                     b.is_finite().then_some(b)
                 })?;

@@ -19,6 +19,13 @@ use crate::machine::Effects;
 mod terminal;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use terminal::TerminalLoss;
+#[cfg(not(target_arch = "wasm32"))]
+mod teardown;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use teardown::{
+    FrameTeardownEffect, FrameTeardownEvent, FrameTeardownState, should_present_after_submit,
+};
+mod api;
 
 /// Maximum UTF-8 byte length stored for a latched GPU failure reason so an unbounded driver or
 /// validation message cannot grow memory.
@@ -133,110 +140,6 @@ pub(crate) enum LatchEvent {
 pub(crate) enum LatchEffect {
     /// Wake the event loop once so the host and app observe the latched failure immediately.
     Wake,
-}
-
-/// Explicit lifecycle state tracking whether a frame's `wgpu::SurfaceTexture` is currently alive
-/// on the stack, so surface/GPU teardown NEVER runs while a `SurfaceTexture` is outstanding.
-///
-/// Dropping `wgpu::Surface` before its acquired `wgpu::SurfaceTexture` panics in `wgpu-core`
-/// (`Cannot get non-existent resource SurfaceId`) and in the Vulkan swapchain HAL
-/// (`Trying to destroy a SwapchainAcquireSemaphore that is still in use by a SurfaceTexture`).
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FrameTeardownState {
-    /// No `SurfaceTexture` acquired from this surface is currently alive.
-    #[default]
-    Idle,
-    /// A `SurfaceTexture` is alive (`acquire` succeeded; not yet presented or dropped).
-    /// Surface and GPU teardown are forbidden in this state.
-    TextureAlive,
-    /// A terminal failure was noticed while `TextureAlive`: recorded on the latch, and teardown
-    /// is deferred until `TextureReleased` fires immediately after the `SurfaceTexture` drops.
-    TextureAlivePendingTeardown,
-}
-
-/// Events driving [`step_frame_teardown`].
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FrameTeardownEvent {
-    /// `acquire` returned a live `wgpu::SurfaceTexture`.
-    TextureAcquired,
-    /// A terminal GPU failure was noticed while polling or handling an error.
-    LossNoticed,
-    /// The acquired `wgpu::SurfaceTexture` was consumed by `queue.present` or dropped.
-    TextureReleased,
-}
-
-/// Effect emitted by [`step_frame_teardown`].
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FrameTeardownEffect {
-    /// Safe to drop `wgpu::Surface`, `Gpu`, and compositor GPU resources now.
-    TeardownNow,
-}
-
-/// Pure transition function enforcing that GPU/surface teardown never runs while a frame's
-/// `wgpu::SurfaceTexture` is still alive.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn step_frame_teardown(
-    state: &mut FrameTeardownState,
-    event: FrameTeardownEvent,
-) -> Effects<FrameTeardownEffect> {
-    match (*state, event) {
-        (FrameTeardownState::Idle, FrameTeardownEvent::TextureAcquired) => {
-            *state = FrameTeardownState::TextureAlive;
-            Effects::none()
-        }
-        (FrameTeardownState::Idle, FrameTeardownEvent::LossNoticed) => {
-            Effects::one(FrameTeardownEffect::TeardownNow)
-        }
-        (FrameTeardownState::TextureAlive, FrameTeardownEvent::LossNoticed) => {
-            *state = FrameTeardownState::TextureAlivePendingTeardown;
-            Effects::none()
-        }
-        (FrameTeardownState::TextureAlivePendingTeardown, FrameTeardownEvent::LossNoticed) => {
-            Effects::none()
-        }
-        (FrameTeardownState::TextureAlive, FrameTeardownEvent::TextureReleased) => {
-            *state = FrameTeardownState::Idle;
-            Effects::none()
-        }
-        (FrameTeardownState::TextureAlivePendingTeardown, FrameTeardownEvent::TextureReleased) => {
-            *state = FrameTeardownState::Idle;
-            Effects::one(FrameTeardownEffect::TeardownNow)
-        }
-        (FrameTeardownState::Idle, FrameTeardownEvent::TextureReleased) => Effects::none(),
-        (FrameTeardownState::TextureAlive, FrameTeardownEvent::TextureAcquired)
-        | (FrameTeardownState::TextureAlivePendingTeardown, FrameTeardownEvent::TextureAcquired) => {
-            debug_assert!(false, "TextureAcquired while a SurfaceTexture is already alive");
-            Effects::none()
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl FrameTeardownState {
-    #[inline]
-    pub(crate) const fn has_live_texture(self) -> bool {
-        !matches!(self, Self::Idle)
-    }
-
-    #[inline]
-    pub(crate) fn step(&mut self, event: FrameTeardownEvent) -> Effects<FrameTeardownEffect> {
-        step_frame_teardown(self, event)
-    }
-}
-
-/// Whether a frame's acquired `SurfaceTexture` should be presented after `renderer.submit`.
-///
-/// Returns `false` under BOTH `GpuLossPolicy::Terminal` and `GpuLossPolicy::Recover` once the
-/// device is lost or a terminal latch has tripped: a texture from a lost device must be dropped
-/// without calling `pre_present_notify()` (which arms an unfulfillable Wayland frame callback)
-/// or `queue.present()`.
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) const fn should_present_after_submit(gpu_lost: bool, terminal_failed: bool) -> bool {
-    !gpu_lost && !terminal_failed
 }
 
 /// Advances `state` on `event`, returning at most a one-shot [`LatchEffect::Wake`].
@@ -422,7 +325,7 @@ impl GpuLossLatch {
                 .hooks
                 .iter()
                 .position(|(entry_id, _)| *entry_id == id.0)
-                .map(|idx| wakes.hooks.remove(idx))
+                .map(|idx| wakes.hooks.swap_remove(idx))
         };
         removed.is_some()
     }
@@ -520,119 +423,6 @@ impl GpuLossLatch {
             }
         }
         failed_reason.is_some()
-    }
-}
-
-impl<S: 'static> crate::App<S> {
-    /// Sets how this app's window and owned overlays respond to GPU device loss or uncaptured GPU
-    /// errors ([`GpuLossPolicy`]).
-    ///
-    /// Defaults to [`GpuLossPolicy::Recover`]: Rune uses Chromium-style bounded recovery (retry,
-    /// hardware-to-software fallback, then give up while allowing reopen). Pass
-    /// [`GpuLossPolicy::Terminal`] when an embedded renderer owns device-bound resources that
-    /// cannot silently migrate to a replacement GPU: Rune latches the first failure permanently,
-    /// keeps an open window on its last presented frame with input frozen and close/quit paths
-    /// working, publishes the reason to [`AppHandle::window_error`](crate::AppHandle::window_error),
-    /// wakes [`AppSpec::poll`](crate::AppSpec::poll) once so the app can update the window title or
-    /// exit, stops owned overlays from creating or using a device, and refuses all future device
-    /// replacements (including on reopen).
-    ///
-    /// Applies to owned overlays registered via [`App::overlay`](Self::overlay) regardless of call
-    /// order.
-    ///
-    /// ```no_run
-    /// use rune::{App, AppSpec, GpuLossPolicy, el};
-    ///
-    /// let spec = AppSpec::new("Terminal", (960.0, 640.0), || (), |_, _| el());
-    /// let app = App::new(spec).gpu_loss_policy(GpuLossPolicy::Terminal);
-    /// let handle = app.handle(); // inspect handle.window_error() after the one-shot poll wake
-    /// let _ = handle;
-    /// app.run();
-    /// ```
-    pub fn gpu_loss_policy(mut self, policy: GpuLossPolicy) -> Self {
-        self.gpu_loss_policy = policy;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            match policy {
-                GpuLossPolicy::Terminal => {
-                    let latch = self
-                        .gpu_loss_latch
-                        .get_or_insert_with(|| {
-                            let latch = GpuLossLatch::new();
-                            let shared = Arc::downgrade(&self.shared.core);
-                            latch.add_wake(Arc::new(move |reason| {
-                                if let Some(shared) = shared.upgrade() {
-                                    shared.set_window_error(Some(reason.to_owned()));
-                                }
-                            }));
-                            latch
-                        })
-                        .clone();
-                    self.shared.core.set_gpu_loss_latch(Some(Arc::clone(&latch)));
-                    for overlay in &mut self.overlays {
-                        overlay.set_gpu_loss_latch(Some(Arc::clone(&latch)));
-                    }
-                }
-                GpuLossPolicy::Recover => {
-                    self.gpu_loss_latch = None;
-                    self.shared.core.set_gpu_loss_latch(None);
-                    for overlay in &mut self.overlays {
-                        overlay.set_gpu_loss_latch(None);
-                    }
-                }
-            }
-        }
-        self
-    }
-}
-
-impl<S: 'static> crate::AppHandle<S> {
-    /// App-attributed form of [`crate::warm_gpu_with`] on Windows and Linux (no-op on macOS and
-    /// `wasm32`).
-    ///
-    /// Under [`GpuLossPolicy::Recover`] (the default), behaves like [`crate::warm_gpu_with`]:
-    /// warms a GPU device on a background thread and runs `prepare` with the new or live
-    /// `wgpu::Device`.
-    ///
-    /// Under [`GpuLossPolicy::Terminal`], binds this app's failure latch to the warm-up work and
-    /// ready device (whether this handle was cloned before or after
-    /// [`App::gpu_loss_policy`](crate::App::gpu_loss_policy)): refuses warm-up once latched,
-    /// latches the app if device creation, `prepare`, or the parked device fails (instead of
-    /// silently discarding the failed device and creating a replacement when a window or overlay
-    /// opens), and detaches cleanly on normal linger expiry, discard, or shutdown so clean drops
-    /// never falsely trip the latch.
-    ///
-    /// While a cold warm-up is already running or parked, later calls extend its linger deadline
-    /// without replacing the initiating owner or callback.
-    ///
-    /// ```no_run
-    /// use rune::{App, AppSpec, GpuLossPolicy, el};
-    ///
-    /// fn build_embedded_pipelines(_device: &wgpu::Device) {}
-    ///
-    /// let spec = AppSpec::new("App", (960.0, 640.0), || (), |_, _| el());
-    /// let app = App::new(spec).gpu_loss_policy(GpuLossPolicy::Terminal);
-    /// let handle = app.handle();
-    /// handle.warm_gpu_with(wgpu::Features::empty(), |device| {
-    ///     build_embedded_pipelines(device);
-    /// });
-    /// app.run();
-    /// ```
-    pub fn warm_gpu_with(
-        &self,
-        features: wgpu::Features,
-        prepare: impl FnOnce(&wgpu::Device) + Send + 'static,
-    ) {
-        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-        {
-            let owner = self.shared.core.gpu_loss_latch();
-            if owner.as_ref().is_some_and(|l| l.is_failed()) {
-                return;
-            }
-            crate::render::warmup::warm_gpu_with_owner(features, owner, Box::new(prepare));
-        }
-        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
-        let _ = (features, prepare);
     }
 }
 

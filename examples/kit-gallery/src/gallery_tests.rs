@@ -442,10 +442,23 @@ fn pinned_default_look_baseline() {
 fn overlay_default_metrics_match_explicit_kit_defaults() {
     use rune_kit::{DialogMetrics, MenuMetrics, PopoverMetrics, PopupRowMetrics, SelectMetrics};
 
-    const LITERAL_DIALOG: DialogMetrics = DialogMetrics { radius: 6.0, padding: 16.0, title: None };
+    const LITERAL_DIALOG: DialogMetrics = DialogMetrics {
+        radius: 6.0,
+        padding: 16.0,
+        title: None,
+        fill: None,
+        border_width: 0.0,
+        border_color: None,
+        close_button_size: None,
+    };
     const LITERAL_POPUP_ROW: PopupRowMetrics = PopupRowMetrics { height: 28.0, radius: 4.0 };
     const LITERAL_SELECT: SelectMetrics = SelectMetrics { chevron: 16.0, chevron_box: 20.0 };
-    const LITERAL_POPOVER: PopoverMetrics = PopoverMetrics { min_width: 200.0, max_width: 320.0 };
+    const LITERAL_POPOVER: PopoverMetrics = PopoverMetrics {
+        min_width: 200.0,
+        max_width: 320.0,
+        border_width: 1.0,
+        border_color: None,
+    };
     const LITERAL_MENU: MenuMetrics = MenuMetrics {
         padding: 2.0,
         standard_padding: 4.0,
@@ -454,6 +467,9 @@ fn overlay_default_metrics_match_explicit_kit_defaults() {
         standard_separator_above: 4.0,
         standard_separator_below: 4.0,
         standard_inner_border: 1.0,
+        border_width: 0.0,
+        border_color: None,
+        fill: None,
     };
 
     const OVERLAY_STORIES: &[&str] = &[

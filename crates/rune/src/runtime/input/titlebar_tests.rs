@@ -579,7 +579,7 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
     use crate::titlebar::{Caption, CaptionButton, CaptionState, linux};
     use crate::{Color, ColorScheme, Cx, El, Env, Tx};
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     #[derive(Default)]

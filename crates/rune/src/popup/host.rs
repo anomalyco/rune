@@ -1,11 +1,13 @@
 //! Per-parent-window [`PopupHost`] coordinating anchored popup chains and retained `El` popup
 //! surfaces on a single UI thread.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustc_hash::FxHashMap;
 
 use crate::WindowHandle;
 
@@ -32,7 +34,7 @@ use backend::WaylandBackend;
 #[cfg(target_os = "windows")]
 use backend::Win32Backend;
 #[cfg(any(test, target_os = "macos", target_os = "windows", x11))]
-pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
+pub(crate) use backend::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
 #[cfg(x11)]
 use unix::UnixDesktopBackend;
 use content::PopupContent;
@@ -144,7 +146,7 @@ pub struct PopupHost {
     next_reposition_token: u32,
     serials: SerialTracker,
     last_observed_wire_serial: Option<(u32, u32, PopupInputKind)>,
-    entries: HashMap<PopupId, PopupEntry>,
+    entries: FxHashMap<PopupId, PopupEntry>,
     order: Vec<PopupId>,
     notifications: VecDeque<PopupNotification>,
     actions: Option<PopupActionQueue>,
@@ -214,7 +216,7 @@ impl PopupHost {
             next_reposition_token: 1,
             serials: SerialTracker::new(),
             last_observed_wire_serial: None,
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             order: Vec::new(),
             notifications: VecDeque::new(),
             actions: None,

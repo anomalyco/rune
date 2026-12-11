@@ -155,6 +155,8 @@ impl PerfTheme {
     /// Default pure achromatic dark palette.
     pub fn dark() -> Self {
         let ink = Color::WHITE;
+        // Shared by `led_neutral` and `bar_calm`: decode it once (`for_dark` runs every render).
+        let neutral = srgb_u24(0x7a7a7a, 1.0);
         Self {
             dark: true,
             bg_base: srgb_u24(0x131313, 1.0),
@@ -168,12 +170,12 @@ impl PerfTheme {
             text_faint: srgb_u24(0x6e6e6e, 1.0),
             icon_weak: ink.alpha(0.45),
             focus_ring: ink.alpha(0.55),
-            led_neutral: srgb_u24(0x7a7a7a, 1.0),
+            led_neutral: neutral,
             amber: srgb_u24(0xe0b868, 1.0),
             chart_over: ink.alpha(0.028),
             chart_budget: ink.alpha(0.22),
             chart_alloc: ink.alpha(0.36),
-            bar_calm: srgb_u24(0x7a7a7a, 1.0),
+            bar_calm: neutral,
             bar_calm_top: srgb_u24(0x9a9a9a, 1.0),
             vermilion: srgb_u24(0xf17471, 1.0),
             vermilion_top: srgb_u24(0xf78e8b, 1.0),
@@ -193,6 +195,8 @@ impl PerfTheme {
     /// Default pure achromatic light palette.
     pub fn light() -> Self {
         let ink = Color::BLACK;
+        // Shared by `text_chrome` and `mem_line`: decode it once (`for_dark` runs every render).
+        let chrome = srgb_u24(0x161616, 1.0);
         Self {
             dark: false,
             bg_base: srgb_u24(0xf9f9f9, 1.0),
@@ -201,7 +205,7 @@ impl PerfTheme {
             surface_press: ink.alpha(0.10),
             border_base: ink.alpha(0.12),
             border_weak: ink.alpha(0.08),
-            text_chrome: srgb_u24(0x161616, 1.0),
+            text_chrome: chrome,
             text_muted: srgb_u24(0x5c5c5c, 1.0),
             text_faint: srgb_u24(0x888888, 1.0),
             icon_weak: ink.alpha(0.45),
@@ -216,7 +220,7 @@ impl PerfTheme {
             vermilion: srgb_u24(0xb82d35, 1.0),
             vermilion_top: srgb_u24(0xcc424a, 1.0),
             p995: srgb_u24(0x161616, 0.92),
-            mem_line: srgb_u24(0x161616, 1.0),
+            mem_line: chrome,
             mem_heap: ink.alpha(0.24),
             mem_peak: ink.alpha(0.22),
             mem_rest: ink.alpha(0.46),

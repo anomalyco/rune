@@ -38,7 +38,7 @@ pub(super) fn autolink_inline(inl: &mut Inline, image_ranges: &[(usize, usize)])
         }
     }
     if had_links {
-        inl.links.sort_by_key(|l| (l.0, l.1));
+        inl.links.sort_unstable_by_key(|l| (l.0, l.1));
         // Keep `Style::Link` spans in `inl.spans` ordered by start byte to match `inl.links`.
         let mut k = 0;
         for sp in &mut inl.spans {
@@ -75,7 +75,7 @@ fn scan_bare_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(u
         trim_gfm_autolink(text, i, prefix_len, &mut end);
         let matched = &text[i..end];
         if valid_autolink_domain(&matched[prefix_len..], is_www) {
-            let dest = if is_www { format!("http://{matched}") } else { matched.to_owned() };
+            let dest = if is_www { ["http://", matched].concat() } else { matched.to_owned() };
             out.push((i, end, dest));
             i = end;
         } else {
@@ -223,12 +223,11 @@ fn valid_autolink_domain(after_prefix: &str, is_www: bool) -> bool {
     if is_www && !host.contains('.') {
         return false;
     }
-    let segments: Vec<&str> = host.split('.').collect();
-    if segments.iter().any(|s| s.is_empty()) {
+    if host.contains("..") {
         return false;
     }
     // GFM 6.9: the last two domain segments must not contain underscores.
-    if segments.len() >= 2 && segments[segments.len() - 2..].iter().any(|s| s.contains('_')) {
+    if host.contains('.') && host.rsplit('.').take(2).any(|s| s.contains('_')) {
         return false;
     }
     true

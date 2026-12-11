@@ -20,6 +20,11 @@ pub enum TileBounds {
     Unbounded,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<TileBounds>() <= 20);
+};
+
 /// Computes conservative world-space bounds for a non-scope [`Instance`] inside a tiled layer.
 ///
 /// Uses [`Instance::damage_quad_bounds`] (covering drop-shadow `3σ + 1` blur bleed, soft edges,
@@ -89,6 +94,7 @@ pub fn has_visible_in_range(runs: &[Range<u32>], range: &Range<u32>) -> bool {
 /// Scope markers (`Kind::Layer` / `Kind::LayerEnd`) and non-inline (`Planned::Hidden`) nested
 /// sublayers are omitted because `draw_tile_range` drives the inline scissor stack from `plan`
 /// and submits only primitive subranges between markers.
+#[track_caller]
 pub fn visit_dirty_tile_instances(
     instances: &[Instance],
     plan: &[Layer],

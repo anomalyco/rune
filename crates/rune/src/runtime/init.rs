@@ -63,6 +63,7 @@ impl RuntimeCore {
             respect_user_font_smoothing,
             emoji_family,
             script_fallbacks,
+            lazy_pua_fonts,
             max_native_materials,
             wheel_glide,
             wheel_curve,
@@ -89,6 +90,9 @@ impl RuntimeCore {
         }
         if !script_fallbacks.is_empty() {
             self.set_script_fallback_map(script_fallbacks);
+        }
+        for batch in lazy_pua_fonts {
+            crate::text::register_lazy_pua_fonts(batch);
         }
         self.set_max_native_materials(max_native_materials);
         self.set_wheel_glide(wheel_glide);

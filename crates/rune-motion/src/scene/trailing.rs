@@ -10,9 +10,9 @@ impl Scene {
     /// children hold their distance too.
     pub fn set_ride_trailing(&mut self, id: NodeId, on: bool) {
         if let Some(i) = self.slot(id)
-            && self.nodes[i].ride_trailing != on
+            && self.nodes[i].ride_trailing() != on
         {
-            self.nodes[i].ride_trailing = on;
+            self.nodes[i].set_ride_trailing(on);
             self.mark_dirty(i);
         }
     }
@@ -24,8 +24,8 @@ impl Scene {
         let mut c = self.nodes[i].first_child;
         while c != NONE {
             let k = c as usize;
-            if self.nodes[k].ride_trailing {
-                let frame_track = self.nodes[k].tracks[prop::FRAME.id.0 as usize];
+            if self.nodes[k].ride_trailing() {
+                let frame_track = self.node_track(k, prop::FRAME.id);
                 self.nodes[k].frame.x += dw;
                 if let Some(path) = self.node_path_mut(k) {
                     path.end_local.x += dw;
@@ -47,16 +47,16 @@ impl Scene {
     pub fn set_ride_vertical(&mut self, id: NodeId, factor: f32) {
         let factor = if factor.is_finite() { factor.clamp(0.0, 1.0) } else { 0.0 };
         if let Some(i) = self.slot(id)
-            && self.nodes[i].ride_vertical != factor
+            && self.node_ride_vertical(i) != factor
         {
-            self.nodes[i].ride_vertical = factor;
+            self.set_node_ride_vertical(i, factor);
             self.mark_dirty(i);
         }
     }
 
     /// Vertical edge ride factor set on `id` (`0.0` when unset or absent).
     pub fn ride_vertical(&self, id: NodeId) -> f32 {
-        self.slot(id).map_or(0.0, |i| self.nodes[i].ride_vertical)
+        self.slot(id).map_or(0.0, |i| self.node_ride_vertical(i))
     }
 
     /// Shifts a root node's stored frame and any active frame track vertically by `dy` (without
@@ -68,7 +68,7 @@ impl Scene {
             return;
         }
         if let Some(i) = self.slot(id) {
-            let frame_track = self.nodes[i].tracks[prop::FRAME.id.0 as usize];
+            let frame_track = self.node_track(i, prop::FRAME.id);
             self.nodes[i].frame.y += dy;
             if let Some(path) = self.node_path_mut(i) {
                 path.end_local.y += dy;
@@ -97,10 +97,10 @@ impl Scene {
         let mut c = self.nodes[i].first_child;
         while c != NONE {
             let k = c as usize;
-            let factor = self.nodes[k].ride_vertical;
+            let factor = self.node_ride_vertical(k);
             if factor != 0.0 {
                 let dy = dh * factor;
-                let frame_track = self.nodes[k].tracks[prop::FRAME.id.0 as usize];
+                let frame_track = self.node_track(k, prop::FRAME.id);
                 self.nodes[k].frame.y += dy;
                 if let Some(path) = self.node_path_mut(k) {
                     path.end_local.y += dy;
@@ -118,7 +118,7 @@ impl Scene {
     /// parent's drawn width less its target width, for a node riding the trailing edge.
     pub(super) fn trail_dual(&self, i: usize) -> D {
         let n = &self.nodes[i];
-        if !n.ride_trailing || n.parent == NONE {
+        if !n.ride_trailing() || n.parent == NONE {
             return D::c(0.0);
         }
         let p = n.parent as usize;
@@ -130,11 +130,11 @@ impl Scene {
     /// drawn height less its target height, scaled by `ride_vertical`.
     pub(super) fn trail_y_dual(&self, i: usize) -> D {
         let n = &self.nodes[i];
-        if n.ride_vertical == 0.0 || n.parent == NONE {
+        if !n.has_ride_vertical() || n.parent == NONE {
             return D::c(0.0);
         }
         let p = n.parent as usize;
         let w = self.world_dual(p);
-        w[3].sub(w[1]).sub(D::c(self.nodes[p].frame.h)).mul(D::c(n.ride_vertical))
+        w[3].sub(w[1]).sub(D::c(self.nodes[p].frame.h)).mul(D::c(self.node_ride_vertical(i)))
     }
 }

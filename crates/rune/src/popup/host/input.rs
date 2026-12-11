@@ -14,7 +14,7 @@ use super::super::retry::{self, FrameRetryEffect, FrameRetryEvent, FrameRetrySta
 use super::super::types::{
     PopupAnchorRect, PopupDismissReason, PopupId, PopupInputKind, PopupNotification,
 };
-use super::backend::BackendEvent;
+use super::backend::{BackendEvent, BackendKeyEvent};
 use super::runtime::PopupKeyDispatch;
 use super::{PendingFrameWait, PopupHost, ScaleAuthority};
 
@@ -373,20 +373,21 @@ impl PopupHost {
                 } => {
                     self.route_keyboard_modifiers(id, mods, modifier_state);
                 }
-                BackendEvent::KeyboardKey {
-                    id,
-                    seat,
-                    serial,
-                    physical,
-                    logical,
-                    text,
-                    consumed_mods,
-                    logical_modifier,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                } => {
+                BackendEvent::KeyboardKey(key) => {
+                    let BackendKeyEvent {
+                        id,
+                        seat,
+                        serial,
+                        physical,
+                        logical,
+                        text,
+                        consumed_mods,
+                        logical_modifier,
+                        mods,
+                        modifier_state,
+                        pressed,
+                        repeat,
+                    } = *key;
                     self.route_keyboard_key(
                         id,
                         seat,

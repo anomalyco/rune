@@ -1,14 +1,17 @@
 //! Retained node, inherited paint state, scroll, growth stack and frame stats types.
 use super::*;
 
+mod accessors;
 mod flags;
 mod node_cold;
 mod node_pack;
+mod tables;
 mod tree_state;
 
 pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
-pub(crate) use node_pack::{NodePath, NodeText, ParentIdx};
+pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
+pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
 pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
 
@@ -45,24 +48,15 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct Node {
     pub id: NodeId,
     pub path: NodePath,
-    pub key: Option<Box<str>>,
-    /// Boxed text spec, shaped layout and text epoch (allocated only on text nodes).
-    pub(super) text_node: Option<Box<NodeText>>,
+    pub key: Option<Rc<str>>,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
-    pub(super) cold: crate::cold::Cold<NodeCold>,
+    /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
+    pub(super) cold: NodeColdSlot,
     pub vis: Visual,
-    /// The hover curves of the nearest `El::hover_motion_within` at or above it (or above its
-    /// anchor). Kept inline (not in `vis` or `cold`) because shells often set
-    /// `hover_motion_within` on the root view, so every descendant inherits the shared `Rc`.
-    pub(super) hover_within: Option<Rc<(Anim, Anim)>>,
     /// Layout target in root space: x0, y0, x1, y1 in points.
     pub target: [f32; 4],
     /// Layout target in parent space.
     pub local: MRect,
-    /// Padding plus border (left, top, right, bottom): text draws inside it.
-    pub(crate) inset: [f32; 4],
-    /// Inherited layout spring. Kept inline because apps set custom springs on top-level panes.
-    pub(super) motion: Spring,
     pub(super) taffy: SlotId,
     /// A new one each time it's built from its element; a node a region keeps keeps it
     /// (`paint_keep`).
@@ -74,289 +68,28 @@ pub(crate) struct Node {
     /// Compact 1-byte accessible role tag (`RoleTag::CUSTOM` reads `NodeCold::custom_role`).
     pub(super) role_tag: crate::el::RoleTag,
     pub(crate) vis_flags: crate::el::VisualFlags,
-    /// Inside an `El::hidden(true)` subtree (this element or an ancestor).
-    pub(crate) hidden: bool,
-    /// Inside an `El::inert` subtree (this element or an ancestor, including hidden subtrees).
-    pub(crate) inert: bool,
-    /// Inside an `El::selection_enabled(false)` subtree no `true` reopens: its texts don't select.
-    pub(crate) selection_off: bool,
-    /// The direction it lays out in (`El::dir`, its own or inherited): right to left, its
-    /// children's x mirror inside it and its inset's sides swap.
-    pub(crate) flow: crate::el::Flow,
+    /// Per-tree table index for inherited `El::hover_motion_within` (`0` = none, `255` =
+    /// `NodeRare::hover_within_overflow`).
+    pub(super) hover_within_idx: u8,
+    /// Per-tree table index for inherited layout spring (`0` = `tok::motion::DEFAULT`, `1` =
+    /// `Spring::NONE`, `255` = `NodeRare::motion_overflow`).
+    pub(super) motion_idx: u8,
+    /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
+    /// `NodeRare::inset_overflow`).
+    pub(super) inset_idx: u8,
 }
 
-// Keep `Node` packed within three 64-byte cache lines on 64-bit since every window holds two
-// ping-pong `Vec<Node>` buffers (`nodes` and `spare_nodes`).
+// Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across
+// both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero extra heap boxes
+// on keyed container nodes; text nodes and cold/memo roots share one 40 B `NodeExtra` box).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 192);
+const _: () = assert!(std::mem::size_of::<Node>() == 144);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
     #[inline(always)]
     fn deref(&self) -> &NodeCold {
         &self.cold
-    }
-}
-
-impl Node {
-    #[inline]
-    pub(super) fn cold_mut(&mut self) -> &mut NodeCold {
-        &mut self.cold
-    }
-
-    /// Relocated inline portal metadata when this node is an [`El::portal`](crate::El::portal) root.
-    #[inline]
-    pub(crate) fn portal_meta(&self) -> Option<&crate::el::PortalMeta> {
-        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.portal.as_deref()).and_then(|p| p.meta.as_ref())
-    }
-
-    /// Full logical owner path when this node is a relocated [`El::portal`](crate::El::portal) root.
-    #[inline]
-    pub(crate) fn portal_owner_path(&self) -> Option<&str> {
-        self.portal_meta().map(|m| m.owner_path.as_ref())
-    }
-
-    /// Whether one or more [`El::portal`](crate::El::portal) attachments were authored on this node.
-    #[inline]
-    pub(crate) fn owns_portal(&self) -> bool {
-        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.portal.as_deref()).is_some_and(|p| p.owns_portal)
-    }
-
-    /// Whether this node participates in portal ownership, target hosting, or relocated root state.
-    #[inline]
-    pub(crate) fn has_portal_state(&self) -> bool {
-        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.portal.as_deref()).is_some_and(|p| {
-            p.owns_portal || p.overlay_target.is_some() || p.meta.is_some()
-        })
-    }
-
-    /// Whether this node is a relocated portal root with visible surface paint or interactive hit
-    /// semantics (transparent full-window layout wrappers return `false` so they do not steal wheel
-    /// scrolling or swallow modal outside-click dismissal).
-    #[inline]
-    pub(crate) fn is_portal_surface(&self) -> bool {
-        self.portal_meta().is_some()
-            && !self.above.as_ref().is_some_and(|a| a.backdrop)
-            && (self.vis_flags.hit()
-                || self.vis.fill.a > 0.0
-                || self.vis.border_width() > 0.0
-                || self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.material.is_some())
-                || self.vis.cold.get().is_some_and(|v| {
-                    v.gradient.is_some()
-                        || v.radial.is_some()
-                        || v.pixels.is_some()
-                        || v.surface.is_some()
-                        || v.shape.is_some()
-                        || v.shape_builder.is_some()
-                })
-                || self.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
-                || self.focus.get().is_some_and(|f| f.enabled))
-    }
-
-    /// Whether a live `Rect` binding (`El::live_rect`) owns this node's scene frame.
-    #[inline]
-    pub(super) fn has_live_rect(&self) -> bool {
-        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.live.iter().any(|b| b.property == crate::live::Property::Rect))
-    }
-
-    #[inline]
-    pub(super) fn clear_run_layout(&mut self) {
-        if self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.run_layout.is_some()) {
-            self.cold_mut().rare_mut().run_layout = None;
-        }
-    }
-
-    #[inline]
-    pub(super) fn clear_tabular_layout(&mut self) {
-        if self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.tabular_layout.is_some()) {
-            self.cold_mut().rare_mut().tabular_layout = None;
-        }
-    }
-
-    #[inline]
-    pub(super) fn set_elided(&mut self, elided: Option<Elision>) {
-        if elided.is_some() || self.cold.get().is_some_and(|c| c.elided.is_some()) {
-            self.cold_mut().elided = elided;
-        }
-    }
-
-    #[inline]
-    pub(super) fn input_mut(&mut self) -> Option<&mut InputSpec> {
-        if self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
-            self.cold_mut().rare_mut().input.as_deref_mut()
-        } else {
-            None
-        }
-    }
-
-    #[inline(always)] pub(super) const fn in_row(&self) -> RowLayout { self.flags.in_row() }
-    #[cfg(test)]
-    #[inline(always)] pub(super) fn set_in_row(&mut self, row: RowLayout) { self.flags.set_in_row(row); }
-    #[inline(always)] pub(super) const fn width_leads(&self) -> bool { self.flags.has(NodeFlags::WIDTH_LEADS) }
-    #[inline(always)] pub(super) const fn instant_changes(&self) -> bool { self.flags.has(NodeFlags::INSTANT_CHANGES) }
-    #[inline(always)] pub(super) const fn animated_changes(&self) -> bool { self.flags.has(NodeFlags::ANIMATED_CHANGES) }
-    #[inline(always)] pub(super) const fn instant_entrances(&self) -> bool { self.flags.has(NodeFlags::INSTANT_ENTRANCES) }
-    #[inline(always)] pub(super) const fn streaming(&self) -> bool { self.flags.has(NodeFlags::STREAMING) }
-    #[inline(always)] pub(super) const fn whole(&self) -> bool { self.flags.has(NodeFlags::WHOLE) }
-    #[inline(always)] pub(crate) const fn directed(&self) -> bool { self.flags.has(NodeFlags::DIRECTED) }
-    #[inline(always)] pub(crate) const fn pin(&self) -> crate::el::Pin { self.flags.pin() }
-    #[inline(always)] pub(super) const fn scale_track(&self) -> bool { self.flags.has(NodeFlags::SCALE_TRACK) }
-    #[inline(always)] pub(super) fn set_scale_track(&mut self, on: bool) { self.flags.set(NodeFlags::SCALE_TRACK, on); }
-    #[inline(always)] pub(super) const fn group_fade(&self) -> bool { self.flags.has(NodeFlags::GROUP_FADE) }
-    #[inline(always)] pub(super) fn set_group_fade(&mut self, on: bool) { self.flags.set(NodeFlags::GROUP_FADE, on); }
-    #[inline(always)] pub(super) const fn virtual_mount(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_MOUNT) }
-    #[inline(always)] pub(super) fn set_virtual_mount(&mut self, on: bool) { self.flags.set(NodeFlags::VIRTUAL_MOUNT, on); }
-    #[inline(always)] pub(super) const fn virtual_list(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_LIST) }
-    #[inline(always)] pub(super) const fn virtual_items(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_ITEMS) }
-    #[inline(always)] pub(super) const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
-    #[inline(always)] pub(super) const fn window_drag(&self) -> crate::el::WindowDrag { self.flags.window_drag() }
-    #[inline(always)] pub(super) const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
-    #[inline(always)] pub(super) const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
-    #[inline(always)] pub(super) const fn ime_purpose(&self) -> crate::ImePurpose { self.flags.ime_purpose() }
-    #[inline(always)] pub(super) const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
-    #[inline(always)] pub(super) const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
-    /// Effective rectangular clip axes for children (`None` when neither clipped nor scrollable).
-    /// Scroll viewports always clip both axes to their viewport rect.
-    #[inline(always)]
-    pub(crate) fn clip_axes(&self) -> Option<crate::el::ClipAxes> {
-        if self.scroll.is_some() {
-            Some(crate::el::ClipAxes::Both)
-        } else if self.vis.clip.is_some() {
-            Some(self.vis.clip_axes)
-        } else {
-            None
-        }
-    }
-    /// Axes intersected into the child clip rect inside paint walks (a collapsing node clips both
-    /// axes even when its resting clip is single-axis).
-    #[inline(always)]
-    pub(crate) fn child_clip_axes(&self) -> crate::el::ClipAxes {
-        if self.collapsing() || self.scroll.is_some() {
-            crate::el::ClipAxes::Both
-        } else {
-            self.vis.clip_axes
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn clips_both_axes(&self) -> bool {
-        self.clip_axes() == Some(crate::el::ClipAxes::Both)
-    }
-    #[inline(always)]
-    pub(crate) fn clips_y(&self) -> bool {
-        self.clip_axes().is_some_and(crate::el::ClipAxes::y)
-    }
-    #[inline(always)] pub(super) fn set_collapsing(&mut self, on: bool) { self.flags.set(NodeFlags::COLLAPSING, on); }
-    #[inline(always)] pub(super) const fn rebuilt(&self) -> bool { self.flags.has(NodeFlags::REBUILT) }
-    #[inline(always)] pub(super) const fn repainted(&self) -> bool { self.flags.has(NodeFlags::REPAINTED) }
-    #[inline(always)] pub(super) fn clear_repainted(&mut self) { self.flags.set(NodeFlags::REPAINTED, false); }
-    #[inline(always)] pub(super) fn clear_commit_marks(&mut self) { self.flags.clear_commit_marks(); }
-    #[inline(always)] pub(in crate::runtime) const fn freeze_while_selected(&self) -> bool { self.flags.has(NodeFlags::FREEZE_WHILE_SELECTED) }
-    #[inline(always)] pub(in crate::runtime) const fn in_secure(&self) -> bool { self.flags.has(NodeFlags::IN_SECURE) }
-
-    /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
-    /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
-    /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
-    pub(super) fn moved_stub(old: &Self) -> Self {
-        Node {
-            id: old.id,
-            path: NodePath::empty(),
-            key: None,
-            text_node: None,
-            handlers: Default::default(),
-            cold: Default::default(),
-            vis: Visual::default(),
-            hover_within: None,
-            target: old.target,
-            local: old.local,
-            inset: old.inset,
-            motion: old.motion,
-            taffy: old.taffy,
-            epoch: 0,
-            flags: NodeFlags::moved_stub(old.flags),
-            parent_idx: old.parent_idx,
-            role_tag: crate::el::RoleTag::GROUP,
-            vis_flags: crate::el::VisualFlags::default(),
-            hidden: old.hidden,
-            inert: false,
-            selection_off: old.selection_off,
-            flow: old.flow,
-        }
-    }
-
-    /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited
-    /// `El::hover_motion_within` pair, else a theme/token default (`El::token_hover_motion`).
-    #[inline]
-    pub(super) fn hover_motion(&self) -> Option<(Anim, Anim)> {
-        if self.vis.hover_motion_default {
-            self.hover_within.as_deref().or(self.vis.hover_motion.as_deref()).copied()
-        } else {
-            self.vis.hover_motion.as_deref().or(self.hover_within.as_deref()).copied()
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_moved_stub(&self) -> bool {
-        self.flags.has(NodeFlags::MOVED_STUB)
-    }
-
-    #[inline]
-    pub(crate) fn epoch(&self) -> u32 {
-        self.epoch
-    }
-
-    #[inline]
-    pub(crate) fn has_live_range(&self) -> bool {
-        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
-            r.live.iter().any(|b| b.property == crate::live::Property::RangeValue)
-        })
-    }
-
-    #[inline]
-    pub(crate) fn has_help_cut_target(&self) -> bool {
-        self.cold.get().is_some_and(|c| c.help_cut && c.rare.get().is_some_and(|r| r.help_cut_target.is_some()))
-    }
-
-    #[inline]
-    pub(crate) fn has_live_geometry(&self) -> bool {
-        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
-            r.live.iter().any(|b| {
-                !b.property.is_color()
-                    && !matches!(
-                        b.property,
-                        crate::live::Property::Blur
-                            | crate::live::Property::MotionBlur
-                            | crate::live::Property::MotionBlurAffine
-                            | crate::live::Property::Trim
-                            | crate::live::Property::RangeValue
-                            | crate::live::Property::IconProgress
-                            | crate::live::Property::Opacity
-                    )
-            })
-        })
-    }
-
-    /// Whether this node sets `El::aspect_fit` or a fitted anchored overlay (`anchored_fit`).
-    #[inline]
-    pub(crate) fn has_aspect_or_above_fit(&self) -> bool {
-        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
-            r.aspect_fit.is_some() || r.above.as_ref().is_some_and(|a| a.fit)
-        })
-    }
-
-    /// Whether its text is a secret: marked secure, redacted, or a secure field.
-    pub(crate) fn is_secure(&self) -> bool {
-        self.cold.get().is_some_and(|c| c.a11y.secure)
-            || self.text().is_some_and(|t| t.redacted)
-            || self.input.as_ref().is_some_and(|i| i.edit.is_secure())
-    }
-    /// Whether a press, hover or drag can go to this node itself.
-    pub(super) fn has_primary_handler(&self) -> bool {
-        self.handlers.get().is_some_and(crate::el::Handlers::has_primary)
-    }
-    /// Whether `selector` names this node, as `Cx::layout` reads it: its key, its full path, or
-    /// a key path such as `msg-42/body` (see `flight::selects`).
-    pub(crate) fn named(&self, selector: &str) -> bool {
-        self.path == selector || crate::flight::selects(selector, &self.path, self.key.as_deref())
     }
 }
 

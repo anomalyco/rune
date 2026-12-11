@@ -3,82 +3,38 @@
 //! instead they are built on demand only when text is copied, clamping byte offsets to valid
 //! UTF-8 character boundaries and failing cleanly when a `child_path` is gone.
 
-use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
+mod incremental;
 
-use crate::runtime::selectable::virtual_selection::incremental_copy::{
-    SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyProgress, SelectionCopyResult,
-    SelectionCopyStep,
-};
+pub(crate) use incremental::HostCopyState;
+
+use std::cmp::Ordering;
+
 use crate::runtime::selectable::virtual_selection::{
     MAX_VIRTUAL_COPY_BYTES, MAX_VIRTUAL_COPY_ROWS, OffscreenText, offscreen_piece,
 };
 use crate::runtime::selectable::{CopyJoin, SelectedText, TextSelection, VirtualDocumentCopyRange};
 use crate::runtime::{RuntimeCore, ViewDriver};
 
-use super::types::{VirtualSelectionEndpoint, VirtualSelectionQuery};
+use super::types::VirtualSelectionEndpoint;
 
-fn hash_keys(keys: &[String]) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
-    keys.hash(&mut h);
-    h.finish()
-}
-
-fn strip_base(path: &str, base: &str) -> String {
+fn strip_base<'a>(path: &'a str, base: &str) -> &'a str {
     if path == base {
-        String::new()
+        ""
     } else {
-        path.strip_prefix(base)
-            .and_then(|p| p.strip_prefix('/'))
-            .unwrap_or(path)
-            .to_owned()
+        path.strip_prefix(base).and_then(|p| p.strip_prefix('/')).unwrap_or(path)
     }
 }
 
-fn relative_path(path: &str, base: Option<&str>) -> String {
+fn relative_path<'a>(path: &'a str, base: Option<&str>) -> &'a str {
     match base {
         Some(b) => strip_base(path, b),
-        None => path.to_owned(),
+        None => path,
     }
 }
 
 #[inline]
 fn clamp_byte(text: &str, byte: usize) -> usize {
     text.floor_char_boundary(byte.min(text.len()))
-}
-
-/// Incremental copy state for a `host_owned` virtual selection (including symbolic unmounted
-/// endpoints and same-row distinct `child_path` pairs).
-pub(crate) struct HostCopyState {
-    anchor: VirtualSelectionEndpoint,
-    focus: VirtualSelectionEndpoint,
-    first_row_key: String,
-    last_row_key: String,
-    group_path: Option<String>,
-    total_rows: usize,
-    keys_hash: u64,
-    doc_copy_revision: Option<u64>,
-    checked_doc_copy: bool,
-    last_validated_commit: u64,
-    cached_r0: usize,
-    next_rel_row: usize,
-    unbuilt_rows: usize,
-    backward: bool,
-    texts: Vec<SelectedText>,
-    out: CopyJoin,
-    row_limit_reached: bool,
-    byte_limit_reached: bool,
-}
-
-impl HostCopyState {
-    pub(crate) fn progress(&self) -> SelectionCopyProgress {
-        SelectionCopyProgress {
-            rows_processed: self.next_rel_row,
-            total_rows: self.total_rows,
-            unbuilt_rows_built: self.unbuilt_rows,
-            bytes_collected: self.out.text().len(),
-        }
-    }
 }
 
 enum RowStepOutcome {
@@ -166,7 +122,8 @@ impl RuntimeCore {
             start: start_ep.with_byte_offset_ref(s_off, r0),
             end: end_ep.with_byte_offset_ref(e_off, r1),
             backward,
-            list_path: relative_path(anchor.list_path(), Some(self.tree.nodes[p].path.as_str())),
+            list_path: relative_path(anchor.list_path(), Some(self.tree.nodes[p].path.as_str()))
+                .into(),
         };
         (provider.call)(&range)
     }
@@ -271,251 +228,6 @@ impl RuntimeCore {
             }
         }
         Some(TextSelection { texts, text: out.finish(), backward, truncated })
-    }
-
-    /// Starts a [`HostCopyState`] for `Runtime::begin_selection_copy` when the active selection is
-    /// `host_owned`, without building any unmounted rows.
-    pub(crate) fn begin_host_selection_copy(&self) -> Option<HostCopyState> {
-        let (anchor, focus) = self.active_host_endpoints()?;
-        let list_path = anchor.list_path();
-        let list_node = self.selection_live(list_path)?;
-        let v = self.commit.virtuals.get(list_path)?;
-        if v.selection.scope.inert || v.selection.scope.selection_off {
-            return None;
-        }
-        let ra = v.index_of(anchor.row_key())?;
-        let rb = v.index_of(focus.row_key())?;
-        let same_el = anchor.same_element(&focus);
-        if same_el {
-            let a = self.clamped_if_mounted(&anchor, ra);
-            let b = self.clamped_if_mounted(&focus, rb);
-            if a == b {
-                return None;
-            }
-        } else if v.selection.scope.group_path.is_none() {
-            return None;
-        }
-        let (r0, r1) = (ra.min(rb), ra.max(rb));
-        let backward = match self.compare_virtual_endpoints(&anchor, &focus) {
-            VirtualSelectionQuery::Ready(Ordering::Greater) => true,
-            VirtualSelectionQuery::Ready(Ordering::Equal) => return None,
-            VirtualSelectionQuery::Ready(Ordering::Less) | VirtualSelectionQuery::Unmounted => {
-                false
-            }
-            VirtualSelectionQuery::Missing => return None,
-        };
-        let doc_copy_revision = self
-            .tree
-            .virtual_document_copy_provider(list_node)
-            .map(|(_, p)| p.revision);
-        Some(HostCopyState {
-            first_row_key: v.keys[r0].clone(),
-            last_row_key: v.keys[r1].clone(),
-            group_path: v.selection.scope.group_path.clone(),
-            total_rows: r1 - r0 + 1,
-            keys_hash: hash_keys(&v.keys[r0..=r1]),
-            doc_copy_revision,
-            checked_doc_copy: false,
-            last_validated_commit: self.commit.commits,
-            cached_r0: r0,
-            next_rel_row: 0,
-            unbuilt_rows: 0,
-            backward,
-            texts: Vec::new(),
-            out: CopyJoin::default(),
-            row_limit_reached: false,
-            byte_limit_reached: false,
-            anchor,
-            focus,
-        })
-    }
-
-    /// Advances an in-progress [`HostCopyState`] by at most `budget`. Returns `Some(step)` with
-    /// `Complete` or `Invalidated` when finished, or `Pending`.
-    pub(crate) fn step_host_selection_copy(
-        &self,
-        app: &dyn ViewDriver,
-        st: &mut HostCopyState,
-        budget: SelectionCopyBudget,
-        max_unbuilt: usize,
-        max_bytes: usize,
-    ) -> (SelectionCopyStep, bool) {
-        let list_path = st.anchor.list_path();
-        let Some(v) = self.commit.virtuals.get(list_path) else {
-            return (SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged), true);
-        };
-        let Some(list_node) = self.selection_live(list_path) else {
-            return (SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged), true);
-        };
-        if self.commit.commits != st.last_validated_commit {
-            let (Some(r0), Some(r1)) = (v.index_of(&st.first_row_key), v.index_of(&st.last_row_key))
-            else {
-                return (
-                    SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged),
-                    true,
-                );
-            };
-            if r0 > r1
-                || r1 - r0 + 1 != st.total_rows
-                || hash_keys(&v.keys[r0..=r1]) != st.keys_hash
-                || self
-                    .tree
-                    .virtual_document_copy_provider(list_node)
-                    .map(|(_, p)| p.revision)
-                    != st.doc_copy_revision
-            {
-                return (
-                    SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged),
-                    true,
-                );
-            }
-            if let Some(gp) = st.group_path.as_deref()
-                && self.selection_live(gp).is_none()
-            {
-                return (
-                    SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged),
-                    true,
-                );
-            }
-            st.cached_r0 = r0;
-            st.last_validated_commit = self.commit.commits;
-        } else if st.cached_r0 + st.total_rows > v.keys.len() {
-            return (
-                SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged),
-                true,
-            );
-        }
-
-        let Some((cur_anchor, cur_focus)) = self.active_host_endpoints() else {
-            return (
-                SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),
-                true,
-            );
-        };
-        if cur_anchor != st.anchor || cur_focus != st.focus {
-            return (
-                SelectionCopyStep::Invalidated(SelectionCopyInvalidated::EndpointsMoved),
-                true,
-            );
-        }
-        if budget.max_rows == 0 || budget.max_bytes == 0 {
-            return (SelectionCopyStep::Pending(st.progress()), false);
-        }
-        if !st.checked_doc_copy {
-            st.checked_doc_copy = true;
-            if let Some(ra) = v.index_of(st.anchor.row_key())
-                && let Some(rb) = v.index_of(st.focus.row_key())
-                && let Some(text) =
-                    self.try_host_doc_copy_pair(list_node, &st.anchor, &st.focus, ra, rb)
-            {
-                let sel = TextSelection {
-                    texts: Vec::new(),
-                    text: text.clone(),
-                    backward: st.backward,
-                    truncated: false,
-                };
-                return (
-                    SelectionCopyStep::Complete(SelectionCopyResult::new(
-                        text, None, sel, false, false,
-                    )),
-                    true,
-                );
-            }
-        }
-
-        let r0 = st.cached_r0;
-        let r1 = r0 + st.total_rows - 1;
-        let (mut step_rows, step_bytes_start) = (0usize, st.out.text().len());
-        while st.next_rel_row < st.total_rows {
-            if step_rows > 0
-                && (step_rows >= budget.max_rows
-                    || st.out.text().len().saturating_sub(step_bytes_start) >= budget.max_bytes)
-            {
-                return (SelectionCopyStep::Pending(st.progress()), false);
-            }
-            let r = r0 + st.next_rel_row;
-            let outcome = self.append_host_row(
-                app,
-                list_node,
-                list_path,
-                st.group_path.as_deref(),
-                r,
-                r0,
-                r1,
-                &st.anchor,
-                &st.focus,
-                &mut st.backward,
-                &mut st.unbuilt_rows,
-                max_unbuilt,
-                max_bytes,
-                None,
-                None,
-                &mut st.out,
-                &mut st.texts,
-            );
-            match outcome {
-                Ok(RowStepOutcome::Continue) => {
-                    st.next_rel_row += 1;
-                    step_rows += 1;
-                }
-                Ok(RowStepOutcome::ByteCapped) => {
-                    st.byte_limit_reached = true;
-                    break;
-                }
-                Ok(RowStepOutcome::MissingChild) => {
-                    return (
-                        SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),
-                        true,
-                    );
-                }
-                Err(()) => {
-                    st.row_limit_reached = true;
-                    break;
-                }
-            }
-        }
-
-        let drawn = std::mem::take(&mut st.out).finish();
-        if drawn.is_empty() && !st.row_limit_reached && !st.byte_limit_reached {
-            return (
-                SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),
-                true,
-            );
-        }
-        let mut sel = TextSelection {
-            texts: std::mem::take(&mut st.texts),
-            text: drawn,
-            backward: st.backward,
-            truncated: st.row_limit_reached || st.byte_limit_reached,
-        };
-        let (text, html) =
-            if let Some((p, copy_fn)) = self.host_selection_copy_provider(list_node, &st.anchor, &st.focus) {
-                let base = self.tree.nodes[p].path.as_str();
-                for piece in &mut sel.texts {
-                    piece.path = strip_base(&piece.path, base);
-                }
-                if let Some(custom) = copy_fn(&sel) {
-                    let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                        Some(h_fn) => h_fn(&sel),
-                        None => self.copy_html(),
-                    };
-                    (custom, html)
-                } else {
-                    (sel.text.clone(), self.copy_html())
-                }
-            } else {
-                (sel.text.clone(), self.copy_html())
-            };
-        (
-            SelectionCopyStep::Complete(SelectionCopyResult::new(
-                text,
-                html,
-                sel,
-                st.row_limit_reached,
-                st.byte_limit_reached,
-            )),
-            true,
-        )
     }
 
     fn host_selection_copy_provider(

@@ -16,7 +16,7 @@ fn snap_and_capture_save_parse_rejects_traversal_bad_ext_devices_and_urls() {
         let ParseOutcome::Request(req) = parse_line(ok) else {
             panic!("expected valid snap for {ok}");
         };
-        assert!(matches!(req.method, Method::Snap { .. }));
+        assert!(matches!(req.method, Method::Snap(_)));
     }
 
     // Invalid snap paths: non-.png, traversal, control chars, device/UNC paths, URL schemes.
@@ -174,7 +174,7 @@ fn input_parsing_bounds_expansion_before_allocation_and_forbids_paste_file_io() 
     ) else {
         panic!("expected text paste to parse");
     };
-    assert!(matches!(ok_paste.method, Method::Input { .. }));
+    assert!(matches!(ok_paste.method, Method::Input(_)));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -516,7 +516,7 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
     let mut held = Vec::new();
     while let Some(req) = server.try_recv() {
         assert!(
-            matches!(req.request.method, Method::Snap { .. }),
+            matches!(req.request.method, Method::Snap(_)),
             "expected queued snap notification, got {:?}",
             req.request.method
         );

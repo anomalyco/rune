@@ -373,20 +373,16 @@ pub(crate) fn validate_props(p: &NodeProps, limits: Limits) -> Result<(), PatchE
 }
 
 pub(crate) fn validate_props_patch(p: &PropsPatch, limits: Limits) -> Result<(), PatchError> {
-    if let PropChange::Set(s) = &p.text {
-        check_str(s, "text", limits)?;
-    }
-    if let PropChange::Set(s) = &p.value {
-        check_str(s, "value", limits)?;
-    }
-    if let PropChange::Set(s) = &p.placeholder {
-        check_str(s, "placeholder", limits)?;
-    }
-    if let PropChange::Set(s) = &p.label {
-        check_str(s, "label", limits)?;
-    }
-    if let PropChange::Set(s) = &p.test_id {
-        check_str(s, "test_id", limits)?;
+    for (change, what) in [
+        (&p.text, "text"),
+        (&p.value, "value"),
+        (&p.placeholder, "placeholder"),
+        (&p.label, "label"),
+        (&p.test_id, "test_id"),
+    ] {
+        if let PropChange::Set(s) = change {
+            check_str(s, what, limits)?;
+        }
     }
     for c in [
         &p.fill,
@@ -442,39 +438,15 @@ fn clean_clip(c: ClipMode) -> Option<ClipMode> {
 
 pub(crate) fn sanitize_props(src: &NodeProps) -> NodeProps {
     let mut out = src.clone();
-    out.w = out.w.and_then(clean_f32);
-    out.h = out.h.and_then(clean_f32);
-    out.w_frac = out.w_frac.and_then(clean_f32);
-    out.h_frac = out.h_frac.and_then(clean_f32);
-    out.min_w = out.min_w.and_then(clean_f32);
-    out.max_w = out.max_w.and_then(clean_f32);
-    out.min_h = out.min_h.and_then(clean_f32);
-    out.max_h = out.max_h.and_then(clean_f32);
-    out.grow = out.grow.and_then(clean_f32);
-    out.shrink = out.shrink.and_then(clean_f32);
-    out.aspect_ratio = out.aspect_ratio.and_then(clean_f32);
-    out.pad = out.pad.and_then(clean_f32);
-    out.px = out.px.and_then(clean_f32);
-    out.py = out.py.and_then(clean_f32);
-    out.pt = out.pt.and_then(clean_f32);
-    out.pr = out.pr.and_then(clean_f32);
-    out.pb = out.pb.and_then(clean_f32);
-    out.pl = out.pl.and_then(clean_f32);
-    out.mt = out.mt.and_then(clean_f32);
-    out.mr = out.mr.and_then(clean_f32);
-    out.mb = out.mb.and_then(clean_f32);
-    out.ml = out.ml.and_then(clean_f32);
-    out.gap = out.gap.and_then(clean_f32);
+    macro_rules! clean {
+        ($($f:ident)*) => { $(out.$f = out.$f.and_then(clean_f32);)* };
+    }
+    clean!(w h w_frac h_frac min_w max_w min_h max_h grow shrink aspect_ratio pad px py pt pr pb pl mt
+        mr mb ml gap radius border_width font_size font_weight line_height tracking);
     out.absolute = out.absolute.and_then(clean_pair);
-    out.radius = out.radius.and_then(clean_f32);
     out.corners = out.corners.and_then(clean_quad);
-    out.border_width = out.border_width.and_then(clean_f32);
     out.opacity = out.opacity.and_then(clean_f32).map(|o| o.clamp(0.0, 1.0));
     out.clip = out.clip.and_then(clean_clip);
-    out.font_size = out.font_size.and_then(clean_f32);
-    out.font_weight = out.font_weight.and_then(clean_f32);
-    out.line_height = out.line_height.and_then(clean_f32);
-    out.tracking = out.tracking.and_then(clean_f32);
     out
 }
 
@@ -489,128 +461,46 @@ fn apply_bool(slot: &mut bool, next: Option<bool>) -> bool {
     false
 }
 
+/// Applies `change` to `slot` after passing a `Set` value through `clean` (`None` clears).
 #[inline]
-fn apply_f32(slot: &mut Option<f32>, change: PropChange<f32>) -> bool {
-    let cleaned = match change {
-        PropChange::Keep => PropChange::Keep,
-        PropChange::Clear => PropChange::Clear,
-        PropChange::Set(v) => match clean_f32(v) {
-            Some(f) => PropChange::Set(f),
-            None => PropChange::Clear,
-        },
-    };
-    cleaned.apply_to(slot)
+fn apply_clean<T: PartialEq>(
+    slot: &mut Option<T>,
+    change: PropChange<T>,
+    clean: impl FnOnce(T) -> Option<T>,
+) -> bool {
+    match change {
+        PropChange::Set(v) => clean(v).map_or(PropChange::Clear, PropChange::Set),
+        other => other,
+    }
+    .apply_to(slot)
 }
 
 pub(crate) fn apply_props_patch(dst: &mut NodeProps, p: &PropsPatch, apply_value: bool) -> bool {
     let mut c = false;
-    c |= apply_f32(&mut dst.w, p.w);
-    c |= apply_f32(&mut dst.h, p.h);
-    c |= apply_bool(&mut dst.w_full, p.w_full);
-    c |= apply_bool(&mut dst.h_full, p.h_full);
-    c |= apply_bool(&mut dst.w_fit, p.w_fit);
-    c |= apply_bool(&mut dst.h_fit, p.h_fit);
-    c |= apply_f32(&mut dst.w_frac, p.w_frac);
-    c |= apply_f32(&mut dst.h_frac, p.h_frac);
-    c |= apply_f32(&mut dst.min_w, p.min_w);
-    c |= apply_f32(&mut dst.max_w, p.max_w);
-    c |= apply_f32(&mut dst.min_h, p.min_h);
-    c |= apply_f32(&mut dst.max_h, p.max_h);
-    c |= apply_f32(&mut dst.grow, p.grow);
-    c |= apply_f32(&mut dst.shrink, p.shrink);
-    c |= apply_f32(&mut dst.aspect_ratio, p.aspect_ratio);
-    c |= apply_f32(&mut dst.pad, p.pad);
-    c |= apply_f32(&mut dst.px, p.px);
-    c |= apply_f32(&mut dst.py, p.py);
-    c |= apply_f32(&mut dst.pt, p.pt);
-    c |= apply_f32(&mut dst.pr, p.pr);
-    c |= apply_f32(&mut dst.pb, p.pb);
-    c |= apply_f32(&mut dst.pl, p.pl);
-    c |= apply_f32(&mut dst.mt, p.mt);
-    c |= apply_f32(&mut dst.mr, p.mr);
-    c |= apply_f32(&mut dst.mb, p.mb);
-    c |= apply_f32(&mut dst.ml, p.ml);
-    c |= apply_f32(&mut dst.gap, p.gap);
-    c |= apply_bool(&mut dst.flex_wrap, p.flex_wrap);
-    c |= p.align_items.apply_to(&mut dst.align_items);
-    c |= p.justify.apply_to(&mut dst.justify);
-    c |= match p.absolute {
-        PropChange::Keep => PropChange::Keep,
-        PropChange::Clear => PropChange::Clear,
-        PropChange::Set(pair) => clean_pair(pair).map_or(PropChange::Clear, PropChange::Set),
+    macro_rules! apply {
+        (f32: $($f:ident)*) => { $(c |= apply_clean(&mut dst.$f, p.$f, clean_f32);)* };
+        (bool: $($f:ident)*) => { $(c |= apply_bool(&mut dst.$f, p.$f);)* };
+        (copy: $($f:ident)*) => { $(c |= p.$f.apply_to(&mut dst.$f);)* };
+        (clone: $($f:ident)*) => { $(c |= p.$f.clone().apply_to(&mut dst.$f);)* };
     }
-    .apply_to(&mut dst.absolute);
-
-    c |= p.fill.clone().apply_to(&mut dst.fill);
-    c |= apply_f32(&mut dst.radius, p.radius);
-    c |= match p.corners {
-        PropChange::Keep => PropChange::Keep,
-        PropChange::Clear => PropChange::Clear,
-        PropChange::Set(q) => clean_quad(q).map_or(PropChange::Clear, PropChange::Set),
-    }
-    .apply_to(&mut dst.corners);
-    c |= apply_f32(&mut dst.border_width, p.border_width);
-    c |= p.border_color.clone().apply_to(&mut dst.border_color);
-    c |= match p.opacity {
-        PropChange::Keep => PropChange::Keep,
-        PropChange::Clear => PropChange::Clear,
-        PropChange::Set(o) => {
-            clean_f32(o).map_or(PropChange::Clear, |v| PropChange::Set(v.clamp(0.0, 1.0)))
-        }
-    }
-    .apply_to(&mut dst.opacity);
-    c |= match p.clip {
-        PropChange::Keep => PropChange::Keep,
-        PropChange::Clear => PropChange::Clear,
-        PropChange::Set(m) => clean_clip(m).map_or(PropChange::Clear, PropChange::Set),
-    }
-    .apply_to(&mut dst.clip);
-    c |= p.cursor.apply_to(&mut dst.cursor);
-    c |= p.scroll.apply_to(&mut dst.scroll);
-
-    c |= p.text.clone().apply_to(&mut dst.text);
-    c |= apply_f32(&mut dst.font_size, p.font_size);
-    c |= apply_f32(&mut dst.font_weight, p.font_weight);
-    c |= apply_f32(&mut dst.line_height, p.line_height);
-    c |= apply_f32(&mut dst.tracking, p.tracking);
-    c |= apply_bool(&mut dst.mono, p.mono);
-    c |= apply_bool(&mut dst.italic, p.italic);
-    c |= p.color.clone().apply_to(&mut dst.color);
-    c |= p.text_align.apply_to(&mut dst.text_align);
-    c |= apply_bool(&mut dst.wrap_text, p.wrap_text);
-    c |= apply_bool(&mut dst.truncate, p.truncate);
-    c |= p.max_lines.apply_to(&mut dst.max_lines);
-    c |= apply_bool(&mut dst.selectable, p.selectable);
-
+    apply!(f32: w h w_frac h_frac min_w max_w min_h max_h grow shrink aspect_ratio pad px py pt pr pb pl
+        mt mr mb ml gap radius border_width font_size font_weight line_height tracking);
+    apply!(bool: w_full h_full w_fit h_fit flex_wrap mono italic wrap_text truncate selectable
+        single_line secure read_only on_press on_double_press on_input on_submit on_focus on_hover
+        want_rect disabled);
+    apply!(copy: align_items justify cursor scroll text_align max_lines max_len input_mode focusable
+        role);
+    apply!(clone: fill border_color text color placeholder placeholder_color caret_color
+        selection_color label test_id);
+    c |= apply_clean(&mut dst.absolute, p.absolute, clean_pair);
+    c |= apply_clean(&mut dst.corners, p.corners, clean_quad);
+    c |= apply_clean(&mut dst.opacity, p.opacity, |o| {
+        clean_f32(o).map(|v| v.clamp(0.0, 1.0))
+    });
+    c |= apply_clean(&mut dst.clip, p.clip, clean_clip);
     if apply_value {
         c |= p.value.clone().apply_to(&mut dst.value);
         c |= p.ack_seq.apply_to(&mut dst.ack_seq);
     }
-    c |= p.placeholder.clone().apply_to(&mut dst.placeholder);
-    c |= p
-        .placeholder_color
-        .clone()
-        .apply_to(&mut dst.placeholder_color);
-    c |= p.caret_color.clone().apply_to(&mut dst.caret_color);
-    c |= p.selection_color.clone().apply_to(&mut dst.selection_color);
-    c |= apply_bool(&mut dst.single_line, p.single_line);
-    c |= apply_bool(&mut dst.secure, p.secure);
-    c |= apply_bool(&mut dst.read_only, p.read_only);
-    c |= p.max_len.apply_to(&mut dst.max_len);
-    c |= p.input_mode.apply_to(&mut dst.input_mode);
-
-    c |= apply_bool(&mut dst.on_press, p.on_press);
-    c |= apply_bool(&mut dst.on_double_press, p.on_double_press);
-    c |= apply_bool(&mut dst.on_input, p.on_input);
-    c |= apply_bool(&mut dst.on_submit, p.on_submit);
-    c |= apply_bool(&mut dst.on_focus, p.on_focus);
-    c |= apply_bool(&mut dst.on_hover, p.on_hover);
-    c |= apply_bool(&mut dst.want_rect, p.want_rect);
-    c |= p.focusable.apply_to(&mut dst.focusable);
-    c |= apply_bool(&mut dst.disabled, p.disabled);
-
-    c |= p.label.clone().apply_to(&mut dst.label);
-    c |= p.role.apply_to(&mut dst.role);
-    c |= p.test_id.clone().apply_to(&mut dst.test_id);
     c
 }

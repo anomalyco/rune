@@ -53,14 +53,21 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Require
             let (l, closes) = l.strip_suffix('}').map_or((l, false), |r| (r.trim(), true));
             if let Some((k, v)) = l.split_once(':') {
                 let v = clean_quoted(v);
-                let row = match k.trim().to_ascii_lowercase().as_str() {
-                    "id" => Some(format!("ID: {v}")),
-                    "text" => Some(format!("Text: {v}")),
-                    "risk" => Some(format!("Risk: {}", title_case(&v))),
-                    "verifymethod" => Some(format!("Verification: {}", title_case(&v))),
-                    "type" => Some(format!("Type: {v}")),
-                    "docref" => Some(format!("Doc Ref: {v}")),
-                    _ => None,
+                let key = k.trim();
+                let row = if key.eq_ignore_ascii_case("id") {
+                    Some(["ID: ", &*v].concat())
+                } else if key.eq_ignore_ascii_case("text") {
+                    Some(["Text: ", &*v].concat())
+                } else if key.eq_ignore_ascii_case("risk") {
+                    Some(titled("Risk: ", &v))
+                } else if key.eq_ignore_ascii_case("verifymethod") {
+                    Some(titled("Verification: ", &v))
+                } else if key.eq_ignore_ascii_case("type") {
+                    Some(["Type: ", &*v].concat())
+                } else if key.eq_ignore_ascii_case("docref") {
+                    Some(["Doc Ref: ", &*v].concat())
+                } else {
+                    None
                 };
                 d.nodes[i].fields.extend(row);
             }
@@ -153,9 +160,17 @@ fn relation(l: &str) -> Option<(&str, &'static str, &str)> {
     (!from.is_empty() && !to.is_empty()).then_some((from, rel, to))
 }
 
-fn title_case(s: &str) -> String {
+/// `prefix` then `s` title-cased (first letter upper, the rest lower), built in one buffer sized
+/// up front instead of a title-cased temporary copied again by `format!`.
+fn titled(prefix: &str, s: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + s.len());
+    out.push_str(prefix);
     let mut c = s.chars();
-    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect())
+    if let Some(f) = c.next() {
+        out.extend(f.to_uppercase());
+        out.extend(c.flat_map(char::to_lowercase));
+    }
+    out
 }
 
 const SPACING: Spacing = Spacing { node: 40.0, rank: 56.0, cluster: 16.0 };

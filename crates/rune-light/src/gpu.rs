@@ -5,16 +5,36 @@ pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
 pub(crate) fn module(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}").into()),
+        // `concat` sizes the buffer once; `format!` of only arguments starts at zero capacity and
+        // regrows through the whole shader text.
+        source: wgpu::ShaderSource::Wgsl([COMMON, "\n", src].concat().into()),
     })
 }
 
-pub(crate) fn gi_section(name: &str) -> String {
-    let src = include_str!("shaders/gi.wgsl");
+/// `gi.wgsl`'s shared header and its `// ---- <name>` section.
+fn gi_parts(name: &str) -> (&'static str, &'static str) {
+    let src: &'static str = include_str!("shaders/gi.wgsl");
     let mut parts = src.split("// ---- ");
     let header = parts.next().unwrap_or_default();
     let body = parts.find(|p| p.starts_with(name)).unwrap_or_default();
-    format!("{header}\n// ---- {body}")
+    (header, body)
+}
+
+/// One `gi.wgsl` section with its header, as `abi_tests` validates it (the app uses [`gi_module`]).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn gi_section(name: &str) -> String {
+    let (header, body) = gi_parts(name);
+    [header, "\n// ---- ", body].concat()
+}
+
+/// [`module`] of `COMMON` plus one `gi.wgsl` section, joined in one exact-size `concat`
+/// instead of building the section first and copying it again behind `COMMON`.
+pub(crate) fn gi_module(device: &wgpu::Device, label: &str, name: &str) -> wgpu::ShaderModule {
+    let (header, body) = gi_parts(name);
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl([COMMON, "\n", header, "\n// ---- ", body].concat().into()),
+    })
 }
 
 pub(crate) mod bgl {

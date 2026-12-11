@@ -16,10 +16,7 @@ pub enum SerialValidation {
     Stale,
 }
 
-/// Bounded per-host input serial freshness tracker.
-///
-/// Tracks the parent window's monotonic focus generation, the latest observed serial, and a small
-/// bounded queue of compositor-rejected `(seat, serial)` pairs.
+/// Tracks the parent's monotonic focus generation, the latest serial, and compositor-rejected pairs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SerialTracker {
     generation: u64,
@@ -32,8 +29,7 @@ impl SerialTracker {
     pub fn new() -> Self {
         Self {
             generation: 1,
-            latest: None,
-            rejected: VecDeque::new(),
+            ..Self::default()
         }
     }
 
@@ -44,14 +40,11 @@ impl SerialTracker {
 
     /// Records a newly captured input serial in the current generation and returns it.
     pub fn record(&mut self, seat: u32, serial: u32, kind: PopupInputKind) -> PopupSerial {
-        if self.generation == 0 {
-            self.generation = 1;
-        }
+        self.generation = self.generation.max(1);
         // If a compositor wrapped a 32-bit serial and emitted it freshly, clear an old rejection.
         self.rejected.retain(|&pair| pair != (seat, serial));
         let entry = PopupSerial::new(seat, serial, self.generation, kind);
-        self.latest = Some(entry);
-        entry
+        *self.latest.insert(entry)
     }
 
     /// Returns the latest non-rejected serial from the current generation, if any.
@@ -62,20 +55,16 @@ impl SerialTracker {
 
     /// Validates whether `candidate` is still fresh for `xdg_popup.grab`.
     pub fn validate(&self, candidate: PopupSerial) -> SerialValidation {
-        if self.generation == 0 || candidate.generation() != self.generation {
-            return SerialValidation::Stale;
+        let current = self.generation != 0 && candidate.generation() == self.generation;
+        let pair = (candidate.seat(), candidate.serial());
+        if current && !self.rejected.contains(&pair) {
+            SerialValidation::Valid
+        } else {
+            SerialValidation::Stale
         }
-        if self
-            .rejected
-            .contains(&(candidate.seat(), candidate.serial()))
-        {
-            return SerialValidation::Stale;
-        }
-        SerialValidation::Valid
     }
 
-    /// Marks `(serial.seat(), serial.serial())` rejected after an immediate pre-configure
-    /// `popup_done` from the compositor.
+    /// Marks `serial`'s `(seat, serial)` pair rejected after an immediate pre-configure `popup_done`.
     pub fn reject(&mut self, serial: PopupSerial) {
         let pair = (serial.seat(), serial.serial());
         if !self.rejected.contains(&pair) {
@@ -84,27 +73,18 @@ impl SerialTracker {
             }
             self.rejected.push_back(pair);
         }
-        if self
-            .latest
-            .is_some_and(|cur| (cur.seat(), cur.serial()) == pair)
-        {
-            self.latest = None;
-        }
+        self.latest = self.latest.filter(|cur| (cur.seat(), cur.serial()) != pair);
     }
 
-    /// Invalidates all previously captured serials by advancing the focus generation (for example
-    /// on parent deactivation, surface destruction, or focus loss).
+    /// Invalidates every captured serial (parent deactivation, surface destruction, focus loss).
     pub fn invalidate_all(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.latest = None;
     }
 
-    /// Fail-closed invalidation on `wl_seat` removal: clears any latest serial from `seat` and
-    /// advances the generation so caller-held serials referencing the removed seat are rejected.
+    /// On `wl_seat` removal, forgets `seat`'s latest serial and fails every held serial closed.
     pub fn invalidate_seat(&mut self, seat: u32) {
-        if self.latest.is_some_and(|cur| cur.seat() == seat) {
-            self.latest = None;
-        }
+        self.latest = self.latest.filter(|cur| cur.seat() != seat);
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 }

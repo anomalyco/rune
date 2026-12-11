@@ -23,7 +23,7 @@ fn new_rt() -> Runtime<Vault> {
 
 #[test]
 fn size_invariants_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

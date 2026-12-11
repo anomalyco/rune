@@ -2,7 +2,10 @@
 //! outputs owned by [`RuntimeCore`].
 use super::*;
 
+mod bitvec;
 mod layer_order;
+
+pub(in crate::runtime) use bitvec::BitVec;
 
 /// Retained paint-pass scratch, reuse record, drawn geometry, layer caches and per-frame paint
 /// outputs. Ordered hot-first under `#[repr(C)]` so per-node vectors (`inh_scratch`, `drawn`,
@@ -41,7 +44,7 @@ pub(crate) struct PaintState {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
+    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
     pub(super) open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
@@ -66,7 +69,9 @@ pub(crate) struct PaintState {
     pub(super) icon_anim_clocks: HashMap<(NodeId, u64, crate::text::IconCacheKey), crate::PlaybackClock>,
     /// Frame requested by scale settling or pixel snapping in the last paint.
     pub(super) scale_frame: Option<AnotherFrame>,
-    /// Per node index this frame: presented row top dy, row height override, and bottom feather mask.
+    /// Per node index this frame: presented row top dy, row height override, and bottom feather
+    /// mask. Empty (`len == 0`, allocated lazily on first active `GrowthSpec` stack; `row_*_at`
+    /// returns defaults when empty).
     pub(in crate::runtime) row_dy: Vec<f32>,
     pub(in crate::runtime) row_h: Vec<f32>,
     pub(in crate::runtime) row_mask: Vec<f32>,
@@ -74,9 +79,11 @@ pub(crate) struct PaintState {
     /// `withheld` and `rewrap` never pull the bottom feather upward over already-revealed ink.
     pub(in crate::runtime) edge_top: HashMap<NodeId, f32>,
     /// The scale each node's text drew at (its own and its ancestors'), for text hit tests.
+    /// Empty (`len == 0`, allocated lazily on first non-unit scale `!= 1.0`; `drawn_scale_at`
+    /// returns `1.0` when empty).
     pub(crate) drawn_scale: Vec<f32>,
-    /// Per node: it drew inside its clip and the window in the last build.
-    pub(super) seen: Vec<bool>,
+    /// Per node: it drew inside its clip and the window in the last build (1 bit per node).
+    pub(super) seen: BitVec,
     /// Drawn videos' state generations; a change re-runs the view.
     pub(super) video_signature: u64,
     pub(super) pixel_snap: pixel_snap::Glides,
@@ -121,6 +128,7 @@ pub(crate) struct PaintState {
     pub(super) dissolve_scratch: Vec<bool>,
     pub(in crate::runtime) glyph_scratch: Vec<GlyphQuad>,
     pub(super) deco_scratch: Vec<PaintedDeco>,
+    pub(super) piece_spans_scratch: Vec<crate::text::Span>,
     pub(super) pill_icons_scratch: Vec<crate::text::PillIcon>,
     pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
     pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
@@ -129,10 +137,10 @@ pub(crate) struct PaintState {
     pub(super) quad_inst_scratch: Vec<Instance>,
     pub(super) extra_carets_scratch: Vec<[f32; 4]>,
     pub(super) layer_scratch: Vec<(usize, usize, usize)>,
-    pub(in crate::runtime) cache_live_scratch: Vec<bool>,
-    pub(super) cache_check_scratch: Vec<bool>,
+    pub(in crate::runtime) cache_live_scratch: BitVec,
+    pub(super) cache_check_scratch: BitVec,
     pub(super) cache_paint_scratch: Vec<u64>,
-    pub(super) cache_inside_scratch: Vec<bool>,
+    pub(super) cache_inside_scratch: BitVec,
     pub(in crate::runtime) node_caches: HashMap<NodeId, NodeCache>,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     pub(in crate::runtime) text_rows: HashMap<NodeId, (f32, f32)>,
@@ -217,7 +225,7 @@ impl PaintState {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(), backdrop_filters: Vec::new(),
             open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
@@ -234,7 +242,7 @@ impl PaintState {
             row_mask: Vec::new(),
             edge_top: HashMap::default(),
             drawn_scale: Vec::new(),
-            seen: Vec::new(),
+            seen: BitVec::new(),
             video_signature: 0,
             pixel_snap: Default::default(),
             static_scales: HashMap::default(),
@@ -259,6 +267,7 @@ impl PaintState {
             dissolve_scratch: Vec::new(),
             glyph_scratch: Vec::new(),
             deco_scratch: Vec::new(),
+            piece_spans_scratch: Vec::new(),
             pill_icons_scratch: Vec::new(),
             pill_images_scratch: Vec::new(),
             bare_scratch: Vec::new(),
@@ -267,10 +276,10 @@ impl PaintState {
             quad_inst_scratch: Vec::new(),
             extra_carets_scratch: Vec::new(),
             layer_scratch: Vec::new(),
-            cache_live_scratch: Vec::new(),
-            cache_check_scratch: Vec::new(),
+            cache_live_scratch: BitVec::new(),
+            cache_check_scratch: BitVec::new(),
             cache_paint_scratch: Vec::new(),
-            cache_inside_scratch: Vec::new(),
+            cache_inside_scratch: BitVec::new(),
             node_caches: HashMap::default(),
             text_rows: HashMap::default(),
             text_quads: quads::TextQuads::new(),
@@ -314,16 +323,16 @@ impl PaintState {
         let win_mat = 0;
         let unresolved_str: usize = self.unresolved_anchor_warnings.iter().map(|(a, b)| a.capacity() + b.capacity()).sum();
         let unresolved_tbl = self.unresolved_anchor_warnings.capacity().saturating_mul(size_of::<(String, String)>() + 1);
-        vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen)
+        vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
-            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
+            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs) + vb(&self.layer_scroll_fade_blurs) + vb(&self.backdrop_filters) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
             + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
             + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks) + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
-            + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch)
+            + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch) + vb(&self.piece_spans_scratch)
             + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch) + vb(&self.bare_scratch) + vb(&self.bare_all_scratch)
             + vb(&self.pages_scratch) + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.layer_scratch)
-            + vb(&self.cache_live_scratch) + vb(&self.cache_check_scratch) + vb(&self.cache_paint_scratch) + vb(&self.cache_inside_scratch)
+            + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes() + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views) + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks) + vb(&self.icon_aprons) + vb(&self.pixel_probes)
             + win_mat + self.paint_rank.as_ref().map_or(0, vb)
@@ -332,8 +341,16 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool, tree: &types::TreeState) {
-        paint_keep::rest_paint_state(self, live_nodes, live_inst, idle_rest, tree);
+    pub(in crate::runtime) fn rest(
+        &mut self,
+        live_nodes: usize,
+        live_inst: usize,
+        live_hits: (usize, usize),
+        live_marks: usize,
+        idle_rest: bool,
+        tree: &types::TreeState,
+    ) {
+        paint_keep::rest_paint_state(self, live_nodes, live_inst, live_hits, live_marks, idle_rest, tree);
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
     }
 
@@ -352,13 +369,13 @@ impl PaintState {
         self.element_shaders = Vec::new();
         self.layer_masks = Vec::new();
         self.layer_motion_blurs = Vec::new();
-        self.layer_scroll_fade_blurs = Vec::new();
+        self.layer_scroll_fade_blurs = Vec::new(); self.backdrop_filters = Vec::new();
         self.open_sfb_exempt = Vec::new();
         self.row_dy = Vec::new();
         self.row_h = Vec::new();
         self.row_mask = Vec::new();
         self.drawn_scale = Vec::new();
-        self.seen = Vec::new();
+        self.seen = BitVec::new();
         self.turn_scratch = Vec::new();
         self.unturned_drawn = Vec::new();
         self.self_origin_delta = Vec::new();
@@ -377,6 +394,7 @@ impl PaintState {
         self.dissolve_scratch = Vec::new();
         self.glyph_scratch = Vec::new();
         self.deco_scratch = Vec::new();
+        self.piece_spans_scratch = Vec::new();
         self.pill_icons_scratch = Vec::new();
         self.pill_images_scratch = Vec::new();
         self.bare_scratch = Vec::new();
@@ -385,10 +403,10 @@ impl PaintState {
         self.quad_inst_scratch = Vec::new();
         self.extra_carets_scratch = Vec::new();
         self.layer_scratch = Vec::new();
-        self.cache_live_scratch = Vec::new();
-        self.cache_check_scratch = Vec::new();
+        self.cache_live_scratch = BitVec::new();
+        self.cache_check_scratch = BitVec::new();
         self.cache_paint_scratch = Vec::new();
-        self.cache_inside_scratch = Vec::new();
+        self.cache_inside_scratch = BitVec::new();
         self.icon_anim_clocks = Default::default();
         self.edge_top = Default::default();
         self.static_scales = Default::default();
@@ -581,19 +599,28 @@ impl PaintState {
         self.videos_active
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_videos_active_for_test(&mut self, active: bool) {
+        self.videos_active = active;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_animated_icons_for_test(&mut self, active: bool) {
+        self.animated_icons = active;
+    }
+
     #[inline]
     pub(crate) fn shader_clocks_active(&self) -> bool {
         self.shader_clocks_active
     }
 
     #[inline]
-    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
-        &self.element_shaders
-    }
+    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] { &self.element_shaders }
     #[inline]
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { &self.layer_masks }
     pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { &self.layer_motion_blurs }
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { &self.layer_scroll_fade_blurs }
+    pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] { &self.backdrop_filters }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[inline]
@@ -651,7 +678,7 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn seen(&self) -> &[bool] {
+    pub(in crate::runtime) fn seen(&self) -> &BitVec {
         &self.seen
     }
 

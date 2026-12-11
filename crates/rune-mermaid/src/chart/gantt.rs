@@ -163,10 +163,10 @@ const WEEKDAYS: [&str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursd
 
 /// `crit, active, id, after a b, 3d` and the shorter forms.
 fn task(name: String, section: Option<usize>, meta: &str, format: &str, inclusive: bool) -> Option<Raw> {
-    let mut parts: Vec<&str> = meta.split(',').map(str::trim).collect();
+    let mut iter = meta.split(',').map(str::trim).peekable();
     let mut tags = Tags::default();
-    while let Some(first) = parts.first() {
-        match *first {
+    while let Some(&first) = iter.peek() {
+        match first {
             "done" => tags.done = true,
             "active" => tags.active = true,
             "crit" => tags.crit = true,
@@ -174,12 +174,12 @@ fn task(name: String, section: Option<usize>, meta: &str, format: &str, inclusiv
             "vert" => tags.vert = true,
             _ => break,
         }
-        parts.remove(0);
+        iter.next();
     }
-    let (id, from, to) = match parts.as_slice() {
-        [to] => (None, From::Prev, *to),
-        [from, to] => (None, from_spec(from, format)?, *to),
-        [id, from, to] => (Some((*id).to_owned()).filter(|i| !i.is_empty()), from_spec(from, format)?, *to),
+    let (id, from, to) = match (iter.next(), iter.next(), iter.next(), iter.next()) {
+        (Some(to), None, None, None) => (None, From::Prev, to),
+        (Some(from), Some(to), None, None) => (None, from_spec(from, format)?, to),
+        (Some(id), Some(from), Some(to), None) => ((!id.is_empty()).then(|| id.to_owned()), from_spec(from, format)?, to),
         _ => return None,
     };
     let to = if let Some(ids) = to.strip_prefix("until ") {
@@ -212,9 +212,16 @@ fn resolve(raws: &[Raw], excludes: &Excludes) -> Vec<Task> {
                 continue;
             }
             let linked = |names: &[String], pick: fn(&(f64, f64)) -> f64, best: fn(f64, f64) -> f64| -> Option<f64> {
-                let known: Vec<usize> = names.iter().filter_map(|n| ids.get(n.as_str()).copied()).collect();
-                let got: Vec<f64> = known.iter().filter_map(|&k| times[k].as_ref().map(pick)).collect();
-                (!known.is_empty() && got.len() == known.len()).then(|| got.into_iter().reduce(best)).flatten()
+                let mut acc: Option<f64> = None;
+                for n in names {
+                    let Some(&k) = ids.get(n.as_str()) else { continue };
+                    let v = pick(times[k].as_ref()?);
+                    acc = Some(match acc {
+                        Some(cur) => best(cur, v),
+                        None => v,
+                    });
+                }
+                acc
             };
             let start = match &r.from {
                 From::At(t) => Some(*t),
@@ -273,16 +280,14 @@ pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
     let small = small(paint);
     let bold = bold(small);
     let w = room(paint);
-    let rows: Vec<&Task> = g.tasks.iter().filter(|t| !t.tags.vert).collect();
-    let marks: Vec<&Task> = g.tasks.iter().filter(|t| t.tags.vert).collect();
-    let used: Vec<usize> = {
-        let mut v: Vec<usize> = rows.iter().filter_map(|t| t.section).collect();
-        v.dedup();
-        v
-    };
+    // One pass splits vertical markers from bar rows, keeping each side in source order.
+    let (marks, rows): (Vec<&Task>, Vec<&Task>) = g.tasks.iter().partition(|t| t.tags.vert);
     let side = (w * 0.28).floor();
     let titles: Vec<Measured> = g.sections.iter().map(|s| measure_wrap(s, bold, side - 16.0)).collect();
-    let left = used.iter().map(|&s| titles[s].size[0] + 16.0).fold(0.0, f32::max).min(side);
+    let left = rows.iter().filter_map(|t| t.section)
+        .map(|s| titles[s].size[0] + 16.0)
+        .fold(0.0, f32::max)
+        .min(side);
     let (x0, x1) = (left + 4.0, w - 4.0);
     let lo = g.tasks.iter().map(|t| t.start).fold(f64::MAX, f64::min);
     let mut hi = g.tasks.iter().map(|t| t.end).fold(f64::MIN, f64::max);

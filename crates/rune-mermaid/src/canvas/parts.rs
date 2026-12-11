@@ -4,6 +4,7 @@
 //! diagram draws the same pieces at once.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use rune::{Shape, Transition, canvas};
 
@@ -69,15 +70,32 @@ impl Names {
     /// Nodes and frames named as given, edges by their ends' names (`A>B`, then `A>B~1` for a
     /// second edge between the same two).
     pub(crate) fn new(nodes: Vec<String>, edges: &[Edge], frames: Vec<String>) -> Names {
-        let id = |i: usize| nodes.get(i).cloned().unwrap_or_else(|| format!("#{i}"));
-        let mut seen: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut seen: HashMap<(usize, usize), usize> = HashMap::with_capacity(edges.len());
         let edges = edges
             .iter()
             .map(|e| {
                 let n = seen.entry((e.from, e.to)).or_insert(0);
                 *n += 1;
-                let name = format!("{}>{}", id(e.from), id(e.to));
-                if *n == 1 { name } else { format!("{name}~{}", *n - 1) }
+                // Known ends copy their names; an unknown end writes `#<index>` (rarely more than 8).
+                let end_len = |i: usize| nodes.get(i).map_or(8, String::len);
+                let mut name = String::with_capacity(end_len(e.from) + 1 + end_len(e.to) + if *n > 1 { 4 } else { 0 });
+                match nodes.get(e.from) {
+                    Some(s) => name.push_str(s),
+                    None => {
+                        write!(name, "#{}", e.from).ok();
+                    }
+                }
+                name.push('>');
+                match nodes.get(e.to) {
+                    Some(s) => name.push_str(s),
+                    None => {
+                        write!(name, "#{}", e.to).ok();
+                    }
+                }
+                if *n > 1 {
+                    write!(name, "~{}", *n - 1).ok();
+                }
+                name
             })
             .collect();
         Names { nodes, edges, frames }
@@ -91,10 +109,25 @@ impl Names {
                     Kind::Edge => &self.edges,
                     Kind::Frame => &self.frames,
                 };
-                let name = list.get(*i).cloned().unwrap_or_else(|| format!("#{i}"));
-                (format!("{}{name}", k.prefix()), *k)
+                let prefix = k.prefix();
+                let found = list.get(*i);
+                let mut key = String::with_capacity(prefix.len() + found.map_or(8, String::len));
+                key.push_str(prefix);
+                match found {
+                    Some(name) => key.push_str(name),
+                    None => {
+                        write!(key, "#{i}").ok();
+                    }
+                }
+                (key, *k)
             }
-            Part::Key(k, s) => (format!("{}{s}", k.prefix()), *k),
+            Part::Key(k, s) => {
+                let prefix = k.prefix();
+                let mut key = String::with_capacity(prefix.len() + s.len());
+                key.push_str(prefix);
+                key.push_str(s);
+                (key, *k)
+            }
         }
     }
 }
@@ -110,11 +143,14 @@ impl Canvas {
 
     /// What `part` is keyed by, in its pieces and its hover groups alike.
     pub(crate) fn part_key(&self, part: &Part) -> (String, Kind) {
-        let (key, kind) = self.names.key(part);
+        let (mut key, kind) = self.names.key(part);
         // Turned on its side, every edge takes a new route: a diagram streaming in glides its
         // nodes to their new places and draws its edges on afresh, rather than bending the old
         // lines into the new ones.
-        (if self.turned && kind == Kind::Edge { format!("{key}|v") } else { key }, kind)
+        if self.turned && kind == Kind::Edge {
+            key.push_str("|v");
+        }
+        (key, kind)
     }
 
     /// The part drawn now: the one the last [`Canvas::part`] named.
@@ -124,7 +160,7 @@ impl Canvas {
 
     /// The runs of drawing, in order: each run's part, its ops and its labels.
     pub(crate) fn runs(&self) -> Vec<(Option<&Part>, std::ops::Range<usize>, std::ops::Range<usize>)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.marks.len() + 1);
         let mut at = (0, 0, None);
         for (o, l, p) in self.marks.iter().map(|(o, l, p)| (*o, *l, p.as_ref())).chain([(self.ops.len(), self.labels.len(), None)]) {
             if o > at.0 || l > at.1 {
@@ -160,13 +196,14 @@ pub(crate) fn pieces(
     map: impl Fn([f32; 2]) -> [f32; 2],
     analytic: Option<rune::shape::PathBudget>,
 ) -> (Vec<Piece>, Vec<LabelKey>) {
-    let mut pieces = Vec::new();
+    let runs = c.runs();
+    let mut pieces = Vec::with_capacity(runs.len());
     let mut label_keys = vec![(String::new(), None); c.labels.len()];
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(runs.len());
     let mut rest_labels = 0;
     let mut rest_runs = 0;
-    for (part, ops, labels) in c.runs() {
-        let (key, kind) = match part {
+    for (part, ops, labels) in runs {
+        let (mut run_key, kind) = match part {
             Some(p) => {
                 let (key, kind) = c.part_key(p);
                 (key, Some(kind))
@@ -176,9 +213,17 @@ pub(crate) fn pieces(
                 (if rest_runs == 1 { "shape".to_owned() } else { format!("shape{rest_runs}") }, None)
             }
         };
-        let n = seen.entry(key.clone()).or_insert(0);
-        let run_key = if *n == 0 { key } else { format!("{key}~{n}") };
-        *n += 1;
+        let n = if let Some(n) = seen.get_mut(&run_key) {
+            let prev = *n;
+            *n += 1;
+            prev
+        } else {
+            seen.insert(run_key.clone(), 1);
+            0
+        };
+        if n > 0 {
+            write!(run_key, "~{n}").ok();
+        }
         for (j, i) in labels.enumerate() {
             label_keys[i] = match kind {
                 Some(k) => (format!("{run_key}.t{j}"), Some(k)),

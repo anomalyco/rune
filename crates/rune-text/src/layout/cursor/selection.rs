@@ -59,6 +59,8 @@ pub fn range_boxes(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -
     if a >= b || n == 0 { return Vec::new(); }
     let (range, plain, justified) = (a..b, layout.inline_boxes().next().is_none(), layout.alignment() == Some(Alignment::Justify));
     let (mut pill_lookup, mut inline_lookup, mut rects) = (None, None, Vec::new());
+    // One interval scratch for every line, merged in place, instead of two fresh `Vec`s per line.
+    let mut intervals: Vec<(f64, f64, f64, f64)> = Vec::new();
 
     // Binary-search the first line with `line.text_range().end > a` (probing past `usize::MAX..0` inline-only lines).
     let (mut lo, mut hi) = (0usize, n);
@@ -100,7 +102,7 @@ pub fn range_boxes(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -
         } else { (0.0, false) };
         let start = (m.inline_min_coord + m.offset) as f64;
         let end = if justified && plain { start + line.runs().map(|r| r.advance() as f64).sum::<f64>() } else { start + m.advance as f64 };
-        let mut intervals: Vec<(f64, f64, f64, f64)> = Vec::new();
+        intervals.clear();
         if plain && a <= lr.start && lr.end <= b {
             intervals.push((start, end, line_min, line_max));
         } else {
@@ -142,19 +144,20 @@ pub fn range_boxes(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -
         if newline_ws > 0.0 {
             intervals.push(if newline_rtl { (start - newline_ws, start, line_min, line_max) } else { (end, end + newline_ws, line_min, line_max) });
         }
-        intervals.sort_by(|p, q| p.0.total_cmp(&q.0));
-        let mut merged: Vec<(f64, f64, f64, f64)> = Vec::new();
-        for (x0, x1, y0, y1) in intervals {
-            match merged.last_mut() {
-                Some(last) if x0 <= last.1 + 0.5 => {
-                    last.1 = last.1.max(x1);
-                    last.2 = last.2.min(y0);
-                    last.3 = last.3.max(y1);
-                }
-                _ => merged.push((x0, x1, y0, y1)),
+        // Unstable is exact here: intervals with bit-equal `x0` merge into one by commutative
+        // max/min whichever comes first, so their relative order never changes the boxes.
+        intervals.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+        // Merge in place: `dedup_by` hands each interval with the last one kept, which absorbs it.
+        intervals.dedup_by(|&mut (x0, x1, y0, y1), last| {
+            let touches = x0 <= last.1 + 0.5;
+            if touches {
+                last.1 = last.1.max(x1);
+                last.2 = last.2.min(y0);
+                last.3 = last.3.max(y1);
             }
-        }
-        for (x0, x1, y0, y1) in merged {
+            touches
+        });
+        for &(x0, x1, y0, y1) in &intervals {
             if x1 > x0 { rects.push((parley::BoundingBox::new(x0, y0, x1, y1), line_ix)); }
         }
     }

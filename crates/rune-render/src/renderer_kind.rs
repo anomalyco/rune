@@ -9,7 +9,7 @@
 /// `El::blur`.
 ///
 /// ```
-/// use rune::RendererKind;
+/// use rune_render::RendererKind;
 ///
 /// assert!(RendererKind::default().is_gpu());
 /// assert!(!RendererKind::default().is_cpu());

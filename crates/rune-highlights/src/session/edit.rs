@@ -5,79 +5,21 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::Wasm;
-
+use super::compact::{has_effective_edits, rehydrate_compact_settled};
 use super::query::live_line_str;
-use super::types::{EditRange, line_ending_from_flags};
+use super::types::line_ending_from_flags;
 use super::{
     CompactFloor, EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange,
-    LineEnding, SessionEdit, init_engine, mem_slice, mem_slice_mut, read_pending, should_compact,
+    LineEnding, PendingCursor, SessionEdit, init_engine, mem_slice_mut, read_pending,
+    should_compact,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PlainLine {
-    pub(super) start: usize,
-    pub(super) end: usize,
-    pub(super) ending: LineEnding,
-}
+mod live;
+mod plain;
 
-pub(super) struct PlainDoc {
-    pub(super) text: String,
-    pub(super) lines: Vec<PlainLine>,
-}
-
-impl PlainDoc {
-    pub(super) fn new(src: &str) -> Self {
-        let text = src.to_owned();
-        let lines = split_plain_lines(&text);
-        Self { text, lines }
-    }
-
-    pub(super) fn line_str(&self, line: usize) -> Option<&str> {
-        let l = self.lines.get(line)?;
-        Some(&self.text[l.start..l.end])
-    }
-
-    pub(super) fn memory_bytes(&self) -> usize {
-        self.text.capacity() + self.lines.capacity() * size_of::<PlainLine>()
-    }
-
-    fn line_of_byte(&self, byte: usize) -> usize {
-        let clamped = byte.min(self.text.len());
-        let idx = self.lines.partition_point(|l| l.start <= clamped);
-        idx.saturating_sub(1)
-    }
-}
-
-fn split_plain_lines(src: &str) -> Vec<PlainLine> {
-    let bytes = src.as_bytes();
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => {
-                lines.push(PlainLine { start, end: i, ending: LineEnding::Lf });
-                i += 1;
-                start = i;
-            }
-            b'\r' => {
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    lines.push(PlainLine { start, end: i, ending: LineEnding::Crlf });
-                    i += 2;
-                } else {
-                    lines.push(PlainLine { start, end: i, ending: LineEnding::Cr });
-                    i += 1;
-                }
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    lines.push(PlainLine { start, end: bytes.len(), ending: LineEnding::None });
-    lines
-}
-
+use live::{read_changes, removed_bytes_live, resolve_and_merge_live};
+use plain::apply_edits_plain;
+pub(super) use plain::PlainDoc;
 
 impl HighlightSession {
     /// Applies one incremental edit. Does not run tokenization; call [`step`](Self::step) or
@@ -91,33 +33,30 @@ impl HighlightSession {
     ///
     /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
     pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
+        if let Engine::Compact(doc) = &self.engine {
+            if !has_effective_edits(doc, edits)? {
+                return Ok(unchanged_report(self.revision, doc.line_count(), None));
+            }
+            let live = rehydrate_compact_settled(self.lang, doc);
+            if matches!(live, Engine::Faulted) {
+                self.engine = Engine::Faulted;
+                self.revision = self.revision.saturating_add(1);
+                return Err(EditError::Faulted);
+            }
+            self.engine = live;
+        }
         match &mut self.engine {
             Engine::Evicted => Err(EditError::Evicted),
             Engine::Faulted => Err(EditError::Faulted),
+            Engine::Compact(_) => unreachable!("compact engine re-hydrated above"),
             Engine::Plain(doc) => {
                 let prev_lc = doc.lines.len();
                 if edits.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: false,
-                        next_pending_line: None,
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, None));
                 }
                 let changes = apply_edits_plain(doc, edits)?;
                 if changes.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: doc.lines.len(),
-                        pending: false,
-                        next_pending_line: None,
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, doc.lines.len(), None));
                 }
                 self.revision = self.revision.saturating_add(1);
                 Ok(EditReport {
@@ -133,27 +72,11 @@ impl HighlightSession {
             Engine::Live { wasm, line_count, byte_len, pending, compact_floor } => {
                 let prev_lc = *line_count;
                 if edits.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: pending.is_some(),
-                        next_pending_line: pending.map(|c| c.next_line),
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, *pending));
                 }
                 let merged = resolve_and_merge_live(wasm, prev_lc, edits)?;
                 if merged.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: pending.is_some(),
-                        next_pending_line: pending.map(|c| c.next_line),
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, *pending));
                 }
                 let mut removed_total = 0usize;
                 let mut inserted_total = 0usize;
@@ -342,7 +265,6 @@ impl HighlightSession {
         self.apply_edit(SessionEdit::from_line_bytes(start_pos, end_pos, &adjusted))
     }
 
-
     fn locate_byte_pair(
         &mut self,
         start: usize,
@@ -400,9 +322,37 @@ impl HighlightSession {
                     end_loc.ok_or(EditError::ByteOutOfBounds { offset: end, len: total })?,
                 ))
             }
+            Engine::Compact(doc) => {
+                let total = doc.byte_len();
+                let locate = |offset: usize| -> Result<ByteLoc, EditError> {
+                    let idx = doc.line_of_byte(offset);
+                    let line_start = doc.line_byte_offset(idx).unwrap_or(0);
+                    let s = doc.line_str(idx).unwrap_or("");
+                    let ending = doc.line_ending(idx).unwrap_or(LineEnding::None);
+                    check_byte_in_line(idx, line_start, s, ending, offset)?
+                        .ok_or(EditError::ByteOutOfBounds { offset, len: total })
+                };
+                Ok((locate(start)?, locate(end)?))
+            }
             Engine::Evicted => Err(EditError::Evicted),
             Engine::Faulted => Err(EditError::Faulted),
         }
+    }
+}
+
+fn unchanged_report(
+    revision: u64,
+    line_count: usize,
+    pending: Option<PendingCursor>,
+) -> EditReport {
+    EditReport {
+        revision,
+        changed: false,
+        previous_line_count: line_count,
+        line_count,
+        pending: pending.is_some(),
+        next_pending_line: pending.map(|c| c.next_line),
+        line_changes: Vec::new(),
     }
 }
 
@@ -432,31 +382,6 @@ fn check_byte_in_line(
     }
     Ok(None)
 }
-
-
-fn read_changes(wasm: &mut Wasm) -> Vec<LineChange> {
-    let base = wasm.live_changes_ptr() as u32 as usize;
-    let Some(header) = mem_slice(&wasm.mem, base, 4) else {
-        return Vec::new();
-    };
-    let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    let Some(body_len) = count.checked_mul(16) else {
-        return Vec::new();
-    };
-    let Some(body_start) = base.checked_add(4) else {
-        return Vec::new();
-    };
-    let Some(body) = mem_slice(&wasm.mem, body_start, body_len) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(count);
-    for c in body.as_chunks::<16>().0 {
-        let w = |o: usize| u32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]) as usize;
-        out.push(LineChange { old_lines: w(0)..w(4), new_lines: w(8)..w(12) });
-    }
-    out
-}
-
 
 pub(super) fn checked_byte_to_utf16(
     line: usize,
@@ -514,17 +439,17 @@ pub(super) fn checked_utf16_to_byte(
     }
 }
 
-struct ResolvedEdit<'a> {
-    sl: usize,
-    sc_u16: usize,
-    sc_byte: usize,
-    el: usize,
-    ec_u16: usize,
-    ec_byte: usize,
-    new_text: Cow<'a, str>,
+pub(super) struct ResolvedEdit<'a> {
+    pub(super) sl: usize,
+    pub(super) sc_u16: usize,
+    pub(super) sc_byte: usize,
+    pub(super) el: usize,
+    pub(super) ec_u16: usize,
+    pub(super) ec_byte: usize,
+    pub(super) new_text: Cow<'a, str>,
 }
 
-fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditError> {
+pub(super) fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditError> {
     // Valid batches have strictly disjoint ranges; any equal keys fail the overlap check below.
     items.sort_unstable_by_key(|e| (e.sl, e.sc_u16, e.el, e.ec_u16));
     for pair in items.windows(2) {
@@ -545,235 +470,15 @@ fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditErr
     Ok(())
 }
 
-fn resolve_and_merge_live<'a>(
-    wasm: &mut Wasm,
-    line_count: usize,
-    edits: &[SessionEdit<'a>],
-) -> Result<Vec<ResolvedEdit<'a>>, EditError> {
-    let mut items = Vec::with_capacity(edits.len());
-    for edit in edits {
-        let (sl, sc_u16, sc_byte, el, ec_u16, ec_byte) = match edit.range {
-            EditRange::LineBytes { start, end } => {
-                if start.line >= line_count {
-                    return Err(EditError::LineOutOfBounds { line: start.line, line_count });
-                }
-                if end.line >= line_count {
-                    return Err(EditError::LineOutOfBounds { line: end.line, line_count });
-                }
-                let s_u16_len = wasm.live_line_len(start.line as i32) as u32 as usize;
-                let s_text = live_line_str(wasm, start.line).ok_or(EditError::Faulted)?;
-                let sc_u16 = checked_byte_to_utf16(start.line, s_text, Some(s_u16_len), start.byte)?;
-                let e_u16_len = wasm.live_line_len(end.line as i32) as u32 as usize;
-                let e_text = live_line_str(wasm, end.line).ok_or(EditError::Faulted)?;
-                let ec_u16 = checked_byte_to_utf16(end.line, e_text, Some(e_u16_len), end.byte)?;
-                if (start.line, start.byte) > (end.line, end.byte) {
-                    return Err(EditError::InvertedRange);
-                }
-                (start.line, sc_u16, start.byte, end.line, ec_u16, end.byte)
-            }
-            EditRange::Utf16 { start, end } => {
-                if start.line >= line_count {
-                    return Err(EditError::LineOutOfBounds { line: start.line, line_count });
-                }
-                if end.line >= line_count {
-                    return Err(EditError::LineOutOfBounds { line: end.line, line_count });
-                }
-                let s_u16_len = wasm.live_line_len(start.line as i32) as u32 as usize;
-                let s_text = live_line_str(wasm, start.line).ok_or(EditError::Faulted)?;
-                let sc_byte = checked_utf16_to_byte(start.line, s_text, Some(s_u16_len), start.unit)?;
-                let e_u16_len = wasm.live_line_len(end.line as i32) as u32 as usize;
-                let e_text = live_line_str(wasm, end.line).ok_or(EditError::Faulted)?;
-                let ec_byte = checked_utf16_to_byte(end.line, e_text, Some(e_u16_len), end.unit)?;
-                if (start.line, start.unit) > (end.line, end.unit) {
-                    return Err(EditError::InvertedRange);
-                }
-                (start.line, start.unit, sc_byte, end.line, end.unit, ec_byte)
-            }
-        };
-        items.push(ResolvedEdit {
-            sl,
-            sc_u16,
-            sc_byte,
-            el,
-            ec_u16,
-            ec_byte,
-            new_text: Cow::Borrowed(edit.new_text),
-        });
+/// Appends `gap` then `tail` to a merged edit's text. A still-borrowed text becomes one exact-size
+/// `concat` (a single allocation) rather than `to_mut`'s copy followed by regrowth.
+fn append_merged(text: &mut Cow<'_, str>, gap: &str, tail: &str) {
+    if let Cow::Borrowed(head) = *text {
+        *text = Cow::Owned([head, gap, tail].concat());
+        return;
     }
-    sort_and_check_overlaps(&mut items)?;
-
-    let mut merged: Vec<ResolvedEdit<'a>> = Vec::with_capacity(items.len());
-    for e in items {
-        if is_noop_live(wasm, &e) {
-            continue;
-        }
-        // The native `liveApplyEdits` batch contract requires at most one entry ending/starting
-        // on the same line, matching `@pierre/highlights`'s host batch preparation.
-        if let Some(prev) = merged.last_mut()
-            && prev.el == e.sl
-        {
-            let gap = live_line_str(wasm, e.sl)
-                .and_then(|s| s.get(prev.ec_byte..e.sc_byte))
-                .unwrap_or("");
-            let text = prev.new_text.to_mut();
-            text.push_str(gap);
-            text.push_str(&e.new_text);
-            prev.el = e.el;
-            prev.ec_u16 = e.ec_u16;
-            prev.ec_byte = e.ec_byte;
-        } else {
-            merged.push(e);
-        }
-    }
-    Ok(merged)
-}
-
-fn removed_bytes_live(wasm: &mut Wasm, e: &ResolvedEdit<'_>) -> usize {
-    if e.sl == e.el {
-        return e.ec_byte - e.sc_byte;
-    }
-    let first_len = wasm.live_line_byte_len(e.sl as i32) as u32 as usize;
-    let first_term = line_ending_from_flags(wasm.live_line_flags(e.sl as i32)).len_bytes();
-    let mut total = (first_len - e.sc_byte) + first_term;
-    for l in (e.sl + 1)..e.el {
-        let li = l as i32;
-        total += wasm.live_line_byte_len(li) as u32 as usize;
-        total += line_ending_from_flags(wasm.live_line_flags(li)).len_bytes();
-    }
-    total + e.ec_byte
-}
-
-fn is_noop_live(wasm: &mut Wasm, e: &ResolvedEdit<'_>) -> bool {
-    let range_bytes = removed_bytes_live(wasm, e);
-    if range_bytes != e.new_text.len() {
-        return false;
-    }
-    if range_bytes == 0 {
-        return true;
-    }
-    let target = e.new_text.as_bytes();
-    let mut offset = 0usize;
-    for line in e.sl..=e.el {
-        let Some(text) = live_line_str(wasm, line) else {
-            return false;
-        };
-        let a = if line == e.sl { e.sc_byte } else { 0 };
-        let b = if line == e.el { e.ec_byte } else { text.len() };
-        let Some(slice) = text.get(a..b) else {
-            return false;
-        };
-        if !target.get(offset..).is_some_and(|t| t.starts_with(slice.as_bytes())) {
-            return false;
-        }
-        offset += slice.len();
-        if line < e.el {
-            let term = line_ending_from_flags(wasm.live_line_flags(line as i32)).as_str();
-            if !target.get(offset..).is_some_and(|t| t.starts_with(term.as_bytes())) {
-                return false;
-            }
-            offset += term.len();
-        }
-    }
-    offset == target.len()
-}
-
-fn apply_edits_plain(
-    doc: &mut PlainDoc,
-    edits: &[SessionEdit<'_>],
-) -> Result<Vec<LineChange>, EditError> {
-    let line_count = doc.lines.len();
-    let mut items = Vec::with_capacity(edits.len());
-    for edit in edits {
-        let (sl, sc_u16, sc_byte, el, ec_u16, ec_byte) = match edit.range {
-            EditRange::LineBytes { start, end } => {
-                let s_text = doc
-                    .line_str(start.line)
-                    .ok_or(EditError::LineOutOfBounds { line: start.line, line_count })?;
-                let sc_u16 = checked_byte_to_utf16(start.line, s_text, None, start.byte)?;
-                let e_text = doc
-                    .line_str(end.line)
-                    .ok_or(EditError::LineOutOfBounds { line: end.line, line_count })?;
-                let ec_u16 = checked_byte_to_utf16(end.line, e_text, None, end.byte)?;
-                if (start.line, start.byte) > (end.line, end.byte) {
-                    return Err(EditError::InvertedRange);
-                }
-                (start.line, sc_u16, start.byte, end.line, ec_u16, end.byte)
-            }
-            EditRange::Utf16 { start, end } => {
-                let s_text = doc
-                    .line_str(start.line)
-                    .ok_or(EditError::LineOutOfBounds { line: start.line, line_count })?;
-                let sc_byte = checked_utf16_to_byte(start.line, s_text, None, start.unit)?;
-                let e_text = doc
-                    .line_str(end.line)
-                    .ok_or(EditError::LineOutOfBounds { line: end.line, line_count })?;
-                let ec_byte = checked_utf16_to_byte(end.line, e_text, None, end.unit)?;
-                if (start.line, start.unit) > (end.line, end.unit) {
-                    return Err(EditError::InvertedRange);
-                }
-                (start.line, start.unit, sc_byte, end.line, end.unit, ec_byte)
-            }
-        };
-        items.push(ResolvedEdit {
-            sl,
-            sc_u16,
-            sc_byte,
-            el,
-            ec_u16,
-            ec_byte,
-            new_text: Cow::Borrowed(edit.new_text),
-        });
-    }
-    sort_and_check_overlaps(&mut items)?;
-
-    let mut merged: Vec<ResolvedEdit<'_>> = Vec::with_capacity(items.len());
-    for e in items {
-        let a = doc.lines[e.sl].start + e.sc_byte;
-        let b = doc.lines[e.el].start + e.ec_byte;
-        if doc.text[a..b] == *e.new_text {
-            continue;
-        }
-        if let Some(prev) = merged.last_mut()
-            && prev.el == e.sl
-        {
-            let gap_start = doc.lines[e.sl].start + prev.ec_byte;
-            let gap_end = doc.lines[e.sl].start + e.sc_byte;
-            let text = prev.new_text.to_mut();
-            text.push_str(&doc.text[gap_start..gap_end]);
-            text.push_str(&e.new_text);
-            prev.el = e.el;
-            prev.ec_u16 = e.ec_u16;
-            prev.ec_byte = e.ec_byte;
-        } else {
-            merged.push(e);
-        }
-    }
-    if merged.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut next_text = String::with_capacity(doc.text.len());
-    let mut spans = Vec::with_capacity(merged.len());
-    let mut cur = 0usize;
-    for e in &merged {
-        let a = doc.lines[e.sl].start + e.sc_byte;
-        let b = doc.lines[e.el].start + e.ec_byte;
-        next_text.push_str(&doc.text[cur..a]);
-        let new_start_byte = next_text.len();
-        next_text.push_str(&e.new_text);
-        let new_end_byte = next_text.len();
-        spans.push((e.sl..e.el + 1, new_start_byte, new_end_byte));
-        cur = b;
-    }
-    next_text.push_str(&doc.text[cur..]);
-    doc.text = next_text;
-    doc.lines = split_plain_lines(&doc.text);
-
-    let mut changes = Vec::with_capacity(spans.len());
-    for (old_lines, new_start_byte, new_end_byte) in spans {
-        let ns = doc.line_of_byte(new_start_byte);
-        let ne = (doc.line_of_byte(new_end_byte) + 1).min(doc.lines.len());
-        changes.push(LineChange { old_lines, new_lines: ns..ne });
-    }
-    Ok(changes)
+    let s = text.to_mut();
+    s.reserve(gap.len() + tail.len());
+    s.push_str(gap);
+    s.push_str(tail);
 }

@@ -6,12 +6,14 @@
 //! stream against `expectedRevisions` (`EXIT_NO_ACTUAL_REVISIONS = 5`) unless `--validate-only` is
 //! explicitly requested.
 
+use std::fmt;
 use std::io::{self, BufWriter, Write};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
 use crate::CliError;
-use crate::args::ReplayArgs;
+use crate::args::{ReplayArgs, error_fmt};
 use crate::capture::{MAX_DECODE_BYTES, SemanticDiff, first_semantic_diff, read_file_bounded};
 
 /// Exit code returned when a replay plan omits one or more required external effects.
@@ -75,17 +77,13 @@ pub fn evaluate_plan(
         "effects.clock_dt_s must be an array of finite non-negative seconds".to_owned()
     })?;
     if clock.len() != steps.len() {
-        return Err(format!(
-            "effects.clock_dt_s length ({}) must equal steps length ({})",
-            clock.len(),
-            steps.len()
-        ));
+        return Err(len_err("effects.clock_dt_s", clock.len(), "must equal", "steps", steps.len()));
     }
     for (idx, v) in clock.iter().enumerate() {
         if !v.as_f64().is_some_and(|d| d.is_finite() && d >= 0.0) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "effects.clock_dt_s[{idx}] must be finite and non-negative"
-            ));
+            )));
         }
     }
 
@@ -111,11 +109,7 @@ pub fn evaluate_plan(
         "replay plan requires an \"expectedRevisions\" array to compare against".to_owned()
     })?;
     if expected.len() != steps.len() {
-        return Err(format!(
-            "expectedRevisions length ({}) must equal steps length ({})",
-            expected.len(),
-            steps.len()
-        ));
+        return Err(len_err("expectedRevisions", expected.len(), "must equal", "steps", steps.len()));
     }
     for (idx, (exp_item, act_item)) in expected.iter().zip(actual.iter()).enumerate() {
         if let Some(diff) = first_semantic_diff(exp_item, act_item) {
@@ -126,10 +120,12 @@ pub fn evaluate_plan(
         }
     }
     if expected.len() != actual.len() {
-        return Err(format!(
-            "expectedRevisions length ({}) differs from actualRevisions length ({})",
+        return Err(len_err(
+            "expectedRevisions",
             expected.len(),
-            actual.len()
+            "differs from",
+            "actualRevisions",
+            actual.len(),
         ));
     }
     Ok(PlanCheckOutcome::Matched {
@@ -137,9 +133,18 @@ pub fn evaluate_plan(
     })
 }
 
-fn parse_actual_revisions_file(raw: &[u8], label: &str) -> Result<Vec<Value>, CliError> {
+/// `<lhs> length (<a>) <rel> <rhs> length (<b>)`, built off the plan-check success path.
+#[cold]
+#[inline(never)]
+fn len_err(lhs: &str, a: usize, rel: &str, rhs: &str, b: usize) -> String {
+    format!("{lhs} length ({a}) {rel} {rhs} length ({b})")
+}
+
+/// `label` is only formatted on the error paths, so the success path never renders the path.
+fn parse_actual_revisions_file(raw: &[u8], label: &Path) -> Result<Vec<Value>, CliError> {
+    let label = label.display();
     let val: Value = serde_json::from_slice(raw)
-        .map_err(|e| CliError::new(format!("{label}: invalid JSON: {e}")))?;
+        .map_err(|e| error_fmt(format_args!("{label}: invalid JSON: {e}")))?;
     match val {
         Value::Array(arr) => Ok(arr),
         Value::Object(mut obj) => match obj
@@ -147,11 +152,11 @@ fn parse_actual_revisions_file(raw: &[u8], label: &str) -> Result<Vec<Value>, Cl
             .or_else(|| obj.remove("actualRevisions"))
         {
             Some(Value::Array(arr)) => Ok(arr),
-            _ => Err(CliError::new(format!(
+            _ => Err(error_fmt(format_args!(
                 "{label}: expected a JSON array or an object with a \"revisions\" array"
             ))),
         },
-        _ => Err(CliError::new(format!(
+        _ => Err(error_fmt(format_args!(
             "{label}: expected a JSON array of semantic snapshots"
         ))),
     }
@@ -160,26 +165,29 @@ fn parse_actual_revisions_file(raw: &[u8], label: &str) -> Result<Vec<Value>, Cl
 fn write_json_pretty_stdout(value: &Value) -> Result<(), CliError> {
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, value).map_err(|e| CliError::new(e.to_string()))?;
+    serde_json::to_writer_pretty(&mut writer, value).map_err(|e| stdout_err(&e))?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
-        .map_err(|e| CliError::new(e.to_string()))
+        .map_err(|e| stdout_err(&e))
+}
+
+#[cold]
+#[inline(never)]
+fn stdout_err(e: &dyn fmt::Display) -> CliError {
+    CliError::new(e.to_string())
 }
 
 /// Runs `rune replay`.
 pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
     let raw = read_file_bounded(&opts.plan, MAX_DECODE_BYTES)?;
     let plan: Value = serde_json::from_slice(&raw)
-        .map_err(|e| CliError::new(format!("{}: invalid JSON: {e}", opts.plan.display())))?;
+        .map_err(|e| error_fmt(format_args!("{}: invalid JSON: {e}", opts.plan.display())))?;
 
     let actual_buf = match &opts.actual_revisions {
         Some(path) => {
             let bytes = read_file_bounded(path, MAX_DECODE_BYTES)?;
-            Some(parse_actual_revisions_file(
-                &bytes,
-                &path.display().to_string(),
-            )?)
+            Some(parse_actual_revisions_file(&bytes, path)?)
         }
         None => None,
     };
@@ -268,4 +276,11 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

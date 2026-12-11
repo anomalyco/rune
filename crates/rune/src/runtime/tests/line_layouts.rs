@@ -34,7 +34,7 @@ fn mono() -> TextStyle {
 
 #[test]
 fn el_line_layouts_normalizes_trims_and_preserves_struct_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let plain = text("hello");

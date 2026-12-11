@@ -154,20 +154,24 @@ impl Detector {
     }
 
     pub fn admit(&mut self, now: u64, f: &Finding) -> bool {
+        // At most one entry per (rule, window, source): every push below first removes its own.
         let old = self
             .sent
             .iter()
-            .find(|s| s.rule == f.rule && s.window == f.window && s.source == f.source);
+            .position(|s| s.rule == f.rule && s.window == f.window && s.source == f.source);
         if self.last_sent.is_some_and(|t| now.saturating_sub(t) < 2000)
-            || old.is_some_and(|s| {
+            || old.is_some_and(|i| {
+                let s = &self.sent[i];
                 now.saturating_sub(s.at) < 60_000 || f.severity < s.severity * 1.25
             })
         {
             self.suppressed += 1;
             return false;
         }
-        self.sent
-            .retain(|s| !(s.rule == f.rule && s.window == f.window && s.source == f.source));
+        // Removes the one match found above in place, rather than a second full `retain` scan.
+        if let Some(i) = old {
+            self.sent.remove(i);
+        }
         if self.sent.len() == 64 {
             self.sent.pop_front();
         }

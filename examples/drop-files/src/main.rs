@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use rune::tok::{self, radius, space, type_};
@@ -49,13 +50,19 @@ struct State {
     dialog_note: Option<String>,
 }
 
-fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+fn display_name(path: &Path) -> Cow<'_, str> {
+    path.file_name().unwrap_or_else(|| path.as_os_str()).to_string_lossy()
 }
 
 fn names(files: &[PathBuf]) -> String {
-    files.iter().map(|f| display_name(f)).collect::<Vec<_>>().join(", ")
+    let mut out = String::new();
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&display_name(f));
+    }
+    out
 }
 
 fn dropped(s: &mut State, target: &'static str, files: &[PathBuf]) {
@@ -124,7 +131,7 @@ fn file_row(index: usize, path: &Path) -> El {
     let name = display_name(path);
     row().key(format!("file-{index}")).w(594.0).items_center().gap(space::S2)
         .px(space::S2).py(space::S1).radius(radius::MD).fill(t.card).border(1.0, t.card_border)
-        .child(text(&name).font(type_::LABEL).color(t.text).grow(1.0))
+        .child(text(name.as_ref()).font(type_::LABEL).color(t.text).grow(1.0))
         .child(action_button(format!("open-{index}"), "Open", format!("Open {name}"), path.to_path_buf(), PathAction::Open))
         .child(action_button(format!("reveal-{index}"), "Reveal", format!("Reveal {name}"), path.to_path_buf(), PathAction::Reveal))
 }
@@ -161,7 +168,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_drop_hover_within(|s: &mut State, over, tx| {
             s.strip_over = over;
             if over {
-                s.dragging = tx.drag_paths().map(<[PathBuf]>::to_vec).unwrap_or_default();
+                // Refills the preview in place, reusing its buffers across hover events.
+                match tx.drag_paths() {
+                    Some(paths) => paths.clone_into(&mut s.dragging),
+                    None => s.dragging.clear(),
+                }
             } else {
                 s.dragging.clear();
                 s.strip_point = None;
@@ -170,7 +181,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_drop_move_within(|s: &mut State, p, tx| {
             s.strip_point = Some((p.x, p.y));
             if let Some(paths) = tx.drag_paths() {
-                s.dragging = paths.to_vec();
+                paths.clone_into(&mut s.dragging);
             }
         })
         .child(zone(s, accent, "pictures", "Pictures", "PNG, JPEG, GIF or HEIC", false)

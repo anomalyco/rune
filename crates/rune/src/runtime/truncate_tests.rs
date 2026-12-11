@@ -43,7 +43,7 @@ fn drawn(rt: &Runtime<S>) -> (String, Option<Elision>) {
     let content = &n.text().unwrap().content;
     match n.elided {
         Some(e) => ([&content[..e.head], "…", &content[e.tail..]].concat(), Some(e)),
-        None => (content.clone(), None),
+        None => (content.to_string(), None),
     }
 }
 
@@ -300,7 +300,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
     single.frame(0.0);
     let n = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
     assert!(n.elided.is_none(), "single grapheme is clipped rather than replaced by an ellipsis");
-    assert!(n.text_cut(scale), "clipped single grapheme still counts as truncated for tooltips");
+    assert!(n.text_cut(&single.tree.tables, scale), "clipped single grapheme still counts as truncated for tooltips");
     let (x0, x1) = (n.target[0] * scale, n.target[2] * scale);
     let glyphs: Vec<_> = single.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
     assert!(!glyphs.is_empty());
@@ -313,7 +313,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
 fn shrink_preserves_explicit_min_w_in_either_order_and_leaves_min_h_alone() {
     use crate::{el, row};
 
-    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 64, "CompactStyle keeps its 64-byte size");
+    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle keeps its 48-byte size");
 
     fn row_widths(row_w: f32) -> [f32; 5] {
         let mut rt = Runtime::new(
@@ -424,7 +424,7 @@ fn single_line_truncation_preserves_explicit_min_w_in_either_order() {
 fn shrink_by_distributes_overflow_by_weighted_factor() {
     use crate::{el, row};
 
-    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 64, "CompactStyle keeps its 64-byte size");
+    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle keeps its 48-byte size");
 
     let mut rt = Runtime::new(
         (),
@@ -698,7 +698,7 @@ fn truncate_middle_with_tail_longer_than_string_and_zero_tail() {
     single.frame(0.0);
     let wn = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("w")).unwrap();
     assert!(wn.elided.is_none());
-    assert!(wn.text_cut(2.0));
+    assert!(wn.text_cut(&single.tree.tables, 2.0));
 }
 
 #[test]

@@ -1,0 +1,307 @@
+//! Occluder geometry for `Occlusion::rebuild`: the conservative inscribed opaque box of
+//! an opaque `Kind::Rect`, a `Kind::BackdropBlur`'s source reach, an instance's candidate bounds,
+//! and the bounded active-occluder list's lookup and insertion.
+
+use super::{AA_MARGIN, BlurGuard, MAX_OCCLUDER_COORD, MAX_OCCLUDERS, MIN_OCCLUDER_AREA, Occluder};
+use crate::{Instance, Kind, corner_extent};
+
+#[derive(Clone, Copy)]
+enum InscribedTrim {
+    Both,
+    Vertical,
+    Horizontal,
+}
+
+/// Returns the conservative inscribed axis-aligned opaque box `[x0, y0, x1, y1]` (window device
+/// pixels) where `inst` is guaranteed to shade with `alpha == 1.0` and overwrite the destination
+/// under `Blend::SourceOver`, or `None` if `inst` cannot safely act as an occluder.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn occluder_opaque_box(inst: &Instance) -> Option<[f32; 4]> {
+    occluder_opaque_box_with(inst, InscribedTrim::Both)
+}
+
+/// Returns the larger-area conservative axis-trimmed opaque core `[x0, y0, x1, y1]`
+/// (full-width vertical trim vs full-height horizontal trim) so rounded bottom sheets and dialogs
+/// keep their full horizontal interior clear of rounded corner insets.
+pub fn occluder_opaque_box_max_area(inst: &Instance) -> Option<[f32; 4]> {
+    if inst.radii == [0.0; 4] {
+        return occluder_opaque_box_with(inst, InscribedTrim::Both);
+    }
+    let v = occluder_opaque_box_with(inst, InscribedTrim::Vertical);
+    let h = occluder_opaque_box_with(inst, InscribedTrim::Horizontal);
+    match (v, h) {
+        (Some(vb), Some(hb)) => {
+            let va = (vb[2] - vb[0]) * (vb[3] - vb[1]);
+            let ha = (hb[2] - hb[0]) * (hb[3] - hb[1]);
+            Some(if va >= ha { vb } else { hb })
+        }
+        (Some(b), None) | (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn occluder_opaque_box_with(inst: &Instance, trim: InscribedTrim) -> Option<[f32; 4]> {
+    if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] {
+        return None;
+    }
+    if !all_finite(inst.rect)
+        || !all_finite(inst.radii)
+        || !all_finite(inst.fill)
+        || !all_finite(inst.border)
+        || !all_finite(inst.params)
+        || !all_finite(inst.uv)
+        || !all_finite(inst.clip)
+    {
+        return None;
+    }
+    // Exact unit alpha: `< 1.0` blends with dst; `> 1.0` produces negative `1.0 - src.a` on
+    // unclamped floating-point layer targets (`Rgba16Float`).
+    if inst.fill[3] != 1.0 {
+        return None;
+    }
+    // Exact zero soft edge: `> 0.0` feathers edges; `< 0.0` shrinks `base_vs`'s quad expansion.
+    if inst.params[2] != 0.0 {
+        return None;
+    }
+    let [rx, ry, rw, rh] = inst.rect;
+    if !(rw > 0.0 && rh > 0.0) {
+        return None;
+    }
+    let outer = [rx, ry, rx + rw, ry + rh];
+    if !outer.iter().all(|v| v.abs() <= MAX_OCCLUDER_COORD) {
+        return None;
+    }
+    // Reject banded border rings (`uv[2] < 0`) and slanted rects (`uv[2] == 0 && uv[3] < 0`).
+    if inst.uv[2] < 0.0 || (inst.uv[2] == 0.0 && inst.uv[3] < 0.0) {
+        return None;
+    }
+
+    let bw = inst.params[0];
+    let box_inner = if bw <= 0.0 {
+        if inst.uv != [0.0; 4] {
+            return None;
+        }
+        inscribed_rounded_box(outer, inst.radii, AA_MARGIN, trim)
+    } else if inst.uv == [0.0; 4] {
+        // Uniform border: `d <= -(bw + AA_MARGIN)` guarantees `ring == 0` and `under == 1` in
+        // `shader.wgsl`'s `border_over`, emitting `fill` unchanged regardless of border alpha.
+        inscribed_rounded_box(outer, inst.radii, bw + AA_MARGIN, trim)
+    } else {
+        // Per-side border widths `[top, right, bottom, left]` in `uv`. Intersect the outer and
+        // inner inscribed boxes so both `d <= -AA_MARGIN` and `inner_d <= -AA_MARGIN` hold even
+        // for asymmetric continuous corners.
+        let [bt, br, bb, bl] = inst.uv;
+        if !(bt >= 0.0 && br >= 0.0 && bb >= 0.0 && bl >= 0.0) {
+            return None;
+        }
+        let inner = [outer[0] + bl, outer[1] + bt, outer[2] - br, outer[3] - bb];
+        if !(inner[2] > inner[0] && inner[3] > inner[1]) {
+            return None;
+        }
+        let cut = [bt.max(bl), bt.max(br), bb.max(br), bb.max(bl)];
+        let inner_radii = std::array::from_fn(|n| {
+            (inst.radii[n].abs() - cut[n]).max(0.0).copysign(inst.radii[n])
+        });
+        let a = inscribed_rounded_box(outer, inst.radii, AA_MARGIN, trim);
+        let b = inscribed_rounded_box(inner, inner_radii, AA_MARGIN, trim);
+        [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+    };
+
+    let ox0 = box_inner[0].max(inst.clip[0] + AA_MARGIN);
+    let oy0 = box_inner[1].max(inst.clip[1] + AA_MARGIN);
+    let ox1 = box_inner[2].min(inst.clip[2] - AA_MARGIN);
+    let oy1 = box_inner[3].min(inst.clip[3] - AA_MARGIN);
+    if !all_finite([ox0, oy0, ox1, oy1]) {
+        return None;
+    }
+    // Guard against huge `clip` coordinates losing precision when adding/subtracting `AA_MARGIN`.
+    if !(ox0 - inst.clip[0] >= 0.5
+        && inst.clip[2] - ox1 >= 0.5
+        && oy0 - inst.clip[1] >= 0.5
+        && inst.clip[3] - oy1 >= 0.5)
+    {
+        return None;
+    }
+    let (ow, oh) = (ox1 - ox0, oy1 - oy0);
+    if !(ow > 0.0 && oh > 0.0) {
+        return None;
+    }
+    let area = ow * oh;
+    (area.is_finite() && area >= MIN_OCCLUDER_AREA).then_some([ox0, oy0, ox1, oy1])
+}
+
+/// Shrinks `edges = [x0, y0, x1, y1]` past corner arcs (circular and negative Apple continuous
+/// corners) plus `margin`. Both `Vertical` and `Horizontal` trims lie strictly inside
+/// `sd_rounded <= -margin` because past a corner's extent along either axis both circular and
+/// continuous SDFs reduce to straight-edge distance.
+#[inline]
+fn inscribed_rounded_box(edges: [f32; 4], radii: [f32; 4], margin: f32, trim: InscribedTrim) -> [f32; 4] {
+    let max_r = ((edges[2] - edges[0]) * 0.5).min((edges[3] - edges[1]) * 0.5);
+    let reach = |r: f32| {
+        if r < 0.0 {
+            corner_extent(-(-r).min(max_r))
+        } else {
+            r.min(max_r)
+        }
+    };
+    let [r_tl, r_tr, r_br, r_bl] = radii.map(reach);
+    match trim {
+        InscribedTrim::Both => [
+            edges[0] + r_tl.max(r_bl) + margin,
+            edges[1] + r_tl.max(r_tr) + margin,
+            edges[2] - r_tr.max(r_br) - margin,
+            edges[3] - r_bl.max(r_br) - margin,
+        ],
+        InscribedTrim::Vertical => [
+            edges[0] + margin,
+            edges[1] + r_tl.max(r_tr) + margin,
+            edges[2] - margin,
+            edges[3] - r_bl.max(r_br) - margin,
+        ],
+        InscribedTrim::Horizontal => [
+            edges[0] + r_tl.max(r_bl) + margin,
+            edges[1] + margin,
+            edges[2] - r_tr.max(r_br) - margin,
+            edges[3] - margin,
+        ],
+    }
+}
+
+/// Conservative source-pixel reach `[x0, y0, x1, y1]` sampled by a `Kind::BackdropBlur` (`+3σ + 2`
+/// expanded to integer pixel edges plus a `1 px` bilinear-clamp guard), without clamping to the
+/// window viewport so isolated offscreen layers stay sound.
+pub(super) fn blur_source_reach(inst: &Instance) -> Option<[f32; 4]> {
+    let sigma = inst.params[0];
+    let r = inst.rect;
+    if !sigma.is_finite() || !all_finite(r) {
+        return None;
+    }
+    let reach = sigma.max(0.0) * 3.0 + 2.0;
+    let rx0 = r[0].min(r[0] + r[2]);
+    let rx1 = r[0].max(r[0] + r[2]);
+    let ry0 = r[1].min(r[1] + r[3]);
+    let ry1 = r[1].max(r[1] + r[3]);
+    let out = [
+        (rx0 - reach).floor() - 1.0,
+        (ry0 - reach).floor() - 1.0,
+        (rx1 + reach).ceil() + 1.0,
+        (ry1 + reach).ceil() + 1.0,
+    ];
+    all_finite(out).then_some(out)
+}
+
+/// Conservative window device-pixel bounds `[x0, y0, x1, y1]` enclosing every pixel centre `inst`
+/// may rasterize, or `None` if `inst` must never be culled.
+pub fn candidate_bounds(inst: &Instance) -> Option<[f32; 4]> {
+    let kind = inst.kind()?;
+    if kind == Kind::Glyph && inst.params[3] < 0.0 {
+        return None;
+    }
+    if !all_finite(inst.rect) || !all_finite(inst.clip) || !all_finite(inst.params) {
+        return None;
+    }
+    if matches!(kind, Kind::Rect | Kind::Shadow) && !all_finite(inst.uv) {
+        return None;
+    }
+    if inst.rect[2] < 0.0 || inst.rect[3] < 0.0 {
+        return None;
+    }
+    let [mut x0, mut y0, mut x1, mut y1] = inst.quad_bounds()?;
+    if !all_finite([x0, y0, x1, y1]) || x1 < x0 || y1 < y0 {
+        return None;
+    }
+    if kind == Kind::Glyph && inst.params[0] != 0.0 {
+        x0 -= 1.0;
+        y0 -= 1.0;
+        x1 += 1.0;
+        y1 += 1.0;
+    }
+    // Expand `clip` by `1.0 px`, strictly enclosing `clip_alpha_stops`'s `0.5 px` hard-edge AA ramp.
+    let cx0 = x0.max(inst.clip[0] - 1.0);
+    let cy0 = y0.max(inst.clip[1] - 1.0);
+    let cx1 = x1.min(inst.clip[2] + 1.0);
+    let cy1 = y1.min(inst.clip[3] + 1.0);
+    (all_finite([cx0, cy0, cx1, cy1]) && cx1 > cx0 && cy1 > cy0).then_some([cx0, cy0, cx1, cy1])
+}
+
+#[inline]
+pub(super) fn find_occluder(occluders: &[Occluder], blurs: &[BlurGuard], bounds: [f32; 4]) -> Option<u32> {
+    for o in occluders {
+        if !rect_contains(o.opaque, bounds) {
+            continue;
+        }
+        let blocked = !blurs.is_empty()
+            && blurs.iter().any(|b| b.index < o.index && rects_overlap(bounds, b.reach));
+        if !blocked {
+            return Some(o.index);
+        }
+    }
+    None
+}
+
+pub(super) fn insert_occluder(
+    occluders: &mut [Occluder; MAX_OCCLUDERS],
+    occ_len: &mut usize,
+    blurs: &[BlurGuard],
+    candidate: Occluder,
+) {
+    // Drop existing occluders strictly contained in `candidate`: because `candidate` has a smaller
+    // painter index, it covers a superset of pixels with strictly fewer intervening blurs and a
+    // tighter `draw_range` endpoint.
+    let mut write = 0;
+    for read in 0..*occ_len {
+        let existing = occluders[read];
+        if !rect_contains(candidate.opaque, existing.opaque) {
+            occluders[write] = existing;
+            write += 1;
+        }
+    }
+    *occ_len = write;
+
+    let slot = if *occ_len < MAX_OCCLUDERS {
+        let s = *occ_len;
+        *occ_len += 1;
+        s
+    } else {
+        // When full, skip a candidate already contained in an existing occluder with no
+        // intervening blur over its area so disjoint occluders keep their slots.
+        let redundant = occluders[..*occ_len].iter().any(|o| {
+            rect_contains(o.opaque, candidate.opaque)
+                && !blurs.iter().any(|b| b.index < o.index && rects_overlap(candidate.opaque, b.reach))
+        });
+        if redundant {
+            return;
+        }
+        let mut min_idx = 0;
+        let mut min_area = occluders[0].area;
+        for (k, occ) in occluders[..*occ_len].iter().enumerate().skip(1) {
+            if occ.area < min_area {
+                min_area = occ.area;
+                min_idx = k;
+            }
+        }
+        if candidate.area < min_area {
+            return;
+        }
+        min_idx
+    };
+    occluders[slot] = candidate;
+    if slot > 0 && occluders[slot].area > occluders[0].area {
+        occluders.swap(0, slot);
+    }
+}
+
+#[inline]
+fn all_finite(v: [f32; 4]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite() && v[3].is_finite()
+}
+
+#[inline]
+fn rect_contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
+}
+
+#[inline]
+pub(super) fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}

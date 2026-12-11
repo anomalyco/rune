@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// xdg-foreign handle, else none.
 pub(super) fn parent_window(xid: u32, wayland: Option<&str>) -> String {
     match (xid, wayland) {
-        (0, Some(handle)) if !handle.is_empty() => format!("wayland:{handle}"),
+        (0, Some(handle)) if !handle.is_empty() => ["wayland:", handle].concat(),
         (0, _) => String::new(),
         (xid, _) => format!("x11:{xid:x}"),
     }
@@ -135,7 +135,7 @@ pub(super) fn outcome(status: u32, uris: &[String]) -> Result<Option<PathBuf>, F
     match status {
         0 => uris.first().map(|uri| uri_path(uri)).transpose(),
         1 | 2 => Ok(None),
-        n => Err(FileDialogError(format!("file dialog portal response {n}"))),
+        n => Err(bad_response(n)),
     }
 }
 
@@ -163,14 +163,30 @@ pub(super) fn outcome_many(status: u32, uris: &[String]) -> Result<Option<Vec<Pa
         0 if uris.is_empty() => Ok(None),
         0 => uris.iter().map(|uri| uri_path(uri)).collect::<Result<Vec<_>, _>>().map(Some),
         1 | 2 => Ok(None),
-        n => Err(FileDialogError(format!("file dialog portal response {n}"))),
+        n => Err(bad_response(n)),
     }
+}
+
+/// A `Response` status the portal doesn't define.
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+fn bad_response(status: u32) -> FileDialogError {
+    FileDialogError(format!("file dialog portal response {status}"))
+}
+
+/// The dialog's choice is not a local `file://` URI.
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+fn non_local(uri: &str) -> FileDialogError {
+    FileDialogError(["file dialog returned a non-local URI: ", uri].concat())
 }
 
 /// A local `file://` URI as a path, percent-decoded to raw bytes.
 #[cfg(unix)]
 pub(super) fn uri_path(uri: &str) -> Result<PathBuf, FileDialogError> {
-    let invalid = || FileDialogError(format!("file dialog returned a non-local URI: {uri}"));
+    let invalid = || non_local(uri);
     let rest = uri.strip_prefix("file://").ok_or_else(invalid)?;
     let path = match rest.find('/') {
         Some(0) => rest,

@@ -263,10 +263,24 @@ fn main() {
                 &target.read(&gpu.device),
             )
             .unwrap();
-            std::fs::write(out.join(format!("{name}.json")),serde_json::to_vec_pretty(&json!({
-                "font":std::fs::canonicalize(path).unwrap(),"family":family,"scale":scale,"width":w,"height":h,
-                "fg":if dark {238} else {24},"bg":if dark {24} else {238},"gamma":gamma,"rows":rows
-            })).unwrap()).unwrap();
+            let file = std::fs::File::create(out.join(format!("{name}.json"))).unwrap();
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer_pretty(
+                &mut writer,
+                &json!({
+                    "font": std::fs::canonicalize(path).unwrap(),
+                    "family": family,
+                    "scale": scale,
+                    "width": w,
+                    "height": h,
+                    "fg": if dark { 238 } else { 24 },
+                    "bg": if dark { 24 } else { 238 },
+                    "gamma": gamma,
+                    "rows": rows
+                }),
+            )
+            .unwrap();
+            std::io::Write::flush(&mut writer).unwrap();
         }
         // Raw coverage, independent of gamma/blending, for offline experiments.
         let mut raw = vec![0u8; (w * h * 4) as usize];
@@ -308,7 +322,7 @@ fn main() {
             ..TextStyle::new(13.0, 400.0)
         };
         let layout = text.layout_rich("lHEximno", &[], style, scale, None);
-        let mut frames = Vec::new();
+        let mut frames = Vec::with_capacity(128);
         let mut instances = Vec::new();
         for frame in 0..128 {
             let start = instances.len();
@@ -361,10 +375,9 @@ fn main() {
             &sweep.read(&gpu.device),
         )
         .unwrap();
-        std::fs::write(
-            out.join(format!("phases-{scale}x.json")),
-            serde_json::to_vec(&frames).unwrap(),
-        )
-        .unwrap();
+        let file = std::fs::File::create(out.join(format!("phases-{scale}x.json"))).unwrap();
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut writer, &frames).unwrap();
+        std::io::Write::flush(&mut writer).unwrap();
     }
 }

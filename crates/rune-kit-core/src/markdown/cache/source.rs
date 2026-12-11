@@ -264,6 +264,14 @@ impl EpochBacking {
     pub(super) fn heap_bytes(&self) -> usize {
         self.buf.capacity()
     }
+
+    /// Releases excess backing-string capacity (> 25% slack) while idle without altering `0..len`.
+    #[inline]
+    pub(super) fn trim_slack(&mut self) {
+        if self.buf.capacity() > self.buf.len() + self.buf.len() / 4 {
+            self.buf.shrink_to_fit();
+        }
+    }
 }
 
 /// Immutable prefix view into an [`EpochBacking`] captured by `Markdown::copy_source` closures.

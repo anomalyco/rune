@@ -8,13 +8,14 @@
 /// Empty by default: every effect compiles on the frame that first draws it. Name only the
 /// effects the app draws, since each one named costs background compilation at every launch:
 ///
-/// ```no_run
-/// use rune::{App, AppSpec, PrewarmEffects, el};
+/// ```
+/// use rune_render::PrewarmEffects;
 ///
 /// // A frosted toolbar that fades in: backdrop blur and an isolated layer, nothing else.
-/// App::new(AppSpec::new("Frosted", (640.0, 480.0), || (), |_, _| el()))
-///     .prewarm_effects(PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION)
-///     .run();
+/// // Pass this to `App::prewarm_effects` or `WindowSpec::prewarm_effects`.
+/// let effects = PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION;
+/// assert_ne!(effects, PrewarmEffects::NONE);
+/// assert_eq!(PrewarmEffects::from(true), PrewarmEffects::ALL);
 /// ```
 ///
 /// `true` converts to [`PrewarmEffects::ALL`] and `false` to [`PrewarmEffects::NONE`].
@@ -46,6 +47,12 @@ impl PrewarmEffects {
 
     /// Whether no effect is in this set.
     pub const fn is_empty(self) -> bool { self.0 == 0 }
+
+    /// Whether any planned effect compiles pipelines from the uber `ShaderModule`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn needs_uber_shader(self) -> bool {
+        self.contains(Self::ISOLATION) || self.contains(Self::PLUS_LIGHTER)
+    }
 }
 
 impl From<bool> for PrewarmEffects {

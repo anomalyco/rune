@@ -415,23 +415,19 @@ fn give_back_unseen_drops_retained_damage_texture_and_wakes_cleanly() {
     }
     assert!(renderer.has_retained_damage(), "trim_unused keeps retained damage texture");
 
-    // Visible idle rest drops retained damage on macOS (which polls first) and keeps it warm
-    // elsewhere (no idle poll); out-of-sight give_back(true) drops it everywhere.
+    // Visible idle rest (`give_back(false)`) and out-of-sight rest (`give_back(true)`) both drop
+    // the retained damage texture across all platforms; wake cleanly re-primes in two frames.
     for all in [false, true] {
         { let core = rt.core_mut(); renderer.give_back(all, &mut core.text.atlas.resident_caches, &core.images); }
-        if all || cfg!(target_os = "macos") {
-            gpu.queue.submit(std::iter::empty());
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("rest retire poll");
-            assert!(!renderer.has_retained_damage(), "give_back({all}) drops retained damage texture");
-            #[cfg(feature = "test-gpu-counters")]
-            assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures, "give_back({all}) frees HAL texture");
-            let (after_prime, d_prime) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
-            assert_eq!((d_prime, after_prime == before_hide, renderer.has_retained_damage()), (Ok(KeptDraw::Whole), true, false));
-            let (after_wake, d_wake) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
-            assert_eq!((d_wake, after_wake == before_hide, renderer.has_retained_damage()), (Ok(KeptDraw::Whole), true, true));
-        } else {
-            assert!(renderer.has_retained_damage(), "non-macOS visible idle rest keeps retained damage warm");
-        }
+        gpu.queue.submit(std::iter::empty());
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("rest retire poll");
+        assert!(!renderer.has_retained_damage(), "give_back({all}) drops retained damage texture");
+        #[cfg(feature = "test-gpu-counters")]
+        assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures, "give_back({all}) frees HAL texture");
+        let (after_prime, d_prime) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
+        assert_eq!((d_prime, after_prime == before_hide, renderer.has_retained_damage()), (Ok(KeptDraw::Whole), true, false));
+        let (after_wake, d_wake) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
+        assert_eq!((d_wake, after_wake == before_hide, renderer.has_retained_damage()), (Ok(KeptDraw::Whole), true, true));
     }
 
     rt.update(|p, tx| {
@@ -633,7 +629,7 @@ fn arm_cycle_shares_arc_runs_and_clear_retained_resets_state() {
     renderer.arm_cycle(&gpu.device, &gpu.queue, 7, &insts, &[0], clear, size, OFFSCREEN_FORMAT, false).expect("first arm_cycle");
     let first_runs = lock(&renderer.damage).runs.clone().expect("runs populated");
     assert!(lock(&renderer.damage).blit.is_none(), "first priming arm_cycle defers blit pipeline");
-    lock(&renderer.damage).retained.step(RetainedEvent::FinishDraw);
+    lock(&renderer.damage).retained.step(RetainedEvent::FinishDraw { partial: false });
 
     renderer.arm_cycle(&gpu.device, &gpu.queue, 7, &insts, &[0], clear, size, OFFSCREEN_FORMAT, false).expect("cached arm_cycle");
     let second_runs = lock(&renderer.damage).runs.clone().expect("runs populated on cache hit");

@@ -158,29 +158,38 @@ impl TypeAhead {
     /// Adds `text`, typed at `now`, to the prefix: a key more than `TYPE_PAUSE` after the last
     /// starts a new name. Returns the lowercased prefix to jump to.
     pub fn step(&mut self, text: &str, now: f64) -> String {
-        let paused = match self {
-            TypeAhead::Typing { at, .. } => now - *at > TYPE_PAUSE,
-            TypeAhead::Idle => true,
-        };
-        let mut prefix = match self {
-            TypeAhead::Typing { prefix, .. } if !paused => std::mem::take(prefix),
-            _ => String::new(),
-        };
-        if text.is_ascii() {
-            prefix.reserve(text.len());
-            for b in text.bytes() {
-                prefix.push(b.to_ascii_lowercase() as char);
+        match self {
+            TypeAhead::Typing { prefix, at } => {
+                if now - *at > TYPE_PAUSE {
+                    prefix.clear();
+                }
+                *at = now;
+                push_lowercase(prefix, text);
+                prefix.clone()
             }
-        } else {
-            prefix.push_str(&text.to_lowercase());
+            TypeAhead::Idle => {
+                let mut prefix = String::with_capacity(text.len());
+                push_lowercase(&mut prefix, text);
+                *self = TypeAhead::Typing { prefix: prefix.clone(), at: now };
+                prefix
+            }
         }
-        *self = TypeAhead::Typing { prefix: prefix.clone(), at: now };
-        prefix
     }
 
     /// Resets any accumulated prefix back to [`TypeAhead::Idle`].
     pub fn reset(&mut self) {
         *self = TypeAhead::Idle;
+    }
+}
+
+/// Appends `text` lowercased to `prefix`, folding ASCII in place without a temporary.
+fn push_lowercase(prefix: &mut String, text: &str) {
+    if text.is_ascii() {
+        let at = prefix.len();
+        prefix.push_str(text);
+        prefix[at..].make_ascii_lowercase();
+    } else {
+        prefix.push_str(&text.to_lowercase());
     }
 }
 
@@ -210,9 +219,20 @@ pub fn type_select<'a>(
         if l.is_ascii() && needle.is_ascii() {
             l.len() >= needle.len() && l.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
         } else {
-            l.to_lowercase().starts_with(needle)
+            lowercase_starts_with(l, needle)
         }
     })
+}
+
+/// `label.to_lowercase().starts_with(needle)` without lowering a copy of `label`: chars fold
+/// one at a time and the scan stops at the first mismatch. Only `Σ` lowers by context (a final
+/// `ς`), so a label holding it takes the allocating [`str::to_lowercase`] path.
+pub(crate) fn lowercase_starts_with(label: &str, needle: &str) -> bool {
+    if label.contains('Σ') {
+        return label.to_lowercase().starts_with(needle);
+    }
+    let mut folded = label.chars().flat_map(char::to_lowercase);
+    needle.chars().all(|n| folded.next() == Some(n))
 }
 
 #[cfg(test)]

@@ -6,6 +6,8 @@ use crate::el::layout::{el_cold_setters, el_setter_pairs};
 
 mod pills;
 pub use pills::InputPress;
+#[cfg(test)]
+mod pills_preedit_tests;
 mod secret;
 pub use secret::{secret_edit_access, secret_edit_access_opt, secret_input};
 #[cfg(test)]
@@ -14,6 +16,37 @@ mod selection;
 pub use selection::edit_access_opt;
 mod spans;
 mod wrap;
+
+/// A plain text element backed by a `'static` string slice with zero heap allocation regardless
+/// of length.
+#[inline]
+pub fn text_static(content: &'static str) -> El {
+    text_inner(TextStr::from_static(content))
+}
+
+/// Text with shared, reference-counted styled byte ranges; wraps at its width.
+///
+/// Already-flat `Rc<[Span]>` slices are stored zero-copy as [`SharedSpans::Shared`] and cloned in
+/// O(1); overlapping or unsorted inputs are flattened so rendering matches [`rich`] identically.
+#[inline]
+pub fn rich_shared(content: impl IntoTextStr, spans: Rc<[Span]>) -> El {
+    rich_shared_inner(content.into_text_str(), spans)
+}
+
+fn rich_shared_inner(content: TextStr, spans: Rc<[Span]>) -> El {
+    let mut e = text_inner(content);
+    if let Some(t) = &mut e.text {
+        t.spans = if spans.is_empty() {
+            SharedSpans::EMPTY
+        } else if spans_already_flat(&spans) {
+            SharedSpans::Shared(spans)
+        } else {
+            SharedSpans::from_vec(crate::text::flatten_spans(&spans))
+        };
+        t.wrap = true;
+    }
+    e
+}
 
 fn apply_hanging_indent(t: &mut TextSpec, next: crate::text::HangingIndent) {
     if next.is_none() {
@@ -40,15 +73,30 @@ impl El {
         self.text.as_mut()
     }
 
+    /// Text with shared, reference-counted styled byte ranges; wraps at its width.
+    ///
+    /// Already-flat `Rc<[Span]>` slices (such as cached syntax highlights) are stored zero-copy as
+    /// [`SharedSpans::Shared`] and cloned in O(1); overlapping or unsorted inputs are flattened so
+    /// rendering matches [`rich`] identically.
+    #[inline]
+    pub fn rich_shared(content: impl IntoTextStr, spans: Rc<[Span]>) -> El {
+        rich_shared(content, spans)
+    }
+
     /// Replaces the string of a [`text`] element, keeping its style, colour and every other
     /// setting: a styled text cloned as a template takes each use's words. Spans and other byte
     /// ranges of the old string are dropped. Does nothing to other elements or to a text input.
-    pub fn set_content(&mut self, content: impl Into<String>) -> &mut Self {
-        if self.cold.input.is_none()
-            && let Some(t) = &mut self.text
-        {
+    #[inline]
+    pub fn set_content(&mut self, content: impl IntoTextStr) -> &mut Self {
+        if self.cold.input.is_none() && self.text.is_some() {
+            self.set_content_inner(content.into_text_str());
+        }
+        self
+    }
+
+    fn set_content_inner(&mut self, content: TextStr) {
+        if let Some(t) = &mut self.text {
             let redacted = t.redacted;
-            let content = content.into();
             if redacted {
                 t.replace_content(content);
                 if let Some(mut src) = t.take_source() {
@@ -64,7 +112,6 @@ impl El {
                 cold.clear_content_ranges(redacted);
             }
         }
-        self
     }
 
     el_setter_pairs! {

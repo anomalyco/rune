@@ -2,6 +2,9 @@
 //! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
 //! `set_gpu_power_preference`, `set_pipeline_cache`).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod adapter;
+
 use super::super::prewarm;
 
 /// Starts the GPU device and Rune's render pipeline on a thread, so they're ready when the first
@@ -29,6 +32,22 @@ pub fn prewarm_gpu() {
 /// `metal-backend`, it is `prewarm_gpu`.
 pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     choose_then_start(backend, choose_gpu_backend, prewarm::start);
+}
+
+/// Whether speculative macOS startup prewarm (`prewarm_gpu` / `prewarm::start`) should skip
+/// spawning a background GPU thread because the process will open on `CpuPainter` (`RUNE_CPU_FIRST=only`
+/// or no Metal device under `Policy::Automatic`). Never invokes `has_metal_device` when
+/// `RUNE_CPU_FIRST=only`, `RUNE_CPU_FIRST=off`, or `Policy::Pinned`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::render) fn should_skip_macos_prewarm(
+    cpu_first_env: Option<&str>,
+    policy: crate::gpu::fallback::Policy,
+    has_metal_device: impl FnOnce() -> bool,
+) -> bool {
+    crate::window::CpuFirst::Auto
+        .resolve(cpu_first_env)
+        .macos_opens_on_cpu_lazy(policy, false, has_metal_device)
 }
 
 /// `choose` before `start`: a thread started first would run on the old backend.
@@ -295,6 +314,110 @@ pub(crate) fn reopen_prewarm() {
     prewarm::reopen();
 }
 
+/// Process-wide cache of native `wgpu::Instance`s keyed by `(backends, display_gen)` and whether
+/// the instance is a Linux direct-driver Vulkan instance.
+#[cfg(not(target_arch = "wasm32"))]
+static MADE_INSTANCES: std::sync::Mutex<Vec<((wgpu::Backends, u64), bool, wgpu::Instance)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Active Linux `winit` display handle (Wayland or X11) registered for the lifetime of an
+/// `EventLoop::run_app` call so `wgpu`'s GLES/EGL backend binds to the windowing display rather
+/// than falling back to `EGL_MESA_platform_surfaceless`.
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<winit::event_loop::OwnedDisplayHandle>)> =
+    std::sync::Mutex::new((0, None));
+
+/// Registers or clears the active Linux windowing display handle for GLES/EGL instance creation,
+/// evicting any display-bound cached `wgpu::Instance`s so handles are never retained past exit.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_linux_display_handle(handle: Option<winit::event_loop::OwnedDisplayHandle>) {
+    {
+        let mut slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let next = slot.0.wrapping_add(1);
+        slot.0 = if next == 0 { 1 } else { next };
+        slot.1 = handle;
+    }
+    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+    made.retain(|((_, display_gen), _, _)| *display_gen == 0);
+}
+
+#[cfg(target_os = "linux")]
+fn linux_display_handle() -> Option<winit::event_loop::OwnedDisplayHandle> {
+    LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+}
+
+/// Active Linux display-handle generation (`0` before `EventLoop::run_app` registers a Wayland/X11
+/// display handle, or during headless work).
+#[cfg(target_os = "linux")]
+pub(super) fn linux_display_gen() -> u64 {
+    let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.1.is_some() { slot.0 } else { 0 }
+}
+
+/// Whether `instance` is one of Rune's cached Linux `Backends::VULKAN`-only instances (excluding
+/// caller-supplied/empty test instances and already-switched `Backends::GL` instances).
+#[cfg(target_os = "linux")]
+pub(super) fn is_cached_vulkan_instance(instance: &wgpu::Instance) -> bool {
+    MADE_INSTANCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|((backends, _), _, cached)| *backends == wgpu::Backends::VULKAN && cached == instance)
+}
+
+/// Whether pre-window GL warm-up must be deferred on Linux because no windowing display handle has
+/// been registered yet (`display_gen == 0`), avoiding a surfaceless EGL GL device before
+/// `EventLoop::run_app` registers its Wayland/X11 display handle.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) const fn defer_linux_gl_warmup(backends: wgpu::Backends, display_gen: u64) -> bool {
+    backends.contains(wgpu::Backends::GL) && display_gen == 0
+}
+
+/// Whether lazy Linux GL fallback may probe a `Backends::GL` instance: headless work
+/// (`!presented`) may use surfaceless EGL, whereas display-bound warm-up (`presented`) waits
+/// until `EventLoop::run_app` registers the display handle (`display_gen != 0`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) const fn allow_linux_lazy_gl_for_display(presented: bool, display_gen: u64) -> bool {
+    !presented || display_gen != 0
+}
+
+/// Builds the base `wgpu::InstanceDescriptor`, attaching the active Linux display handle when
+/// `backends` includes `Backends::GL` so Wayland and X11 EGL surfaces configure cleanly.
+pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
+    #[cfg(target_os = "linux")]
+    if backends.contains(wgpu::Backends::GL)
+        && let Some(display) = linux_display_handle()
+    {
+        return wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = backends;
+    wgpu::InstanceDescriptor::new_without_display_handle()
+}
+
+/// Looks up or creates a cached native `wgpu::Instance`, scoping Linux GL-capable instances to
+/// the active display handle generation so Vulkan-only and lazy GL instances never collide,
+/// windowed apps bind to Wayland/X11 EGL, and headless work uses surfaceless EGL.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn cached_wgpu_instance(
+    backends: wgpu::Backends,
+    unlimited_vulkan: bool,
+    create: impl FnOnce() -> (wgpu::Instance, bool),
+) -> wgpu::Instance {
+    #[cfg(target_os = "linux")]
+    let display_gen = if backends.contains(wgpu::Backends::GL) { linux_display_gen() } else { 0 };
+    #[cfg(not(target_os = "linux"))]
+    let display_gen = 0u64;
+    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+    crate::gpu::health::cached_instance(
+        &mut made,
+        (backends, display_gen),
+        unlimited_vulkan,
+        crate::gpu::health::instance_is_current,
+        create,
+    )
+}
+
 impl super::Gpu {
     /// Why this adapter requires whole-frame rendering and presentation (skipping partial-damage
     /// redraws and DX12 `Present1` `pDirtyRects`), or `None` when partial presentation is safe.
@@ -382,9 +505,18 @@ pub(super) fn report_gpu_allocations(device: wgpu::Device) {
             c.memory_allocations.read()
         );
         if let Some(r) = device.generate_allocator_report() {
-            out.push_str(&format!("gpu {} {} {}\n", r.total_allocated_bytes, r.total_reserved_bytes, r.blocks.len()));
+            use std::fmt::Write as _;
+            // Formats straight into `out`: no temporary `String` per allocation line.
+            writeln!(
+                out,
+                "gpu {} {} {}",
+                r.total_allocated_bytes,
+                r.total_reserved_bytes,
+                r.blocks.len()
+            )
+            .ok();
             for a in &r.allocations {
-                out.push_str(&format!("alloc {} {}\n", a.size, a.name));
+                writeln!(out, "alloc {} {}", a.size, a.name).ok();
             }
         }
         out
@@ -394,3 +526,7 @@ pub(super) fn report_gpu_allocations(device: wgpu::Device) {
 #[cfg(test)]
 #[path = "experimental_tests.rs"]
 mod experimental_tests;
+
+#[cfg(test)]
+#[path = "policy/linux_gl_tests.rs"]
+mod linux_gl_policy_tests;

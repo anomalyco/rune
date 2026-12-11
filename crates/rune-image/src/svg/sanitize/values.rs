@@ -4,12 +4,29 @@
 
 use super::{PRESENTATION_ATTRS, SanitizeResult, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
-fn bad_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
+#[cold]
+#[inline(never)]
+pub(super) fn bad_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
     SvgDiagnostic::err_attr(SvgDiagnosticKind::InvalidValue, tag, attr, msg)
 }
 
-fn limit_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
+#[cold]
+#[inline(never)]
+pub(super) fn limit_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
     SvgDiagnostic::err_attr(SvgDiagnosticKind::LimitExceeded, tag, attr, msg)
+}
+
+fn enum_attr(tag: &str, attr: &str, val: &str, allowed: &[&str]) -> SanitizeResult<String> {
+    let t = val.trim();
+    if allowed.contains(&t) {
+        Ok(t.to_owned())
+    } else {
+        Err(bad_attr(
+            tag,
+            attr,
+            format!("invalid {attr} {val:?} on <{tag}>"),
+        ))
+    }
 }
 
 const MAX_STYLE_DECLARATIONS: usize = 32;
@@ -116,70 +133,21 @@ pub(super) fn validate_presentation(
         "fill" | "stroke" | "color" => validate_paint(tag, canon, val)?,
         "stroke-width" => fmt_num(parse_length(tag, canon, val, 0.0, limits.max_stroke_width)?),
         "stroke-miterlimit" => fmt_num(parse_length(tag, canon, val, 1.0, 100.0)?),
-        "stroke-linecap" => match val.trim() {
-            "butt" | "round" | "square" => val.trim().to_owned(),
-            _ => {
-                return Err(bad_attr(
-                    tag,
-                    canon,
-                    format!("invalid stroke-linecap {val:?} on <{tag}>"),
-                ));
-            }
-        },
-        "stroke-linejoin" => match val.trim() {
-            "miter" | "round" | "bevel" => val.trim().to_owned(),
-            _ => {
-                return Err(bad_attr(
-                    tag,
-                    canon,
-                    format!("invalid stroke-linejoin {val:?} on <{tag}>"),
-                ));
-            }
-        },
+        "stroke-linecap" => enum_attr(tag, canon, val, &["butt", "round", "square"])?,
+        "stroke-linejoin" => enum_attr(tag, canon, val, &["miter", "round", "bevel"])?,
         "stroke-dasharray" => validate_dasharray(tag, val, limits)?,
         "stroke-dashoffset" => fmt_num(parse_length(tag, canon, val, -1024.0, 1024.0)?),
-        "fill-rule" | "clip-rule" => match val.trim() {
-            "nonzero" | "evenodd" => val.trim().to_owned(),
-            _ => {
-                return Err(bad_attr(
-                    tag,
-                    canon,
-                    format!("invalid {canon} {val:?} on <{tag}>"),
-                ));
-            }
-        },
+        "fill-rule" | "clip-rule" => enum_attr(tag, canon, val, &["nonzero", "evenodd"])?,
         "opacity" | "fill-opacity" | "stroke-opacity" => fmt_num(parse_opacity(tag, canon, val)?),
         "paint-order" => validate_paint_order(tag, val)?,
-        "shape-rendering" => match val.trim() {
-            "auto" | "optimizeSpeed" | "crispEdges" | "geometricPrecision" => val.trim().to_owned(),
-            _ => {
-                return Err(bad_attr(
-                    tag,
-                    canon,
-                    format!("invalid shape-rendering {val:?} on <{tag}>"),
-                ));
-            }
-        },
-        "vector-effect" => match val.trim() {
-            "none" | "non-scaling-stroke" => val.trim().to_owned(),
-            _ => {
-                return Err(bad_attr(
-                    tag,
-                    canon,
-                    format!("invalid vector-effect {val:?} on <{tag}>"),
-                ));
-            }
-        },
-        "visibility" => match val.trim() {
-            "visible" | "hidden" | "collapse" => val.trim().to_owned(),
-            _ => {
-                return Err(bad_attr(
-                    tag,
-                    canon,
-                    format!("invalid visibility {val:?} on <{tag}>"),
-                ));
-            }
-        },
+        "shape-rendering" => enum_attr(
+            tag,
+            canon,
+            val,
+            &["auto", "optimizeSpeed", "crispEdges", "geometricPrecision"],
+        )?,
+        "vector-effect" => enum_attr(tag, canon, val, &["none", "non-scaling-stroke"])?,
+        "visibility" => enum_attr(tag, canon, val, &["visible", "hidden", "collapse"])?,
         "display" => match val.trim() {
             "none" => "none".to_owned(),
             "inline" | "block" | "initial" => return Ok(Pres::Drop),
@@ -418,43 +386,25 @@ fn validate_paint_order(tag: &str, raw: &str) -> SanitizeResult<String> {
             format!("empty paint-order on <{tag}>"),
         ));
     }
-    let mut out = String::with_capacity(t.len());
-    for (i, tok) in kept[..len].iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push_str(tok);
-    }
-    Ok(out)
+    Ok(kept[..len].join(" "))
 }
 
 pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> SanitizeResult<()> {
-    let mut parts = raw.split_ascii_whitespace();
-    let Some(first) = parts.next() else {
-        return Err(bad_attr(
+    let err = || {
+        bad_attr(
             "svg",
             "preserveAspectRatio",
             format!("invalid preserveAspectRatio {raw:?} on <svg>"),
-        ));
+        )
     };
+    let mut parts = raw.split_ascii_whitespace();
+    let first = parts.next().ok_or_else(err)?;
     let second = parts.next();
     if parts.next().is_some() {
-        return Err(bad_attr(
-            "svg",
-            "preserveAspectRatio",
-            format!("invalid preserveAspectRatio {raw:?} on <svg>"),
-        ));
+        return Err(err());
     }
     if first == "none" {
-        return if second.is_none() {
-            Ok(())
-        } else {
-            Err(bad_attr(
-                "svg",
-                "preserveAspectRatio",
-                format!("invalid preserveAspectRatio {raw:?} on <svg>"),
-            ))
-        };
+        return if second.is_none() { Ok(()) } else { Err(err()) };
     }
     let align_ok = matches!(
         first,
@@ -472,11 +422,7 @@ pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> SanitizeResult<()> {
     if align_ok && meet_ok {
         Ok(())
     } else {
-        Err(bad_attr(
-            "svg",
-            "preserveAspectRatio",
-            format!("invalid preserveAspectRatio {raw:?} on <svg>"),
-        ))
+        Err(err())
     }
 }
 
@@ -563,38 +509,21 @@ pub(super) fn validate_transform(
         };
         let op = name.trim().trim_start_matches(',').trim();
         let nums = parse_numbers(tag, "transform", args, 6)?;
+        let in_range = |xs: &[f32], bound: f32| xs.iter().all(|v| (-bound..=bound).contains(v));
         let valid_arity = match op {
             "matrix" => {
                 nums.len() == 6
-                    && nums[..4]
-                        .iter()
-                        .all(|v| (-limits.max_scale..=limits.max_scale).contains(v))
-                    && nums[4..]
-                        .iter()
-                        .all(|v| (-limits.max_coord..=limits.max_coord).contains(v))
+                    && in_range(&nums[..4], limits.max_scale)
+                    && in_range(&nums[4..], limits.max_coord)
             }
-            "translate" => {
-                matches!(nums.len(), 1 | 2)
-                    && nums
-                        .iter()
-                        .all(|v| (-limits.max_coord..=limits.max_coord).contains(v))
-            }
-            "scale" => {
-                matches!(nums.len(), 1 | 2)
-                    && nums
-                        .iter()
-                        .all(|v| (-limits.max_scale..=limits.max_scale).contains(v))
-            }
+            "translate" => matches!(nums.len(), 1 | 2) && in_range(&nums, limits.max_coord),
+            "scale" => matches!(nums.len(), 1 | 2) && in_range(&nums, limits.max_scale),
             "rotate" => {
                 matches!(nums.len(), 1 | 3)
                     && nums[0].abs() <= 36_000.0
-                    && nums[1..]
-                        .iter()
-                        .all(|v| (-limits.max_coord..=limits.max_coord).contains(v))
+                    && in_range(&nums[1..], limits.max_coord)
             }
-            "skewX" | "skewY" => {
-                nums.len() == 1 && (-limits.max_skew_deg..=limits.max_skew_deg).contains(&nums[0])
-            }
+            "skewX" | "skewY" => nums.len() == 1 && in_range(&nums, limits.max_skew_deg),
             _ => {
                 return Err(bad_attr(
                     tag,
@@ -632,30 +561,7 @@ pub(super) fn parse_numbers(
     max: usize,
 ) -> SanitizeResult<Vec<f32>> {
     let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    let bytes = s.as_bytes();
-    let mut prev = b' ';
-    for (i, &b) in bytes.iter().enumerate() {
-        let sign_split = (b == b'-' || b == b'+') && !matches!(prev, b'e' | b'E');
-        let sep = b == b',' || b.is_ascii_whitespace();
-        if (sep || (sign_split && start.is_some()))
-            && let Some(st) = start.take()
-        {
-            if out.len() >= max {
-                return Err(limit_attr(
-                    tag,
-                    attr,
-                    format!("too many numeric arguments in {attr} on <{tag}>"),
-                ));
-            }
-            out.push(parse_finite(tag, attr, &s[st..i])?);
-        }
-        if !sep && start.is_none() {
-            start = Some(i);
-        }
-        prev = b;
-    }
-    if let Some(st) = start {
+    let mut push_num = |slice: &str| -> SanitizeResult<()> {
         if out.len() >= max {
             return Err(limit_attr(
                 tag,
@@ -663,7 +569,26 @@ pub(super) fn parse_numbers(
                 format!("too many numeric arguments in {attr} on <{tag}>"),
             ));
         }
-        out.push(parse_finite(tag, attr, &s[st..])?);
+        out.push(parse_finite(tag, attr, slice)?);
+        Ok(())
+    };
+    let mut start: Option<usize> = None;
+    let mut prev = b' ';
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let sign_split = (b == b'-' || b == b'+') && !matches!(prev, b'e' | b'E');
+        let sep = b == b',' || b.is_ascii_whitespace();
+        if (sep || (sign_split && start.is_some()))
+            && let Some(st) = start.take()
+        {
+            push_num(&s[st..i])?;
+        }
+        if !sep && start.is_none() {
+            start = Some(i);
+        }
+        prev = b;
+    }
+    if let Some(st) = start {
+        push_num(&s[st..])?;
     }
     Ok(out)
 }

@@ -1,6 +1,8 @@
 //! Windows login-item backend via per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 //! and `Explorer\StartupApproved\Run` (for detecting entries disabled in Task Manager / Settings).
 
+use std::borrow::Cow;
+
 use super::LoginItemStatus;
 
 /// Per-user Run key executed at interactive Windows logon.
@@ -20,9 +22,9 @@ pub(super) const HRESULT_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
 pub(super) const HRESULT_ACCESS_DENIED: i32 = 0x8007_0005_u32 as i32;
 
 /// Quotes one command-line argument according to Win32 `CommandLineToArgvW` rules.
-pub(super) fn quote_win32_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
-        return arg.to_owned();
+pub(super) fn quote_win32_arg(arg: &str) -> Cow<'_, str> {
+    if !arg.is_empty() && !arg.as_bytes().iter().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return Cow::Borrowed(arg);
     }
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('"');
@@ -50,7 +52,7 @@ pub(super) fn quote_win32_arg(arg: &str) -> String {
         out.push('\\');
     }
     out.push('"');
-    out
+    Cow::Owned(out)
 }
 
 /// Formats a Windows `Run` registry value: quoted executable path followed by quoted arguments.
@@ -119,6 +121,8 @@ pub(super) mod live {
     };
     use crate::login_item::{LoginItemError, LoginItemOptions, LoginItemStatus, resolve_app_id};
 
+    #[cold]
+    #[inline(never)]
     fn map_reg_err(what: &str, code: i32, err: &dyn std::fmt::Display) -> LoginItemError {
         if is_hresult_access_denied(code) {
             LoginItemError::Denied(format!("{what}: {err}"))

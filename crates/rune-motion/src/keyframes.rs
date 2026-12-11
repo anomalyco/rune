@@ -146,6 +146,17 @@ impl AnimationStore {
             for (k, frame) in frames.iter().enumerate() {
                 let v = lanes(&frame.value());
                 let dur = frame.duration();
+                // Catmull-Rom: the next keyframe's lanes and duration when this one and the next are
+                // both cubic. Resolved once per keyframe, not once per lane.
+                let next_cubic = match *frame {
+                    Keyframe::Cubic { .. } => {
+                        match frames.get(k + 1).or_else(|| if kf.repeat > 1 { frames.first() } else { None }) {
+                            Some(Keyframe::Cubic { value, duration: d2 }) => Some((lanes(value), *d2)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
                 for i in 0..n {
                     let (curve, vel) = match *frame {
                         Keyframe::Linear { duration, easing, .. } => (Curve::Tween { duration, easing }, Some(0.0)),
@@ -153,14 +164,7 @@ impl AnimationStore {
                         Keyframe::Move { .. } => (Curve::Instant, None),
                         Keyframe::Cubic { duration, .. } => {
                             // Catmull-Rom tangent at this keyframe's end, if the next one is cubic too.
-                            let next = frames.get(k + 1).or(if kf.repeat > 1 { frames.first() } else { None });
-                            let m = match next {
-                                Some(Keyframe::Cubic { value, duration: d2 }) => {
-                                    let nv = lanes(value);
-                                    (nv[i] - prev[i]) / (duration + d2).max(1e-6)
-                                }
-                                _ => 0.0,
-                            };
+                            let m = next_cubic.as_ref().map_or(0.0, |(nv, d2)| (nv[i] - prev[i]) / (duration + d2).max(1e-6));
                             (Curve::Hermite { duration, end_velocity: m }, None)
                         }
                     };

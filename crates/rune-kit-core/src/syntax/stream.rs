@@ -5,13 +5,19 @@
 //! code blocks) promote into a bounded LRU of [`SyntaxSession`]s so each appended chunk tokenizes
 //! and maps only its newly settled lines and unfinished tail.
 
-use std::cell::RefCell;
+mod lexers;
+
+pub(super) use lexers::LEXERS;
+#[cfg(test)]
+pub(super) use lexers::Lexers;
+pub(crate) use lexers::lex_uncached;
+
 use std::ops::Range;
 use std::rc::Rc;
 
 use rune_highlights::{Lang, LineBytePos, LineEnding, LineStatus, SessionConfig, SessionEdit, Token};
 
-use super::{Highlight, MAX_TOKENS, Paint, SYNTAX_GAUGE, SyntaxSession, SyntaxTheme, kind, rest_syntax_cache};
+use super::{Highlight, MAX_TOKENS, Paint, SyntaxSession, SyntaxTheme, kind};
 
 pub(super) const MAX_STREAMS: usize = 4;
 pub(super) const MAX_LAST: usize = 4;
@@ -20,29 +26,122 @@ pub(super) const MAX_LAST: usize = 4;
 /// memory plus disjoint wrapper buffers).
 pub(super) const STREAM_CACHE_BYTES: usize = 2 << 20;
 
-/// Commits an idle streaming session stays cached during sustained drawing before active eviction
-/// once retained stream state exceeds half of [`STREAM_CACHE_BYTES`].
-const STREAM_STALE_COMMITS: u64 = 1024;
-
 /// Per-line highlight scratch threshold above which `shrink_to` hysteresis reclaims slack.
 const LINE_SCRATCH_SHRINK_THRESHOLD: usize = 4096;
 
 /// Minimum retained element/byte floor for 4× hysteresis shrinking of reusable stream buffers.
 const STREAM_BUFFER_MIN_CAP: usize = 64;
 
+/// Byte length of the head and tail sentinels kept inline on [`CachedStream`] for O(1) prefix
+/// mismatch rejection in [`CachedStream::continues`].
+const SETTLED_SENTINEL_LEN: usize = 64;
+
+/// Chunk-boundary-independent 128-bit streaming byte hash (8 B/step) incrementally updated as
+/// lines settle in [`CachedStream::flush_and_collect`].
+#[derive(Clone, Copy)]
+struct SettledPrefixHash {
+    a: u64,
+    b: u64,
+    rem: [u8; 8],
+    rem_len: u8,
+}
+
+impl SettledPrefixHash {
+    const SEED_A: u64 = 0x9e37_79b9_7f4a_7c15;
+    const SEED_B: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const MUL_A: u64 = 0x517c_c1b7_2722_0a95;
+    const MUL_B: u64 = 0x94d0_49bb_1331_11eb;
+
+    #[inline]
+    const fn new() -> Self {
+        Self { a: Self::SEED_A, b: Self::SEED_B, rem: [0; 8], rem_len: 0 }
+    }
+
+    #[inline]
+    fn mix(&mut self, w: u64) {
+        self.a = (self.a.rotate_left(5) ^ w).wrapping_mul(Self::MUL_A);
+        self.b = (self.b.rotate_right(11) ^ w.wrapping_mul(Self::MUL_A)).wrapping_mul(Self::MUL_B);
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        if self.rem_len > 0 {
+            let have = self.rem_len as usize;
+            let take = (8 - have).min(bytes.len());
+            self.rem[have..have + take].copy_from_slice(&bytes[..take]);
+            self.rem_len += take as u8;
+            bytes = &bytes[take..];
+            if self.rem_len == 8 {
+                let w = u64::from_le_bytes(self.rem);
+                self.mix(w);
+                self.rem = [0; 8];
+                self.rem_len = 0;
+            }
+        }
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.mix(u64::from_le_bytes(c));
+        }
+        if !tail.is_empty() {
+            self.rem[..tail.len()].copy_from_slice(tail);
+            self.rem_len = tail.len() as u8;
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> (u64, u64) {
+        let (mut a, mut b) = (self.a, self.b);
+        if self.rem_len > 0 {
+            let n = self.rem_len as usize;
+            let mut pad = [0u8; 8];
+            pad[..n].copy_from_slice(&self.rem[..n]);
+            let w = u64::from_le_bytes(pad);
+            a = (a.rotate_left(5) ^ w ^ (n as u64)).wrapping_mul(Self::MUL_A);
+            b = (b.rotate_right(11) ^ w.wrapping_mul(Self::MUL_A) ^ ((n as u64) << 32)).wrapping_mul(Self::MUL_B);
+        }
+        a = (a ^ (a >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        b = (b ^ (b >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        (a ^ (a >> 33), b ^ (b >> 27))
+    }
+
+    #[inline]
+    fn matches(&self, bytes: &[u8]) -> bool {
+        let mut fresh = Self::new();
+        fresh.update(bytes);
+        fresh.finish() == self.finish()
+    }
+}
+
+fn update_settled_sentinels(
+    head: &mut [u8; SETTLED_SENTINEL_LEN],
+    tail: &mut [u8; SETTLED_SENTINEL_LEN],
+    start_off: usize,
+    chunk: &[u8],
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    if start_off < SETTLED_SENTINEL_LEN {
+        let take = (SETTLED_SENTINEL_LEN - start_off).min(chunk.len());
+        head[start_off..start_off + take].copy_from_slice(&chunk[..take]);
+    }
+    let prev_tail = start_off.min(SETTLED_SENTINEL_LEN);
+    if chunk.len() >= SETTLED_SENTINEL_LEN {
+        tail.copy_from_slice(&chunk[chunk.len() - SETTLED_SENTINEL_LEN..]);
+    } else if prev_tail + chunk.len() <= SETTLED_SENTINEL_LEN {
+        tail[prev_tail..prev_tail + chunk.len()].copy_from_slice(chunk);
+    } else {
+        let keep = SETTLED_SENTINEL_LEN - chunk.len();
+        let drop_left = prev_tail - keep;
+        tail.copy_within(drop_left..prev_tail, 0);
+        tail[keep..SETTLED_SENTINEL_LEN].copy_from_slice(chunk);
+    }
+}
+
 #[inline]
 fn shrink_vec_hysteresis<T>(vec: &mut Vec<T>, min_cap: usize) {
     let target = vec.len().saturating_mul(2).max(min_cap);
     if vec.capacity() > target.saturating_mul(2) {
         vec.shrink_to(target);
-    }
-}
-
-#[inline]
-fn shrink_string_hysteresis(s: &mut String, min_cap: usize) {
-    let target = s.len().saturating_mul(2).max(min_cap);
-    if s.capacity() > target.saturating_mul(2) {
-        s.shrink_to(target);
     }
 }
 
@@ -82,10 +181,51 @@ pub(super) fn push_highlights(out: &mut Vec<Highlight>, capped: &mut bool, runs:
     MAPPED_TOKENS.with(|c| c.set(c.get() + mapped));
 }
 
+enum StreamSpanBuf {
+    Full(rune::text::CertifiedSpans),
+    Color { spans: Vec<rune::ColorSpan>, rc: Option<Rc<[rune::ColorSpan]>> },
+}
+
+impl StreamSpanBuf {
+    fn clear(&mut self) {
+        match self {
+            Self::Full(s) => s.clear(),
+            Self::Color { spans, rc } => { spans.clear(); *rc = None; }
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Full(s) => s.truncate(len),
+            Self::Color { spans, rc } if len < spans.len() => { spans.truncate(len); *rc = None; }
+            Self::Color { .. } => {}
+        }
+    }
+
+    fn shrink_hysteresis(&mut self) {
+        match self {
+            Self::Full(s) => {
+                let target = s.len().saturating_mul(2).max(STREAM_BUFFER_MIN_CAP);
+                if s.capacity() > target.saturating_mul(2) { s.shrink_to(target); }
+            }
+            Self::Color { spans, .. } => shrink_vec_hysteresis(spans, STREAM_BUFFER_MIN_CAP),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Full(s) => s.capacity() * size_of::<rune::Span>(),
+            Self::Color { spans, rc } => {
+                spans.capacity() * size_of::<rune::ColorSpan>() + rc.as_ref().map_or(0, |r| size_of_val(r.as_ref()))
+            }
+        }
+    }
+}
+
 struct ThemedStreamSpans {
     theme: SyntaxTheme,
     offset: usize,
-    spans: rune::text::CertifiedSpans,
+    buf: StreamSpanBuf,
 }
 
 /// One active streaming [`SyntaxSession`] paired with its already-mapped settled [`Highlight`]s,
@@ -100,6 +240,12 @@ pub(super) struct CachedStream {
     settled_lines: usize,
     /// Byte offset right after the last settled `\n` (`0` before any line settles).
     settled_bytes: usize,
+    /// Incremental 128-bit hash of the settled prefix `0..settled_bytes`.
+    settled_hash: SettledPrefixHash,
+    /// First `min(settled_bytes, 64)` bytes of the settled prefix for O(1) mismatch rejection.
+    settled_head: [u8; SETTLED_SENTINEL_LEN],
+    /// Last `min(settled_bytes, 64)` bytes of the settled prefix for O(1) mismatch rejection.
+    settled_tail: [u8; SETTLED_SENTINEL_LEN],
     /// How many entries of `highlights` belong to settled lines.
     settled: usize,
     /// Whether `highlights[..settled]` already hit `MAX_TOKENS` and broke.
@@ -110,6 +256,9 @@ pub(super) struct CachedStream {
     themed: Option<ThemedStreamSpans>,
     /// The `rune::commit_generation()` when this stream was last used.
     commit: u64,
+    /// Consecutive [`lexers::Lexers::trim_unused`] ticks elapsed without this stream being accessed or
+    /// extended; reset to `0` on access, reset, or extension.
+    idle_trims: u8,
 }
 
 impl CachedStream {
@@ -126,11 +275,15 @@ impl CachedStream {
             line_scratch: Vec::new(),
             settled_lines: 0,
             settled_bytes: 0,
+            settled_hash: SettledPrefixHash::new(),
+            settled_head: [0; SETTLED_SENTINEL_LEN],
+            settled_tail: [0; SETTLED_SENTINEL_LEN],
             settled: 0,
             capped: false,
             rc: None,
             themed: None,
             commit: rune::commit_generation(),
+            idle_trims: 0,
         };
         cs.flush_and_collect(code);
         cs
@@ -140,17 +293,32 @@ impl CachedStream {
         self.highlights.clear();
         self.settled_lines = 0;
         self.settled_bytes = 0;
+        self.settled_hash = SettledPrefixHash::new();
+        self.settled_head = [0; SETTLED_SENTINEL_LEN];
+        self.settled_tail = [0; SETTLED_SENTINEL_LEN];
         self.settled = 0;
         self.capped = false;
         if let Some(t) = &mut self.themed {
-            t.spans.clear();
+            t.buf.clear();
         }
     }
 
-    fn continues(&mut self, code: &str) -> bool {
+    pub(super) fn continues(&mut self, code: &str) -> bool {
         if self.settled_bytes == 0 || code.len() < self.settled_bytes || self.session.is_faulted() {
             return false;
         }
+        let prefix = &code.as_bytes()[..self.settled_bytes];
+        let n = self.settled_bytes.min(SETTLED_SENTINEL_LEN);
+        let matched = prefix[..n] == self.settled_head[..n]
+            && prefix[self.settled_bytes - n..] == self.settled_tail[..n]
+            && self.settled_hash.matches(prefix);
+        #[cfg(debug_assertions)]
+        assert_eq!(matched, self.continues_slow(code));
+        matched
+    }
+
+    #[cfg(debug_assertions)]
+    fn continues_slow(&mut self, code: &str) -> bool {
         let mut pos = 0usize;
         for line in 0..self.settled_lines {
             let Some(text) = self.session.line_text(line) else { return false };
@@ -189,16 +357,14 @@ impl CachedStream {
 
     fn reset(&mut self, code: &str) {
         self.commit = rune::commit_generation();
+        self.idle_trims = 0;
         self.session.reset(code);
         self.clear_settled();
         self.rc = None;
         self.flush_and_collect(code);
         shrink_vec_hysteresis(&mut self.highlights, STREAM_BUFFER_MIN_CAP);
         if let Some(t) = &mut self.themed {
-            let target = t.spans.len().saturating_mul(2).max(STREAM_BUFFER_MIN_CAP);
-            if t.spans.capacity() > target.saturating_mul(2) {
-                t.spans.shrink_to(target);
-            }
+            t.buf.shrink_hysteresis();
         }
         if self.line_scratch.capacity() > LINE_SCRATCH_SHRINK_THRESHOLD {
             self.line_scratch = Vec::new();
@@ -207,6 +373,7 @@ impl CachedStream {
 
     fn update_continuing(&mut self, code: &str) {
         self.commit = rune::commit_generation();
+        self.idle_trims = 0;
         // Once settled lines already hit MAX_TOKENS and broke, any extension of that prefix
         // yields the exact same highlights without lexing or mapping more tokens.
         if self.capped {
@@ -226,7 +393,7 @@ impl CachedStream {
             Ok(report) if !report.next_pending_line.is_some_and(|n| n < self.settled_lines) => {
                 self.highlights.truncate(self.settled);
                 if let Some(t) = &mut self.themed {
-                    t.spans.truncate(self.settled);
+                    t.buf.truncate(self.settled);
                 }
             }
             Ok(_) => self.clear_settled(),
@@ -259,8 +426,22 @@ impl CachedStream {
         let mut line = self.settled_lines;
         let mut off = self.settled_bytes;
         while off < target_settled && line < lc {
-            let line_len = self.session.line_text(line).map_or(0, str::len);
-            let end_len = self.session.line_ending(line).map_or(0, LineEnding::len_bytes);
+            let line_len = if let Some(text) = self.session.line_text(line) {
+                let bytes = text.as_bytes();
+                self.settled_hash.update(bytes);
+                update_settled_sentinels(&mut self.settled_head, &mut self.settled_tail, off, bytes);
+                bytes.len()
+            } else {
+                0
+            };
+            let end_len = if let Some(ending) = self.session.line_ending(line) {
+                let bytes = ending.as_str().as_bytes();
+                self.settled_hash.update(bytes);
+                update_settled_sentinels(&mut self.settled_head, &mut self.settled_tail, off + line_len, bytes);
+                bytes.len()
+            } else {
+                0
+            };
             let kept_going = self.push_session_line(line, off, true);
             off += line_len + end_len;
             line += 1;
@@ -311,13 +492,6 @@ impl CachedStream {
         ok
     }
 
-    fn shrink_scratch(&mut self) {
-        self.session.shrink_scratch();
-        self.line_scratch = Vec::new();
-        self.themed = None;
-        shrink_vec_hysteresis(&mut self.highlights, STREAM_BUFFER_MIN_CAP);
-    }
-
     /// Soft-trims temporary scratch and oversized slack while preserving settled streaming state
     /// and the certified span frontier.
     fn trim_scratch(&mut self) {
@@ -327,10 +501,7 @@ impl CachedStream {
         }
         shrink_vec_hysteresis(&mut self.highlights, STREAM_BUFFER_MIN_CAP);
         if let Some(t) = &mut self.themed {
-            let target = t.spans.len().saturating_mul(2).max(STREAM_BUFFER_MIN_CAP);
-            if t.spans.capacity() > target.saturating_mul(2) {
-                t.spans.shrink_to(target);
-            }
+            t.buf.shrink_hysteresis();
         }
     }
 
@@ -340,28 +511,50 @@ impl CachedStream {
 
     fn certified_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> rune::text::CertifiedSpans {
         let slot = match &mut self.themed {
-            Some(t) if t.theme == *theme && t.offset == offset => {
-                if t.spans.len() > self.highlights.len() {
-                    t.spans.clear();
-                }
-                t
-            }
+            Some(t) if t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Full(_)) => t,
             slot => slot.insert(ThemedStreamSpans {
                 theme: *theme,
                 offset,
-                spans: rune::text::CertifiedSpans::with_capacity(self.highlights.len()),
+                buf: StreamSpanBuf::Full(rune::text::CertifiedSpans::with_capacity(self.highlights.len())),
             }),
         };
-        let from = slot.spans.len();
+        let StreamSpanBuf::Full(spans) = &mut slot.buf else { unreachable!() };
+        if spans.len() > self.highlights.len() {
+            spans.clear();
+        }
+        let from = spans.len();
         if from < self.highlights.len() {
-            theme.append_certified_spans(&self.highlights[from..], offset, &mut slot.spans);
+            theme.append_certified_spans(&self.highlights[from..], offset, spans);
         }
-        let used = slot.spans.len();
-        let cap = slot.spans.capacity();
+        let used = spans.len();
+        let cap = spans.capacity();
         if cap > LINE_SCRATCH_SHRINK_THRESHOLD && used.saturating_mul(4) < cap {
-            slot.spans.shrink_to(used.saturating_mul(2).max(LINE_SCRATCH_SHRINK_THRESHOLD));
+            spans.shrink_to(used.saturating_mul(2).max(LINE_SCRATCH_SHRINK_THRESHOLD));
         }
-        slot.spans.clone()
+        spans.clone()
+    }
+
+    fn color_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> Rc<[rune::ColorSpan]> {
+        let slot = match &mut self.themed {
+            Some(t) if t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Color { .. }) => t,
+            slot => slot.insert(ThemedStreamSpans {
+                theme: *theme,
+                offset,
+                buf: StreamSpanBuf::Color { spans: Vec::with_capacity(self.highlights.len()), rc: None },
+            }),
+        };
+        let StreamSpanBuf::Color { spans, rc } = &mut slot.buf else { unreachable!() };
+        if spans.len() > self.highlights.len() { spans.clear(); *rc = None; }
+        let from = spans.len();
+        if from < self.highlights.len() {
+            theme.append_color_spans(&self.highlights[from..], offset, spans);
+            *rc = None;
+        }
+        let (used, cap) = (spans.len(), spans.capacity());
+        if cap > LINE_SCRATCH_SHRINK_THRESHOLD && used.saturating_mul(4) < cap {
+            spans.shrink_to(used.saturating_mul(2).max(LINE_SCRATCH_SHRINK_THRESHOLD));
+        }
+        rc.get_or_insert_with(|| Rc::from(spans.as_slice())).clone()
     }
 
     #[cfg(test)]
@@ -369,321 +562,14 @@ impl CachedStream {
         self.session.inner().lang()
     }
 
-    /// Disjoint wrapper heap bytes not already leased by `self.session` on [`SYNTAX_GAUGE`].
+    /// Disjoint wrapper heap bytes not already leased by `self.session` on [`super::SYNTAX_GAUGE`].
     pub(super) fn extra_bytes(&self) -> usize {
         let rc_bytes = self.rc.as_ref().map_or(0, |r| size_of_val(r.as_ref()));
-        let themed_bytes = self.themed.as_ref().map_or(0, |t| t.spans.capacity() * size_of::<rune::Span>());
+        let themed_bytes = self.themed.as_ref().map_or(0, |t| t.buf.bytes());
         (self.highlights.capacity() + self.line_scratch.capacity()) * size_of::<Highlight>() + rc_bytes + themed_bytes
     }
 
     fn bytes(&self) -> usize {
         self.session.memory_bytes() + self.extra_bytes()
-    }
-}
-
-thread_local! {
-    // Pure font-independent syntax lexers shared across windows; rested once all runtimes rest.
-    pub(super) static LEXERS: RefCell<Lexers> = {
-        rune::register_thread_rest_hook(rest_syntax_cache);
-        rune::register_thread_trim_hook(super::trim_unused);
-        RefCell::new(Lexers::default())
-    };
-}
-
-/// The thread's lexers: one reusable one-shot lexer for small stateless snippets, and a small LRU
-/// of [`SyntaxSession`]-backed [`CachedStream`]s for growing sources (streaming code blocks).
-pub(super) struct Lexers {
-    pub(super) whole: rune_highlights::Highlighter,
-    /// Active streaming sources (MRU at the back), bounded by `MAX_STREAMS` and `STREAM_CACHE_BYTES`.
-    pub(super) streams: Vec<CachedStream>,
-    /// Recent whole sources (MRU at the back), to spot ones that grow into streams.
-    pub(super) last: Vec<(Lang, String)>,
-    /// Last single-line streaming prefix (no `\n`), reused across unchanged mid-line redraws.
-    pub(super) single_line: Option<(Lang, String, Rc<[Highlight]>)>,
-    /// Tracks disjoint lexer memory (`whole` linear memory + `extra_bytes` + `last` + `single_line`);
-    /// each `SyntaxSession` owns its own `procwatch::Lease` on [`SYNTAX_GAUGE`].
-    pub(super) gauge: procwatch::Lease,
-}
-
-impl Default for Lexers {
-    fn default() -> Self {
-        Self {
-            whole: rune_highlights::Highlighter::default(),
-            streams: Vec::new(),
-            last: Vec::new(),
-            single_line: None,
-            gauge: procwatch::Lease::empty(&SYNTAX_GAUGE),
-        }
-    }
-}
-
-impl Lexers {
-    fn find_stream(&mut self, lang: Lang, code: &str) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None;
-        for (i, s) in self.streams.iter_mut().enumerate() {
-            if s.session.inner().lang() == lang && s.continues(code) {
-                let len = s.settled_bytes;
-                if best.is_none_or(|(bi, bl)| (len, i) > (bl, bi)) {
-                    best = Some((i, len));
-                }
-            }
-        }
-        let (i, _) = best?;
-        let back = self.streams.len() - 1;
-        if i != back {
-            self.streams[i..].rotate_left(1);
-        }
-        Some(back)
-    }
-
-    fn remember_last(&mut self, lang: Lang, code: &str) {
-        if let Some(i) = self
-            .last
-            .iter()
-            .enumerate()
-            .filter(|(_, (l, prev))| *l == lang && code.starts_with(prev.as_str()))
-            .max_by_key(|(i, (_, prev))| (prev.len(), *i))
-            .map(|(i, _)| i)
-        {
-            let back = self.last.len() - 1;
-            if i != back {
-                self.last[i..].rotate_left(1);
-            }
-            let slot = &mut self.last[back].1;
-            if code.len() > slot.len() {
-                slot.push_str(&code[slot.len()..]);
-            }
-            self.sync_gauge();
-            return;
-        }
-        if self.last.len() >= MAX_LAST {
-            self.last.rotate_left(1);
-            if let Some(back) = self.last.last_mut() {
-                back.0 = lang;
-                back.1.clear();
-                back.1.push_str(code);
-                if back.1.capacity() > 4096 && back.1.capacity() > code.len().saturating_mul(4) {
-                    back.1.shrink_to_fit();
-                }
-            }
-        } else {
-            self.last.push((lang, code.to_owned()));
-        }
-        self.sync_gauge();
-    }
-
-    pub(super) fn stream_bytes(&self) -> usize {
-        self.streams.iter().map(CachedStream::bytes).sum()
-    }
-
-    pub(super) fn single_line_bytes(&self) -> usize {
-        self.single_line.as_ref().map_or(0, |(_, s, r)| s.capacity() + size_of_val(r.as_ref()))
-    }
-
-    fn sync_gauge(&mut self) {
-        if !procwatch::gauges_enabled() {
-            return;
-        }
-        let whole = self.whole.heap_bytes();
-        let extra: usize = self.streams.iter().map(CachedStream::extra_bytes).sum();
-        let last: usize = self.last.iter().map(|(_, s)| s.capacity()).sum();
-        self.gauge.set(whole.saturating_add(extra).saturating_add(last).saturating_add(self.single_line_bytes()));
-    }
-
-    fn evict_streams(&mut self) {
-        let now = rune::commit_generation();
-        if now > 0 && self.stream_bytes() > STREAM_CACHE_BYTES / 2 {
-            self.streams.retain(|s| {
-                s.commit == 0
-                    || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS
-                    || rune::is_live_commit(s.commit)
-            });
-        }
-        while self.streams.len() > MAX_STREAMS || (self.streams.len() > 1 && self.stream_bytes() > STREAM_CACHE_BYTES) {
-            self.streams.remove(0);
-        }
-        self.sync_gauge();
-    }
-
-    pub(super) fn highlights_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
-        // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
-        if let Some(i) = self.find_stream(lang, code) {
-            self.streams[i].update_continuing(code);
-            let out = self.streams[i].rc();
-            self.evict_streams();
-            return out;
-        }
-        // 2. Recent whole source strictly extended with at least one finished line: promote once.
-        if code.contains('\n')
-            && let Some(i) = self
-                .last
-                .iter()
-                .enumerate()
-                .filter(|(_, (l, prev))| *l == lang && code.len() > prev.len() && code.starts_with(prev.as_str()))
-                .max_by_key(|(i, (_, prev))| (prev.len(), *i))
-                .map(|(i, _)| i)
-        {
-            self.last.remove(i);
-            let mut cs = CachedStream::from_code(lang, code);
-            let out = cs.rc();
-            self.streams.push(cs);
-            self.evict_streams();
-            return out;
-        }
-        // 3. One-shot snippet: reuse single Wasm buffer and remember to spot growth next call.
-        let tokens = self.whole.highlight(lang, code);
-        self.remember_last(lang, code);
-        let mut out = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
-        let mut capped = false;
-        push_highlights(&mut out, &mut capped, &tokens);
-        out.into()
-    }
-
-    /// Highlights a live, still-growing code prefix through [`CachedStream`] without inserting
-    /// superseded prefixes into [`super::CACHE`].
-    pub(super) fn highlights_streaming_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
-        if let Some(i) = self.find_stream(lang, code) {
-            self.streams[i].update_continuing(code);
-            let out = self.streams[i].rc();
-            self.evict_streams();
-            return out;
-        }
-        if code.contains('\n') {
-            self.last.retain(|(l, prev)| !(*l == lang && code.starts_with(prev.as_str())));
-            if self.single_line.as_ref().is_some_and(|(l, prev, _)| *l == lang && code.starts_with(prev.as_str())) {
-                self.single_line = None;
-            }
-            let out = if let Some(i) = self.streams.iter().position(|s| s.session.inner().lang() == lang).filter(|&i| {
-                self.streams.len() >= MAX_STREAMS
-                    || self.stream_bytes().saturating_add(self.streams[i].bytes()) > STREAM_CACHE_BYTES
-            }) {
-                let back = self.streams.len() - 1;
-                if i != back {
-                    self.streams[i..].rotate_left(1);
-                }
-                self.streams[back].reset(code);
-                self.streams[back].rc()
-            } else {
-                let mut cs = CachedStream::from_code(lang, code);
-                let out = cs.rc();
-                self.streams.push(cs);
-                out
-            };
-            self.evict_streams();
-            return out;
-        }
-        if let Some((prev_lang, prev_code, out)) = &self.single_line
-            && *prev_lang == lang
-            && prev_code == code
-        {
-            return out.clone();
-        }
-        let tokens = self.whole.highlight(lang, code);
-        let mut out_vec = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
-        let mut capped = false;
-        push_highlights(&mut out_vec, &mut capped, &tokens);
-        let out: Rc<[Highlight]> = out_vec.into();
-        match &mut self.single_line {
-            Some((slot_lang, slot_code, slot_out)) => {
-                *slot_lang = lang;
-                slot_code.clear();
-                slot_code.push_str(code);
-                if slot_code.capacity() > 4096 && slot_code.capacity() > code.len().saturating_mul(4) {
-                    slot_code.shrink_to_fit();
-                }
-                *slot_out = out.clone();
-            }
-            None => {
-                self.single_line = Some((lang, code.to_owned(), out.clone()));
-            }
-        }
-        self.sync_gauge();
-        out
-    }
-
-    /// Converts a live, still-growing code prefix into themed [`rune::text::CertifiedSpans`],
-    /// reusing settled spans up to the session's certified stable frontier without inserting
-    /// superseded prefixes into [`super::CACHE`].
-    pub(super) fn certified_spans_streaming(
-        &mut self,
-        lang: Lang,
-        code: &str,
-        theme: &SyntaxTheme,
-        offset: usize,
-    ) -> rune::text::CertifiedSpans {
-        if let Some(i) = self.find_stream(lang, code) {
-            self.streams[i].update_continuing(code);
-            let out = self.streams[i].certified_spans(theme, offset);
-            self.evict_streams();
-            return out;
-        }
-        if code.contains('\n') {
-            self.last.retain(|(l, prev)| !(*l == lang && code.starts_with(prev.as_str())));
-            if self.single_line.as_ref().is_some_and(|(l, prev, _)| *l == lang && code.starts_with(prev.as_str())) {
-                self.single_line = None;
-            }
-            let out = if let Some(i) = self.streams.iter().position(|s| s.session.inner().lang() == lang).filter(|&i| {
-                self.streams.len() >= MAX_STREAMS
-                    || self.stream_bytes().saturating_add(self.streams[i].bytes()) > STREAM_CACHE_BYTES
-            }) {
-                let back = self.streams.len() - 1;
-                if i != back {
-                    self.streams[i..].rotate_left(1);
-                }
-                self.streams[back].reset(code);
-                self.streams[back].certified_spans(theme, offset)
-            } else {
-                let mut cs = CachedStream::from_code(lang, code);
-                let out = cs.certified_spans(theme, offset);
-                self.streams.push(cs);
-                out
-            };
-            self.evict_streams();
-            return out;
-        }
-        let hl = self.highlights_streaming_rc(lang, code);
-        theme.certified_spans(&hl, offset)
-    }
-
-    pub(super) fn trim_unused(&mut self) {
-        self.whole.shrink_idle();
-        let now = rune::commit_generation();
-        if now > 0 {
-            self.streams.retain(|s| {
-                s.commit == 0
-                    || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS
-                    || rune::is_live_commit(s.commit)
-            });
-        }
-        if self.streams.is_empty() && self.streams.capacity() > 0 {
-            self.streams.shrink_to_fit();
-        }
-        for s in &mut self.streams {
-            s.trim_scratch();
-        }
-        for (_, code) in &mut self.last {
-            shrink_string_hysteresis(code, STREAM_BUFFER_MIN_CAP);
-        }
-        if let Some((_, code, _)) = &mut self.single_line {
-            shrink_string_hysteresis(code, STREAM_BUFFER_MIN_CAP);
-        }
-        self.sync_gauge();
-    }
-
-    pub(super) fn rest(&mut self) {
-        self.whole.shrink_idle();
-        self.streams.retain(|s| rune::is_live_commit(s.commit));
-        if self.streams.capacity() > self.streams.len() {
-            self.streams.shrink_to_fit();
-        }
-        for s in &mut self.streams {
-            s.shrink_scratch();
-        }
-        self.last.clear();
-        if self.last.capacity() > 0 {
-            self.last.shrink_to_fit();
-        }
-        self.single_line = None;
-        self.sync_gauge();
     }
 }

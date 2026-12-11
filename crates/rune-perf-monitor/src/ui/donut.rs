@@ -27,12 +27,16 @@ pub fn extract_stage_slices(
     for (key, label, ramp) in STAGE_DEFS {
         let ms = stages.group_lookup(key);
         known_sum += ms;
-        slices.push(StageSlice {
-            key,
-            label,
-            ramp,
-            ms,
-        });
+        // Keep only positive slices here; every residual pushed below is already positive, so no
+        // trailing `retain` pass is needed (`> 0.0` also drops NaN, as the `retain` did).
+        if ms > 0.0 {
+            slices.push(StageSlice {
+                key,
+                label,
+                ramp,
+                ms,
+            });
+        }
     }
     let explicit_other = stages.group_lookup("other");
     let raw_pacing = stages.group_lookup("pacing");
@@ -77,7 +81,6 @@ pub fn extract_stage_slices(
             total += unattributed;
         }
     }
-    slices.retain(|s| s.ms > 0.0);
     (slices, total)
 }
 

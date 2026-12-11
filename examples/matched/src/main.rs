@@ -44,7 +44,13 @@ const NAMES: [&str; 4] = ["Dusk", "Lake", "Haze", "Dune"];
 fn picture(i: usize) -> Pixels {
     let (w, h) = (320u32, 240u32);
     let (sky, ground, sun) = SCENES[i];
-    let mix = |a: [u8; 3], b: [u8; 3], t: f32| a.map(|v| v as f32).iter().zip(b).map(|(a, b)| a + (b as f32 - a) * t).collect::<Vec<_>>();
+    let mix = |a: [u8; 3], b: [u8; 3], t: f32| -> [f32; 3] {
+        [
+            a[0] as f32 + (b[0] as f32 - a[0] as f32) * t,
+            a[1] as f32 + (b[1] as f32 - a[1] as f32) * t,
+            a[2] as f32 + (b[2] as f32 - a[2] as f32) * t,
+        ]
+    };
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -53,12 +59,22 @@ fn picture(i: usize) -> Pixels {
             // Ground coverage of this pixel, anti-aliased over one pixel row.
             let land = ((v - horizon) * h as f32 + 0.5).clamp(0.0, 1.0);
             let air = mix(sky, ground, (v / horizon).min(1.0).powf(2.2) * 0.5);
-            let d = ((u - 0.3 - 0.12 * i as f32).powi(2) + ((v - 0.42) * 0.75).powi(2)).sqrt();
+            let du = u - 0.3 - 0.12 * i as f32;
+            let dv = (v - 0.42) * 0.75;
+            let d = (du * du + dv * dv).sqrt();
             let glow = (1.0 - (d / 0.16)).clamp(0.0, 1.0).powf(0.6);
-            let air: Vec<f32> = air.iter().zip(sun).map(|(a, b)| a + (b as f32 - a) * glow).collect();
+            let air = [
+                air[0] + (sun[0] as f32 - air[0]) * glow,
+                air[1] + (sun[1] as f32 - air[1]) * glow,
+                air[2] + (sun[2] as f32 - air[2]) * glow,
+            ];
             let soil = mix(ground, [10, 10, 16], (v - horizon).max(0.0) * 1.6);
-            rgba.extend(air.iter().zip(soil).map(|(a, s)| (a + (s - a) * land).clamp(0.0, 255.0) as u8));
-            rgba.push(255);
+            rgba.extend_from_slice(&[
+                (air[0] + (soil[0] - air[0]) * land).clamp(0.0, 255.0) as u8,
+                (air[1] + (soil[1] - air[1]) * land).clamp(0.0, 255.0) as u8,
+                (air[2] + (soil[2] - air[2]) * land).clamp(0.0, 255.0) as u8,
+                255,
+            ]);
         }
     }
     let p = Pixels::new();

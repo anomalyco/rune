@@ -152,23 +152,19 @@ pub(crate) fn begin(takes_activation: bool, warm_launch: bool) -> Result<Beside,
 /// registered default: the user's own setting and that argument still win.
 /// `RUNE_APPKIT_RESTORES` keeps AppKit's order.
 pub(crate) fn ignore_saved_windows() {
-    use objc2::msg_send;
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_foundation::{NSString, NSUserDefaults};
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSDictionary, NSNumber, NSString, NSUserDefaults};
     if !ignores_saved_windows() { return; }
     autoreleasepool(|_| {
-        let (Some(number), Some(dictionary)) = (AnyClass::get(c"NSNumber"), AnyClass::get(c"NSDictionary")) else { return };
         let key = NSString::from_str(IGNORE_SAVED_WINDOWS);
-        // SAFETY: Foundation class methods with an object and a key; `registerDefaults:` takes
-        // the dictionary they make.
-        unsafe {
-            let yes: Option<Retained<AnyObject>> = msg_send![number, numberWithBool: Bool::YES];
-            let Some(yes) = yes else { return };
-            let values: Option<Retained<AnyObject>> = msg_send![dictionary, dictionaryWithObject: &*yes, forKey: &*key];
-            let Some(values) = values else { return };
-            let _: () = msg_send![&*NSUserDefaults::standardUserDefaults(), registerDefaults: &*values];
-        }
+        let yes = NSNumber::numberWithBool(true);
+        let yes: &AnyObject = &yes;
+        let values = NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[yes]);
+        // SAFETY: `registerDefaults:` wants a property-list dictionary: its one key is an
+        // `NSString` and its one value an `NSNumber` (a Boolean), both property-list types. A
+        // registered default is not written to the user's preferences.
+        unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&values) };
     });
 }
 
@@ -236,32 +232,26 @@ fn window_server_session() -> bool {
     true
 }
 
-/// Whether the app is the active one. `NSRunningApplication` answers on any thread.
+/// Whether the app is the active one. `NSRunningApplication` answers on any thread; the object
+/// is read and released on this thread, in this thread's own pool.
 fn active() -> bool {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    // SAFETY: a class method and a property read.
-    unsafe {
-        let Some(running) = AnyClass::get(c"NSRunningApplication") else { return true };
-        let current: *const AnyObject = msg_send![running, currentApplication];
-        if current.is_null() { return true; }
-        let active: Bool = msg_send![current, isActive];
-        active.as_bool()
-    }
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSRunningApplication;
+    autoreleasepool(|_| NSRunningApplication::currentApplication().isActive())
 }
 
 /// Makes one system symbol image, which loads AppKit's symbol catalogs. `NSImage` may be made
-/// on any thread.
+/// on any thread; this one is made and dropped here, in this thread's own pool. SF Symbols are
+/// macOS 11 and later (`NSImage.h`), and Rune's generic Intel target deploys to older macOS, so
+/// earlier systems skip the warm-up.
 fn symbol_image() {
-    use objc2::msg_send;
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSImage;
     use objc2_foundation::NSString;
+    if !objc2::available!(macos = 11.0) { return; }
     autoreleasepool(|_| {
-        let Some(image) = AnyClass::get(c"NSImage") else { return };
         let name = NSString::from_str("info.circle");
-        // SAFETY: a class method taking a string and a nullable string; the image is dropped here.
-        let _: Option<Retained<AnyObject>> = unsafe { msg_send![image, imageWithSystemSymbolName: &*name, accessibilityDescription: None::<&NSString>] };
+        let _image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None);
     });
 }
 

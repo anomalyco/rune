@@ -17,10 +17,10 @@ pub(crate) enum Container {
 
 impl Container {
     pub(crate) fn of(path: &Path) -> Result<Container, String> {
-        match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-            Some("mp4") => Ok(Container::Mp4),
-            Some("mov") => Ok(Container::Mov),
-            Some("webm") => Ok(Container::Webm),
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("mp4") => Ok(Container::Mp4),
+            Some(ext) if ext.eq_ignore_ascii_case("mov") => Ok(Container::Mov),
+            Some(ext) if ext.eq_ignore_ascii_case("webm") => Ok(Container::Webm),
             _ => Err(format!("--video {}: use a .mp4, .mov or .webm file", path.display())),
         }
     }
@@ -48,20 +48,27 @@ pub(crate) enum ProResProfile {
 
 /// Parses `--codec h264|hevc`.
 pub(crate) fn parse_video_codec(v: &str) -> Result<VideoCodec, String> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "h264" => Ok(VideoCodec::H264),
-        "hevc" | "h265" => Ok(VideoCodec::Hevc),
-        _ => Err(format!("--codec is h264 or hevc: {v}")),
+    let s = v.trim();
+    if s.eq_ignore_ascii_case("h264") {
+        Ok(VideoCodec::H264)
+    } else if s.eq_ignore_ascii_case("hevc") || s.eq_ignore_ascii_case("h265") {
+        Ok(VideoCodec::Hevc)
+    } else {
+        Err(["--codec is h264 or hevc: ", v].concat())
     }
 }
 
 /// Parses `--prores 4444|4444xq|422hq`.
 pub(crate) fn parse_prores_profile(v: &str) -> Result<ProResProfile, String> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "422hq" | "422-hq" => Ok(ProResProfile::Hq422),
-        "4444" => Ok(ProResProfile::ProRes4444),
-        "4444xq" | "4444-xq" => Ok(ProResProfile::ProRes4444Xq),
-        _ => Err(format!("--prores is 4444, 4444xq or 422hq: {v}")),
+    let s = v.trim();
+    if s.eq_ignore_ascii_case("422hq") || s.eq_ignore_ascii_case("422-hq") {
+        Ok(ProResProfile::Hq422)
+    } else if s.eq_ignore_ascii_case("4444") {
+        Ok(ProResProfile::ProRes4444)
+    } else if s.eq_ignore_ascii_case("4444xq") || s.eq_ignore_ascii_case("4444-xq") {
+        Ok(ProResProfile::ProRes4444Xq)
+    } else {
+        Err(["--prores is 4444, 4444xq or 422hq: ", v].concat())
     }
 }
 
@@ -70,14 +77,32 @@ pub(crate) fn parse_prores_profile(v: &str) -> Result<ProResProfile, String> {
 pub(crate) fn parse_crf(v: &str) -> Result<u8, String> {
     let s = v.trim();
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("--crf must be an integer in 0..=63: {v}"));
+        return Err(bad_crf(v));
     }
     let n = s
         .parse::<u8>()
         .ok()
         .filter(|&n| n <= 63)
-        .ok_or_else(|| format!("--crf must be an integer in 0..=63: {v}"))?;
+        .ok_or_else(|| bad_crf(v))?;
     Ok(n)
+}
+
+#[cold]
+#[inline(never)]
+fn bad_crf(v: &str) -> String {
+    ["--crf must be an integer in 0..=63: ", v].concat()
+}
+
+#[cold]
+#[inline(never)]
+fn crf_out_of_range(target: &str, max: u8, crf: u8) -> String {
+    format!("--crf for {target} must be in 0..={max} (got {crf})")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_bitrate(v: &str) -> String {
+    ["--bitrate must be a positive rate such as 20M or 8000k: ", v].concat()
 }
 
 /// Parses and canonicalizes `--bitrate RATE` (`<number>[k|K|m|M|g|G]`, strictly positive and
@@ -88,7 +113,7 @@ pub(crate) fn parse_crf(v: &str) -> Result<u8, String> {
 pub(crate) fn parse_bitrate(v: &str) -> Result<String, String> {
     let s = v.trim();
     if s.is_empty() || s.len() > 32 || !s.is_ascii() {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     let bytes = s.as_bytes();
     let (num, unit) = match *bytes.last().unwrap() {
@@ -103,13 +128,19 @@ pub(crate) fn parse_bitrate(v: &str) -> Result<String, String> {
         || num.bytes().filter(|&b| b == b'.').count() > 1
         || !num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     if !num.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     Ok(match unit {
-        Some(u) => format!("{num}{u}"),
+        Some(u) => {
+            // `u` is one ASCII byte (`k`, `M` or `G`).
+            let mut rate = String::with_capacity(num.len() + 1);
+            rate.push_str(num);
+            rate.push(u);
+            rate
+        }
         None => num.to_owned(),
     })
 }
@@ -174,13 +205,13 @@ impl VideoConfig {
                     return Err("--prores requires a .mov output file".into());
                 }
                 if let Some(crf) = self.crf && crf > 51 {
-                    return Err(format!("--crf for .mp4 must be in 0..=51 (got {crf})"));
+                    return Err(crf_out_of_range(".mp4", 51, crf));
                 }
             }
             Container::Mov => {
                 if self.codec.is_some() {
                     if let Some(crf) = self.crf && crf > 51 {
-                        return Err(format!("--crf for H.264/HEVC must be in 0..=51 (got {crf})"));
+                        return Err(crf_out_of_range("H.264/HEVC", 51, crf));
                     }
                 } else {
                     if self.crf.is_some() {
@@ -205,7 +236,7 @@ impl VideoConfig {
                     return Err("--prores requires a .mov output file".into());
                 }
                 if let Some(crf) = self.crf && crf > 63 {
-                    return Err(format!("--crf for .webm must be in 0..=63 (got {crf})"));
+                    return Err(crf_out_of_range(".webm", 63, crf));
                 }
             }
         }

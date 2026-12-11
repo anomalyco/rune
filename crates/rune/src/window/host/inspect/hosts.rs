@@ -51,7 +51,7 @@ pub(super) fn summarize_windows(
     cli_default: Option<&str>,
     is_recording: impl Fn(&str) -> bool,
 ) -> (Option<String>, Vec<Value>, u64) {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(hosts.len());
     let mut first_key: Option<(String, u64)> = None;
     let mut matched_default: Option<(String, u64)> = None;
     for host in hosts.iter().flatten() {
@@ -206,6 +206,8 @@ impl InspectWindowSet for HostWindowSet<'_> {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn send_window_not_found(
     reply: ReplyHandle,
     hosts: &[Option<Box<dyn AnyHost>>],

@@ -89,12 +89,17 @@ impl Script {
     /// Reloads from `dir` whenever a `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), or `.json`
     /// file changes, debouncing bursts by 40 ms (capped at 500 ms) so multi-file saves trigger
     /// a single reload.
+    #[inline]
     pub fn watch(&self, dir: impl AsRef<Path>) -> notify::Result<()> {
-        let dir: PathBuf = dir.as_ref().to_owned();
+        self.watch_inner(dir.as_ref())
+    }
+
+    fn watch_inner(&self, dir: &Path) -> notify::Result<()> {
         let ready: Ready = Arc::default();
         let shared = self.inner().shared.clone();
         let slot = ready.clone();
-        let root = dir.clone();
+        // Only the worker thread needs an owned path; the watcher below borrows `dir`.
+        let root: PathBuf = dir.to_owned();
         let explicit_entry = self
             .inner()
             .sources
@@ -171,7 +176,7 @@ impl Script {
                 }
                 tx.send(()).ok();
             })?;
-        watcher.watch(&dir, RecursiveMode::Recursive)?;
+        watcher.watch(dir, RecursiveMode::Recursive)?;
         *self.inner().watch.borrow_mut() = Some(Watch {
             _watcher: watcher,
             ready,

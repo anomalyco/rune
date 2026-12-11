@@ -49,19 +49,29 @@ pub(crate) fn prefer(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>, pic
     if mode(surface, &pick.adapter).is_some() {
         return pick.adapter.clone();
     }
-    let mut able: Vec<_> = pollster::block_on(instance.enumerate_adapters(enumerate_backends()))
+    // `get_info()` clones the adapter's name and driver strings: read the picked one's once, and
+    // each candidate's once (rank computed alongside the filter), not per comparison of a sort.
+    let picked_type = pick.adapter.get_info().device_type;
+    // `min_by_key` keeps the first of equal ranks, as the stable sort's first element did.
+    pollster::block_on(instance.enumerate_adapters(enumerate_backends()))
         .into_iter()
-        .filter(|candidate| {
+        .filter_map(|candidate| {
             let info = candidate.get_info();
-            pick.shows(&info) && takes_over(pick.adapter.get_info().device_type, info.device_type)
-                && candidate.is_surface_supported(surface) && mode(surface, candidate).is_some()
+            let able = pick.shows(&info)
+                && takes_over(picked_type, info.device_type)
+                && candidate.is_surface_supported(surface)
+                && mode(surface, &candidate).is_some();
+            able.then(|| {
+                let rank = (
+                    !pick.on_compositor_device(&info),
+                    crate::gpu::fallback::backend_rank(info.backend),
+                    crate::gpu::pick::power_rank(info.device_type),
+                );
+                (rank, candidate)
+            })
         })
-        .collect();
-    able.sort_by_key(|candidate| {
-        let info = candidate.get_info();
-        (!pick.on_compositor_device(&info), crate::gpu::pick::power_rank(info.device_type))
-    });
-    able.into_iter().next().unwrap_or_else(|| pick.adapter.clone())
+        .min_by_key(|(rank, _)| *rank)
+        .map_or_else(|| pick.adapter.clone(), |(_, candidate)| candidate)
 }
 
 /// Backends [`prefer`] enumerates when searching for a translucent-capable adapter: DX12 alone

@@ -135,7 +135,7 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
     w.clip_y.map(f32::to_bits).hash(&mut h);
     w.hash_clip(&mut h);
     view.scale().to_bits().hash(&mut h);
-    view.drawn_scale().get(i).map(|v| v.to_bits()).hash(&mut h);
+    view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);
     view.input_scroll(&n.path).map(f32::to_bits).hash(&mut h);
     if let Some(input) = n.input.as_deref() {
         let e = &input.edit;
@@ -184,8 +184,10 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
         }
     };
 
-    let mut out = Vec::with_capacity(1 + drawn.len());
-    let mut child_ids = Vec::with_capacity(drawn.len());
+    let count = drawn.len().min(MAX_DRAWN_LINES);
+    let mut out = Vec::with_capacity(1 + count);
+    out.push((box_id, box_node));
+    let mut child_ids = Vec::with_capacity(count);
     for (k, l) in drawn.into_iter().take(MAX_DRAWN_LINES).enumerate() {
         let disp_range = l.range.clone();
         let (a, b) = (map_disp(disp_range.start, false), map_disp(disp_range.end, true));
@@ -223,8 +225,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
         child_ids.push(id);
         out.push((id, line_node));
     }
-    box_node.set_children(child_ids);
-    out.insert(0, (box_id, box_node));
+    out[0].1.set_children(child_ids);
     out
 }
 

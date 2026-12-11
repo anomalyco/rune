@@ -43,12 +43,14 @@ pub mod residency {
         window_id: u64,
         atlas: &crate::text::Atlas,
         images: &crate::pixels::ImageAtlas,
-    ) -> Option<WindowResidency> {
+        detail: ResidencyDetail,
+    ) -> Option<ResidencySample> {
         rune_render::residency::publish_core_frame_residency_if_enabled(
             &renderer.core,
             window_id,
             atlas,
             images,
+            detail,
         )
     }
 }
@@ -114,6 +116,8 @@ pub use device::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use device::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+#[cfg(target_os = "linux")]
+pub(crate) use device::set_linux_display_handle;
 pub(crate) use device::{choose_gpu_backend, discard_prewarm};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu_loss::RecoverWake;
@@ -127,6 +131,8 @@ pub(crate) use surface_setup::format_window_setup_error;
 pub(crate) use surface_setup::with_wine_hwnd_hint;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warm_machine::ShutdownOutcome;
+#[cfg(target_os = "linux")]
+pub(crate) use warm_machine::WarmOutcome;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::{live_surface_gpu, park_gpu, surface_gpu};
 pub use warmup::{prewarm_gpu_with, shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with};
@@ -148,6 +154,8 @@ pub use rune_render::EffectSite;
 #[doc(hidden)]
 pub use rune_render::FillDrift;
 pub use rune_render::LayerStats;
+#[doc(hidden)]
+pub use rune_render::BackdropFilterDraw;
 pub use rune_render::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render::PINNED_KINDS;
@@ -190,22 +198,23 @@ pub(crate) use rune_render::vulkan_shader_fingerprint;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use rune_render::without_pipeline_cache;
 pub use rune_render::{
-    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES, ClipCurve,
-    GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket, GlyphPackRejectReasons,
-    GlyphPackStats, GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage,
-    Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE,
-    KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW,
-    KIND_TRIANGLE, Kind, LayerSpec, LedgerSummary, LogicalGlyphStats, MemoryDomain, NO_CLIP,
-    OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation, SharedHandleKey,
-    UploadPrefixRejectReasons, UploadPrefixStats, WIDE_INSTANCE_BYTES, WindowResidency,
-    classify_logical_instances, mip_chain_bytes,
+    COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
+    COMPACT_STYLE_BLOCK_BYTES, COMPACT_STYLE_ENTRY_BYTES, ClipCurve, CompactGlyphInstance,
+    CompactGlyphRun, CompactGlyphStyle, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
+    GlyphPackRejectReasons, GlyphPackStats, GpuResourceBytes, GpuResourceClass, GpuResourceKind,
+    GpuResourceUsage, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
+    KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
+    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, LedgerSummary, LogicalGlyphStats,
+    MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
+    SharedAllocation, SharedHandleKey, UploadPrefixRejectReasons, UploadPrefixStats,
+    WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, mip_chain_bytes,
     pack_clip_radii, pack_fade, residency_ledger_snapshot, residency_tracking_enabled,
     set_residency_tracking, texture_logical_bytes, unpack_clip_radii, unpack_fade,
     window_residency_snapshot,
 };
 #[allow(unused_imports)]
 pub(crate) use rune_render::{
-    ElementShaderDraw, Globals, INSTANCE_WORDS, KeptDraw, LAYER_MASK_PARAM,
+    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, ElementShaderDraw, Globals, INSTANCE_WORDS, KeptDraw, LAYER_MASK_PARAM,
     LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerMaskDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,

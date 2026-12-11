@@ -1,6 +1,9 @@
 //! Cross-platform client transport (Unix domain socket + Windows local named pipe) and thin
 //! optional MCP (Model Context Protocol) stdio JSON-RPC 2.0 adapter (`rune inspect mcp`).
 
+mod catalog;
+
+use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -9,6 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::CliError;
 use crate::args::InspectMcpArgs;
+
+pub use catalog::{map_mcp_tool_to_method, mcp_tool_catalog};
 
 /// Safety cap for a single JSON-RPC reply read from the inspector socket (8 MiB).
 const MAX_RPC_REPLY_BYTES: usize = 8 * 1024 * 1024;
@@ -23,22 +28,16 @@ pub(crate) const MAX_WAIT_TIMEOUT_S: f64 = 300.0;
 
 /// Platform `sockaddr_un.sun_path` byte limit (excluding trailing NUL), mirroring
 /// `crates/rune/src/tooling/inspect_socket/transport.rs`.
-#[cfg(any(
+pub const UNIX_SUN_PATH_MAX: usize = if cfg!(any(
     target_vendor = "apple",
     target_os = "freebsd",
     target_os = "openbsd",
     target_os = "netbsd"
-))]
-pub const UNIX_SUN_PATH_MAX: usize = 103;
-/// Platform `sockaddr_un.sun_path` byte limit (excluding trailing NUL), mirroring
-/// `crates/rune/src/tooling/inspect_socket/transport.rs`.
-#[cfg(not(any(
-    target_vendor = "apple",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-)))]
-pub const UNIX_SUN_PATH_MAX: usize = 107;
+)) {
+    103
+} else {
+    107
+};
 
 /// Validates a single `sockaddr_un.sun_path` byte slice against empty, NUL, and `max_len` limits.
 ///
@@ -89,27 +88,34 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     if raw.chars().any(char::is_control) {
         return Err("Windows named pipe path must not contain control characters".into());
     }
-    let normalized = raw.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix(r"\\.\pipe\").map(|_| &normalized[9..]) else {
-        return Err(format!(
-            "Windows inspect transport requires a local named pipe path starting with \\\\.\\pipe\\ (got {raw:?})"
+    let normalized: Cow<'_, str> = if raw.contains('/') {
+        Cow::Owned(raw.replace('/', "\\"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let Some(rest) = (normalized.len() >= 9
+        && normalized.as_bytes()[..9].eq_ignore_ascii_case(br"\\.\pipe\"))
+    .then(|| &normalized[9..]) else {
+        return Err(pipe_err(
+            "Windows inspect transport requires a local named pipe path starting with \\\\.\\pipe\\",
+            raw,
         ));
     };
     if rest.is_empty() || rest.starts_with('\\') || rest.ends_with('\\') {
-        return Err(format!(
-            "Windows pipe name after \\\\.\\pipe\\ must be non-empty without leading/trailing backslashes (got {raw:?})"
+        return Err(pipe_err(
+            "Windows pipe name after \\\\.\\pipe\\ must be non-empty without leading/trailing backslashes",
+            raw,
         ));
     }
     if rest
         .split('\\')
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
-        return Err(format!(
-            "Windows pipe path contains invalid relative or empty segment (got {raw:?})"
-        ));
+        return Err(pipe_err("Windows pipe path contains invalid relative or empty segment", raw));
     }
-    let canonical = format!(r"\\.\pipe\{rest}");
+    let mut canonical = String::with_capacity(9 + rest.len());
+    canonical.push_str(r"\\.\pipe\");
+    canonical.push_str(rest);
     let utf16_len = canonical.encode_utf16().count();
     if utf16_len > MAX_WINDOWS_PIPE_UNITS {
         return Err(format!(
@@ -119,231 +125,11 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     Ok(canonical)
 }
 
-fn rune_input_event_item_schema() -> Value {
-    let event_types = [
-        "move",
-        "down",
-        "up",
-        "tap",
-        "click",
-        "double-click",
-        "double-tap",
-        "triple-click",
-        "secondary-down",
-        "secondary-up",
-        "secondary-click",
-        "drag",
-        "type",
-        "key",
-        "key-up",
-        "shortcut",
-        "wheel",
-        "scroll",
-        "fling",
-        "magnify",
-        "rotate",
-        "smart-magnify",
-        "pointer-motion",
-        "paste",
-        "ime",
-        "resize",
-        "menu-pick",
-        "menu-cancel",
-        "file-dialog",
-        "file-dialog-cancel",
-        "mark",
-    ];
-    let buttons = ["primary", "secondary", "middle", "back", "forward"];
-    let phases = ["began", "moved", "ended"];
-    let mut props = Map::new();
-    props.insert("t".into(), json!({ "type": "number", "minimum": 0 }));
-    props.insert(
-        "type".into(),
-        json!({ "type": "string", "enum": event_types }),
-    );
-    for num in ["x", "y", "dx", "dy", "delta", "degrees"] {
-        props.insert(num.into(), json!({ "type": "number" }));
-    }
-    for non_neg in ["dur", "gap", "every"] {
-        props.insert(non_neg.into(), json!({ "type": "number", "minimum": 0 }));
-    }
-    for s in [
-        "key",
-        "to",
-        "text",
-        "name",
-        "code",
-        "chord",
-        "mods",
-        "shortcut",
-        "physical",
-        "modifier",
-        "focus_key",
-        "preedit",
-        "commit",
-    ] {
-        props.insert(s.into(), json!({ "type": "string" }));
-    }
-    for b in [
-        "repeat", "shift", "ctrl", "alt", "cmd", "logo", "precise", "notch", "momentum", "down",
-        "focus", "ring",
-    ] {
-        props.insert(b.into(), json!({ "type": "boolean" }));
-    }
-    props.insert("button".into(), json!({ "type": "string", "enum": buttons }));
-    props.insert("phase".into(), json!({ "type": "string", "enum": phases }));
-    props.insert("hold".into(), json!({ "type": ["number", "string"] }));
-    props.insert("paste".into(), json!({ "type": ["string", "object"] }));
-    props.insert("drag_files".into(), json!({ "type": ["string", "object"] }));
-    props.insert("drop_files".into(), json!({ "type": "object" }));
-    json!({
-        "type": "object",
-        "properties": Value::Object(props),
-        "additionalProperties": true
-    })
-}
-
-fn rune_input_tool_decl() -> Value {
-    let item_schema = rune_input_event_item_schema();
-    json!({
-        "name": "rune_input",
-        "description": "Inject synthetic pointer, wheel, keyboard, text, IME, modifier, or file-drop script events into a window. When multiple events in \"events\" carry distinct increasing \"t\" timestamps and awaitFrame is true, each timestamp step is dispatched across its own presented frame.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "window": {
-                    "type": "string",
-                    "description": "Target window key (defaults to primary window)."
-                },
-                "events": {
-                    "type": "array",
-                    "description": "Ordered array of Rune script event objects (up to 4096 expanded events). Supports pointer (move, down, up, tap, click, double-click, triple-click, secondary-down, secondary-up, secondary-click, drag, wheel, scroll, fling, magnify, rotate, smart-magnify, pointer-motion), keyboard/text (type, key, key-up, shortcut, paste, ime), and shorthand keys (shortcut, physical, modifier, hold, paste, focus, focus_key, drag_files, drop_files, prefer, text_scale). Optional \"t\" (seconds) paces multi-step gestures across frames.",
-                    "items": item_schema
-                },
-                "event": {
-                    "type": "object",
-                    "description": "Single script event object (alternative to \"events\")."
-                },
-                "awaitFrame": {
-                    "type": "boolean",
-                    "description": "Wait until the next presented frame after dispatching (default: true)."
-                },
-                "timeout": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 300,
-                    "description": "Frame-wait timeout in seconds (0..=300, default: 10)."
-                }
-            }
-        }
-    })
-}
-
-/// Supported MCP tool declarations forwarding to the local `rune-inspect` v2 socket.
-pub fn mcp_tool_catalog() -> Value {
-    let input_tool = rune_input_tool_decl();
-    json!({
-        "tools": [
-            {
-                "name": "rune_windows",
-                "description": "List open windows with their frame count and semantic tree revision.",
-                "inputSchema": { "type": "object", "properties": {} }
-            },
-            {
-                "name": "rune_tree",
-                "description": "Inspect a window's full element tree and record its semantic revision.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "window": { "type": "string" } }
-                }
-            },
-            {
-                "name": "rune_tree_diff",
-                "description": "Return a privacy-safe incremental semantic tree delta from sinceRevision.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "window": { "type": "string" },
-                        "sinceRevision": { "type": "integer", "minimum": 0 },
-                        "allowKeys": { "type": "array", "items": { "type": "string" } }
-                    }
-                }
-            },
-            {
-                "name": "rune_action",
-                "description": "Dispatch a revision-fenced semantic accessibility action; rejects stale revisions.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["revision", "action"],
-                    "properties": {
-                        "window": { "type": "string" },
-                        "revision": { "type": "integer", "minimum": 0 },
-                        "nodeId": { "type": "integer", "minimum": 1 },
-                        "key": { "type": "string" },
-                        "action": { "type": "string" },
-                        "customId": { "type": "string" },
-                        "awaitFrame": { "type": "boolean" },
-                        "timeout": { "type": "number" }
-                    }
-                }
-            },
-            input_tool,
-            {
-                "name": "rune_capture_save",
-                "description": "Save a bounded, privacy-safe observed diagnostic .runecap bundle off the UI thread.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "window": { "type": "string" },
-                        "path": { "type": "string" },
-                        "maxBytes": { "type": "integer" },
-                        "buildId": { "type": "string" },
-                        "allowKeys": { "type": "array", "items": { "type": "string" } }
-                    }
-                }
-            },
-            {
-                "name": "rune_snap",
-                "description": "Capture a window PNG screenshot off the UI thread.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "window": { "type": "string" },
-                        "path": { "type": "string" },
-                        "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
-                    }
-                }
-            },
-            {
-                "name": "rune_wait",
-                "description": "Wait for a deterministic element/text/idle/frame condition.",
-                "inputSchema": { "type": "object" }
-            },
-            {
-                "name": "rune_clock",
-                "description": "Switch or advance a window's virtual frame clock.",
-                "inputSchema": { "type": "object" }
-            }
-        ]
-    })
-}
-
-/// Maps an MCP tool name to the corresponding `rune-inspect` JSON-RPC method name.
-pub fn map_mcp_tool_to_method(tool: &str) -> Option<&'static str> {
-    match tool {
-        "rune_windows" => Some("windows"),
-        "rune_tree" => Some("tree"),
-        "rune_tree_diff" => Some("tree.diff"),
-        "rune_action" => Some("action"),
-        "rune_input" => Some("input"),
-        "rune_capture_save" => Some("capture.save"),
-        "rune_snap" => Some("snap"),
-        "rune_wait" => Some("wait"),
-        "rune_clock" => Some("clock"),
-        _ => None,
-    }
+/// `<what> (got <raw:?>)`, built off the pipe-name validation success path.
+#[cold]
+#[inline(never)]
+fn pipe_err(what: &str, raw: &str) -> String {
+    format!("{what} (got {raw:?})")
 }
 
 /// Groups a multi-step `events` array into ordered timestamp buckets when `awaitFrame` is enabled
@@ -390,20 +176,12 @@ fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Valu
         return None;
     }
 
-    tagged.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    tagged.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut buckets: Vec<Vec<Value>> = Vec::new();
-    let mut current_bits: Option<u64> = None;
-    for (t, _, ev) in tagged {
-        let bits = t.to_bits();
-        if current_bits != Some(bits) {
-            buckets.push(Vec::new());
-            current_bits = Some(bits);
-        }
-        if let Some(bucket) = buckets.last_mut() {
-            bucket.push(ev.clone());
-        }
-    }
+    let buckets: Vec<Vec<Value>> = tagged
+        .chunk_by(|a, b| a.0.to_bits() == b.0.to_bits())
+        .map(|run| run.iter().map(|&(_, _, ev)| ev.clone()).collect())
+        .collect();
     (buckets.len() >= 2).then_some(buckets)
 }
 
@@ -414,23 +192,11 @@ pub fn forward_input_rpc(
     params: &Value,
     mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
 ) -> Result<Value, CliError> {
-    let Some(obj) = params.as_object() else {
-        let rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "input",
-            "params": params,
-        });
-        return forward(&rpc);
-    };
-    let Some(buckets) = split_paced_input_buckets(obj) else {
-        let rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "input",
-            "params": params,
-        });
-        return forward(&rpc);
+    let paced = params
+        .as_object()
+        .and_then(|obj| Some((obj, split_paced_input_buckets(obj)?)));
+    let Some((obj, buckets)) = paced else {
+        return forward(&inspect_rpc("input", params.clone()));
     };
 
     let window = obj.get("window").cloned();
@@ -452,13 +218,7 @@ pub fn forward_input_rpc(
             let remaining = (limit - started.elapsed().as_secs_f64()).max(0.0);
             step_params.insert("timeout".into(), json!(remaining));
         }
-        let rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "input",
-            "params": Value::Object(step_params),
-        });
-        let resp = forward(&rpc)?;
+        let resp = forward(&inspect_rpc("input", Value::Object(step_params)))?;
         if resp.get("error").is_some() {
             return Ok(resp);
         }
@@ -479,6 +239,28 @@ pub fn forward_input_rpc(
     Ok(final_resp)
 }
 
+/// A `rune-inspect` JSON-RPC 2.0 request envelope (`id` 1) calling `method` with `params`.
+fn inspect_rpc(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+}
+
+/// An MCP JSON-RPC 2.0 reply carrying `result` for request `id`.
+fn mcp_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+/// An MCP JSON-RPC 2.0 error reply for request `id`.
+fn mcp_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// [`mcp_error`] for a formatted message, kept out of line so the request path stays small.
+#[cold]
+#[inline(never)]
+fn mcp_error_fmt(id: Value, code: i64, message: std::fmt::Arguments<'_>) -> Value {
+    mcp_error(id, code, &message.to_string())
+}
+
 fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
@@ -489,26 +271,19 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
             }
             break;
         }
-        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
-            if buf.len().saturating_add(nl) > limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("line exceeds {limit}-byte limit"),
-                ));
-            }
-            buf.extend_from_slice(&chunk[..nl]);
-            reader.consume(nl + 1);
-            break;
-        }
-        if buf.len().saturating_add(chunk.len()) > limit {
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let take = newline.unwrap_or(chunk.len());
+        if buf.len().saturating_add(take) > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("line exceeds {limit}-byte limit"),
             ));
         }
-        buf.extend_from_slice(chunk);
-        let n = chunk.len();
-        reader.consume(n);
+        buf.extend_from_slice(&chunk[..take]);
+        reader.consume(take + usize::from(newline.is_some()));
+        if newline.is_some() {
+            break;
+        }
     }
     if buf.ends_with(b"\r") {
         buf.pop();
@@ -522,6 +297,19 @@ fn write_json_line<W: Write>(writer: &mut BufWriter<W>, value: &Value) -> io::Re
     serde_json::to_writer(&mut *writer, value)?;
     writer.write_all(b"\n")?;
     writer.flush()
+}
+
+#[cfg(any(unix, windows))]
+#[cold]
+#[inline(never)]
+fn invalid_rpc_reply(e: serde_json::Error) -> CliError {
+    CliError::new(format!("invalid JSON-RPC reply: {e}"))
+}
+
+#[cold]
+#[inline(never)]
+fn mcp_stdout_err(e: io::Error) -> CliError {
+    CliError::new(format!("MCP stdout write error: {e}"))
 }
 
 /// Sends one newline-delimited JSON-RPC 2.0 request to a local `rune-inspect` socket or Windows
@@ -548,8 +336,7 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
             .map_err(|e| CliError::new(format!("failed to read reply: {e}")))?
             .ok_or_else(|| CliError::new("inspector socket closed before replying"))?;
-        serde_json::from_str(&line)
-            .map_err(|e| CliError::new(format!("invalid JSON-RPC reply: {e}")))
+        serde_json::from_str(&line).map_err(invalid_rpc_reply)
     }
 
     #[cfg(windows)]
@@ -600,8 +387,7 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
             .map_err(|e| CliError::new(format!("failed to read pipe reply: {e}")))?
             .ok_or_else(|| CliError::new("inspector pipe closed before replying"))?;
-        serde_json::from_str(&line)
-            .map_err(|e| CliError::new(format!("invalid JSON-RPC reply: {e}")))
+        serde_json::from_str(&line).map_err(invalid_rpc_reply)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -620,11 +406,8 @@ pub fn handle_mcp_request(
     mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
 ) -> Option<Value> {
     if !req.is_object() {
-        return Some(json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": { "code": -32600, "message": "request must be a JSON object" }
-        }));
+        let message = "request must be a JSON object";
+        return Some(mcp_error(Value::Null, -32600, message));
     }
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -633,63 +416,42 @@ pub fn handle_mcp_request(
     }
     let id_val = id.unwrap_or(Value::Null);
     match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "result": {
+        "initialize" => Some(mcp_result(
+            id_val,
+            json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
                 "serverInfo": {
                     "name": "rune-inspect-mcp",
                     "version": env!("CARGO_PKG_VERSION"),
                 }
-            }
-        })),
-        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id_val, "result": {} })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "result": mcp_tool_catalog(),
-        })),
+            }),
+        )),
+        "ping" => Some(mcp_result(id_val, json!({}))),
+        "tools/list" => Some(mcp_result(id_val, mcp_tool_catalog())),
         "tools/call" => {
             let params = &req["params"];
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "error": { "code": -32602, "message": "tools/call requires string \"name\"" }
-                }));
+                let message = "tools/call requires string \"name\"";
+                return Some(mcp_error(id_val, -32602, message));
             };
             let Some(rpc_method) = map_mcp_tool_to_method(name) else {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "error": { "code": -32602, "message": format!("unknown tool {name:?}") }
-                }));
+                return Some(mcp_error_fmt(id_val, -32602, format_args!("unknown tool {name:?}")));
             };
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(v @ Value::Object(_)) => v.clone(),
                 Some(_) => {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "error": { "code": -32602, "message": "tools/call \"arguments\" must be a JSON object or null" }
-                    }));
+                    let message = "tools/call \"arguments\" must be a JSON object or null";
+                    return Some(mcp_error(id_val, -32602, message));
                 }
             };
             let outcome = if rpc_method == "input" {
                 forward_input_rpc(&args, &mut forward)
             } else {
-                let rpc = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": rpc_method,
-                    "params": args,
-                });
-                forward(&rpc)
+                forward(&inspect_rpc(rpc_method, args))
             };
-            match outcome {
+            let (text, is_err) = match outcome {
                 Ok(resp) => {
                     let is_err = resp.get("error").is_some();
                     let body = if is_err {
@@ -698,30 +460,17 @@ pub fn handle_mcp_request(
                         &resp["result"]
                     };
                     let text = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
-                    Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": is_err,
-                        }
-                    }))
+                    (text, is_err)
                 }
-                Err(err) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "result": {
-                        "content": [{ "type": "text", "text": err.message }],
-                        "isError": true,
-                    }
-                })),
-            }
+                Err(err) => (err.message, true),
+            };
+            let content = json!([{ "type": "text", "text": text }]);
+            let result = json!({ "content": content, "isError": is_err });
+            Some(mcp_result(id_val, result))
         }
-        other => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "error": { "code": -32601, "message": format!("unsupported MCP method {other:?}") }
-        })),
+        other => {
+            Some(mcp_error_fmt(id_val, -32601, format_args!("unsupported MCP method {other:?}")))
+        }
     }
 }
 
@@ -744,13 +493,8 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                let resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {err}") }
-                });
-                write_json_line(&mut writer, &resp)
-                    .map_err(|e| CliError::new(format!("MCP stdout write error: {e}")))?;
+                let resp = mcp_error_fmt(Value::Null, -32700, format_args!("parse error: {err}"));
+                write_json_line(&mut writer, &resp).map_err(mcp_stdout_err)?;
                 continue;
             }
         };
@@ -769,8 +513,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
             }
         }
         if let Some(resp) = handle_mcp_request(&req, |rpc| send_inspect_rpc(&opts.socket, rpc)) {
-            write_json_line(&mut writer, &resp)
-                .map_err(|e| CliError::new(format!("MCP stdout write error: {e}")))?;
+            write_json_line(&mut writer, &resp).map_err(mcp_stdout_err)?;
         }
     }
     Ok(())

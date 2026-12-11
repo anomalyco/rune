@@ -147,10 +147,21 @@ impl SurfaceStats {
 
     /// One line: `main: 120 presents/s, 0 failed/s (...), pacing: display link`.
     pub fn summary(&self) -> String {
-        let (t, r) = (&self.totals, &self.per_second);
-        format!(
+        SummaryDisplay(self).to_string()
+    }
+}
+
+/// Zero-allocation [`std::fmt::Display`] adapter for [`SurfaceStats::summary`].
+struct SummaryDisplay<'a>(&'a SurfaceStats);
+
+impl std::fmt::Display for SummaryDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stats = self.0;
+        let (t, r) = (&stats.totals, &stats.per_second);
+        write!(
+            f,
             "{}: {} redraws/s ({} unpaced), {} presents/s, {} failed acquires/s (occluded {}, timeout {}, outdated {}), {} skipped/s, {} loop turns/s ({} wakes); totals {} presents, {} failed, {} skipped, {} configures; pacing: {}",
-            self.name,
+            stats.name,
             r.redraws,
             r.unpaced,
             r.presents,
@@ -165,7 +176,7 @@ impl SurfaceStats {
             t.failed(),
             t.skipped,
             t.configures,
-            self.pacing,
+            stats.pacing,
         )
     }
 }
@@ -245,7 +256,8 @@ fn step(spin: &mut Spin, event: Rolled) -> Effects<SpinEffect> {
 #[cfg(not(target_arch = "wasm32"))]
 impl SurfaceMeter {
     pub fn new(name: &str, shared: Arc<Mutex<SurfaceStats>>) -> Self {
-        rune_core::sync::lock_unpoisoned(&shared).name = name.to_owned();
+        // Reuses the shared stats' existing `name` buffer (a renamed or re-created meter).
+        name.clone_into(&mut rune_core::sync::lock_unpoisoned(&shared).name);
         Self {
             totals: SurfaceCounts::default(),
             base: SurfaceCounts::default(),
@@ -335,7 +347,7 @@ impl SurfaceMeter {
     /// warning, if this roll is it.
     fn tick(&mut self, now: Instant) -> Option<String> {
         let elapsed = now.saturating_duration_since(self.started);
-        let (summary, effects) = {
+        let (warn_snapshot, effects) = {
             let mut stats = rune_core::sync::lock_unpoisoned(&self.shared);
             stats.totals = self.totals;
             if elapsed < WINDOW {
@@ -350,27 +362,38 @@ impl SurfaceMeter {
                     spinning: rates.failed() > SPIN_RATE || rates.unpaced > SPIN_RATE,
                 },
             );
-            (stats.summary(), effects)
+            let warn_snapshot = (!effects.is_empty()).then(|| stats.clone());
+            (warn_snapshot, effects)
         };
         self.base = self.totals;
         self.started = now;
         let mut warned = None;
-        for effect in effects {
-            let SpinEffect::Warn { seconds } = effect;
-            let warning =
-                format!("rune: surface has spun for {seconds} s, a bug in Rune: {summary}");
-            eprintln!("{warning}");
-            warned = Some(warning);
+        if let Some(snapshot) = warn_snapshot {
+            for effect in effects {
+                let SpinEffect::Warn { seconds } = effect;
+                warned = Some(emit_spin_warning(seconds, &snapshot));
+            }
         }
         warned
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn emit_spin_warning(seconds: u32, stats: &SurfaceStats) -> String {
+    let warning = format!(
+        "rune: surface has spun for {seconds} s, a bug in Rune: {}",
+        SummaryDisplay(stats)
+    );
+    eprintln!("{warning}");
+    warning
+}
+
 /// The published stats, with rates zeroed once they are stale.
 pub fn read(shared: &Mutex<SurfaceStats>) -> SurfaceStats {
-    rune_core::sync::lock_unpoisoned(shared)
-        .clone()
-        .aged(rune_core::time::now())
+    let snapshot = rune_core::sync::lock_unpoisoned(shared).clone();
+    snapshot.aged(rune_core::time::now())
 }
 
 #[cfg(test)]

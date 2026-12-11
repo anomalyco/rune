@@ -33,22 +33,23 @@ fn kept(path: &str) -> Rc<Edges> {
     let slot = rune::runtime_slot(EdgeMap::default, None);
     let mut guard = slot.borrow_mut();
     let edges = &mut guard.0;
-    if edges.len() >= KEPT && !edges.contains_key(path) {
+    // Every build looks its viewport up: a hit borrows `path` and never allocates a key.
+    if let Some(hit) = edges.get(path) {
+        return Rc::clone(hit);
+    }
+    if edges.len() >= KEPT {
         edges.retain(|_, e| Rc::strong_count(e) > 1);
         if edges.len() >= KEPT {
             edges.clear();
         }
     }
-    edges
-        .entry(path.to_owned())
-        .or_insert_with(|| {
-            Rc::new(Edges {
-                pos: Cell::new(ScrollPos::default()),
-                aim: Cell::new(None),
-                shown: [Live::new(0.0), Live::new(0.0)],
-            })
-        })
-        .clone()
+    let created = Rc::new(Edges {
+        pos: Cell::new(ScrollPos::default()),
+        aim: Cell::new(None),
+        shown: [Live::new(0.0), Live::new(0.0)],
+    });
+    edges.insert(path.to_owned(), Rc::clone(&created));
+    created
 }
 
 impl Edges {
@@ -132,7 +133,7 @@ impl ScrollOverflow {
             let edges = kept(area);
             patch.on_scroll_offset(move |at| edges.follow(at));
         });
-        row().key(format!("{key}-overflow")).items_stretch().child(viewport).bind_path(move |area, patch| {
+        row().key([key.as_str(), "-overflow"].concat()).items_stretch().child(viewport).bind_path(move |area, patch| {
             let edges = kept(area);
             let target = rune::child_path(area, &key);
             for end in [false, true] {

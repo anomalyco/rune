@@ -54,6 +54,10 @@ pub(crate) struct MotionState {
     /// separately so pausing animated images clears only image wakes without disturbing caret
     /// blinks, ambient loops, or animated icons.
     image_wake: Option<(f64, f64)>,
+    /// Earliest host deadline armed by scroll hover/nudge holds (`step_nudges`), tracked
+    /// separately so active `PoseOnly` wheel bursts slide the hold deadline forward without
+    /// disturbing caret blinks, ambient loops, or animated images.
+    scroll_hold_wake: Option<(f64, f64)>,
     /// `Tx::launch` flights, waiting for their commit or in the air.
     pub(super) launches: flights::Launches,
     /// Source-to-destination clip transitions for lifted `El::matched` flights.
@@ -64,6 +68,8 @@ pub(crate) struct MotionState {
     pub(super) fold_headers: HashMap<NodeId, String>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
+    /// Intentional cuts landed on the current frame while tracing (`--trace`).
+    pub(in crate::runtime) landed: landed::Landed,
     pub(super) reveals: HashMap<NodeId, RevealPhase>,
     /// The reveal states `reveals` keeps for texts that have left the tree, newest first, at
     /// most `prune::REVEALS_KEPT` of them (see `prune_exited`).
@@ -79,6 +85,8 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) motion_scratch: std::cell::RefCell<Vec<(u32, u16, bool)>>,
     /// The recorder `Tx::record_rewind` attached (`runtime/motion/rewind.rs`).
     pub(super) rewind: Option<crate::rewind::Rewind>,
+    /// Monotonic per-window writer ID for shared `Rewind` resync tracking.
+    rewind_writer_id: u64,
     /// One-shot `Tx::on_anim_complete` callbacks and drained `MotionEvent::Completed` events.
     pub(in crate::runtime) completions: completion::CompletionState,
     #[cfg(debug_assertions)]
@@ -93,6 +101,9 @@ impl MotionState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
+        static NEXT_REWIND_WRITER_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let rewind_writer_id = NEXT_REWIND_WRITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             flying: Vec::new(),
             flights: Vec::new(),
@@ -107,12 +118,14 @@ impl MotionState {
             retreating_shadows: HashMap::default(),
             loop_wake: None,
             image_wake: None,
+            scroll_hold_wake: None,
             launches: Default::default(),
             flight_clips: Default::default(),
             grows: HashMap::default(),
             stacks: HashMap::default(),
             fold_headers: HashMap::default(),
             landing_holds: Default::default(),
+            landed: Default::default(),
             reveals: HashMap::default(),
             reveals_kept: Vec::new(),
             reveal_chain: RevealChain::default(),
@@ -121,6 +134,7 @@ impl MotionState {
             loop_clock: Default::default(),
             motion_scratch: Default::default(),
             rewind: None,
+            rewind_writer_id,
             completions: Default::default(),
             #[cfg(debug_assertions)]
             matched_warned: HashSet::default(),
@@ -152,6 +166,7 @@ impl MotionState {
             .retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.fold_headers, 16);
         self.landing_holds.rest();
+        self.landed.rest();
         shrink_map(&mut self.reveals, 32);
         shrink_vec(&mut self.reveals_kept, 16);
         shrink_vec(&mut self.matched, 16);
@@ -162,6 +177,19 @@ impl MotionState {
         }
         #[cfg(debug_assertions)]
         crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
+    }
+
+    /// Active soft trim: O(1) 2× hysteresis slack shrink for the attached `Rewind` tape.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn trim_unused(&mut self) {
+        if let Some(rewind) = &self.rewind {
+            rewind.trim_unused();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rewind_writer_id(&self) -> u64 {
+        self.rewind_writer_id
     }
 
     /// Retained per-window heap bytes of motion tracks, flights, growth stacks, reveals, and
@@ -408,6 +436,11 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn set_rewind(&mut self, rewind: Option<crate::rewind::Rewind>) {
+        if let Some(next) = &rewind
+            && self.rewind.as_ref().is_none_or(|prev| !prev.same_tape(next))
+        {
+            next.mark_needs_resync();
+        }
         self.rewind = rewind;
     }
 

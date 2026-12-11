@@ -584,7 +584,7 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
     assert_eq!(rt.core().paint_count(), paints_px + 1, "srgb_blend change must repaint");
 
     // Invariant check.
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

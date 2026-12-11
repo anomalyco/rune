@@ -282,3 +282,37 @@ fn rss_trend_preserves_precision_above_f64_exact_integer_limit() {
     let slope = trend.bytes_per_second().unwrap();
     assert!((slope - 1.0).abs() < 1e-9, "slope={slope}");
 }
+
+#[test]
+fn latency_histogram_compact_size_and_u32_ns_saturation_eviction() {
+    assert!(
+        std::mem::size_of::<LatencyHistogram>() <= 4_736,
+        "LatencyHistogram grew to {} B",
+        std::mem::size_of::<LatencyHistogram>()
+    );
+    let mut h = LatencyHistogram::new(Duration::from_millis(5));
+    let sat = Duration::from_nanos(u64::from(u32::MAX));
+    h.push(Duration::from_secs(10));
+    assert_eq!(h.max(), Some(sat));
+    assert_eq!(h.mean(), Some(sat));
+    assert_eq!(h.breaches(), 1);
+    // Evicting the saturated sample leaves exact zero drift in mean, max, and breaches.
+    for _ in 0..LATENCY_WINDOW {
+        h.push(Duration::from_millis(2));
+    }
+    assert_eq!(h.len(), LATENCY_WINDOW);
+    assert_eq!(h.breaches(), 0);
+    assert_eq!(h.max(), Some(Duration::from_millis(2)));
+    assert_eq!(h.mean(), Some(Duration::from_millis(2)));
+
+    // Breach parity holds even when both budget and sample exceed u32::MAX ns (4.295 s).
+    let mut long_budget = LatencyHistogram::new(Duration::from_secs(5));
+    long_budget.push(Duration::from_secs(6));
+    assert_eq!(long_budget.breaches(), 1);
+    assert_eq!(long_budget.verdict(1), BudgetVerdict::Breach);
+    for _ in 0..LATENCY_WINDOW {
+        long_budget.push(Duration::from_secs(1));
+    }
+    assert_eq!(long_budget.breaches(), 0);
+    assert_eq!(long_budget.verdict(1), BudgetVerdict::Calm);
+}

@@ -11,12 +11,15 @@
 
 #![allow(unsafe_code)]
 
-use std::fmt::Write as _;
+mod payload;
+mod toast;
+
+pub(super) use payload::{click_from_url, decode, xml};
+pub(super) use toast::{post, remove, set_click_retention};
+
 use std::sync::Mutex;
 
-use windows::Data::Xml::Dom::XmlDocument;
-use windows::Foundation::TypedEventHandler;
-use windows::UI::Notifications::{NotificationSetting, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier};
+use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager, ToastNotifier};
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
@@ -27,74 +30,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, HRESULT, HSTRING, IInspectable, Interface, Ref};
+use windows::core::{BOOL, HRESULT, HSTRING, Interface, Ref};
 
-use super::windows_format::{self, ApartmentGuard, EventToken, PostedTracker, TrackedToast, XmlEscaped};
-use super::{Click, Identity, Notification, Permission};
+use super::windows_format::{self, ApartmentGuard};
+use super::{Click, Identity, Permission};
 
 const _: () = assert!(HRESULT::from_win32(ERROR_NOT_FOUND.0).0 == windows_format::HRESULT_ERROR_NOT_FOUND);
 const _: () = assert!(RPC_E_CHANGED_MODE.0 == windows_format::HRESULT_RPC_E_CHANGED_MODE);
 const _: () = assert!(S_OK.0 == windows_format::HRESULT_S_OK);
 const _: () = assert!(S_FALSE.0 == windows_format::HRESULT_S_FALSE);
 
-/// Every toast this process posts goes in one group, so `remove` finds it by its tag.
-const GROUP: &str = "rune";
-/// Windows caps a toast's tag at 64 characters.
-const TAG_MAX: usize = 64;
-
 static APP_ID: Mutex<Option<String>> = Mutex::new(None);
 /// `Identity::activation`'s scheme, lowercased.
 static SCHEME: Mutex<Option<String>> = Mutex::new(None);
-/// The host of a notification link.
-const HOST: &str = "notification";
 /// The user-info key a button's arguments carry the notification's id under.
 const ID: &str = "rune.id";
-
-struct ToastHandle {
-    /// Held so its `Activated` handler stays wired until detached.
-    toast: ToastNotification,
-    /// Event registration token returned by `ToastNotification::Activated`.
-    activated: EventToken,
-}
-
-impl ToastHandle {
-    fn new(toast: ToastNotification, token: i64) -> Self {
-        Self { toast, activated: EventToken::new(token) }
-    }
-
-    fn detach(&mut self) {
-        let toast = &self.toast;
-        self.activated.detach_with(|token| {
-            toast.RemoveActivated(token).ok();
-        });
-    }
-}
-
-impl Drop for ToastHandle {
-    fn drop(&mut self) {
-        self.detach();
-    }
-}
-
-fn detach_all(entries: Vec<TrackedToast<ToastHandle>>) {
-    for mut entry in entries {
-        entry.handle.detach();
-    }
-}
-
-static POSTED: Mutex<PostedTracker<ToastHandle>> = Mutex::new(PostedTracker::new());
-
-pub(super) fn set_click_retention(max: usize) -> usize {
-    let (applied, evicted) = {
-        let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-        posted.set_limit(max)
-    };
-    if !evicted.is_empty() {
-        let _apartment = enter_winrt_apartment();
-        detach_all(evicted);
-    }
-    applied
-}
 
 fn app_id() -> Option<String> {
     APP_ID.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -169,7 +119,7 @@ pub(super) fn permission_from_setting_error(hr: HRESULT) -> Permission {
 pub(super) fn register(identity: &Identity) -> Result<(), String> {
     check_id(&identity.id)?;
     let key = windows_registry::CURRENT_USER
-        .create(format!("Software\\Classes\\AppUserModelId\\{}", identity.id))
+        .create(["Software\\Classes\\AppUserModelId\\", identity.id.as_str()].concat())
         .map_err(|e| format!("AppUserModelId key: {e}"))?;
     let name = windows_format::display_name(identity);
     windows_format::write_app_id_values(
@@ -220,107 +170,22 @@ fn register_scheme(scheme: &str, name: &str) -> Result<(), String> {
     let scheme = valid_scheme(scheme)?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let exe = exe.to_string_lossy();
-    let classes = windows_registry::CURRENT_USER.create(format!("Software\\Classes\\{scheme}")).map_err(|e| format!("{scheme} key: {e}"))?;
-    classes.set_string("", format!("URL:{name}")).map_err(|e| format!("{scheme}: {e}"))?;
-    classes.set_string("URL Protocol", "").map_err(|e| format!("{scheme} URL Protocol: {e}"))?;
+    let classes = windows_registry::CURRENT_USER.create(["Software\\Classes\\", scheme.as_str()].concat()).map_err(|e| scheme_err(&scheme, " key", &e))?;
+    classes.set_string("", ["URL:", name].concat()).map_err(|e| scheme_err(&scheme, "", &e))?;
+    classes.set_string("URL Protocol", "").map_err(|e| scheme_err(&scheme, " URL Protocol", &e))?;
     let set = |path: &str, value: String| {
-        classes.create(path).and_then(|k| k.set_string("", value)).map_err(|e| format!("{scheme}\\{path}: {e}"))
+        classes.create(path).and_then(|k| k.set_string("", value)).map_err(|e| scheme_err(&scheme, &["\\", path].concat(), &e))
     };
-    set("DefaultIcon", format!("\"{exe}\",0"))?;
-    set("shell\\open\\command", format!("\"{exe}\" \"%1\""))?;
+    set("DefaultIcon", ["\"", &*exe, "\",0"].concat())?;
+    set("shell\\open\\command", ["\"", &*exe, "\" \"%1\""].concat())?;
     Ok(())
 }
 
-/// Appends the scheme's link for `n` (`<scheme>://<HOST>/<id>?<user info>`) to `out`.
-fn write_link(out: &mut String, scheme: &str, n: &Notification) {
-    out.push_str(scheme);
-    out.push_str("://");
-    out.push_str(HOST);
-    out.push('/');
-    push_percent(out, &n.id);
-    out.push('?');
-    encode_into(out, &n.info, &[]);
-}
-
-pub(super) fn click_from_url(url: &str) -> Option<Click> {
-    let scheme = SCHEME.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    let (head, rest) = url.trim().split_once("://")?;
-    let rest = rest.strip_prefix(HOST)?.strip_prefix('/')?;
-    if !head.eq_ignore_ascii_case(&scheme) {
-        return None;
-    }
-    let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
-    Some(Click { id: unpercent(id.trim_end_matches('/')), info: decode(query) })
-}
-
-pub(super) fn post(n: &Notification) -> bool {
-    let Some(app) = app_id() else { return false };
-    let Some(_apartment) = enter_winrt_apartment() else { return false };
-    let tag = tag(&n.id);
-    match show(&app, n, &tag) {
-        Ok(Some(handle)) => {
-            let displaced = {
-                let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-                posted.insert(n.id.clone(), tag, handle)
-            };
-            detach_all(displaced);
-            true
-        }
-        Ok(None) | Err(_) => false,
-    }
-}
-
-fn show(app: &str, n: &Notification, tag: &str) -> windows::core::Result<Option<ToastHandle>> {
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app))?;
-    if !windows_format::should_post_for_permission(notifier_permission(&notifier)) {
-        return Ok(None);
-    }
-    let scheme = SCHEME.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(xml(n, scheme.as_deref())))?;
-    let toast = ToastNotification::CreateToastNotification(&doc)?;
-    toast.SetTag(&HSTRING::from(tag))?;
-    toast.SetGroup(&HSTRING::from(GROUP))?;
-    // With a scheme the body's click comes back as a link; a button's still comes here, unless
-    // the install's activator takes it (`serve`).
-    let links = scheme.is_some();
-    let token = toast.Activated(&TypedEventHandler::new(move |sender: Ref<ToastNotification>, args: Ref<IInspectable>| {
-        // A WinRT event runs on COM's thread: a panic must not unwind through it, so it is logged
-        // and this one click is dropped.
-        super::caught("a toast click", Ok(()), || -> windows::core::Result<()> {
-            let tag = sender.ok()?.Tag()?.to_string_lossy();
-            let args = args.ok()?.cast::<ToastActivatedEventArgs>()?;
-            let mut info = decode(&args.Arguments()?.to_string_lossy());
-            if links && !info.iter().any(|(k, _)| k == super::ACTION) { return Ok(()); }
-            info.extend(typed(&args));
-            let id = POSTED.lock().unwrap_or_else(|e| e.into_inner()).id_for_tag(&tag).map_or(tag, str::to_owned);
-            super::deliver(Click { id, info });
-            Ok(())
-        })
-    }))?;
-    let mut handle = ToastHandle::new(toast, token);
-    if let Err(err) = notifier.Show(&handle.toast) {
-        handle.detach();
-        return Err(err);
-    }
-    Ok(Some(handle))
-}
-
-/// What the toast's text boxes held, under `rune.input.<id>`.
-fn typed(args: &ToastActivatedEventArgs) -> Vec<(String, String)> {
-    let Ok(set) = args.UserInput() else { return Vec::new() };
-    let Ok(all) = set.First() else { return Vec::new() };
-    let mut out = Vec::new();
-    while all.HasCurrent().unwrap_or(false) {
-        if let Ok(pair) = all.Current()
-            && let (Ok(key), Ok(value)) = (pair.Key(), pair.Value())
-            && let Ok(text) = value.cast::<windows::Foundation::IPropertyValue>().and_then(|v| v.GetString())
-        {
-            out.push((format!("{}{}", super::INPUT, key.to_string_lossy()), text.to_string_lossy()));
-        }
-        if !all.MoveNext().unwrap_or(false) { break; }
-    }
-    out
+/// Formats a registry failure under `scheme`'s keys (`<scheme><what>: <e>`); outlined off the registration path.
+#[cold]
+#[inline(never)]
+fn scheme_err(scheme: &str, what: &str, e: &dyn std::fmt::Display) -> String {
+    format!("{scheme}{what}: {e}")
 }
 
 /// The toast activator the install registered for the app (`CustomActivator` under its
@@ -329,7 +194,7 @@ fn activator() -> Option<String> {
     static FOUND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     FOUND.get_or_init(|| {
         let app = app_id()?;
-        windows_registry::CURRENT_USER.open(format!("Software\\Classes\\AppUserModelId\\{app}")).ok()?.get_string("CustomActivator").ok().filter(|c| !c.is_empty())
+        windows_registry::CURRENT_USER.open(["Software\\Classes\\AppUserModelId\\", app.as_str()].concat()).ok()?.get_string("CustomActivator").ok().filter(|c| !c.is_empty())
     }).clone()
 }
 
@@ -366,7 +231,7 @@ impl INotificationActivationCallback_Impl for Callback_Impl {
                 let args = if args.is_null() { String::new() } else { args.to_string().unwrap_or_default() };
                 let inputs: Vec<(String, String)> = if data.is_null() { Vec::new() } else {
                     std::slice::from_raw_parts(data, count as usize).iter()
-                        .map(|d| (format!("{}{}", super::INPUT, d.Key.to_string().unwrap_or_default()), d.Value.to_string().unwrap_or_default()))
+                        .map(|d| ([super::INPUT, d.Key.to_string().unwrap_or_default().as_str()].concat(), d.Value.to_string().unwrap_or_default()))
                         .collect()
                 };
                 (args, inputs)
@@ -409,25 +274,6 @@ pub(super) fn wait(clsid: &str, timeout: std::time::Duration) -> Option<Click> {
     let (to, from) = std::sync::mpsc::channel();
     serve(clsid, Some(to)).ok()?;
     from.recv_timeout(timeout).ok()
-}
-
-pub(super) fn remove(ids: &[&str]) {
-    let Some(app) = app_id() else { return };
-    let Some(_apartment) = enter_winrt_apartment() else { return };
-    let Ok(history) = ToastNotificationManager::History() else { return };
-    let group = HSTRING::from(GROUP);
-    let app_h = HSTRING::from(&app);
-    let removed = {
-        let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        for id in ids {
-            let tag = tag(id);
-            history.RemoveGroupedTagWithId(&HSTRING::from(&tag), &group, &app_h).ok();
-            out.extend(posted.remove_tag(&tag));
-        }
-        out
-    };
-    detach_all(removed);
 }
 
 pub(super) fn app_focused() -> bool {
@@ -484,155 +330,4 @@ fn main_window() -> Option<HWND> {
     // the top-level windows front to back, so the first match is the frontmost.
     _ = unsafe { EnumWindows(Some(each), LPARAM(&mut found as *mut Option<HWND> as isize)) };
     found
-}
-
-/// A tag Windows accepts for `id`: the id itself, or a hash of a longer one.
-fn tag(id: &str) -> String {
-    if id.chars().count() <= TAG_MAX {
-        return id.to_owned();
-    }
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    id.hash(&mut h);
-    format!("{:016x}", h.finish())
-}
-
-/// The toast's XML: a generic toast with the title and body, its buttons and text boxes, and no
-/// sound. Its launch arguments are the user info, or with an activation scheme the link a click
-/// opens. A button's arguments are the user info with its action and the notification's id;
-/// it's a background activation when the install registered the app's activator (it reaches
-/// `serve`, or starts the app for `wait`), else a foreground one the toast's own event takes in
-/// the running app, which doesn't bring itself forward for it.
-pub(super) fn xml(n: &Notification, scheme: Option<&str>) -> String {
-    let mut out = String::with_capacity(192 + n.title.len() + n.body.len() + n.actions.len() * 128);
-    let mut scratch = String::new();
-    out.push_str("<toast ");
-    match scheme {
-        Some(scheme) => {
-            write_link(&mut scratch, scheme, n);
-            write!(out, "activationType=\"protocol\" launch=\"{}\"", XmlEscaped(&scratch)).ok();
-        }
-        None => {
-            encode_into(&mut scratch, &n.info, &[]);
-            write!(out, "launch=\"{}\"", XmlEscaped(&scratch)).ok();
-        }
-    }
-    write!(out, "><visual><binding template=\"ToastGeneric\"><text>{}</text>", XmlEscaped(&n.title)).ok();
-    if !n.body.is_empty() {
-        write!(out, "<text>{}</text>", XmlEscaped(&n.body)).ok();
-    }
-    out.push_str("</binding></visual>");
-    if !n.actions.is_empty() {
-        let activation = if activator().is_some() { "background" } else { "foreground" };
-        out.push_str("<actions>");
-        // Inputs come before buttons in the schema.
-        for a in n.actions.iter().take(5) {
-            if let super::Action::Reply { id, placeholder, .. } = a {
-                write!(
-                    out,
-                    "<input id=\"{}\" type=\"text\" placeHolderContent=\"{}\"/>",
-                    XmlEscaped(id),
-                    XmlEscaped(placeholder),
-                )
-                .ok();
-            }
-        }
-        for a in n.actions.iter().take(5) {
-            match a {
-                super::Action::Button { id, label } => {
-                    scratch.clear();
-                    encode_into(&mut scratch, &n.info, &[(super::ACTION, id.as_str()), (ID, n.id.as_str())]);
-                    write!(
-                        out,
-                        "<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\"/>",
-                        XmlEscaped(label),
-                        XmlEscaped(&scratch),
-                    )
-                    .ok();
-                }
-                super::Action::Reply { id, label, .. } => {
-                    scratch.clear();
-                    encode_into(&mut scratch, &n.info, &[(super::ACTION, id.as_str()), (ID, n.id.as_str())]);
-                    write!(
-                        out,
-                        "<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\" hint-inputId=\"{}\"/>",
-                        XmlEscaped(label),
-                        XmlEscaped(&scratch),
-                        XmlEscaped(id),
-                    )
-                    .ok();
-                }
-            }
-        }
-        out.push_str("</actions>");
-    }
-    if !n.sound {
-        out.push_str("<audio silent=\"true\"/>");
-    }
-    out.push_str("</toast>");
-    out
-}
-
-/// Appends user info as `key=value&key=value`, each part percent-encoded.
-fn encode_into(out: &mut String, info: &[(String, String)], extra: &[(&str, &str)]) {
-    let mut first = true;
-    for (k, v) in info
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .chain(extra.iter().copied())
-    {
-        if !first {
-            out.push('&');
-        }
-        first = false;
-        push_percent(out, k);
-        out.push('=');
-        push_percent(out, v);
-    }
-}
-
-pub(super) fn decode(args: &str) -> Vec<(String, String)> {
-    let mut pairs: Vec<(String, String)> = args
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            let (k, v) = p.split_once('=').unwrap_or((p, ""));
-            (unpercent(k), unpercent(v))
-        })
-        .collect();
-    pairs.sort_unstable();
-    pairs
-}
-
-fn push_percent(out: &mut String, s: &str) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-}
-
-fn unpercent(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = (b[i] == b'%' && i + 2 < b.len()).then(|| std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
-        match hex {
-            Some(v) => {
-                out.push(v);
-                i += 3;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }

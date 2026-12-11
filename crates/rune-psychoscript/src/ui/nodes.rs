@@ -1,13 +1,17 @@
 //! Built-in `@rune/ui` constructors (`box`, `row`, `col`, `spacer`, `text`, `hex`) and children decoding.
 
+mod element;
+
 use std::rc::Rc;
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, col, el, row, spacer, text};
 
 use super::host::{HostNode, ui_host};
-use super::props::{self, Atom, Props, Value};
-use super::{Callback, Env, Frame, Reuse, Slots, top, unwrap_handle, wrap_handle};
+use super::props::{self, Value};
+use super::{Env, Frame, Slots, top, unwrap_handle};
+use element::{Base, build};
+pub(crate) use element::{Layers, build_rich};
 
 #[cfg(test)]
 thread_local! {
@@ -118,37 +122,6 @@ fn ui_spacer(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     container(ctx, args, spacer, 3)
 }
 
-enum Base {
-    Box(fn() -> El, u8),
-    Text(String),
-    Rich(Val),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Layers {
-    pub(crate) style: Option<Val>,
-    pub(crate) props: Option<Val>,
-}
-
-impl Layers {
-    pub(crate) const NONE: Layers = Layers {
-        style: None,
-        props: None,
-    };
-
-    pub(crate) fn one(v: Val) -> Self {
-        Layers {
-            style: Some(v),
-            props: None,
-        }
-    }
-}
-
-/// Builds a `ui.rich(items, ...)` node from the segment array `items`.
-pub(crate) fn build_rich(ctx: &mut HostCtx<'_>, items: Val, layers: Layers) -> Result<Val, String> {
-    build(ctx, Base::Rich(items), layers, None)
-}
-
 /// `ui.row(props?, children?)`, `ui.row(style, props?, children?)`, or `ui.row(children)`.
 fn container(
     ctx: &mut HostCtx<'_>,
@@ -222,15 +195,13 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
         if let Some(n) = first.as_f64() {
             return Ok(props::format_num(n));
         }
-        let what = props::with_value(ctx, first, props::name);
-        return Err(format!("ui.text needs a string, got {what}"));
+        return Err(text_needs_string(props::with_value(ctx, first, props::name)));
     }
     if let Some(n) = first.as_f64() {
         return Ok(props::format_num(n));
     }
     if !first.is_str() {
-        let what = props::with_value(ctx, first, props::name);
-        return Err(format!("ui.text needs a string, got {what}"));
+        return Err(text_needs_string(props::with_value(ctx, first, props::name)));
     }
     ctx.with_str(first, |template| {
         let count = args.len() - values_start;
@@ -253,7 +224,7 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
                 .and_then(|k| values_start.checked_add(k))
                 .filter(|&at| at < args.len());
             let Some(at) = at else {
-                return Err(format!("ui.text: {{{written}}} has no value"));
+                return Err(placeholder_err(written, &"has no value"));
             };
             props::with_value(ctx, args.get(at), |val| match val {
                 Value::Str(s) => {
@@ -264,9 +235,9 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
                     props::push_num(&mut out, n);
                     Ok(())
                 }
-                other => Err(format!(
-                    "ui.text: {{{written}}} must be a string or a number, got {}",
-                    props::name(other)
+                other => Err(placeholder_err(
+                    written,
+                    &format_args!("must be a string or a number, got {}", props::name(other)),
                 )),
             })?;
             rest = &after[digits + 1..];
@@ -277,261 +248,23 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
     .unwrap_or_else(|| Err("ui.text needs a string, got null".into()))
 }
 
+#[cold]
+#[inline(never)]
+fn text_needs_string(what: &str) -> String {
+    format!("ui.text needs a string, got {what}")
+}
+
+/// `ui.text: {N} <why>`, built off the hot interpolation loop.
+#[cold]
+#[inline(never)]
+fn placeholder_err(written: &str, why: &dyn std::fmt::Display) -> String {
+    format!("ui.text: {{{written}}} {why}")
+}
+
 /// Whether `v` is a props object (plain object, not an array, not nullish).
 #[inline]
 pub(crate) fn is_props_obj(ctx: &HostCtx<'_>, v: Val) -> bool {
     ctx.is_plain_object(v)
-}
-
-fn build(
-    ctx: &mut HostCtx<'_>,
-    base: Base,
-    layers: Layers,
-    children: Option<Val>,
-) -> Result<Val, String> {
-    let Some(handle) = top(|frame| -> Result<u64, String> {
-        let is_text = matches!(base, Base::Text(_) | Base::Rich(_));
-        let is_rich = matches!(base, Base::Rich(_));
-        let kind = match base {
-            Base::Box(_, kind) => kind,
-            Base::Text(_) | Base::Rich(_) => u8::MAX,
-        };
-        let Frame { arena, attach, env } = frame;
-        // Decode `ui.rich` segments before any template colour recording begins.
-        let (box_fn, text_content, rich) = match base {
-            Base::Box(f, _) => (Some(f), None, None),
-            Base::Text(s) => (None, Some(s), None),
-            Base::Rich(items) => {
-                let (s, r) = super::rich::read_segments(ctx, items, env)?;
-                (None, Some(s), Some(r))
-            }
-        };
-        let template = layers
-            .style
-            .filter(|&s| ctx.obj_is_frozen(s))
-            .and_then(|s| ctx.obj_id(s).map(|id| (id, kind)));
-        let reused = template.and_then(|key| {
-            env.templates
-                .borrow()
-                .get(key, env, layers.props.is_some() || is_rich)
-        });
-
-        let (slot, pending) = match reused {
-            Some(Reuse::Whole(mut el)) => {
-                if let Some(s) = text_content {
-                    el.set_content(s);
-                }
-                (arena.alloc(el)?, None)
-            }
-            Some(Reuse::Under(mut el, mut p)) => {
-                if let Some(s) = text_content {
-                    el.set_content(s);
-                }
-                let slot = arena.alloc(el)?;
-                let press =
-                    decode_props(ctx, layers.props, env, is_text, &mut p, arena.get_mut(slot))?;
-                (slot, Some((p, press)))
-            }
-            None => {
-                let slot = arena.alloc(match (box_fn, text_content) {
-                    (Some(f), _) => f(),
-                    (None, Some(s)) => text(s).dir(rune::Direction::Auto),
-                    (None, None) => rune::el(),
-                })?;
-                let mut p = Props::new(env);
-                if template.is_some() {
-                    *env.recording.borrow_mut() = Some(Vec::new());
-                }
-                let decoded =
-                    decode_props(ctx, layers.style, env, is_text, &mut p, arena.get_mut(slot));
-                let colors = env.recording.take();
-                let mut press = decoded?;
-                let has_cb = p
-                    .on_hover
-                    .as_ref()
-                    .or(p.on_middle_press.as_ref())
-                    .or(p.on_drag.as_ref())
-                    .or(p.on_link.as_ref())
-                    .or(p.on_scroll.as_ref());
-                if let (Some(key), Some(style_val), Some(colors), None, None, false) = (
-                    template,
-                    layers.style,
-                    colors,
-                    &press,
-                    has_cb,
-                    p.uncacheable,
-                ) {
-                    let mut under = arena.get_mut(slot).clone();
-                    if is_text {
-                        under.set_content(String::new());
-                    }
-                    let mut finished = under.clone();
-                    p.clone().finish(&mut finished, env, is_text, None, attach);
-                    env.templates.borrow_mut().put(
-                        ctx,
-                        style_val,
-                        key,
-                        env,
-                        finished,
-                        under,
-                        p.clone(),
-                        colors,
-                    );
-                }
-                if let Some(own) =
-                    decode_props(ctx, layers.props, env, is_text, &mut p, arena.get_mut(slot))?
-                {
-                    press = Some(own);
-                }
-                (slot, Some((p, press)))
-            }
-        };
-
-        if let Some(children_arr) = children {
-            let (slots, el) = arena.split(slot);
-            let mut failed = None;
-            el.extend_children(Children::new(ctx, children_arr, slots, env, &mut failed));
-            if let Some(message) = failed {
-                return Err(message);
-            }
-        }
-        let mut rich_default_color = None;
-        if let Some((p, press)) = pending {
-            if rich.is_some() {
-                rich_default_color = Some(p.resolved_text_color(env));
-            }
-            p.finish(arena.get_mut(slot), env, is_text, press, attach);
-        }
-        if let Some(rich) = rich {
-            rich.apply(
-                arena.get_mut(slot),
-                rich_default_color.unwrap_or_else(|| env.text_color()),
-            );
-        }
-        Ok(arena.handle(slot))
-    }) else {
-        return Err("ui nodes can only be built while rendering".into());
-    };
-    Ok(wrap_handle(ctx, handle?))
-}
-
-/// Decodes an optional props object onto `el` and returns its pinned `onPress` callback if set.
-fn decode_props(
-    ctx: &mut HostCtx<'_>,
-    props_val: Option<Val>,
-    env: &Env,
-    is_text: bool,
-    p: &mut Props,
-    el: &mut El,
-) -> Result<Option<Rc<Callback>>, String> {
-    let Some(obj) = props_val else {
-        return Ok(None);
-    };
-    let mut press_val: Option<Val> = None;
-    let mut hover_val: Option<Val> = None;
-    let mut middle_val: Option<Val> = None;
-    let mut drag_val: Option<Val> = None;
-    let mut link_val: Option<Val> = None;
-    let mut scroll_val: Option<Val> = None;
-    let mut err: Option<String> = None;
-
-    ctx.obj_for_each(obj, |name, val| {
-        if err.is_some() {
-            return;
-        }
-        match props::atom(name) {
-            Some(Atom::OnPress) => {
-                if ctx.is_fn(val) {
-                    press_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onPress must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnHover) => {
-                if ctx.is_fn(val) {
-                    hover_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onHover must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnMiddlePress) => {
-                if ctx.is_fn(val) {
-                    middle_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onMiddlePress must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnDrag) => {
-                if ctx.is_fn(val) {
-                    drag_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onDrag must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnLink) => {
-                if ctx.is_fn(val) {
-                    link_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onLink must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnScroll) => {
-                if ctx.is_fn(val) {
-                    scroll_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onScroll must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(atom) => {
-                if let Err(e) = p.decode_val(el, ctx, atom, val, env, is_text) {
-                    err = Some(e);
-                }
-            }
-            None => {
-                if let Err(e) = super::unknown_prop(env, None, name) {
-                    err = Some(e);
-                }
-            }
-        }
-    });
-
-    if let Some(e) = err {
-        return Err(e);
-    }
-    if let Some(v) = hover_val {
-        p.on_hover = env.reference(ctx, v);
-    }
-    if let Some(v) = middle_val {
-        p.on_middle_press = env.reference(ctx, v);
-    }
-    if let Some(v) = drag_val {
-        p.on_drag = env.reference(ctx, v);
-    }
-    if let Some(v) = link_val {
-        p.on_link = env.reference(ctx, v);
-    }
-    if let Some(v) = scroll_val {
-        p.on_scroll = env.reference(ctx, v);
-    }
-    Ok(press_val.and_then(|v| env.reference(ctx, v)))
 }
 
 const MAX_CHILDREN: usize = 1_000_000;
@@ -547,7 +280,7 @@ pub(crate) fn take_node_or_fragment_opt(
     if out.is_nullish() {
         return Ok(None);
     }
-    if let Some(handle) = unwrap_handle(ctx, out) {
+    if let Some(handle) = unwrap_handle(out) {
         return top(|f| f.take(handle))
             .unwrap_or_else(|| Err("no render in progress".into()))
             .map(Some);
@@ -561,10 +294,13 @@ pub(crate) fn take_node_or_fragment_opt(
             _ => col().children(els),
         }));
     }
-    Err(format!(
-        "{what} must return a ui node, not a {}",
-        ctx.type_name(out)
-    ))
+    Err(not_a_node(what, ctx.type_name(out)))
+}
+
+#[cold]
+#[inline(never)]
+fn not_a_node(what: &str, got: &str) -> String {
+    format!("{what} must return a ui node, not a {got}")
 }
 
 /// Takes a rendered root or memo result: `null`/`undefined` becomes an empty element, a UI node
@@ -669,7 +405,7 @@ impl Iterator for Children<'_, '_> {
                 }
                 continue;
             }
-            if let Some(handle) = unwrap_handle(self.ctx, item) {
+            if let Some(handle) = unwrap_handle(item) {
                 match self.slots.slot(handle) {
                     Ok(slot) if slot.is_some() => return slot.take(),
                     Ok(_) => {

@@ -97,7 +97,9 @@ pub use fonts::families::resolved_family_of;
 #[doc(hidden)]
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
+pub use fonts::full_faces::add_static_font;
 pub use fonts::language::set_language;
+pub use fonts::lazy_pua::register_lazy_pua_fonts;
 #[doc(hidden)]
 pub use fonts::script_fonts::ScriptFallbackMap;
 pub use fonts::script_fonts::ScriptTag;
@@ -254,6 +256,7 @@ pub use layout::run::RunLayout;
 #[doc(hidden)]
 pub use layout::span::BareIcon;
 pub use layout::span::CertifiedSpans;
+pub use layout::span::ColorSpan;
 #[doc(hidden)]
 pub use layout::span::INLINE_BOX;
 pub use layout::span::Ink;
@@ -284,6 +287,8 @@ pub use layout::span::DecorationLine;
 pub use layout::span::DecorationStyle;
 pub use layout::span::TextDecoration;
 pub use layout::span::TextHighlight;
+#[doc(hidden)]
+pub use layout::span::flatten_color_spans;
 #[doc(hidden)]
 pub use layout::span::flatten_spans;
 #[doc(hidden)]
@@ -516,7 +521,9 @@ pub struct TextSystem {
     system_faces: system_weight::Faces,
     /// Localized and alternate family-name aliases mapping into `font_cx.collection`.
     family_aliases: fonts::aliases::FamilyAliases,
+    /// Cached resolved base family stacks and reusable per-shape scratch buffers (`layout::shape_styles`).
     family_stacks: layout::shape_styles::FamilyStackCache,
+    feature_cache: layout::span::FeatureCache,
     /// Installed families looked up by name (`load_installed`), lowercase.
     installed: std::collections::HashSet<String>,
     /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
@@ -598,6 +605,10 @@ pub struct TextSystem {
     pub(crate) instance_id: u64,
     /// When `true` (`TextSystem::with_config`), never reads or mutates global font/measurement state.
     isolated: bool,
+    /// Optional per-instance deferred PUA font state (`FontConfig::lazy_pua_fonts`).
+    local_lazy_pua: Option<Box<fonts::lazy_pua::LazyPuaState>>,
+    /// The `register_lazy_pua_fonts` epoch this text system last observed.
+    lazy_pua_reg_epoch: u64,
     /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
     system_fonts: Option<bool>,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

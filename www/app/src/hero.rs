@@ -75,10 +75,11 @@ fn track(c: &Card, track_w: f32) -> El {
     let travel = track_w - PUCK;
     let to_at = move |x: f32| ((x - PUCK / 2.0) / travel).clamp(0.0, 1.0);
     let mut stops = row().key("stops").w(travel).h(PUCK).absolute(PUCK / 2.0, 0.0);
+    let dot = oklcha(1.0, 0.0, 0.0, 0.22);
     for i in 0..STOPS {
         let x = travel * i as f32 / (STOPS - 1) as f32;
         stops = stops.child(el().key(format!("stop-{i}")).size(4.0, 4.0).radius(2.0)
-            .fill(oklcha(1.0, 0.0, 0.0, 0.22)).absolute(x - 2.0, PUCK / 2.0 - 2.0));
+            .fill(dot).absolute(x - 2.0, PUCK / 2.0 - 2.0));
     }
     el().key("track").role("slider").label("Puck").range_value(f64::from(c.at), 0.0, 1.0)
         .range_step(1.0 / (STOPS - 1) as f64)
@@ -117,7 +118,7 @@ fn track(c: &Card, track_w: f32) -> El {
 fn line_of(key: &str, label: &str, control: El) -> El {
     let t = tok::theme(true);
     row().key(key).w_full().h(36.0).center_y()
-        .child(text(label.to_owned()).font(TextStyle::new(14.0, 400.0)).color(t.text_secondary).grow(1.0))
+        .child(text(label).font(TextStyle::new(14.0, 400.0)).color(t.text_secondary).grow(1.0))
         .child(control)
 }
 
@@ -155,12 +156,13 @@ pub fn hero(s: &State, cx: &Cx<State>, bp: Bp, glow: Glow) -> El {
             s.glints.masthead_visible(on, reduced, now);
         })
         .child(wordmark(&s.glyphs, f32::from(cell), glow));
+    let h1 = bp.h1();
     let text_col = col().key("hero-text").min_w(0.0);
     let text_col = if bp.stack_hero() { text_col.w_full() } else { text_col.w(0.0).grow(1.0) };
     let text_col = text_col
         .child(masthead)
         .child(text("A Rust UI framework that draws every frame itself, at 120\u{a0}Hz.").key("hero-h").role("heading").level(1)
-            .font(bp.h1()).color(fg()).wrap().selectable(true).max_w(bp.h1().size * 16.0).mt(if bp.phone() { 32.0 } else { 48.0 }))
+            .font(h1).color(fg()).wrap().selectable(true).max_w(h1.size * 16.0).mt(if bp.phone() { 32.0 } else { 48.0 }))
         .child(prose("lede", "Rune brings its own GPU renderer, text, layout and springs. Views are plain Rust, a small app's first window opens in about 300\u{a0}ms, and the same code runs on macOS, Windows, Linux, iOS and the web.", bp.lede(), fg2())
             .max_w(MEASURE).mt(24.0))
         .child(row().key("actions").flex_wrap().gap(12.0).mt(32.0)

@@ -1,7 +1,7 @@
 //! `ink-overlap`: two non-ancestor visible ink leaves (text or leaf buttons) occupying the same
 //! screen area at once, such as an unequal-width crossfade smear or a row sliding through another.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::paint::Paint;
 use super::painted::meet;
@@ -132,7 +132,7 @@ pub(super) fn frame_leaves(rec: &Recording, k: usize) -> Vec<(usize, [f32; 4], f
             Some((i, r, area(&r)))
         })
         .collect();
-    leaves.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+    leaves.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
     leaves
 }
 
@@ -180,7 +180,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
     let thresh = rule("ink-overlap");
     // Active contiguous episode per pair: (start_frame, last_frame, peak_ratio, peak_rect).
     #[allow(clippy::type_complexity)]
-    let mut active: HashMap<(usize, usize), (usize, usize, f32, [f32; 4])> = HashMap::new();
+    let mut active: FxHashMap<(usize, usize), (usize, usize, f32, [f32; 4])> = FxHashMap::default();
     let emit = |out: &mut Vec<Finding>, (a, b): (usize, usize), (k0, k1, ratio, inter): (usize, usize, f32, [f32; 4])| {
         let frames = k1 - k0 + 1;
         out.push(Finding {
@@ -198,8 +198,11 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
             ),
         });
     };
+    // Per-frame scratch reused across frames: `clear` keeps capacity instead of reallocating.
+    let mut seen_pairs: FxHashSet<(usize, usize)> = FxHashSet::default();
+    let mut ended: Vec<(usize, usize)> = Vec::new();
     for k in rec.start..rec.frames {
-        let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+        seen_pairs.clear();
         for (a, b, inter, ratio) in frame_overlaps(rec, k, thresh) {
             let pair = (a, b);
             seen_pairs.insert(pair);
@@ -214,15 +217,16 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 })
                 .or_insert((k, k, ratio, inter));
         }
-        let ended: Vec<(usize, usize)> = active.keys().copied().filter(|p| !seen_pairs.contains(p)).collect();
-        for pair in ended {
+        ended.clear();
+        ended.extend(active.keys().copied().filter(|p| !seen_pairs.contains(p)));
+        for pair in ended.drain(..) {
             if let Some(ep) = active.remove(&pair) {
                 emit(out, pair, ep);
             }
         }
     }
     let mut rest: Vec<_> = active.into_iter().collect();
-    rest.sort_by_key(|(_, ep)| ep.0);
+    rest.sort_unstable_by_key(|&(pair, ep)| (ep.0, pair));
     for (pair, ep) in rest {
         emit(out, pair, ep);
     }

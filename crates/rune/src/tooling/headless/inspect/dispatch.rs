@@ -14,9 +14,10 @@ use crate::rewind::capture::{
 use crate::time::Instant;
 use crate::tooling::inspect_socket::MAX_PENDING_WAITS;
 use crate::tooling::inspect_socket::protocol::{
-    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED,
-    ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition,
-    hello_result_with_meta,
+    ActionMethod, CaptureSaveMethod, ClockMethod, ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK,
+    ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT,
+    ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod, TreeDiffMethod,
+    WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod, hello_result_with_meta,
 };
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
@@ -251,7 +252,8 @@ impl HeadlessInspectBridge {
                     "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree,
                 }));
             }
-            Method::TreeDiff { window, since_revision, allow_keys } => {
+            Method::TreeDiff(m) => {
+                let TreeDiffMethod { window, since_revision, allow_keys } = *m;
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let win = &mut pool.windows[idx];
                 let frame = win.inspect.presented_frame;
@@ -266,8 +268,12 @@ impl HeadlessInspectBridge {
                 );
                 reply.send_ok(payload);
             }
-            Method::Find { window, query } => self.dispatch_find(pool, window, query, reply),
-            Method::Action { window, revision, target, action, custom_id, await_frame, timeout } => {
+            Method::Find(m) => {
+                let FindMethod { window, query } = *m;
+                self.dispatch_find(pool, window, query, reply);
+            }
+            Method::Action(m) => {
+                let ActionMethod { window, revision, target, action, custom_id, await_frame, timeout } = *m;
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let win = &mut pool.windows[idx];
                 let before_frame = win.inspect.presented_frame;
@@ -346,7 +352,8 @@ impl HeadlessInspectBridge {
                     }
                 }
             }
-            Method::CaptureSave { window, path, max_bytes, allow_keys, build_id } => {
+            Method::CaptureSave(m) => {
+                let CaptureSaveMethod { window, path, max_bytes, allow_keys, build_id } = *m;
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let Some(writer) = writer else {
                     reply.send_err(ERR_SHUTDOWN, "capture writer is not running", None);
@@ -380,7 +387,8 @@ impl HeadlessInspectBridge {
                     capture: Box::new(capture), reply,
                 });
             }
-            Method::Snap { window, path, rect } => {
+            Method::Snap(m) => {
+                let SnapMethod { window, path, rect } = *m;
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let Some(writer) = writer else {
                     reply.send_err(ERR_SHUTDOWN, "snapshot writer is not running", None);
@@ -388,7 +396,8 @@ impl HeadlessInspectBridge {
                 };
                 enqueue_headless_snap(&mut pool.windows[idx], key, path, rect, writer, Arc::clone(&self.pending_snaps), reply);
             }
-            Method::Input { window, events, await_frame, paced: _, timeout } => {
+            Method::Input(m) => {
+                let InputMethod { window, events, await_frame, paced: _, timeout } = *m;
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let before_frame = pool.windows[idx].inspect.presented_frame;
                 if let Some(denied_key) = check_headless_batch_input_denied(pool, idx, &events) {
@@ -452,7 +461,8 @@ impl HeadlessInspectBridge {
                     ),
                 }
             }
-            Method::Wait { window, condition, timeout } => {
+            Method::Wait(m) => {
+                let WaitMethod { window, condition, timeout } = *m;
                 if !reply.expects_reply() {
                     return;
                 }
@@ -474,7 +484,8 @@ impl HeadlessInspectBridge {
                     self.push_wait(key, condition, now, timeout, PendingKind::Wait, reply);
                 }
             }
-            Method::Clock { window, mode, advance, await_frame, timeout } => {
+            Method::Clock(m) => {
+                let ClockMethod { window, mode, advance, await_frame, timeout } = *m;
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let win = &mut pool.windows[idx];
                 let before_frame = win.inspect.presented_frame;
@@ -533,16 +544,19 @@ impl HeadlessInspectBridge {
                     "t": win.app.rt().clock, "anim_t": win.app.rt().t,
                 }));
             }
-            Method::WindowResize { window, width, height, await_frame, timeout } => {
+            Method::WindowResize(m) => {
+                let WindowResizeMethod { window, width, height, await_frame, timeout } = *m;
                 self.dispatch_window_resize(pool, window, width, height, scale, await_frame, timeout, now, reply);
             }
-            Method::WindowAppearance { window, patch, await_frame, timeout } => {
+            Method::WindowAppearance(m) => {
+                let WindowAppearanceMethod { window, patch, await_frame, timeout } = *m;
                 self.dispatch_window_appearance(pool, window, patch, await_frame, timeout, now, reply);
             }
             Method::WindowForeground { window, .. } => {
                 self.dispatch_window_foreground(pool, window, reply);
             }
-            Method::RecordStart { window, config } => {
+            Method::RecordStart(m) => {
+                let RecordStartMethod { window, config } = *m;
                 self.dispatch_record_start(pool, window, config, scale, now, reply);
             }
             Method::RecordStop { window } => {

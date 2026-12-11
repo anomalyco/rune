@@ -34,7 +34,7 @@ fn has_item_id(menu: &PopupMenu, target: &str) -> bool {
 
 #[test]
 fn field_handles_sizes_reexports_clone_ptr_eq_and_debug() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
 
     let rc_size = size_of::<Rc<dyn Fn()>>();

@@ -11,6 +11,8 @@
 //!   and full `RM01` wire validation) is enforced outside the guest. Any failure falls back to
 //!   syntax-highlighted code and is negatively cached so it is never retried on scroll or hover.
 
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -44,7 +46,7 @@ const MAX_WAITING: usize = 1024;
 const DISPLAY_PAD_Y: f32 = 2.0;
 
 /// Exact cache key (no keyless `u64` hash collisions).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MathKey {
     src: Arc<str>,
     em_bits: u32,
@@ -52,8 +54,34 @@ struct MathKey {
     scale_bits: u32,
 }
 
+impl Hash for MathKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.src.as_ref().hash(state);
+        self.em_bits.hash(state);
+        self.ink.hash(state);
+        self.scale_bits.hash(state);
+    }
+}
+
 impl MathKey {
+    #[cfg(test)]
     fn new(src: &str, body_pt: f32, ink: Color, scale: f32) -> Self {
+        BorrowedMathKey::new(src, body_pt, ink, scale).to_owned_key()
+    }
+}
+
+/// Zero-allocation lookup key for probing `MathCache::entries` without allocating an `Arc<str>`.
+struct BorrowedMathKey<'a> {
+    src: &'a str,
+    em_bits: u32,
+    ink: [u8; 4],
+    scale_bits: u32,
+}
+
+impl<'a> BorrowedMathKey<'a> {
+    #[inline]
+    fn new(src: &'a str, body_pt: f32, ink: Color, scale: f32) -> Self {
         let ink_rgba = [
             (ink.r.clamp(0.0, 1.0) * 255.0).round() as u8,
             (ink.g.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -61,11 +89,66 @@ impl MathKey {
             (ink.a.clamp(0.0, 1.0) * 255.0).round() as u8,
         ];
         Self {
-            src: Arc::from(src),
+            src,
             em_bits: body_pt.clamp(8.0, 72.0).to_bits(),
             ink: ink_rgba,
             scale_bits: scale.clamp(0.5, 3.0).to_bits(),
         }
+    }
+
+    #[inline]
+    fn to_owned_key(&self) -> MathKey {
+        MathKey {
+            src: Arc::from(self.src),
+            em_bits: self.em_bits,
+            ink: self.ink,
+            scale_bits: self.scale_bits,
+        }
+    }
+}
+
+trait MathKeyRef {
+    fn key_parts(&self) -> (&str, u32, [u8; 4], u32);
+}
+
+impl MathKeyRef for MathKey {
+    #[inline]
+    fn key_parts(&self) -> (&str, u32, [u8; 4], u32) {
+        (self.src.as_ref(), self.em_bits, self.ink, self.scale_bits)
+    }
+}
+
+impl MathKeyRef for BorrowedMathKey<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, u32, [u8; 4], u32) {
+        (self.src, self.em_bits, self.ink, self.scale_bits)
+    }
+}
+
+impl PartialEq for dyn MathKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn MathKeyRef + '_ {}
+
+impl Hash for dyn MathKeyRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (src, em_bits, ink, scale_bits) = self.key_parts();
+        src.hash(state);
+        em_bits.hash(state);
+        ink.hash(state);
+        scale_bits.hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn MathKeyRef + 'a> for MathKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn MathKeyRef + 'a) {
+        self
     }
 }
 
@@ -150,13 +233,16 @@ impl Client {
         self.0.resting.store(true, Ordering::Relaxed);
         let all_rest = CLIENTS.lock().is_ok_and(|list| list.iter().filter_map(std::sync::Weak::upgrade).all(|c| c.resting.load(Ordering::Relaxed)));
         if all_rest {
+            let mut dropped_bitmaps = Vec::new();
             if let Some(c) = CACHE.get()
                 && let Ok(mut guard) = c.lock()
             {
-                guard.clear_bitmaps();
-                let kept: std::collections::HashSet<Arc<str>> = guard.entries.keys().map(|k| k.src.clone()).collect();
-                guard.finished.retain(|src| kept.contains(src));
+                dropped_bitmaps = guard.take_bitmaps();
+                let MathCache { entries, finished, .. } = &mut *guard;
+                let kept: std::collections::HashSet<&str> = entries.keys().map(|k| k.src.as_ref()).collect();
+                finished.retain(|src| kept.contains(src.as_ref()));
             }
+            drop(dropped_bitmaps);
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             sandbox::request_rest();
             raster::clear_font_store();
@@ -212,11 +298,11 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
     let guard = CollectGuard::push();
     let out = f();
     let mut waiting = guard.finish();
-    waiting.sort();
+    waiting.sort_unstable();
     waiting.dedup_by(|a, b| a.0 == b.0);
     COLLECTING.with_borrow_mut(|stack| {
         if let Some(outer) = stack.last_mut() {
-            outer.extend(waiting.iter().cloned());
+            outer.extend_from_slice(&waiting);
         }
     });
     rows_slot().borrow_mut().set_waiting(runtime_id, key, waiting);
@@ -247,18 +333,25 @@ fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
         }),
         None => CacheEntry::Failed,
     };
-    if let Ok(mut guard) = cache().lock() {
+    let evicted = if let Ok(mut guard) = cache().lock() {
         let src = key.src.clone();
-        guard.insert(key, entry);
+        let evicted = guard.insert_returning_evicted(key, entry);
         guard.finished.record(src);
-    }
+        evicted
+    } else {
+        Vec::new()
+    };
+    drop(evicted);
     GENERATION.fetch_add(1, Ordering::Release);
-    let wakers: Vec<Waker> = CLIENTS
+    let clients: Vec<Arc<ClientState>> = CLIENTS
         .lock()
-        .map(|list| list.iter().filter_map(std::sync::Weak::upgrade).filter_map(|c| c.waker.lock().ok().and_then(|w| w.clone())).collect())
+        .map(|list| list.iter().filter_map(std::sync::Weak::upgrade).collect())
         .unwrap_or_default();
-    for w in wakers {
-        w();
+    for client in clients {
+        let waker = client.waker.lock().ok().and_then(|w| w.clone());
+        if let Some(w) = waker {
+            w();
+        }
     }
 }
 
@@ -313,7 +406,7 @@ pub(crate) fn may_have_inline_math(src: &str) -> bool {
 
 /// The TeX of inline math as written (`$…$`, `\(…\)`, `$$…$$`): `$$` keeps display style, the
 /// others set text style, as KaTeX's inline mode does.
-fn inline_tex(raw: &str) -> Option<String> {
+fn inline_tex(raw: &str) -> Option<Cow<'_, str>> {
     let (tex, display) = if let Some(t) = raw.strip_prefix("$$").and_then(|t| t.strip_suffix("$$")) {
         (t, true)
     } else if let Some(t) = raw.strip_prefix("\\(").and_then(|t| t.strip_suffix("\\)")) {
@@ -322,7 +415,17 @@ fn inline_tex(raw: &str) -> Option<String> {
         (raw.strip_prefix('$').and_then(|t| t.strip_suffix('$'))?, false)
     };
     let tex = tex.trim();
-    (!tex.is_empty()).then(|| if display { tex.to_owned() } else { format!("\\textstyle {tex}") })
+    if tex.is_empty() {
+        return None;
+    }
+    if display {
+        Some(Cow::Borrowed(tex))
+    } else {
+        let mut out = String::with_capacity("\\textstyle ".len() + tex.len());
+        out.push_str("\\textstyle ");
+        out.push_str(tex);
+        Some(Cow::Owned(out))
+    }
 }
 
 /// [`poll_or_enqueue`] for inline math as written (`raw`, delimiters and all) at `body_pt`.
@@ -357,52 +460,53 @@ pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32
         return MathStatus::Failed;
     }
     pump_waiting();
-    let key = MathKey::new(trimmed, body_pt, ink, scale);
+    let lookup = BorrowedMathKey::new(trimmed, body_pt, ink, scale);
     let commit = rune::commit_generation();
-    let (status, seen) = {
+    enum Outcome {
+        Hit(MathStatus),
+        Miss(MathKey),
+    }
+    let (outcome, seen, evicted) = {
         let Ok(mut guard) = cache().lock() else {
             return MathStatus::Failed;
         };
         guard.commit = guard.commit.max(commit);
         // Read with the status, so a render finishing before the row's build ends still moves it.
-        let seen = guard.finished.get(&key.src);
-        match guard.entries.get_mut(&key) {
-            Some(c) => {
-                c.used = commit;
-                let status = match &c.entry {
-                    CacheEntry::Ready(r) => MathStatus::Ready(r.clone()),
-                    CacheEntry::Pending => MathStatus::Pending,
-                    CacheEntry::Failed => MathStatus::Failed,
-                };
-                if matches!(status, MathStatus::Ready(_)) {
-                    guard.touch(&key);
-                }
-                (Some(status), seen)
-            }
-            None => {
-                guard.insert(key.clone(), CacheEntry::Pending);
-                (None, seen)
-            }
+        let seen = guard.finished.get(trimmed);
+        if let Some(status) = guard.hit_borrowed(&lookup, commit) {
+            (Outcome::Hit(status), seen, Vec::new())
+        } else {
+            let key = lookup.to_owned_key();
+            let evicted = guard.insert_returning_evicted(key.clone(), CacheEntry::Pending);
+            (Outcome::Miss(key), seen, evicted)
         }
     };
-    let status = status.unwrap_or_else(|| {
-        if send(key.clone(), body_pt, ink, scale) {
-            return MathStatus::Pending;
+    drop(evicted);
+    let (status, pending_src) = match outcome {
+        Outcome::Hit(status) => (status, None),
+        Outcome::Miss(key) => {
+            let status = if send(key.clone(), body_pt, ink, scale) {
+                MathStatus::Pending
+            } else {
+                // The queue is full: the render waits its turn (still Pending), or, past that, this build
+                // shows the code and the next build of the row asks again.
+                let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
+                if guard.waiting.len() < MAX_WAITING {
+                    guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale });
+                    MathStatus::Pending
+                } else {
+                    guard.remove_entry(&key);
+                    MathStatus::Failed
+                }
+            };
+            (status, Some(key.src))
         }
-        // The queue is full: the render waits its turn (still Pending), or, past that, this build
-        // shows the code and the next build of the row asks again.
-        let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
-        if guard.waiting.len() < MAX_WAITING {
-            guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale });
-            return MathStatus::Pending;
-        }
-        guard.remove_entry(&key);
-        MathStatus::Failed
-    });
+    };
     if matches!(status, MathStatus::Pending) {
         COLLECTING.with_borrow_mut(|stack| {
             if let Some(top) = stack.last_mut() {
-                top.push((key.src.clone(), seen));
+                let src = pending_src.unwrap_or_else(|| Arc::from(trimmed));
+                top.push((src, seen));
             }
         });
     }
@@ -465,9 +569,10 @@ pub(crate) fn hibernate_worker_for_test() {
 pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
     let Some(tex) = inline_tex(raw) else { return };
     let key = MathKey::new(tex.trim(), body_pt, ink, scale);
-    let rendered = eval_wire_for_proof(&tex)
-        .and_then(|bytes| wire::decode(&bytes))
-        .and_then(|dl| raster::rasterize(&dl, body_pt, ink, scale));
+    let rendered = eval_wire_for_proof(&tex).and_then(|bytes| {
+        let dl = wire::decode(&bytes)?;
+        raster::rasterize(&dl, body_pt, ink, scale)
+    });
     finish_job(key, rendered);
 }
 

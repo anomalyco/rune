@@ -13,7 +13,7 @@ fn drawn_byte_pt<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f
     let flow = n.text_layout().unwrap().view();
     let s = rt.env.scale;
     let rect = rt.drawn_box(i);
-    let [ox, oy] = crate::runtime::text_origin(n, spec, flow, rect, s, 1.0);
+    let [ox, oy] = crate::runtime::text_origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
     let bb = flow.caret(byte, parley::Affinity::Downstream, 1.5 * s);
     (ox + bb.x0 as f32 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
 }
@@ -160,7 +160,7 @@ fn without_field_menu_suppresses_menus_across_triggers_while_keeping_caret_selec
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     // 1. Secondary right-click on unfocused `quiet` focuses it, claims "app" on web, moves caret
@@ -264,7 +264,7 @@ fn without_field_menu_suppresses_menus_across_triggers_while_keeping_caret_selec
         let flow = n.text_layout().unwrap().view();
         let s = rt.env.scale;
         let rect = rt.drawn_box(i);
-        let [ox, oy] = crate::runtime::text_origin(n, spec, flow, rect, s, 1.0);
+        let [ox, oy] = crate::runtime::text_origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
         let pill = &spec.cold.pills[0];
         let (bb, _) = flow.range_boxes(pill.start as usize, pill.end as usize, true)[0];
         (ox + ((bb.x0 + bb.x1) * 0.5) as f32 / s, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)

@@ -216,7 +216,22 @@ impl LiveRing {
 
     /// Copies all retained bars in oldest-to-newest order.
     pub fn to_vec(&self) -> Vec<LiveBar> {
-        self.iter_tail(self.len).collect()
+        // At most two contiguous runs (before and after the wrap): two `memcpy`s, not a
+        // modulo per bar.
+        let start = (self.head + PLOT_CAPACITY - self.len) % PLOT_CAPACITY;
+        let first = (PLOT_CAPACITY - start).min(self.len);
+        let mut out = Vec::with_capacity(self.len);
+        out.extend_from_slice(&self.buf[start..start + first]);
+        out.extend_from_slice(&self.buf[..self.len - first]);
+        out
+    }
+
+    /// Copies the ring contents into `dst` in place with zero heap allocation.
+    #[inline]
+    pub fn copy_into(&self, dst: &mut Self) {
+        dst.buf = self.buf;
+        dst.head = self.head;
+        dst.len = self.len;
     }
 
     /// Maximum retained UI allocation bytes across the full ring so bars do not jump vertically

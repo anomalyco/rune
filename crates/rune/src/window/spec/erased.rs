@@ -547,7 +547,8 @@ pub(crate) fn flatten_with_overlays(windows: impl IntoIterator<Item = AnyWindowS
 }
 
 pub(crate) fn validate(windows: &[AnyWindowSpec]) -> Result<(), String> {
-    let mut keys = std::collections::HashSet::new();
+    // Window keys are app-defined identifiers, not untrusted input, so FxHash is safe here.
+    let mut keys = rustc_hash::FxHashSet::with_capacity_and_hasher(windows.len(), Default::default());
     for window in windows {
         if window.key().is_empty() || !keys.insert(window.key()) { return Err(format!("empty or duplicate window key: {:?}", window.key())); }
     }

@@ -278,7 +278,10 @@ impl WindowFrame<'_> {
         ))]
         self.host.sync_wayland_drop();
         #[cfg(target_os = "macos")]
-        self.record_copy_src_usage();
+        {
+            self.host.sync_macos_window_background();
+            self.record_copy_src_usage();
+        }
     }
 
     pub(super) fn prepare_render_inner(
@@ -291,12 +294,20 @@ impl WindowFrame<'_> {
             drawable,
             self.state.corners,
             self.state.looped.as_ref(),
-            self.state.pose_plan.take(),
+            self.state.pose_plan,
             &mut self.state.profile,
             info,
         );
+        let mut keep_pose_plan = false;
         if let RenderPrep::Ready(ref p) = prep {
             self.state.encoded_present_frame_id = p.encoded_present_frame_id;
+            keep_pose_plan = p.pose_only;
+        }
+        if !keep_pose_plan {
+            self.state.pose_plan = None;
+            if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly {
+                self.state.frame_decision = crate::window::surface::FrameDecision::Full;
+            }
         }
         prep
     }

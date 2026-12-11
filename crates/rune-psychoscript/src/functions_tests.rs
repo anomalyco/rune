@@ -591,3 +591,329 @@ module.exports = {
     assert_eq!(items[3].get("rm").as_bool(), Some(false));
     assert_eq!(items[3].get("sum").as_i64(), Some(99));
 }
+
+#[test]
+fn script_next_deadline_tracks_set_timeout_fire_and_clear() {
+    use rune::{Cx, Env, Runtime};
+
+    let broken = Script::new("broken_deadline", Sources::single("syntax error !!!"));
+    assert!(broken.error().is_some());
+    assert_eq!(broken.next_deadline(), None);
+
+    let src = r#"
+const ui = require("@rune/ui");
+const fired = [];
+const ids = {};
+module.exports = {
+    render() {
+        return ui.text("ok");
+    },
+    schedule(name, ms) {
+        ids[name] = setTimeout(() => {
+            fired.push(name);
+        }, ms);
+    },
+    cancel(name) {
+        clearTimeout(ids[name]);
+    },
+    cancelDefer() {
+        const h = task.defer(() => {
+            fired.push("cancelled-defer");
+        });
+        h.cancel();
+    },
+    fired() {
+        return fired.join(",");
+    },
+};
+"#;
+    let script = Script::new("next_deadline", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        script.next_deadline(),
+        None,
+        "idle script has no pending deadline"
+    );
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (100.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.frame(1.0);
+    assert_eq!(rt.state.next_deadline(), None);
+
+    // Schedule slow (2.0 s) then fast (0.2 s): next_deadline reports the earliest pending timer.
+    rt.state
+        .call("schedule", [Data::from("slow"), Data::from(2000_i64)])
+        .expect("schedule slow");
+    let slow_due = rt
+        .state
+        .next_deadline()
+        .expect("slow timer sets finite deadline");
+    assert!(
+        slow_due >= 2.95,
+        "expected slow deadline >= 2.95 s, got {slow_due}"
+    );
+
+    rt.state
+        .call("schedule", [Data::from("fast"), Data::from(200_i64)])
+        .expect("schedule fast");
+    let fast_due = rt
+        .state
+        .next_deadline()
+        .expect("fast timer becomes earliest deadline");
+    assert!(
+        fast_due < slow_due && fast_due >= 1.15,
+        "expected earliest deadline < {slow_due}, got {fast_due}"
+    );
+
+    // Before fast_due: timer stays pending and deadline is unchanged.
+    rt.frame(0.1);
+    assert_eq!(rt.state.next_deadline(), Some(fast_due));
+
+    // Past fast_due but well before slow_due: fast fires and next_deadline advances to slow_due.
+    let step = (fast_due - rt.clock + 0.05).max(0.05);
+    rt.frame(step);
+    assert_eq!(
+        rt.state.next_deadline(),
+        Some(slow_due),
+        "after fast fires, next_deadline advances to slow"
+    );
+    assert_eq!(
+        rt.state.query("fired", []).expect("fired").as_str(),
+        Some("fast")
+    );
+
+    // Cancelling the remaining timer via eval_fn updates deadline via note_schedule -> None.
+    let cancel_fn = export(&rt.state, "cancel");
+    rt.state
+        .eval_fn(&cancel_fn, &[Data::from("slow")])
+        .expect("cancel slow");
+    assert_eq!(
+        rt.state.next_deadline(),
+        None,
+        "clearing the last pending timer clears next_deadline"
+    );
+
+    // Schedule one more timer and let it fire: deadline returns to None.
+    rt.state
+        .call("schedule", [Data::from("last"), Data::from(100_i64)])
+        .expect("schedule last");
+    let last_due = rt
+        .state
+        .next_deadline()
+        .expect("last timer sets finite deadline");
+    rt.frame((last_due - rt.clock + 0.05).max(0.05));
+    assert_eq!(
+        rt.state.next_deadline(),
+        None,
+        "firing the last timer clears next_deadline"
+    );
+    assert_eq!(
+        rt.state.query("fired", []).expect("fired").as_str(),
+        Some("fast,last")
+    );
+
+    // Cancelled task.defer via eval_fn must not report a live pending deadline.
+    let cancel_defer_fn = export(&rt.state, "cancelDefer");
+    rt.state.eval_fn(&cancel_defer_fn, &[]).expect("cancelDefer");
+    assert_eq!(
+        rt.state.next_deadline(),
+        None,
+        "cancelled defer must not report a pending next_deadline"
+    );
+
+    // Scheduling and cancelling a timer through Script::with_ctx syncs next_deadline immediately.
+    let sched_fn = export(&rt.state, "schedule");
+    rt.state
+        .with_ctx(|ctx| {
+            let name = ctx.new_str("ctx");
+            ctx.call_fn_val(sched_fn.val(ctx), crate::Val::UNDEFINED, &[name, crate::Val::num(500.0)])
+                .expect("with_ctx schedule");
+        })
+        .expect("with_ctx");
+    assert!(
+        rt.state.next_deadline().is_some(),
+        "with_ctx setTimeout must sync next_deadline"
+    );
+    rt.state
+        .with_ctx(|ctx| {
+            let name = ctx.new_str("ctx");
+            ctx.call_fn_val(cancel_fn.val(ctx), crate::Val::UNDEFINED, &[name])
+                .expect("with_ctx cancel");
+        })
+        .expect("with_ctx");
+    assert_eq!(
+        rt.state.next_deadline(),
+        None,
+        "with_ctx clearTimeout must clear next_deadline"
+    );
+}
+
+#[test]
+fn env_cache_reuses_rc_across_renders_and_rows_and_falls_back_when_shared() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use rune::{Color, Cx, Env as RuneEnv, Runtime};
+
+    use crate::{HostNode, ScriptOptions};
+
+    #[derive(Debug, PartialEq)]
+    struct Sample {
+        ptr: usize,
+        dark: bool,
+        reduced_motion: bool,
+        event_tag: Option<u64>,
+        accent: Option<Color>,
+        has_shadows: bool,
+    }
+
+    let samples: Rc<RefCell<Vec<Sample>>> = Rc::default();
+    let hold_next = Rc::new(Cell::new(false));
+    let held: Rc<RefCell<Option<Rc<crate::ui::Env>>>> = Rc::default();
+
+    let samples_in = Rc::clone(&samples);
+    let hold_in = Rc::clone(&hold_next);
+    let held_in = Rc::clone(&held);
+
+    let first_accent = rune::color::hex("#3366cc").expect("hex");
+    let second_accent = rune::color::hex("#e64d1a").expect("hex");
+
+    let opts = ScriptOptions::new()
+        .palette(Rc::new(move |name, _| {
+            (name == "accent").then_some(first_accent)
+        }))
+        .node(HostNode::new("probe", move |_args| {
+            crate::ui::top(|f| {
+                samples_in.borrow_mut().push(Sample {
+                    ptr: Rc::as_ptr(&f.env) as usize,
+                    dark: f.env.dark,
+                    reduced_motion: f.env.reduced_motion,
+                    event_tag: f.env.event_tag,
+                    accent: f.env.color("accent"),
+                    has_shadows: f.env.shadows.is_some(),
+                });
+                if hold_in.replace(false) {
+                    *held_in.borrow_mut() = Some(Rc::clone(&f.env));
+                }
+            });
+            Ok(rune::el())
+        }));
+
+    let src = r#"
+const ui = require("@rune/ui");
+module.exports = {
+    render() {
+        return ui.col({ w: 200, h: 160 }, [
+            ui.probe({}),
+            ui.virtualList({
+                key: "rows",
+                w: 200,
+                h: 120,
+                count: 4,
+                estimatedRowHeight: 30,
+                renderRow() {
+                    return ui.box({ w: 200, h: 30 }, [ui.probe({})]);
+                },
+            }),
+        ]);
+    },
+    plain() {
+        return ui.probe({});
+    },
+};
+"#;
+    let script = Script::with_options("env_reuse", Sources::single(src), opts);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 160.0),
+        RuneEnv::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Main render + all mounted virtualList rows must reuse the exact same Rc<Env> allocation.
+    let initial_ptr = {
+        let recorded = samples.borrow();
+        assert!(
+            recorded.len() >= 5,
+            "expected root render + 4 row probes, got {}",
+            recorded.len()
+        );
+        let first_ptr = recorded[0].ptr;
+        assert!(
+            recorded.iter().all(|s| s.ptr == first_ptr),
+            "every sequential render and virtualList row should reuse one Rc<Env>: {recorded:?}"
+        );
+        assert_eq!(recorded[0].accent, Some(first_accent));
+        assert!(!recorded[0].has_shadows);
+        first_ptr
+    };
+
+    // Mutating palette, shadows, dark, reduced_motion, and event_tag updates the reused Env cleanly.
+    samples.borrow_mut().clear();
+    rt.state.set_palette(Rc::new(move |name, _| {
+        (name == "accent").then_some(second_accent)
+    }));
+    rt.state.set_shadows(Some(Rc::new(|_, _| None)));
+    rt.state.set_reduced_motion(true);
+    let _ = rt
+        .state
+        .with_event_tag(77, || rt.state.render_uncached::<()>("plain", false));
+    {
+        let recorded = samples.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            Sample {
+                ptr: initial_ptr,
+                dark: false,
+                reduced_motion: true,
+                event_tag: Some(77),
+                accent: Some(second_accent),
+                has_shadows: true,
+            }
+        );
+    }
+
+    // Holding a strong Rc<Env> reference forces fallback to a fresh Rc<Env> without mutating held.
+    samples.borrow_mut().clear();
+    hold_next.set(true);
+    let _ = rt.state.render_uncached::<()>("plain", true);
+    let _ = rt.state.render_uncached::<()>("plain", false);
+    let _ = rt.state.render_uncached::<()>("plain", false);
+    {
+        let recorded = samples.borrow();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].ptr, initial_ptr);
+        assert_ne!(
+            recorded[1].ptr, initial_ptr,
+            "shared Rc<Env> must not be mutated in place"
+        );
+        assert_eq!(
+            recorded[2].ptr, recorded[1].ptr,
+            "fresh Rc<Env> is cached and reused on the following render"
+        );
+        let held_env = held.borrow();
+        assert!(
+            held_env.as_ref().expect("held env").dark,
+            "held Env retains its original dark flag"
+        );
+    }
+    *held.borrow_mut() = None;
+
+    // trim_idle() clears the cached Rc<Env>.
+    rt.state.trim_idle();
+    let vm = rt.state.inner.vm().expect("live vm");
+    assert!(
+        vm.env_cache.borrow().is_none(),
+        "trim_idle must release cached Rc<Env>"
+    );
+}

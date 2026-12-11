@@ -106,6 +106,14 @@ impl Tx {
     /// chord matching and `Mods` remains literal-constructible.
     pub fn key_modifier_state(&self) -> crate::KeyModifierState { self.key_modifier_state }
 
+    /// The [`KeyPlatform`](crate::KeyPlatform) active on the runtime that created this
+    /// transaction (set via [`Runtime::set_key_platform`](crate::Runtime::set_key_platform),
+    /// defaulting to [`KeyPlatform::current()`](crate::KeyPlatform::current)).
+    #[inline]
+    pub fn key_platform(&self) -> crate::KeyPlatform {
+        self.key_platform.unwrap_or_else(crate::KeyPlatform::current)
+    }
+
     /// When the input this handler runs for arrived, to measure input-to-photon latency
     /// against [`FrameEncoded`](crate::FrameEncoded): on macOS the timestamp of the `NSEvent`
     /// AppKit dispatched it in, elsewhere when the window took it from winit. Input that piles

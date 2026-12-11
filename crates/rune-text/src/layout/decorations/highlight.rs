@@ -55,7 +55,7 @@ impl TextSystem {
                 TextFlow::Custom(c) => crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, byte, out),
                 TextFlow::Single(l) => {
                     let boxes = range_boxes(l, a, b, false);
-                    push_highlight_boxes(l, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
+                    push_highlight_boxes(l, 0, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
                 }
                 TextFlow::Columns(cl) => {
                     let all_boxes = range_boxes(&cl.layout, a, b, false);
@@ -68,7 +68,7 @@ impl TextSystem {
                             continue;
                         }
                         push_highlight_boxes(
-                            &cl.layout, ci, cache.as_mut(), col_boxes, a..b,
+                            &cl.layout, ci, 0, cache.as_mut(), col_boxes, a..b,
                             [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, byte, None, out,
                         );
                     }
@@ -82,7 +82,8 @@ impl TextSystem {
                         let mut boxes = clipped.map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, false));
                         flow.push_newline_box(pl, &p, a, b, &mut boxes);
                         let (sa, sb) = clipped.unwrap_or((p.shaped(p.end), p.shaped(p.end)));
-                        push_highlight_boxes(p.layout, p.index, cache.as_mut(), boxes, sa..sb, [origin[0], origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
+                        let base_line = pl.paragraph_line_offset(p.index);
+                        push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), boxes, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
                     }
                 }
             }
@@ -92,7 +93,7 @@ impl TextSystem {
 
 #[allow(clippy::too_many_arguments)]
 fn push_highlight_boxes(
-    layout: &Layout<Ink>, para_idx: usize, mut cache: Option<&mut HighlightLineCache>,
+    layout: &Layout<Ink>, para_idx: usize, base_line: usize, mut cache: Option<&mut HighlightLineCache>,
     boxes: Vec<(parley::BoundingBox, usize)>, range: std::ops::Range<usize>, origin: [f32; 2],
     pad: f32, vpad: f32, radius: f32, color: Color, ring: Option<(Color, f32)>,
     byte: u32, blank: Option<[f32; 3]>, out: &mut Vec<PaintedDeco>,
@@ -141,7 +142,7 @@ fn push_highlight_boxes(
             d.rect[2] = rect[0] + rect[2] - d.rect[0];
         } else {
             last = Some((line_idx, out.len()));
-            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte));
+            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line((base_line + line_idx) as u32));
         }
     }
 }

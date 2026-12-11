@@ -2,7 +2,7 @@
 //! [`VirtualList`]. Never clears `measured` heights and never overrides authoritative `known`
 //! heights ([`crate::El::virtual_row_heights`]).
 
-use super::VirtualList;
+use super::{OptExtent, VirtualList};
 use super::anchor::DirtyExtents;
 use super::heights::KnownHeightsKey;
 
@@ -39,7 +39,7 @@ impl VirtualList {
         let mut any_est = false;
         let mut dirty = DirtyExtents::new(rows);
         if !self.estimates.is_empty() && self.estimates.len() != rows {
-            self.estimates.resize(rows, None);
+            self.estimates.resize(rows, OptExtent::NONE);
         }
         for r in 0..rows {
             if self.measured[r].is_some() {
@@ -98,9 +98,9 @@ impl VirtualList {
         let mut heights_changed = false;
         let mut dirty = DirtyExtents::new(self.measured.len());
         for (r, old) in std::mem::take(&mut self.estimates).into_iter().enumerate() {
-            if let Some(prev) = old
-                && self.measured.get(r).copied().flatten().is_none()
-                && self.known.get(r).copied().flatten().is_none()
+            if let Some(prev) = old.to_option()
+                && self.measured.get(r).is_none_or(|m| m.is_none())
+                && self.known.get(r).is_none_or(|k| k.is_none())
             {
                 if prev.to_bits() != self.estimate.to_bits() {
                     heights_changed = true;
@@ -123,7 +123,7 @@ impl VirtualList {
     ) -> bool {
         let rows = self.keys.len();
         if !self.estimates.is_empty() && self.estimates.len() != rows {
-            self.estimates.resize(rows, None);
+            self.estimates.resize(rows, OptExtent::NONE);
         }
         let mut heights_changed = false;
         let mut dirty = DirtyExtents::new(rows);

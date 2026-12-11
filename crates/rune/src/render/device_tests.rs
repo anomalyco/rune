@@ -239,7 +239,7 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
-    let has_cpu = available.iter().any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
+    let mixed = available.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu) && available.iter().any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
 
     let mut tried = Vec::new();
     let mut surfaces_made = 0usize;
@@ -251,13 +251,13 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
         |gpu, _| {
             let info = gpu.adapter.get_info();
             tried.push((info.name.clone(), info.device_type));
-            if has_cpu && info.device_type != wgpu::DeviceType::Cpu {
+            if mixed && info.device_type != wgpu::DeviceType::Cpu {
                 return Err(SurfaceSetupError {
                     kind: Failure::SurfaceRefused,
                     message: format!("refused on {}", info.name),
                 });
             }
-            if !has_cpu && tried.len() == 1 {
+            if !mixed && tried.len() == 1 {
                 return Err(SurfaceSetupError {
                     kind: Failure::SurfaceRefused,
                     message: format!("refused on {}", info.name),
@@ -269,7 +269,7 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
     let (gpu, (), ()) = res.expect("fallback chain must reach a working adapter");
     assert!(tried.len() >= 2, "expected at least one fallback attempt, tried: {tried:?}");
     assert!(surfaces_made >= 1, "a fresh surface must be created after a refused configuration");
-    if has_cpu {
+    if mixed {
         assert_eq!(gpu.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
         // Hardware adapters must all have been tried before software (WARP).
         let first_cpu = tried.iter().position(|(_, kind)| *kind == wgpu::DeviceType::Cpu).unwrap();
@@ -507,7 +507,7 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
-    let has_cpu = available.iter().any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
+    let mixed = available.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu) && available.iter().any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
 
     let mut tried = Vec::new();
     let mut surfaces_made = 0usize;
@@ -519,7 +519,7 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
         |gpu, _| {
             let info = gpu.adapter.get_info();
             tried.push((info.name.clone(), info.device_type));
-            let refuse = if has_cpu {
+            let refuse = if mixed {
                 info.device_type != wgpu::DeviceType::Cpu
             } else {
                 tried.len() == 1
@@ -534,7 +534,7 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
     assert_eq!(renderer.format(), OFFSCREEN_FORMAT);
     assert!(tried.len() >= 2, "expected at least one fallback attempt, tried: {tried:?}");
     assert!(surfaces_made >= 1, "a fresh surface must be created after a shader rejection");
-    if has_cpu {
+    if mixed {
         assert_eq!(gpu.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
         let first_cpu = tried.iter().position(|(_, kind)| *kind == wgpu::DeviceType::Cpu).unwrap();
         assert_eq!(first_cpu, tried.len() - 1, "software adapter must be tried last: {tried:?}");

@@ -146,7 +146,7 @@ impl WindowTitlebar {
             (Some(el), _) => Some(el),
             (None, Some(t)) => Some(
                 text(t)
-                    .key(format!("{}-title", self.key))
+                    .key([self.key.as_str(), "-title"].concat())
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base)
                     .truncate(),
@@ -159,21 +159,21 @@ impl WindowTitlebar {
             // insets, edge paddings, and side controls). The centre stays at W / 2 whenever room
             // allows, yields gently when one side is wider, and shrinks cleanly without overlap.
             let leading = row()
-                .key(format!("{}-leading", self.key))
+                .key([self.key.as_str(), "-leading"].concat())
                 .grow(1.0)
                 .shrink_by(0.0)
                 .h_full()
                 .center_y()
                 .child(row().h_full().pl(left_inset + self.leading_pad).gap(self.gap).center_y().children(self.leading));
             let center_slot = row()
-                .key(format!("{}-center", self.key))
+                .key([self.key.as_str(), "-center"].concat())
                 .shrink()
                 .min_w(0.0)
                 .h_full()
                 .center()
                 .child(center.shrink());
             let trailing = row()
-                .key(format!("{}-trailing", self.key))
+                .key([self.key.as_str(), "-trailing"].concat())
                 .grow(1.0)
                 .shrink_by(0.0)
                 .h_full()
@@ -198,7 +198,7 @@ impl WindowTitlebar {
             }
             return band;
         }
-        let slot = row().key(format!("{}-tabs", self.key)).grow(1.0).shrink().min_w(0.0).h_full().center_y().children(self.tabs);
+        let slot = row().key([self.key.as_str(), "-tabs"].concat()).grow(1.0).shrink().min_w(0.0).h_full().center_y().children(self.tabs);
         row()
             .key(self.key)
             .role("toolbar")

@@ -2,7 +2,7 @@
 
 use crate::text::{Link, Span};
 
-use super::{TextCold, TextSpec};
+use super::{SharedSpans, TextCold, TextSpec, TextStr};
 
 /// What [`TextSpec::extract_slice`] reads from a text's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +16,9 @@ pub(crate) struct Extract {
     /// Applies [`El::a11y_replace`](crate::El::a11y_replace) / [`El::a11y_exclude`](crate::El::a11y_exclude) ranges.
     pub a11y_ranges: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Extract>() == 4);
 
 impl Extract {
     /// Copying: the authored text without its uncopied bytes.
@@ -74,26 +77,30 @@ fn wipe_text_helps(helps: &mut Vec<crate::el::TextHelp>) {
 /// touching exclusions (`label.is_empty()`) while keeping touching non-empty labels distinct.
 pub(crate) fn sort_dedup_a11y_replacements(list: &mut Vec<(u32, u32, String)>) {
     list.sort_by_key(|&(s, e, _)| (s, e));
-    let mut out: Vec<(u32, u32, String)> = Vec::with_capacity(list.len());
-    for (s, e, label) in list.drain(..) {
+    let mut write = 0usize;
+    for read in 0..list.len() {
+        let (s, e) = (list[read].0, list[read].1);
         if s >= e {
             continue;
         }
-        if let Some(prev) = out.last_mut() {
-            let start = s.max(prev.1);
+        if write > 0 {
+            let prev_end = list[write - 1].1;
+            let start = s.max(prev_end);
             if start >= e {
                 continue;
             }
-            if start == prev.1 && prev.2.is_empty() && label.is_empty() {
-                prev.1 = e;
+            if start == prev_end && list[write - 1].2.is_empty() && list[read].2.is_empty() {
+                list[write - 1].1 = e;
                 continue;
             }
-            out.push((start, e, label));
-        } else {
-            out.push((s, e, label));
+            list[read].0 = start;
         }
+        if write != read {
+            list.swap(write, read);
+        }
+        write += 1;
     }
-    *list = out;
+    list.truncate(write);
 }
 
 /// Emits the sub-ranges of `a..b` outside sorted disjoint `reps` into `cuts`.
@@ -128,7 +135,7 @@ fn wipe_replacements(replacements: &mut Vec<(u32, u32, String)>) {
 impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
-            wipe_string(&mut self.content);
+            self.content.wipe();
             if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
                 if let Some(src) = &mut rare.source {
                     wipe_string(&mut src.text);
@@ -143,8 +150,11 @@ impl Drop for TextSpec {
 
 impl TextSpec {
     /// Zeroizes the shown string (spare capacity included) and shows `content` instead.
-    pub(crate) fn replace_content(&mut self, content: String) {
-        wipe_string(&mut self.content);
+    pub(crate) fn replace_content(&mut self, mut content: TextStr) {
+        self.content.wipe();
+        if self.redacted {
+            content.materialize_owned();
+        }
         self.content = content;
         self.set_input_plain_content(false);
         self.clear_shape();
@@ -447,9 +457,7 @@ impl TextSpec {
         mut map_range: impl FnMut(u32, u32) -> (u32, u32),
         mut map_point: impl FnMut(u32) -> u32,
     ) {
-        for span in &mut self.spans {
-            (span.start, span.end) = map_range(span.start, span.end);
-        }
+        self.spans.remap_byte_ranges(&mut map_range);
         if let Some(cold) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
             for link in &mut cold.links {
                 (link.start, link.end) = map_range(link.start, link.end);
@@ -531,11 +539,11 @@ impl TextSpec {
 
         self.clear_shape();
         let mask = if self.content.is_empty() {
-            String::new()
+            TextStr::EMPTY
         } else {
-            crate::edit::MULTILINE_SECURE_MASK.to_owned()
+            TextStr::from_static(crate::edit::MULTILINE_SECURE_MASK)
         };
-        wipe_string(&mut self.content);
+        self.content.wipe();
         self.content = mask;
         if let Some(mut src) = self.take_source() {
             wipe_string(&mut src.text);
@@ -578,6 +586,9 @@ impl TextSpec {
         // Ring boundaries need distinct brushes even when the surrounding styles match.
         // Do this once before shaping, not once per glyph run at paint time.
         if !self.cold.rings.is_empty() {
+            if self.spans.is_color_shared() {
+                let _ = self.spans.as_mut_slice();
+            }
             let mut spans = Vec::new();
             for span in &self.spans {
                 let mut bounds = vec![span.start, span.end];
@@ -588,7 +599,7 @@ impl TextSpec {
                 bounds.dedup();
                 spans.extend(bounds.windows(2).map(|w| Span { start: w[0], end: w[1], ..span.clone() }));
             }
-            self.spans = spans;
+            self.spans = SharedSpans::from_vec(spans);
         }
         if !self.has_display_projection() {
             return;
@@ -616,7 +627,7 @@ impl TextSpec {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
         let (shown, source) = crate::text::CaseSource::project(
-            std::mem::take(&mut self.content),
+            std::mem::take(&mut self.content).into_string(),
             self.case(),
             &self.cold.case_ranges,
             &concealed,
@@ -644,7 +655,7 @@ impl TextSpec {
                 cold.source_a11y_replacements.clear();
             }
         }
-        self.content = shown;
+        self.content = shown.into();
         self.cold.source = Some(Box::new(source));
     }
 }

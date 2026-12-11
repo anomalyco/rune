@@ -20,6 +20,15 @@ use crate::controls::text_input::{editor_input, field_shell, name_field};
 use crate::syntax::hash_of;
 use crate::{Kit, ScrollBar, ScrollBarStyle, State};
 
+/// Chains `$field = $field.$method(v)` for every `Some(v)` option, in order.
+macro_rules! with_some {
+    ($field:ident: $($opt:expr => $method:ident),+ $(,)?) => {
+        $(if let Some(v) = $opt {
+            $field = $field.$method(v);
+        })+
+    };
+}
+
 /// Borrows `edit.text` zero-copy when no display transforms, IME preedit, or secure masking are
 /// active, and computes the caret's byte offset in the resulting display text.
 pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
@@ -49,15 +58,16 @@ impl CodeEditor {
         let style = self.surface.style.unwrap_or(k.ty.mono);
         let line_px = style.line_px();
         let red = self.invalid && !disabled && (k.invalid_text || self.surface.plain);
-        let ink = if red { c.danger.fg } else { c.text_base };
-        let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
+        let (ink, hint) = if red { (c.danger.fg, c.danger.fg) } else { (c.text_base, k.field_placeholder_color()) };
 
         let mut edit = self.edit;
         edit.sync_invariants();
 
         // Compute wrap width and gutter/active-line plan only when needed.
-        let site_key = self.surface.site_key(self.language.as_deref());
+        let lang = self.language.as_deref();
+        let site_key = self.surface.site_key(lang);
         let show_active_line = self.highlight_active_line && !disabled;
+        let has_plan = self.surface.line_numbers || show_active_line;
         let need_source_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
         let source_starts = need_source_meta.then(|| resolve_line_starts(&edit.text, None));
         let source_line_count = source_starts.as_ref().map_or(0, Vec::len);
@@ -70,14 +80,7 @@ impl CodeEditor {
         let fold_conceal: Vec<Range<usize>> = if fold_map.has_collapsed() {
             let starts = source_starts.as_deref().unwrap_or(&[]);
             let ranges = fold_map.concealed_byte_ranges_with_starts(&edit.text, starts);
-            if edit.has_concealed() {
-                let mut merged = Vec::with_capacity(edit.concealed().len() + ranges.len());
-                merged.extend_from_slice(edit.concealed());
-                merged.extend(ranges);
-                merged
-            } else {
-                ranges
-            }
+            if edit.has_concealed() { edit.concealed().iter().cloned().chain(ranges).collect() } else { ranges }
         } else {
             Vec::new()
         };
@@ -92,7 +95,7 @@ impl CodeEditor {
         };
 
         let mut plan_wrap_width = None;
-        let plan = if self.surface.line_numbers || show_active_line {
+        let plan = if has_plan {
             let (display_text, line_count, active_line) = if has_folds {
                 let focus_clamped = edit.focus.min(edit.text.len());
                 let active_src = edit.text.as_bytes()[..focus_clamped].iter().filter(|&&b| b == b'\n').count();
@@ -140,11 +143,7 @@ impl CodeEditor {
 
         if let Some(handle) = &self.surface.layout_handle {
             let starts = source_starts.unwrap_or_else(|| resolve_line_starts(&edit.text, None));
-            let wrap_width = if self.surface.line_numbers || show_active_line {
-                plan_wrap_width
-            } else {
-                resolve_wrap(starts.len())
-            };
+            let wrap_width = if has_plan { plan_wrap_width } else { resolve_wrap(starts.len()) };
             let wrap_settled = !self.wrap || cached_w.is_some();
             let snapshot = CodeLayoutSnapshot::build_with_folds(
                 &edit.text,
@@ -163,13 +162,7 @@ impl CodeEditor {
         }
 
         // Syntax highlighting spans (cached per revision) + user spans.
-        let spans = self.surface.take_merged_spans(
-            k,
-            self.highlighter.as_ref(),
-            self.highlight_key,
-            self.language.as_deref(),
-            &edit.text,
-        );
+        let spans = self.surface.take_merged_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text);
         let min_inner = self.surface.min_inner(line_px, PAD_Y);
 
         let mut field = editor_input(k, &edit, style, ink, self.placeholder.clone(), hint)
@@ -194,31 +187,17 @@ impl CodeEditor {
             field = field.wrap_anywhere();
         }
         field = attach_layout_observer(field, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
-        if !spans.is_empty() {
-            field = field.spans(spans);
-        }
-        if !fold_conceal.is_empty() {
-            field = field.conceal(fold_conceal);
-        }
         let line_fills = std::mem::take(&mut self.surface.line_fills);
-        if !line_fills.is_empty() {
-            field = field.line_fills(line_fills);
-        }
-        if let Some(color) = self.caret_color {
-            field = field.caret_color(color);
-        }
-        if let Some(blink) = self.caret_blink {
-            field = field.caret_blink(blink);
-        }
-        if let Some(style) = self.caret_style {
-            field = field.caret_style(style);
-        }
-        if let Some(color) = self.surface.selection_color {
-            field = field.selection_color(color);
-        }
-        if let Some(sel) = self.surface.selection_style {
-            field = field.selection_style(sel);
-        }
+        with_some!(field:
+            (!spans.is_empty()).then_some(spans) => spans,
+            (!fold_conceal.is_empty()).then_some(fold_conceal) => conceal,
+            (!line_fills.is_empty()).then_some(line_fills) => line_fills,
+            self.caret_color => caret_color,
+            self.caret_blink => caret_blink,
+            self.caret_style => caret_style,
+            self.surface.selection_color => selection_color,
+            self.surface.selection_style => selection_style,
+        );
         if self.field_menu_disabled {
             field = field.without_field_menu();
         }
@@ -232,9 +211,10 @@ impl CodeEditor {
         {
             let bg = c.border_focus.alpha(if k.dark { 0.24 } else { 0.16 });
             let ring = c.border_focus.alpha(if k.dark { 0.55 } else { 0.45 });
+            let r = k.radius_xs().min(2.0);
             field = field.text_highlights([
-                TextHighlight::new(open..open + 1, bg).ring(ring, 1.0).pad(0.5).radius(2.0).vpad(0.0),
-                TextHighlight::new(close..close + 1, bg).ring(ring, 1.0).pad(0.5).radius(2.0).vpad(0.0),
+                TextHighlight::new(open..open + 1, bg).ring(ring, 1.0).pad(0.5).radius(r).vpad(0.0),
+                TextHighlight::new(close..close + 1, bg).ring(ring, 1.0).pad(0.5).radius(r).vpad(0.0),
             ]);
         }
 
@@ -252,12 +232,7 @@ impl CodeEditor {
             let change_for_key = self.on_change.clone();
             let sel_for_key = self.on_selection.clone();
 
-            if let Some(lens) = self.lens {
-                field = field.on_edit_handler(lens);
-            }
-            if let Some(f) = self.on_submit {
-                field = field.on_submit_handler(f);
-            }
+            with_some!(field: self.lens => on_edit_handler, self.on_submit => on_submit_handler);
             if !read_only && let Some(lens) = lens_for_key {
                 let composed = KeyHandler::from_erased(move |mut s, ev, tx| {
                     if let Some(hook) = &user_key
@@ -265,22 +240,16 @@ impl CodeEditor {
                     {
                         return true;
                     }
-                    let Some((before_len, before_text_hash, before_sel, handled)) =
-                        lens.try_call(s.reborrow()).map(|e| {
-                            let before = (e.text.len(), hash_of(&e.text), (e.anchor, e.focus));
-                            let handled = handle_code_key(e, ev, edit_opts);
-                            (before.0, before.1, before.2, handled)
-                        })
-                    else {
+                    // `(text length, text hash, selection)` before the key, and whether it was handled.
+                    let Some(((before_len, before_hash, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
+                        let before = (e.text.len(), hash_of(&e.text), (e.anchor, e.focus));
+                        (before, handle_code_key(e, ev, edit_opts))
+                    }) else {
                         return false;
                     };
-                    if !handled {
-                        return false;
-                    }
                     let (text_changed, sel_changed) = lens.try_call(s.reborrow()).map_or((false, false), |e| {
-                        let tc = e.text.len() != before_len || hash_of(&e.text) != before_text_hash;
-                        let sc = (e.anchor, e.focus) != before_sel;
-                        (tc, sc)
+                        let tc = e.text.len() != before_len || hash_of(&e.text) != before_hash;
+                        (tc, (e.anchor, e.focus) != before_sel)
                     });
                     if text_changed && let Some(f) = &change_for_key {
                         f.call(s.reborrow(), tx);
@@ -294,33 +263,18 @@ impl CodeEditor {
             } else if let Some(user_key) = user_key {
                 field = field.on_input_key_handler(user_key);
             }
-            if let Some(f) = self.on_change {
-                field = field.on_input_change_handler(f);
-            }
-            if let Some(f) = self.on_selection {
-                field = field.on_input_selection_handler(f);
-            }
-            if let Some(f) = self.on_input_press {
-                field = field.on_input_press_handler(f);
-            }
-            if let Some(f) = self.on_paste {
-                field = field.on_input_paste_handler(f);
-            }
-            if let Some(f) = self.on_copy {
-                field = field.on_input_copy_handler(f);
-            }
-            if let Some(f) = self.on_secondary {
-                field = field.on_secondary_press_local_handler(f);
-            }
+            with_some!(field:
+                self.on_change => on_input_change_handler,
+                self.on_selection => on_input_selection_handler,
+                self.on_input_press => on_input_press_handler,
+                self.on_paste => on_input_paste_handler,
+                self.on_copy => on_input_copy_handler,
+                self.on_secondary => on_secondary_press_local_handler,
+            );
             if let Some((build_menu, pick_menu)) = self.field_menu {
                 field = field.field_menu_handler(build_menu, pick_menu);
             }
-            if let Some(f) = self.on_blur {
-                field = field.on_focus_lost_handler(f);
-            }
-            if let Some(f) = self.on_focus_change {
-                field = field.on_focus_change_handler(f);
-            }
+            with_some!(field: self.on_blur => on_focus_lost_handler, self.on_focus_change => on_focus_change_handler);
         }
 
         let content = build_surface_content(
@@ -362,7 +316,7 @@ pub(super) fn attach_layout_observer(
     layout_handle: Option<CodeLayoutHandle>,
 ) -> El {
     if wrap && let Some(slot) = gutter_slot {
-        el.on_layout_any(move |rect, tx| {
+        el.on_layout_any_exact(move |rect, tx| {
             let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
             if let Some(handle) = &layout_handle {
                 handle.record_text_rect(rect, !changed);
@@ -467,35 +421,24 @@ fn wrap_scroll_content(
     bar_style: Option<ScrollBarStyle>,
     layout_handle: Option<&CodeLayoutHandle>,
 ) -> El {
-    let finish_vp = |mut vp: El| -> El {
-        if let Some(handle) = layout_handle {
-            let h = handle.clone();
-            vp = vp.chain_scroll_offset(move |pos: ScrollPos| {
-                h.set_scroll_offset(pos.offset);
-            });
+    let floor = line_px + 2.0 * pad_y;
+    let vp = match (height, max_height) {
+        (Some(h), _) => col().key("scroll").w_full().h(h.max(floor)),
+        (None, Some(h)) => {
+            let max_h = h.max(floor);
+            col().key("scroll").w_full().shrink().min_h((min_inner + 2.0 * pad_y).min(max_h)).max_h(max_h)
         }
-        match bar_style {
-            Some(s) => ScrollBar::scroll_bar_styled(vp, s),
-            None => vp,
-        }
+        (None, None) => return body.min_h(min_inner + 2.0 * pad_y),
     };
-    if let Some(h) = height {
-        let vp_h = h.max(line_px + 2.0 * pad_y);
-        finish_vp(col().key("scroll").w_full().h(vp_h).scroll(ScrollSpec { stick_bottom: false }).child(body))
-    } else if let Some(h) = max_height {
-        let max_h = h.max(line_px + 2.0 * pad_y);
-        let min_h = (min_inner + 2.0 * pad_y).min(max_h);
-        finish_vp(
-            col()
-                .key("scroll")
-                .w_full()
-                .shrink()
-                .min_h(min_h)
-                .max_h(max_h)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(body),
-        )
-    } else {
-        body.min_h(min_inner + 2.0 * pad_y)
+    let mut vp = vp.scroll(ScrollSpec { stick_bottom: false }).child(body);
+    if let Some(handle) = layout_handle {
+        let h = handle.clone();
+        vp = vp.chain_scroll_offset(move |pos: ScrollPos| {
+            h.set_scroll_offset(pos.offset);
+        });
+    }
+    match bar_style {
+        Some(s) => ScrollBar::scroll_bar_styled(vp, s),
+        None => vp,
     }
 }

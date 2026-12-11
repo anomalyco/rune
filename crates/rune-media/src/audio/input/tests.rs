@@ -1,6 +1,9 @@
 use super::*;
 use crate::recorder::Recorder;
+use super::ring::MAX_INPUT_BUFFER_SAMPLES;
+use super::super::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 #[test]
 fn device_normalization_cleans_dedupes_and_sorts_default_first() {

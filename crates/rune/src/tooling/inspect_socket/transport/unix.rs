@@ -26,6 +26,13 @@ const OWNER_ONLY_MODE: u32 = 0o600;
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `failed to {what} {path}: {err}`, outlined off the socket setup path.
+#[cold]
+#[inline(never)]
+fn socket_io_err(what: &str, path: &Path, err: &dyn std::fmt::Display) -> String {
+    format!("failed to {what} {}: {err}", path.display())
+}
+
 pub(super) struct UnixGuard {
     path: PathBuf,
     dev: u64,
@@ -125,43 +132,29 @@ pub(super) fn start(
                     ));
                 }
                 Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
-                    std::fs::remove_file(path).map_err(|rm| {
-                        format!(
-                            "failed to remove stale inspect socket {}: {rm}",
-                            path.display()
-                        )
-                    })?;
+                    std::fs::remove_file(path)
+                        .map_err(|rm| socket_io_err("remove stale inspect socket", path, &rm))?;
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(err) => {
-                    return Err(format!(
-                        "failed to probe existing inspect socket {}: {err}",
-                        path.display()
-                    ));
+                    return Err(socket_io_err("probe existing inspect socket", path, &err));
                 }
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
-            return Err(format!(
-                "failed to inspect socket path {}: {err}",
-                path.display()
-            ));
+            return Err(socket_io_err("inspect socket path", path, &err));
         }
     }
 
-    let listener = bind_unix_listener(path).map_err(|err| {
-        format!("failed to bind inspect socket {}: {err}", path.display())
-    })?;
+    let listener = bind_unix_listener(path)
+        .map_err(|err| socket_io_err("bind inspect socket", path, &err))?;
 
     if let Err(err) =
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(OWNER_ONLY_MODE))
     {
         std::fs::remove_file(path).ok();
-        return Err(format!(
-            "failed to set 0600 permissions on inspect socket {}: {err}",
-            path.display()
-        ));
+        return Err(socket_io_err("set 0600 permissions on inspect socket", path, &err));
     }
 
     let meta = match std::fs::symlink_metadata(path) {
@@ -173,10 +166,7 @@ pub(super) fn start(
             ));
         }
         Err(err) => {
-            return Err(format!(
-                "failed to verify inspect socket {}: {err}",
-                path.display()
-            ));
+            return Err(socket_io_err("verify inspect socket", path, &err));
         }
     };
     let dev = meta.dev();

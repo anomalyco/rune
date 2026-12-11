@@ -21,7 +21,9 @@ pub fn render_chrome_css(viewport_count: usize, theme: PreviewTheme) -> String {
         ),
     };
 
-    let mut css = String::with_capacity(4096);
+    // The base sheet writes ~6.4 KB and each viewport ~250 B more; sized once so the buffer
+    // never doubles and copies mid-write (a 4 KB start always regrew at least once).
+    let mut css = String::with_capacity(6_464 + viewport_count * 272);
     write!(
         css,
         ":root{{--bg:{bg};--sf:{surface};--sf2:{surface_alt};--bd:{border};--fg:{fg};--mu:{muted};--ac:{accent};--ok:{good};--wn:{warn};--er:{bad};--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}}\n\

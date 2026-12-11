@@ -85,8 +85,13 @@ impl TableState {
     /// [`Self::reveal`] looks for the row there, so give each table on screen its own.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = key.into();
-        self.viewport_key = format!("{}/viewport", self.key);
-        self.viewport_bar_key = format!("{}/viewport-scroll-area/viewport", self.key);
+        // Rewrites the derived keys in their existing buffers instead of allocating new ones.
+        for (dst, suffix) in [(&mut self.viewport_key, "/viewport"), (&mut self.viewport_bar_key, "/viewport-scroll-area/viewport")] {
+            dst.clear();
+            dst.reserve(self.key.len() + suffix.len());
+            dst.push_str(&self.key);
+            dst.push_str(suffix);
+        }
         self
     }
     /// Several rows can be selected (Shift, Cmd-click, Cmd-A).

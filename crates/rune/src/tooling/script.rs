@@ -608,16 +608,16 @@ fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> 
         match obj.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(format!("service.{key} must be a string")),
+            Some(_) => Err(["service.", key, " must be a string"].concat()),
         }
     };
     let opt_str_vec = |key: &str| -> Result<Vec<String>, String> {
         match obj.get(key) {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::Array(arr)) => arr.iter()
-                .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| format!("service.{key} entries must be strings")))
+                .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| ["service.", key, " entries must be strings"].concat()))
                 .collect(),
-            Some(_) => Err(format!("service.{key} must be an array of strings")),
+            Some(_) => Err(["service.", key, " must be an array of strings"].concat()),
         }
     };
     let image = match obj.get("image") {
@@ -652,7 +652,7 @@ pub(crate) fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
                 "unknown prefer key {other:?}; expected reduce_motion, reduce_transparency, or increase_contrast"
             )),
         };
-        *slot = Some(value.as_bool().ok_or_else(|| format!("prefer.{key} must be a boolean"))?);
+        *slot = Some(value.as_bool().ok_or_else(|| ["prefer.", key.as_str(), " must be a boolean"].concat())?);
     }
     Ok(prefs)
 }

@@ -88,6 +88,33 @@ pub(crate) struct ClusterSpec {
     pub parent: Option<usize>,
 }
 
+pub(crate) struct ClassBoxNode {
+    pub(crate) stereo: Option<Measured>,
+    pub(crate) name: Measured,
+    pub(crate) fields: Vec<Measured>,
+    pub(crate) methods: Vec<Measured>,
+    pub(crate) size: [f32; 2],
+    pub(crate) cluster: Option<usize>,
+    pub(crate) style: NodeStyle,
+}
+
+pub(crate) struct EntityNode {
+    pub(crate) name: Measured,
+    pub(crate) rows: Vec<Vec<Measured>>,
+    pub(crate) cols: Vec<f32>,
+    pub(crate) size: [f32; 2],
+    pub(crate) style: NodeStyle,
+}
+
+pub(crate) struct CardNode {
+    pub(crate) shape: NodeShape,
+    pub(crate) lines: Vec<(Measured, TextStyle)>,
+    pub(crate) size: [f32; 2],
+    pub(crate) cluster: Option<usize>,
+    pub(crate) colors: [Color; 3],
+    pub(crate) person: bool,
+}
+
 pub(crate) enum DrawNode {
     Shape {
         shape: NodeShape,
@@ -105,39 +132,24 @@ pub(crate) enum DrawNode {
     Bar {
         cluster: Option<usize>,
     },
-    ClassBox {
-        stereo: Option<Measured>,
-        name: Measured,
-        fields: Vec<Measured>,
-        methods: Vec<Measured>,
-        size: [f32; 2],
-        cluster: Option<usize>,
-        style: NodeStyle,
-    },
+    ClassBox(Box<ClassBoxNode>),
     /// An entity: its name over a table of attributes, one row each, in columns `cols` wide.
-    Entity {
-        name: Measured,
-        rows: Vec<Vec<Measured>>,
-        cols: Vec<f32>,
-        size: [f32; 2],
-        style: NodeStyle,
-    },
+    Entity(Box<EntityNode>),
     /// Lines of text, each in its own font, down a filled shape in `[fill, border, text]` (C4
     /// elements), under a person glyph when `person`.
-    Card {
-        shape: NodeShape,
-        lines: Vec<(Measured, TextStyle)>,
-        size: [f32; 2],
-        cluster: Option<usize>,
-        colors: [Color; 3],
-        person: bool,
-    },
+    Card(Box<CardNode>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<DrawNode>() <= 176);
 
 impl DrawNode {
     fn size(&self) -> [f32; 2] {
         match self {
-            DrawNode::Shape { size, .. } | DrawNode::ClassBox { size, .. } | DrawNode::Entity { size, .. } | DrawNode::Card { size, .. } => *size,
+            DrawNode::Shape { size, .. } => *size,
+            DrawNode::ClassBox(node) => node.size,
+            DrawNode::Entity(node) => node.size,
+            DrawNode::Card(node) => node.size,
             DrawNode::Start { .. } => [18.0, 18.0],
             DrawNode::End { .. } => [22.0, 22.0],
             DrawNode::Bar { .. } => [64.0, 8.0],
@@ -146,9 +158,10 @@ impl DrawNode {
 
     fn shape(&self) -> NodeShape {
         match self {
-            DrawNode::Shape { shape, .. } | DrawNode::Card { shape, .. } => *shape,
+            DrawNode::Shape { shape, .. } => *shape,
+            DrawNode::Card(node) => node.shape,
             DrawNode::Start { .. } | DrawNode::End { .. } => NodeShape::Circle,
-            DrawNode::Bar { .. } | DrawNode::ClassBox { .. } | DrawNode::Entity { .. } => NodeShape::Rect,
+            DrawNode::Bar { .. } | DrawNode::ClassBox(_) | DrawNode::Entity(_) => NodeShape::Rect,
         }
     }
 
@@ -157,10 +170,10 @@ impl DrawNode {
             DrawNode::Shape { cluster, .. }
             | DrawNode::Start { cluster }
             | DrawNode::End { cluster }
-            | DrawNode::Bar { cluster }
-            | DrawNode::ClassBox { cluster, .. }
-            | DrawNode::Card { cluster, .. } => *cluster,
-            DrawNode::Entity { .. } => None,
+            | DrawNode::Bar { cluster } => *cluster,
+            DrawNode::ClassBox(node) => node.cluster,
+            DrawNode::Card(node) => node.cluster,
+            DrawNode::Entity(_) => None,
         }
     }
 }
@@ -277,9 +290,20 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
     };
     let cluster_border = crate::canvas::group_border(paint);
     let paths: Vec<Vec<[f32; 2]>> = placed.paths.iter().map(|p| p.iter().map(|&q| pt(q)).collect()).collect();
-    let mut title_boxes = Vec::new();
+    let depth_of = |mut c_opt: Option<usize>| {
+        let mut d = 0;
+        while let Some(i) = c_opt {
+            if d > clusters.len() {
+                break;
+            }
+            d += 1;
+            c_opt = clusters[i].parent;
+        }
+        d
+    };
+    let mut title_boxes = Vec::with_capacity(clusters.len());
     let mut order: Vec<usize> = (0..clusters.len()).collect();
-    order.sort_by_key(|&i| chain_of(Some(i)).len());
+    order.sort_by_key(|&i| depth_of(Some(i)));
     for i in order {
         let b = placed.clusters[i];
         if b == [0.0; 4] {
@@ -373,7 +397,8 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
                 }
             }
         }
-        DrawNode::ClassBox { stereo, name, fields, methods, size, style, .. } => {
+        DrawNode::ClassBox(node) => {
+            let ClassBoxNode { stereo, name, fields, methods, size, style, .. } = &**node;
             let (fill, border, text_color) = style.resolve(paint);
             let (x0, y0, x1, y1) = (ctr[0] - size[0] / 2.0, ctr[1] - size[1] / 2.0, ctr[0] + size[0] / 2.0, ctr[1] + size[1] / 2.0);
             c.shape(rounded_rect(x0, y0, x1, y1, 4.0), fill, border, 1.0);
@@ -398,7 +423,8 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
                 y += 3.0;
             }
         }
-        DrawNode::Card { shape, lines, size, colors, person, .. } => {
+        DrawNode::Card(node) => {
+            let CardNode { shape, lines, size, colors, person, .. } = &**node;
             shape::draw(c, *shape, &Measured::default(), ctr, *size, *colors, paint);
             let cap = if *shape == NodeShape::Cylinder { shape::rim(size[0]) } else { 0.0 };
             let glyph = if *person { PERSON } else { 0.0 };
@@ -414,7 +440,8 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
                 y += m.size[1] + 3.0;
             }
         }
-        DrawNode::Entity { name, rows, cols, size, style } => {
+        DrawNode::Entity(node) => {
+            let EntityNode { name, rows, cols, size, style } = &**node;
             let (fill, border, text_color) = style.resolve(paint);
             let (x0, y0, x1, y1) = (ctr[0] - size[0] / 2.0, ctr[1] - size[1] / 2.0, ctr[0] + size[0] / 2.0, ctr[1] + size[1] / 2.0);
             let head_font = bold(paint.font);
@@ -454,7 +481,7 @@ fn class_fonts(paint: &DiagramStyle) -> (TextStyle, TextStyle, TextStyle) {
 /// A box of a stereotype, a name and two sections of rows (class members, requirement fields).
 pub(crate) fn class_box(stereo: Option<&str>, name: &str, fields: &[String], methods: &[String], cluster: Option<usize>, style: NodeStyle, paint: &DiagramStyle) -> DrawNode {
     let (head_font, mem_font, stereo_font) = class_fonts(paint);
-    let stereo = stereo.map(|s| measure_wrap(&format!("«{s}»"), stereo_font, 240.0));
+    let stereo = stereo.map(|s| measure_wrap(&["«", s, "»"].concat(), stereo_font, 240.0));
     let name = measure_wrap(name, head_font, 240.0);
     let fields: Vec<Measured> = fields.iter().map(|f| measure_wrap(f, mem_font, 240.0)).collect();
     let methods: Vec<Measured> = methods.iter().map(|m| measure_wrap(m, mem_font, 240.0)).collect();
@@ -469,7 +496,7 @@ pub(crate) fn class_box(stereo: Option<&str>, name: &str, fields: &[String], met
             h += 9.0 + sec.iter().map(|m| m.size[1] + 3.0).sum::<f32>();
         }
     }
-    DrawNode::ClassBox { stereo, name, fields, methods, size: [w, h.max(38.0)], cluster, style }
+    DrawNode::ClassBox(Box::new(ClassBoxNode { stereo, name, fields, methods, size: [w, h.max(38.0)], cluster, style }))
 }
 
 /// An entity's padding inside each cell: `[across, down]`.

@@ -197,6 +197,7 @@ struct Look {
     padding: Option<f32>,
     separator_spacing: Option<(f32, f32)>,
     border: Option<f32>,
+    border_color: Option<Color>,
     backdrop_blur: Option<f32>,
     surface_fill: Option<Color>,
 }
@@ -211,8 +212,12 @@ struct MenuStyle {
 
 impl Menu {
     pub fn new(key: impl Into<String>) -> Menu {
+        Menu::with_key(key.into())
+    }
+    /// Non-generic body of [`Menu::new`].
+    fn with_key(key: String) -> Menu {
         Menu {
-            key: key.into(),
+            key,
             label: None,
             trigger: None,
             entries: Vec::new(),
@@ -314,6 +319,12 @@ impl Menu {
     /// ```
     pub fn inner_border(mut self, width: f32) -> Self {
         self.look.border = Some(crate::tokens::metrics::non_neg(width));
+        self
+    }
+    /// Overrides the menu surface border colour (defaults to `Kit::metrics.menu.border_color` or
+    /// `k.alpha(k.c.std_border, 0.5)`). Propagates to open submenus.
+    pub fn border_color(mut self, color: Color) -> Self {
+        self.look.border_color = Some(color);
         self
     }
     /// Blurs what the window draws behind the menu surface ([`El::backdrop_blur`](rune::El::backdrop_blur)),
@@ -527,11 +538,12 @@ impl Menu {
         let look = self.look;
         let mm = k.menu_metrics();
         let row_m = k.popup_row_metrics();
-        let border = look.border.unwrap_or(if standard { mm.standard_inner_border } else { 0.0 });
+        let border = look.border.unwrap_or(if standard { mm.standard_inner_border } else { mm.border_width });
         let frame_radius = k.radius_md();
-        let base_fill = if standard { c.surface_raised } else { c.layer_01 };
+        let base_fill = mm.fill.unwrap_or(if standard { c.surface_raised } else { c.layer_01 });
         let frame = k.apply_popup_surface(frame.radius(frame_radius), base_fill, look.backdrop_blur, look.surface_fill);
-        let frame = if border > 0.0 { frame.border(border, k.alpha(c.std_border, 0.5)) } else { frame };
+        let border_color = look.border_color.or(mm.border_color).unwrap_or_else(|| k.alpha(c.std_border, 0.5));
+        let frame = if border > 0.0 && border_color.a > 0.0 { frame.border(border, border_color) } else { frame };
         let frame = k.elevate(frame, if standard { &k.elevation.md } else { &k.elevation.floating });
         let pad = look.padding.unwrap_or(if standard { mm.standard_padding } else { mm.padding });
         let (sep_above, sep_below) = look.separator_spacing.unwrap_or_else(|| {
@@ -636,12 +648,12 @@ impl Menu {
         let anchor_key = trigger_key(&self.key);
         let (placement, gutter, key) = match (self.anchor_rect, self.at) {
             (Some([x, y, w, h]), _) => {
-                let rect_key = format!("{}-anchor", self.key);
+                let rect_key = [self.key.as_str(), "-anchor"].concat();
                 layer.push(el().key(rect_key.clone()).absolute(x, y).size(w, h).unmirrored().a11y_hidden());
                 (self.placement, self.gutter, rect_key)
             }
             (None, Some((x, y))) => {
-                let point = format!("{}-point", self.key);
+                let point = [self.key.as_str(), "-point"].concat();
                 layer.push(el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden());
                 (Placement::BottomStart, 0.0, point)
             }

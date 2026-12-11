@@ -22,8 +22,6 @@
 //! overlay that takes input only on its hit regions).
 
 use rune_core::color::Color;
-#[cfg(not(target_arch = "wasm32"))]
-use rune_core::color::{srgb_decode, srgb_encode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,6 +45,12 @@ mod png_enc;
 pub use png_enc::encode_png;
 #[cfg(test)]
 pub(crate) use png_enc::encode_png_stored;
+mod drag_image;
+pub use drag_image::DragImage;
+#[cfg(test)]
+use drag_image::Placement;
+mod operation;
+pub use operation::{DragOperation, DragOperations};
 
 /// Whether a host window on this platform starts OS drag sessions (`wayland` selects Linux
 /// Wayland `wl_data_source`; non-Wayland desktop Unix uses X11 XDND v5 when built with `x11`).
@@ -245,10 +249,14 @@ impl DragItem {
     /// assert_eq!(item.data_for("application/x-kde-cutselection"), Some(b"0".as_slice()));
     /// assert_eq!(item.custom_data().len(), 3);
     /// ```
-    pub fn data(mut self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+    pub fn data(self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         let mime = mime.into();
         if !valid_mime(&mime) { return self; }
-        let bytes: Vec<u8> = bytes.into();
+        self.data_owned(mime, bytes.into())
+    }
+
+    /// Non-generic body of [`Self::data`] for a valid `mime`.
+    fn data_owned(mut self, mime: String, bytes: Vec<u8>) -> Self {
         let current_total: usize = self.custom.iter().map(|(_, b)| b.len()).sum();
         if let Some((_, existing)) = self.custom.iter_mut().find(|(m, _)| m == &mime) {
             let base = current_total - existing.len();
@@ -394,116 +402,6 @@ impl DragItem {
     pub fn is_empty(&self) -> bool { self.files.is_empty() && self.promises.is_empty() && self.png.is_none() && self.text.is_none() && self.custom.is_empty() }
 }
 
-/// What a drag lets the target do with the data. A drag offers [`DragOperation::Copy`] unless
-/// [`DragItem::operation`] or [`DragItem::allow`] say otherwise, and modifier keys don't change
-/// the offer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DragOperation {
-    /// The target copies the data.
-    Copy,
-    /// The target moves the files.
-    Move,
-    /// The target makes a link or alias to the files.
-    Link,
-    /// Ask the user what action to take on drop (Wayland `dnd_action::ask`). The target resolves
-    /// the final choice before reporting [`DragOutcome`]; ignored on macOS and Windows.
-    Ask,
-}
-
-impl DragOperation {
-    const fn bit(self) -> u8 {
-        match self { Self::Copy => 1, Self::Move => 2, Self::Link => 4, Self::Ask => 8 }
-    }
-}
-
-/// Set of [`DragOperation`]s a drag source allows (or a drop target accepts).
-///
-/// ```
-/// # use rune_edit::Mods;
-/// # use rune_transfer::{DragOperation, DragOperations};
-/// let allowed = DragOperations::COPY | DragOperations::MOVE;
-/// assert!(allowed.contains(DragOperation::Move));
-/// assert_eq!(allowed.resolve(Mods { shift: true, ..Mods::default() }), Some(DragOperation::Move));
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DragOperations(u8);
-
-impl DragOperations {
-    pub const NONE: Self = Self(0);
-    pub const COPY: Self = Self(DragOperation::Copy.bit());
-    pub const MOVE: Self = Self(DragOperation::Move.bit());
-    pub const LINK: Self = Self(DragOperation::Link.bit());
-    pub const ASK: Self = Self(DragOperation::Ask.bit());
-    pub const ALL: Self = Self(DragOperation::Copy.bit() | DragOperation::Move.bit() | DragOperation::Link.bit());
-
-    /// A set containing only `operation`.
-    pub const fn from_operation(operation: DragOperation) -> Self { Self(operation.bit()) }
-    /// Whether no operations are allowed.
-    pub const fn is_empty(self) -> bool { self.0 == 0 }
-    /// Whether `operation` is allowed.
-    pub const fn contains(self, operation: DragOperation) -> bool { self.0 & operation.bit() != 0 }
-    /// Returns `self` with `operation` added.
-    pub const fn with(self, operation: DragOperation) -> Self { Self(self.0 | operation.bit()) }
-    /// Operations allowed by either `self` or `other`.
-    pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
-    /// Operations allowed by both `self` and `other`.
-    pub const fn intersection(self, other: Self) -> Self { Self(self.0 & other.0) }
-
-    /// Standard desktop modifier resolution among the operations in `self`:
-    /// `Ctrl+Shift` or `Alt` prefers [`DragOperation::Link`], `Shift` prefers
-    /// [`DragOperation::Move`], `Ctrl` prefers [`DragOperation::Copy`], and no modifier falls
-    /// back to `Copy`, then `Move`, then `Link`. Returns `None` when `self` is empty.
-    pub fn resolve(self, mods: rune_edit::Mods) -> Option<DragOperation> {
-        if self.is_empty() { return None; }
-        if (mods.alt || (mods.ctrl && mods.shift)) && self.contains(DragOperation::Link) {
-            return Some(DragOperation::Link);
-        }
-        if mods.shift && !mods.ctrl && self.contains(DragOperation::Move) {
-            return Some(DragOperation::Move);
-        }
-        if mods.ctrl && !mods.shift && self.contains(DragOperation::Copy) {
-            return Some(DragOperation::Copy);
-        }
-        if self.contains(DragOperation::Copy) { Some(DragOperation::Copy) }
-        else if self.contains(DragOperation::Move) { Some(DragOperation::Move) }
-        else if self.contains(DragOperation::Link) { Some(DragOperation::Link) }
-        else if self.contains(DragOperation::Ask) { Some(DragOperation::Ask) }
-        else { None }
-    }
-}
-
-impl From<DragOperation> for DragOperations {
-    fn from(op: DragOperation) -> Self { Self::from_operation(op) }
-}
-
-impl std::ops::BitOr for DragOperations {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self { self.union(rhs) }
-}
-
-impl std::ops::BitOrAssign for DragOperations {
-    fn bitor_assign(&mut self, rhs: Self) { *self = self.union(rhs); }
-}
-
-impl std::ops::BitAnd for DragOperations {
-    type Output = Self;
-    fn bitand(self, rhs: Self) -> Self { self.intersection(rhs) }
-}
-
-impl std::ops::BitAndAssign for DragOperations {
-    fn bitand_assign(&mut self, rhs: Self) { *self = self.intersection(rhs); }
-}
-
-/// The picture a drag shows under the pointer, as PNG data.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DragImage {
-    png: Vec<u8>,
-    /// Display size in points; `None` draws one pixel per point at the window's scale.
-    size: Option<(f32, f32)>,
-    placement: Placement,
-}
-
 /// Whether `mime` is non-empty, <= 255 bytes, printable ASCII without leading/trailing
 /// whitespace, NUL, or control characters (< 0x20 or 0x7F).
 pub(super) fn valid_mime(mime: &str) -> bool {
@@ -511,131 +409,6 @@ pub(super) fn valid_mime(mime: &str) -> bool {
     if bytes.is_empty() || bytes.len() > 255 { return false; }
     if bytes[0] == b' ' || bytes[bytes.len() - 1] == b' ' { return false; }
     bytes.iter().all(|&b| (0x20..=0x7E).contains(&b))
-}
-
-/// Where a drag image starts, in window points.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Placement {
-    /// Centred under the press.
-    Pointer,
-    /// Over the element's top-left, at the element's full (unclipped) size unless sized.
-    Element,
-    /// Positioned so `(x, y)` in image-local points sits under the press.
-    Hotspot(f32, f32),
-    /// Top-left at this point, at the image's own size (the snapshot's pixel-aligned crop).
-    #[cfg(not(target_arch = "wasm32"))]
-    At(f32, f32),
-}
-
-impl DragImage {
-    pub fn png(bytes: impl Into<Vec<u8>>) -> Self { Self { png: bytes.into(), size: None, placement: Placement::Pointer } }
-
-    /// Straight-alpha sRGB RGBA8 pixels. `None` if `pixels` isn't `width * height * 4` bytes.
-    pub fn rgba(width: u32, height: u32, pixels: &[u8]) -> Option<Self> {
-        encode_png(width, height, pixels).map(Self::png)
-    }
-
-    /// Draw it this many points wide and high.
-    /// Places the image at an exact window-point origin (used by GPU element snapshots).
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)]
-    pub fn at_origin(mut self, x: f32, y: f32) -> Self {
-        self.placement = Placement::At(x, y);
-        self
-    }
-
-    pub fn size(mut self, width: f32, height: f32) -> Self {
-        self.size = Some((width, height));
-        self
-    }
-
-    /// Start the drag with the image over the element, filling its bounds (scaled to fit), as
-    /// the default snapshot does, instead of centred under the pointer. Use it for a picture
-    /// rendered at the element's size, so the drag appears to lift the element itself. With
-    /// [`DragImage::size`] it keeps that size, from the element's top-left. A row scrolled
-    /// partly out of view still gets its whole size, not the visible strip.
-    pub fn over_element(mut self) -> Self {
-        self.placement = Placement::Element;
-        self
-    }
-
-    /// Position the image so the image-local point `(x, y)` in points sits directly under the
-    /// pointer instead of centring the image under the press. Non-finite values are treated as
-    /// `0.0`.
-    ///
-    /// ```
-    /// # use rune_transfer::DragImage;
-    /// let img = DragImage::rgba(4, 4, &[0; 64]).unwrap().size(48.0, 48.0).hotspot(12.0, 12.0);
-    /// assert_eq!(img.hotspot_point(), Some((12.0, 12.0)));
-    /// ```
-    pub fn hotspot(mut self, x: f32, y: f32) -> Self {
-        let x = if x.is_finite() { x } else { 0.0 };
-        let y = if y.is_finite() { y } else { 0.0 };
-        self.placement = Placement::Hotspot(x, y);
-        self
-    }
-
-    /// The image-local hotspot in points set by [`DragImage::hotspot`], if any.
-    pub fn hotspot_point(&self) -> Option<(f32, f32)> {
-        match self.placement {
-            Placement::Hotspot(x, y) => Some((x, y)),
-            _ => None,
-        }
-    }
-
-    pub fn png_data(&self) -> &[u8] { &self.png }
-    pub fn points(&self) -> Option<(f32, f32)> { self.size }
-
-    /// Aligns a framebuffer-cropped element snapshot (`Placement::At`) to `bounds` when an in-app
-    /// drag handed off away from `rect`, preserving the original grab offset under `press`.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)]
-    pub fn align_snapshot_to_bounds(&mut self, rect: [f32; 4], bounds: [f32; 4], press: (f32, f32)) {
-        if !matches!(self.placement, Placement::At(..)) { return; }
-        let inside_rect = press.0 >= rect[0] && press.0 <= rect[0] + rect[2]
-            && press.1 >= rect[1] && press.1 <= rect[1] + rect[3];
-        let bounds_moved = (bounds[0] - rect[0]).abs() > 0.5 || (bounds[1] - rect[1]).abs() > 0.5;
-        if !inside_rect && bounds_moved {
-            self.placement = Placement::Element;
-        }
-    }
-
-    /// Where the drag image starts, x, y, w, h in window points: `bounds` is the element's
-    /// unclipped rect, and `natural` the image's size in points when [`DragImage::size`]
-    /// wasn't set.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    pub fn frame(&self, bounds: [f32; 4], press: (f32, f32), natural: (f32, f32)) -> [f32; 4] {
-        let (w, h) = self.size.unwrap_or(natural);
-        match self.placement {
-            Placement::Pointer => [press.0 - w / 2.0, press.1 - h / 2.0, w, h],
-            Placement::Element => {
-                let (w, h) = self.size.unwrap_or((bounds[2], bounds[3]));
-                [bounds[0], bounds[1], w.max(1.0), h.max(1.0)]
-            }
-            Placement::Hotspot(hx, hy) => [press.0 - hx, press.1 - hy, w, h],
-            #[cfg(not(target_arch = "wasm32"))]
-            Placement::At(x, y) => [x, y, w, h],
-        }
-    }
-
-    /// The image composited over an opaque `backing`, blended in linear light as the window
-    /// blends. `None` if the PNG doesn't decode.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    pub fn over(&self, backing: Color) -> Option<Self> {
-        let mut rgba = rune_image::png_rgba8(&self.png).ok()?;
-        let bg = [backing.r, backing.g, backing.b];
-        for p in rgba.pixels_mut() {
-            let a = p[3] as f32 / 255.0;
-            for c in 0..3 {
-                let v = srgb_decode(p[c] as f32 / 255.0) * a + bg[c] * (1.0 - a);
-                p[c] = (srgb_encode(v) * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-            p[3] = 255;
-        }
-        let png = encode_png(rgba.width(), rgba.height(), rgba.as_raw())?;
-        Some(Self { png, ..self.clone() })
-    }
 }
 
 /// How a drag out of the window ended.

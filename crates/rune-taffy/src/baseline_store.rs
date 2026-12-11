@@ -46,9 +46,7 @@ pub fn baseline_storage_stats<NodeContext>(
             if count > 0 {
                 let cap = count.max(4).next_power_of_two();
                 child_heap_bytes += cap * core::mem::size_of::<NodeId>();
-                for i in 0..count {
-                    stack.push(tree.get_child_id(id, i));
-                }
+                stack.extend((0..count).map(|i| tree.get_child_id(id, i)));
             }
         }
     }
@@ -332,6 +330,15 @@ impl BaselineLayoutStore {
             s.mutated = false;
         }
     }
+
+    #[inline]
+    pub fn needs_compact(&self) -> bool {
+        false
+    }
+
+    pub fn trim(&mut self, _idle_rest: bool, _root: Option<&mut SlotId>, _remap: impl FnMut(u32, SlotId)) {}
+
+    pub fn trim_in_place(&mut self, _idle_rest: bool) {}
 
     pub fn end_commit(&mut self, _root: &mut SlotId, _remap: impl FnMut(u32, SlotId)) {
         self.finish_flatten();

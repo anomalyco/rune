@@ -3,15 +3,13 @@
 use rune::machine::Effects;
 
 use super::announce::{
-    format_cancel_announcement, format_direct_move_announcement, format_drop_announcement,
-    format_kept_announcement, format_move_preview_announcement,
+    format_cancel_announcement, format_direct_move_announcement, format_drop_announcement, format_kept_announcement,
+    format_move_preview_announcement,
 };
 use super::labels::LabelsFn;
 use super::layout::{KeyboardStep, SortableLayout, reveal_for_target, step_keyboard_target};
 use super::machine::SortableState;
-use super::types::{
-    ReleaseGuard, SortableEffect, SortableMove, SortablePhase, SortableReveal, SortableTarget,
-};
+use super::types::{ReleaseGuard, SortableEffect, SortableMove, SortablePhase, SortableReveal, SortableTarget};
 
 impl SortableState {
     pub(super) fn step_keyboard_move(
@@ -20,17 +18,9 @@ impl SortableState {
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
     ) -> Effects<SortableEffect> {
-        let SortablePhase::KeyboardLifted {
-            item_label,
-            from_group,
-            from_index,
-            target,
-            ..
-        } = &mut self.phase
-        else {
+        let SortablePhase::KeyboardLifted { item_label, from_group, from_index, target, .. } = &mut self.phase else {
             return Effects::none();
         };
-
         let Some(next) = step_keyboard_target(layout, from_group.as_deref(), *from_index, target, step) else {
             return Effects::none();
         };
@@ -39,14 +29,7 @@ impl SortableState {
         }
         self.target_noop = next.group == *from_group && next.index == *from_index;
         *target = next.clone();
-
-        let msg = format_move_preview_announcement(
-            item_label,
-            &next,
-            layout,
-            from_group.as_deref(),
-            labels,
-        );
+        let msg = format_move_preview_announcement(item_label, &next, layout, from_group.as_deref(), labels);
         self.set_announcement(&msg);
         let mut effects = Effects::one(SortableEffect::Announce(msg));
         if let Some(reveal) = reveal_for_target(&next, layout) {
@@ -66,17 +49,12 @@ impl SortableState {
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
     ) -> Effects<SortableEffect> {
-        let current = SortableTarget {
-            group: group.clone(),
-            index,
-            gap: index,
-            on_header: false,
-        };
+        let current = SortableTarget { group: group.clone(), index, gap: index, on_header: false };
         let Some(next) = step_keyboard_target(layout, group.as_deref(), index, &current, step) else {
             return Effects::none();
         };
         let mv = SortableMove {
-            item_id: item_id.clone(),
+            item_id,
             from_group: group.clone(),
             from_index: index,
             to_group: next.group.clone(),
@@ -87,19 +65,8 @@ impl SortableState {
         }
         self.reset_drag_tracking();
         self.phase = SortablePhase::Idle;
-        let msg = format_direct_move_announcement(
-            &item_label,
-            &next,
-            layout,
-            group.as_deref(),
-            labels,
-        );
-        self.set_announcement(&msg);
-        let mut effects = Effects::one(SortableEffect::Commit(mv));
-        effects.push(SortableEffect::Focus(item_id.clone()));
-        effects.push(SortableEffect::ScrollIntoView(SortableReveal::Item(item_id)));
-        effects.push(SortableEffect::Announce(msg));
-        effects
+        let msg = format_direct_move_announcement(&item_label, &next, layout, group.as_deref(), labels);
+        self.commit_move(mv, msg)
     }
 
     pub(super) fn step_keyboard_commit(
@@ -109,44 +76,29 @@ impl SortableState {
     ) -> Effects<SortableEffect> {
         self.reset_drag_tracking();
         let prev = std::mem::replace(&mut self.phase, SortablePhase::Idle);
-        let SortablePhase::KeyboardLifted {
-            item_id,
-            item_label,
-            from_group,
-            from_index,
-            target,
-        } = prev
-        else {
+        let SortablePhase::KeyboardLifted { item_id, item_label, from_group, from_index, target } = prev else {
             return Effects::none();
         };
-
         let mv = SortableMove {
-            item_id: item_id.clone(),
+            item_id,
             from_group: from_group.clone(),
             from_index,
             to_group: target.group.clone(),
             to_index: target.index,
         };
         if mv.is_noop() {
-            let msg = format_kept_announcement(
-                &item_label,
-                &target,
-                layout,
-                from_group.as_deref(),
-                labels,
-            );
+            let msg = format_kept_announcement(&item_label, &target, layout, from_group.as_deref(), labels);
             self.set_announcement(&msg);
             return Effects::one(SortableEffect::Announce(msg));
         }
+        let msg = format_drop_announcement(&item_label, &target, layout, from_group.as_deref(), labels);
+        self.commit_move(mv, msg)
+    }
 
-        let msg = format_drop_announcement(
-            &item_label,
-            &target,
-            layout,
-            from_group.as_deref(),
-            labels,
-        );
+    /// Announces `msg`, commits `mv`, then focuses and reveals the moved item.
+    fn commit_move(&mut self, mv: SortableMove, msg: String) -> Effects<SortableEffect> {
         self.set_announcement(&msg);
+        let item_id = mv.item_id.clone();
         let mut effects = Effects::one(SortableEffect::Commit(mv));
         effects.push(SortableEffect::Focus(item_id.clone()));
         effects.push(SortableEffect::ScrollIntoView(SortableReveal::Item(item_id)));
@@ -157,8 +109,7 @@ impl SortableState {
     pub(super) fn step_cancel(&mut self, labels: Option<&LabelsFn>) -> Effects<SortableEffect> {
         self.guard = ReleaseGuard::default();
         self.reset_drag_tracking();
-        let prev = std::mem::replace(&mut self.phase, SortablePhase::Idle);
-        match prev {
+        match std::mem::replace(&mut self.phase, SortablePhase::Idle) {
             SortablePhase::KeyboardLifted { item_label, .. } => {
                 let msg = format_cancel_announcement(&item_label, labels);
                 self.set_announcement(&msg);
@@ -170,4 +121,3 @@ impl SortableState {
         }
     }
 }
-

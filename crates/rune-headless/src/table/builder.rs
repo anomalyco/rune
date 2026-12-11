@@ -344,7 +344,7 @@ impl Table {
         if self.show_header {
             let mut hrow = self.header_row.unwrap_or_else(row);
             if hrow.key_ref().is_none() {
-                hrow = hrow.key(format!("{}-header", self.key));
+                hrow = hrow.key([self.key.as_str(), "-header"].concat());
             }
             hrow = aria_row(hrow, None, Some(1), None);
 
@@ -366,7 +366,7 @@ impl Table {
                     None => row(),
                 };
                 if cell.key_ref().is_none() {
-                    cell = cell.key(format!("{}-col-{}", self.key, spec.id));
+                    cell = cell.key([self.key.as_str(), "-col-", spec.id.as_str()].concat());
                 }
                 if spec.sortable
                     && (self.state_mut.is_some() || self.on_sort.is_some())
@@ -390,12 +390,11 @@ impl Table {
                 {
                     let spec_owned = spec.clone();
                     let handle = aria_resize_handle(
-                        el().key(format!("{}-resize-{}", self.key, spec.id)).on_drag_handler(
-                            DragHandler::from_erased(move |s, drag, _| {
+                        el().key([self.key.as_str(), "-resize-", spec.id.as_str()].concat())
+                            .on_drag_handler(DragHandler::from_erased(move |s, drag, _| {
                                 let _updated =
                                     state_mut(s).step_resize(&spec_owned, None, drag);
-                            }),
-                        ),
+                            })),
                         &spec.label,
                     );
                     cell = cell.child(handle);
@@ -422,14 +421,14 @@ impl Table {
         let key_b = table_key.clone();
 
         let body = col()
-            .key(format!("{table_key}-rows"))
+            .key([table_key.as_str(), "-rows"].concat())
             .w_full()
             .growth(self.growth)
             .virtual_rows_erased(
                 row_count,
                 self.estimated_row_height,
                 move |s, idx| match &row_id_k {
-                    Some(f) => Cow::Owned(format!("{key_k}-row-{}", f(s, idx))),
+                    Some(f) => Cow::Owned([key_k.as_str(), "-row-", &*f(s, idx)].concat()),
                     None => Cow::Owned(format!("{key_k}-row-{idx}")),
                 },
                 move |s, idx| {
@@ -461,7 +460,7 @@ impl Table {
                         None => row(),
                     };
                     if row_el.key_ref().is_none() {
-                        row_el = row_el.key(format!("{key_b}-row-{id_cow}"));
+                        row_el = row_el.key([key_b.as_str(), "-row-", &*id_cow].concat());
                     }
                     if state_mut.is_some() || on_row_select.is_some() {
                         let id_owned = id_cow.into_owned();
@@ -496,7 +495,7 @@ impl Table {
 
         root.child(
             col()
-                .key(format!("{table_key}-viewport"))
+                .key([table_key.as_str(), "-viewport"].concat())
                 .w_full()
                 .grow(1.0)
                 .scroll(ScrollSpec { stick_bottom: false })

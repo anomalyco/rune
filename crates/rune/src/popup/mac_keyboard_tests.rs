@@ -280,7 +280,7 @@ fn mac_keyboard_routes_arrows_enter_space_typeahead_and_escape_through_popup_hos
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use crate::popup::host::{BackendEvent, BackendOpenRequest, PopupBackend, PresentOutcome};
+    use crate::popup::host::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend, PresentOutcome};
     use crate::popup::{
         PopupAction, PopupActionSender, PopupAnchorRect, PopupDismissReason, PopupFallbackReason,
         PopupGrabPolicy, PopupHost, PopupInputKind, PopupNotification, PopupPlacement, PopupSpec,
@@ -438,20 +438,22 @@ fn mac_keyboard_routes_arrows_enter_space_typeahead_and_escape_through_popup_hos
                     seq: u32| {
         let routed = focus.route_key(input).expect("mac key routed");
         assert!(routed.consume_event);
-        events.borrow_mut().push_back(BackendEvent::KeyboardKey {
-            id: routed.target,
-            seat: 0,
-            serial: seq,
-            physical: routed.translated.physical,
-            logical: routed.translated.logical,
-            text: routed.translated.text,
-            consumed_mods: routed.translated.consumed_mods,
-            logical_modifier: routed.translated.logical_modifier,
-            mods: routed.translated.mods,
-            modifier_state: routed.translated.modifier_state,
-            pressed: input.pressed,
-            repeat: input.repeat,
-        });
+        events
+            .borrow_mut()
+            .push_back(BackendEvent::KeyboardKey(Box::new(BackendKeyEvent {
+                id: routed.target,
+                seat: 0,
+                serial: seq,
+                physical: routed.translated.physical,
+                logical: routed.translated.logical,
+                text: routed.translated.text,
+                consumed_mods: routed.translated.consumed_mods,
+                logical_modifier: routed.translated.logical_modifier,
+                mods: routed.translated.mods,
+                modifier_state: routed.translated.modifier_state,
+                pressed: input.pressed,
+                repeat: input.repeat,
+            })));
     };
 
     // ArrowDown x2 -> typeahead "hi" -> Enter -> Space -> Escape dismissal.

@@ -1,0 +1,281 @@
+//! Paint-epoch equality for focus specs and the handler table: closures match by presence.
+
+use super::*;
+
+pub(super) fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold<crate::el::FocusSpec>) -> bool {
+    if crate::cold::Cold::ptr_eq(a, b) {
+        return true;
+    }
+    let crate::el::FocusSpec {
+        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, tab_always, order, group,
+        directional, selected, reveal_selected, selected_row, preserve_on_press, ring, ring_radius,
+        within, ring_off, flat_within, within_keyboard, ring_for, ring_always, ring_except, default, press_on_return, highlight,
+        fill, border, follows, return_to, below, hover_below, wheel_dismiss, set_value, step,
+        step_limit, key_up, key, key_preview, caret_browsing, caret_row_stops,
+    } = &**b;
+    a.physical.is_some() == physical.is_some()
+        && a.focus_lost.is_some() == focus_lost.is_some()
+        && a.enabled == *enabled
+        && a.opt_out == *opt_out
+        && a.disabled == *disabled
+        && a.press_focus == *press_focus
+        && a.autofocus == *autofocus
+        && a.tab_always == *tab_always
+        && a.order == *order
+        && a.group == *group
+        && a.directional == *directional
+        && a.selected == *selected
+        && a.reveal_selected == *reveal_selected
+        && a.selected_row == *selected_row
+        && a.preserve_on_press == *preserve_on_press
+        && a.ring == *ring
+        && opt_f32_bits(a.ring_radius, *ring_radius)
+        && a.within == *within
+        && a.ring_off == *ring_off
+        && a.flat_within == *flat_within
+        && a.within_keyboard == *within_keyboard
+        && a.ring_for == *ring_for
+        && a.ring_always == *ring_always
+        && a.ring_except == *ring_except
+        && a.default == *default
+        && a.press_on_return == *press_on_return
+        && a.highlight == *highlight
+        && a.fill == *fill
+        && a.border == *border
+        && a.follows == *follows
+        && a.return_to == *return_to
+        && a.below == *below
+        && a.hover_below == *hover_below
+        && a.wheel_dismiss == *wheel_dismiss
+        && a.set_value.is_some() == set_value.is_some()
+        && a.step.is_some() == step.is_some()
+        && a.step_limit.is_some() == step_limit.is_some()
+        && a.key_up.is_some() == key_up.is_some()
+        && a.key.is_some() == key.is_some()
+        && a.key_preview.is_some() == key_preview.is_some()
+        && a.caret_browsing == *caret_browsing
+        && a.caret_row_stops == *caret_row_stops
+}
+
+fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let crate::el::ModalSpec { dismiss, outside, wheel_outside, secondary_repost, scope } = y;
+            x.dismiss.is_some() == dismiss.is_some()
+                && x.outside == *outside
+                && x.wheel_outside == *wheel_outside
+                && x.secondary_repost == *secondary_repost
+                && x.scope == *scope
+        }
+        _ => false,
+    }
+}
+
+fn same_gestures(
+    a: &Option<Box<crate::input::canvas_input::CanvasInput>>,
+    b: &Option<Box<crate::input::canvas_input::CanvasInput>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, gesture_arena, buttons } = &**y;
+            x.buttons == *buttons
+                && x.wheel.is_some() == wheel.is_some()
+                && x.magnify.is_some() == magnify.is_some()
+                && x.rotate.is_some() == rotate.is_some()
+                && x.smart_magnify.is_some() == smart_magnify.is_some()
+                && x.button.is_some() == button.is_some()
+                && x.touch.is_some() == touch.is_some()
+                && x.gesture_arena.is_some() == gesture_arena.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::DropSpec>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let crate::el::DropSpec {
+                on_drop, on_drop_handles, on_drop_text, accepts, accepts_drag, feedback, on_hover,
+                on_reject, on_reject_handles, on_reject_hover, on_move, on_hover_within, on_move_within,
+            } = &**y;
+            x.on_drop.is_some() == on_drop.is_some()
+                && x.on_drop_handles.is_some() == on_drop_handles.is_some()
+                && x.on_drop_text.is_some() == on_drop_text.is_some()
+                && x.accepts.is_some() == accepts.is_some()
+                && x.accepts_drag.is_some() == accepts_drag.is_some()
+                && x.feedback.is_some() == feedback.is_some()
+                && x.on_hover.is_some() == on_hover.is_some()
+                && x.on_reject.is_some() == on_reject.is_some()
+                && x.on_reject_handles.is_some() == on_reject_handles.is_some()
+                && x.on_reject_hover.is_some() == on_reject_hover.is_some()
+                && x.on_move.is_some() == on_move.is_some()
+                && x.on_hover_within.is_some() == on_hover_within.is_some()
+                && x.on_move_within.is_some() == on_move_within.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn same_app_drag(
+    a: &Option<Box<crate::app_drag::AppDragSourceSpec>>,
+    b: &Option<Box<crate::app_drag::AppDragSourceSpec>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let crate::app_drag::AppDragSourceSpec { payload, preview, preview_el, on_start, on_end } = &**y;
+            x.payload.is_some() == payload.is_some()
+                && x.preview == *preview
+                && x.preview_el.is_some() == preview_el.is_some()
+                && x.on_start.is_some() == on_start.is_some()
+                && x.on_end.is_some() == on_end.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn same_app_drop(
+    a: &Option<Box<crate::app_drag::AppDropSpec>>,
+    b: &Option<Box<crate::app_drag::AppDropSpec>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let crate::app_drag::AppDropSpec { required_type, accepts, on_hover, on_drop } = &**y;
+            x.required_type == *required_type
+                && x.accepts.is_some() == accepts.is_some()
+                && x.on_hover.is_some() == on_hover.is_some()
+                && x.on_drop.is_some() == on_drop.is_some()
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Cold<crate::el::Handlers>) -> bool {
+    if crate::cold::Cold::ptr_eq(a, b) {
+        return true;
+    }
+    let crate::el::Handlers {
+        on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
+        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
+        on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_pressing_change, on_focus_change,
+        on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
+        gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
+        edge_drags, long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
+        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_layout, on_layout_exact, on_screen_layout,
+        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
+        selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
+        #[cfg(debug_assertions)]
+        sites: _,
+    } = &**b;
+    // Paint inspects which handlers exist and the non-closure settings beside them, never calling
+    // handler closures, so closures match by presence.
+    a.on_a11y_action.is_some() == on_a11y_action.is_some()
+        && match (&a.custom_a11y_actions, custom_a11y_actions) {
+            (None, None) => true,
+            (Some(xa), Some(xb)) => xa.len() == xb.len()
+                && xa.iter().zip(xb.iter()).all(|(x, y)| x.id == y.id && x.label == y.label),
+            _ => false,
+        }
+        && a.on_paste.as_ref().map(|p| p.rich) == on_paste.as_ref().map(|p| p.rich)
+        && a.on_window_focus.is_some() == on_window_focus.is_some()
+        && a.on_spellcheck.as_ref().map(|(on, _)| *on) == on_spellcheck.as_ref().map(|(on, _)| *on)
+        && a.on_spellcheck_languages.is_some() == on_spellcheck_languages.is_some()
+        && same_modal(&a.modal, modal)
+        && a.on_escape.is_some() == on_escape.is_some()
+        && a.key_layer.is_some() == key_layer.is_some()
+        && a.key_layer_up.is_some() == key_layer_up.is_some()
+        && a.menu_bar_key.is_some() == menu_bar_key.is_some()
+        && a.on_press.is_some() == on_press.is_some()
+        && a.on_double_press.is_some() == on_double_press.is_some()
+        && a.on_secondary_press.is_some() == on_secondary_press.is_some()
+        && a.on_middle_press.is_some() == on_middle_press.is_some()
+        && a.on_any_press.is_some() == on_any_press.is_some()
+        && a.on_hover.is_some() == on_hover.is_some()
+        && a.on_hover_change.is_some() == on_hover_change.is_some()
+        && a.on_pressing_change.is_some() == on_pressing_change.is_some()
+        && a.on_focus_change.is_some() == on_focus_change.is_some()
+        && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
+        && a.hover_delay == *hover_delay
+        && a.hover_tracks_bounds == *hover_tracks_bounds
+        && a.wheel_passes_below == *wheel_passes_below
+        && a.on_pointer_move.is_some() == on_pointer_move.is_some()
+        && a.pointer_lock.is_some() == pointer_lock.is_some()
+        && same_gestures(&a.gestures, gestures)
+        && a.on_drag.is_some() == on_drag.is_some()
+        && a.drag_out.is_some() == drag_out.is_some()
+        && opt_f32_bits(a.drag_threshold, *drag_threshold)
+        && opt_f32_bits(a.click_slop, *click_slop)
+        && a.touch_at_once == *touch_at_once
+        && a.touch_drag_axis == *touch_drag_axis
+        && a.claims_drag_axis == *claims_drag_axis
+        && match (&a.edge_drags, edge_drags) {
+            (None, None) => true,
+            (Some(ea), Some(eb)) => ea.0.iter().zip(eb.0.iter()).all(|(x, y)| {
+                opt_f32_bits(x.as_ref().map(|(w, _)| *w), y.as_ref().map(|(w, _)| *w))
+            }),
+            _ => false,
+        }
+        && match (&a.long_press, long_press) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => la.same_shape(lb),
+            _ => false,
+        }
+        && match (&a.keymap, keymap) {
+            (None, None) => true,
+            (Some(ka), Some(kb)) => ka.same_shape(kb),
+            _ => false,
+        }
+        && a.press_on_down == *press_on_down
+        && a.control_click_presses == *control_click_presses
+        && a.on_drag_start.is_some() == on_drag_start.is_some()
+        && a.on_drag_end.is_some() == on_drag_end.is_some()
+        && same_drop(&a.drop, drop)
+        && same_app_drag(&a.app_drag, app_drag)
+        && same_app_drop(&a.app_drop, app_drop)
+        && a.on_at_bottom.is_some() == on_at_bottom.is_some()
+        && a.on_scroll_snap.is_some() == on_scroll_snap.is_some()
+        && a.on_growth_settled.is_some() == on_growth_settled.is_some()
+        && a.on_anim_complete.is_some() == on_anim_complete.is_some()
+        && match (&a.on_far_from_bottom, on_far_from_bottom) {
+            (None, None) => true,
+            (Some((da, ba, _)), Some((db, bb, _))) => da.to_bits() == db.to_bits() && ba == bb,
+            _ => false,
+        }
+        && a.on_visible_rows.is_some() == on_visible_rows.is_some()
+        && a.on_layout.is_some() == on_layout.is_some()
+        && a.on_layout_exact == *on_layout_exact
+        && a.on_screen_layout.is_some() == on_screen_layout.is_some()
+        && a.on_drawn_layout.is_some() == on_drawn_layout.is_some()
+        && a.on_visible.is_some() == on_visible.is_some()
+        && match (&a.on_intersection, on_intersection) {
+            (None, None) => true,
+            (Some(ia), Some(ib)) => ia.same_spec(ib),
+            _ => false,
+        }
+        && a.on_mount.is_some() == on_mount.is_some()
+        && match (&a.drawn_rect, drawn_rect) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && match (&a.reveal_caret, reveal_caret) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
+        && a.selection_copy.is_some() == selection_copy.is_some()
+        && a.selection_copy_html.is_some() == selection_copy_html.is_some()
+        && a.virtual_document_copy.as_ref().map(|v| v.revision)
+            == virtual_document_copy.as_ref().map(|v| v.revision)
+        && a.on_selection_change.is_some() == on_selection_change.is_some()
+        && a.cursor == *cursor
+        && a.no_disabled_cursor == *no_disabled_cursor
+        && opt_f32_bits(a.press_scale, *press_scale)
+        && a.press_offset == *press_offset
+        && a.local_only == *local_only
+}

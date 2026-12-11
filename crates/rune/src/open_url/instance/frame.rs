@@ -116,23 +116,26 @@ pub(super) fn encode_v3_raw(
     cwd: Option<&[u8]>,
     args: &[&[u8]],
 ) -> Vec<u8> {
-    let mut body = Vec::new();
+    // One buffer sized for every record (5 header bytes each): write the head with a zero body
+    // length, append the records in place, then patch the length, instead of a second body copy.
+    let payload = id.len() + token.map_or(0, str::len) + cwd.map_or(0, <[u8]>::len) + args.iter().map(|a| a.len()).sum::<usize>();
+    let mut message = Vec::with_capacity(HEAD_LEN + 5 * (3 + args.len()) + payload);
+    message.extend_from_slice(MAGIC_V3);
+    message.extend_from_slice(&[0; 4]);
     if !id.is_empty() {
-        push_record(&mut body, TAG_ID, id.as_bytes());
+        push_record(&mut message, TAG_ID, id.as_bytes());
     }
     if let Some(token) = token.filter(|t| !t.is_empty()) {
-        push_record(&mut body, TAG_TOKEN, token.as_bytes());
+        push_record(&mut message, TAG_TOKEN, token.as_bytes());
     }
     if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
-        push_record(&mut body, TAG_CWD, cwd);
+        push_record(&mut message, TAG_CWD, cwd);
     }
     for arg in args {
-        push_record(&mut body, TAG_ARG, arg);
+        push_record(&mut message, TAG_ARG, arg);
     }
-    let mut message = Vec::with_capacity(HEAD_LEN + body.len());
-    message.extend_from_slice(MAGIC_V3);
-    message.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    message.extend_from_slice(&body);
+    let body_len = (message.len() - HEAD_LEN) as u32;
+    message[MAGIC_LEN..HEAD_LEN].copy_from_slice(&body_len.to_le_bytes());
     message
 }
 

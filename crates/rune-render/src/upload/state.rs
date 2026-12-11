@@ -6,6 +6,34 @@ use rune_staging::Staging;
 
 use super::*;
 
+/// Wake phase for `Baseline::Hashes` on identical no-op UI redraws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HashesWake {
+    /// Freshly demoted or updated: one identical no-op UI wake redraw stays in `Hashes` (`0 B` shadow).
+    #[default]
+    Fresh,
+    /// One identical no-op UI redraw already passed: a second consecutive UI redraw restores
+    /// `Baseline::Shadow` so continuous frames (animations, image-atlas updates) regain partial `Damage`.
+    SeenNoop,
+}
+
+impl HashesWake {
+    /// Steps wake state for a UI frame and returns `true` when `Baseline::Shadow` should be restored.
+    #[inline]
+    pub fn on_ui_frame(&mut self, changed: bool) -> bool {
+        if changed {
+            return true;
+        }
+        match *self {
+            Self::Fresh => {
+                *self = Self::SeenNoop;
+                false
+            }
+            Self::SeenNoop => true,
+        }
+    }
+}
+
 /// Upload state: the staging, and what the instance and globals buffers hold.
 pub struct Uploads {
     /// Made on the first upload, which brings the queue.
@@ -28,6 +56,8 @@ pub struct Uploads {
     pub batched: bool,
     /// Whether the current instances hold a layer.
     pub has_layers: bool,
+    /// Smallest index of a `Kind::Layer` instance in the batched list, for incremental `batch_from`.
+    pub first_layer: Option<u32>,
     /// The viewport last written to globals (`width << 32 | height`, `u64::MAX` before any).
     pub viewport: AtomicU64,
     /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
@@ -68,6 +98,8 @@ pub struct Uploads {
     pub lists: Vec<Instance>,
     /// Reused span scratch when promoting 1:1 `Kind::Image` instances on GPU upload.
     pub promoted: Vec<Instance>,
+    /// Reused dirty wide-span scratch collected before filtering out compact gray-glyph runs.
+    pub dirty_spans: Vec<(std::ops::Range<usize>, image_fast::SpanImageScan)>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub occlusion: occlude::Occlusion,
     /// Opt-in emitted-draw and upload telemetry for the compact gray-glyph measurement gate.
@@ -79,9 +111,11 @@ pub struct Uploads {
     pub batch_runs: u64,
 }
 
+/// Rust-heap breakdown gauge tracking GPU upload baseline, staging scratch, and occlusion buffers.
+pub(crate) static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
+
 impl Default for Uploads {
     fn default() -> Uploads {
-        static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
         Uploads {
             staging: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -92,6 +126,7 @@ impl Default for Uploads {
             unsubmitted_flush: AtomicBool::new(false),
             batched: false,
             has_layers: false,
+            first_layer: None,
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
             lost: (0, 0),
@@ -111,6 +146,7 @@ impl Default for Uploads {
             atlas_rect: Vec::new(),
             lists: Vec::new(),
             promoted: Vec::new(),
+            dirty_spans: Vec::new(),
             occlusion: occlude::Occlusion::default(),
             glyph_pack: draw::GlyphPackRecorder::default(),
             gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
@@ -130,6 +166,7 @@ impl Uploads {
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.shadow_stamp = None;
         self.batched = false;
+        self.first_layer = None;
         self.occlusion.invalidate();
         if had {
             self.sync_gauge();
@@ -175,13 +212,16 @@ impl Uploads {
             .clone()
     }
 
-    /// Syncs `rune.render.uploads` for `baseline`, `lists`, and `promoted` retained capacities.
+    /// Syncs `rune.render.uploads` for `baseline`, `lists`, `promoted`, and `occlusion`
+    /// retained capacities.
     #[inline]
     pub fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             let scratch = (self.lists.capacity() + self.promoted.capacity())
-                * std::mem::size_of::<Instance>();
-            self.gauge.set(self.baseline.heap_bytes() + scratch);
+                * std::mem::size_of::<Instance>()
+                + self.dirty_spans.capacity()
+                    * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>();
+            self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
 
@@ -191,31 +231,35 @@ impl Uploads {
         self.atlas_rect = Vec::new();
         self.lists = Vec::new();
         self.promoted = Vec::new();
+        self.dirty_spans = Vec::new();
         self.occlusion.give_back();
         self.sync_gauge();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn shrink_hashes_and_scratch(&mut self) {
-        self.baseline.shrink_digests();
+    fn clear_transient_scratch(&mut self) {
         self.atlas_rect = Vec::new();
         if self.lists.is_empty() {
             self.lists = Vec::new();
         }
         self.promoted = Vec::new();
+        self.dirty_spans = Vec::new();
+        self.occlusion.trim_unused();
         self.sync_gauge();
     }
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_idle(&mut self) {
         self.shadow_stamp = None;
-        self.baseline.demote_to_hashes();
-        self.shrink_hashes_and_scratch();
+        if !self.baseline.demote_to_hashes() {
+            self.baseline.shrink_digests();
+        }
+        self.clear_transient_scratch();
     }
     /// Active soft-trim shadow maintenance (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
-    /// after `SHADOW_QUIET_AFTER` without a UI upload, shrinks oversized active shadow capacity
-    /// (2x hysteresis), releases transient promotion/rect scratch unconditionally, and syncs
-    /// `rune.render.uploads`. Returns `true` when the shadow was demoted.
+    /// after `SHADOW_QUIET_AFTER` without a UI upload, trims active shadow/digest slack down to
+    /// warm headroom (or frees empty capacity), releases transient promotion/rect scratch
+    /// unconditionally, and syncs `rune.render.uploads`. Returns `true` when demoted.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_unused_shadow(&mut self, now: rune_core::time::Instant) -> bool {
         let demoted = self.baseline.demote_if_quiet(now);
@@ -224,7 +268,7 @@ impl Uploads {
         } else {
             self.baseline.shrink_if_oversized();
         }
-        self.shrink_hashes_and_scratch();
+        self.clear_transient_scratch();
         demoted
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -343,3 +387,7 @@ impl Uploads {
             .unwrap_or_default()
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "shadow_trim_tests.rs"]
+mod shadow_trim_tests;

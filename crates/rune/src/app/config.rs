@@ -64,6 +64,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) respect_user_font_smoothing: bool,
     pub(crate) emoji_family: Option<String>,
     pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
     pub(crate) wheel_glide: bool,
@@ -87,11 +88,7 @@ impl<S: 'static> RuntimeConfig<S> {
     /// (uncapped display rate).
     #[inline]
     pub(crate) fn normalize_reveal_fps(fps: f32) -> f32 {
-        if fps.is_finite() && fps > 0.0 {
-            fps.max(1.0)
-        } else {
-            0.0
-        }
+        normalize_fps_cap(fps)
     }
 }
 
@@ -120,6 +117,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             respect_user_font_smoothing: self.respect_user_font_smoothing,
             emoji_family: self.emoji_family.clone(),
             script_fallbacks: self.script_fallbacks.clone(),
+            lazy_pua_fonts: self.lazy_pua_fonts.clone(),
             max_native_materials: self.max_native_materials,
             reveal_fps: self.reveal_fps,
             wheel_glide: self.wheel_glide,
@@ -162,6 +160,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             respect_user_font_smoothing: true,
             emoji_family: None,
             script_fallbacks: crate::text::ScriptFallbackMap::new(),
+            lazy_pua_fonts: Vec::new(),
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
             wheel_glide: true,
@@ -190,6 +189,7 @@ pub(crate) struct CoreConfig {
     pub(crate) respect_user_font_smoothing: bool,
     pub(crate) emoji_family: Option<String>,
     pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     pub(crate) max_native_materials: usize,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
@@ -229,6 +229,7 @@ impl<S: 'static> Runtime<S> {
             respect_user_font_smoothing,
             emoji_family,
             script_fallbacks,
+            lazy_pua_fonts,
             max_native_materials,
             reveal_fps,
             wheel_glide,
@@ -247,18 +248,15 @@ impl<S: 'static> Runtime<S> {
         self.hooks.map_pointer = map_pointer;
         self.hooks.on_focus = on_focus;
         self.hooks.on_key_capture = on_key_capture;
-        let has_on_key_up_capture = on_key_up_capture.is_some();
+        self.core_mut().set_has_on_key_up_capture(on_key_up_capture.is_some());
         self.hooks.on_key_up_capture = on_key_up_capture;
-        self.core_mut().set_has_on_key_up_capture(has_on_key_up_capture);
         self.hooks.on_mods = on_mods;
-        let has_on_file_drag = on_file_drag.is_some();
-        let has_on_frame_landed = on_frame_landed.is_some();
+        self.core_mut().set_has_on_file_drag(on_file_drag.is_some());
+        self.core_mut().host.has_on_frame_landed = on_frame_landed.is_some();
         self.hooks.on_visibility = on_visibility;
         self.hooks.on_file_drag = on_file_drag;
         self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
-        self.core_mut().set_has_on_file_drag(has_on_file_drag);
-        self.core_mut().host.has_on_frame_landed = has_on_frame_landed;
         self.hooks.on_field_menu = on_field_menu;
         self.hooks.on_popup_menu = on_popup_menu;
         self.hooks.turn_scope = turn_scope;
@@ -275,6 +273,7 @@ impl<S: 'static> Runtime<S> {
             respect_user_font_smoothing,
             emoji_family,
             script_fallbacks,
+            lazy_pua_fonts,
             max_native_materials,
             wheel_glide,
             wheel_curve,

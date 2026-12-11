@@ -15,6 +15,17 @@ macro_rules! inline_getters {
     };
 }
 
+/// Reads a cold field: `$none` without cold storage, else from the box model or full style.
+macro_rules! cold {
+    ($this:ident, $none:expr, $bm:ident => $boxed:expr, $s:ident => $full:expr) => {
+        match $this.extra.as_deref() {
+            None => $none,
+            Some(ColdStyle::BoxModel($bm)) => $boxed,
+            Some(ColdStyle::Full($s)) => $full,
+        }
+    };
+}
+
 #[inline(always)]
 fn auto_grid_line() -> Line<GridPlacement<<Style as CoreStyle>::CustomIdent>> {
     Line {
@@ -32,74 +43,59 @@ impl CoreStyle for CompactStyle {
             _ => BoxGenerationMode::Normal,
         };
         is_block -> bool = matches!(self.display(), Display::Block);
-        is_compressible_replaced -> bool = self.extra.as_ref().is_some_and(|s| s.item_is_replaced || s.item_is_compressible_replaced);
-        is_replaced -> bool = self.extra.as_ref().is_some_and(|s| s.item_is_replaced);
-        box_sizing -> BoxSizing = self.extra.as_ref().map_or(BoxSizing::BorderBox, |s| s.box_sizing);
-        direction -> Direction = self.extra.as_ref().map_or(Direction::Ltr, |s| s.direction);
+        is_compressible_replaced -> bool = self.full_style().is_some_and(|s| s.item_is_replaced || s.item_is_compressible_replaced);
+        is_replaced -> bool = self.full_style().is_some_and(|s| s.item_is_replaced);
+        box_sizing -> BoxSizing = self.full_style().map_or(BoxSizing::BorderBox, |s| s.box_sizing);
+        direction -> Direction = self.full_style().map_or(Direction::Ltr, |s| s.direction);
         overflow -> Point<Overflow> = Point { x: decode_overflow(self.box_flags >> 4), y: decode_overflow(self.box_flags >> 6) };
-        scrollbar_width -> f32 = self.extra.as_ref().map_or(0.0, |s| s.scrollbar_width);
+        scrollbar_width -> f32 = self.full_style().map_or(0.0, |s| s.scrollbar_width);
         position -> Position = decode_position(self.mode_flags, self.extra.as_deref());
-        inset -> Rect<LengthPercentageAuto> = self.extra.as_ref().map_or(Rect::auto(), |s| s.inset);
-        aspect_ratio -> Option<f32> = self.extra.as_ref().and_then(|s| s.aspect_ratio);
-        margin -> Rect<LengthPercentageAuto> = self.extra.as_ref().map_or(Rect::zero(), |s| s.margin);
-        border -> Rect<LengthPercentage> = self.extra.as_ref().map_or(Rect::zero(), |s| s.border);
-        contain -> Contain = self.extra.as_ref().map_or(Contain::NONE, |s| s.contain);
+        inset -> Rect<LengthPercentageAuto> = cold!(self, Rect::auto(), bm => bm.inset(), s => s.inset);
+        aspect_ratio -> Option<f32> = cold!(self, None, bm => bm.aspect_ratio, s => s.aspect_ratio);
+        margin -> Rect<LengthPercentageAuto> = cold!(self, Rect::zero(), bm => bm.margin(), s => s.margin);
+        border -> Rect<LengthPercentage> = cold!(self, Rect::zero(), bm => bm.border(), s => s.border);
+        contain -> Contain = cold!(self, Contain::NONE, bm => bm.contain, s => s.contain);
+        size -> Size<Dimension> = match self.full_style() {
+            Some(s) => s.size,
+            None => Size {
+                width: unpack_dim(self.size_vals[IDX_SIZE_W], self.len_tags),
+                height: unpack_dim(self.size_vals[IDX_SIZE_H], self.len_tags >> 2),
+            },
+        };
+        min_size -> Size<LengthPercentageAuto> = match self.full_style() {
+            Some(s) => s.min_size,
+            None => Size {
+                width: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MIN_W]), self.len_tags >> 4),
+                height: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MIN_H]), self.len_tags >> 6),
+            },
+        };
+        max_size -> Size<LengthPercentageAuto> = match self.full_style() {
+            Some(s) => s.max_size,
+            None => Size {
+                width: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MAX_W]), self.len_tags >> 8),
+                height: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MAX_H]), self.len_tags >> 10),
+            },
+        };
+        padding -> Rect<LengthPercentage> = match self.extra.as_deref() {
+            Some(ColdStyle::Full(s)) => s.padding,
+            Some(ColdStyle::BoxModel(bm)) if bm.has_padding() => bm.padding(),
+            _ => Rect {
+                left: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_L]), (self.len_tags & (1 << 12)) != 0),
+                right: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_R]), (self.len_tags & (1 << 13)) != 0),
+                top: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_T]), (self.len_tags & (1 << 14)) != 0),
+                bottom: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_B]), (self.len_tags & (1 << 15)) != 0),
+            },
+        };
     );
-
-    #[inline(always)]
-    fn size(&self) -> Size<Dimension> {
-        if let Some(s) = &self.extra {
-            return s.size;
-        }
-        Size {
-            width: unpack_dim(self.vals[IDX_SIZE_W], self.len_tags),
-            height: unpack_dim(self.vals[IDX_SIZE_H], self.len_tags >> 2),
-        }
-    }
-
-    #[inline(always)]
-    fn min_size(&self) -> Size<LengthPercentageAuto> {
-        if let Some(s) = &self.extra {
-            return s.min_size;
-        }
-        Size {
-            width: unpack_lpa(self.vals[IDX_MIN_W], self.len_tags >> 4),
-            height: unpack_lpa(self.vals[IDX_MIN_H], self.len_tags >> 6),
-        }
-    }
-
-    #[inline(always)]
-    fn max_size(&self) -> Size<LengthPercentageAuto> {
-        if let Some(s) = &self.extra {
-            return s.max_size;
-        }
-        Size {
-            width: unpack_lpa(self.vals[IDX_MAX_W], self.len_tags >> 8),
-            height: unpack_lpa(self.vals[IDX_MAX_H], self.len_tags >> 10),
-        }
-    }
-
-    #[inline(always)]
-    fn padding(&self) -> Rect<LengthPercentage> {
-        if let Some(s) = &self.extra {
-            return s.padding;
-        }
-        Rect {
-            left: unpack_lp(self.vals[IDX_PAD_L], (self.len_tags & (1 << 12)) != 0),
-            right: unpack_lp(self.vals[IDX_PAD_R], (self.len_tags & (1 << 13)) != 0),
-            top: unpack_lp(self.vals[IDX_PAD_T], (self.len_tags & (1 << 14)) != 0),
-            bottom: unpack_lp(self.vals[IDX_PAD_B], (self.len_tags & (1 << 15)) != 0),
-        }
-    }
 }
 
 impl OofItemStyle for CompactStyle {
     inline_getters!(self =>
         align_self -> Option<AlignSelf> = unpack_align_self(self.align_self_u8);
-        justify_self -> Option<AlignSelf> = self.extra.as_ref().and_then(|s| s.justify_self);
-        is_table -> bool = self.extra.as_ref().is_some_and(|s| s.item_is_table);
-        grid_row -> Line<GridPlacement<Self::CustomIdent>> = self.extra.as_ref().map_or_else(auto_grid_line, |s| s.grid_row.clone());
-        grid_column -> Line<GridPlacement<Self::CustomIdent>> = self.extra.as_ref().map_or_else(auto_grid_line, |s| s.grid_column.clone());
+        justify_self -> Option<AlignSelf> = cold!(self, None, bm => unpack_align_self(bm.justify_self_u8), s => s.justify_self);
+        is_table -> bool = self.full_style().is_some_and(|s| s.item_is_table);
+        grid_row -> Line<GridPlacement<Self::CustomIdent>> = cold!(self, auto_grid_line(), bm => bm.grid_row(), s => s.grid_row.clone());
+        grid_column -> Line<GridPlacement<Self::CustomIdent>> = cold!(self, auto_grid_line(), bm => bm.grid_column(), s => s.grid_column.clone());
     );
 }
 
@@ -114,33 +110,33 @@ impl FlexboxContainerStyle for CompactStyle {
 
     #[inline(always)]
     fn gap(&self) -> Size<LengthPercentage> {
-        if let Some(s) = &self.extra {
-            return s.gap;
-        }
-        Size {
-            width: unpack_lp(
-                (self.gap_w_bf16 as u32) << 16,
-                (self.mode_flags & MODE_GAP_W_PCT) != 0,
-            ),
-            height: unpack_lp(
-                (self.gap_h_bf16 as u32) << 16,
-                (self.mode_flags & MODE_GAP_H_PCT) != 0,
-            ),
+        match self.extra.as_deref() {
+            Some(ColdStyle::Full(s)) => s.gap,
+            Some(ColdStyle::BoxModel(bm)) => bm.gap(),
+            None => Size {
+                width: unpack_lp(
+                    unpack_f16_bits(self.gap_w_f16),
+                    (self.mode_flags & MODE_GAP_W_PCT) != 0,
+                ),
+                height: unpack_lp(
+                    unpack_f16_bits(self.gap_h_f16),
+                    (self.mode_flags & MODE_GAP_H_PCT) != 0,
+                ),
+            },
         }
     }
 }
 
 impl FlexboxItemStyle for CompactStyle {
     inline_getters!(self =>
-        flex_basis -> Dimension = if let Some(s) = &self.extra {
-            s.flex_basis
-        } else if (self.mode_flags & MODE_BASIS_ZERO) != 0 {
-            Dimension::ZERO
-        } else {
-            Dimension::AUTO
+        flex_basis -> Dimension = match self.extra.as_deref() {
+            Some(ColdStyle::Full(s)) => s.flex_basis,
+            Some(ColdStyle::BoxModel(bm)) => bm.flex_basis(),
+            None if (self.mode_flags & MODE_BASIS_ZERO) != 0 => Dimension::ZERO,
+            None => Dimension::AUTO,
         };
-        flex_grow -> f32 = if let Some(s) = &self.extra { s.flex_grow } else { unpack_bf16(self.flex_grow_bf16) };
-        flex_shrink -> f32 = if let Some(s) = &self.extra { s.flex_shrink } else { unpack_bf16(self.flex_shrink_bf16) };
+        flex_grow -> f32 = cold!(self, unpack_f16(self.flex_grow_f16), bm => bm.flex_grow, s => s.flex_grow);
+        flex_shrink -> f32 = cold!(self, unpack_f16(self.flex_shrink_f16), bm => bm.flex_shrink, s => s.flex_shrink);
         align_self -> Option<AlignSelf> = OofItemStyle::align_self(self);
     );
 }
@@ -150,21 +146,21 @@ impl GridContainerStyle for CompactStyle {
         Style => Repetition, TemplateTrackList, AutoTrackList, TemplateLineNames, GridTemplateAreas
     );
     inline_getters!(self =>
-        grid_template_rows -> Option<Self::TemplateTrackList<'_>> = self.extra.as_ref().and_then(|s| GridContainerStyle::grid_template_rows(&**s));
-        grid_template_columns -> Option<Self::TemplateTrackList<'_>> = self.extra.as_ref().and_then(|s| GridContainerStyle::grid_template_columns(&**s));
-        grid_auto_rows -> Self::AutoTrackList<'_> = self.extra.as_ref().map_or_else(|| [].iter().copied(), |s| GridContainerStyle::grid_auto_rows(&**s));
-        grid_auto_columns -> Self::AutoTrackList<'_> = self.extra.as_ref().map_or_else(|| [].iter().copied(), |s| GridContainerStyle::grid_auto_columns(&**s));
-        grid_auto_flow -> GridAutoFlow = self.extra.as_ref().map_or(GridAutoFlow::Row, |s| s.grid_auto_flow);
+        grid_template_rows -> Option<Self::TemplateTrackList<'_>> = self.full_style().and_then(GridContainerStyle::grid_template_rows);
+        grid_template_columns -> Option<Self::TemplateTrackList<'_>> = self.full_style().and_then(GridContainerStyle::grid_template_columns);
+        grid_auto_rows -> Self::AutoTrackList<'_> = self.full_style().map_or_else(|| [].iter().copied(), GridContainerStyle::grid_auto_rows);
+        grid_auto_columns -> Self::AutoTrackList<'_> = self.full_style().map_or_else(|| [].iter().copied(), GridContainerStyle::grid_auto_columns);
+        grid_auto_flow -> GridAutoFlow = cold!(self, GridAutoFlow::Row, bm => bm.grid_auto_flow, s => s.grid_auto_flow);
         gap -> Size<LengthPercentage> = FlexboxContainerStyle::gap(self);
         align_content -> AlignContent = FlexboxContainerStyle::align_content(self);
         justify_content -> JustifyContent = FlexboxContainerStyle::justify_content(self);
         align_items -> AlignItems = FlexboxContainerStyle::align_items(self);
-        justify_items -> AlignItems = self.extra.as_ref().map_or(AlignItems::NORMAL, |s| s.justify_items);
-        grid_template_areas -> Option<Self::GridTemplateAreas<'_>> = self.extra.as_ref().and_then(|s| GridContainerStyle::grid_template_areas(&**s));
-        grid_template_area_row_count -> u16 = self.extra.as_ref().map_or(0, |s| GridContainerStyle::grid_template_area_row_count(&**s));
-        grid_template_area_column_count -> u16 = self.extra.as_ref().map_or(0, |s| GridContainerStyle::grid_template_area_column_count(&**s));
-        grid_template_column_names -> Option<Self::TemplateLineNames<'_>> = self.extra.as_ref().and_then(|s| GridContainerStyle::grid_template_column_names(&**s));
-        grid_template_row_names -> Option<Self::TemplateLineNames<'_>> = self.extra.as_ref().and_then(|s| GridContainerStyle::grid_template_row_names(&**s));
+        justify_items -> AlignItems = cold!(self, AlignItems::NORMAL, bm => unpack_align_items(bm.justify_items_u8), s => s.justify_items);
+        grid_template_areas -> Option<Self::GridTemplateAreas<'_>> = self.full_style().and_then(GridContainerStyle::grid_template_areas);
+        grid_template_area_row_count -> u16 = self.full_style().map_or(0, GridContainerStyle::grid_template_area_row_count);
+        grid_template_area_column_count -> u16 = self.full_style().map_or(0, GridContainerStyle::grid_template_area_column_count);
+        grid_template_column_names -> Option<Self::TemplateLineNames<'_>> = self.full_style().and_then(GridContainerStyle::grid_template_column_names);
+        grid_template_row_names -> Option<Self::TemplateLineNames<'_>> = self.full_style().and_then(GridContainerStyle::grid_template_row_names);
     );
 }
 
@@ -179,7 +175,7 @@ impl GridItemStyle for CompactStyle {
 
 impl BlockContainerStyle for CompactStyle {
     inline_getters!(self =>
-        text_align -> TextAlign = self.extra.as_ref().map_or(TextAlign::Auto, |s| s.text_align);
+        text_align -> TextAlign = self.full_style().map_or(TextAlign::Auto, |s| s.text_align);
         align_content -> AlignContent = FlexboxContainerStyle::align_content(self);
         justify_items -> AlignItems = GridContainerStyle::justify_items(self);
     );

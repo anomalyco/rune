@@ -258,6 +258,15 @@ impl El {
         /// chains after the previously installed handler, reborrowing state and meeting
         /// `Tx::live_only` / `Tx::local_only` flags.
         [chain_handlers_tracked(hover_change, chain_bool_fn)] chain_on_hover_change_handler(handler: BoolHandler) => on_hover_change;
+        /// [`El::on_pressing_change`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
+        [handlers] on_pressing_change_handler(handler: BoolHandler) => on_pressing_change;
+        /// Like [`El::on_pressing_change_handler`], preserving any previously installed
+        /// pressing-change handler.
+        ///
+        /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
+        /// chains after the previously installed handler, reborrowing state and meeting
+        /// `Tx::live_only` / `Tx::local_only` flags.
+        [chain_handlers(chain_bool_fn)] chain_on_pressing_change_handler(handler: BoolHandler) => on_pressing_change;
         /// [`El::on_visible`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
         [handlers] on_visible_handler(handler: BoolHandler) => on_visible;
         /// [`El::on_window_focus`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.

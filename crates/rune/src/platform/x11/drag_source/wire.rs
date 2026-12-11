@@ -8,13 +8,12 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{
@@ -99,7 +98,7 @@ impl ActiveWorker {
 struct UiDragState {
     next_id: DragId,
     active: Option<ActiveWorker>,
-    pending_done: HashMap<DragId, Done>,
+    pending_done: FxHashMap<DragId, Done>,
     completed: Arc<Mutex<Vec<(DragId, DragOutcome)>>>,
 }
 
@@ -108,7 +107,7 @@ impl Default for UiDragState {
         Self {
             next_id: 1,
             active: None,
-            pending_done: HashMap::new(),
+            pending_done: FxHashMap::default(),
             completed: Arc::new(Mutex::new(Vec::new())),
         }
     }

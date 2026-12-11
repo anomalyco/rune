@@ -76,6 +76,23 @@ impl RuntimeCore {
         self.wake_for_motion(at);
     }
 
+    /// Arms or slides the dedicated scroll hover/nudge hold wake (`scroll_hold_wake`) without
+    /// disturbing unrelated caret-blink, ambient-loop, or animated-image wakes.
+    pub(in crate::runtime) fn wake_for_scroll_hold(&mut self, due: Option<f64>) {
+        let Some(due) = due else {
+            self.motion.set_scroll_hold_wake(None);
+            return;
+        };
+        self.paint.note_cycle_other_deadline();
+        if !self.frame.live.visible() || self.time_scale <= 0.0 {
+            self.motion.set_scroll_hold_wake(None);
+            return;
+        }
+        let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
+        let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
+        self.motion.set_scroll_hold_wake(Some((wake, at)));
+    }
+
     pub(in crate::runtime) fn catch_up_motion(&mut self, dt: f64) {
         let step = dt * self.time_scale as f64;
         self.t += step;
@@ -107,6 +124,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn step_motion(&mut self, app: &mut dyn AppDriver, dt: f64, instant_scroll: bool) -> bool {
+        self.land_carried_interaction();
         self.motion.loops_stepped();
         let manual = app.playground_mut().map_or(0.0, crate::runtime::driver::PlaygroundDriver::take_step);
         let step = if manual > 0.0 { manual } else { dt * self.time_scale as f64 };
@@ -126,7 +144,7 @@ impl RuntimeCore {
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());
         let mut animating = out_animating;
-        // Tracks that only wait for a delayed start (`El::enter_delay`, a delayed `Anim`)
+        // Tracks that only wait for a delayed start (`El::enter_delay`, `El::exit_delay`, a delayed `Anim`)
         // draw nothing new until it: sleep, and wake for it after the build.
         let mut waits = if animating { self.scene.store().waiting_until() } else { None };
         if waits.is_some() { animating = false; }
@@ -171,8 +189,9 @@ impl RuntimeCore {
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         let growth_anim = self.step_growth(step as f32);
-        let scroll_anim = self.step_scroll(step as f32);
+        let mut scroll_anim = self.step_scroll(step as f32);
         self.settle_stick_bottom_stops(app);
+        scroll_anim |= self.step_glide_reveal(app);
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
         animating |= source(scroll_anim || snap_anim, AnimSource::SCROLL);
@@ -281,7 +300,7 @@ impl RuntimeCore {
         let had_flights = !self.motion.flights().is_empty();
         let before_flights_len = self.instances.len();
         let flights_active = self.paint.draw_text_flights(
-            self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
+            self.motion.flights_mut(), &self.tree.nodes, &self.tree.tables, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
         if had_flights || flights_active || self.instances.len() != before_flights_len {
@@ -305,7 +324,17 @@ impl RuntimeCore {
         if let Some(at) = self.paint.icon_anim_wake() { self.wake_for_icon_anim(at); }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
-        if let Some(due) = hold_wake { self.wake_for_clock(due); }
+        let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
+            .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
+            .flatten();
+        let scroll_hold_wake = [hold_wake, phased_hold_wake]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp);
+        if scroll_hold_wake.is_some() {
+            self.wake_for_scroll_hold(scroll_hold_wake);
+        }
+        self.note_atlas_miss_recovery();
         self.images.end_frame();
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
@@ -313,6 +342,20 @@ impl RuntimeCore {
         self.motion.set_anim_sources(sources);
         self.record_idle_paint_stamp(animating, build_anim);
         animating
+    }
+
+    /// Schedules one immediate recovery wake when a non-snapshot frame drops glyphs or icons from
+    /// glyph atlas overflow (`Atlas::missed_this_frame`), without spinning if consecutive frames
+    /// still exceed `MAX_OVERFLOW_PAGES`.
+    pub(in crate::runtime) fn note_atlas_miss_recovery(&mut self) {
+        if self.paint.is_snapshot() {
+            return;
+        }
+        let missed_now = self.text.atlas.missed_this_frame();
+        if missed_now && !self.paint.fast.prev_frame_missed_glyphs {
+            self.schedule_wakes([std::time::Duration::ZERO]);
+        }
+        self.paint.fast.prev_frame_missed_glyphs = missed_now;
     }
 
     /// Whether a pending or scheduled poll wake is already due at the current clock.
@@ -341,6 +384,7 @@ impl RuntimeCore {
             let tracing = self.tracing();
             self.motion.capture_flights(
                 &self.tree.nodes,
+                &self.tree.tables,
                 &mut self.paint,
                 &mut self.text,
                 self.env.scale,

@@ -2,6 +2,15 @@
 
 use super::*;
 
+mod hooks;
+mod select;
+
+pub(super) use hooks::text_input_hooks;
+pub(super) use select::{
+    number_field_scrub, select_disabled, select_grouped, select_invalid, select_playground,
+    select_states, select_step_closed, select_with_field,
+};
+
 // TextInput, Textarea, Field
 //
 // Solid passes `defaultValue` to these inputs as an attribute the DOM ignores, so the web
@@ -24,15 +33,15 @@ pub(super) fn text_input_copy(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
 }
 
 pub(super) fn text_input_controlled(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let value = if s.edits[1].text.is_empty() && !s.is("typed") {
-        "Controlled value".to_owned()
+    let value: &str = if s.edits[1].text.is_empty() && !s.is("typed") {
+        "Controlled value"
     } else {
-        s.edits[1].text.clone()
+        &s.edits[1].text
     };
     col()
         .gap(12.0)
-        .child(TextInput::new(&edit(&value)).placeholder("Type here…").build(k))
-        .child(text(format!("Value: {value}")).font(TextStyle::new(12.0, 440.0).lh(24.0)).color(k.c.std_text))
+        .child(TextInput::new(&edit(value)).placeholder("Type here…").build(k))
+        .child(text(["Value: ", value].concat()).font(TextStyle::new(12.0, 440.0).lh(24.0)).color(k.c.std_text))
 }
 
 pub(super) fn text_input_appearances(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
@@ -414,273 +423,4 @@ pub(super) fn field_invalid(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
             .suffix("Suffix")
             .build(k),
     )
-}
-
-/// TextInput, TextArea and TextField forwarding `on_secondary_press`, `on_input_paste`,
-/// `description` and `on_submit` to their inner editors.
-pub(super) fn text_input_hooks(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    let intercept = !s.is("hooks-pass-paste");
-    let status = s
-        .pick
-        .get("hooks-status")
-        .map_or("Right-click any field, paste text or files, or press Return in TextField.", String::as_str);
-    let (target, target_idx): (&'static str, usize) = match s.pick.get("hooks-menu-field").map(String::as_str) {
-        Some("TextArea") => ("TextArea", 5),
-        Some("TextField") => ("TextField", 6),
-        _ => ("TextInput", 4),
-    };
-    let open_menu = |name: &'static str| {
-        move |s: &mut G, p: rune::PointerPress, _: &mut Tx| {
-            s.menu_at = Some(p);
-            s.pick.insert("hooks-menu-field".into(), name.into());
-            s.pick.insert("hooks-status".into(), format!("Context menu on {name} at ({:.0}, {:.0})", p.x, p.y));
-        }
-    };
-    let on_paste = |idx: usize, name: &'static str| {
-        move |s: &mut G, content: &rune::ClipboardContent, _: &mut Tx| {
-            let files = content.files().len();
-            if files > 0 {
-                s.edits[idx].insert(&format!("[{files} file(s)]"));
-                s.pick.insert("hooks-status".into(), format!("{name} intercepted {files} file(s)"));
-                return true;
-            }
-            if !s.is("hooks-pass-paste") {
-                let trimmed = content.text().trim();
-                s.edits[idx].insert(&format!("[pasted: {trimmed}]"));
-                s.pick.insert("hooks-status".into(), format!("{name} intercepted paste ({} chars)", trimmed.len()));
-                return true;
-            }
-            s.pick.insert("hooks-status".into(), format!("{name} passed paste through"));
-            false
-        }
-    };
-    let body = grid(16.0, 320.0)
-        .child(
-            Checkbox::new(intercept)
-                .label("Intercept paste in on_input_paste")
-                .on_toggle(flip("hooks-pass-paste"))
-                .build(k)
-                .key("hooks-intercept"),
-        )
-        .child(
-            Field::new()
-                .label("TextInput")
-                .control(
-                    TextInput::new(&s.edits[4])
-                        .label("TextInput")
-                        .description("Right-click for menu or paste to intercept")
-                        .placeholder("Right-click or paste…")
-                        .width(None)
-                        .on_edit(|s: &mut G| &mut s.edits[4])
-                        .on_secondary_press(open_menu("TextInput"))
-                        .on_input_paste(on_paste(4, "TextInput"))
-                        .build(k)
-                        .key("hooks-input"),
-                )
-                .build(k),
-        )
-        .child(
-            Field::new()
-                .label("TextArea")
-                .control(
-                    TextArea::new(&s.edits[5])
-                        .label("TextArea")
-                        .description("Multi-line editor with custom menu and paste hook")
-                        .placeholder("Right-click anywhere in box or paste…")
-                        .width(None)
-                        .on_edit(|s: &mut G| &mut s.edits[5])
-                        .on_secondary_press(open_menu("TextArea"))
-                        .on_input_paste(on_paste(5, "TextArea"))
-                        .build(k)
-                        .key("hooks-area"),
-                )
-                .build(k),
-        )
-        .child(
-            TextField::new("TextField", &s.edits[6])
-                .placeholder("Type and press Return…")
-                .description("Supports description, on_submit, paste and menu")
-                .on_edit(|s: &mut G| &mut s.edits[6])
-                .on_submit(|s: &mut G, _| {
-                    let v = s.edits[6].text.clone();
-                    s.pick.insert("hooks-status".into(), format!("TextField submitted: {v:?}"));
-                })
-                .on_secondary_press(open_menu("TextField"))
-                .on_input_paste(on_paste(6, "TextField"))
-                .build(k)
-                .key("hooks-field"),
-        )
-        .child(text(status).key("hooks-status").font(k.ty.small).color(k.c.text_muted).wrap());
-
-    context_menu("text-hooks-menu", body, s.menu_at)
-        .on_close(|s: &mut G| s.menu_at = None)
-        .item(MenuItem::new(format!("Insert sample in {target}")).on_select(move |s: &mut G| {
-            s.edits[target_idx].insert("sample");
-            s.menu_at = None;
-            s.pick.insert("hooks-status".into(), format!("Inserted sample in {target}"));
-        }))
-        .item(MenuItem::new(format!("Clear {target}")).on_select(move |s: &mut G| {
-            s.edits[target_idx].text.clear();
-            s.edits[target_idx].set_caret(0);
-            s.menu_at = None;
-            s.pick.insert("hooks-status".into(), format!("Cleared {target}"));
-        }))
-        .build(k, layer)
-}
-
-// Select
-
-const FRUITS: [&str; 5] = ["Apple", "Banana", "Cherry", "Date", "Elderberry"];
-
-fn fruit_select(s: &G, key: &'static str) -> Select {
-    let current = s.pick.get(key).cloned();
-    Select::new(key, &FRUITS)
-        .label("Fruit")
-        .placeholder("Pick a fruit")
-        .current(current.as_deref())
-        .open(is_open(s, key))
-        .on_toggle(toggle(key))
-        .on_close(close)
-        .on_choose(move |s: &mut G, v: &str, _: &mut Tx| {
-            s.pick.insert(key.to_owned(), v.to_owned());
-            s.open = None;
-        })
-}
-
-pub(super) fn select_playground(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    row().child(fruit_select(s, "select-playground").build(k, layer))
-}
-
-pub(super) fn select_grouped(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    let cities =
-        [("North", "Boston"), ("South", "Miami"), ("South", "Atlanta"), ("West", "Seattle"), ("West", "Denver")];
-    let current = s.pick.get("select-grouped").cloned();
-    row().child(
-        Select::grouped("select-grouped", &cities)
-            .label("City")
-            .placeholder("Pick a fruit")
-            .current(current.as_deref())
-            .open(is_open(s, "select-grouped"))
-            .on_toggle(toggle("select-grouped"))
-            .on_close(close)
-            .on_choose(|s: &mut G, v: &str, _: &mut Tx| {
-                s.pick.insert("select-grouped".into(), v.to_owned());
-                s.open = None;
-            })
-            .build(k, layer),
-    )
-}
-
-pub(super) fn select_invalid(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    row().child(fruit_select(s, "select-invalid").invalid(true).build(k, layer))
-}
-
-pub(super) fn select_disabled(_: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    row().child(Select::new("select-disabled", &FRUITS).current(Some("Cherry")).disabled(true).build(k, layer))
-}
-
-/// Both triggers in every state, forced, and an open field with its listbox: the inline trigger's
-/// rest, hover, open and disabled; the 280 x 28 field's rest, hover, keyboard focus, open,
-/// invalid and disabled.
-pub(super) fn select_states(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    let pick = |key: &'static str, st: State| Select::new(key, &FRUITS).label("Fruit").placeholder("Pick a fruit").current(Some("Banana")).state(st);
-    let line = |name: &str, e: El| row().gap(16.0).center_y().child(text(name.to_owned()).font(k.ty.small).color(k.c.text_faint).w(72.0)).child(e);
-    let field = |key: &'static str, st: State| pick(key, st).appearance(SelectAppearance::Field);
-    col().gap(10.0)
-        .child(line("Inline", pick("i1", State::Rest).trigger(k)))
-        .child(line("Hover", pick("i2", State::Hover).trigger(k)))
-        .child(line("Open", pick("i3", State::Rest).open(true).trigger(k)))
-        .child(line("Disabled", pick("i4", State::Rest).disabled(true).trigger(k)))
-        .child(line("Field", field("f1", State::Rest).trigger(k)))
-        .child(line("Hover", field("f2", State::Hover).trigger(k)))
-        .child(line("Focus", field("f3", State::Focus).trigger(k)))
-        .child(line("Invalid", field("f4", State::Rest).invalid(true).trigger(k)))
-        .child(line("Disabled", field("f5", State::Rest).disabled(true).trigger(k)))
-        .child(line("Open", fruit_select(s, "select-states").appearance(SelectAppearance::Field).build(k, layer)))
-}
-
-pub(super) fn select_with_field(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    grid(0.0, 280.0).child(
-        Field::new()
-            .label("Fruit")
-            .info()
-            .prefix("Optional helper")
-            .control(
-                fruit_select(s, "select-with-field")
-                    .appearance(SelectAppearance::Field)
-                    .fill()
-                    .menu_width(280.0)
-                    .build(k, layer),
-            )
-            .suffix("After selection")
-            .build(k),
-    )
-}
-
-/// A closed `Select` opted into `step_closed(true)`: Up and Down step through options without
-/// opening the popup, while Alt+Down, Space and clicking still open it.
-pub(super) fn select_step_closed(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    const THEMES: [&str; 3] = ["System", "Light", "Dark"];
-    let current = s.picked("step-closed", "Light");
-    let select = Select::new("step-closed", &THEMES)
-        .label("Theme")
-        .placeholder("Choose theme")
-        .appearance(SelectAppearance::Field)
-        .width(200.0)
-        .current(Some(current))
-        .open(is_open(s, "step-closed"))
-        .step_closed(true)
-        .on_toggle(toggle("step-closed"))
-        .on_close(close)
-        .on_choose(|s: &mut G, v: &str, _: &mut Tx| {
-            s.pick.insert("step-closed".into(), v.to_owned());
-            s.open = None;
-        })
-        .build(k, layer);
-    col()
-        .gap(10.0)
-        .items_start()
-        .child(select)
-        .child(
-            text(format!("Selected: {current} — Up/Down steps while closed; Alt+Down or Space opens."))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        )
-}
-
-/// Scrubbable X / Y / Z `NumberField` row: drag any axis prefix sideways (Shift = 10×, Alt = 0.1×,
-/// Escape cancels) or click without moving to type.
-pub(super) fn number_field_scrub(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let status = s.pick.get("nf-scrub-status").map_or(
-        "Drag X, Y, or Z sideways (Shift 10×, Alt 0.1×, Escape cancels); click to focus and type.",
-        String::as_str,
-    );
-    let axis = |idx: usize, name: &'static str, key: &'static str| {
-        NumberField::new(&s.scrub_xyz[idx])
-            .label(name)
-            .prefix(name)
-            .range(-100.0..=100.0)
-            .step(0.1)
-            .decimals(2)
-            .width(Some(112.0))
-            .scrub(true)
-            .on_edit(move |s: &mut G| &mut s.scrub_xyz[idx])
-            .on_scrub(move |s: &mut G, v, phase, _| {
-                s.pick.insert("nf-scrub-status".into(), format!("{name}: {v:.2} ({phase:?})"));
-            })
-            .build(k)
-            .key(key)
-    };
-    col()
-        .gap(10.0)
-        .items_start()
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(axis(0, "X", "scrub-x"))
-                .child(axis(1, "Y", "scrub-y"))
-                .child(axis(2, "Z", "scrub-z")),
-        )
-        .child(text(status).key("nf-scrub-status").font(k.ty.small).color(k.c.text_muted).wrap())
 }

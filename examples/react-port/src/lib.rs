@@ -128,17 +128,19 @@ impl State {
         let LoadState::Ready(items) = &self.load else {
             return Vec::new();
         };
-        let needle = self.filter.text.trim().to_ascii_lowercase();
+        let needle = self.filter.text.trim();
         if needle.is_empty() {
             return items.iter().collect();
         }
+        let has = |haystack: &str| {
+            haystack
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        };
         items
             .iter()
-            .filter(|item| {
-                item.title.to_ascii_lowercase().contains(&needle)
-                    || item.sender.to_ascii_lowercase().contains(&needle)
-                    || item.body.to_ascii_lowercase().contains(&needle)
-            })
+            .filter(|item| has(&item.title) || has(&item.sender) || has(&item.body))
             .collect()
     }
 
@@ -173,18 +175,18 @@ impl State {
         let Some(current_id) = self.selected_item().map(|item| item.id) else {
             return;
         };
-        let visible_ids: Vec<u64> = self.visible_items().iter().map(|item| item.id).collect();
+        let mut visible_ids: Vec<u64> = self.visible_items().iter().map(|item| item.id).collect();
         let pos = visible_ids.iter().position(|&id| id == current_id).unwrap_or(0);
-        let next_visible: Vec<u64> = visible_ids.into_iter().filter(|&id| id != current_id).collect();
-        let next_id = next_visible
+        visible_ids.retain(|&id| id != current_id);
+        let next_id = visible_ids
             .get(pos)
             .copied()
-            .or_else(|| pos.checked_sub(1).and_then(|prev| next_visible.get(prev).copied()));
+            .or_else(|| pos.checked_sub(1).and_then(|prev| visible_ids.get(prev).copied()));
 
         let mut deleted_title = String::new();
         if let LoadState::Ready(items) = &mut self.load {
             if let Some(item) = items.iter().find(|item| item.id == current_id) {
-                deleted_title = item.title.clone();
+                deleted_title.clone_from(&item.title);
             }
             items.retain(|item| item.id != current_id);
         }

@@ -19,7 +19,7 @@ use super::virtual_window::VirtualWindowCertificate;
 pub const MAX_OVERLAY_OCCLUDERS: usize = 512;
 
 /// Content-addressed revision key pairing a committed [`RetainedLayerId`] with its captured
-/// `Arc<[Instance]>` slice and painter z-order slot.
+/// `Arc<Vec<Instance>>` buffer and painter z-order slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LayerContentKey(pub u64);
 
@@ -69,6 +69,19 @@ pub struct RetainedLayerSpec {
     pub prefer_threaded: bool,
 }
 
+/// Generates by-value builder setters that assign the listed fields in order and return `self`.
+macro_rules! setters {
+    ($($(#[$doc:meta])* [$($qual:tt)*] $name:ident($($arg:ident: $ty:ty),+) => {
+        $($field:ident = $value:expr),+
+    })+) => {$(
+        $(#[$doc])*
+        pub $($qual)* fn $name(mut self, $($arg: $ty),+) -> Self {
+            $(self.$field = $value;)+
+            self
+        }
+    )+};
+}
+
 impl RetainedLayerSpec {
     /// Creates an eligible, opaque, non-scrolling retained layer at zero translation using the
     /// synchronous inline executor by default.
@@ -89,56 +102,37 @@ impl RetainedLayerSpec {
         }
     }
 
-    /// Sets an instant target translation in logical points.
-    pub fn with_translation(mut self, translation: Vec2) -> Self {
-        self.translation = sanitize_vec2(translation);
-        self.translation_spring = None;
-        self
-    }
-
-    /// Sets a spring-driven target translation in logical points.
-    pub fn with_translation_spring(mut self, translation: Vec2, spring: Spring) -> Self {
-        self.translation = sanitize_vec2(translation);
-        self.translation_spring = Some(spring);
-        self
-    }
-
-    /// Sets an instant isolated group opacity in `[0.0, 1.0]`.
-    pub fn with_opacity(mut self, opacity: f32) -> Self {
-        self.opacity = sanitize_opacity(opacity);
-        self.opacity_spring = None;
-        self
-    }
-
-    /// Sets a spring-driven isolated group opacity in `[0.0, 1.0]`.
-    pub fn with_opacity_spring(mut self, opacity: f32, spring: Spring) -> Self {
-        self.opacity = sanitize_opacity(opacity);
-        self.opacity_spring = Some(spring);
-        self
-    }
-
-    /// Forces isolated offscreen group compositing even when `opacity == 1.0`.
-    pub const fn with_force_isolated(mut self, isolated: bool) -> Self {
-        self.force_isolated = isolated;
-        self
-    }
-
-    /// Enables presenter-owned scroll momentum clamped strictly to `scroll.populated`.
-    pub const fn with_scroll(mut self, scroll: ScrollConfig) -> Self {
-        self.scroll = Some(scroll);
-        self
-    }
-
-    /// Dispatches a one-shot scroll velocity impulse whenever `seq` advances.
-    pub fn with_scroll_impulse(mut self, seq: u64, velocity: Vec2) -> Self {
-        self.scroll_impulse = Some((seq, sanitize_vec2(velocity)));
-        self
-    }
-
-    /// Attaches explicit Phase 1 eligibility flags (merged with automatic paint-time detection).
-    pub const fn with_traits(mut self, traits: LayerTraits) -> Self {
-        self.traits = traits;
-        self
+    setters! {
+        /// Sets an instant target translation in logical points.
+        [] with_translation(translation: Vec2) => {
+            translation = sanitize_vec2(translation), translation_spring = None
+        }
+        /// Sets a spring-driven target translation in logical points.
+        [] with_translation_spring(translation: Vec2, spring: Spring) => {
+            translation = sanitize_vec2(translation), translation_spring = Some(spring)
+        }
+        /// Sets an instant isolated group opacity in `[0.0, 1.0]`.
+        [] with_opacity(opacity: f32) => { opacity = sanitize_opacity(opacity), opacity_spring = None }
+        /// Sets a spring-driven isolated group opacity in `[0.0, 1.0]`.
+        [] with_opacity_spring(opacity: f32, spring: Spring) => {
+            opacity = sanitize_opacity(opacity), opacity_spring = Some(spring)
+        }
+        /// Forces isolated offscreen group compositing even when `opacity == 1.0`.
+        [const] with_force_isolated(isolated: bool) => { force_isolated = isolated }
+        /// Enables presenter-owned scroll momentum clamped strictly to `scroll.populated`.
+        [const] with_scroll(scroll: ScrollConfig) => { scroll = Some(scroll) }
+        /// Dispatches a one-shot scroll velocity impulse whenever `seq` advances.
+        [] with_scroll_impulse(seq: u64, velocity: Vec2) => {
+            scroll_impulse = Some((seq, sanitize_vec2(velocity)))
+        }
+        /// Attaches explicit Phase 1 eligibility flags (merged with automatic paint-time detection).
+        [const] with_traits(traits: LayerTraits) => { traits = traits }
+        /// Pins a slice of GPU/atlas resource lifetime tokens for this retained layer.
+        [] with_resource_fences(fences: Vec<ResourceFence>) => { resource_fences = fences }
+        /// Freezes translation and scroll sampling in place while pinned.
+        [const] with_pinned_for_composition(pinned: bool) => { pinned_for_composition = pinned }
+        /// Opts into the native dedicated-thread `ThreadedPresenter` executor when available.
+        [const] with_threaded(threaded: bool) => { prefer_threaded = threaded }
     }
 
     /// Pins a GPU/atlas resource lifetime token for this retained layer.
@@ -147,63 +141,27 @@ impl RetainedLayerSpec {
         self
     }
 
-    /// Pins a slice of GPU/atlas resource lifetime tokens for this retained layer.
-    pub fn with_resource_fences(mut self, fences: Vec<ResourceFence>) -> Self {
-        self.resource_fences = fences;
-        self
-    }
-
-    /// Freezes translation and scroll sampling in place while pinned.
-    pub const fn with_pinned_for_composition(mut self, pinned: bool) -> Self {
-        self.pinned_for_composition = pinned;
-        self
-    }
-
-    /// Opts into the native dedicated-thread `ThreadedPresenter` executor when available.
-    pub const fn with_threaded(mut self, threaded: bool) -> Self {
-        self.prefer_threaded = threaded;
-        self
-    }
-
     /// Bit-exact comparison used by `same_el_cold` and `same_node_cold` so `-0.0` / `NaN` cannot
     /// cause spurious memo misses or missed updates.
     pub fn same_bits(&self, other: &Self) -> bool {
-        let same_vec =
-            |a: Vec2, b: Vec2| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits();
-        let same_spring = |a: Option<Spring>, b: Option<Spring>| match (a, b) {
-            (Some(x), Some(y)) => {
-                x.duration.to_bits() == y.duration.to_bits()
-                    && x.bounce.to_bits() == y.bounce.to_bits()
-            }
-            (None, None) => true,
-            _ => false,
+        let vec = |v: Vec2| [v.x, v.y].map(f32::to_bits);
+        let spring = |s: Option<Spring>| s.map(|s| [s.duration, s.bounce].map(f32::to_bits));
+        let scroll = |s: Option<ScrollConfig>| {
+            s.map(|s| {
+                let (p, o) = (s.populated, s.initial_offset);
+                let bits = [p.min_x, p.max_x, p.min_y, p.max_y, o.x, o.y, s.decay.rate];
+                (bits.map(f32::to_bits), s.reset_on_snapshot)
+            })
         };
-        let same_scroll = |a: Option<ScrollConfig>, b: Option<ScrollConfig>| match (a, b) {
-            (Some(x), Some(y)) => {
-                x.populated.min_x.to_bits() == y.populated.min_x.to_bits()
-                    && x.populated.max_x.to_bits() == y.populated.max_x.to_bits()
-                    && x.populated.min_y.to_bits() == y.populated.min_y.to_bits()
-                    && x.populated.max_y.to_bits() == y.populated.max_y.to_bits()
-                    && same_vec(x.initial_offset, y.initial_offset)
-                    && x.decay.rate.to_bits() == y.decay.rate.to_bits()
-                    && x.reset_on_snapshot == y.reset_on_snapshot
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        let same_impulse = |a: Option<(u64, Vec2)>, b: Option<(u64, Vec2)>| match (a, b) {
-            (Some((sa, va)), Some((sb, vb))) => sa == sb && same_vec(va, vb),
-            (None, None) => true,
-            _ => false,
-        };
+        let impulse = |i: Option<(u64, Vec2)>| i.map(|(seq, v)| (seq, vec(v)));
         self.id == other.id
-            && same_vec(self.translation, other.translation)
-            && same_spring(self.translation_spring, other.translation_spring)
+            && vec(self.translation) == vec(other.translation)
+            && spring(self.translation_spring) == spring(other.translation_spring)
             && self.opacity.to_bits() == other.opacity.to_bits()
-            && same_spring(self.opacity_spring, other.opacity_spring)
+            && spring(self.opacity_spring) == spring(other.opacity_spring)
             && self.force_isolated == other.force_isolated
-            && same_scroll(self.scroll, other.scroll)
-            && same_impulse(self.scroll_impulse, other.scroll_impulse)
+            && scroll(self.scroll) == scroll(other.scroll)
+            && impulse(self.scroll_impulse) == impulse(other.scroll_impulse)
             && self.traits == other.traits
             && self.resource_fences == other.resource_fences
             && self.pinned_for_composition == other.pinned_for_composition
@@ -237,9 +195,9 @@ pub struct RetainedLayerContent {
     pub dpi_scale: f32,
     /// Retained device-pixel GPU instances (`rune_paint::Instance`) with outer ancestor clip edges
     /// normalized to `NO_CLIP` so composition intersects with the live rectangular clip cleanly.
-    pub instances: Arc<[Instance]>,
+    pub instances: Arc<Vec<Instance>>,
     /// Optional mark words aligned 1:1 with `instances` when `RuntimeCore::track_marks` is active.
-    pub marks: Option<Arc<[u32]>>,
+    pub marks: Option<Arc<Vec<u32>>>,
     /// Insertion index into the base (non-retained) instance stream matching painter z-order.
     pub z_slot: usize,
     /// Number of `SurfaceDraw` entries emitted strictly before this retained layer opened so
@@ -251,6 +209,8 @@ pub struct RetainedLayerContent {
     pub wheel_slot: usize,
     /// Insertion index into the base (non-retained) `HitState::help_hits` list.
     pub help_slot: usize,
+    /// Insertion index into the base (non-retained) `HitState::drop_hits` list.
+    pub drop_slot: usize,
     /// Index into base `HitState::overlay_hits` where this layer's `.hit()` rects belong.
     pub overlay_slot: usize,
     /// Screen-space occluder rectangles (logical points, topmost-first) belonging to higher-z
@@ -290,24 +250,21 @@ impl RetainedLayerContent {
         self.occluders_overflowed || self.overlay_occluders.iter().any(|r| r.contains(point))
     }
 
-    /// Approximate heap bytes owned by this retained layer entry (including its `Arc<[Instance]>`).
+    /// Approximate heap bytes owned by this retained layer entry (including its `Arc<Vec<Instance>>`).
     pub fn approx_heap_bytes(&self) -> usize {
-        self.instances.len() * core::mem::size_of::<Instance>()
-            + self
-                .marks
-                .as_ref()
-                .map_or(0, |m| m.len() * core::mem::size_of::<u32>())
-            + self.overlay_occluders.capacity() * core::mem::size_of::<PresentRect>()
-            + self.targets.capacity() * core::mem::size_of::<RetainedTargetBinding>()
-            + self.wheel_targets.capacity() * core::mem::size_of::<(NodeId, PresentRect)>()
+        self.instances.capacity() * size_of::<Instance>()
+            + self.marks.as_deref().map_or(0, Vec::capacity) * size_of::<u32>()
+            + self.overlay_occluders.capacity() * size_of::<PresentRect>()
+            + self.targets.capacity() * size_of::<RetainedTargetBinding>()
+            + self.wheel_targets.capacity() * size_of::<(NodeId, PresentRect)>()
             + self.help_targets.capacity()
-                * core::mem::size_of::<(NodeId, PresentRect, usize, Option<usize>)>()
-            + self.overlay_local_rects.capacity() * core::mem::size_of::<PresentRect>()
+                * size_of::<(NodeId, PresentRect, usize, Option<usize>)>()
+            + self.overlay_local_rects.capacity() * size_of::<PresentRect>()
     }
 }
 
 /// Computes a fast deterministic hash for normalized retained instances and capture geometry so
-/// unchanged commits reuse the existing `Arc<[Instance]>` without cloning or reallocating.
+/// unchanged commits reuse the existing `Arc<Vec<Instance>>` without cloning or reallocating.
 pub fn hash_retained_content(
     dpi_scale: f32,
     base_bounds: PresentRect,
@@ -317,18 +274,8 @@ pub fn hash_retained_content(
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
     sanitize_scale(dpi_scale).to_bits().hash(&mut h);
-    for v in [
-        base_bounds.x,
-        base_bounds.y,
-        base_bounds.w,
-        base_bounds.h,
-        base_clip.x,
-        base_clip.y,
-        base_clip.w,
-        base_clip.h,
-        base_scroll_offset.x,
-        base_scroll_offset.y,
-    ] {
+    let (b, c, o) = (base_bounds, base_clip, base_scroll_offset);
+    for v in [b.x, b.y, b.w, b.h, c.x, c.y, c.w, c.h, o.x, o.y] {
         v.to_bits().hash(&mut h);
     }
     instances.len().hash(&mut h);
@@ -340,11 +287,11 @@ pub fn hash_retained_content(
 /// against LRU eviction while the retained layer stays live.
 pub fn glyph_pages_mask(instances: &[Instance]) -> u32 {
     let mut mask = 0u32;
-    for inst in instances {
-        if inst.params[1] == rune_paint::KIND_GLYPH {
-            let page = (inst.params[2].max(0.0) as u32).min(31);
-            mask |= 1u32 << page;
-        }
+    for inst in instances
+        .iter()
+        .filter(|i| i.params[1] == rune_paint::KIND_GLYPH)
+    {
+        mask |= 1u32 << (inst.params[2].max(0.0) as u32).min(31);
     }
     mask
 }

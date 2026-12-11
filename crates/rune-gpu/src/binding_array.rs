@@ -11,6 +11,13 @@ use std::num::NonZeroU32;
 
 use crate::features::MetalCapabilities;
 
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Minimum MSL `(major, minor)` version required to offer `TEXTURE_BINDING_ARRAY`, non-uniform
 /// indexing, `PARTIALLY_BOUND_BINDING_ARRAY`, and `STORAGE_RESOURCE_BINDING_ARRAY` (Metal 3
 /// `gpuResourceID` argument-buffer ABI, matching `wgpu-hal` 30.0.1).
@@ -102,9 +109,9 @@ pub(crate) fn required_features_for_entry(
         wgpu::BindingType::Buffer {
             has_dynamic_offset: true,
             ..
-        } => Err(format!(
+        } => Err(invalid(format_args!(
             "{label}: binding {binding} binding arrays of buffers do not support dynamic offsets"
-        )),
+        ))),
         wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
@@ -117,12 +124,12 @@ pub(crate) fn required_features_for_entry(
         } => Ok(
             wgpu::Features::BUFFER_BINDING_ARRAY | wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY,
         ),
-        wgpu::BindingType::ExternalTexture => Err(format!(
+        wgpu::BindingType::ExternalTexture => Err(invalid(format_args!(
             "{label}: binding {binding} binding arrays of external textures are not supported"
-        )),
-        wgpu::BindingType::AccelerationStructure { .. } => Err(format!(
+        ))),
+        wgpu::BindingType::AccelerationStructure { .. } => Err(invalid(format_args!(
             "{label}: binding {binding} binding arrays of acceleration structures are not supported"
-        )),
+        ))),
     }
 }
 
@@ -158,16 +165,16 @@ impl StageArrayCounts {
         let max_samp = u64::from(limits.max_sampler_elements_per_shader_stage);
         for (i, &(_, stage_name)) in STAGE_BITS.iter().enumerate() {
             if self.elements[i] > max_el {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: {stage_name} stage binding array elements ({}) exceed max_binding_array_elements_per_shader_stage ({max_el})",
                     self.elements[i],
-                ));
+                )));
             }
             if self.samplers[i] > max_samp {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: {stage_name} stage sampler binding array elements ({}) exceed max_binding_array_sampler_elements_per_shader_stage ({max_samp})",
                     self.samplers[i],
-                ));
+                )));
             }
         }
         Ok(())
@@ -186,10 +193,10 @@ pub(crate) fn validate_layout_entries(
 ) -> Result<(), String> {
     for pair in sorted_entries.windows(2) {
         if pair[0].binding == pair[1].binding {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{label}: duplicate bind group layout entry for binding {}",
                 pair[0].binding,
-            ));
+            )));
         }
     }
     let mut counts = StageArrayCounts::default();
@@ -198,11 +205,11 @@ pub(crate) fn validate_layout_entries(
             let required = required_features_for_entry(&entry.ty, entry.binding, label)?;
             let missing = required - device_features;
             if !missing.is_empty() {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {} with count {} requires {missing:?}, which is not enabled on this Metal device",
                     entry.binding,
                     count.get(),
-                ));
+                )));
             }
             if let wgpu::BindingType::StorageTexture { view_dimension, .. } = entry.ty
                 && matches!(
@@ -210,17 +217,17 @@ pub(crate) fn validate_layout_entries(
                     wgpu::TextureViewDimension::Cube | wgpu::TextureViewDimension::CubeArray
                 )
             {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {} storage texture binding array cannot use {view_dimension:?} view dimension",
                     entry.binding,
-                ));
+                )));
             }
             if argument_buffer_byte_len(count.get() as usize).is_none() {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {} count {} overflows argument buffer byte length",
                     entry.binding,
                     count.get(),
-                ));
+                )));
             }
             counts.add_entry(entry);
         }
@@ -255,27 +262,27 @@ pub(crate) fn validate_array_binding_len(
     label: &str,
 ) -> Result<(), String> {
     let Some(expected) = layout_count else {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} expects a single resource (count is None), got a binding array of length {actual}",
-        ));
+        )));
     };
     let expected = expected.get() as usize;
     if actual > expected {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} array has {actual} elements, exceeding layout count {expected}",
-        ));
+        )));
     }
     if actual != expected
         && !device_features.contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY)
     {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} array has {actual} elements, expected {expected} (enable PARTIALLY_BOUND_BINDING_ARRAY for partial arrays)",
-        ));
+        )));
     }
     if actual == 0 {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} array must contain at least one element",
-        ));
+        )));
     }
     Ok(())
 }
@@ -287,10 +294,10 @@ pub(crate) fn validate_single_binding_expected(
     label: &str,
 ) -> Result<(), String> {
     if let Some(expected) = layout_count {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} expects a binding array of length {}, got a single resource",
             expected.get(),
-        ));
+        )));
     }
     Ok(())
 }
@@ -310,28 +317,28 @@ pub(crate) fn validate_texture_array_element(
             ..
         } => {
             if !info.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] texture lacks TEXTURE_BINDING usage",
-                ));
+                )));
             }
             if info.format.is_combined_depth_stencil_format()
                 && info.aspect == wgpu::TextureAspect::All
             {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] combined depth-stencil view must select DepthOnly or StencilOnly aspect",
-                ));
+                )));
             }
             if info.dimension != view_dimension {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] view dimension {:?} does not match layout {view_dimension:?}",
                     info.dimension,
-                ));
+                )));
             }
             if (info.sample_count > 1) != multisampled {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] sample_count {} does not match layout multisampled={multisampled}",
                     info.sample_count,
-                ));
+                )));
             }
             Ok(())
         }
@@ -341,33 +348,33 @@ pub(crate) fn validate_texture_array_element(
             ..
         } => {
             if !info.usage.contains(wgpu::TextureUsages::STORAGE_BINDING) {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] texture lacks STORAGE_BINDING usage",
-                ));
+                )));
             }
             if info.dimension != view_dimension {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] view dimension {:?} does not match layout {view_dimension:?}",
                     info.dimension,
-                ));
+                )));
             }
             if info.format != format {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] format {:?} does not match layout storage format {format:?}",
                     info.format,
-                ));
+                )));
             }
             if info.sample_count != 1 {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] storage texture cannot be multisampled (sample_count={})",
                     info.sample_count,
-                ));
+                )));
             }
             Ok(())
         }
-        ref other => Err(format!(
+        ref other => Err(invalid(format_args!(
             "{label}: binding {binding} layout type {other:?} does not accept TextureViewArray",
-        )),
+        ))),
     }
 }
 
@@ -390,53 +397,53 @@ pub(crate) fn validate_buffer_array_element(
         ..
     } = *entry_ty
     else {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} layout type {entry_ty:?} does not accept BufferArray",
-        ));
+        )));
     };
     let required_usage = match ty {
         wgpu::BufferBindingType::Uniform => wgpu::BufferUsages::UNIFORM,
         wgpu::BufferBindingType::Storage { .. } => wgpu::BufferUsages::STORAGE,
     };
     if !usage.contains(required_usage) {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding}[{index}] buffer lacks {required_usage:?} usage",
-        ));
+        )));
     }
     if offset > buf_size {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding}[{index}] offset {offset} exceeds buffer size {buf_size}",
-        ));
+        )));
     }
     let effective = match req_size {
         Some(size) => {
             let Some(end) = offset.checked_add(size.get()) else {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] offset {offset} + size {} overflows u64",
                     size.get(),
-                ));
+                )));
             };
             if end > buf_size {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "{label}: binding {binding}[{index}] range {offset}..{end} exceeds buffer size {buf_size}",
-                ));
+                )));
             }
             size.get()
         }
         None => buf_size - offset,
     };
     if effective == 0 {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding}[{index}] buffer binding size must be non-zero",
-        ));
+        )));
     }
     if let Some(min) = min_binding_size
         && effective < min.get()
     {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding}[{index}] buffer binding size {effective} is smaller than min_binding_size {}",
             min.get(),
-        ));
+        )));
     }
     Ok(effective)
 }

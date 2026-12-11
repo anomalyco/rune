@@ -94,7 +94,7 @@ impl RuntimeCore {
             if let Some(d) = link_description(link.help.as_deref(), &name) {
                 o.insert("d".into(), json!(d));
             }
-            if self.node_disabled(i) || n.inert { o.insert("dis".into(), json!(true)); }
+            if self.node_disabled(i) || n.inert() { o.insert("dis".into(), json!(true)); }
             return Value::Object(o);
         }
         let role = self.a11y_role(i);
@@ -130,16 +130,16 @@ impl RuntimeCore {
             });
         }
         if let Some(level) = n.a11y.level { o.insert("l".into(), json!(level)); }
-        if n.a11y.disabled || n.inert { o.insert("dis".into(), json!(true)); }
+        if n.a11y.disabled || n.inert() { o.insert("dis".into(), json!(true)); }
         if n.a11y.more.as_deref().is_some_and(|m| m.busy) { o.insert("b".into(), json!(true)); }
         if !in_secure && let Some(rg) = finite_range(n) { o.insert("rg".into(), json!(rg)); }
         if let Some(value) = self.mirror_value(i) { o.insert("v".into(), json!(value)); }
         let aria = self.mirror_aria(i);
-        if aria.multiselectable { o.insert("ms".into(), json!(true)); }
-        if aria.required { o.insert("rq".into(), json!(true)); }
-        if aria.multiline { o.insert("ml".into(), json!(true)); }
-        if aria.read_only { o.insert("ro".into(), json!(true)); }
-        if aria.invalid { o.insert("inv".into(), json!(true)); }
+        if aria.multiselectable() { o.insert("ms".into(), json!(true)); }
+        if aria.required() { o.insert("rq".into(), json!(true)); }
+        if aria.multiline() { o.insert("ml".into(), json!(true)); }
+        if aria.read_only() { o.insert("ro".into(), json!(true)); }
+        if aria.invalid() { o.insert("inv".into(), json!(true)); }
         if let Some(rd) = aria.role_description.as_deref() { o.insert("rd".into(), json!(rd)); }
         if let Some(ph) = aria.placeholder.as_deref() { o.insert("ph".into(), json!(ph)); }
         if n.input.is_some() && in_secure { o.insert("sec".into(), json!(true)); }

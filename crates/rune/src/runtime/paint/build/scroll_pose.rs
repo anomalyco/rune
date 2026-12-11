@@ -3,24 +3,8 @@
 //! subtrees keep unquantized fills, borders, and clips while still cancelling vertical reflow).
 use super::*;
 
-/// Adds `delta` to `dst` while accumulating the exact `f32` rounding residual in `err`.
-#[inline]
-pub(super) fn add_f32_err(dst: &mut f32, err: &mut f64, delta: f32) {
-    let old = *dst;
-    let next = old + delta;
-    *dst = next;
-    *err += (f64::from(old) + f64::from(delta)) - f64::from(next);
-}
-
-/// Adds wide `f64` `delta` into the compensated `(*dst, *err)` pair in `f64` first, so
-/// opposite-sign large scroll origin and virtual `before_f64` values cancel before casting to `f32`.
-#[inline]
-pub(super) fn add_f64_err(dst: &mut f32, err: &mut f64, delta: f64) {
-    let sum = (f64::from(*dst) + *err) + delta;
-    let next = sum as f32;
-    *dst = next;
-    *err = sum - f64::from(next);
-}
+use crate::runtime::paint::inh::quantize_px_f64;
+pub(super) use crate::runtime::paint::inh::{add_f32_err, add_f64_err, quantize_rigid_y};
 
 #[inline]
 fn wrap_phase_quad(r_raw: f64, e_raw: f64, k_base: i64) -> (f32, f64, f64, i64) {
@@ -123,9 +107,7 @@ pub(super) fn apply_row_dy(
                 add_f64_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, total64);
             } else {
                 add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, total32);
-                let old_r = pinh.rigid[1];
-                pinh.grow_rigid(total32);
-                pc.scroll_rigid_err += (f64::from(old_r) + f64::from(total32)) - f64::from(pinh.rigid[1]);
+                add_f32_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, total32);
             }
         }
         if virtual_origin != 0.0 && s > 0.0 && s.is_finite() {
@@ -134,33 +116,6 @@ pub(super) fn apply_row_dy(
     }
     if virtual_sub_err != 0.0 {
         pc.scroll_dy_err += virtual_sub_err;
-    }
-}
-
-#[inline]
-fn quantize_px_f64(v: f64) -> f32 {
-    if v.abs() < 131_072.0 { ((v * 64.0).round() / 64.0) as f32 + 0.0 } else { v as f32 }
-}
-
-/// Quantizes `(rigid_y + err) * scale + snap_phase + snap_phase_err` onto the 1/64 px grid,
-/// keeping the exact legacy `f32` expression when both residuals are zero so `PaintKeep`
-/// scroll-shift agrees bit-for-bit.
-#[inline]
-pub(super) fn quantize_rigid_y(
-    rigid_y: f32,
-    err: f64,
-    snap_phase: f32,
-    snap_phase_err: f64,
-    scale: f32,
-) -> f32 {
-    if err == 0.0 && snap_phase_err == 0.0 {
-        pixel_snap::quantize_px(rigid_y * scale + snap_phase)
-    } else {
-        quantize_px_f64(
-            (f64::from(rigid_y) + err) * f64::from(scale)
-                + f64::from(snap_phase)
-                + snap_phase_err,
-        )
     }
 }
 

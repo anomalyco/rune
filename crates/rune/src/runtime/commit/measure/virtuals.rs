@@ -18,7 +18,7 @@ impl Measurement<'_> {
         let park_env = self.committing.then(|| keeps::park_env(self));
         for (path, v) in self.virtuals.iter_mut() {
             let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list()) else { continue };
-            if nodes[ci].hidden { continue; }
+            if nodes[ci].hidden() { continue; }
             if v.is_grid() {
                 let cols = v.grid_cols;
                 let mut row_max: HashMap<usize, f32> = HashMap::default();
@@ -57,7 +57,7 @@ impl Measurement<'_> {
             }
             if let Some(env) = park_env { v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env); }
             let Some(si) = node_at(self.path_ids, self.node_index, nodes, &v.scroll_path, |_| true) else { continue };
-            if nodes[si].hidden { continue; }
+            if nodes[si].hidden() { continue; }
             let scroll = &nodes[si];
             let Some(scroll_spec) = scroll.scroll else { continue };
             let (vp_ext, c_pos, s_pos, c_ext) = if v.horizontal {
@@ -75,9 +75,10 @@ impl Measurement<'_> {
             let kept = self.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
             let held = !v.horizontal && sticky && (pin_bottom || (!kept && self.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
             let owned = self.scroll_requests.owns(&v.scroll_path);
+            let anchor_owned = self.scroll_requests.owns_anchor(&v.scroll_path);
             retry |= resize_proportion::finish_measured(
                 self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
-                resize_proportion::ConfirmInput { committing: self.committing, nodes, scroll_idx: si, list_path: path, held, owned, tx, touch_scroll: *self.touch_scroll },
+                resize_proportion::ConfirmInput { committing: self.committing, nodes, scroll_idx: si, list_path: path, held, owned, anchor_owned, tx, touch_scroll: *self.touch_scroll },
             );
         }
         retry
@@ -112,11 +113,11 @@ impl Measurement<'_> {
             return;
         }
         let memo_region = el
-            .memo
-            .as_ref()
-            .or_else(|| el.cold.get().and_then(|c| c.expanded_memo.as_ref()))
+            .cold
+            .memo_ref()
+            .or_else(|| el.cold.get().and_then(|c| c.expanded_memo.as_deref()))
             .map(|b| b.region);
-        let had_memo = el.memo.is_some();
+        let had_memo = el.cold.has_memo();
         let root_matches = el.memo_built().is_some_and(|b| memo_reuse::same_root_el(el, b, false));
         el.expand_memo();
         // Caller-applied modifiers on a memo root (e.g. `.opacity(..)` or `.py(..)` on a region
@@ -233,9 +234,9 @@ impl Measurement<'_> {
             self.viewport.1
         };
         let prev_scroll = has_scroll.then(|| self.committed_node(scroll_path)).flatten();
-        let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.nodes[i].hidden);
+        let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.nodes[i].hidden());
         let extent = match prev_scroll {
-            Some(i) if !self.nodes[i].hidden => {
+            Some(i) if !self.nodes[i].hidden() => {
                 let (old, root_old) = if horizontal {
                     (self.nodes[i].local.w, self.nodes[0].local.w)
                 } else {
@@ -289,7 +290,7 @@ impl Measurement<'_> {
             v.grid_fixed_cols = gs.cols;
             let avail_w = if !self.pass.trusts_estimates() && let Some(w) = v.grid_measured_width {
                 w
-            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden && self.nodes[li].local.w > 0.0 {
+            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden() && self.nodes[li].local.w > 0.0 {
                 self.nodes[li].local.w
             } else if el_bound_w.is_finite() {
                 el_bound_w
@@ -361,13 +362,13 @@ impl Measurement<'_> {
             anchor
         } else {
             let mut had_unkeyed = false;
-            let keys: Vec<_> = match source {
-                Some(rows) => (0..rows.count).map(|i| (rows.key)(state, i).into_owned()).collect(),
+            let keys: Vec<crate::el::virtual_list::RowKey> = match source {
+                Some(rows) => (0..rows.count).map(|i| crate::el::virtual_list::RowKey::from((rows.key)(state, i))).collect(),
                 None => el.children.iter().enumerate().map(|(i, c)| match c.key.as_deref() {
-                    Some(k) => k.to_owned(),
+                    Some(k) => crate::el::virtual_list::RowKey::from(k),
                     None => {
                         had_unkeyed = true;
-                        format!("__unkeyed_{i}")
+                        crate::el::virtual_list::RowKey::from(format!("__unkeyed_{i}"))
                     }
                 }).collect(),
             };
@@ -400,14 +401,14 @@ impl Measurement<'_> {
                     }
                 }).collect();
                 if source.is_none() && !had_unkeyed {
-                    renamed_children = renamed.iter().map(|(i, _)| (*i, v.keys[*i].clone())).collect();
+                    renamed_children = renamed.iter().map(|(i, _)| (*i, v.keys[*i].as_str().to_owned())).collect();
                 }
                 self.key_diagnostics.record_duplicates(duplicates);
             }
             if had_unkeyed {
                 renamed_children = el.children.iter().enumerate()
                     .filter(|(i, c)| c.key.as_deref() != Some(v.keys[*i].as_str()))
-                    .map(|(i, _)| (i, v.keys[i].clone()))
+                    .map(|(i, _)| (i, v.keys[i].as_str().to_owned()))
                     .collect();
             }
             anchor
@@ -443,6 +444,7 @@ impl Measurement<'_> {
         );
         v.anchor = anchor;
         let owned = self.scroll_requests.owns(scroll_path);
+        let anchor_owned = self.scroll_requests.owns_anchor(scroll_path);
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
             && let Some(new_scroll) = self.resize_proportions.predict(resize_proportion::PredictInput {
                 committing: self.committing, hold_windows: self.hold_windows, trusts_estimates: self.pass.trusts_estimates(),
@@ -455,9 +457,9 @@ impl Measurement<'_> {
             offset = v.locate(new_scroll, false).0;
             true
         } else {
-            let delta = if held || owned { 0.0 } else { v.anchor_delta() };
+            let delta = if held || anchor_owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
-            if !held && !owned && let Some(&scroll_id) = self.path_ids.get(scroll_path) {
+            if !held && !anchor_owned && let Some(&scroll_id) = self.path_ids.get(scroll_path) {
                 let before = self.scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
                 if !horizontal && let Some(st) = self.scrolls.get(&scroll_id) {
@@ -625,7 +627,7 @@ impl Measurement<'_> {
                     let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
                     // Memo rows already carry their key. Keep that allocation when it agrees
                     // with the source; the source still wins over any different builder key.
-                    if row.key.as_deref() != Some(key) { row.set_key(key.clone()); }
+                    if row.key.as_deref() != Some(key.as_str()) { row.set_key(key.as_str()); }
                     // The view's key repair ran before these rows existed.
                     if crate::input::key_diagnostics::clean(&row) { return row; }
                     repair_path.clear();

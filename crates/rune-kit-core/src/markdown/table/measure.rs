@@ -128,10 +128,6 @@ fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
     )
 }
 
-fn font_key(f: TextStyle) -> (u32, u32, u32, u32, String) {
-    (f.size.to_bits(), f.weight.to_bits(), f.line_height.to_bits(), f.tracking.to_bits(), format!("{:?}{}{}{}", f.family, f.variations, f.features, f.italic))
-}
-
 impl Renderer<'_> {
     /// Column widths from the header and every finished row, cached by content and font. A last
     /// row without a newline is still arriving only while the text streams; otherwise the
@@ -159,14 +155,13 @@ impl Renderer<'_> {
                 self.s.strong_weight.to_bits(),
                 self.s.shortcut_keycaps,
                 self.s.body.family,
+                self.s.code_block.features,
             );
-            let head_fkey = font_key(head);
-            let body_fkey = font_key(body);
             let head_rkey = self.table_row_width_key(
                 &t.head,
                 pre.map(|p| &p.head),
                 (n, true, self.s.table_head_text),
-                &head_fkey,
+                head,
                 inline_code_key,
                 epoch,
             );
@@ -178,7 +173,7 @@ impl Renderer<'_> {
                         c,
                         pre.and_then(|p| p.rows.get(i)),
                         (n, false, self.s.text),
-                        &body_fkey,
+                        body,
                         inline_code_key,
                         epoch,
                     )
@@ -196,7 +191,13 @@ impl Renderer<'_> {
             )
                 .hash(&mut kh);
             let key = kh.finish128();
-            if let Some(hit) = caches.borrow_mut().widths.get(&key).cloned().filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
+            let hit = caches
+                .borrow_mut()
+                .widths
+                .get(&key)
+                .cloned()
+                .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n);
+            if let Some(hit) = hit {
                 return hit;
             }
             (key, head_rkey, body_rkeys)
@@ -206,9 +207,17 @@ impl Renderer<'_> {
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
         let measure_row = |cells: &[Inline], maps: &[SpanMap], rkey: (u64, u64), font: TextStyle, kind: InlineBlockKind, color: Color| -> Rc<RowWidths> {
-            if can_cache
-                && let Some(hit) = caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
-            {
+            let hit = if can_cache {
+                caches
+                    .borrow_mut()
+                    .row_widths
+                    .get(&rkey)
+                    .cloned()
+                    .filter(|h| h.natural.len() == n && h.fit.len() == n)
+            } else {
+                None
+            };
+            if let Some(hit) = hit {
                 return hit;
             }
             let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
@@ -256,11 +265,15 @@ impl Renderer<'_> {
             }
             rw
         };
-        type RowLine<'a, 'b> = ((u64, u64), &'a [Inline], &'b [SpanMap]);
-        let fold_rows = |lines: &[RowLine<'_, '_>], font: TextStyle, kind: InlineBlockKind, color: Color| {
+        fn fold_rows<'a, 'b>(
+            n: usize,
+            cap: f32,
+            lines: impl IntoIterator<Item = ((u64, u64), &'a [Inline], &'b [SpanMap])>,
+            mut measure: impl FnMut((u64, u64), &'a [Inline], &'b [SpanMap]) -> Rc<RowWidths>,
+        ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
             let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for &(rkey, cells, maps) in lines {
-                let rw = measure_row(cells, maps, rkey, font, kind, color);
+            for (rkey, cells, maps) in lines {
+                let rw = measure(rkey, cells, maps);
                 if rw.natural.len() == n && rw.fit.len() == n {
                     for j in 0..n {
                         natural[j] = natural[j].max(rw.natural[j]);
@@ -270,14 +283,22 @@ impl Renderer<'_> {
             }
             let min = fit.iter().map(|w| w.min(cap)).collect::<Vec<_>>();
             (natural, min, fit)
-        };
-        let (head_natural, head_min, head_fit) = fold_rows(&[(head_rkey, t.head.as_slice(), head_maps)], head, InlineBlockKind::TableHeader, self.s.table_head_text);
-        let body_pairs: Vec<RowLine<'_, '_>> = body_rkeys
-            .into_iter()
-            .enumerate()
-            .map(|(i, rkey)| (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice)))
-            .collect();
-        let (body_natural, body_min, body_fit) = fold_rows(&body_pairs, body, InlineBlockKind::TableCell, self.s.text);
+        }
+        let (head_natural, head_min, head_fit) = fold_rows(
+            n,
+            cap,
+            std::iter::once((head_rkey, t.head.as_slice(), head_maps)),
+            |rkey, cells, maps| measure_row(cells, maps, rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text),
+        );
+        let (body_natural, body_min, body_fit) = fold_rows(
+            n,
+            cap,
+            body_rkeys
+                .into_iter()
+                .enumerate()
+                .map(|(i, rkey)| (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice))),
+            |rkey, cells, maps| measure_row(cells, maps, rkey, body, InlineBlockKind::TableCell, self.s.text),
+        );
         let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
         let has_body = !rows.is_empty();
         let padded = |h: &[f32], b: &[f32]| -> Vec<f32> {

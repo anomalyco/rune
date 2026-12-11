@@ -2,6 +2,8 @@
 //! `DiffView::comment_filter`, `DiffView::file_header`, `DiffView::syntax_theme`, and
 //! edge-whitespace-ignoring `DiffOptions`.
 
+use std::fmt::Write as _;
+
 use rune::{Color, Cursor, El, col, icon, row, text};
 use rune_kit::diff::{DiffLabel, DiffMode, DiffOptions, DiffState, DiffView, FileDiff, FileStatus, FoldRow, LineKind, Side, parse};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
@@ -16,7 +18,10 @@ rename to src/backoff.rs
 ";
 
 pub(crate) fn sample_diff() -> DiffState {
-    let middle: String = (4..=36).map(|i| format!("    let step_{i} = delay({i});\n")).collect();
+    let mut middle = String::new();
+    for i in 4..=36 {
+        writeln!(middle, "    let step_{i} = delay({i});").ok();
+    }
     let old = format!(
         "pub fn retry(tries: u32) -> u32 {{\n    let base = 100;\n    let cap = 1000;\n{middle}    base.min(cap)\n}}\n"
     );
@@ -195,7 +200,7 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
             let file = &s.diff_custom.files()[f];
             let full = file.path();
             let (dir, name) = match full.rsplit_once('/') {
-                Some((d, n)) => (format!("{d}/"), n.to_owned()),
+                Some((d, n)) => ([d, "/"].concat(), n.to_owned()),
                 None => (String::new(), full.to_owned()),
             };
             let status = match file.status {
@@ -217,7 +222,7 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                 .hover(hover)
                 .cursor(Cursor::Pointer)
                 .role("button")
-                .label(if collapsed { format!("Expand {full}") } else { format!("Collapse {full}") })
+                .label([if collapsed { "Expand " } else { "Collapse " }, full].concat())
                 .expanded(!collapsed)
                 .on_press(move |s: &mut G| s.diff_custom.set_collapsed(f, !collapsed))
                 .child(icon(if collapsed { tri_right } else { tri_down }, 14.0).color(muted));

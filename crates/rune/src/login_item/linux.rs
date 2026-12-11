@@ -1,6 +1,7 @@
 //! Linux login-item backend: XDG autostart (`$XDG_CONFIG_HOME/autostart/<app-id>.desktop`) for
 //! standard desktop sessions, and `org.freedesktop.portal.Background` inside Flatpak sandboxes.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +13,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Normalises `app_id` into a `<app-id>.desktop` filename without doubling `.desktop`.
 pub(super) fn desktop_filename(app_id: &str) -> String {
     let stem = app_id.strip_suffix(".desktop").unwrap_or(app_id);
-    format!("{stem}.desktop")
+    [stem, ".desktop"].concat()
 }
 
 /// Resolves the XDG autostart directory from environment variables per the XDG Base Directory
@@ -48,7 +49,14 @@ pub(super) fn autostart_exe_from_env(
     {
         return Ok(PathBuf::from(appimage));
     }
-    current_exe().map_err(|e| LoginItemError::Failed(format!("current exe: {e}")))
+    current_exe().map_err(|e| failed("current exe", &e))
+}
+
+/// `LoginItemError::Failed` for an I/O step: `"{step}: {error}"`.
+#[cold]
+#[inline(never)]
+fn failed(step: &str, error: &dyn std::fmt::Display) -> LoginItemError {
+    LoginItemError::Failed(format!("{step}: {error}"))
 }
 
 /// Escapes a Desktop Entry `string` / `localestring` value per the Freedesktop Desktop Entry
@@ -98,21 +106,26 @@ fn is_exec_reserved(ch: char) -> bool {
 ///    and `\` inside double quotes.
 /// 3. Applies general Desktop Entry string-value escaping (`\` -> `\\`, etc.).
 pub(super) fn format_exec_arg(arg: &str) -> String {
-    let pct_escaped = arg.replace('%', "%%");
-    let exec_token = if pct_escaped.is_empty() || pct_escaped.chars().any(is_exec_reserved) {
-        let mut quoted = String::with_capacity(pct_escaped.len() + 2);
-        quoted.push('"');
-        for ch in pct_escaped.chars() {
-            if matches!(ch, '"' | '`' | '$' | '\\') {
-                quoted.push('\\');
-            }
-            quoted.push(ch);
-        }
-        quoted.push('"');
-        quoted
+    let pct_escaped: Cow<'_, str> = if arg.as_bytes().contains(&b'%') {
+        Cow::Owned(arg.replace('%', "%%"))
     } else {
-        pct_escaped
+        Cow::Borrowed(arg)
     };
+    let exec_token: Cow<'_, str> =
+        if pct_escaped.is_empty() || pct_escaped.chars().any(is_exec_reserved) {
+            let mut quoted = String::with_capacity(pct_escaped.len() + 2);
+            quoted.push('"');
+            for ch in pct_escaped.chars() {
+                if matches!(ch, '"' | '`' | '$' | '\\') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            quoted.push('"');
+            Cow::Owned(quoted)
+        } else {
+            pct_escaped
+        };
     escape_desktop_string(&exec_token)
 }
 
@@ -196,18 +209,19 @@ pub(super) fn enable_in_dir(
     args: &[String],
 ) -> Result<LoginItemStatus, LoginItemError> {
     std::fs::create_dir_all(dir)
-        .map_err(|e| LoginItemError::Failed(format!("create autostart directory: {e}")))?;
-    let target = dir.join(desktop_filename(app_id));
+        .map_err(|e| failed("create autostart directory", &e))?;
+    let file = desktop_filename(app_id);
+    let target = dir.join(&file);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{}.{}.{seq}.tmp", desktop_filename(app_id), std::process::id()));
+    let tmp = dir.join(format!(".{file}.{}.{seq}.tmp", std::process::id()));
     let contents = format_desktop_entry(display_name, exe, args);
     if let Err(e) = std::fs::write(&tmp, contents.as_bytes()) {
         std::fs::remove_file(&tmp).ok();
-        return Err(LoginItemError::Failed(format!("write autostart file: {e}")));
+        return Err(failed("write autostart file", &e));
     }
     if let Err(e) = std::fs::rename(&tmp, &target) {
         std::fs::remove_file(&tmp).ok();
-        return Err(LoginItemError::Failed(format!("install autostart file: {e}")));
+        return Err(failed("install autostart file", &e));
     }
     Ok(LoginItemStatus::Enabled)
 }
@@ -217,7 +231,7 @@ pub(super) fn disable_in_dir(dir: &Path, app_id: &str) -> Result<LoginItemStatus
     match std::fs::remove_file(&target) {
         Ok(()) => Ok(LoginItemStatus::Disabled),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoginItemStatus::Disabled),
-        Err(e) => Err(LoginItemError::Failed(format!("remove autostart file: {e}"))),
+        Err(e) => Err(failed("remove autostart file", &e)),
     }
 }
 
@@ -350,7 +364,7 @@ pub(super) mod live {
                     && let Some(name) = exe.file_name().and_then(|n| n.to_str())
                 {
                     cmd.push(name.to_owned());
-                    cmd.extend(args.iter().cloned());
+                    cmd.extend_from_slice(args);
                     opts.insert("commandline", Value::from(cmd));
                 }
             }

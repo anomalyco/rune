@@ -94,6 +94,7 @@ impl state::PaintState {
                 h.finish()
             };
             let emit_before = text.emit_key();
+            let missed_before = text.atlas.missed();
             if let Some(d) = row.drawn.borrow().as_ref()
                 && d.key == key(emit_before)
                 && let Some(dy) = drawn_dy(d, ry0)
@@ -171,7 +172,11 @@ impl state::PaintState {
             }
             let has_shape = instances.len() > shape_start;
             let has_radial = has_shape && instances[shape_start..].iter().any(|i| i.params[1] == KIND_RADIAL);
-            if text.text_epoch() != laid_epoch {
+            if text.text_epoch() != laid_epoch
+                || text.emit_key() != emit_before
+                || text.atlas.missed() != missed_before
+                || text.atlas.page_count() >= 8
+            {
                 pages = None;
             }
             *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow {
@@ -263,9 +268,18 @@ impl state::PaintState {
             instances.push(rect_inst(d.rect, premul(d.color, o, srgb), d.radius, clip, fade));
         }
         self.glyph_scratch.clear();
-        text.set_glyph_inks(spec.color, &spec.spans);
+        let color_spans = spec.spans.as_color_spans();
+        if let Some(cspans) = color_spans {
+            text.set_glyph_color_inks(spec.color, cspans);
+        } else {
+            text.set_glyph_inks(spec.color, &spec.spans);
+        }
         text.set_glide([0.0; 2]);
-        let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
+        let em = if spec.spans.proof().is_paint_only() {
+            spec.style.size.max(spec.style.line_px())
+        } else {
+            spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max)
+        };
         let pad = 2.0 * em * s + 2.0;
         let band = (clip[1] - origin[1]) - pad..(clip[3] - origin[1]) + pad;
         text.glyphs_in_band_cached(layout, origin, 1.0, false, band, &mut self.glyph_scratch);
@@ -291,7 +305,14 @@ impl state::PaintState {
                 continue;
             }
             bounds.include_glyph_y(y0, y1, origin[1]);
-            let f = if q.ink > 0 && let Some(c) = spec.spans.get(q.ink as usize - 1).and_then(|sp| sp.color) { premul(c, o, srgb) } else { base };
+            let span_color = (q.ink as usize).checked_sub(1).and_then(|idx| {
+                if let Some(cspans) = color_spans {
+                    cspans.get(idx).map(|sp| sp.color)
+                } else {
+                    spec.spans.get(idx).and_then(|sp| sp.color)
+                }
+            });
+            let f = span_color.map_or(base, |c| premul(c, o, srgb));
             instances.extend(glyph_or_image(q, text, images, f, glyph_clip, fade));
             *glyph_count += 1;
             if q.color != 0 || q.outline.is_some() {

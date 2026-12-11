@@ -88,23 +88,26 @@ impl fmt::Display for Shortcut {
 
 #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
 impl Shortcut {
-    pub(super) fn keysym_name(&self) -> String {
-        match self.key_name() {
+    /// The XKB keysym name; borrowed except for function keys (`F1`..`F24`).
+    pub(super) fn keysym_name(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(match self.key_name() {
             "escape" => "Escape", "enter" => "Return", "tab" => "Tab", "backspace" => "BackSpace",
             "delete" => "Delete", "insert" => "Insert", "home" => "Home", "end" => "End", "pageup" => "Prior",
             "pagedown" => "Next", "left" => "Left", "right" => "Right", "up" => "Up", "down" => "Down",
             "printscreen" => "Print", "quote" => "apostrophe", "backquote" => "grave",
-            k if k.starts_with('f') && k.len() > 1 => return k.to_uppercase(),
+            k if k.starts_with('f') && k.len() > 1 => return std::borrow::Cow::Owned(k.to_uppercase()),
             k => k,
-        }.into()
+        })
     }
 
     pub(super) fn portal_trigger(&self) -> String {
-        let mut s = String::new();
+        let key = self.keysym_name();
+        // `CTRL+ALT+SHIFT+LOGO+` is at most 20 bytes.
+        let mut s = String::with_capacity(20 + key.len());
         for (bit, name) in [(CTRL, "CTRL"), (ALT, "ALT"), (SHIFT, "SHIFT"), (SUPER, "LOGO")] {
             if self.mods & bit != 0 { s.push_str(name); s.push('+'); }
         }
-        s.push_str(&self.keysym_name());
+        s.push_str(&key);
         s
     }
 }

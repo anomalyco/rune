@@ -90,8 +90,8 @@ impl RuntimeCore {
         fallback_spans: &[(NodeId, u32, u32, bool)],
     ) -> Option<ArmedScrollChrome> {
         let vp_node = &self.tree.nodes[vp_idx];
-        if vp_node.hidden
-            || vp_node.inert
+        if vp_node.hidden()
+            || vp_node.inert()
             || self.subtree_exiting(vp_idx)
             || vp_node
                 .handlers
@@ -113,7 +113,7 @@ impl RuntimeCore {
 
         let outer_idx = vp_node.parent()?;
         let outer_node = &self.tree.nodes[outer_idx];
-        if outer_node.hidden || outer_node.inert || self.subtree_exiting(outer_idx) {
+        if outer_node.hidden() || outer_node.inert() || self.subtree_exiting(outer_idx) {
             return None;
         }
         let outer_inh = *self.paint.inh_scratch.get(outer_idx)?;
@@ -222,8 +222,12 @@ impl RuntimeCore {
                     return None;
                 }
             }
-            let tr = self.paint.keep.recs.get(track_idx)?.inst;
-            let th = self.paint.keep.recs.get(thumb_idx)?.inst;
+            let tr_rec = self.paint.keep.recs.get(track_idx)?;
+            let th_rec = self.paint.keep.recs.get(thumb_idx)?;
+            if tr_rec.capture_slot != 0 || th_rec.capture_slot != 0 {
+                return None;
+            }
+            let (tr, th) = (tr_rec.inst, th_rec.inst);
             if tr[1] < tr[0] || th[1] < th[0] || th[0] < tr[0] || th[1] > tr[1] {
                 return None;
             }

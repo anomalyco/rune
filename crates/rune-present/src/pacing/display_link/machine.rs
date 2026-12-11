@@ -107,7 +107,8 @@ pub enum LinkState {
 }
 
 impl LinkState {
-    /// Whether the display link actively drives redraws (false in `Coasting` and `Stopped`).
+    /// Whether the display link actively drives redraws and is eligible to cast a ProMotion
+    /// frame-rate vote (false in `Coasting` and `Stopped`).
     pub fn active(self) -> bool {
         matches!(self, Self::Active)
     }
@@ -125,8 +126,13 @@ pub enum LinkEvent {
     Start,
     /// CoreVideo refused `CVDisplayLinkStart` after `LinkEffect::StartLink`.
     StartFailed,
-    /// A visible window settled idle after presenting.
+    /// A visible window settled idle after presenting on a `CVDisplayLink` backend that needs
+    /// brief keep-alive coasting to avoid thread-restart stalls.
     Coast { period: Duration },
+    /// A visible window settled idle on a backend whose hardware link pauses and resumes
+    /// synchronously with zero thread-start latency (macOS 14+ `CADisplayLink` on
+    /// `NSRunLoop.mainRunLoop`): stop immediately instead of coasting for [`KEEP_ALIVE`].
+    CoastImmediate,
     /// One display tick fired while coasting.
     #[doc(hidden)]
     CoastTick,
@@ -192,7 +198,10 @@ pub fn step(state: &mut LinkState, event: LinkEvent) -> Effects<LinkEffect> {
             *state = LinkState::Stopped;
             Effects::one(LinkEffect::StopLink)
         }
-        (LinkState::Active | LinkState::Coasting { .. }, LinkEvent::Stop) => {
+        (
+            LinkState::Active | LinkState::Coasting { .. },
+            LinkEvent::Stop | LinkEvent::CoastImmediate,
+        ) => {
             *state = LinkState::Stopped;
             Effects::one(LinkEffect::StopLink)
         }
@@ -241,3 +250,7 @@ pub fn step_urgent(state: &mut UrgentAdmission, event: UrgentEvent) -> Effects<U
         (UrgentAdmission::Idle, UrgentEvent::Consume) => Effects::none(),
     }
 }
+
+#[cfg(test)]
+#[path = "machine_tests.rs"]
+mod tests;

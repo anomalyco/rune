@@ -1,14 +1,16 @@
-//! Interned [`Transition`] table for [`super::Scene`].
+//! Interned [`Transition`] and base `(Corners, Color)` visual tables for [`super::Scene`].
 //!
-//! Apps typically use fewer than 16 distinct transitions; storing a 2-byte [`TransitionId`] on
-//! each scene node instead of an inline 140-byte [`Transition`] trims node memory without extra
-//! indirection on steady frames. Beyond 65,535 distinct entries, an overflow map keyed by
-//! [`NodeId`] keeps insertion lossless and panic-free.
+//! Apps typically use fewer than 16 distinct transitions and a small set of base corner/fill
+//! pairs (85%+ default `(Corners::ZERO, Color::TRANSPARENT)`). Storing 2-byte [`TransitionId`]
+//! and [`VisualId`] handles on each scene node instead of inline values trims node memory without
+//! extra indirection on steady frames. Beyond the `u16` table capacity, lossless overflow maps
+//! keyed by [`NodeId`] keep insertion panic-free.
 
 use crate::props::NodeId;
 use crate::spring::{Spring, SpringPair};
 use crate::store::FxMap;
 use crate::transition::{Effect, Reveal, Transition};
+use crate::value::{Color, Corners};
 
 /// Linear-scan threshold before lazily populating the hash lookup index.
 const LINEAR_SCAN_LIMIT: usize = 32;
@@ -209,7 +211,7 @@ impl TransitionTable {
         }
         let mut fresh = Self::new();
         for node in nodes.iter_mut() {
-            if !node.alive {
+            if !node.is_alive() {
                 continue;
             }
             let transition = self.get(node.transition, node.id);
@@ -261,10 +263,220 @@ impl super::Scene {
         if self.transitions.matches(old, id, &key) {
             return;
         }
+        // Snapshot the previous insertion look BEFORE `intern_with_key`, which removes or
+        // overwrites `overflow[id.0]` when `old == TransitionId::OVERFLOW`.
+        let old_fx = matches!(self.nodes[i].presence, super::PresenceSlot::LandedTransition)
+            .then(|| super::phase::fx_of(&self.transitions.get(old, id).insertion.kit_rules(false)));
         let next = self.transitions.intern_with_key(id, transition, key);
+        let new_fx = super::phase::fx_of(&transition.insertion.kit_rules(false));
+        match self.nodes[i].presence {
+            super::PresenceSlot::LandedTransition => {
+                if let Some(old_fx) = old_fx && !super::storage::fx_bits_eq(&old_fx, &new_fx) {
+                    let state = super::Presence::Present { at0: old_fx, at1: super::phase::FX_ID };
+                    let idx = self.presences.alloc(state);
+                    self.nodes[i].presence = super::PresenceSlot::Active(idx);
+                }
+            }
+            super::PresenceSlot::Active(idx) => {
+                if let super::Presence::Present { at0, at1 } = *self.presences.get(idx)
+                    && super::storage::fx_bits_eq(&at1, &super::phase::FX_ID)
+                    && super::storage::fx_bits_eq(&at0, &new_fx)
+                {
+                    self.presences.free(idx);
+                    self.nodes[i].presence = super::PresenceSlot::LandedTransition;
+                }
+            }
+            super::PresenceSlot::LandedIdentity => {}
+        }
         if old != next {
             self.transitions.release(old, id);
             self.nodes[i].transition = next;
         }
+    }
+
+    #[inline]
+    pub(super) fn node_visual(&self, i: usize) -> (Corners, Color) {
+        let n = &self.nodes[i];
+        self.visuals.get(n.visual, n.id)
+    }
+}
+
+/// Compact 2-byte handle into [`VisualTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VisualId(u16);
+
+const _: () = assert!(core::mem::size_of::<VisualId>() == 2);
+
+impl VisualId {
+    /// Pre-seeded slot `0` holding `(Corners::ZERO, Color::TRANSPARENT)`.
+    pub(super) const DEFAULT: Self = Self(0);
+    /// Sentinel indicating the node's base `(Corners, Color)` lives in [`VisualTable::overflow`].
+    pub(super) const OVERFLOW: Self = Self(u16::MAX);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VisualKey {
+    radius: [u32; 4],
+    fill: [u32; 4],
+}
+
+impl VisualKey {
+    const DEFAULT: Self = Self { radius: [0; 4], fill: [0; 4] };
+
+    #[inline]
+    fn from_visual(radius: Corners, fill: Color) -> Self {
+        Self {
+            radius: radius.0.map(f32::to_bits),
+            fill: [fill.r.to_bits(), fill.g.to_bits(), fill.b.to_bits(), fill.a.to_bits()],
+        }
+    }
+}
+
+/// Deduplicated base `(Corners, Color)` storage owned by [`super::Scene`].
+///
+/// [`VisualId::DEFAULT`] (`0`) always represents `(Corners::ZERO, Color::TRANSPARENT)` with zero
+/// heap allocation while a scene only uses default visuals, and seeds slot `0` on the first
+/// non-default insertion. Up to `65,534` custom entries live in `entries[1..=65534]`; beyond that,
+/// [`VisualId::OVERFLOW`] (`u16::MAX`) spills losslessly into `overflow` keyed by [`NodeId`].
+pub(super) struct VisualTable {
+    entries: Vec<(Corners, Color)>,
+    lookup: FxMap<VisualKey, u16>,
+    overflow: FxMap<u64, (Corners, Color)>,
+    removed_since_compact: bool,
+}
+
+impl VisualTable {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            lookup: FxMap::default(),
+            overflow: FxMap::default(),
+            removed_since_compact: false,
+        }
+    }
+
+    pub(super) fn intern(&mut self, node_id: NodeId, radius: Corners, fill: Color) -> VisualId {
+        let key = VisualKey::from_visual(radius, fill);
+        if key == VisualKey::DEFAULT {
+            if !self.overflow.is_empty() {
+                self.overflow.remove(&node_id.0);
+            }
+            return VisualId::DEFAULT;
+        }
+        if !self.lookup.is_empty() {
+            if let Some(&idx) = self.lookup.get(&key) {
+                if !self.overflow.is_empty() {
+                    self.overflow.remove(&node_id.0);
+                }
+                return VisualId(idx);
+            }
+        } else if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|&(r, c)| VisualKey::from_visual(r, c) == key)
+        {
+            return VisualId(idx as u16);
+        }
+
+        if self.entries.is_empty() {
+            self.entries.push((Corners::ZERO, Color::TRANSPARENT));
+        }
+        if self.entries.len() < u16::MAX as usize {
+            let idx = self.entries.len() as u16;
+            self.entries.push((radius, fill));
+            if !self.lookup.is_empty() {
+                self.lookup.insert(key, idx);
+            } else if self.entries.len() >= LINEAR_SCAN_LIMIT {
+                self.lookup.reserve(self.entries.len());
+                for (k, &(r, c)) in self.entries.iter().enumerate() {
+                    self.lookup.insert(VisualKey::from_visual(r, c), k as u16);
+                }
+            }
+            if !self.overflow.is_empty() {
+                self.overflow.remove(&node_id.0);
+            }
+            return VisualId(idx);
+        }
+
+        self.overflow.insert(node_id.0, (radius, fill));
+        VisualId::OVERFLOW
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: VisualId, node_id: NodeId) -> (Corners, Color) {
+        if id == VisualId::DEFAULT {
+            (Corners::ZERO, Color::TRANSPARENT)
+        } else if id != VisualId::OVERFLOW {
+            self.entries.get(id.0 as usize).copied().unwrap_or((Corners::ZERO, Color::TRANSPARENT))
+        } else {
+            self.overflow.get(&node_id.0).copied().unwrap_or((Corners::ZERO, Color::TRANSPARENT))
+        }
+    }
+
+    #[inline]
+    pub(super) fn release(&mut self, id: VisualId, node_id: NodeId) {
+        if id == VisualId::OVERFLOW {
+            if !self.overflow.is_empty() {
+                self.overflow.remove(&node_id.0);
+            }
+            self.removed_since_compact = true;
+        } else if id != VisualId::DEFAULT {
+            self.removed_since_compact = true;
+        }
+    }
+
+    pub(super) fn is_sparse(&self) -> bool {
+        self.removed_since_compact
+            || self.entries.capacity() > (self.entries.len().saturating_mul(2)).max(64)
+            || self.lookup.capacity() > (self.lookup.len().saturating_mul(2)).max(64)
+            || self.overflow.capacity() > (self.overflow.len().saturating_mul(2)).max(16)
+    }
+
+    /// Rebuilds the table around base visuals still referenced by live nodes and rewrites each
+    /// live node's [`VisualId`]. Idempotent when called twice in a row.
+    pub(super) fn compact(&mut self, nodes: &mut [super::Node]) {
+        if !self.is_sparse() {
+            return;
+        }
+        let mut fresh = Self::new();
+        for node in nodes.iter_mut() {
+            if !node.is_alive() || node.visual == VisualId::DEFAULT {
+                continue;
+            }
+            let (radius, fill) = self.get(node.visual, node.id);
+            node.visual = fresh.intern(node.id, radius, fill);
+        }
+        *self = fresh;
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(size_of::<(Corners, Color)>())
+            .saturating_add(
+                self.lookup
+                    .capacity()
+                    .saturating_mul(size_of::<(VisualKey, u16)>() + 1),
+            )
+            .saturating_add(
+                self.overflow
+                    .capacity()
+                    .saturating_mul(size_of::<(u64, (Corners, Color))>() + 1),
+            )
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn overflow_len(&self) -> usize {
+        self.overflow.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries_capacity(&self) -> usize {
+        self.entries.capacity()
     }
 }

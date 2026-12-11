@@ -129,7 +129,7 @@ impl Host {
                 #[cfg(not(target_os = "macos"))]
                 let fallback_draw = false;
                 if fallback_draw || self.win.as_ref().is_some_and(Win::paced) {
-                    self.redraw();
+                    self.redraw_display_tick();
                     self.shell(event_loop);
                 } else {
                     #[cfg(target_os = "macos")]
@@ -182,7 +182,7 @@ impl Host {
             }
             WakeEvent::A11y(_) => self.a11y_receive(event_loop),
             #[cfg(target_os = "windows")]
-            WakeEvent::FrameSlot(_, _) => {
+            WakeEvent::FrameSlot(_, ticket) => {
                 // The frame that waited for room in the swap chain draws when signalled, or
                 // re-checks swap-chain and GPU liveness after a timeout (keeping backpressure
                 // while still full). When a wait times out while user input is still queued (such
@@ -190,7 +190,7 @@ impl Host {
                 // the input with a zero-draw step so app state, focus, and UI Automation update in
                 // this turn without queueing extra GPU frames.
                 let Some(outcome) = self.win.as_mut().map(|w| {
-                    let outcome = w.native.slot.came_back();
+                    let outcome = w.native.slot.came_back(ticket);
                     outcome.apply_quiet_timer(&mut w.timer_frame);
                     outcome
                 }) else {
@@ -227,6 +227,8 @@ impl Host {
             WakeEvent::EdrChanged(_) => {}
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             WakeEvent::MaterialPolicyChanged => {}
+            #[cfg(target_os = "windows")]
+            WakeEvent::SessionRevalidate => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]

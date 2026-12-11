@@ -933,3 +933,68 @@ module.exports = {
         "2 executed + 2 remaining active + 1 cancelled callbacks must be reclaimed after fatal error"
     );
 }
+
+#[test]
+fn lazy_clock_syncs_set_timeout_task_delay_and_next_deadline_after_idle_polls() {
+    let src = r#"
+let timeouts = 0, delays = 0;
+module.exports = {
+    scheduleTimeout() { setTimeout(() => { timeouts += 1; }, 250); },
+    scheduleDelay() { task.delay(0.3, () => { delays += 1; }); },
+    state() { return { timeouts, delays }; },
+};
+"#;
+    let script = Script::new("lazy_clock", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let module = script.module().expect("module");
+    let sched_timeout = script
+        .with_ctx(|ctx| module.get_fn(ctx, "scheduleTimeout"))
+        .flatten()
+        .expect("scheduleTimeout");
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    let get = |s: &Script, k: &str| s.query("state", []).expect("state").get(k).as_i64();
+
+    // 30 idle polls advance virtual clock to 3.0 s without entering the VM.
+    let calls_before = rt.state.metrics().vm_calls;
+    for _ in 0..30 {
+        rt.frame(0.1);
+    }
+    assert_eq!(rt.state.metrics().vm_calls, calls_before);
+    assert_eq!(rt.state.next_deadline(), None);
+
+    // Scheduling setTimeout via with_ctx after idle polls syncs Sched to 3.0 s.
+    rt.state
+        .with_ctx(|ctx| {
+            ctx.call_fn_val(sched_timeout.val(ctx), Val::UNDEFINED, &[])
+                .expect("scheduleTimeout");
+        })
+        .expect("with_ctx");
+    let due = rt.state.next_deadline().expect("timeout deadline");
+    assert!((3.24..=3.28).contains(&due), "got {due}");
+    rt.frame(0.15);
+    assert_eq!(get(&rt.state, "timeouts"), Some(0));
+    assert_eq!(rt.state.next_deadline(), Some(due));
+    rt.frame(0.15);
+    assert_eq!(get(&rt.state, "timeouts"), Some(1));
+    assert_eq!(rt.state.next_deadline(), None);
+
+    // Another 20 idle polls advance virtual clock to 5.3 s before scheduling task.delay via call().
+    for _ in 0..20 {
+        rt.frame(0.1);
+    }
+    rt.state.call("scheduleDelay", []).expect("scheduleDelay");
+    let delay_due = rt.state.next_deadline().expect("delay deadline");
+    assert!((5.59..=5.63).contains(&delay_due), "got {delay_due}");
+    rt.frame(0.2);
+    assert_eq!(get(&rt.state, "delays"), Some(0));
+    rt.frame(0.15);
+    assert_eq!(get(&rt.state, "delays"), Some(1));
+    assert_eq!(rt.state.next_deadline(), None);
+}

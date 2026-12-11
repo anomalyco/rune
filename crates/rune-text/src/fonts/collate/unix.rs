@@ -17,6 +17,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::ffi::{CStr, c_void};
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use super::fallback;
@@ -137,11 +138,13 @@ unsafe fn load_sym<F: Copy>(handle: *mut c_void, name: &CStr) -> Option<F> {
 }
 
 fn load_icu_syms(handle: *mut c_void, suffix: Option<u32>) -> Option<Icu> {
+    // Exact upper bound: `_` + up to 10 `u32` digits + the trailing NUL, so no regrowth.
     let resolve = |base: &str| -> Vec<u8> {
-        let mut s = match suffix {
-            Some(ver) => format!("{base}_{ver}"),
-            None => base.to_owned(),
-        };
+        let mut s = String::with_capacity(base.len() + 12);
+        s.push_str(base);
+        if let Some(ver) = suffix {
+            write!(s, "_{ver}").ok();
+        }
         s.push('\0');
         s.into_bytes()
     };
@@ -179,8 +182,11 @@ fn try_dlopen_icu(soname: &CStr, suffix: Option<u32>) -> Option<Icu> {
 fn icu() -> Option<&'static Icu> {
     static ICU: OnceLock<Option<Icu>> = OnceLock::new();
     ICU.get_or_init(|| {
+        // One buffer for every versioned soname probe.
+        let mut soname = String::with_capacity(24);
         for ver in (ICU_MAJOR_MIN..=ICU_MAJOR_MAX).rev() {
-            let soname = format!("libicui18n.so.{ver}\0");
+            soname.clear();
+            write!(soname, "libicui18n.so.{ver}\0").ok();
             if let Ok(cstr) = CStr::from_bytes_with_nul(soname.as_bytes())
                 && let Some(found) = try_dlopen_icu(cstr, Some(ver))
             {

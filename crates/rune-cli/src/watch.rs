@@ -141,27 +141,29 @@ fn walk_recursive(root: &Path, dir: &Path, out: &mut Vec<String>) {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         if file_type.is_symlink() {
             continue;
         }
+        // Build the joined `PathBuf` only for entries that are walked or kept. A non-UTF-8 name
+        // never equals an ASCII skip name, so `to_str` matches the lossy comparison.
         if file_type.is_dir() {
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if SKIP_DIRS.iter().any(|skip| *skip == name_str) {
+            if name.to_str().is_some_and(|n| SKIP_DIRS.contains(&n)) {
                 continue;
             }
-            walk_recursive(root, &path, out);
-        } else if file_type.is_file()
-            && !is_ignored_file(&path)
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            let posix = crate::glob::normalize_rel(&rel.to_string_lossy());
-            if !posix.is_empty() {
-                out.push(posix);
+            walk_recursive(root, &entry.path(), out);
+        } else if file_type.is_file() {
+            let path = entry.path();
+            if !is_ignored_file(&path)
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let posix = crate::glob::normalize_rel(&rel.to_string_lossy());
+                if !posix.is_empty() {
+                    out.push(posix);
+                }
             }
         }
     }

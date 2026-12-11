@@ -58,13 +58,11 @@ fn decode_gradient_stops(
         rgb_stops.push((pos, [r, g, b]));
     }
     let alpha_start = color_count * 4;
-    let mut alpha_stops: Vec<(f32, f32)> = Vec::new();
-    if alpha_start < nums.len() {
-        let pairs = ((nums.len() - alpha_start) / 2).min(MAX_GRADIENT_STOPS);
-        for idx in 0..pairs {
-            let base = alpha_start + idx * 2;
-            alpha_stops.push((nums[base].clamp(0.0, 1.0), nums[base + 1].clamp(0.0, 1.0)));
-        }
+    let pairs = (nums.len().saturating_sub(alpha_start) / 2).min(MAX_GRADIENT_STOPS);
+    let mut alpha_stops: Vec<(f32, f32)> = Vec::with_capacity(pairs);
+    for idx in 0..pairs {
+        let base = alpha_start + idx * 2;
+        alpha_stops.push((nums[base].clamp(0.0, 1.0), nums[base + 1].clamp(0.0, 1.0)));
     }
     let sample_alpha = |t: f32| -> f32 {
         if alpha_stops.is_empty() {
@@ -166,7 +164,7 @@ pub(super) fn parse_gradient_track(
     };
 
     if stops_keyframes.len() <= 1 && start_track.is_constant() && end_track.is_constant() {
-        let stops = stops_keyframes.first().map(|(_, s, _)| s.as_slice()).unwrap_or(&[]);
+        let stops = stops_keyframes.first().map_or(&[][..], |(_, s, _)| s.as_slice());
         let stop_units = stop_heap_units(stops.len());
         if stop_units > 0 {
             ctx.count_keyframes(stop_units)?;
@@ -180,13 +178,11 @@ pub(super) fn parse_gradient_track(
     }
 
     // Collect unified timeline timestamps across start, end, and stop keyframes.
-    let mut times: Vec<f64> = Vec::new();
-    for k in start_track.iter_keys() {
-        times.push(k.time as f64);
-    }
-    for k in end_track.iter_keys() {
-        times.push(k.time as f64);
-    }
+    let mut times: Vec<f64> = Vec::with_capacity(
+        (start_track.key_count() + end_track.key_count() + stops_keyframes.len()).max(1),
+    );
+    times.extend(start_track.iter_keys().map(|k| k.time as f64));
+    times.extend(end_track.iter_keys().map(|k| k.time as f64));
     for &(t, _, _) in &stops_keyframes {
         if t >= 0.0 {
             times.push(t);
@@ -320,7 +316,8 @@ pub(super) fn combine_pair_tracks(
         return Ok(Track::try_from_keys(keys)
             .unwrap_or_else(|| Track::constant([tx.sample(0.0), y])));
     }
-    let mut times = Vec::new();
+    // `collect_track_times` pushes one time per key.
+    let mut times = Vec::with_capacity(tx.key_count() + ty.key_count());
     let mut non_linear = false;
     collect_track_times(tx, &mut times, &mut non_linear);
     collect_track_times(ty, &mut times, &mut non_linear);
@@ -453,7 +450,8 @@ pub(super) fn parse_transform(
         return Ok((track, opacity));
     }
 
-    let mut times = Vec::new();
+    let keys = [anchor.key_count(), position.key_count(), scale.key_count(), rotate.key_count(), skew.key_count(), skew_axis.key_count()];
+    let mut times = Vec::with_capacity(keys.iter().sum());
     let mut non_linear = false;
     collect_track_times(&anchor, &mut times, &mut non_linear);
     collect_track_times(&position, &mut times, &mut non_linear);

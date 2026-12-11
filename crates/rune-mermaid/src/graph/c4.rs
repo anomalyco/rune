@@ -9,7 +9,7 @@ use rune::{Color, TextStyle, oklch};
 
 use crate::canvas::{Scene, measure_wrap};
 use crate::chart::{bold, ink, small};
-use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, PERSON, draw_layered};
+use crate::layout::draw::{CardNode, ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, PERSON, draw_layered};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::layout::layered::Spacing;
 use crate::{DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, clean_quoted, word};
@@ -97,18 +97,17 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
             continue;
         };
         let name = l[..open].trim();
-        let (args, named) = args(&l[open + 1..close]);
+        let (args, mut named) = args(&l[open + 1..close]);
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
         if let Some(kind) = boundary(name) {
             if stack.len() >= MAX_DEPTH {
                 return Err(ParseFail::DepthLimit(MAX_DEPTH));
             }
-            let ty = args.get(2).cloned().filter(|t| !t.is_empty()).or_else(|| kind.map(str::to_owned));
-            let label = args.get(1).or(args.first()).cloned().unwrap_or_default();
-            let title = match ty {
-                Some(t) => format!("{label}\n[{t}]"),
-                None => label,
-            };
+            let ty = args.get(2).map(String::as_str).filter(|t| !t.is_empty()).or(kind);
+            let mut title = args.get(1).or(args.first()).cloned().unwrap_or_default();
+            if let Some(t) = ty {
+                push_bracketed(&mut title, t);
+            }
             d.boundaries.push(Boundary { title, parent: stack.last().copied() });
             if l[close + 1..].trim_start().starts_with('{') {
                 stack.push(d.boundaries.len() - 1);
@@ -119,14 +118,14 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
                 continue;
             };
             let (techn, descr) = if matches!(base, Base::Container | Base::Component) { (arg(2), arg(3)) } else { (String::new(), arg(2)) };
-            let techn = named.get("techn").cloned().unwrap_or(techn);
-            let descr = named.get("descr").cloned().unwrap_or(descr);
+            let techn = named.remove("techn").unwrap_or(techn);
+            let descr = named.remove("descr").unwrap_or(descr);
             ids.insert(alias.clone(), d.elements.len());
             d.elements.push(Element { base, store, external, label: arg(1), techn, descr, boundary: stack.last().copied() });
         } else if let Some((both, way, indexed)) = relation(name) {
             let a = if indexed { &args[args.len().min(1)..] } else { &args[..] };
             let get = |i: usize| a.get(i).cloned().unwrap_or_default();
-            let techn = named.get("techn").cloned().unwrap_or_else(|| get(3));
+            let techn = named.remove("techn").unwrap_or_else(|| get(3));
             rels.push(Rel { from: get(0), to: get(1), label: get(2), techn, both, way });
         } else if !name.starts_with("Update") {
             skipped.record(line.line, l);
@@ -141,7 +140,7 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
         n += 1;
         let mut label = if dynamic { format!("{n}: {}", r.label) } else { r.label };
         if !r.techn.is_empty() {
-            label = format!("{label}\n[{}]", r.techn);
+            push_bracketed(&mut label, &r.techn);
         }
         let other = if r.both { Head::Arrow } else { Head::None };
         let (from, to, start, end) = match r.way {
@@ -156,6 +155,14 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
         return Err(skipped.into_no_items());
     }
     Ok(d)
+}
+
+/// Appends `\n[t]` to `label` in place: a boundary's type or a relationship's technology.
+fn push_bracketed(label: &mut String, t: &str) {
+    label.reserve(t.len() + 3);
+    label.push_str("\n[");
+    label.push_str(t);
+    label.push(']');
 }
 
 /// Positional arguments, unquoted, and `$name="value"` ones by name.
@@ -241,7 +248,7 @@ fn stereotype(e: &Element) -> String {
         Store::Db => "_db",
         Store::Queue => "_queue",
     };
-    format!("«{}{base}{store}»", if e.external { "external_" } else { "" })
+    ["«", if e.external { "external_" } else { "" }, base, store, "»"].concat()
 }
 
 /// C4's blues, deepest for people; external elements in grey.
@@ -266,7 +273,7 @@ pub(crate) fn draw(d: &C4, paint: &DiagramStyle, hover: Option<(Hover, Color)>) 
         .elements
         .iter()
         .map(|e| {
-            let techn = if e.techn.is_empty() { String::new() } else { format!("[{}]", e.techn) };
+            let techn = if e.techn.is_empty() { String::new() } else { ["[", e.techn.as_str(), "]"].concat() };
             let lines: Vec<_> = [(stereotype(e), fonts[0]), (e.label.clone(), fonts[1]), (techn, fonts[2]), (e.descr.clone(), note)]
                 .into_iter()
                 .filter(|(t, _)| !t.is_empty())
@@ -285,7 +292,7 @@ pub(crate) fn draw(d: &C4, paint: &DiagramStyle, hover: Option<(Hover, Color)>) 
             }
             let f = fill(e);
             let border = oklch((f.to_oklab()[0] - 0.1).max(0.2), 0.06, 252.0);
-            DrawNode::Card { shape, lines, size: [w.max(150.0), h.max(64.0)], cluster: e.boundary, colors: [f, border, ink(f)], person }
+            DrawNode::Card(Box::new(CardNode { shape, lines, size: [w.max(150.0), h.max(64.0)], cluster: e.boundary, colors: [f, border, ink(f)], person }))
         })
         .collect();
     let clusters: Vec<ClusterSpec> = d.boundaries.iter().map(|b| ClusterSpec { title: b.title.clone(), parent: b.parent }).collect();

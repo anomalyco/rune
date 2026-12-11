@@ -1,0 +1,128 @@
+//! The system's notification permission for this app (`permission`, `request_permission`).
+
+use std::sync::Arc;
+
+use crate::{PermissionHandler, permission_handler};
+
+/// Whether the system allows this app to deliver notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Permission {
+    /// Notifications are allowed (macOS `Authorized` / `Ephemeral`, Windows `Enabled`, Linux
+    /// with an active notification backend).
+    Allowed,
+    /// Notifications are allowed quietly, delivered to Notification Center without banners or
+    /// sound (macOS `Provisional`).
+    Provisional,
+    /// The user has not been asked yet (macOS `NotDetermined`); call
+    /// [`request_permission`](crate::request_permission) to ask without posting a notification.
+    NotDetermined,
+    /// Notifications are turned off or explicitly blocked (macOS `Denied`; Windows
+    /// `DisabledForApplication`, `DisabledForUser`, `DisabledByGroupPolicy`, or
+    /// `DisabledByManifest`; Linux D-Bus `AccessDenied` / `InteractiveAuthorizationRequired` or
+    /// portal `NotAllowed`).
+    Denied,
+    /// This process cannot check or post notifications (not a `.app` bundle on macOS, not
+    /// registered or adopted on Windows, no notification server on Linux, or an unsupported
+    /// platform).
+    Unavailable,
+}
+
+impl Permission {
+    /// Whether notifications can be delivered (`Allowed` or `Provisional`).
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allowed | Self::Provisional)
+    }
+}
+
+/// Maps Apple's `UNAuthorizationStatus` (`NSInteger`) to [`Permission`].
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+pub(crate) fn permission_from_un_authorization_status(status: isize) -> Permission {
+    match status {
+        0 => Permission::NotDetermined,
+        1 => Permission::Denied,
+        2 | 4 => Permission::Allowed,
+        3 => Permission::Provisional,
+        _ => Permission::Unavailable,
+    }
+}
+
+/// Reads the system's notification permission for this app and passes it to `cb`, without
+/// prompting the user or posting a notification.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it).
+///
+/// - **macOS:** queries `UNUserNotificationCenter::getNotificationSettingsWithCompletionHandler:`
+///   when `available()`, reporting `NotDetermined`, `Denied`, `Allowed`, or `Provisional`;
+///   reports `Unavailable` outside a `.app` bundle.
+/// - **Windows:** reads `ToastNotifier::Setting()` for the registered `AppUserModelID`,
+///   reporting `Allowed` when enabled (or when `Setting()` returns `ERROR_NOT_FOUND` for a newly
+///   registered `AppUserModelID` with no per-app settings entry yet), `Denied` when disabled (for
+///   the app, for the user, by group policy, or by manifest), or `Unavailable` before
+///   `register`/`adopt` or if the query fails for another reason.
+/// - **Linux:** reports `Allowed` when a notification backend answers on the session bus,
+///   `Denied` when the bus, daemon, or portal returns `AccessDenied`,
+///   `InteractiveAuthorizationRequired`, or `org.freedesktop.portal.Error.NotAllowed`, and
+///   `Unavailable` otherwise. When the backend has not been probed yet, `cb` is queued until the
+///   background worker's initial probe completes so the calling thread never blocks.
+/// - **Elsewhere:** reports `Unavailable`.
+pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    #[cfg(target_os = "android")]
+    crate::android::permission(cb);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if crate::available() {
+        crate::apple::permission(cb);
+    } else {
+        cb(Permission::Unavailable);
+    }
+    #[cfg(target_os = "linux")]
+    crate::linux::permission(cb);
+    #[cfg(target_os = "windows")]
+    cb(crate::windows::permission());
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
+    cb(Permission::Unavailable);
+}
+
+/// Asks the user for notification permission without posting a notification, and passes the
+/// resulting [`Permission`] to `cb`.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it).
+///
+/// - **macOS:** calls `UNUserNotificationCenter::requestAuthorizationWithOptions:` (alert and
+///   badge, matching [`post`](crate::post)'s silent default) when `available()`, prompting the user when the
+///   status is `NotDetermined` and reporting `Allowed` or `Denied`. Reports `Unavailable`
+///   outside a `.app` bundle.
+/// - **Windows & Linux:** there is no system permission prompt; reports the same status as
+///   [`permission`] without posting anything.
+/// - **Elsewhere:** reports `Unavailable`.
+pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    #[cfg(target_os = "android")]
+    crate::android::request_permission(cb);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if crate::available() {
+        crate::apple::request_permission(cb);
+    } else {
+        cb(Permission::Unavailable);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+    permission(cb);
+}
+
+/// Calls `f` whenever the system notification [`Permission`] changes while the process runs, from
+/// any thread (wake the app's loop from it).
+///
+/// - **Linux:** starts the background D-Bus worker (if not already running) and observes
+///   `org.freedesktop.DBus::NameOwnerChanged` for `org.freedesktop.Notifications` (and, inside a
+///   Flatpak sandbox, `org.freedesktop.portal.Desktop`), reporting live transitions between
+///   `Allowed`, `Denied`, and `Unavailable` as the notification daemon starts, restarts, exits, or
+///   denies access. Read the current snapshot with [`permission`].
+/// - **Elsewhere:** stores the handler without starting a background observer.
+pub fn on_permission_change(f: impl Fn(Permission) + Send + Sync + 'static) {
+    let f: PermissionHandler = Arc::new(f);
+    let prev = permission_handler().lock().unwrap_or_else(|e| e.into_inner()).replace(f);
+    drop(prev);
+    #[cfg(target_os = "linux")]
+    crate::linux::prepare();
+}

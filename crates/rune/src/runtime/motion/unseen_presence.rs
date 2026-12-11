@@ -35,6 +35,24 @@ impl UnseenScratch {
     }
 }
 
+/// Whether `nodes[i]` or an ancestor hides the subtree at rest via `El::group_opacity(rest, _)`
+/// with effective rest opacity below `1/512`.
+fn rest_group_hidden(nodes: &[Node], i: usize) -> bool {
+    let mut cur = Some(i);
+    let mut rest_alpha = 1.0f32;
+    while let Some(k) = cur {
+        let n = &nodes[k];
+        if let Some(g) = n.vis.group_opacity {
+            rest_alpha *= g[0].max(0.0);
+            if rest_alpha < 1.0 / 512.0 {
+                return true;
+            }
+        }
+        cur = n.parent().filter(|&p| p < k);
+    }
+    false
+}
+
 impl RuntimeCore {
     /// Per node of the last build: neither it nor anything under it drew. Empty before the first
     /// build and after a commit, until the next one draws.
@@ -50,7 +68,7 @@ impl RuntimeCore {
         if !self.tree.built || self.paint.seen().len() != self.tree.nodes.len() || self.paint.inh_scratch.len() != self.tree.nodes.len() {
             return;
         }
-        nothing.extend_from_slice(self.paint.seen());
+        self.paint.seen().extend_bools_into(nothing);
         mark_ancestors(&self.tree.nodes, nothing);
         for (seen, h) in nothing.iter_mut().zip(&self.paint.inh_scratch) { *seen = !*seen || h.opacity < 1.0 / 512.0; }
     }
@@ -80,6 +98,21 @@ impl RuntimeCore {
         unseen.get(i).copied().unwrap_or(false) && nodes[i].matched.is_none()
     }
 
+    /// Node `i` of the commit mounts out of sight: either out of sight before and after
+    /// (`enters_unseen`), or hidden at rest under an `El::group_opacity` whose effective rest
+    /// opacity is invisible (`< 1/512`). While `unseen_before_and_after` counts `g[0].max(g[1])`
+    /// so existing hover-revealable elements keep riding a widening parent's layout spring, a
+    /// newly mounting subtree hidden at rest by `group_opacity` lands its presence entrance at
+    /// once (`Mount::Initial`) so a hidden `Transition::opacity()` fade does not fight
+    /// `group_motion` or `P_HOVER` when hover reveals it right after mount. A matched element
+    /// still flies to its match.
+    pub(in crate::runtime) fn mounts_unseen(&self, nodes: &[Node], unseen: &[bool], i: usize) -> bool {
+        if nodes[i].matched.is_some() {
+            return false;
+        }
+        unseen.get(i).copied().unwrap_or(false) || rest_group_hidden(nodes, i)
+    }
+
     /// Ends the exits that drew nothing last frame. A flight paints outside its clips, so it stays.
     pub(in crate::runtime) fn end_unseen_exits(&mut self) {
         if !self.tree.built || self.scene.exiting().is_empty() { return; }
@@ -103,6 +136,22 @@ impl RuntimeCore {
         { self.motion.unseen_exit_checks += checks; }
         if unmount.len() > 1 {
             unmount.sort_unstable_by_key(|&(i, _)| i);
+        }
+        if self.tracing() && !unmount.is_empty() {
+            let ids: HashSet<NodeId> = unmount.iter().map(|&(_, id)| id).collect();
+            let len = self.tree.nodes.len();
+            for (j, n) in self.tree.nodes.iter().enumerate() {
+                let (mut cur, mut steps) = (Some(j), 0usize);
+                while let Some(k) = cur {
+                    if ids.contains(&self.tree.nodes[k].id) {
+                        self.motion.landed.note_gone(n.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+                        break;
+                    }
+                    steps += 1;
+                    if steps >= len { break; }
+                    cur = self.tree.nodes[k].parent();
+                }
+            }
         }
         for (_, id) in unmount {
             self.scene.unmount(id);
@@ -158,7 +207,13 @@ impl RuntimeCore {
         }
         if !land.is_empty() {
             self.paint.fast.last_build_landed_entrance = true;
-            for id in land { self.scene.enter_now(id); }
+            let tracing = self.tracing();
+            for id in land {
+                if tracing {
+                    self.motion.landed.note_next_build(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+                }
+                self.scene.enter_now(id);
+            }
         }
     }
 
@@ -196,13 +251,20 @@ impl RuntimeCore {
         inner.resize(nodes.len(), (window, [0.0f64; 2], [0.0f64; 2]));
         after.clear();
         after.resize(nodes.len(), false);
-        // Per node: the opacity it rests at, its ancestors' included. A live opacity or a loop
-        // may show it whatever it rests at.
+        // Per node: the highest opacity it can show without a new commit, its ancestors' included.
+        // A live opacity, a loop, or a hover-revealed `El::group_opacity` may show it mid-flight.
         alpha.clear();
         alpha.resize(nodes.len(), 1.0f32);
         for (i, n) in nodes.iter().enumerate() {
-            // A hover group's hidden actions (`El::group_opacity`) rest at their rest level.
-            let own = if n.looping.is_some() || n.live.iter().any(|b| b.property == crate::live::Property::Opacity) { 1.0 } else { n.vis.opacity * n.vis.group_opacity.map_or(1.0, |g| g[0].max(0.0)) };
+            // A hover group's actions (`El::group_opacity`) show at their hovered level once the
+            // pointer or focus arrives, which may happen while their layout is still moving:
+            // landing them unseen would place them at their destination apart from a moving
+            // parent. Hit testing counts that level too (`Inh::hit_opacity`).
+            let own = if n.looping.is_some() || n.live.iter().any(|b| b.property == crate::live::Property::Opacity) {
+                1.0
+            } else {
+                n.vis.opacity * n.vis.group_opacity.map_or(1.0, |g| g[0].max(g[1]).max(0.0))
+            };
             alpha[i] = own * n.parent().filter(|&p| p < i).map_or(1.0, |p| alpha[p]);
             let (clip, shift_min, shift_max) = match n.parent() {
                 Some(p) if n.above.is_none() && p < i => inner[p],

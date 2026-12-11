@@ -11,10 +11,11 @@
 #![allow(unsafe_code)]
 
 use super::LayerSurface;
-use super::gpu::Device;
+use super::gpu::{Device, hr_err_cold};
 use super::machine::{LayerColorSpace, layer_input_space};
 use super::mf::{self, Picture};
 use crate::native_surface::Orient;
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,7 +68,7 @@ pub(super) struct Layer {
     context: ID3D11VideoContext1,
     processor: Option<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, ID3D11VideoProcessorOutputView)>,
     /// Input views of the decoder's textures, by texture and array slice.
-    inputs: Vec<(usize, u32, ID3D11VideoProcessorInputView)>,
+    inputs: VecDeque<(usize, u32, ID3D11VideoProcessorInputView)>,
     picture: Picture,
 }
 
@@ -95,7 +96,7 @@ impl Layer {
         // writes is owned by this layer. The swap chain is made on the decoders' live device.
         unsafe {
             let mut handle = HANDLE::default();
-            create(ALL_ACCESS, std::ptr::null(), &mut handle).ok().map_err(|e| format!("composition surface: {}", e.message()))?;
+            create(ALL_ACCESS, std::ptr::null(), &mut handle).ok().map_err(|e| hr_err_cold("composition surface", &e))?;
             let swap = match swap_chain(&device, handle, buffer) {
                 Ok(swap) => swap,
                 Err(e) => {
@@ -105,7 +106,7 @@ impl Layer {
             };
             let video: ID3D11VideoDevice = device.device.cast().map_err(|_| "no video processor")?;
             let context: ID3D11VideoContext1 = device.context.cast().map_err(|_| "no video processor")?;
-            Ok(Layer { id: next_id(), swap, handle, size, buffer, video, context, processor: None, inputs: Vec::new(), picture })
+            Ok(Layer { id: next_id(), swap, handle, size, buffer, video, context, processor: None, inputs: VecDeque::new(), picture })
         }
     }
 
@@ -124,7 +125,7 @@ impl Layer {
         // The output view holds the old buffer: it goes before the buffers are made again.
         self.processor = None;
         // SAFETY: no view of the swap chain's buffers is alive.
-        unsafe { self.swap.ResizeBuffers(0, buffer.0, buffer.1, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS) }.map_err(|e| format!("resize video layer: {}", e.message()))?;
+        unsafe { self.swap.ResizeBuffers(0, buffer.0, buffer.1, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS) }.map_err(|e| hr_err_cold("resize video layer", &e))?;
         self.size = size;
         self.buffer = buffer;
         Ok(())
@@ -144,13 +145,13 @@ impl Layer {
                 desc.Anonymous.Texture2D = D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: index };
                 let mut view = None;
                 // SAFETY: a view of a live decoder texture on this device.
-                unsafe { self.video.CreateVideoProcessorInputView(texture, enumerator, &desc, Some(&mut view)) }.map_err(|e| format!("video input: {}", e.message()))?;
+                unsafe { self.video.CreateVideoProcessorInputView(texture, enumerator, &desc, Some(&mut view)) }.map_err(|e| hr_err_cold("video input", &e))?;
                 let view = view.ok_or("video input")?;
                 // A decoder cycles a handful of textures; a new decoder's are new keys.
                 if self.inputs.len() >= 32 {
-                    self.inputs.remove(0);
+                    self.inputs.pop_front();
                 }
-                self.inputs.push((key, index, view.clone()));
+                self.inputs.push_back((key, index, view.clone()));
                 view
             }
         };
@@ -159,14 +160,14 @@ impl Layer {
         let done = unsafe { self.context.VideoProcessorBlt(processor, output, 0, std::slice::from_ref(&stream)) };
         // SAFETY: drops the reference the stream took above, once.
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
-        done.map_err(|e| format!("scale picture: {}", e.message()))
+        done.map_err(|e| hr_err_cold("scale picture", &e))
     }
 
     /// Shows the last blitted picture at the display's next refresh.
     pub(super) fn present(&self) -> Result<(), String> {
         // SAFETY: a present on this layer's swap chain.
         let presented = unsafe { self.swap.Present(1, DXGI_PRESENT(0)) };
-        presented.ok().map_err(|e| format!("present video layer: {}", e.message()))
+        presented.ok().map_err(|e| hr_err_cold("present video layer", &e))
     }
 
     /// The video processor for this clip and this size, writing into buffer 0 (which D3D11 moves
@@ -186,12 +187,12 @@ impl Layer {
         };
         // SAFETY: video processor setup on this device; the buffer is the swap chain's own.
         unsafe {
-            let enumerator = self.video.CreateVideoProcessorEnumerator(&desc).map_err(|e| format!("video processor: {}", e.message()))?;
-            let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| format!("video processor: {}", e.message()))?;
-            let buffer: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(|e| format!("video layer buffer: {}", e.message()))?;
+            let enumerator = self.video.CreateVideoProcessorEnumerator(&desc).map_err(|e| hr_err_cold("video processor", &e))?;
+            let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| hr_err_cold("video processor", &e))?;
+            let buffer: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(|e| hr_err_cold("video layer buffer", &e))?;
             let out = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() };
             let mut output = None;
-            self.video.CreateVideoProcessorOutputView(&buffer, &enumerator, &out, Some(&mut output)).map_err(|e| format!("video output: {}", e.message()))?;
+            self.video.CreateVideoProcessorOutputView(&buffer, &enumerator, &out, Some(&mut output)).map_err(|e| hr_err_cold("video output", &e))?;
             let c = &self.context;
             c.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             // No denoising, edge enhancement or other "improvements": the picture as decoded.
@@ -234,12 +235,12 @@ unsafe fn swap_chain(device: &Device, handle: HANDLE, size: (u32, u32)) -> Resul
     };
     // SAFETY: the decoders' live device and a composition surface handle this layer owns.
     unsafe {
-        let factory: IDXGIFactoryMedia = device.device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetParent()).map_err(|e| format!("DXGI media factory: {}", e.message()))?;
+        let factory: IDXGIFactoryMedia = device.device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetParent()).map_err(|e| hr_err_cold("DXGI media factory", &e))?;
         let swap: IDXGISwapChain3 = factory
             .CreateSwapChainForCompositionSurfaceHandle(&device.device, Some(handle), &desc, None)
             .and_then(|s| s.cast())
-            .map_err(|e| format!("video layer: {}", e.message()))?;
-        swap.SetColorSpace1(OUTPUT_COLOR_SPACE).map_err(|e| format!("video layer colours: {}", e.message()))?;
+            .map_err(|e| hr_err_cold("video layer", &e))?;
+        swap.SetColorSpace1(OUTPUT_COLOR_SPACE).map_err(|e| hr_err_cold("video layer colours", &e))?;
         Ok(swap)
     }
 }

@@ -66,7 +66,7 @@ impl RuntimeCore {
         let rotating = has_rot_loop
             && self.motion.loop_runs(node_id, self.scene.store().node_time(node_id), self.reduced_motion);
         // `El::mirror_in_rtl`: the drawing mirrors (its turn already runs the other way).
-        let facing = match (n.flow, n.vis.mirror_rtl) {
+        let facing = match (n.flow(), n.vis.mirror_rtl) {
             (crate::el::Flow::Rtl, true) => crate::text::Facing::Mirrored,
             _ => crate::text::Facing::Upright,
         };

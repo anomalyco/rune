@@ -22,6 +22,7 @@ mod abi_tests;
 pub mod cpu;
 pub mod glass;
 mod gpu;
+mod prim;
 mod render;
 mod resolve;
 #[cfg(test)]
@@ -34,10 +35,12 @@ pub use glass::GlassCapacityError;
 pub use glass::GlassLight;
 pub use glass::GlassRenderer;
 pub use glass::GlassSettings;
+pub use prim::Light;
+pub use prim::Prim;
 pub use resolve::OutputAlpha;
 pub use resolve::OutputResolve;
 pub use resolve::ResolveMode;
-use gpu::{BindCache, bgl, bind, compute, gi_section, layout, module, texture, tv};
+use gpu::{BindCache, bgl, bind, compute, gi_module, layout, module, texture, tv};
 use targets::Targets;
 
 use bytemuck::{Pod, Zeroable};
@@ -51,251 +54,6 @@ pub const FLAG_RAISED: u32 = 4;
 pub const FLAG_GI_HINT: u32 = 8;
 /// Its own pixels skip lighting and show the designed colour; it still casts, occludes and glows into the GI.
 pub const FLAG_UNLIT: u32 = 16;
-
-/// One lit primitive, in device pixels. Mirrors Rune's `Instance` rect/radii plus lighting fields.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub struct Prim {
-    /// x, y, w, h
-    pub rect: [f32; 4],
-    /// top-left, top-right, bottom-right, bottom-left
-    pub radii: [f32; 4],
-    /// bottom z, top z, bevel width, bevel height
-    pub z: [f32; 4],
-    /// gloss, roughness, flags, unused
-    pub mat: [f32; 4],
-    /// linear emitted radiance rgb (GI), unused
-    pub emit: [f32; 4],
-    /// albedo rgb for bounce, unused
-    pub albedo: [f32; 4],
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<Prim>() == 96);
-    assert!(std::mem::offset_of!(Prim, rect) == 0);
-    assert!(std::mem::offset_of!(Prim, radii) == 16);
-    assert!(std::mem::offset_of!(Prim, z) == 32);
-    assert!(std::mem::offset_of!(Prim, mat) == 48);
-    assert!(std::mem::offset_of!(Prim, emit) == 64);
-    assert!(std::mem::offset_of!(Prim, albedo) == 80);
-};
-
-impl Prim {
-    /// A flat surface (receives light, casts nothing).
-    pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Prim {
-        Prim {
-            rect: [x, y, w, h],
-            radii: [0.0; 4],
-            z: [0.0, 0.0, 0.0, 0.0],
-            mat: [0.0, 0.6, 0.0, 0.0],
-            emit: [0.0; 4],
-            albedo: [0.5, 0.5, 0.5, 0.0],
-        }
-    }
-
-    pub fn radius(mut self, r: f32) -> Prim {
-        self.radii = [r; 4];
-        self
-    }
-
-    pub fn radii(mut self, r: [f32; 4]) -> Prim {
-        self.radii = r;
-        self
-    }
-
-    /// Sit on a surface at height `z` (a chip on a card): the base for `raised`, and the receiver height.
-    pub fn on(mut self, z: f32) -> Prim {
-        self.z[0] = z;
-        self.z[1] = z;
-        self
-    }
-
-    /// Stand `height` px proud of its base and cast shadows.
-    pub fn raised(mut self, height: f32) -> Prim {
-        self.z[1] = self.z[0] + height;
-        self.set(FLAG_OCCLUDER, height > 0.0)
-    }
-
-    /// Float between `bottom` and `top` (a popover): its shadow detaches from it.
-    pub fn floating(mut self, bottom: f32, top: f32) -> Prim {
-        self.z[0] = bottom;
-        self.z[1] = top;
-        self.set(FLAG_OCCLUDER, true)
-    }
-
-    /// Bevel the edge: `width` px of rounded shoulder rising `height` px, for normals and highlights.
-    pub fn bevel(mut self, width: f32, height: f32) -> Prim {
-        self.z[2] = width;
-        self.z[3] = height;
-        self.set(FLAG_RAISED, width > 0.0)
-    }
-
-    pub fn gloss(mut self, gloss: f32, roughness: f32) -> Prim {
-        self.mat[0] = gloss;
-        self.mat[1] = roughness;
-        self
-    }
-
-    /// Glow with linear radiance `rgb` (feeds the GI pass; the pixel itself is never darkened).
-    pub fn emissive(mut self, rgb: [f32; 3]) -> Prim {
-        self.emit = [rgb[0], rgb[1], rgb[2], 0.0];
-        let on = rgb.iter().any(|c| *c > 0.0);
-        self.set(FLAG_EMISSIVE, on)
-    }
-
-    /// Draw this surface at its designed colour: no ambient, direct light, GI or specular on its own pixels (text
-    /// on it too); exposure and the air in front (shafts, bulbs) still apply. With `emissive`, a glowing element
-    /// that lights its neighbours but keeps its hue under a lamp.
-    ///
-    /// ```
-    /// use rune_light::{FLAG_EMISSIVE, FLAG_UNLIT, Prim};
-    ///
-    /// let glow = Prim::rect(16.0, 16.0, 80.0, 32.0)
-    ///     .emissive([0.06, 0.32, 1.7])
-    ///     .unlit();
-    /// assert_eq!(glow.flags() & (FLAG_EMISSIVE | FLAG_UNLIT), FLAG_EMISSIVE | FLAG_UNLIT);
-    /// ```
-    pub fn unlit(self) -> Prim {
-        self.set(FLAG_UNLIT, true)
-    }
-
-    /// Turn this rect into a GI hint: the region where the extra emission texture may glow (around an electric
-    /// border, say), so the cascades' sphere tracing slows down there instead of stepping over it.
-    pub fn gi_hint(mut self) -> Prim {
-        self.mat[2] = FLAG_GI_HINT as f32;
-        self
-    }
-
-    pub fn albedo(mut self, rgb: [f32; 3]) -> Prim {
-        self.albedo = [rgb[0], rgb[1], rgb[2], 0.0];
-        self
-    }
-
-    pub fn flags(&self) -> u32 {
-        self.mat[2] as u32
-    }
-
-    fn set(mut self, flag: u32, on: bool) -> Prim {
-        let f = if on { self.flags() | flag } else { self.flags() & !flag };
-        self.mat[2] = f as f32;
-        self
-    }
-
-    /// From a Rune uber-quad instance's rect and radii (device px); lighting fields start flat.
-    pub fn from_rune(rect: [f32; 4], radii: [f32; 4]) -> Prim {
-        Prim::rect(rect[0], rect[1], rect[2], rect[3]).radii(radii)
-    }
-}
-
-/// A light, in device pixels. `z` is height above the UI plane.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub struct Light {
-    /// x, y, z, source radius
-    pub pos: [f32; 4],
-    /// linear rgb × intensity, range
-    pub color: [f32; 4],
-    /// spot axis (unit), half-angle (0 = point)
-    pub axis: [f32; 4],
-    /// shafts, bulb glow, specular, softness
-    pub extra: [f32; 4],
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<Light>() == 64);
-    assert!(std::mem::offset_of!(Light, pos) == 0);
-    assert!(std::mem::offset_of!(Light, color) == 16);
-    assert!(std::mem::offset_of!(Light, axis) == 32);
-    assert!(std::mem::offset_of!(Light, extra) == 48);
-};
-
-impl Light {
-    pub fn point(x: f32, y: f32, z: f32) -> Light {
-        Light {
-            pos: [x, y, z, 12.0],
-            color: [1.0, 1.0, 1.0, 2400.0],
-            axis: [0.0, 0.0, -1.0, 0.0],
-            extra: [0.0, 0.0, 1.0, 1.0],
-        }
-    }
-
-    /// Linear colour; intensity is separate.
-    pub fn color(mut self, rgb: [f32; 3]) -> Light {
-        let i = self.intensity_of();
-        self.color[..3].copy_from_slice(&rgb);
-        self.intensity(i)
-    }
-
-    /// Irradiance 1.0 at 200 device px from the source (before n·l).
-    pub fn intensity(mut self, i: f32) -> Light {
-        let cur = self.intensity_of();
-        let s = if cur > 0.0 { i / cur } else { 0.0 };
-        if cur > 0.0 {
-            for c in &mut self.color[..3] {
-                *c *= s;
-            }
-        } else {
-            self.color[..3].copy_from_slice(&[i, i, i]);
-        }
-        self
-    }
-
-    fn intensity_of(&self) -> f32 {
-        self.color[0].max(self.color[1]).max(self.color[2])
-    }
-
-    /// Source radius: bigger sources throw softer, wider penumbrae and broader highlights.
-    pub fn radius(mut self, r: f32) -> Light {
-        self.pos[3] = r;
-        self
-    }
-
-    /// Where the light fades to nothing (windowed inverse square).
-    pub fn range(mut self, r: f32) -> Light {
-        self.color[3] = r;
-        self
-    }
-
-    /// Aim a torch-profile cone (Arcade's Outbreak beam) along `axis` with `half_angle` radians.
-    pub fn spot(mut self, axis: [f32; 3], half_angle: f32) -> Light {
-        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt().max(1e-6);
-        self.axis = [axis[0] / l, axis[1] / l, axis[2] / l, half_angle];
-        self
-    }
-
-    /// God rays: in-scatter strength of the air term (flatland wedges at the light's height).
-    pub fn shafts(mut self, s: f32) -> Light {
-        self.extra[0] = s;
-        self
-    }
-
-    /// Show the source itself as a soft bloom.
-    pub fn bulb(mut self, g: f32) -> Light {
-        self.extra[1] = g;
-        self
-    }
-
-    pub fn specular(mut self, s: f32) -> Light {
-        self.extra[2] = s;
-        self
-    }
-
-    /// Multiplies the radius for shadows only.
-    pub fn softness(mut self, s: f32) -> Light {
-        self.extra[3] = s;
-        self
-    }
-
-    /// Scales the whole light (fade in/out: lights cool, never cut).
-    pub fn scaled(mut self, k: f32) -> Light {
-        for c in &mut self.color[..3] {
-            *c *= k;
-        }
-        self.extra[0] *= k;
-        self.extra[1] *= k;
-        self
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct TextPolicy {
@@ -634,7 +392,7 @@ impl LightRenderer {
                 bgl::store(6, wgpu::TextureViewDimension::D2),
             ],
         );
-        let scene_pipe = compute(device, "gi scene", &module(device, "gi scene", &gi_section("scene")), "scene", &[&gi_bgl0, &scene_bgl]);
+        let scene_pipe = compute(device, "gi scene", &gi_module(device, "gi scene", "scene"), "scene", &[&gi_bgl0, &scene_bgl]);
         let cascade_bgl = layout(
             device,
             "gi cascade",
@@ -650,10 +408,10 @@ impl LightRenderer {
             ],
         );
         let cascade_pipe =
-            compute(device, "gi cascade", &module(device, "gi cascade", &gi_section("cascades")), "cascade", &[&gi_bgl0, &cascade_bgl]);
+            compute(device, "gi cascade", &gi_module(device, "gi cascade", "cascades"), "cascade", &[&gi_bgl0, &cascade_bgl]);
         let fluence_bgl = layout(device, "gi fluence", &[bgl::f2(0, c), bgl::store(1, wgpu::TextureViewDimension::D2)]);
         let fluence_pipe =
-            compute(device, "gi fluence", &module(device, "gi fluence", &gi_section("fluence")), "fluence", &[&gi_bgl0, &fluence_bgl]);
+            compute(device, "gi fluence", &gi_module(device, "gi fluence", "fluence"), "fluence", &[&gi_bgl0, &fluence_bgl]);
 
         let comp_bgl = layout(
             device,

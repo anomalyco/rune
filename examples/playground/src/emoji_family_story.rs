@@ -160,8 +160,9 @@ fn demo_emoji_font() -> &'static [u8] {
             (6, &ps),
             (16, DEMO_FAMILY),
         ];
-        let mut str_data = Vec::new();
-        let mut records = Vec::new();
+        // UTF-16 never takes more units than UTF-8 takes bytes, so two bytes a byte is an upper bound.
+        let mut str_data = Vec::with_capacity(entries.iter().map(|(_, val)| val.len() * 2).sum());
+        let mut records = Vec::with_capacity(entries.len());
         for (name_id, val) in entries {
             let offset = str_data.len() as u16;
             for u in val.encode_utf16() {
@@ -190,7 +191,7 @@ fn demo_emoji_font() -> &'static [u8] {
         tables.push((*b"name", name));
         tables.push((*b"COLR", colr));
         tables.push((*b"CPAL", cpal));
-        tables.sort_by_key(|(tag, _)| *tag);
+        tables.sort_unstable_by_key(|(tag, _)| *tag);
 
         let count = tables.len() as u16;
         let mut entry_sel = 0u16;
@@ -200,7 +201,9 @@ fn demo_emoji_font() -> &'static [u8] {
         let search_range = (1u16 << entry_sel) * 16;
         let range_shift = count * 16 - search_range;
 
-        let mut out = Vec::new();
+        // Exact size: the 12-byte header, a 16-byte record per table, then each table padded to 4.
+        let total = 12 + tables.len() * 16 + tables.iter().map(|(_, data)| (data.len() + 3) & !3).sum::<usize>();
+        let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&[0, 1, 0, 0]);
         out.extend_from_slice(&count.to_be_bytes());
         out.extend_from_slice(&search_range.to_be_bytes());

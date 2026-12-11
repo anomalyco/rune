@@ -55,7 +55,12 @@ fn virtual_list_plain_memo_and_cached_pause_raw_reads_but_keep_nested_regions_an
         let state = (raw, nested);
         rows.record(|| rows.build_row(crate::states::StatesRef::one(&state), 0));
         let cache = guard.finish().0;
-        let entry = cache.entries.values().find(|e| e.virtual_row == 0 && !e.reads.deferred.is_empty()).unwrap();
+        let entry = cache
+            .entries
+            .values()
+            .chain(cache.digest_entries.values())
+            .find(|e| e.virtual_row == 0 && !e.reads.deferred.is_empty())
+            .unwrap();
         Tracked::touch(&state.0);
         assert!(entry.reads.hold(), "manual-version caches must ignore raw Tracked reads");
         let mut replayed = Replayed::default();
@@ -85,7 +90,9 @@ fn region_verification_cannot_pollute_parent_paths_reads_or_late_handles() {
             }))
         });
         cache = guard.finish().0;
-        assert_eq!(cache.entries.len(), 4, "verification must not add sibling entries");
+        assert_eq!(cache.len(), 4, "verification must not add sibling entries");
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.digest_entries.len(), 1);
         assert!(cache.entries.contains_key("outer/inner/leaf"));
         assert!(!cache.entries.contains_key("outer/leaf"));
         assert_eq!(cache.entries["outer"].reads.deferred.len(), 1, "only the real row source is retained");

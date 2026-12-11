@@ -31,7 +31,8 @@ fn trim_unused_shrinks_4x_oversized_shelf_page_and_respects_hysteresis() {
     assert!(atlas.pages[0].full_upload);
     assert!(atlas.has_slot(&pinned, 0));
 
-    // < 4x oversized (512 rows holding 160 used rows -> target_h 256) stays put with no dirty flag.
+    // 2x oversized (512 rows holding 160 used rows -> target_h 256) holds on the first sparse trim,
+    // then shrinks 512 -> 256 on the second consecutive sparse trim.
     let mut hyst = ImageAtlas::default();
     hyst.set_backing(Backing::Gpu);
     let kept = make_px(IMAGE_ATLAS_SIZE, 160, [20, 40, 60, 255]);
@@ -44,8 +45,12 @@ fn trim_unused_shrinks_4x_oversized_shelf_page_and_respects_hysteresis() {
     hyst.end_frame();
     hyst.clear_page_uploads(0);
     hyst.trim_unused();
-    assert_eq!(hyst.pages[0].height, 512, "2x oversized page must not shrink under 4x hysteresis");
+    assert_eq!(hyst.pages[0].height, 512, "2x oversized page holds on first sparse trim");
     assert_eq!(hyst.pages[0].dirty, None);
+    hyst.trim_unused();
+    assert_eq!(hyst.pages[0].height, 256, "2x oversized page shrinks on second consecutive sparse trim");
+    assert_eq!(hyst.pages[0].dirty, Some((0, 256)));
+    assert!(hyst.pages[0].full_upload);
 }
 
 #[test]
@@ -128,32 +133,79 @@ fn trim_unused_flags_sparse_high_y_slots_defers_old_rect_and_shrinks_on_next_tri
 fn trim_unused_does_not_flag_unmovable_high_y_slot_for_relocation() {
     let mut atlas = ImageAtlas::default();
     atlas.set_backing(Backing::Gpu);
-    let low = make_px(1000, 256, [40, 80, 120, 255]);
-    let f1 = make_px(IMAGE_ATLAS_SIZE, 256, [10, 20, 30, 255]);
-    let f2 = make_px(IMAGE_ATLAS_SIZE, 256, [20, 30, 40, 255]);
-    let f3 = make_px(IMAGE_ATLAS_SIZE, 192, [30, 40, 50, 255]);
-    let stuck = make_px(64, 64, [200, 50, 50, 255]);
+    let low = make_px(400, 512, [40, 80, 120, 255]);
+    let f1 = make_px(IMAGE_ATLAS_SIZE, 448, [10, 20, 30, 255]);
+    let stuck = make_px(700, 8, [200, 50, 50, 255]);
 
-    atlas.place(&low, [1000.0, 256.0]).unwrap();
-    atlas.place(&f1, [IMAGE_ATLAS_SIZE as f32, 256.0]).unwrap();
-    atlas.place(&f2, [IMAGE_ATLAS_SIZE as f32, 256.0]).unwrap();
-    atlas.place(&f3, [IMAGE_ATLAS_SIZE as f32, 192.0]).unwrap();
-    let p_stuck = atlas.place(&stuck, [64.0; 2]).unwrap();
+    atlas.place(&low, [400.0, 512.0]).unwrap();
+    atlas.place(&f1, [IMAGE_ATLAS_SIZE as f32, 448.0]).unwrap();
+    let p_stuck = atlas.place(&stuck, [700.0, 8.0]).unwrap();
     assert_eq!(p_stuck.rect[1], 960);
     assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
     atlas.end_frame();
 
-    atlas.place(&low, [1000.0, 256.0]).unwrap();
-    atlas.place(&stuck, [64.0; 2]).unwrap();
+    atlas.place(&low, [400.0, 512.0]).unwrap();
+    atlas.place(&stuck, [700.0, 8.0]).unwrap();
     atlas.end_frame();
 
-    // Live area = 1000*256 + 64*64 = 260_096 < 25% of 1024*1024 (262_144), and Band 0 has a 24-px
-    // free sliver below y=256, but `stuck` (64x64) cannot fit in 24 px so it must NOT be flagged.
+    // Live area = 400*512 + 700*8 = 210_400 < 25% of 968*1024 (991_232).
+    // Band 0 covers all of y = 0..512 (height / 2) with only a 624-px free sliver, so `stuck`
+    // (700x8) genuinely cannot fit anywhere below y = height / 2.
     atlas.trim_unused();
     assert!(
         !atlas.slots.get(&(stuck.id, 0)).unwrap().relocate,
         "unmovable high-y slot must not be flagged for relocation",
     );
+}
+
+#[test]
+fn sparse_1024_page_crowded_band0_still_compacts_into_half_height_and_shrinks_to_128() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let low = make_px(400, 64, [40, 80, 120, 255]);
+    let f1 = make_px(IMAGE_ATLAS_SIZE, 320, [10, 20, 30, 255]);
+    let f2 = make_px(IMAGE_ATLAS_SIZE, 320, [20, 30, 40, 255]);
+    let f3 = make_px(IMAGE_ATLAS_SIZE, 256, [30, 40, 50, 255]);
+    let high = make_px(700, 8, [200, 50, 50, 255]);
+
+    let p_low = atlas.place(&low, [400.0, 64.0]).unwrap();
+    atlas.place(&f1, [IMAGE_ATLAS_SIZE as f32, 320.0]).unwrap();
+    atlas.place(&f2, [IMAGE_ATLAS_SIZE as f32, 320.0]).unwrap();
+    atlas.place(&f3, [IMAGE_ATLAS_SIZE as f32, 256.0]).unwrap();
+    let p_high = atlas.place(&high, [700.0, 8.0]).unwrap();
+    assert_eq!(p_high.rect, [0, 960, 700, 8]);
+    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    atlas.end_frame();
+
+    atlas.place(&low, [400.0, 64.0]).unwrap();
+    atlas.place(&high, [700.0, 8.0]).unwrap();
+    atlas.end_frame();
+
+    // Band 0 (0..64) only has 624 px free, but empty band 64..960 sits below height/2 (512),
+    // so `high` (700x8) must still relocate downward instead of stranding a 4 MiB page.
+    atlas.trim_unused();
+    assert!(
+        atlas.slots.get(&(high.id, 0)).unwrap().relocate,
+        "high-y slot must compact into empty band below height/2 even when band 0 is crowded",
+    );
+
+    assert_eq!(atlas.place(&low, [400.0, 64.0]).unwrap(), p_low);
+    let moved = atlas.place(&high, [700.0, 8.0]).unwrap();
+    assert_eq!(moved.rect, [0, 64, 700, 8]);
+    atlas.end_frame();
+    assert_eq!(atlas.pages[0].shelves.used_rows(), 72);
+
+    // Next trim immediately shrinks 1024 -> 128 (>= 4x oversized) and does not re-flag `high`.
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 128);
+    assert!(!atlas.slots.get(&(high.id, 0)).unwrap().relocate);
+
+    let mut uploads = Vec::new();
+    atlas.drain_page_uploads(0, true, |x, y, w, h, bytes| {
+        uploads.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
+    });
+    assert!(uploads.contains(&(p_low.rect, [40, 80, 120, 255])));
+    assert!(uploads.contains(&(moved.rect, [200, 50, 50, 255])));
 }
 
 #[test]
@@ -180,4 +232,367 @@ fn can_copy_rows_on_grow_clears_after_first_renderer_drains_growth() {
     // sharing the atlas falls back to force_full=true instead of copying stale rows.
     atlas.drain_page_uploads(0, false, |_, _, _, _, _| {});
     assert!(!atlas.can_copy_rows_on_grow(0), "second renderer must not GPU-copy after drain");
+}
+
+#[test]
+fn shelf_shrink_state_machine_transitions_and_growth_reset() {
+    use crate::shelf::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState};
+    use rune_core::machine::Effects;
+
+    let mut st = ShelfShrinkState::default();
+    assert_eq!(st, ShelfShrinkState::Active);
+
+    // >= 4x oversized shrinks immediately and stays Active.
+    assert_eq!(
+        st.step(ShelfShrinkEvent::Trim { used_rows: 32, height: 256, target_h: 64 }),
+        Effects::one(ShelfShrinkEffect::ShrinkToFit),
+    );
+    assert_eq!(st, ShelfShrinkState::Active);
+
+    // >= 2x oversized (256 -> 128) needs 2 consecutive sparse trims.
+    assert_eq!(
+        st.step(ShelfShrinkEvent::Trim { used_rows: 96, height: 256, target_h: 128 }),
+        Effects::none(),
+    );
+    assert_eq!(st, ShelfShrinkState::SparseOnce);
+
+    // Dense allocation resets SparseOnce -> Active so the next sparse trim arms SparseOnce again.
+    assert_eq!(st.step(ShelfShrinkEvent::Dense), Effects::none());
+    assert_eq!(st, ShelfShrinkState::Active);
+    assert_eq!(
+        st.step(ShelfShrinkEvent::Trim { used_rows: 96, height: 256, target_h: 128 }),
+        Effects::none(),
+    );
+    assert_eq!(st, ShelfShrinkState::SparseOnce);
+    assert_eq!(
+        st.step(ShelfShrinkEvent::Trim { used_rows: 96, height: 256, target_h: 128 }),
+        Effects::one(ShelfShrinkEffect::ShrinkToFit),
+    );
+    assert_eq!(st, ShelfShrinkState::Active);
+
+    // Explicit Reset and non-oversized trims reset SparseOnce -> Active; floor height never shrinks.
+    let _ = st.step(ShelfShrinkEvent::Trim { used_rows: 64, height: 128, target_h: 64 });
+    assert_eq!(st, ShelfShrinkState::SparseOnce);
+    assert_eq!(st.step(ShelfShrinkEvent::Reset), Effects::none());
+    assert_eq!(st, ShelfShrinkState::Active);
+    let _ = st.step(ShelfShrinkEvent::Trim { used_rows: 64, height: 128, target_h: 64 });
+    assert_eq!(st, ShelfShrinkState::SparseOnce);
+    assert_eq!(
+        st.step(ShelfShrinkEvent::Trim { used_rows: 96, height: 128, target_h: 128 }),
+        Effects::none(),
+    );
+    assert_eq!(st, ShelfShrinkState::Active);
+    assert_eq!(
+        st.step(ShelfShrinkEvent::Trim { used_rows: 16, height: IMAGE_PAGE_START_ROWS, target_h: IMAGE_PAGE_START_ROWS }),
+        Effects::none(),
+    );
+}
+
+#[test]
+fn sparse_256_page_high_band_221_to_253_relocates_and_shrinks_256_128_64_preserving_pixels() {
+    use crate::shelf::ShelfShrinkState;
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let low = make_px(400, 64, [10, 20, 30, 255]);
+    let spacer = make_px(IMAGE_ATLAS_SIZE, 157, [90, 90, 90, 255]);
+    let high = make_px(640, 32, [220, 40, 80, 255]);
+
+    let p_low = atlas.place(&low, [400.0, 64.0]).unwrap();
+    atlas.place(&spacer, [IMAGE_ATLAS_SIZE as f32, 157.0]).unwrap();
+    let p_high = atlas.place(&high, [640.0, 32.0]).unwrap();
+    atlas.end_frame();
+    assert_eq!(p_low.rect, [0, 0, 400, 64]);
+    assert_eq!(p_high.rect, [0, 221, 640, 32]);
+    assert_eq!(atlas.pages[0].height, 256);
+    assert_eq!(atlas.pages[0].shelves.used_rows(), 253);
+
+    // Frame 1 keeps only `low` + `high` (< 25% live area); Trim #1 evicts `spacer` and flags `high`.
+    atlas.place(&low, [400.0, 64.0]).unwrap();
+    atlas.place(&high, [640.0, 32.0]).unwrap();
+    atlas.end_frame();
+    atlas.drain_page_uploads(0, true, |_, _, _, _, _| {});
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 256);
+    assert!(!atlas.slots.get(&(low.id, 0)).unwrap().relocate);
+    assert!(
+        atlas.slots.get(&(high.id, 0)).unwrap().relocate,
+        "256-row page with < 25% live area must flag high band y=221..253 for relocation",
+    );
+
+    // Frame 2 packs `high` down to y = 64..96 while deferring the old band until end_frame.
+    assert_eq!(atlas.place(&low, [400.0, 64.0]).unwrap(), p_low);
+    let p_high_moved = atlas.place(&high, [640.0, 32.0]).unwrap();
+    assert_eq!(p_high_moved.rect, [0, 64, 640, 32]);
+    assert_eq!(atlas.deferred_prev_frame.len(), 1);
+    atlas.end_frame();
+    assert_eq!(atlas.pages[0].shelves.used_rows(), 96);
+
+    // First sparse trim at 256 rows arms SparseOnce without shrinking yet.
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 256);
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::SparseOnce);
+
+    // A transient burst above height/2 resets SparseOnce -> Active so oscillating loads do not thrash.
+    let burst = make_px(IMAGE_ATLAS_SIZE, 80, [1, 2, 3, 255]);
+    atlas.place(&low, [400.0, 64.0]).unwrap();
+    atlas.place(&high, [640.0, 32.0]).unwrap();
+    atlas.place(&burst, [IMAGE_ATLAS_SIZE as f32, 80.0]).unwrap();
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::Active);
+    atlas.end_frame();
+
+    // Update `low` without draining uploads so an in-flight full-slot PendingWrite crosses the 256 -> 128 shrink.
+    low.set(400, 64, [11, 22, 33, 255].repeat(400 * 64));
+    assert_eq!(atlas.place(&low, [400.0, 64.0]).unwrap(), p_low);
+    assert_eq!(atlas.place(&high, [640.0, 32.0]).unwrap(), p_high_moved);
+    atlas.end_frame();
+
+    // Two consecutive sparse trims shrink 256 -> 128 and keep in-flight uploads and UVs intact.
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 256);
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::SparseOnce);
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 128);
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::Active);
+    assert!(atlas.pages[0].full_upload);
+
+    let mut uploads_128 = Vec::new();
+    atlas.drain_page_uploads(0, true, |x, y, w, h, bytes| {
+        uploads_128.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
+    });
+    assert!(uploads_128.contains(&(p_low.rect, [11, 22, 33, 255])));
+    assert!(uploads_128.contains(&(p_high_moved.rect, [220, 40, 80, 255])));
+
+    // Dropping `high` from the visible set lets two consecutive sparse trims shrink 128 -> 64.
+    assert_eq!(atlas.place(&low, [400.0, 64.0]).unwrap(), p_low);
+    atlas.end_frame();
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 128);
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::SparseOnce);
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, IMAGE_PAGE_START_ROWS);
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::Active);
+
+    let mut uploads_64 = Vec::new();
+    atlas.drain_page_uploads(0, true, |x, y, w, h, bytes| {
+        uploads_64.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
+    });
+    assert_eq!(uploads_64, vec![(p_low.rect, [11, 22, 33, 255])]);
+    let rgba = atlas.read_page_rgba(0);
+    assert_eq!(rgba.len(), IMAGE_ATLAS_SIZE as usize * IMAGE_PAGE_START_ROWS as usize * 4);
+    assert_eq!(&rgba[..4], &[11, 22, 33, 255]);
+}
+
+#[test]
+fn page0_unshown_grace_keeps_slots_below_600_frames_and_evicts_at_600_with_clean_reuse() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let pinned = make_px(32, 32, [10, 20, 30, 255]);
+    let offscreen = make_px(64, 64, [200, 50, 100, 255]);
+    let flicker = make_px(32, 32, [40, 80, 120, 255]);
+
+    atlas.place(&pinned, [32.0; 2]).unwrap();
+    atlas.place(&offscreen, [64.0; 2]).unwrap();
+    atlas.place(&flicker, [32.0; 2]).unwrap();
+    atlas.end_frame();
+    assert_eq!(atlas.pages[0].shelves.used_rows(), 96);
+
+    // 599 unshown frames keep cached page-0 `offscreen` resident; redrawing `flicker` resets its grace.
+    for unshown in 1..PAGE0_UNSHOWN_GRACE_FRAMES {
+        atlas.place(&pinned, [32.0; 2]).unwrap();
+        if unshown == PAGE0_UNSHOWN_GRACE_FRAMES / 2 {
+            atlas.place(&flicker, [32.0; 2]).unwrap();
+        }
+        atlas.end_frame();
+    }
+    assert!(atlas.has_slot(&pinned, 0));
+    assert!(atlas.has_slot(&offscreen, 0), "page-0 slot must survive < 600 unshown frames");
+    assert!(atlas.has_slot(&flicker, 0));
+
+    // Frame 600 evicts `offscreen` even while its `Pixels` handle stays alive and page 0 stays touched.
+    atlas.place(&pinned, [32.0; 2]).unwrap();
+    atlas.end_frame();
+    assert!(!atlas.has_slot(&offscreen, 0), "page-0 slot must evict at 600 unshown frames");
+    assert!(atlas.has_slot(&pinned, 0));
+    assert!(atlas.has_slot(&flicker, 0), "redrawn slot receives a fresh 600-frame grace window");
+    assert_eq!(atlas.pages[0].shelves.used_rows(), 32);
+
+    // Reusing the evicted `Pixels` re-places and stages exact pixels cleanly on demand.
+    atlas.clear_page_uploads(0);
+    let re = atlas.place(&offscreen, [64.0; 2]).unwrap();
+    assert_eq!(re.page, 0);
+    assert!(atlas.has_slot(&offscreen, 0));
+    assert!(atlas.pages[0].dirty.is_some());
+    let mut reuploaded = Vec::new();
+    atlas.drain_page_uploads(0, false, |x, y, w, h, bytes| {
+        reuploaded.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
+    });
+    assert_eq!(reuploaded, vec![(re.rect, [200, 50, 100, 255])]);
+
+    // An untouched shelf page 0 also honors the 600-frame grace and empties completely at frame 600.
+    let mut idle = ImageAtlas::default();
+    idle.set_backing(Backing::Gpu);
+    let solo = make_px(32, 32, [7, 8, 9, 255]);
+    idle.place(&solo, [32.0; 2]).unwrap();
+    idle.end_frame();
+    for _ in 1..PAGE0_UNSHOWN_GRACE_FRAMES {
+        idle.end_frame();
+    }
+    assert!(idle.has_slot(&solo, 0));
+    idle.end_frame();
+    assert!(!idle.has_slot(&solo, 0));
+    assert!(idle.pages.is_empty());
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn image_caches_gauge_stays_exact_across_relocation_and_shelf_shrink() {
+    let assert_gauge_exact = |atlas: &ImageAtlas, phase: &str| {
+        if procwatch::gauges_enabled() {
+            assert_eq!(
+                atlas.gauge_bytes(),
+                atlas.heap_bytes(),
+                "rune.image.caches lease mismatch at {phase}",
+            );
+            assert!(crate::IMAGE_CACHES_GAUGE.get() >= atlas.gauge_bytes() as i64);
+        }
+    };
+
+    for backing in [Backing::Cpu, Backing::Gpu] {
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(backing);
+        let low = make_px(400, 64, [10, 20, 30, 255]);
+        let spacer = make_px(IMAGE_ATLAS_SIZE, 157, [90, 90, 90, 255]);
+        let high = make_px(640, 32, [220, 40, 80, 255]);
+
+        atlas.place(&low, [400.0, 64.0]).unwrap();
+        atlas.place(&spacer, [IMAGE_ATLAS_SIZE as f32, 157.0]).unwrap();
+        atlas.place(&high, [640.0, 32.0]).unwrap();
+        atlas.end_frame();
+        assert_eq!(atlas.pages[0].height, 256);
+        assert_gauge_exact(&atlas, "initial 256-row page");
+
+        atlas.place(&low, [400.0, 64.0]).unwrap();
+        atlas.place(&high, [640.0, 32.0]).unwrap();
+        atlas.end_frame();
+        atlas.trim_unused();
+        assert!(atlas.slots.get(&(high.id, 0)).unwrap().relocate);
+        assert_gauge_exact(&atlas, "after trim_unused flags relocation");
+
+        atlas.place(&low, [400.0, 64.0]).unwrap();
+        atlas.place(&high, [640.0, 32.0]).unwrap();
+        atlas.end_frame();
+        assert_eq!(atlas.pages[0].shelves.used_rows(), 96);
+        assert_gauge_exact(&atlas, "after downward relocation");
+
+        let before_256_to_128 = atlas.gauge_bytes();
+        atlas.trim_unused();
+        assert_eq!(atlas.pages[0].height, 256);
+        assert_gauge_exact(&atlas, "after 1st sparse trim at 256");
+
+        atlas.trim_unused();
+        assert_eq!(atlas.pages[0].height, 128);
+        assert_gauge_exact(&atlas, "after 256 -> 128 shrink");
+        if backing == Backing::Cpu && procwatch::gauges_enabled() {
+            assert!(
+                before_256_to_128.saturating_sub(atlas.gauge_bytes()) >= IMAGE_ATLAS_SIZE as usize * 128 * 4,
+                "Cpu backing shrink 256 -> 128 must release >= 512 KiB from rune.image.caches",
+            );
+        }
+
+        atlas.place(&low, [400.0, 64.0]).unwrap();
+        atlas.end_frame();
+        let before_128_to_64 = atlas.gauge_bytes();
+        atlas.trim_unused();
+        assert_eq!(atlas.pages[0].height, 128);
+        assert_gauge_exact(&atlas, "after 1st sparse trim at 128");
+
+        atlas.trim_unused();
+        assert_eq!(atlas.pages[0].height, IMAGE_PAGE_START_ROWS);
+        assert_gauge_exact(&atlas, "after 128 -> 64 shrink");
+        if backing == Backing::Cpu && procwatch::gauges_enabled() {
+            assert!(
+                before_128_to_64.saturating_sub(atlas.gauge_bytes()) >= IMAGE_ATLAS_SIZE as usize * 64 * 4,
+                "Cpu backing shrink 128 -> 64 must release >= 256 KiB from rune.image.caches",
+            );
+        }
+
+        atlas.drain_page_uploads(0, true, |_, _, _, _, _| {});
+        assert_gauge_exact(&atlas, "after drain_page_uploads");
+
+        atlas.clear();
+        assert_eq!(atlas.gauge_bytes(), 0);
+    }
+}
+
+#[test]
+fn trim_unused_defers_gpu_2x_shrink_while_incremental_update_rects_patch_is_pending() {
+    use crate::shelf::ShelfShrinkState;
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let low = make_px(IMAGE_ATLAS_SIZE, 100, [10, 20, 30, 255]);
+    let burst = make_px(IMAGE_ATLAS_SIZE, 100, [80, 80, 80, 255]);
+
+    atlas.place(&low, [IMAGE_ATLAS_SIZE as f32, 100.0]).unwrap();
+    atlas.place(&burst, [IMAGE_ATLAS_SIZE as f32, 100.0]).unwrap();
+    atlas.end_frame();
+    assert_eq!(atlas.pages[0].height, 256);
+    atlas.drain_page_uploads(0, true, |_, _, _, _, _| {});
+
+    // Evict `burst` and arm SparseOnce at 256 rows (used_rows = 100 <= 128).
+    atlas.place(&low, [IMAGE_ATLAS_SIZE as f32, 100.0]).unwrap();
+    atlas.end_frame();
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 256);
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::SparseOnce);
+
+    // Queue an incremental update_rects patch on `low` without draining uploads.
+    let patched_rgba = [99, 88, 77, 255].repeat(IMAGE_ATLAS_SIZE as usize * 100);
+    low.update_rects(IMAGE_ATLAS_SIZE, 100, &patched_rgba, &[[0, 0, 8, 8]]);
+    atlas.place(&low, [IMAGE_ATLAS_SIZE as f32, 100.0]).unwrap();
+    atlas.end_frame();
+    assert!(atlas.pages[0].has_pending_patch());
+
+    // Trim must defer the 2x GPU shrink while an incremental patch depends on the existing texture.
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 256, "GPU shrink must defer while incremental patch is queued");
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::SparseOnce);
+    assert!(!atlas.pages[0].full_upload);
+
+    // Draining uploads delivers the queued patch intact, and the following trim shrinks 256 -> 128.
+    let mut patches = Vec::new();
+    atlas.drain_page_uploads(0, false, |x, y, w, h, bytes| {
+        patches.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
+    });
+    assert_eq!(patches, vec![([0, 0, 8, 8], [99, 88, 77, 255])]);
+    assert!(!atlas.pages[0].has_pending_patch());
+
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 128, "deferred 2x GPU shrink completes once patches drain");
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::Active);
+}
+
+#[test]
+fn page0_held_slot_refreshed_via_hold_all_survives_past_600_frames() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let kept = make_px(32, 32, [15, 25, 35, 255]);
+    let idle = make_px(32, 32, [90, 80, 70, 255]);
+
+    let (_, _, held_kept) = atlas
+        .place_at_filtered_held(&kept, [32.0; 2], None, ImageFilter::Linear)
+        .unwrap();
+    let held_kept = held_kept.expect("still image yields Held token");
+    atlas.place(&idle, [32.0; 2]).unwrap();
+    atlas.end_frame();
+
+    // Refresh `kept` solely through `hold_all` (PaintKeep replay) across >= 600 frames.
+    for _ in 0..=PAGE0_UNSHOWN_GRACE_FRAMES {
+        assert!(atlas.hold_all(&[held_kept]), "held page-0 slot must stay valid on PaintKeep replay");
+        atlas.end_frame();
+    }
+    assert!(atlas.has_slot(&kept, 0), "hold_all must refresh last_frame and survive >= 600 frames");
+    assert!(atlas.can_hold(&held_kept));
+    assert!(!atlas.has_slot(&idle, 0), "unheld sibling on page 0 must evict at 600 unshown frames");
 }

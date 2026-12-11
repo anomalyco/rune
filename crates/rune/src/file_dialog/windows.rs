@@ -8,6 +8,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{OsString, c_void};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -76,18 +77,27 @@ pub(super) fn format_filters_indexed(
         .iter()
         .enumerate()
         .filter_map(|(original_index, (name, extensions))| {
-            let patterns: Vec<String> = extensions
-                .iter()
-                .filter_map(|ext| match parse_filter_pattern(ext)? {
-                    FilterPattern::Wildcard => Some("*.*".into()),
-                    FilterPattern::Extension(e) => Some(format!("*.{e}")),
-                    FilterPattern::Mime(_) => None,
-                })
-                .collect();
-            if patterns.is_empty() {
+            let mut spec = String::new();
+            for ext in extensions {
+                match parse_filter_pattern(ext) {
+                    Some(FilterPattern::Wildcard) => {
+                        if !spec.is_empty() {
+                            spec.push(';');
+                        }
+                        spec.push_str("*.*");
+                    }
+                    Some(FilterPattern::Extension(e)) => {
+                        if !spec.is_empty() {
+                            spec.push(';');
+                        }
+                        write!(spec, "*.{e}").ok();
+                    }
+                    Some(FilterPattern::Mime(_)) | None => {}
+                }
+            }
+            if spec.is_empty() {
                 return None;
             }
-            let spec = patterns.join(";");
             let label = if name.is_empty() || name.contains('\0') {
                 spec.clone()
             } else {
@@ -254,6 +264,8 @@ impl Drop for ComApartment {
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+#[cold]
+#[inline(never)]
 fn com_error(err: windows::core::Error) -> FileDialogError {
     FileDialogError(err.to_string())
 }

@@ -8,6 +8,7 @@
 
 #![allow(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +78,7 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
 
 /// p50, p95, p99 and max of `v`.
 fn spread(mut v: Vec<f64>) -> [f64; 4] {
-    v.sort_by(f64::total_cmp);
+    v.sort_unstable_by(f64::total_cmp);
     [pct(&v, 0.5), pct(&v, 0.95), pct(&v, 0.99), v.last().copied().unwrap_or(0.0)]
 }
 
@@ -293,27 +294,43 @@ impl Meter {
     /// The summary as JSON, with the build's notes.
     pub fn json(&mut self) -> String {
         let s = self.summary();
-        let arr = |v: [f64; 4]| format!("{{\"p50\": {:.3}, \"p95\": {:.3}, \"p99\": {:.3}, \"max\": {:.3}}}", v[0], v[1], v[2], v[3]);
-        let mut out = String::from("{\n");
-        out.push_str(&format!("  \"framework\": \"{}\",\n", self.framework));
-        out.push_str(&format!("  \"refresh_hz\": {:.2},\n", self.refresh_hz));
-        out.push_str(&format!("  \"seconds\": {:.3},\n", s.seconds));
-        out.push_str(&format!("  \"frames\": {},\n", s.frames));
-        out.push_str(&format!("  \"fps\": {:.2},\n", s.fps));
-        out.push_str(&format!("  \"interval_ms\": {},\n", arr(s.interval_ms)));
-        out.push_str(&format!("  \"work_ms\": {},\n", arr(s.work_ms)));
+        let mut out = String::with_capacity(512);
+        let push_arr = |out: &mut String, name: &str, v: [f64; 4]| {
+            writeln!(
+                out,
+                "  \"{name}\": {{\"p50\": {:.3}, \"p95\": {:.3}, \"p99\": {:.3}, \"max\": {:.3}}},",
+                v[0], v[1], v[2], v[3]
+            )
+            .ok();
+        };
+        out.push_str("{\n");
+        writeln!(out, "  \"framework\": \"{}\",", self.framework).ok();
+        writeln!(out, "  \"refresh_hz\": {:.2},", self.refresh_hz).ok();
+        writeln!(out, "  \"seconds\": {:.3},", s.seconds).ok();
+        writeln!(out, "  \"frames\": {},", s.frames).ok();
+        writeln!(out, "  \"fps\": {:.2},", s.fps).ok();
+        push_arr(&mut out, "interval_ms", s.interval_ms);
+        push_arr(&mut out, "work_ms", s.work_ms);
         if let Some(b) = s.build_ms {
-            out.push_str(&format!("  \"build_ms\": {},\n", arr(b)));
+            push_arr(&mut out, "build_ms", b);
         }
-        out.push_str(&format!("  \"late_intervals\": {},\n", s.late));
-        out.push_str(&format!("  \"dropped_frames\": {},\n", s.dropped));
-        out.push_str(&format!("  \"idle_gaps\": {},\n", s.idle_gaps));
-        out.push_str(&format!("  \"cpu_percent\": {:.2},\n", s.cpu_percent));
-        out.push_str(&format!("  \"footprint_mb\": {:.2},\n", s.footprint_mb));
-        out.push_str(&format!("  \"footprint_peak_mb\": {:.2},\n", s.footprint_peak_mb));
-        out.push_str(&format!("  \"resident_mb\": {:.2}", s.resident_mb));
+        writeln!(out, "  \"late_intervals\": {},", s.late).ok();
+        writeln!(out, "  \"dropped_frames\": {},", s.dropped).ok();
+        writeln!(out, "  \"idle_gaps\": {},", s.idle_gaps).ok();
+        writeln!(out, "  \"cpu_percent\": {:.2},", s.cpu_percent).ok();
+        writeln!(out, "  \"footprint_mb\": {:.2},", s.footprint_mb).ok();
+        writeln!(out, "  \"footprint_peak_mb\": {:.2},", s.footprint_peak_mb).ok();
+        write!(out, "  \"resident_mb\": {:.2}", s.resident_mb).ok();
         for (k, v) in &self.extra {
-            out.push_str(&format!(",\n  \"{k}\": \"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")));
+            write!(out, ",\n  \"{k}\": \"").ok();
+            for ch in v.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    _ => out.push(ch),
+                }
+            }
+            out.push('"');
         }
         out.push_str("\n}\n");
         out
@@ -327,9 +344,15 @@ impl Meter {
     /// Every frame as CSV, one line each: `show_s,load,build_ms,work_ms,start_s,cpu_ms,proc_ms`
     /// (`cpu_ms` and `proc_ms` are the CPU time since the frame before, thread and process).
     pub fn frames_csv(&self) -> String {
-        let mut out = String::from("show_s,load,build_ms,work_ms,start_s,cpu_ms,proc_ms\n");
+        let mut out = String::with_capacity(56 + self.frames.len() * 64);
+        out.push_str("show_s,load,build_ms,work_ms,start_s,cpu_ms,proc_ms\n");
         for f in &self.frames {
-            out.push_str(&format!("{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4}\n", f.show, f.load, f.build_ms, f.work_ms, f.start, f.cpu_ms, f.proc_ms));
+            writeln!(
+                out,
+                "{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4}",
+                f.show, f.load, f.build_ms, f.work_ms, f.start, f.cpu_ms, f.proc_ms
+            )
+            .ok();
         }
         out
     }

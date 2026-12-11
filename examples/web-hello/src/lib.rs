@@ -22,6 +22,8 @@ mod pointer_lock_proof;
 #[cfg(target_arch = "wasm32")]
 mod popup_modal_proof;
 #[cfg(target_arch = "wasm32")]
+mod pose_proof;
+#[cfg(target_arch = "wasm32")]
 mod rtl_proof;
 #[cfg(target_arch = "wasm32")]
 mod textbox_mirror_proof;
@@ -107,6 +109,8 @@ pub fn start() {
     if pointer_lock_proof::enabled() { pointer_lock_proof::run(); return; }
     #[cfg(target_arch = "wasm32")]
     if popup_modal_proof::enabled() { popup_modal_proof::run(); return; }
+    #[cfg(target_arch = "wasm32")]
+    if pose_proof::enabled() { pose_proof::run(); return; }
     #[cfg(target_arch = "wasm32")]
     if rtl_proof::enabled() { rtl_proof::run(); return; }
     #[cfg(target_arch = "wasm32")]

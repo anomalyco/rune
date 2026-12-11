@@ -79,16 +79,7 @@ impl ScrollRequest {
     /// A request placing an element at `at` points below the viewport's top rather than moving
     /// to an offset (`Tx::scroll_key_to`, `Tx::scroll_key_center_at`).
     pub(crate) fn anchored(key: impl Into<String>, at: f64, anchor: ScrollKeyAnchor) -> Self {
-        Self {
-            key: key.into(),
-            x: None,
-            y: Some(at),
-            glide: None,
-            anchor,
-            source: crate::ScrollSource::Programmatic,
-            hand: false,
-            pre_jump: true,
-        }
+        Self { anchor, ..Self::to(key, None, Some(at)) }
     }
 }
 
@@ -158,13 +149,18 @@ impl RuntimeCore {
                 let to = self.snap_offset_target(i, false, raw_to, max);
                 jumps.push((self.tree.nodes[i].id, false, to, r.source, r.hand));
                 anchors.push((jumps.len() - 1, r.key, r.y.unwrap_or(0.0), r.anchor));
-                if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) { st.halt(); }
+                let id = self.tree.nodes[i].id;
+                self.cancel_glide_reveal_for(id);
+                if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.halt(); }
                 continue;
             }
             let Some(i) = self.scroll_viewport_on(&r.key, r.x.is_some(), r.y.is_some()) else { continue };
             let (id, axes) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll_axes);
             if r.x.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
-            if r.y.is_some() && axes.y() { self.interrupt_scroll_coast(Some((id, false))); }
+            if r.y.is_some() && axes.y() {
+                self.cancel_glide_reveal_for(id);
+                self.interrupt_scroll_coast(Some((id, false)));
+            }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
             let Some((max_x, max_y)) = self.scroll.scrolls.get(&id).map(|st| (st.x.max, st.max)) else { continue };
             let snap_x = r.x.filter(|_| axes.x()).map(|x| self.snap_offset_target(i, true, x.max(0.0), max_x));
@@ -215,9 +211,7 @@ impl RuntimeCore {
                 if !hand_moved.contains(&id) { hand_moved.push(id); }
             }
         }
-        for id in self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps) {
-            if !hand_moved.contains(&id) { hand_moved.push(id); }
-        }
+        self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
         // Landing mounts the virtual rows there, which measure and can move the end it clamped to.
         // Pass 0 shifts the window if needed; follow-up passes run only when the measured jump left
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
@@ -237,16 +231,14 @@ impl RuntimeCore {
                     jumps[*j].2 = self.snap_offset_target(vi, false, raw_to, max);
                 }
             }
-            for id in self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps) {
-                if !hand_moved.contains(&id) { hand_moved.push(id); }
-            }
+            self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
         }
         // Run after entering ScrollMode::Glide / XMotion::Glide so release_hover_hold sees
         // layout_moving() == true and releases hover through the glide, matching wheel_notch.
         if any_hand {
             self.scroll_input_begins();
             for id in hand_moved {
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
         }
     }
@@ -257,26 +249,20 @@ impl RuntimeCore {
     /// A virtual row not mounted yet stands where its list's estimates put it: the jump there
     /// mounts it, and is placed again from its laid-out geometry once it has (`scroll_to_offsets`).
     fn anchor_offset(&self, key: &str, at: f64, mode: ScrollKeyAnchor) -> Option<(usize, f64)> {
+        let center = mode == ScrollKeyAnchor::CenterSnapped;
         let found = |scope: Option<&str>, key: &str| {
             self.live_named(scope, key)
                 .map(|i| {
                     let y0 = self.tree.nodes[i].target[1];
-                    let y = match mode {
-                        ScrollKeyAnchor::CenterSnapped => y0 + self.tree.nodes[i].local.h * 0.5,
-                        _ => y0,
-                    };
-                    (i, y)
+                    (i, if center { y0 + self.tree.nodes[i].local.h * 0.5 } else { y0 })
                 })
                 .or_else(|| {
-                    let (i, [_, y0, _, y1]) = match mode {
-                        ScrollKeyAnchor::CenterSnapped => self.highlight_inline_target_in(&self.tree.nodes, scope, key)?,
-                        _ => self.highlight_target_in(&self.tree.nodes, scope, key)?,
+                    let (i, [_, y0, _, y1]) = if center {
+                        self.highlight_inline_target_in(&self.tree.nodes, scope, key)?
+                    } else {
+                        self.highlight_target_in(&self.tree.nodes, scope, key)?
                     };
-                    let y = match mode {
-                        ScrollKeyAnchor::CenterSnapped => (y0 + y1) * 0.5,
-                        _ => y0,
-                    };
-                    (!self.subtree_exiting(i)).then_some((i, y))
+                    (!self.subtree_exiting(i)).then_some((i, if center { (y0 + y1) * 0.5 } else { y0 }))
                 })
         };
         // `"row/mark"`: element or highlight `mark` anywhere inside the element keyed `row`.
@@ -287,23 +273,15 @@ impl RuntimeCore {
             let v = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.y())?;
             let origin = self.virtual_layout_origin_between(i, v);
             let raw = (f64::from(y - self.tree.nodes[v].target[1]) + origin - at).max(0.0);
-            let to = match mode {
-                ScrollKeyAnchor::CenterSnapped => {
-                    let s = f64::from(self.env.scale).max(1.0);
-                    (raw * s).round() / s
-                }
-                _ => raw,
-            };
+            let s = f64::from(self.env.scale).max(1.0);
+            let to = if center { (raw * s).round() / s } else { raw };
             return Some((v, to));
         }
         // A row that isn't mounted stands where the estimates put it; the jump mounts it and
         // `scroll_to_offsets` places the row or `mark` once it has.
         let (list, index) = self.resolve_virtual_row(None, key)?;
         let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
-        let mid = match mode {
-            ScrollKeyAnchor::CenterSnapped => list.item_extent_f64(index) * 0.5,
-            _ => 0.0,
-        };
+        let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };
         Some((v, (f64::from(list.top) + f64::from(list.pad_top) + list.prefix(index) + mid - at).max(0.0)))
     }
 
@@ -636,8 +614,8 @@ pub(in crate::runtime) fn shift_scroll_anchor(
 }
 
 impl requests::ScrollTables {
-    pub(super) fn apply_jumps(&mut self, nodes: &[Node], now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource, bool)]) -> Vec<NodeId> {
-        let mut hand_moved = Vec::new();
+    /// Lands each jump, adding the viewports a hand-driven one moved to `hand_moved` (once each).
+    pub(super) fn apply_jumps(&mut self, nodes: &[Node], now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource, bool)], hand_moved: &mut Vec<NodeId>) {
         for &(id, horizontal, to, source, hand) in jumps {
             let stick = nodes.iter().find(|n| n.id == id).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let Some(st) = self.scrolls.get_mut(&id) else { continue };
@@ -663,7 +641,6 @@ impl requests::ScrollTables {
                 let _ = st.nudge.arm(now);
             }
         }
-        hand_moved
     }
 
     /// Steps the holds an app's instant scrolls armed, and returns the earliest due one still

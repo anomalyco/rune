@@ -286,20 +286,36 @@ fn parse_env_entry(entry: &str) -> Option<DisplayFeature> {
         return None;
     }
     let mut parts = trimmed.split(',').map(str::trim);
-    let kind = match parts.next()?.to_ascii_lowercase().as_str() {
-        "fold" => DisplayFeatureKind::Fold,
-        "hinge" => DisplayFeatureKind::Hinge,
-        _ => return None,
+    let kind_tok = parts.next()?;
+    let kind = if kind_tok.eq_ignore_ascii_case("fold") {
+        DisplayFeatureKind::Fold
+    } else if kind_tok.eq_ignore_ascii_case("hinge") {
+        DisplayFeatureKind::Hinge
+    } else {
+        return None;
     };
-    let orientation = match parts.next()?.to_ascii_lowercase().as_str() {
-        "vertical" | "v" => DisplayFeatureOrientation::Vertical,
-        "horizontal" | "h" => DisplayFeatureOrientation::Horizontal,
-        _ => return None,
+    let orient_tok = parts.next()?;
+    let orientation = if orient_tok.eq_ignore_ascii_case("vertical")
+        || orient_tok.eq_ignore_ascii_case("v")
+    {
+        DisplayFeatureOrientation::Vertical
+    } else if orient_tok.eq_ignore_ascii_case("horizontal")
+        || orient_tok.eq_ignore_ascii_case("h")
+    {
+        DisplayFeatureOrientation::Horizontal
+    } else {
+        return None;
     };
-    let state = match parts.next()?.to_ascii_lowercase().as_str() {
-        "flat" => DisplayFeatureState::Flat,
-        "half-opened" | "half_opened" | "halfopened" => DisplayFeatureState::HalfOpened,
-        _ => return None,
+    let state_tok = parts.next()?;
+    let state = if state_tok.eq_ignore_ascii_case("flat") {
+        DisplayFeatureState::Flat
+    } else if state_tok.eq_ignore_ascii_case("half-opened")
+        || state_tok.eq_ignore_ascii_case("half_opened")
+        || state_tok.eq_ignore_ascii_case("halfopened")
+    {
+        DisplayFeatureState::HalfOpened
+    } else {
+        return None;
     };
     let x = parse_nonneg_f32(parts.next()?)?;
     let y = parse_nonneg_f32(parts.next()?)?;

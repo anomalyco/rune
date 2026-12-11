@@ -74,6 +74,7 @@ impl RuntimeCore {
         if held.is_some() {
             self.pointer.hover_dirty = true;
         }
+        self.sync_pressing_observer(false);
         held
     }
 
@@ -176,6 +177,7 @@ impl RuntimeCore {
         self.sync_held_edge_drag();
         self.sync_long_press();
         self.sync_held_gesture_arena(app);
+        self.sync_pressing_observer(true);
         let Some((path, button)) = self.pointer.press.held()
             .filter(|h| h.drag_handler.is_some())
             .map(|h| (h.path.clone(), h.button))

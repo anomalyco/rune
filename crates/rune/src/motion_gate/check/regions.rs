@@ -11,7 +11,9 @@
 //! element's own rules report those) and a `snap` no `Tx::instant` commit; a region `flash` is
 //! reported unless an element's `flash` or `flicker` there already is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::painted::marked;
 use super::raster::{CELL, Grid};
@@ -114,7 +116,8 @@ pub fn regions(rec: &Recording, loops: &HashSet<usize>, found: &[Finding]) -> Ve
         [l / 0.08, a / 0.08, b / 0.08, 0.0, 0.0, 0.0]
     };
     // (kind, frame) → the cells that showed it, with each one's event.
-    let mut hits: HashMap<(&'static str, usize), Vec<(usize, series::Event)>> = HashMap::new();
+    let mut hits: FxHashMap<(&'static str, usize), Vec<(usize, series::Event)>> =
+        FxHashMap::default();
     let floor = tune.flash.min(tune.snap);
     for i in 0..w * h {
         let changes = (1..n).any(|k| !std::ptr::eq(grid(k), grid(k - 1)) && series::dist(&v(k, i), &v(k - 1, i)) >= floor);
@@ -125,9 +128,9 @@ pub fn regions(rec: &Recording, loops: &HashSet<usize>, found: &[Finding]) -> Ve
         }
     }
     let input_in = |a: usize, b: usize| rec.inputs.iter().any(|x| x.0 >= a && x.0 <= b);
-    let mut guards: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut guards: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
     let mut keys: Vec<(&'static str, usize)> = hits.keys().copied().collect();
-    keys.sort_by_key(|k| (k.1, k.0));
+    keys.sort_unstable_by_key(|k| (k.1, k.0));
     let mut out = Vec::new();
     for key in keys {
         let (kind, k) = key;
@@ -143,11 +146,11 @@ pub fn regions(rec: &Recording, loops: &HashSet<usize>, found: &[Finding]) -> Ve
         let vetoed = |i: usize, e: &series::Event| {
             kind != "flash" && guards[&k][i] & CHANGED != 0 || frames(e).any(|j| guards[&j][i] & veto != 0)
         };
-        let cells: HashMap<usize, &series::Event> = hits[&key].iter().filter(|(i, e)| !vetoed(*i, e) && !(kind == "changes-twice" && input_in(e.span.0, e.span.1))).map(|(i, e)| (*i, e)).collect();
+        let cells: FxHashMap<usize, &series::Event> = hits[&key].iter().filter(|(i, e)| !vetoed(*i, e) && !(kind == "changes-twice" && input_in(e.span.0, e.span.1))).map(|(i, e)| (*i, e)).collect();
         // Connected regions of two cells or more.
-        let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen: FxHashSet<usize> = FxHashSet::default();
         let mut starts: Vec<usize> = cells.keys().copied().collect();
-        starts.sort();
+        starts.sort_unstable();
         for s in starts {
             if !seen.insert(s) { continue; }
             let mut region = vec![s];

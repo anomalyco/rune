@@ -2,8 +2,8 @@
 //!
 //! Keeps Taffy's Flexbox, CSS Grid, Block, out-of-flow positioning, and intrinsic sizing
 //! algorithms while replacing `TaffyTree`'s `SlotMap`s, 552-byte inline `Style`, 408-byte
-//! inline `Cache`, dual 92-byte `Layout`s, and per-node child `Vec`s with 216-byte dense
-//! `RetainedSlot`s, 64-byte `CompactStyle`, 96-byte `CompactCache`, and flat child arenas.
+//! inline `Cache`, dual 92-byte `Layout`s, and per-node child `Vec`s with 144-byte dense
+//! `RetainedSlot`s, 48-byte `CompactStyle`, 64-byte `CompactCache`, and flat child arenas.
 
 // Every module except Windows' `SetThreadStackGuarantee` FFI in `stack` forbids `unsafe`.
 #![cfg_attr(not(windows), forbid(unsafe_code))]
@@ -17,6 +17,8 @@ mod cache;
 mod fit_content_tests;
 #[cfg(test)]
 mod grid_tests;
+#[cfg(test)]
+mod pack_trim_tests;
 pub mod prelude;
 mod stack;
 mod store;
@@ -28,7 +30,9 @@ mod view;
 pub use aspect::compute_leaf_layout;
 pub use baseline_store::BaselineLayoutStore;
 pub use baseline_store::baseline_storage_stats;
+pub use cache::CacheOverflowPool;
 pub use cache::CompactCache;
+pub use cache::NO_OVERFLOW;
 #[doc(hidden)]
 pub use stack::maybe_grow;
 pub use stack::stack_grow_count;

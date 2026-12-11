@@ -95,7 +95,7 @@ fn group<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], sub: &Sub, sticky
     let current = k.group.as_deref() == Some(name);
     let lit = current || k.hover.as_deref() == Some(name);
     let on = k.kbd && k.at() == Some(Node::Group(gi));
-    let title = if sub.full && !g.under.is_empty() { format!("{} · {}", g.under, name) } else { name.to_owned() };
+    let title = if sub.full && !g.under.is_empty() { [g.under, " · ", name].concat() } else { name.to_owned() };
     let open = sub.open;
     let header = row()
         .key("head")

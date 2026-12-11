@@ -33,9 +33,9 @@ fn click<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
 fn struct_sizes_cold_allocation_and_same_visual_for_clip_axes() {
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(std::mem::size_of::<El>(), 192);
-        assert_eq!(std::mem::size_of::<Node>(), 192);
-        assert_eq!(std::mem::size_of::<Visual>(), 40);
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<Node>(), 144);
+        assert_eq!(std::mem::size_of::<Visual>(), 32);
         assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     }
     assert_eq!(std::mem::size_of::<Instance>(), 128);
@@ -933,6 +933,7 @@ fn intermediate_clip_between_intersects_clip_x_with_row_mask_bottom() {
         .iter()
         .position(|n| n.key.as_deref() == Some("grow"))
         .expect("grow node");
+    rt.paint.ensure_growth_rows(rt.tree.nodes.len());
     rt.paint.row_mask[grow] = 40.0;
 
     let got = rt

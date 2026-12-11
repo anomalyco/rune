@@ -232,7 +232,7 @@ impl RuntimeCore {
     /// only owner a new gesture can hand over to, since the queue runs in order.
     pub(in crate::runtime) fn wheel_pending(&self) -> Option<Attempt> {
         self.frame.queue.iter().find_map(|a| match a {
-            Action::Wheel { gesture, .. } => Some(*gesture),
+            Action::Wheel(w) => Some(w.gesture),
             Action::WheelRepost(r) => Some(r.gesture),
             _ => None,
         })
@@ -242,7 +242,7 @@ impl RuntimeCore {
     /// or of any gesture.
     pub(in crate::runtime) fn wheel_queued(&self, of: Option<Attempt>) -> bool {
         self.frame.queue.iter().any(|a| match a {
-            Action::Wheel { gesture, .. } => of.is_none_or(|of| *gesture == of),
+            Action::Wheel(w) => of.is_none_or(|of| w.gesture == of),
             Action::WheelRepost(r) => of.is_none_or(|of| r.gesture == of),
             _ => false,
         })
@@ -501,7 +501,7 @@ impl RuntimeCore {
             self.wheel_input_begins();
             if moved {
                 log_event!(self, "wheel-x-notch {dx:.1}");
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
             return;
         }
@@ -531,7 +531,7 @@ impl RuntimeCore {
             });
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            self.scroll_cancels_press(id);
         }
         if self.paint.has_active_retained_layers() {
             let _ = self.route_wheel_to_retained_pose(
@@ -575,7 +575,7 @@ impl RuntimeCore {
             }
             log_event!(self, "fling-x {vx:.0}");
             if vx != 0.0 {
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
         }
     }

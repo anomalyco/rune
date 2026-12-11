@@ -583,6 +583,6 @@ fn pending_shared_windows_close_when_parent_shared_closes() {
 
 #[test]
 fn el_and_tx_size_invariants_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

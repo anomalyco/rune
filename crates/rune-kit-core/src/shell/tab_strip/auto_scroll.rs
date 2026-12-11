@@ -40,16 +40,19 @@ pub(super) fn view(key: &str) -> Rc<View> {
     let slot = view_map();
     let mut guard = slot.borrow_mut();
     let views = &mut guard.0;
-    if views.len() >= KEPT && !views.contains_key(key) {
+    // Every build looks its strip up: a hit borrows `key` and never allocates one.
+    if let Some(hit) = views.get(key) {
+        return Rc::clone(hit);
+    }
+    if views.len() >= KEPT {
         views.retain(|_, view| Rc::strong_count(view) > 1);
         if views.len() >= KEPT {
             views.clear();
         }
     }
-    views
-        .entry(key.to_owned())
-        .or_insert_with(|| Rc::new(View { pos: Cell::new(ScrollPos::default()), rect: Live::new([0.0; 4]) }))
-        .clone()
+    let created = Rc::new(View { pos: Cell::new(ScrollPos::default()), rect: Live::new([0.0; 4]) });
+    views.insert(key.to_owned(), Rc::clone(&created));
+    created
 }
 
 /// Has the strip's scroll viewport report where it is and how far it scrolled into `v`.

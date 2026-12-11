@@ -147,9 +147,19 @@ pub(super) use spec_setters;
 impl<S: 'static> SharedWindowSpec<S> {
     /// Creates a shared secondary window keyed by `key` with `title`, initial logical `size`,
     /// and view function `view`.
+    #[inline]
     pub fn new(key: impl Into<String>, title: impl Into<String>, size: (f32, f32), view: fn(&S, &mut Cx<S>) -> El) -> Self {
+        Self::new_inner(key.into(), title.into(), size, view)
+    }
+
+    fn new_inner(
+        key: String,
+        title: String,
+        size: (f32, f32),
+        view: fn(&S, &mut Cx<S>) -> El,
+    ) -> Self {
         Self {
-            key: key.into(), title: title.into(), size, min_size: None, view,
+            key, title, size, min_size: None, view,
             poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
             on_focus: None, on_mods: None, on_visibility: None, on_frame_landed: None, on_ime: None,
             #[cfg(not(target_arch = "wasm32"))]

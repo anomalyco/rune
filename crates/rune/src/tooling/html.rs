@@ -107,19 +107,21 @@ pub(crate) fn settle_core(core: &mut crate::runtime::RuntimeCore, app: &mut dyn 
 /// Puts the stylesheet and the body into `template` at `<!-- rune:css -->` and
 /// `<!-- rune:body -->`; without those markers, before `</head>` and after `<body…>`.
 pub(crate) fn fill(template: &str, css: &str, body: &str) -> String {
-    let style = format!("<style data-rune-static>{css}</style>");
-    let with_css = if template.contains(CSS_MARK) {
-        template.replacen(CSS_MARK, &style, 1)
+    let style = ["<style data-rune-static>", css, "</style>"].concat();
+    let with_css = if let Some(at) = template.find(CSS_MARK) {
+        [&template[..at], style.as_str(), &template[at + CSS_MARK.len()..]].concat()
     } else if let Some(at) = template.find("</head>") {
-        format!("{}{style}{}", &template[..at], &template[at..])
+        [&template[..at], style.as_str(), &template[at..]].concat()
     } else {
-        format!("{style}{template}")
+        [style.as_str(), template].concat()
     };
-    if with_css.contains(BODY_MARK) { return with_css.replacen(BODY_MARK, body, 1); }
+    if let Some(at) = with_css.find(BODY_MARK) {
+        return [&with_css[..at], body, &with_css[at + BODY_MARK.len()..]].concat();
+    }
     let at = with_css.find("<body").and_then(|b| with_css[b..].find('>').map(|e| b + e + 1));
     match at {
-        Some(at) => format!("{}{body}{}", &with_css[..at], &with_css[at..]),
-        None => format!("{with_css}{body}"),
+        Some(at) => [&with_css[..at], body, &with_css[at..]].concat(),
+        None => [with_css.as_str(), body].concat(),
     }
 }
 

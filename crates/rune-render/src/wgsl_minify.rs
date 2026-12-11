@@ -17,16 +17,14 @@ pub(crate) fn minify(src: &str) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
-        let mut prev_ws = false;
-        for b in code.bytes() {
-            if b == b' ' || b == b'\t' {
-                if !prev_ws {
-                    out.push(' ');
-                    prev_ws = true;
-                }
-            } else {
-                out.push(b as char);
-                prev_ws = false;
+        // `code` is trimmed, so each run of spaces/tabs sits between two words: copy whole words
+        // with `push_str` (no per-byte `char` pushes) and join them with a single space.
+        let mut words = code.split([' ', '\t']).filter(|w| !w.is_empty());
+        if let Some(first) = words.next() {
+            out.push_str(first);
+            for word in words {
+                out.push(' ');
+                out.push_str(word);
             }
         }
     }
@@ -58,7 +56,7 @@ fn strip_block_comments(src: &str) -> String {
             continue;
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            if depth == 0 && out.bytes().last().is_some_and(is_ident) {
+            if depth == 0 && out.as_bytes().last().copied().is_some_and(is_ident) {
                 out.push(' ');
             }
             depth += 1;

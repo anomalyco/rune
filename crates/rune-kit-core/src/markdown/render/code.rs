@@ -41,10 +41,107 @@ impl OverflowCache {
     }
 }
 
+const STREAM_OVERFLOW_SLOTS: usize = 4;
+const OVERFLOW_SENTINEL_LEN: usize = 16;
+
+/// Incremental chunk-independent 128-bit prefix hash (8 B/step) for [`StreamOverflowSlot`].
+#[derive(Clone, Copy)]
+struct StreamPrefixHash { a: u64, b: u64, rem: [u8; 8], rem_len: u8 }
+
+impl Default for StreamPrefixHash {
+    fn default() -> Self { Self { a: 0x9e37_79b9_7f4a_7c15, b: 0xc2b2_ae3d_27d4_eb4f, rem: [0; 8], rem_len: 0 } }
+}
+
+impl StreamPrefixHash {
+    fn mix(&mut self, w: u64) {
+        self.a = (self.a.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.b = (self.b.rotate_right(11) ^ w.wrapping_mul(0x517c_c1b7_2722_0a95)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    fn update(&mut self, mut bytes: &[u8]) {
+        if self.rem_len > 0 {
+            let have = self.rem_len as usize;
+            let take = (8 - have).min(bytes.len());
+            self.rem[have..have + take].copy_from_slice(&bytes[..take]);
+            self.rem_len += take as u8;
+            bytes = &bytes[take..];
+            if self.rem_len == 8 { self.mix(u64::from_le_bytes(self.rem)); self.rem = [0; 8]; self.rem_len = 0; }
+        }
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for &c in chunks { self.mix(u64::from_le_bytes(c)); }
+        if !tail.is_empty() { self.rem[..tail.len()].copy_from_slice(tail); self.rem_len = tail.len() as u8; }
+    }
+    fn finish(&self) -> (u64, u64) {
+        let mut h = *self;
+        if h.rem_len > 0 { h.mix(u64::from_le_bytes(h.rem) ^ (h.rem_len as u64).rotate_left(32)); }
+        let a = (h.a ^ (h.a >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        let b = (h.b ^ (h.b >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        (a ^ (a >> 33), b ^ (b >> 27))
+    }
+    fn digest(bytes: &[u8]) -> (u64, u64) { let mut h = Self::default(); h.update(bytes); h.finish() }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StreamOverflowSlot {
+    ctx: (u64, u32, u64),
+    settled_nl_len: usize,
+    last_len: usize,
+    hash: StreamPrefixHash,
+    head: [u8; OVERFLOW_SENTINEL_LEN],
+    tail: [u8; OVERFLOW_SENTINEL_LEN],
+    prefix_overflows: bool,
+}
+
+impl StreamOverflowSlot {
+    fn matches(&self, code: &[u8], ctx: (u64, u32, u64)) -> bool {
+        if self.ctx != ctx || code.len() < self.settled_nl_len { return false; }
+        let prefix = &code[..self.settled_nl_len];
+        let n = self.settled_nl_len.min(OVERFLOW_SENTINEL_LEN);
+        prefix[..n] == self.head[..n]
+            && prefix[self.settled_nl_len - n..] == self.tail[..n]
+            && StreamPrefixHash::digest(prefix) == self.hash.finish()
+    }
+    fn extend_to(&mut self, code: &[u8], new_settled: usize, overflows: bool) {
+        if new_settled > self.settled_nl_len {
+            self.hash.update(&code[self.settled_nl_len..new_settled]);
+            let n = new_settled.min(OVERFLOW_SENTINEL_LEN);
+            if self.settled_nl_len < OVERFLOW_SENTINEL_LEN { self.head[..n].copy_from_slice(&code[..n]); }
+            self.tail[..n].copy_from_slice(&code[new_settled - n..new_settled]);
+            self.settled_nl_len = new_settled;
+        }
+        self.prefix_overflows |= overflows;
+        self.last_len = code.len();
+    }
+}
+
+#[derive(Default)]
+struct StreamOverflowMemo { slots: [StreamOverflowSlot; STREAM_OVERFLOW_SLOTS], len: u8 }
+
+impl StreamOverflowMemo {
+    fn clear(&mut self) { self.len = 0; }
+    fn find_and_promote(&mut self, code: &[u8], ctx: (u64, u32, u64)) -> Option<StreamOverflowSlot> {
+        let n = self.len as usize;
+        let idx = self.slots[..n].iter().enumerate()
+            .filter(|(_, s)| s.matches(code, ctx))
+            .max_by_key(|(_, s)| (s.prefix_overflows, s.settled_nl_len))
+            .map(|(i, _)| i)?;
+        if idx + 1 != n { self.slots[idx..n].rotate_left(1); }
+        Some(self.slots[n - 1])
+    }
+    fn upsert(&mut self, slot: StreamOverflowSlot, replace_mru: bool) {
+        let n = self.len as usize;
+        if replace_mru && n > 0 { self.slots[n - 1] = slot; return; }
+        if n < STREAM_OVERFLOW_SLOTS { self.slots[n] = slot; self.len += 1; } else {
+            self.slots.rotate_left(1);
+            self.slots[STREAM_OVERFLOW_SLOTS - 1] = slot;
+        }
+    }
+}
+
 #[derive(Default)]
 struct CodeMetricCaches {
     ascii: HashMap<u64, AsciiMetrics, BuildHasherDefault<rune_motion::Fx>>,
     overflow: OverflowCache,
+    stream_overflow: StreamOverflowMemo,
 }
 
 fn rest_code_caches(c: &mut CodeMetricCaches, _commit_gen: u64) {
@@ -54,6 +151,7 @@ fn rest_code_caches(c: &mut CodeMetricCaches, _commit_gen: u64) {
     c.overflow.order.clear();
     if c.overflow.map.capacity() > 32 { c.overflow.map.shrink_to(0); }
     if c.overflow.order.capacity() > 32 { c.overflow.order.shrink_to(0); }
+    c.stream_overflow.clear();
 }
 
 fn code_caches_slot() -> Rc<RefCell<CodeMetricCaches>> {
@@ -65,7 +163,8 @@ fn code_caches_slot() -> Rc<RefCell<CodeMetricCaches>> {
 fn ascii_metrics_cached(font: TextStyle, epoch: u64) -> AsciiMetrics {
     let key = hash_of((font, epoch));
     let slot = code_caches_slot();
-    if let Some(m) = slot.borrow().ascii.get(&key).copied() {
+    let cached = slot.borrow().ascii.get(&key).copied();
+    if let Some(m) = cached {
         return m;
     }
     let m = rune::text::ascii_metrics(font);
@@ -190,6 +289,26 @@ fn line_overflows(
     measure_code_line(line, font, mono_family) > avail
 }
 
+/// Scans `slice` line by line, returning `(first_overflow_nl_end, overflows)` (`Some(nl_end)` is
+/// the byte offset after the `\n` of the first overflowing complete line).
+fn scan_overflow_slice(slice: &str, font: TextStyle, avail: f32, epoch: u64) -> (Option<usize>, bool) {
+    let ascii = ascii_metrics_cached(font, epoch);
+    let mono = matches!(font.family, Family::Mono | Family::SystemMono);
+    let non_ascii_ub = ascii.map_or(font.size, |(_, widest, _)| widest.max(font.size)) * 2.5;
+    let (bytes, mut off) = (slice.as_bytes(), 0usize);
+    while off < bytes.len() {
+        let rel_nl = bytes[off..].iter().position(|&b| b == b'\n');
+        let line_end = rel_nl.map_or(bytes.len(), |r| off + r);
+        let trimmed = slice[off..line_end].strip_suffix('\r').unwrap_or(&slice[off..line_end]);
+        if trimmed.split('\r').any(|l| !l.is_empty() && line_overflows(l, font, avail, ascii.as_ref(), mono, non_ascii_ub)) {
+            return (rel_nl.map(|_| line_end + 1), true);
+        }
+        if rel_nl.is_none() { break; }
+        off = line_end + 1;
+    }
+    (None, false)
+}
+
 /// Lazily checks whether any unwrapped line of `code` exceeds the code card's inner width at
 /// device `scale`, matching `border_layout()`'s pixel-snapped 0.5 pt border (`device::border`).
 pub(in crate::markdown) fn code_overflows_at(
@@ -202,43 +321,65 @@ pub(in crate::markdown) fn code_overflows_at(
     scale: f32,
 ) -> bool {
     let Some(text_w) = text_width else { return false };
-    if code.is_empty() {
-        return false;
-    }
+    if code.is_empty() { return false; }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     // Match `rune::runtime::commit::device::border` + `pixel_snap::line_width` for `.border(0.5, ..)`.
     let border_side = (0.5 * s + 1.0 / 64.0).floor().max(1.0) / s;
     let avail = text_w - inset - 2.0 * pad_x - 2.0 * border_side;
-    if avail <= 0.0 {
-        return code.bytes().any(|b| b != b'\n' && b != b'\r');
-    }
-    let epoch = rune::text::font_epoch();
-    let digest = digest.unwrap_or_else(|| {
+    if avail <= 0.0 { return code.bytes().any(|b| b != b'\n' && b != b'\r'); }
+    let ctx = (hash_of(font), avail.to_bits(), rune::text::font_epoch());
+    let key_for = |d| OverflowKey { digest: d, len: code.len(), font: ctx.0, avail: ctx.1, epoch: ctx.2 };
+    let make_key = || key_for(digest.unwrap_or_else(|| {
         let mut h = memo::PairHasher::new();
         code.hash(&mut h);
         h.finish128()
-    });
-    let key = OverflowKey { digest, len: code.len(), font: hash_of(font), avail: avail.to_bits(), epoch };
+    }));
     let caches = code_caches_slot();
-    if let Some(hit) = caches.borrow().overflow.get(&key) {
-        return hit;
-    }
-    let ascii = ascii_metrics_cached(font, epoch);
-    let mono_family = matches!(font.family, Family::Mono | Family::SystemMono);
-    let non_ascii_ub = ascii.map_or(font.size, |(_, widest, _)| widest.max(font.size)) * 2.5;
-    let mut overflows = false;
-    'lines: for raw in code.split('\n') {
-        let trimmed = raw.strip_suffix('\r').unwrap_or(raw);
-        for line in trimmed.split('\r') {
-            if !line.is_empty() && line_overflows(line, font, avail, ascii.as_ref(), mono_family, non_ascii_ub) {
-                overflows = true;
-                break 'lines;
-            }
+    let cached_hit = |k: &OverflowKey| caches.borrow().overflow.get(k);
+    if let Some(d) = digest && let Some(v) = cached_hit(&key_for(d)) { return v; }
+    let bytes = code.as_bytes();
+    let matched = caches.borrow_mut().stream_overflow.find_and_promote(bytes, ctx);
+    if let Some(mut slot) = matched {
+        let growing = code.len() > slot.last_len;
+        if slot.prefix_overflows {
+            slot.last_len = code.len();
+            let mut g = caches.borrow_mut();
+            g.stream_overflow.upsert(slot, true);
+            if !growing && let Some(d) = digest { g.overflow.insert(key_for(d), true); }
+            return true;
         }
+        if !growing && digest.is_none() && let Some(v) = cached_hit(&make_key()) { return v; }
+        let delta = &code[slot.settled_nl_len..];
+        let (hit_nl, overflows) = scan_overflow_slice(delta, font, avail, ctx.2);
+        let rel = hit_nl.unwrap_or_else(|| delta.rfind('\n').map_or(0, |i| i + 1));
+        slot.extend_to(bytes, slot.settled_nl_len + rel, hit_nl.is_some());
+        let mut g = caches.borrow_mut();
+        g.stream_overflow.upsert(slot, true);
+        if !growing { g.overflow.insert(make_key(), overflows); }
+        return overflows;
     }
-    caches.borrow_mut().overflow.insert(key, overflows);
+    let key = make_key();
+    if digest.is_none() && let Some(v) = cached_hit(&key) { return v; }
+    let (hit_nl, overflows) = scan_overflow_slice(code, font, avail, ctx.2);
+    let settled_nl = hit_nl.unwrap_or_else(|| code.rfind('\n').map_or(0, |i| i + 1));
+    let mut g = caches.borrow_mut();
+    if settled_nl > 0 {
+        let mut slot = StreamOverflowSlot { ctx, ..StreamOverflowSlot::default() };
+        slot.extend_to(bytes, settled_nl, hit_nl.is_some());
+        g.stream_overflow.upsert(slot, false);
+    }
+    g.overflow.insert(key, overflows);
     overflows
 }
+
+#[cfg(test)]
+fn test_overflow_cache_counts() -> (usize, usize) {
+    let c = code_caches_slot();
+    let g = c.borrow();
+    (g.overflow.map.len(), g.stream_overflow.len as usize)
+}
+#[cfg(test)]
+fn test_rest_code_caches() { rest_code_caches(&mut code_caches_slot().borrow_mut(), 0); }
 
 /// Shell languages, which [`MarkdownStyle::shell_code`] styles apart (`markdown.tsx`'s list).
 const SHELLS: [&str; 7] = ["bash", "sh", "shell", "zsh", "fish", "console", "terminal"];
@@ -307,7 +448,7 @@ fn tabbed(
 ) -> El {
     let (shown, spans, highlights, uncopied) = prepare_code_spans(code, spans, highlights, style);
     uncopied.into_iter().fold(
-        rich(shown.into_owned(), spans.into_vec()).text_highlights(highlights),
+        El::rich_certified(shown, spans).text_highlights(highlights),
         |el, (start, end)| el.uncopied(start..end),
     )
 }
@@ -334,12 +475,29 @@ impl Renderer<'_> {
             None if plain => (s.code_block_fill, s.code_block_border, s.plain_code_text.or(s.code_text).unwrap_or(s.text)),
             None => (s.code_block_fill, s.code_block_border, s.code_text.unwrap_or(s.text)),
         };
-        let spans = if shell.is_some() {
-            rune::text::CertifiedSpans::new()
+        let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
+        let body = if shell.is_some() {
+            tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
+        } else if !needs_tab_pad && !s.syntax.has_weights() {
+            match self.color_syntax_spans(code, source) {
+                Some(cspans) if !cspans.is_empty() => rich(code, Vec::new()).color_spans_shared(cspans),
+                _ => rich(code, Vec::new()),
+            }
+            .text_highlights(highlights)
+        } else if !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
+            match shared {
+                rune::SharedSpans::Empty => rich(code, Vec::new()),
+                rune::SharedSpans::Shared(rc) => El::rich_shared(code, rc),
+                other => rich(code, other.into_vec()),
+            }
+            .text_highlights(highlights)
         } else {
-            self.certified_syntax_spans(code, source)
-        };
-        let body = tabbed(code, spans, highlights, s.code_block).font(s.code_block).color(ink).by_line();
+            let spans = self.certified_syntax_spans(code, source);
+            tabbed(code, spans, highlights, s.code_block)
+        }
+        .font(s.code_block)
+        .color(ink)
+        .by_line();
         // Under `scroll_wide`, unwrapped code sits inside `scroll_x()` with unconstrained width
         // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped
         // and keeps `shape_key`/`style_key` identical across wrap toggles so already-shaped lines
@@ -375,6 +533,63 @@ impl Renderer<'_> {
             return frame.child(viewport.child(inner));
         }
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
+    }
+
+    /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` whenever
+    /// `!self.s.syntax.has_weights()`, avoiding 92-byte [`Span`] allocation while reusing the
+    /// streaming lexer's settled frontier on open fences.
+    pub(in crate::markdown) fn color_syntax_spans(
+        &self,
+        code: &str,
+        source: Option<&Source>,
+    ) -> Option<std::rc::Rc<[rune::ColorSpan]>> {
+        if self.s.syntax.has_weights() {
+            return None;
+        }
+        let src = source.filter(|_| self.s.highlight)?;
+        let lang = src.lang.as_deref();
+        #[cfg(feature = "syntax")]
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return Some(std::rc::Rc::from([]));
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return Some(std::rc::Rc::from([]));
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(std::rc::Rc::from([]));
+        }
+        if self.streaming && src.open {
+            self.highlighter.color_spans_streaming(lang, prefix, &self.s.syntax, 0)
+        } else {
+            self.highlighter.shared_color_spans(lang, prefix, &self.s.syntax, 0)
+        }
+    }
+
+    /// Cached shared spans for settled code fences (returns `None` while an open streaming fence
+    /// is still growing so streaming fences keep reusing the incremental lexer frontier).
+    fn shared_syntax_spans(&self, code: &str, source: Option<&Source>) -> Option<rune::SharedSpans> {
+        let src = source.filter(|_| self.s.highlight)?;
+        if self.streaming && src.open {
+            return None;
+        }
+        let lang = src.lang.as_deref();
+        #[cfg(feature = "syntax")]
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        Some(rune::SharedSpans::from_shared(
+            self.highlighter.shared_spans(lang, prefix, &self.s.syntax, 0),
+        ))
     }
 
     /// Syntax [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`, classifying actual
@@ -590,201 +805,5 @@ impl Renderer<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::hash::{BuildHasher, RandomState};
-
-    use rune::color::hex;
-    use rune::{Cx, El, Env, Runtime, col};
-
-    use crate::tokens::palette::contrast;
-    use crate::{Kit, Markdown, MarkdownStyle};
-
-    const SAMPLE_DIFF: &str = "```diff\n@@ -1,2 +1,2 @@\n context line\n-let old_val = 1; // comment\n+let new_val = 2; // comment\n```\n";
-
-    #[test]
-    fn markdown_diff_fences_hold_every_row_to_contrast_floor_across_modes() {
-        struct App {
-            style: MarkdownStyle,
-        }
-        fn view(s: &App, _: &mut Cx<App>) -> El {
-            col().w_full().child(Markdown::new(SAMPLE_DIFF).render(&s.style))
-        }
-
-        let low_add = hex("#76c893").unwrap();
-        let low_del = hex("#e5989b").unwrap();
-        let low_hunk = hex("#8e8e93").unwrap();
-
-        for dark in [false, true] {
-            for hc in [false, true] {
-                let base_kit = Kit::neutral(dark);
-                let k = if hc { base_kit.increased_contrast() } else { base_kit };
-                let floor = k.text_floor();
-                let variants = [
-                    ("default", MarkdownStyle::from_kit(&k)),
-                    ("tinted-0.5", MarkdownStyle::from_kit(&k).diff_text_tint(0.5)),
-                    ("tinted-1.0", MarkdownStyle::from_kit(&k).diff_text_tint(1.0)),
-                    (
-                        "custom-low-contrast",
-                        MarkdownStyle::from_kit(&k)
-                            .diff_text(low_add, low_del)
-                            .diff_hunk(low_hunk),
-                    ),
-                    (
-                        "translucent-rows",
-                        MarkdownStyle::from_kit(&k)
-                            .diff(hex("#22c55e").unwrap().alpha(0.25), hex("#ef4444").unwrap().alpha(0.25))
-                            .diff_text_tint(0.75),
-                    ),
-                ];
-
-                for (variant, style) in variants {
-                    let mut rt = Runtime::new(App { style }, view, (520.0, 260.0), Env::new(dark, 1.0));
-                    rt.set_srgb_blend(false);
-                    rt.frame(0.0);
-
-                    let els = rt.elements();
-                    let block_fill = els.iter().find(|e| e.key.as_deref() == Some("b0")).expect("diff card").fill;
-                    assert_eq!(block_fill.a, 1.0, "dark={dark} hc={hc} {variant}: card fill opaque");
-
-                    let row_fill = |key: &str| {
-                        let f = els.iter().find(|e| e.key.as_deref() == Some(key)).expect(key).fill;
-                        if f.a > 0.0 { f } else { block_fill }
-                    };
-                    let text_color = |needle: &str| {
-                        els.iter()
-                            .find(|e| e.text.as_deref() == Some(needle))
-                            .unwrap_or_else(|| panic!("missing line {needle:?}"))
-                            .text_color
-                            .expect("line text_color")
-                    };
-
-                    let add_fill = row_fill("l3");
-                    let del_fill = row_fill("l2");
-                    assert_eq!(add_fill.a, 1.0, "dark={dark} hc={hc} {variant}: add row must be opaque");
-                    assert_eq!(del_fill.a, 1.0, "dark={dark} hc={hc} {variant}: del row must be opaque");
-
-                    for (line_label, needle, bg) in [
-                        ("hunk", "@@ -1,2 +1,2 @@", block_fill),
-                        ("context", " context line", block_fill),
-                        ("removed", "-let old_val = 1; // comment", del_fill),
-                        ("added", "+let new_val = 2; // comment", add_fill),
-                    ] {
-                        let fg = text_color(needle);
-                        assert_eq!(fg.a, 1.0, "dark={dark} hc={hc} {variant} {line_label}: fg opaque");
-                        let ratio = contrast(fg, bg);
-                        assert!(
-                            ratio >= floor,
-                            "dark={dark} hc={hc} {variant} {line_label}: contrast {ratio} < {floor}",
-                        );
-                    }
-                }
-            }
-        }
-
-        // Toggling increased_contrast updates MarkdownStyle hash even when diff fills are overridden.
-        let hasher = RandomState::new();
-        let add = hex("#103020").unwrap();
-        let del = hex("#301018").unwrap();
-        let s_norm = MarkdownStyle::from_kit(&Kit::neutral(true)).diff(add, del);
-        let s_hc = MarkdownStyle::from_kit(&Kit::neutral(true).increased_contrast()).diff(add, del);
-        assert_ne!(hasher.hash_one(&s_norm), hasher.hash_one(&s_hc));
-    }
-
-    #[test]
-    fn prepare_code_spans_preserves_proof_on_mono_tabs_and_invalidates_on_proportional_tab_shift() {
-        let c1 = hex("#c792ea").unwrap();
-        let c2 = hex("#82aaff").unwrap();
-        let code = "a\tbc\nxy";
-        let make_spans = || -> rune::text::CertifiedSpans {
-            [rune::Span::new(0, 1).color(c1), rune::Span::new(2, 4).color(c2)]
-                .into_iter()
-                .collect()
-        };
-
-        // Monospace style keeps raw `\t` bytes and preserves `paint_only && sorted_disjoint`.
-        let mono = rune::TextStyle::new(13.0, 400.0).mono();
-        let (shown_mono, spans_mono, _, uncopied_mono) =
-            super::prepare_code_spans(code, make_spans(), Vec::new(), mono);
-        assert_eq!(shown_mono.as_ref(), code);
-        assert!(uncopied_mono.is_empty());
-        assert!(spans_mono.is_paint_only_and_disjoint());
-
-        // Proportional style without tabs also preserves the proof.
-        let prop = rune::TextStyle::new(13.0, 400.0);
-        let (_, spans_no_tab, _, _) =
-            super::prepare_code_spans("a bc\nxy", make_spans(), Vec::new(), prop);
-        assert!(spans_no_tab.is_paint_only_and_disjoint());
-
-        // Proportional style with tabs pads to 4-column stops, shifts spans, and invalidates proof.
-        let (shown_prop, spans_prop, _, uncopied_prop) =
-            super::prepare_code_spans(code, make_spans(), Vec::new(), prop);
-        assert_eq!(shown_prop.as_ref(), "a\t  bc\nxy");
-        assert_eq!(uncopied_prop, vec![(2, 4)]);
-        assert_eq!(spans_prop.proof(), rune::text::SpanProof::UNCERTIFIED);
-        assert_eq!((spans_prop[0].start, spans_prop[0].end), (0, 1));
-        assert_eq!((spans_prop[1].start, spans_prop[1].end), (4, 6));
-    }
-
-    #[cfg(feature = "syntax")]
-    #[test]
-    fn certified_syntax_spans_handles_weighted_heading_theme_and_reuses_streaming_frontier() {
-        use std::rc::Rc;
-
-        use crate::markdown::parser::parse_doc;
-        use crate::markdown::render::test_renderer;
-        use crate::syntax::{Syntax, SyntaxTheme};
-
-        let weighted = SyntaxTheme::neutral(true).with_weight(Syntax::Heading, 700.0);
-        let style = MarkdownStyle::neutral(true).syntax_theme(weighted);
-
-        // Closed Rust fence emits zero Heading tokens, staying paint-only and disjoint even under
-        // a theme that bolds `Syntax::Heading`.
-        let rust_doc = "```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```\n";
-        let (blocks, sources, tasks, _, _, _) = parse_doc(rust_doc, true);
-        let md = Markdown::new(rust_doc);
-        let renderer = test_renderer(&md, &style, Rc::new(sources.clone()), Rc::new(tasks));
-        let crate::markdown::Block::Code(ref rust_code) = blocks[0] else {
-            panic!("expected code block");
-        };
-        let rust_spans = renderer.certified_syntax_spans(rust_code, Some(&sources[0]));
-        assert!(!rust_spans.is_empty());
-        assert!(rust_spans.is_paint_only_and_disjoint());
-
-        // Closed Markdown fence with `# Heading` emits a weighted span, clearing `paint_only`.
-        let md_fence = "```markdown\n# Heading Title\nbody text\n```\n";
-        let (md_blocks, md_sources, md_tasks, _, _, _) = parse_doc(md_fence, true);
-        let md_cfg = Markdown::new(md_fence);
-        let md_renderer = test_renderer(&md_cfg, &style, Rc::new(md_sources.clone()), Rc::new(md_tasks));
-        let crate::markdown::Block::Code(ref inner_md) = md_blocks[0] else {
-            panic!("expected markdown code block");
-        };
-        let heading_spans = md_renderer.certified_syntax_spans(inner_md, Some(&md_sources[0]));
-        assert!(!heading_spans.is_empty());
-        assert!(!heading_spans.is_paint_only(), "weighted Markdown heading inside fence must clear paint_only");
-        assert!(heading_spans.is_sorted_disjoint());
-
-        // Open streaming Rust fence converts 0 spans on mid-line tokens when `coloured` is steady.
-        let open_mid_1 = "```rust\nlet first = 1;\nlet sec";
-        let (ob1, os1, ot1, _, _, _) = parse_doc(open_mid_1, true);
-        let omd1 = Markdown::new(open_mid_1).streaming(true);
-        let or1 = test_renderer(&omd1, &style, Rc::new(os1.clone()), Rc::new(ot1));
-        let crate::markdown::Block::Code(ref oc1) = ob1[0] else {
-            panic!("expected open code block");
-        };
-        let first_stream = or1.certified_syntax_spans(oc1, Some(&os1[0]));
-        assert!(first_stream.is_paint_only_and_disjoint());
-
-        rune::text::reset_span_proof_stats();
-        let open_mid_2 = "```rust\nlet first = 1;\nlet second = 2";
-        let (ob2, os2, ot2, _, _, _) = parse_doc(open_mid_2, true);
-        let omd2 = Markdown::new(open_mid_2).streaming(true);
-        let or2 = test_renderer(&omd2, &style, Rc::new(os2.clone()), Rc::new(ot2));
-        let crate::markdown::Block::Code(ref oc2) = ob2[0] else {
-            panic!("expected open code block");
-        };
-        let second_stream = or2.certified_syntax_spans(oc2, Some(&os2[0]));
-        let mid_stats = rune::text::reset_span_proof_stats();
-        assert_eq!(mid_stats.converted, 0, "mid-line streaming token with unchanged settled prefix must convert 0 spans");
-        assert_eq!(second_stream, first_stream);
-    }
-}
+#[path = "code_tests.rs"]
+mod tests;

@@ -2,6 +2,7 @@
 //! the sampled textures the CPU fills, and the bind group the uber shader reads.
 
 pub mod cache;
+mod descriptors;
 pub mod fullscreen;
 #[cfg(any(target_os = "android", target_os = "linux", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
@@ -20,6 +21,15 @@ use super::{
 /// `replaceRegion`.
 pub const GPU_IMAGE_COPY_ON_GROW: bool = !cfg!(target_vendor = "apple");
 
+/// Panics with a shader build `error`: the cold, outlined tail of the infallible wrappers
+/// ([`Renderer::set_format`]) over their `try_*` forms.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn shader_panic(error: ShaderError) -> ! {
+    panic!("{error}")
+}
+
 /// Default blend mode for a target format: sRGB-encoded blending for 8-bit non-sRGB targets
 /// (`Rgba8Unorm` / `OFFSCREEN_FORMAT` and `Bgra8Unorm`), and linear light for `*Srgb` targets
 /// (`OFFSCREEN_FORMAT_LINEAR`, `Bgra8UnormSrgb`) and floating-point HDR targets (`Rgba16Float`).
@@ -31,7 +41,10 @@ pub fn default_srgb_blend(format: wgpu::TextureFormat) -> bool {
 impl Renderer {
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fn new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> WarmRenderer {
-        Self::try_new_warm(device, format).unwrap_or_else(|error| panic!("{error}"))
+        match Self::try_new_warm(device, format) {
+            Ok(warm) => warm,
+            Err(error) => shader_panic(error),
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -214,6 +227,9 @@ impl Renderer {
             images: Vec::new(),
             image_batches: Vec::new(),
             instances,
+            compact_glyphs: Default::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            compact_glyphs_enabled: true,
             count: 0,
             layers: Default::default(),
             srgb_blend: default_srgb_blend(format),
@@ -345,124 +361,6 @@ impl Renderer {
         pipeline
     }
 
-    pub fn pipeline_with(
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
-        shader: &dxbc::Shaders,
-        format: wgpu::TextureFormat,
-        vertex_entry: &str,
-        label: &str,
-        blend: wgpu::BlendState,
-    ) -> wgpu::RenderPipeline {
-        let pipeline_cache = cache::borrow_pipeline_cache(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: &shader.vertex,
-                entry_point: Some(vertex_entry),
-                compilation_options: Default::default(),
-                buffers: &[Some(metallib::uber_vertex_layout())],
-            },
-            primitive: metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader.fragment,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_deref(),
-        });
-        cache::note_pipeline_compiled(device);
-        pipeline
-    }
-
-    pub fn image_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
-        let usage = if GPU_IMAGE_COPY_ON_GROW {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
-        } else {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
-        };
-        Self::texture_with_usage(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, width, height, usage)
-    }
-
-    /// A sampled texture the CPU fills with `write_rows`.
-    pub fn texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, width: u32, height: u32) -> wgpu::Texture {
-        Self::texture_with_usage(
-            device,
-            label,
-            format,
-            width,
-            height,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        )
-    }
-
-    fn texture_with_usage(
-        device: &wgpu::Device,
-        label: &str,
-        format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
-        usage: wgpu::TextureUsages,
-    ) -> wgpu::Texture {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        globals: &wgpu::Buffer,
-        outlines: Option<&wgpu::Texture>,
-        atlas: &wgpu::Texture,
-        images: &wgpu::Texture,
-        image_sampler: &wgpu::Sampler,
-        target: Option<&wgpu::Buffer>,
-    ) -> wgpu::BindGroup {
-        let atlas_view = atlas.create_view(&Default::default());
-        let image_view = images.create_view(&Default::default());
-        let outline_view = outlines.map(|t| t.create_view(&Default::default()));
-        // `globals` is sized to `globals_target_offset + 16` in `try_create_warm`, so its
-        // trailing 16-byte stand-in slot sits at `globals.size() - 16` without calling `device.limits()`.
-        debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + 16);
-        let fallback_offset = globals.size() - 16;
-        let entries = [
-            wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&image_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: target.unwrap_or(globals),
-                offset: if target.is_some() { 0 } else { fallback_offset },
-                size: std::num::NonZeroU64::new(16),
-            }) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(image_sampler) },
-            // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 5.
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
-            },
-        ];
-        let count = if outline_view.is_some() { 6 } else { 5 };
-        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
-    }
-
     /// The pipeline that draws into a `format` target: the layer's additive one inside a
     /// `Blend::PlusLighter` layer, else the frame's or the `add_format` one.
     pub fn draw_pipeline(&self, format: wgpu::TextureFormat, target: Option<usize>) -> &wgpu::RenderPipeline {
@@ -505,11 +403,21 @@ impl Renderer {
         if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
     }
 
-    fn ensure_extra_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn ensure_extra_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        for_main_pass: bool,
+    ) {
         if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
             let p = self.cached_uber_pipeline(device, format, self.vertex_entry, Blend::SourceOver);
             self.extra.push((format, p));
+            if for_main_pass {
+                self.ensure_compact_glyph_extra_format(device, format);
+            }
             cache::flush_pipeline_cache_async(device);
+        } else if for_main_pass && format != self.format {
+            self.ensure_compact_glyph_extra_format(device, format);
         }
     }
 
@@ -517,7 +425,7 @@ impl Renderer {
     /// as an explicit main-pass target: used by `prepare_layers` immediately before
     /// `prepare_backdrops` decides whether any active backdrop effect renders inside a layer.
     pub fn add_layer_target_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        self.ensure_extra_pipeline(device, format);
+        self.ensure_extra_pipeline(device, format, false);
         self.register_dependent_format(device, format, false);
     }
 
@@ -533,7 +441,7 @@ impl Renderer {
         if self.layer_format() != old_layer_fmt {
             self.invalidate_layer_format(old_layer_fmt);
         }
-        self.ensure_extra_pipeline(device, format);
+        self.ensure_extra_pipeline(device, format, true);
         self.register_dependent_format(device, format, true);
     }
 
@@ -543,7 +451,9 @@ impl Renderer {
     /// [`Self::layer_format`] is unchanged; otherwise they are dropped and a new `prepare` is
     /// required before the next draw.
     pub fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        self.try_set_format(device, format).unwrap_or_else(|error| panic!("{error}"));
+        if let Err(error) = self.try_set_format(device, format) {
+            shader_panic(error);
+        }
     }
 
     /// Like [`Self::set_format`], returning an error and leaving the renderer unchanged if the
@@ -594,8 +504,10 @@ impl Renderer {
         let old_layer_fmt = self.layer_format();
         self.layers.note_explicit_format(self.format);
         self.layers.note_explicit_format(format);
+        let old_format = self.format;
         let old = std::mem::replace(&mut self.pipeline, next);
-        self.extra.push((self.format, old));
+        self.extra.push((old_format, old));
+        self.promote_compact_glyph_format(device, old_format, format);
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.
         if let Some(pinned) = self.pinned.take() { self.pinned_extra.push((self.format, pinned)); }
         self.format = format;

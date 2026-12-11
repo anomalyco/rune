@@ -192,6 +192,142 @@ fn runtime_certifies_bit_exact_prefix_and_stops_on_scroll_clip_and_portal() {
     }
 }
 
+/// Cross-platform runtime proof test verifying that an unlifted anchored `.above(...)` overlay
+/// no longer triggers a blanket bailout: `UploadPrefixProof` certifies the bit-identical prefix
+/// up to the first `above.is_some()` node and stops cleanly there, while a lifted `above` node
+/// (mounted before its anchor in tree order) still fails closed to `prefix_len == 0`.
+#[test]
+fn runtime_certifies_prefix_up_to_unlifted_above_node_and_bails_on_lifted_above() {
+    #[derive(Clone, Copy)]
+    enum AbovePlacement {
+        AfterTail,
+        BeforeTail,
+        LiftedBeforeAnchor,
+    }
+    struct AboveScene {
+        placement: AbovePlacement,
+        tail: LiveText,
+    }
+    fn build_above_view(s: &AboveScene, _: &mut Cx<AboveScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let anchor = row()
+            .key("anchor_hdr")
+            .w_full()
+            .h(18.0)
+            .px(4.0)
+            .fill(rgb(0.14, 0.16, 0.22))
+            .child(el().key("anchor_dot").size(8.0, 8.0).fill(rgb(0.2, 0.8, 0.5)));
+        let mut static_list = col().key("static_list").w_full().gap(2.0);
+        for idx in 0..48usize {
+            static_list = static_list.child(
+                row()
+                    .key(format!("sr-{idx}"))
+                    .w_full()
+                    .h(4.0)
+                    .fill(rgb(0.12, 0.14, 0.20))
+                    .child(el().key(format!("sa-{idx}")).size(4.0, 4.0).fill(rgb(0.7, 0.3, 0.4)))
+                    .child(el().key(format!("sb-{idx}")).size(6.0, 4.0).fill(rgb(0.3, 0.6, 0.8))),
+            );
+        }
+        let pop = el()
+            .key("anchored_pop")
+            .size(64.0, 18.0)
+            .fill(rgb(0.95, 0.72, 0.20))
+            .above("anchor_dot", 4.0);
+        let tail_card = row()
+            .key("tail_card")
+            .w_full()
+            .h(22.0)
+            .fill(rgb(0.18, 0.15, 0.24))
+            .child(
+                text("seed")
+                    .key("tail_live")
+                    .size(200.0, 18.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.tail),
+            );
+        let root = col().key("root").w_full().h_full().fill(rgb(0.06, 0.07, 0.10));
+        match s.placement {
+            AbovePlacement::AfterTail => root.child(anchor).child(static_list).child(tail_card).child(pop),
+            AbovePlacement::BeforeTail => root.child(anchor).child(static_list).child(pop).child(tail_card),
+            AbovePlacement::LiftedBeforeAnchor => root.child(pop).child(anchor).child(static_list).child(tail_card),
+        }
+    }
+
+    let dt = 1.0 / 60.0;
+    for copies_mode in [false, true] {
+        // 1. Unlifted `above` after tail: certifies entire static list before dirty tail.
+        let mut rt_after = Runtime::new(
+            AboveScene { placement: AbovePlacement::AfterTail, tail: LiveText::new("v0") },
+            build_above_view,
+            (320.0, 360.0),
+            Env::new(true, 1.0),
+        );
+        rt_after.set_paint_keep_strict(true);
+        rt_after.set_paint_keep_copies(copies_mode);
+        rt_after.frame(0.0);
+        let prev_after = rt_after.instances.clone();
+        rt_after.state.tail.set("v1 streaming with unlifted above after tail");
+        rt_after.frame(dt);
+        let pop_after_idx = rt_after
+            .instances
+            .iter()
+            .position(|inst| (inst.rect[2] - 64.0).abs() < 0.5 && (inst.rect[3] - 18.0).abs() < 0.5)
+            .expect("anchored_pop emitted after tail");
+        let p_after = rt_after.upload_prefix_proof().expect("proof with after-tail above");
+        assert!(
+            p_after.prefix_len >= 2 * BLOCK && p_after.prefix_len < pop_after_idx,
+            "expected large prefix before tail and before above node ({pop_after_idx}), got {}",
+            p_after.prefix_len
+        );
+        assert!(same(&rt_after.instances[..p_after.prefix_len], &prev_after[..p_after.prefix_len]));
+
+        // 2. Unlifted `above` between static list and dirty tail: stops cleanly at the `above` node.
+        let mut rt_before = Runtime::new(
+            AboveScene { placement: AbovePlacement::BeforeTail, tail: LiveText::new("v0") },
+            build_above_view,
+            (320.0, 360.0),
+            Env::new(true, 1.0),
+        );
+        rt_before.set_paint_keep_strict(true);
+        rt_before.set_paint_keep_copies(copies_mode);
+        rt_before.frame(0.0);
+        let prev_before = rt_before.instances.clone();
+        rt_before.state.tail.set("v1 streaming after unlifted above");
+        rt_before.frame(dt);
+        let pop_inst0 = rt_before
+            .instances
+            .iter()
+            .position(|inst| (inst.rect[2] - 64.0).abs() < 0.5 && (inst.rect[3] - 18.0).abs() < 0.5)
+            .expect("anchored_pop emitted before tail");
+        let p_before = rt_before.upload_prefix_proof().expect("proof with before-tail above");
+        assert!(p_before.prefix_len >= 2 * BLOCK);
+        assert!(
+            p_before.prefix_len <= pop_inst0,
+            "certified prefix {} must stop at or before above node's first instance {}",
+            p_before.prefix_len,
+            pop_inst0
+        );
+        assert!(same(&rt_before.instances[..p_before.prefix_len], &prev_before[..p_before.prefix_len]));
+
+        // 3. Lifted `above` (mounted before its anchor): fails closed to `prefix_len == 0`.
+        let mut rt_lifted = Runtime::new(
+            AboveScene { placement: AbovePlacement::LiftedBeforeAnchor, tail: LiveText::new("v0") },
+            build_above_view,
+            (320.0, 360.0),
+            Env::new(true, 1.0),
+        );
+        rt_lifted.set_paint_keep_strict(true);
+        rt_lifted.set_paint_keep_copies(copies_mode);
+        rt_lifted.frame(0.0);
+        rt_lifted.state.tail.set("v1 streaming with lifted above");
+        rt_lifted.frame(dt);
+        let p_lifted = rt_lifted.upload_prefix_proof().expect("lifted frame proof");
+        assert_eq!(p_lifted.prefix_len, 0, "lifted above node must fail closed to prefix_len == 0");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct ParityRig<'a> {
     gpu: &'a Gpu,
@@ -554,29 +690,39 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     rig.step_tail(dt, "v5");
     assert_eq!(rig.render_and_check("post-image").1.prefix_hits, 1);
 
-    // 3. Layer activation (`tail_layered = true` emits `Kind::Layer`..`Kind::LayerEnd` in tail).
+    // 3. Balanced layer activation (`tail_layered = true` emits `Kind::Layer`..`Kind::LayerEnd` in
+    //    tail): hits across layer enter, steady layered frames, and layer exit with exact pixels.
     rig.mutate_instant(dt, |s| s.tail_layered = true);
-    let (_, layer_stats) = rig.render_and_check("layer enter");
+    let (layer_enter_proof, layer_stats) = rig.render_and_check("layer enter");
+    assert!(layer_enter_proof.unwrap().prefix_len >= 4 * BLOCK);
+    assert_eq!((layer_stats.prefix_hits, layer_stats.prefix_fallbacks), (1, 0));
+    rig.step_tail(dt, "v5b layered steady");
+    let (layer_steady_proof, layer_steady_stats) = rig.render_and_check("layer steady");
+    assert!(layer_steady_proof.unwrap().prefix_len >= 4 * BLOCK);
     assert_eq!(
-        (
-            layer_stats.prefix_hits,
-            layer_stats.prefix_fallbacks,
-            layer_stats.reject_reasons.layer_or_effect_active
-        ),
-        (0, 1, 1)
+        (layer_steady_stats.prefix_hits, layer_steady_stats.prefix_fallbacks),
+        (1, 0)
     );
     rig.mutate_instant(dt, |s| s.tail_layered = false);
-    assert_eq!(rig.render_and_check("layer exit").1.prefix_hits, 0);
+    let (layer_exit_proof, layer_exit_stats) = rig.render_and_check("layer exit");
+    assert!(layer_exit_proof.unwrap().prefix_len >= 4 * BLOCK);
+    assert_eq!(
+        (layer_exit_stats.prefix_hits, layer_exit_stats.prefix_fallbacks),
+        (1, 0)
+    );
     rig.step_tail(dt, "v6");
     assert_eq!(rig.render_and_check("post-layer").1.prefix_hits, 1);
 
-    // 4. Portal / `.raise()` overlay withholds prefix proof fail-closed and preserves pixels.
+    // 4. Trailing `.raise()` overlay certifies the Pass-0 prefix up to the raised node with
+    //    exact pixels on enter, steady, and exit.
     rig.mutate_instant(dt, |s| s.show_raised = true);
     let (portal_proof, portal_stats) = rig.render_and_check("portal enter");
-    assert_eq!(
-        (portal_proof.unwrap().prefix_len, portal_stats.prefix_hits),
-        (0, 0)
-    );
+    assert!(portal_proof.unwrap().prefix_len >= 4 * BLOCK);
+    assert_eq!(portal_stats.prefix_hits, 1);
+    rig.step_tail(dt, "v6b with raised");
+    let (portal_steady_proof, portal_steady_stats) = rig.render_and_check("portal steady");
+    assert!(portal_steady_proof.unwrap().prefix_len >= 4 * BLOCK);
+    assert_eq!(portal_steady_stats.prefix_hits, 1);
     rig.mutate_instant(dt, |s| s.show_raised = false);
     rig.render_and_check("portal exit");
     rig.step_tail(dt, "v7");
@@ -650,4 +796,133 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     );
     rig.step_tail(dt, "v13 settled at 1.25x");
     assert_eq!(rig.render_and_check("post-scale").1.prefix_hits, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (s_fast, s_ref, _) = make_pair_scenes(72, 165.0, "seed", false);
+    let mut rig = ParityRig::new(&gpu, s_fast, s_ref, true);
+
+    let _ = rig.frame(0.0);
+    rig.render_and_check("seed");
+
+    let before_stamp = rig
+        .fast
+        .uploads
+        .shadow_stamp
+        .expect("shadow_stamp installed after UI seed");
+    assert_ne!(before_stamp.stream_gen, 0);
+
+    // 1. In-place loop-only `patched` frame updates `held` and carries `shadow_stamp` forward
+    //    with a synthesized `stream_gen`, never trusting any caller-supplied `next_stream_gen`.
+    let mut patched_insts = rig.rt_fast.instances.clone();
+    let tail_slot = (patched_insts.len() - 1) as u32;
+    patched_insts[tail_slot as usize].fill[0] = 0.88;
+    let paint = rig.rt_fast.paint_count();
+    let caller_proof = UploadPrefixProof {
+        base_paint: paint,
+        base_stream_gen: before_stamp.stream_gen,
+        base_len: patched_insts.len(),
+        next_stream_gen: before_stamp.stream_gen,
+        prefix_len: 4 * BLOCK,
+        prefix_has_layers: false,
+        scale_bits: before_stamp.scale_bits,
+        paint_vp_bits: before_stamp.paint_vp_bits,
+        text_emit_key: before_stamp.text_emit_key,
+        proof_compared_instances: 0,
+        strict_verify: true,
+    };
+
+    rig.fast.next_instances_with_prefix(
+        paint,
+        Some(vec![tail_slot]),
+        Some(caller_proof),
+        &patched_insts,
+    );
+    rig.fast.prepare_ui(
+        &gpu.device,
+        &gpu.queue,
+        &mut rig.rt_fast.text.atlas,
+        &patched_insts,
+        rig.size,
+    );
+    assert!(rig.fast.uploads.patched);
+    let after_stamp = rig
+        .fast
+        .uploads
+        .shadow_stamp
+        .expect("patched frame must carry shadow_stamp forward");
+    assert_ne!(
+        after_stamp.stream_gen, before_stamp.stream_gen,
+        "patched frame must stamp a fresh stream_gen"
+    );
+    assert_ne!(
+        after_stamp.stream_gen, caller_proof.next_stream_gen,
+        "patched frame must never reuse caller next_stream_gen"
+    );
+    assert_ne!(after_stamp.stream_gen & (1u64 << 63), 0);
+
+    // 2. A fresh proof referencing the carried `after_stamp.stream_gen` hits directly after the
+    //    patched frame with zero fallback.
+    let mut next_insts = patched_insts.clone();
+    next_insts[tail_slot as usize].fill[1] = 0.77;
+    let valid_proof = UploadPrefixProof {
+        base_paint: paint,
+        base_stream_gen: after_stamp.stream_gen,
+        base_len: next_insts.len(),
+        next_stream_gen: after_stamp.stream_gen.wrapping_add(1),
+        prefix_len: 4 * BLOCK,
+        prefix_has_layers: false,
+        scale_bits: after_stamp.scale_bits,
+        paint_vp_bits: after_stamp.paint_vp_bits,
+        text_emit_key: after_stamp.text_emit_key,
+        proof_compared_instances: 0,
+        strict_verify: true,
+    };
+    rig.fast.reset_upload_prefix_stats();
+    rig.fast
+        .next_instances_with_prefix(paint + 1, None, Some(valid_proof), &next_insts);
+    rig.fast.prepare_ui(
+        &gpu.device,
+        &gpu.queue,
+        &mut rig.rt_fast.text.atlas,
+        &next_insts,
+        rig.size,
+    );
+    let ok_stats = rig.fast.upload_prefix_stats();
+    assert_eq!((ok_stats.prefix_hits, ok_stats.prefix_fallbacks), (1, 0));
+    assert_eq!(ok_stats.skipped_prefix_instances, (4 * BLOCK) as u64);
+
+    // 3. Stale pre-patch proof referencing `before_stamp.stream_gen` fails closed.
+    let cur_stamp = rig.fast.uploads.shadow_stamp.expect("stamp after hit");
+    let stale_proof = UploadPrefixProof {
+        base_paint: paint + 1,
+        base_stream_gen: before_stamp.stream_gen,
+        base_len: next_insts.len(),
+        next_stream_gen: cur_stamp.stream_gen.wrapping_add(1),
+        prefix_len: 4 * BLOCK,
+        prefix_has_layers: false,
+        scale_bits: cur_stamp.scale_bits,
+        paint_vp_bits: cur_stamp.paint_vp_bits,
+        text_emit_key: cur_stamp.text_emit_key,
+        proof_compared_instances: 0,
+        strict_verify: true,
+    };
+    rig.fast.reset_upload_prefix_stats();
+    rig.fast
+        .next_instances_with_prefix(paint + 2, None, Some(stale_proof), &next_insts);
+    rig.fast.prepare_ui(
+        &gpu.device,
+        &gpu.queue,
+        &mut rig.rt_fast.text.atlas,
+        &next_insts,
+        rig.size,
+    );
+    let stale_stats = rig.fast.upload_prefix_stats();
+    assert_eq!(stale_stats.prefix_hits, 0);
+    assert_eq!(stale_stats.reject_reasons.stream_or_paint_mismatch, 1);
 }

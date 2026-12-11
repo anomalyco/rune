@@ -27,14 +27,14 @@ impl Drop for WorkerExitGuard<'_> {
         {
             let mut guard = lock_unpoisoned(&self.inbox.state);
             guard.shutdown = true;
-            self.inbox.wake.notify_all();
         }
+        self.inbox.wake.notify_all();
         {
             let mut guard = lock_unpoisoned(&self.published.state);
             guard.stopped = true;
             guard.state = PresentState::Stopped;
-            self.published.changed.notify_all();
         }
+        self.published.changed.notify_all();
     }
 }
 
@@ -188,6 +188,12 @@ pub(super) fn run_worker(
             }
         }
         emitted_frames.clear();
+        if batch.capacity() > 256 {
+            batch.shrink_to(64);
+        }
+        if emitted_frames.capacity() > 64 {
+            emitted_frames.shrink_to(16);
+        }
 
         publish_state(&mut engine, published, worker_wakeups, highest_sync, false);
     }
@@ -202,44 +208,55 @@ fn publish_state(
 ) {
     let mut new_feedback = engine.drain_feedback();
     let mut new_fences = Vec::new();
-    new_feedback.retain(|item| match item {
+    new_feedback.retain_mut(|item| match item {
         PresenterFeedback::ResourcesReleased { fences } => {
-            new_fences.extend_from_slice(fences);
+            if new_fences.is_empty() {
+                new_fences = std::mem::take(fences);
+            } else {
+                new_fences.extend_from_slice(fences);
+            }
             false
         }
         _ => true,
     });
 
-    let mut guard = lock_unpoisoned(&published.state);
-    guard.state = *engine.state();
-    for delta in engine.drain_ring_deltas() {
-        guard.history.apply_delta(delta);
-    }
-    let next_targets_gen = engine.targets_gen();
-    if guard.targets_gen != next_targets_gen {
-        guard.targets = Arc::clone(engine.targets_arc());
-        guard.targets_gen = next_targets_gen;
-    }
-    guard.stats = engine.stats().clone();
-    guard.active_fences = engine.active_fence_count();
-    guard.worker_wakeups = worker_wakeups;
-    guard
-        .released_fences
-        .push_filtering(new_fences, MAX_RELEASED_FENCES, |f| {
-            engine.fence_ref_count(f) == 0
-        });
-    // Filter out any previously buffered released token that a newer snapshot/patch re-pinned.
-    guard
-        .released_fences
-        .retain(|f| engine.fence_ref_count(f) == 0, MAX_RELEASED_FENCES);
-    for item in new_feedback {
-        push_feedback_bounded(&mut guard.feedback, item, MAX_FEEDBACK_QUEUE);
-    }
-    if let Some(ticket) = highest_sync {
-        guard.sync_done = guard.sync_done.max(ticket);
-    }
-    if stopped {
-        guard.stopped = true;
+    let mut retired_targets = None;
+    {
+        let mut guard = lock_unpoisoned(&published.state);
+        guard.state = *engine.state();
+        for delta in engine.drain_ring_deltas() {
+            guard.history.apply_delta(delta);
+        }
+        let next_targets_gen = engine.targets_gen();
+        if guard.targets_gen != next_targets_gen {
+            retired_targets = Some(std::mem::replace(
+                &mut guard.targets,
+                Arc::clone(engine.targets_arc()),
+            ));
+            guard.targets_gen = next_targets_gen;
+        }
+        guard.stats = engine.stats().clone();
+        guard.active_fences = engine.active_fence_count();
+        guard.worker_wakeups = worker_wakeups;
+        guard
+            .released_fences
+            .push_filtering(new_fences, MAX_RELEASED_FENCES, |f| {
+                engine.fence_ref_count(f) == 0
+            });
+        // Filter out any previously buffered released token that a newer snapshot/patch re-pinned.
+        guard
+            .released_fences
+            .retain(|f| engine.fence_ref_count(f) == 0, MAX_RELEASED_FENCES);
+        for item in new_feedback {
+            push_feedback_bounded(&mut guard.feedback, item, MAX_FEEDBACK_QUEUE);
+        }
+        if let Some(ticket) = highest_sync {
+            guard.sync_done = guard.sync_done.max(ticket);
+        }
+        if stopped {
+            guard.stopped = true;
+        }
     }
     published.changed.notify_all();
+    drop(retired_targets);
 }

@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fmt;
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{HostCtx, Key, Val, ValHandle};
@@ -12,6 +13,27 @@ use rustc_hash::FxHashMap;
 use crate::sources::Compiled;
 
 const KEY_EXPORTS: Key = Key::new("exports");
+
+/// The `require` error for a specifier that resolves to no module.
+#[cold]
+#[inline(never)]
+fn module_not_found(ctx: &mut HostCtx<'_>, spec: &str) -> Val {
+    ctx.error(&format!("module not found: {spec:?}"))
+}
+
+/// The `require` error for a relative specifier that climbs above the script folder.
+#[cold]
+#[inline(never)]
+fn escapes_folder(ctx: &mut HostCtx<'_>, spec: &str) -> Val {
+    ctx.error(&format!("require path escapes script folder: {spec:?}"))
+}
+
+/// The `require` error for a resolved path the compiled bundle holds no module for.
+#[cold]
+#[inline(never)]
+fn no_module(ctx: &mut HostCtx<'_>, path: &str) -> Val {
+    ctx.error(&format!("no module {path}"))
+}
 
 #[derive(Clone)]
 enum CachedModule {
@@ -119,13 +141,13 @@ impl ModuleLoader {
     /// Shared `Compiled` bundle sources/slots are accounted once by `Script` via `seen_shared`.
     pub(crate) fn retained_bytes(self: &Rc<Self>, seen_shared: &mut HashSet<usize>) -> usize {
         const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
-        if !seen_shared.insert(Rc::as_ptr(self) as usize) {
+        if !seen_shared.insert(Rc::as_ptr(self).addr()) {
             return 0;
         }
         let mut bytes = RC_HEADER
             .saturating_add(std::mem::size_of::<Self>())
             .saturating_add(self.compiled.entry.capacity());
-        if seen_shared.insert(Rc::as_ptr(&self.builtins) as usize) {
+        if seen_shared.insert(Rc::as_ptr(&self.builtins).addr()) {
             bytes = bytes.saturating_add(
                 RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, ValHandle>>>(),
             );
@@ -183,15 +205,15 @@ impl ModuleLoader {
             let dir = parent_dir(from_file);
             resolve_confined(dir, spec)
         } else {
-            return Err(ctx.error(&format!("module not found: {spec:?}")));
+            return Err(module_not_found(ctx, spec));
         };
 
         let Some(base) = resolved else {
-            return Err(ctx.error(&format!("require path escapes script folder: {spec:?}")));
+            return Err(escapes_folder(ctx, spec));
         };
 
         let Some(path) = self.find_file(&base) else {
-            return Err(ctx.error(&format!("module not found: {spec:?}")));
+            return Err(module_not_found(ctx, spec));
         };
 
         self.load_file(ctx, &path)
@@ -202,8 +224,12 @@ impl ModuleLoader {
             return Some(base.to_owned());
         }
         if let Some(stem) = base.strip_suffix(".js") {
+            // One buffer for every candidate: `.tsx`/`.jsx` is the longest suffix.
+            let mut cand = String::with_capacity(stem.len() + 4);
             for ext in [".ts", ".tsx", ".jsx"] {
-                let cand = format!("{stem}{ext}");
+                cand.clear();
+                cand.push_str(stem);
+                cand.push_str(ext);
                 if self.compiled.module(&cand).is_some() {
                     return Some(cand);
                 }
@@ -211,7 +237,7 @@ impl ModuleLoader {
             return None;
         }
         if let Some(stem) = base.strip_suffix(".jsx") {
-            let tsx = format!("{stem}.tsx");
+            let tsx = [stem, ".tsx"].concat();
             if self.compiled.module(&tsx).is_some() {
                 return Some(tsx);
             }
@@ -277,13 +303,18 @@ impl ModuleLoader {
         }
 
         let Some(module) = self.compiled.module(path) else {
-            return Err(ctx.error(&format!("no module {path}")));
+            return Err(no_module(ctx, path));
         };
 
-        if self.loading.borrow().iter().any(|p| p == path) {
-            let mut chain = self.loading.borrow().clone();
-            chain.push(path.to_owned());
-            return Err(ctx.error(&format!("require cycle: {}", chain.join(" -> "))));
+        let cycle_msg = {
+            let loading = self.loading.borrow();
+            loading
+                .iter()
+                .any(|p| p == path)
+                .then(|| format!("require cycle: {}", CycleChain(loading.as_slice(), path)))
+        };
+        if let Some(msg) = cycle_msg {
+            return Err(ctx.error(&msg));
         }
 
         let compiled_mod = match module.get_or_compile() {
@@ -345,8 +376,27 @@ impl ModuleLoader {
 fn eval_json(ctx: &mut HostCtx<'_>, json_text: &str, path: &str) -> Result<Val, Val> {
     ctx.parse_json(json_text).map_err(|e| {
         let msg = ctx.format_val(e);
-        ctx.error(&format!("{path}: {msg}"))
+        json_parse_err(ctx, path, &msg)
     })
+}
+
+/// The `require` error for a JSON module that does not parse.
+#[cold]
+#[inline(never)]
+fn json_parse_err(ctx: &mut HostCtx<'_>, path: &str, msg: &str) -> Val {
+    ctx.error(&format!("{path}: {msg}"))
+}
+
+struct CycleChain<'a>(&'a [String], &'a str);
+
+impl fmt::Display for CycleChain<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for entry in self.0 {
+            f.write_str(entry)?;
+            f.write_str(" -> ")?;
+        }
+        f.write_str(self.1)
+    }
 }
 
 fn parent_dir(path: &str) -> &str {

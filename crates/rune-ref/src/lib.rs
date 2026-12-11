@@ -9,6 +9,7 @@ mod blame;
 #[cfg(test)]
 mod blame_tests;
 pub mod blend;
+mod compare;
 pub mod generate;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -16,11 +17,13 @@ pub mod gpu;
 mod gpu_tests;
 mod layer;
 mod shader;
+mod validate;
 
 pub use blame::{
     DEFAULT_MAX_CONTRIBUTORS, MAX_CONTRIBUTORS_LIMIT, MAX_UNSUPPORTED_HITS, PixelAttribution,
     PixelContribution, UnsupportedHit, UnsupportedReason, blame_pixel,
 };
+pub use compare::{Difference, PixelBlame, compare};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,112 +81,6 @@ pub struct Scene {
 }
 /// The deepest nesting of layer scopes `validate` accepts.
 const MAX_LAYER_DEPTH: usize = 16;
-
-impl Scene {
-    /// Reject malformed replay files before CPU allocation or GPU upload.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.width == 0 || self.height == 0 || self.width > 4096 || self.height > 4096 {
-            return Err("viewport must be 1..=4096".into());
-        }
-        if self.primitives.len() > 65536
-            || self.atlas.width == 0
-            || self.atlas.height == 0
-            || self.atlas.width > 2048
-            || self.atlas.height > 2048
-            || self.atlas.data.len() != self.atlas.width as usize * self.atlas.height as usize
-        {
-            return Err("invalid atlas or primitive count".into());
-        }
-        let color = |c: &[f32; 4]| {
-            c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                && c[..3].iter().all(|v| *v <= c[3])
-        };
-        if !color(&self.clear) {
-            return Err("clear must be premultiplied linear RGBA".into());
-        }
-        let mut layer_depth = 0usize;
-        for p in &self.primitives {
-            if p.params[1] == 8.0 {
-                // Each open scope holds a full-frame buffer, and the compositor has no layer blur.
-                if layer_depth == MAX_LAYER_DEPTH || p.params[2] != 0.0 {
-                    return Err(format!("unsupported layer {} ({})", p.node, p.source));
-                }
-                if !matches!(p.params[0], 0.0 | 1.0) || !matches!(p.params[3], 0.0 | 1.0 | 3.0 | 5.0)
-                    || (p.params[3] == 1.0 && p.radii.iter().chain(p.uv.iter())
-                        .any(|v| !v.is_finite() || !(0.0..=65535.0).contains(v) || v.fract() != 0.0))
-                {
-                    return Err(format!("invalid layer {} ({})", p.node, p.source));
-                }
-                layer_depth += 1;
-            } else if p.params[1] == 9.0 {
-                if layer_depth == 0 {
-                    return Err(format!("unbalanced layer end {} ({})", p.node, p.source));
-                }
-                layer_depth -= 1;
-            }
-            if [
-                p.rect, p.radii, p.fill, p.border, p.params, p.uv, p.clip, p.fade, p.fade_origin.unwrap_or(p.clip),
-            ]
-            .iter()
-            .flatten()
-            .any(|v| !v.is_finite() || v.abs() > 1e6)
-                // Triangles (kind 6), layers (kind 8, expanded by children), layer ends (kind 9)
-                // and effect slots (kind 12) may have an empty rect.
-                || (!matches!(p.params[1] as u32, 6 | 8 | 9 | 12) && (p.rect[2] <= 0.0 || p.rect[3] <= 0.0))
-                || p.rect[2] < 0.0
-                || p.rect[3] < 0.0
-                // A negative fade width is a linear ramp.
-                // Negative corner radii select Apple continuous corners (`sd_continuous`).
-                // A layer's `radii` are its hole, whose centre may lie anywhere.
-                || (p.params[1] == 8.0 && p.params[3] != 1.0 && (p.radii[2] < 0.0 || p.radii[3] < p.radii[2]))
-                // Kinds 7 (image) and 13 (backdrop blur) are not implemented in the scalar oracle
-                // and stay rejected.
-                || !(0..=6).chain([8, 9, 10, 11, 12]).any(|k| p.params[1] == k as f32)
-                // A glyph's params[0] is a signed turn; an inset shadow's params[0] is a signed spread.
-                || (p.params[0] < 0.0 && !matches!(p.params[1] as u32, 2 | 3))
-                || p.params[2] < 0.0
-                || (if p.params[1] == 8.0 && p.params[3] == 5.0 {
-                    !(0.0..=1.0).contains(&p.fill[3])
-                } else {
-                    !color(&p.fill)
-                })
-                || (if p.params[1] == 8.0 && !matches!(p.params[3], 3.0 | 5.0) {
-                    p.border.iter().any(|&v| v < 0.0) && p.border.iter().any(|&v| v > 0.0)
-                } else if p.params[1] == 8.0 && matches!(p.params[3], 3.0 | 5.0) {
-                    false
-                } else if p.params[1] == 12.0 {
-                    // Effect slots carry their 32-bit mark as two 16-bit floats in `border[0..2]`.
-                    false
-                } else {
-                    !color(&p.border)
-                })
-                || p.clip_radii.is_some_and(|r| {
-                    r.iter().any(|v| !v.is_finite() || v.abs() > 1e6)
-                        || (r.iter().any(|&v| v < 0.0) && r.iter().any(|&v| v > 0.0))
-                })
-                || p.turn.is_some_and(|t| {
-                    p.params[1] != 8.0
-                        || p.params[3] != 0.0
-                        || t[0] == 0.0
-                        || t.iter().any(|v| !v.is_finite() || v.abs() > 1e6)
-                })
-                || (p.params[1] == 1.0 && p.uv[2] > 0.0 && p.uv[3] <= 0.0)
-                || (p.params[1] == 4.0 && !color(&p.uv))
-                || (p.params[1] == 10.0 && (p.uv[0] <= 0.0 || p.uv[1] <= 0.0))
-                // Kind 11 is radial (`uv[2] > 0`, `uv[3] > 0`) or angled linear (`uv[2] == 0`,
-                // `uv[3]` = signed `El::slant` tangent); conic (`uv[2] < 0`) is unimplemented.
-                || (p.params[1] == 11.0 && (p.uv[2] < 0.0 || (p.uv[2] > 0.0 && p.uv[3] <= 0.0)))
-                || (p.params[1] == 2.0 && (p.params[3] <= 0.0 || p.uv.iter().any(|v| *v < 0.0)))
-            {
-                return Err(format!("invalid primitive {} ({})", p.node, p.source));
-            }
-        }
-        if layer_depth != 0 {
-            return Err("unclosed layer scope".into());
-        }
-        Ok(())
-    }
-}
 
 pub struct Frame {
     pub width: u32,
@@ -259,13 +156,7 @@ impl Frame {
                     let sub_scissor = if p.clip == NO_CLIP {
                         scissor
                     } else {
-                        let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
-                        [
-                            edge(libm::floorf(p.clip[0]), ox, tw).max(scissor[0]),
-                            edge(libm::floorf(p.clip[1]), oy, th).max(scissor[1]),
-                            edge(libm::ceilf(p.clip[2]), ox, tw).min(scissor[2]),
-                            edge(libm::ceilf(p.clip[3]), oy, th).min(scissor[3]),
-                        ]
+                        pixel_box(p.clip, [ox, oy], (tw, th), scissor)
                     };
                     if sub_scissor[2] > sub_scissor[0] && sub_scissor[3] > sub_scissor[1] {
                         Self::render_range(
@@ -309,32 +200,20 @@ impl Frame {
                         } else {
                             p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, libm::sinf(a), libm::cosf(a), [px, py]))
                         };
-                        let (x0, y0, x1, y1) = match (perspective, affine, turn) {
+                        let [x0, y0, x1, y1] = match (perspective, affine, turn) {
                             (Some(h), _, _) => {
                                 let quad = layer::perspective_bounds(
                                     [lx as f32 - 1.0, ly as f32 - 1.0, rx as f32 + 1.0, ry as f32 + 1.0],
                                     h,
                                 );
-                                let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
-                                (
-                                    edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
-                                    edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
-                                    edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
-                                    edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
-                                )
+                                pixel_box(quad, [ox, oy], (tw, th), scissor)
                             }
                             (None, Some(m), _) => {
                                 let quad = layer::affine_bounds(
                                     [lx as f32 - 1.0, ly as f32 - 1.0, rx as f32 + 1.0, ry as f32 + 1.0],
                                     m,
                                 );
-                                let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
-                                (
-                                    edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
-                                    edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
-                                    edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
-                                    edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
-                                )
+                                pixel_box(quad, [ox, oy], (tw, th), scissor)
                             }
                             (None, None, Some((angle, _, _, pivot))) => {
                                 let quad = layer::turned_bounds(
@@ -342,20 +221,14 @@ impl Frame {
                                     angle,
                                     pivot,
                                 );
-                                let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
-                                (
-                                    edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
-                                    edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
-                                    edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
-                                    edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
-                                )
+                                pixel_box(quad, [ox, oy], (tw, th), scissor)
                             }
-                            (None, None, None) => (
+                            (None, None, None) => [
                                 ((lx - ox).max(0) as u32).max(scissor[0]),
                                 ((ly - oy).max(0) as u32).max(scissor[1]),
                                 ((rx - ox).max(0) as u32).min(scissor[2]),
                                 ((ry - oy).max(0) as u32).min(scissor[3]),
-                            ),
+                            ],
                         };
                         let alpha = p.fill[3].clamp(0.0, 1.0);
                         for y in y0..y1 {
@@ -479,7 +352,8 @@ impl Frame {
     }
 
     pub fn hash(&self) -> String {
-        blake3::hash(&self.rgba).to_hex().to_string()
+        // The hex digest is already text: copy it out directly, not through `Display`.
+        blake3::hash(&self.rgba).to_hex().as_str().to_owned()
     }
 
     pub fn blame<'a>(&self, scene: &'a Scene, x: u32, y: u32) -> Option<&'a Primitive> {
@@ -489,6 +363,20 @@ impl Frame {
         let index = self.owners.as_ref()?[(y * self.width + x) as usize]?;
         scene.primitives.get(index)
     }
+}
+
+/// Device-pixel bounds `[x0, y0, x1, y1]` of `quad` in a target at `origin` of `size`, floored
+/// and ceiled outward, clamped to the target and then to `scissor`. One helper for the layer
+/// clip and every transformed layer's bounds, rather than a copy of the closure per arm.
+#[inline]
+fn pixel_box(quad: [f32; 4], [ox, oy]: [i32; 2], (tw, th): (u32, u32), scissor: [u32; 4]) -> [u32; 4] {
+    let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
+    [
+        edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
+        edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
+        edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
+        edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
+    ]
 }
 
 struct Target<'a> {
@@ -560,58 +448,4 @@ pub(crate) fn decode(c: [u8; 4]) -> [f32; 4] {
             libm::powf((v + 0.055) / 1.055, 2.4)
         }
     })
-}
-
-#[derive(Debug, Serialize)]
-pub struct Difference {
-    pub max_channel: u8,
-    pub outlier_pixels: usize,
-    pub first: Option<PixelBlame>,
-}
-#[derive(Debug, Serialize)]
-pub struct PixelBlame {
-    pub x: u32,
-    pub y: u32,
-    pub expected: [u8; 4],
-    pub actual: [u8; 4],
-    pub node: Option<u32>,
-    pub source: Option<String>,
-}
-
-/// Strict per-channel gate; no outlier allowance, no average that hides a bad edge.
-pub fn compare(scene: &Scene, cpu: &Frame, gpu: &[u8], tolerance: u8) -> Difference {
-    assert_eq!(cpu.rgba.len(), gpu.len());
-    let mut diff = Difference {
-        max_channel: 0,
-        outlier_pixels: 0,
-        first: None,
-    };
-    for (at, (a, b)) in cpu
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(gpu.as_chunks::<4>().0)
-        .enumerate()
-    {
-        let d = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        diff.max_channel = diff.max_channel.max(d);
-        if d <= tolerance {
-            continue;
-        }
-        diff.outlier_pixels += 1;
-        if diff.first.is_none() {
-            let (x, y) = (at as u32 % cpu.width, at as u32 / cpu.width);
-            let p = cpu.blame(scene, x, y);
-            diff.first = Some(PixelBlame {
-                x,
-                y,
-                expected: *a,
-                actual: *b,
-                node: p.map(|p| p.node),
-                source: p.map(|p| p.source.clone()),
-            });
-        }
-    }
-    diff
 }

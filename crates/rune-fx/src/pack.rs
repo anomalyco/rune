@@ -147,7 +147,7 @@ impl FxLayer {
             p3: [0.0; 4],
             t: [self.time, (self.seed % 65_536) as f32, 0.0, if self.reduced_motion { 1.0 } else { 0.0 }],
             aux: [0.0; 4],
-            aux2: self.source.map(|s| s.rect.xywh()).unwrap_or([0.0, 0.0, 1.0, 1.0]),
+            aux2: self.source.map_or([0.0, 0.0, 1.0, 1.0], |s| s.rect.xywh()),
             xf: [0.0; 4],
             clip: NO_CLIP,
             fade: [0; 4],

@@ -132,7 +132,7 @@ fn primary_mods() -> Mods {
 
 #[test]
 fn element_and_tx_size_invariants_hold() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
 }
 

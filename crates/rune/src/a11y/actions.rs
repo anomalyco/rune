@@ -20,6 +20,21 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 /// Explicit element actions supported by `El::a11y_actions`.
 pub(crate) const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
 
+/// Boxed payload for [`A11yAct::SelectText`] so common accessibility actions stay `<= 32 B`.
+pub(crate) struct SelectTextAct {
+    pub(crate) anchor_path: Box<str>,
+    pub(crate) anchor: usize,
+    pub(crate) focus_path: Box<str>,
+    pub(crate) focus: usize,
+}
+
+/// Boxed payload for [`A11yAct::Delegate`] so common accessibility actions stay `<= 32 B`.
+pub(crate) struct DelegateAct {
+    pub(crate) target_key: Box<str>,
+    pub(crate) action: Ak,
+    pub(crate) proxy: Option<rune_motion::NodeId>,
+}
+
 /// An action request resolved against the tree it named, run at the next frame.
 pub(crate) enum A11yAct {
     /// Focus the element, or one of its text's links.
@@ -31,16 +46,19 @@ pub(crate) enum A11yAct {
     /// Anchor and focus, in the field's display bytes.
     Select(usize, usize),
     /// Caret-browsing selection across one or two mounted selectable texts.
-    SelectText { anchor_path: String, anchor: usize, focus_path: String, focus: usize },
+    SelectText(Box<SelectTextAct>),
     ScrollIntoView,
     /// Pages (or, with `false`, lines) down and right.
     Scroll { x: i32, y: i32, pages: bool },
     ScrollTo(f64, f64),
     /// Delegate an unhandled element action to the nearest ancestor `El::on_a11y_action`.
-    Delegate { target_key: String, action: Ak, proxy: Option<rune_motion::NodeId> },
+    Delegate(Box<DelegateAct>),
     /// Run a custom accessibility action registered via `El::a11y_action`.
     CustomAction(String),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<A11yAct>() <= 32);
 
 impl std::fmt::Debug for A11yAct {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,11 +69,17 @@ impl std::fmt::Debug for A11yAct {
             Self::SetValue(_) => f.debug_tuple("SetValue").field(&"[redacted]").finish(),
             Self::Replace(_) => f.debug_tuple("Replace").field(&"[redacted]").finish(),
             Self::Select(a, b) => f.debug_tuple("Select").field(a).field(b).finish(),
-            Self::SelectText { anchor_path, anchor, focus_path, focus } => f.debug_struct("SelectText").field("anchor_path", anchor_path).field("anchor", anchor).field("focus_path", focus_path).field("focus", focus).finish(),
+            Self::SelectText(sel) => f
+                .debug_struct("SelectText")
+                .field("anchor_path", &sel.anchor_path)
+                .field("anchor", &sel.anchor)
+                .field("focus_path", &sel.focus_path)
+                .field("focus", &sel.focus)
+                .finish(),
             Self::ScrollIntoView => f.write_str("ScrollIntoView"),
             Self::Scroll { x, y, pages } => f.debug_struct("Scroll").field("x", x).field("y", y).field("pages", pages).finish(),
             Self::ScrollTo(x, y) => f.debug_tuple("ScrollTo").field(x).field(y).finish(),
-            Self::Delegate { target_key, action, .. } => f.debug_struct("Delegate").field("target_key", target_key).field("action", action).finish(),
+            Self::Delegate(del) => f.debug_struct("Delegate").field("target_key", &del.target_key).field("action", &del.action).finish(),
             Self::CustomAction(id) => f.debug_tuple("CustomAction").field(id).finish(),
         }
     }
@@ -365,7 +389,16 @@ pub(crate) fn action_fenced(
             let (Some((anchor_path, anchor)), Some((focus_path, focus))) = (resolve(sel.anchor), resolve(sel.focus)) else {
                 return Err(SemanticActionRejection::Unsupported);
             };
-            host.queue_a11y(path.to_string(), A11yAct::SelectText { anchor_path, anchor, focus_path, focus }, queued_fence);
+            host.queue_a11y(
+                path.to_string(),
+                A11yAct::SelectText(Box::new(SelectTextAct {
+                    anchor_path: anchor_path.into_boxed_str(),
+                    anchor,
+                    focus_path: focus_path.into_boxed_str(),
+                    focus,
+                })),
+                queued_fence,
+            );
         }
         (Ak::ScrollIntoView, _) => host.queue_a11y(path.to_string(), A11yAct::ScrollIntoView, queued_fence),
         (Ak::ScrollUp | Ak::ScrollDown | Ak::ScrollLeft | Ak::ScrollRight, None) if scrolls => {
@@ -412,7 +445,7 @@ pub(crate) fn action_ancestor(view: SemanticView<'_>, i: usize) -> Option<usize>
 
 fn explicit_a11y_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
     let n = &view.nodes()[i];
-    !tree::view_changed(view) && !n.inert && !view.node_disabled(i) && node::in_tree(view, i)
+    !tree::view_changed(view) && !n.inert() && !view.node_disabled(i) && node::in_tree(view, i)
         && n.a11y.more.as_deref().and_then(|m| m.proxy.actions)
             .is_some_and(|bits| EXPLICIT.into_iter().zip(bits).any(|(a, on)| a == action && on))
 }
@@ -446,8 +479,8 @@ fn queue_delegate_to(
         return false;
     }
     let path = n.path.clone();
-    let target_key = n.key.as_deref().unwrap_or(path.as_str()).to_owned();
-    host.queue_a11y(path.to_string(), A11yAct::Delegate { target_key, action, proxy }, fence);
+    let target_key: Box<str> = n.key.as_deref().unwrap_or(path.as_str()).into();
+    host.queue_a11y(path.to_string(), A11yAct::Delegate(Box::new(DelegateAct { target_key, action, proxy })), fence);
     true
 }
 
@@ -519,8 +552,9 @@ pub(crate) fn run(
             e.set_selection(a, b);
             crate::edit::EditOutcome::default()
         }),
-        A11yAct::SelectText { anchor_path, anchor, focus_path, focus } => {
-            host.set_caret_browse_selection(app, &path, anchor_path, anchor, focus_path, focus)
+        A11yAct::SelectText(sel) => {
+            let SelectTextAct { anchor_path, anchor, focus_path, focus } = *sel;
+            host.set_caret_browse_selection(app, &path, anchor_path.into_string(), anchor, focus_path.into_string(), focus)
         }
         A11yAct::ScrollIntoView => {
             tx.scroll_into_view(path);
@@ -547,7 +581,8 @@ pub(crate) fn run(
             tx.scroll_to_instant_f64(path, clamp_scroll_offset(x), clamp_scroll_offset(y));
             true
         }
-        A11yAct::Delegate { target_key, action, proxy } => {
+        A11yAct::Delegate(del) => {
+            let DelegateAct { target_key, action, proxy } = *del;
             let handlers = {
                 let view = host.view();
                 let nodes = view.nodes();

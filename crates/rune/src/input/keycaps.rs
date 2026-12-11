@@ -110,7 +110,9 @@ impl Keycaps {
     pub(crate) fn chord(&mut self, t: f64, shortcut: &crate::Shortcut) {
         let name = shortcut.to_string();
         let key = name.rsplit_once('+').map_or(name.as_str(), |(_, k)| k);
-        self.push(t, format!("{}{}", key_table::modifier_glyphs(shortcut.modifiers()), key_table::overlay_named_label(key)), false);
+        let mut label = key_table::modifier_glyphs(shortcut.modifiers());
+        label.push_str(&key_table::overlay_named_label(key));
+        self.push(t, label, false);
     }
 
     fn push(&mut self, t: f64, label: String, typing: bool) {
@@ -139,26 +141,30 @@ impl Keycaps {
 fn key_label(ev: &KeyEvent) -> (String, bool) {
     let m = ev.mods;
     let chord = m.cmd || m.ctrl || m.alt || m.logo;
-    let key = match &ev.key {
+    // Borrowed for the fixed labels: only the title-cased text and `F<n>` allocate, as the
+    // glyphs and the label are joined into `out` below.
+    let key: std::borrow::Cow<'_, str> = match &ev.key {
         Key::Text(s) if !chord => return (s.clone(), true),
-        Key::Text(s) if s == " " => "␣".to_owned(),
-        Key::Text(s) => key_table::title_case(s),
+        Key::Text(s) if s == " " => "␣".into(),
+        Key::Text(s) => key_table::title_case(s).into(),
         Key::Command(c) => {
             let mods = Mods { cmd: true, ..m };
             let mut out = key_table::modifier_glyphs(mods);
             out.push(if *c == ' ' { '␣' } else { key_table::cap_char(*c) });
             return (out, false);
         }
-        Key::Function(n) => format!("F{n}"),
+        Key::Function(n) => format!("F{n}").into(),
         // Its own flag is already in `mods`.
         Key::Modifier { modifier: crate::Modifier::Fn, .. } => "fn".into(),
         Key::Modifier { modifier: crate::Modifier::AltGraph, .. } => "AltGr".into(),
         Key::Modifier { modifier: crate::Modifier::HyperLeft | crate::Modifier::HyperRight, .. } => "Hyper".into(),
         Key::Modifier { modifier: crate::Modifier::MetaLeft | crate::Modifier::MetaRight, .. } => "Meta".into(),
         Key::Modifier { .. } => return (key_table::modifier_glyphs(m), false),
-        other => key_table::overlay_key_label(other).unwrap_or("").to_owned(),
+        other => key_table::overlay_key_label(other).unwrap_or("").into(),
     };
-    (format!("{}{key}", key_table::modifier_glyphs(m)), false)
+    let mut out = key_table::modifier_glyphs(m);
+    out.push_str(&key);
+    (out, false)
 }
 
 #[cfg(any(debug_assertions, feature = "keys-overlay"))]

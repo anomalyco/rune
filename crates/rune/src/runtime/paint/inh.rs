@@ -352,6 +352,53 @@ impl ScaleMotion {
     }
 }
 
+/// Adds `delta` to `dst` while accumulating the exact `f32` rounding residual in `err`.
+#[inline]
+pub(in crate::runtime::paint) fn add_f32_err(dst: &mut f32, err: &mut f64, delta: f32) {
+    let old = *dst;
+    let next = old + delta;
+    *dst = next;
+    *err += (f64::from(old) + f64::from(delta)) - f64::from(next);
+}
+
+/// Adds wide `f64` `delta` into the compensated `(*dst, *err)` pair in `f64` first, so
+/// opposite-sign large scroll origin and virtual `before_f64` values cancel before casting to `f32`.
+#[inline]
+pub(in crate::runtime::paint) fn add_f64_err(dst: &mut f32, err: &mut f64, delta: f64) {
+    let sum = (f64::from(*dst) + *err) + delta;
+    let next = sum as f32;
+    *dst = next;
+    *err = sum - f64::from(next);
+}
+
+/// Rounds `v` device pixels to the 1/64 px grid in `f64` while inside the exact `f32` range.
+#[inline]
+pub(in crate::runtime::paint) fn quantize_px_f64(v: f64) -> f32 {
+    if v.abs() < 131_072.0 { ((v * 64.0).round() / 64.0) as f32 + 0.0 } else { v as f32 }
+}
+
+/// Quantizes `(rigid_y + err) * scale + snap_phase + snap_phase_err` onto the 1/64 px grid,
+/// keeping the exact legacy `f32` expression when both residuals are zero so `PaintKeep`
+/// scroll-shift agrees bit-for-bit.
+#[inline]
+pub(in crate::runtime::paint) fn quantize_rigid_y(
+    rigid_y: f32,
+    err: f64,
+    snap_phase: f32,
+    snap_phase_err: f64,
+    scale: f32,
+) -> f32 {
+    if err == 0.0 && snap_phase_err == 0.0 {
+        pixel_snap::quantize_px(rigid_y * scale + snap_phase)
+    } else {
+        quantize_px_f64(
+            (f64::from(rigid_y) + err) * f64::from(scale)
+                + f64::from(snap_phase)
+                + snap_phase_err,
+        )
+    }
+}
+
 #[inline(always)]
 fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
     use std::hash::Hasher;
@@ -398,7 +445,26 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         hash_f32s(&mut h, &c.snap_contain);
         hash_f32s(&mut h, &c.snap_offset);
         hash_f32s(&mut h, &[c.snap_phase]);
-        for v in [c.snap_phase_err, c.snap_phase_exact, c.scroll_dy_err, c.scroll_rigid_err, c.exact_anchor_y, c.exact_anchor_to_y] {
+        // `scroll_dy_err` and `scroll_rigid_err` carry `f32` sum residuals that change on every
+        // scroll step inside a virtual list at non-dyadic scales. Below 1/1024 pt (covering all
+        // shift-eligible window-relative offsets < 8192 pt), hash only their scroll-invariant
+        // non-rigid difference (`scroll_dy_err - scroll_rigid_err`, quantized to 1e-11 pt so
+        // `virtual_sub_err` stays stable across `f64` cancellation), keeping `inh_base` a pure
+        // function of `InhCold` (required by `keep_scan::InhBaseKey`) while still hashing large
+        // residuals verbatim so unshifted `keep_copy` never fires across sub-ULP steps at huge
+        // offsets.
+        let small_scroll_err =
+            c.scroll_dy_err.abs() < 1.0 / 1024.0 && c.scroll_rigid_err.abs() < 1.0 / 1024.0;
+        h.write_u8(u8::from(small_scroll_err));
+        if small_scroll_err {
+            let err_diff = c.scroll_dy_err - c.scroll_rigid_err;
+            h.write_i64((err_diff * 1e11).round() as i64);
+        } else {
+            for v in [c.scroll_dy_err, c.scroll_rigid_err] {
+                h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
+            }
+        }
+        for v in [c.snap_phase_err, c.snap_phase_exact, c.exact_anchor_y, c.exact_anchor_to_y] {
             h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
         }
         h.write_i64(c.snap_shift_int);
@@ -431,7 +497,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         }
     }
     let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip, c.fade_origin, c.paint_fade_origin);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, p.clip, p.paint_clip, c.fade_origin, c.paint_fade_origin);
     (full, base)
 }
 

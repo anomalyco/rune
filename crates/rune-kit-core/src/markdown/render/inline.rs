@@ -209,7 +209,7 @@ impl Renderer<'_> {
                 .collect()
         };
         if !links.is_sorted_by_key(|l| (l.start, l.end)) {
-            links.sort_by_key(|l| (l.start, l.end));
+            links.sort_unstable_by_key(|l| (l.start, l.end));
         }
         let mut strong_colors = Vec::new();
         let mut rest = Vec::with_capacity(inl.spans.len());
@@ -238,24 +238,27 @@ impl Renderer<'_> {
                 .filter(|l| b32 <= l.end);
             let mut sp = Span::new(a, b);
             match st {
-                Style::Code if self.code_link_color_in(a, b, &code_ranges, &inl.links).is_some() => {
-                    sp.mono = true;
-                    sp.weight = Some(s.inline_code_weight);
-                    sp.size = Some(base * s.inline_code_scale);
-                    sp.color = self.code_link_color_in(a, b, &code_ranges, &inl.links);
-                    code.push(sp);
-                    continue;
-                }
                 Style::Code => {
-                    let link_base = in_link.and_then(|l| l.size).unwrap_or(base);
                     sp.mono = true;
                     sp.weight = Some(s.inline_code_weight);
-                    sp.size = Some(link_base * s.inline_code_scale);
-                    // Code inside a link reads as part of the link's label: it inherits the link's
-                    // colour, underline and hover with no code-pill background or padding.
-                    if in_link.is_none() {
-                        sp.color = s.inline_code_text;
-                        sp = sp.bg(s.code_bg, s.inline_code_pad);
+                    if let Some(color) = self.code_link_color_in(a, b, &code_ranges, &inl.links) {
+                        sp.size = Some(base * s.inline_code_scale);
+                        sp.color = Some(color);
+                    } else {
+                        let link_base = in_link.and_then(|l| l.size).unwrap_or(base);
+                        sp.size = Some(link_base * s.inline_code_scale);
+                        // Code inside a link reads as part of the link's label: it inherits the link's
+                        // colour, underline and hover with no code-pill background or padding.
+                        if in_link.is_none() {
+                            sp.color = s.inline_code_text;
+                            sp = sp.bg(s.code_bg, s.inline_code_pad);
+                        }
+                    }
+                    if !s.code_block.features.is_empty() {
+                        let ss = rune::SpanStyle::new(a, b).features_css(s.code_block.features);
+                        if !ss.span_features().is_empty() {
+                            span_styles.push(ss);
+                        }
                     }
                     code.push(sp);
                     continue;
@@ -328,23 +331,26 @@ impl Renderer<'_> {
         } else {
             (base.bg, base.fg, base.ring)
         };
-        let bg = hl.bg.unwrap_or(def_bg);
-        let fg = hl.fg.or(def_fg);
-        let ring = hl.ring.or(def_ring);
-        let key = hl.key.clone().unwrap_or_else(|| Markdown::highlight_key(idx));
+        let custom = hl.custom();
+        let bg = custom.and_then(|c| c.bg).unwrap_or(def_bg);
+        let fg = custom.and_then(|c| c.fg).or(def_fg);
+        let ring = custom.and_then(|c| c.ring).or(def_ring);
+        let key = custom.and_then(|c| c.key.clone()).unwrap_or_else(|| Markdown::highlight_key(idx));
         let mut th = crate::tokens::find_highlight::apply_highlight_paint(
             TextHighlight::new(0..0, bg).key(key),
             fg,
             ring,
         );
-        if let Some(pad) = hl.pad {
-            th = th.pad(pad);
-        }
-        if let Some(radius) = hl.radius {
-            th = th.radius(radius);
-        }
-        if let Some(vpad) = hl.vpad {
-            th = th.vpad(vpad);
+        if let Some(c) = custom {
+            if let Some(pad) = c.pad {
+                th = th.pad(pad);
+            }
+            if let Some(radius) = c.radius {
+                th = th.radius(radius);
+            }
+            if let Some(vpad) = c.vpad {
+                th = th.vpad(vpad);
+            }
         }
         th
     }
@@ -355,7 +361,13 @@ impl Renderer<'_> {
         for (idx, (src_ranges, hl)) in self.highlights.iter().enumerate() {
             let mapped = map.map_ranges(src_ranges, text);
             let Some((last, prefix)) = mapped.split_last() else { continue };
-            let rank = if hl.current { 3 } else if hl.key.is_some() { 2 } else if hl.ring.is_some() { 1 } else { 0 };
+            let rank = if hl.current {
+                3
+            } else if let Some(c) = hl.custom() {
+                if c.key.is_some() { 2 } else if c.ring.is_some() { 1 } else { 0 }
+            } else {
+                0
+            };
             let base = self.text_highlight_template(idx, hl);
             out.reserve(mapped.len());
             for r in prefix {
@@ -498,7 +510,7 @@ impl Renderer<'_> {
         // A copy puts a blank line around a paragraph, one newline around a list item's first
         // with its marker before it.
         let e = match self.flow.get().lead {
-            Some((cols, lead, before)) => e.copy_prefix(format!("{}{}", " ".repeat(cols), lead.marker())).copy_breaks(before, 1),
+            Some((cols, lead, before)) => e.copy_prefix(lead.copy_prefix(cols)).copy_breaks(before, 1),
             None => e.copy_breaks(2, 2),
         };
         self.select_inline_resolved(e, &resolved, &link_pills, highlights.into_iter().map(|(th, _)| th).collect())

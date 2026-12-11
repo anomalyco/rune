@@ -49,6 +49,7 @@
 //! Live streaming fences can call [`Highlighter::highlight_streaming`] to reuse that session LRU
 //! without inserting superseded prefixes into the settled cache.
 
+mod highlighter;
 mod paths;
 #[cfg(feature = "syntax")]
 mod session;
@@ -58,10 +59,8 @@ mod session_tests;
 mod stream;
 mod theme;
 
-use std::any::TypeId;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -157,7 +156,7 @@ pub type Highlight = (Range<usize>, Paint);
 /// Bytes coloured per source; past this (cut at a line end) the code draws plain.
 const MAX_SOURCE: usize = 128 * 1024;
 /// Coloured ranges per source; past this the code draws plain.
-const MAX_TOKENS: usize = 32 * 1024;
+pub(crate) const MAX_TOKENS: usize = 32 * 1024;
 
 /// Whether the built-in highlighter colours `lang`, a fence's language name or alias
 /// (case-insensitive): `rust`/`rs`, `ts`/`typescript`, `c++`/`cpp`, `c#`/`cs`, `kotlin`/`kt`,
@@ -174,6 +173,20 @@ pub fn known(lang: &str) -> bool {
         let _ = lang;
         false
     }
+}
+
+/// Lexes `code`'s first 128 KiB (cut at a line end) through the thread-local one-shot lexer
+/// without inserting into [`CACHE`], `LEXERS.last`, or streaming sessions.
+#[cfg(feature = "syntax")]
+pub(crate) fn lex_builtin_uncached(lang: Option<&str>, code: &str) -> Vec<(Range<usize>, Token)> {
+    let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
+        return Vec::new();
+    };
+    let code = coloured_prefix(code);
+    if code.is_empty() {
+        return Vec::new();
+    }
+    stream::lex_uncached(lang, code)
 }
 
 /// Built-in highlights directly as `Rc<[Highlight]>` for an already-bounded `code` slice,
@@ -194,59 +207,20 @@ fn builtin_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     }
 }
 
-fn builtin_streaming_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
-    #[cfg(feature = "syntax")]
-    {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
-        if code.is_empty() {
-            return Rc::from([]);
-        }
-        LEXERS.with_borrow_mut(|l| l.highlights_streaming_rc(lang, code))
-    }
-    #[cfg(not(feature = "syntax"))]
-    {
-        let _ = (lang, code);
-        Rc::from([])
-    }
-}
-
-fn builtin_streaming_certified_spans(
-    lang: Option<&str>,
-    code: &str,
-    theme: &SyntaxTheme,
-    offset: usize,
-) -> rune::text::CertifiedSpans {
-    #[cfg(feature = "syntax")]
-    {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
-            return rune::text::CertifiedSpans::new();
-        };
-        if code.is_empty() {
-            return rune::text::CertifiedSpans::new();
-        }
-        LEXERS.with_borrow_mut(|l| l.certified_spans_streaming(lang, code, theme, offset))
-    }
-    #[cfg(not(feature = "syntax"))]
-    {
-        let _ = (lang, code, theme, offset);
-        rune::text::CertifiedSpans::new()
-    }
-}
-
 /// The kind Desktop's highlight theme (`highlight-theme.tsx`) colours a lexer token as: its
 /// capture name's, or failing that its nearest parent's (`keyword.control` is `keyword`).
 /// `None` for text drawn in the code's own colour (embedded code, emphasis, JSX text).
 #[cfg(feature = "syntax")]
 pub fn kind(token: Token) -> Option<Syntax> {
-    static TABLE: OnceLock<Vec<Option<Syntax>>> = OnceLock::new();
+    static TABLE: OnceLock<Box<[Option<Syntax>]>> = OnceLock::new();
     TABLE.get_or_init(|| Token::all().map(|t| resolve(t.name())).collect())[token.index()]
 }
 
 #[cfg(feature = "syntax")]
 fn resolve(mut name: &str) -> Option<Syntax> {
     loop {
-        if let Some((_, k)) = KINDS.iter().find(|(n, _)| *n == name) {
-            return *k;
+        if let Ok(idx) = KINDS.binary_search_by_key(&name, |(n, _)| *n) {
+            return KINDS[idx].1;
         }
         name = &name[..name.rfind('.')?];
     }
@@ -317,6 +291,12 @@ fn coloured_len(src: &str) -> usize {
     src.as_bytes()[..MAX_SOURCE].iter().rposition(|&b| b == b'\n').unwrap_or(0)
 }
 
+/// The slice of `src` that gets colour: all of it, or up to the last line end within [`MAX_SOURCE`].
+#[inline]
+pub(crate) fn coloured_prefix(src: &str) -> &str {
+    &src[..coloured_len(src)]
+}
+
 type HighlightFn = dyn Fn(Option<&str>, &str) -> Vec<Highlight>;
 
 /// Turns code into highlights: the built-in one ([`Highlighter::builtin`], the default), or an
@@ -336,137 +316,45 @@ pub struct Highlighter {
     id: u64,
 }
 
-impl Highlighter {
-    /// The built-in highlighter (see the module docs for the languages).
-    pub fn builtin() -> Highlighter {
-        Highlighter { f: None, id: 0 }
-    }
-
-    pub fn new<F: Fn(Option<&str>, &str) -> Vec<Highlight> + 'static>(f: F) -> Highlighter {
-        Highlighter { f: Some(Rc::new(f)), id: hash_of(TypeId::of::<F>()) | 1 }
-    }
-
-    /// Keeps this highlighter's cached output apart from others made from the same closure:
-    /// give it whatever its output depends on besides the language and code.
-    pub fn key(mut self, key: impl Hash) -> Highlighter {
-        self.id = hash_of((self.id, key)) | 1;
-        self
-    }
-
-    /// The highlights of `code`'s first 128 KiB (cut at a line end), cached.
-    pub fn highlight(&self, lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
-        let code = &code[..coloured_len(code)];
-        let key = hash_of((self.id, lang, code));
-        if let Some(out) = CACHE.with_borrow_mut(|c| {
-            c.get(&key)
-                .filter(|e| e.id == self.id && e.lang.as_deref() == lang && e.src == code)
-                .map(|e| e.out.clone())
-        }) {
-            return out;
-        }
-        let out: Rc<[Highlight]> = match &self.f {
-            None => builtin_rc(lang, code),
-            Some(f) => tidy(f(lang, code), code).into(),
-        };
-        let bytes = code.len() + out.len() * size_of::<Highlight>() + 96;
-        CACHE.with_borrow_mut(|c| {
-            c.insert(key, Entry { id: self.id, lang: lang.map(Into::into), src: code.to_owned(), out: out.clone() }, bytes);
-        });
-        out
-    }
-
-    /// Highlights a still-growing streaming code prefix (up to the first 128 KiB, cut at a line
-    /// end) without inserting superseded live prefixes into the settled highlight cache.
-    ///
-    /// For [`Highlighter::builtin`], this streams directly through the bounded incremental lexer
-    /// cache so live streaming fences never evict settled code blocks from the main cache. Custom
-    /// highlighters delegate to [`Self::highlight`] so unchanged mid-line prefixes stay cached.
-    pub fn highlight_streaming(&self, lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
-        if self.f.is_some() {
-            return self.highlight(lang, code);
-        }
-        let code = &code[..coloured_len(code)];
-        if code.is_empty() {
-            return Rc::from([]);
-        }
-        builtin_streaming_rc(lang, code)
-    }
-
-    /// Themed [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`'s first 128 KiB (cut at a
-    /// line end), shifted by `offset` bytes and carrying a [`SpanProof`](rune::text::SpanProof)
-    /// proven over every emitted span.
-    pub fn certified_spans(
-        &self,
-        lang: Option<&str>,
-        code: &str,
-        theme: &SyntaxTheme,
-        offset: usize,
-    ) -> rune::text::CertifiedSpans {
-        let highlights = self.highlight(lang, code);
-        theme.certified_spans(&highlights, offset)
-    }
-
-    /// Themed [`CertifiedSpans`](rune::text::CertifiedSpans) for a still-growing streaming code
-    /// prefix, reusing [`Highlighter::builtin`]'s incremental settled-line frontier when unchanged
-    /// without inserting superseded prefixes into the settled highlight cache.
-    pub fn certified_spans_streaming(
-        &self,
-        lang: Option<&str>,
-        code: &str,
-        theme: &SyntaxTheme,
-        offset: usize,
-    ) -> rune::text::CertifiedSpans {
-        if self.f.is_some() {
-            return self.certified_spans(lang, code, theme, offset);
-        }
-        let code = &code[..coloured_len(code)];
-        if code.is_empty() {
-            return rune::text::CertifiedSpans::new();
-        }
-        builtin_streaming_certified_spans(lang, code, theme, offset)
-    }
-
-    /// Whether this is [`Highlighter::builtin`], which leaves languages [`known`] doesn't list plain.
-    pub fn is_builtin(&self) -> bool {
-        self.f.is_none()
-    }
-
-    #[cfg(feature = "studio")]
-    pub(crate) const fn id(&self) -> u64 {
-        self.id
-    }
-}
-
-impl Default for Highlighter {
-    fn default() -> Highlighter {
-        Highlighter::builtin()
-    }
-}
-
-impl fmt::Debug for Highlighter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Highlighter").field("builtin", &self.f.is_none()).field("id", &self.id).finish()
-    }
-}
-
-/// An app highlighter's ranges, sorted, in bounds, on character boundaries and not
-/// overlapping, at most [`MAX_TOKENS`] of them.
-fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
-    v.retain(|(r, _)| r.start < r.end && r.end <= src.len() && src.is_char_boundary(r.start) && src.is_char_boundary(r.end));
-    v.sort_by_key(|(r, _)| r.start);
-    let mut last = 0;
-    v.retain(|(r, _)| {
-        let keep = r.start >= last;
-        if keep {
-            last = r.end;
-        }
-        keep
-    });
-    v.truncate(MAX_TOKENS);
-    v
-}
-
 pub(crate) static SYNTAX_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.syntax");
+
+/// Reference-counted syntax source text carrying its own [`procwatch::Lease`] on [`SYNTAX_GAUGE`].
+///
+/// Sharing `Rc<SharedSource>` across `CACHE`, `SHARED_SPAN_CACHE`, and `code_editor::SPAN_CACHE`
+/// leases `text.len()` exactly once while any cache pins the source and releases it only when the
+/// last `Rc` drops, regardless of eviction order.
+pub(crate) struct SharedSource {
+    text: Box<str>,
+    _lease: procwatch::Lease,
+}
+
+impl SharedSource {
+    pub(crate) fn new(code: &str) -> Rc<Self> {
+        let text: Box<str> = code.into();
+        let mut lease = procwatch::Lease::empty(&SYNTAX_GAUGE);
+        lease.set(text.len());
+        Rc::new(Self { text, _lease: lease })
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leased_bytes(&self) -> usize {
+        self._lease.bytes()
+    }
+}
+
+impl std::ops::Deref for SharedSource {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
 
 /// Estimated bytes of highlights kept beyond those on screen (see [`Budget`]).
 const CACHE_BYTES: usize = 2 << 20;
@@ -474,12 +362,31 @@ const CACHE_BYTES: usize = 2 << 20;
 struct Entry {
     id: u64,
     lang: Option<Box<str>>,
-    src: String,
+    src: Rc<SharedSource>,
     out: Rc<[Highlight]>,
 }
 
-fn rest_syntax_cache() {
+const SHARED_SPAN_CACHE_BYTES: usize = 1 << 20;
+
+enum CachedThemedSpans {
+    Full(Rc<[rune::Span]>),
+    Color(Rc<[rune::ColorSpan]>),
+}
+
+struct ThemedSpanEntry {
+    id: u64,
+    lang: Option<Box<str>>,
+    theme_hash: u64,
+    offset: usize,
+    src: Rc<SharedSource>,
+    spans: CachedThemedSpans,
+}
+
+pub(crate) fn rest_syntax_cache() {
     CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
+    }).ok();
+    SHARED_SPAN_CACHE.try_with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
     }).ok();
     #[cfg(feature = "syntax")]
@@ -495,6 +402,9 @@ pub fn trim_unused() {
     CACHE.try_with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() { c.trim_unused(); }
     }).ok();
+    SHARED_SPAN_CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() { c.trim_unused(); }
+    }).ok();
     #[cfg(feature = "syntax")]
     LEXERS.try_with(|l| {
         if let Ok(mut l) = l.try_borrow_mut() { l.trim_unused(); }
@@ -507,6 +417,11 @@ thread_local! {
         rune::register_thread_rest_hook(rest_syntax_cache);
         rune::register_thread_trim_hook(trim_unused);
         RefCell::new(Budget::with_gauge(CACHE_BYTES, &SYNTAX_GAUGE))
+    };
+    static SHARED_SPAN_CACHE: RefCell<Budget<u64, ThemedSpanEntry>> = {
+        rune::register_thread_rest_hook(rest_syntax_cache);
+        rune::register_thread_trim_hook(trim_unused);
+        RefCell::new(Budget::with_gauge(SHARED_SPAN_CACHE_BYTES, &SYNTAX_GAUGE))
     };
 }
 
@@ -523,11 +438,51 @@ pub(crate) fn cache_stats() -> (usize, usize) {
 }
 
 #[cfg(all(test, feature = "syntax"))]
+pub(crate) fn shared_span_cache_stats() -> (usize, usize, usize) {
+    SHARED_SPAN_CACHE.with_borrow(|c| (c.keys().count(), c.bytes(), c.gauge_bytes()))
+}
+
+#[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
-    let code = &code[..coloured_len(code)];
+    let code = coloured_prefix(code);
     let key = hash_of((0u64, lang, code));
     CACHE.with_borrow(|c| {
-        c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && e.src == code)
+        c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && e.src.as_str() == code)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn cached_src(id: u64, lang: Option<&str>, code: &str) -> Option<Rc<SharedSource>> {
+    let code = coloured_prefix(code);
+    let key = hash_of((id, lang, code));
+    CACHE.with_borrow(|c| {
+        c.peek(&key)
+            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.src.as_str() == code)
+            .map(|e| Rc::clone(&e.src))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn shared_span_cached_src(
+    id: u64,
+    lang: Option<&str>,
+    theme: &SyntaxTheme,
+    offset: usize,
+    code: &str,
+) -> Option<Rc<SharedSource>> {
+    let code = coloured_prefix(code);
+    let theme_hash = hash_of(*theme);
+    let key = hash_of((id, lang, theme_hash, offset, code));
+    SHARED_SPAN_CACHE.with_borrow(|c| {
+        c.peek(&key)
+            .filter(|e| {
+                e.id == id
+                    && e.lang.as_deref() == lang
+                    && e.theme_hash == theme_hash
+                    && e.offset == offset
+                    && e.src.as_str() == code
+            })
+            .map(|e| Rc::clone(&e.src))
     })
 }
 

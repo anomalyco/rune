@@ -77,9 +77,17 @@ pub(crate) fn clear() {
 struct Signal { pid: u32, bundle_id: String, ready_ms: u64 }
 
 impl Signal {
+    fn write_json(&self, out: &mut impl Write) -> std::io::Result<()> {
+        write!(out, r#"{{"pid":{},"bundle_id":"#, self.pid)?;
+        serde_json::to_writer(&mut *out, &self.bundle_id).map_err(std::io::Error::other)?;
+        write!(out, r#","ready_ms":{},"rune":"{}"}}"#, self.ready_ms, env!("CARGO_PKG_VERSION"))
+    }
+
+    #[cfg(test)]
     fn json(&self) -> String {
-        let id = serde_json::to_string(&self.bundle_id).unwrap_or_else(|_| "\"\"".into());
-        format!(r#"{{"pid":{},"bundle_id":{id},"ready_ms":{},"rune":"{}"}}"#, self.pid, self.ready_ms, env!("CARGO_PKG_VERSION"))
+        let mut buf = Vec::with_capacity(64 + self.bundle_id.len());
+        self.write_json(&mut buf).ok();
+        String::from_utf8(buf).unwrap_or_default()
     }
 
     /// Writes the file into `dir`, made 0700 if it's missing, through a temporary file renamed
@@ -92,11 +100,18 @@ impl Signal {
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             builder.create(dir)?;
-            let name = format!("{}.{}", self.bundle_id.replace(['/', '\\'], "_"), self.pid);
+            let safe_id = if self.bundle_id.contains(['/', '\\']) {
+                std::borrow::Cow::Owned(self.bundle_id.replace(['/', '\\'], "_"))
+            } else {
+                std::borrow::Cow::Borrowed(self.bundle_id.as_str())
+            };
+            let name = format!("{safe_id}.{}", self.pid);
             let path = dir.join(&name);
-            let temp = dir.join(format!(".{name}.tmp"));
-            let mut file = std::fs::File::create(&temp)?;
-            file.write_all(format!("{}\n", self.json()).as_bytes())?;
+            let temp = dir.join([".", name.as_str(), ".tmp"].concat());
+            let mut file = std::io::BufWriter::with_capacity(256, std::fs::File::create(&temp)?);
+            self.write_json(&mut file)?;
+            file.write_all(b"\n")?;
+            file.flush()?;
             drop(file);
             std::fs::rename(&temp, &path).inspect_err(|_| { std::fs::remove_file(&temp).ok(); })?;
             Ok(path)

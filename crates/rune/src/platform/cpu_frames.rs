@@ -137,6 +137,13 @@ impl Frames {
         frames.set_anchor(anchor);
     }
 
+    /// The macOS `CALayer` sublayer displaying CPU frames, kept above native material views.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_layer(&self) -> &objc2::rc::Retained<objc2::runtime::AnyObject> {
+        let Frames::MacOs(frames) = self;
+        frames.layer()
+    }
+
     /// Whether these buffers composite premultiplied alpha (`wl_shm::Format::Argb8888` on
     /// Wayland; a 32-bit ARGB TrueColor visual on X11; premultiplied-first `CGImage` on macOS).
     /// False means opaque presentation.

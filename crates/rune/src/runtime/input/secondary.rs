@@ -152,7 +152,7 @@ impl RuntimeCore {
     /// The live modal that becomes active if `modal` closes, if any (for nested-modal repost checks).
     pub(super) fn outer_modal_path(&self, modal: usize) -> Option<String> {
         self.tree.nodes.iter().enumerate().rev()
-            .find(|&(j, n)| j != modal && !n.hidden && n.handlers.get().is_some_and(|h| h.modal.is_some()) && !self.subtree_exiting(j) && !self.subtree_unmounted(j))
+            .find(|&(j, n)| j != modal && !n.hidden() && n.handlers.get().is_some_and(|h| h.modal.is_some()) && !self.subtree_exiting(j) && !self.subtree_unmounted(j))
             .map(|(_, n)| n.path.to_string())
     }
 
@@ -287,6 +287,7 @@ impl RuntimeCore {
         held.click_slop = self.tree.nodes[di].handlers.click_slop.filter(|_| !touch);
         held.touch = touch;
         self.pointer.hold_press(held);
+        self.begin_pressing_observer();
         true
     }
 
@@ -378,7 +379,12 @@ impl RuntimeCore {
             capture::Secondary::DismissRepost { modal, outer, down, left, activation } => {
                 let dismiss_pending = self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if *p == modal));
                 if dismiss_pending || !self.tree.built || self.commit.dirty {
-                    self.frame.queue.push_press(Action::SecondaryRepost { modal, outer, down, up: (x, y) }, activation);
+                    self.frame.queue.push_press(
+                        Action::SecondaryRepost {
+                            inner: Box::new(action::SecondaryRepost { modal, outer, down, up: (x, y) }),
+                        },
+                        activation,
+                    );
                 } else if self.repost_allowed(&modal, outer.as_deref()) {
                     self.queue_secondary_repost(app, down, (x, y), activation);
                 }

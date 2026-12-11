@@ -182,13 +182,20 @@ pub(crate) fn sort_arguments<A: AsRef<std::ffi::OsStr>>(args: &[A]) -> (Vec<Stri
 
 /// `sort_arguments` with the app's schemes (`url_schemes`) given.
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[inline]
 pub(crate) fn sort_with<A: AsRef<std::ffi::OsStr>>(args: &[A], schemes: Option<&[String]>) -> (Vec<String>, Vec<std::path::PathBuf>) {
+    sort_os(&mut args.iter().map(<A as AsRef<std::ffi::OsStr>>::as_ref), schemes)
+}
+
+/// Non-generic body of `sort_with`: one copy for every caller's argument type.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn sort_os(args: &mut dyn Iterator<Item = &std::ffi::OsStr>, schemes: Option<&[String]>) -> (Vec<String>, Vec<std::path::PathBuf>) {
     #[cfg(target_os = "linux")]
     {
         let mut links = Vec::new();
         let mut files = Vec::new();
         for arg in args {
-            let Some(arg) = arg.as_ref().to_str() else { continue };
+            let Some(arg) = arg.to_str() else { continue };
             if arg.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
                 files.extend(file_uri::file_path(arg));
             } else if opens(arg, schemes) {
@@ -200,8 +207,7 @@ pub(crate) fn sort_with<A: AsRef<std::ffi::OsStr>>(args: &[A], schemes: Option<&
     #[cfg(not(target_os = "linux"))]
     {
         (
-            args.iter()
-                .filter_map(|a| a.as_ref().to_str())
+            args.filter_map(|a| a.to_str())
                 .filter(|a| opens(a, schemes))
                 .map(str::to_owned)
                 .collect(),

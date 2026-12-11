@@ -2,79 +2,56 @@
 use super::*;
 use crate::text::LayoutId;
 
+mod packed;
+
+pub(super) use packed::{GlyphQuad, QuadStyle, band_pen_metrics, quarter_pens_mode};
+#[cfg(test)]
+use packed::{
+    MAX_EXTRA_STYLES, valid_axis_delta_for_test, x_half_dist_for_test, y_half_dist_for_test,
+};
+use packed::{StyleMap, fill_bufs, translation_delta};
+
 /// Entries kept at most across all text nodes and paragraphs.
 pub(in crate::runtime) const MAX_TEXT_QUAD_ENTRIES: usize = 4096;
-/// Heap bytes all entries may hold before the least recently used go (holds more glyphs than
-/// the previous 8 MiB `Instance` cap now that each cached entry is a 56 B `GlyphQuad`).
-pub(in crate::runtime) const MAX_TEXT_QUAD_BYTES: usize = 4 << 20;
+/// Heap bytes all entries may hold before LRU eviction (at 24 B per `GlyphQuad`, 2 MiB holds
+/// ~17% more glyphs than the previous 4 MiB cap at 56 B).
+pub(in crate::runtime) const MAX_TEXT_QUAD_BYTES: usize = 2 << 20;
+/// Active `TrimUnused` soft byte target: unseen offscreen entries LRU-evict down to this cap
+/// while currently visible/seen entries stay warm.
+pub(in crate::runtime) const ACTIVE_SOFT_TEXT_QUAD_BYTES: usize = 1 << 20;
 /// Entries kept at most across `RuntimeCore::rest()` once off-screen entries are evicted.
 pub(in crate::runtime) const IDLE_TEXT_QUAD_ENTRIES: usize = 1024;
 /// Live entry bytes (`TextQuads::bytes`) kept at most across `RuntimeCore::rest()` once
 /// off-screen entries are evicted; `rune.runtime.text_quads` also reflects map table capacity.
-pub(in crate::runtime) const IDLE_TEXT_QUAD_BYTES: usize = 1 << 20;
-/// Frames an unused entry may stay before the periodic sweep drops it.
+pub(in crate::runtime) const IDLE_TEXT_QUAD_BYTES: usize = 512 << 10;
 const PRUNE_FRAMES: u64 = 64;
-/// Cap on a single recycled buffer pair kept in `spare`.
+const ACTIVE_STALE_PIECE_FRAMES: u64 = 16;
 const MAX_SPARE_BYTES: usize = 32 << 10;
-
-/// Compact cached rasterized glyph quad (56 B vs 128 B `Instance`). Omitted `Instance` fields
-/// are constant for atlas glyphs (`radii[1..] == 0`, `border == 0`, `params[0] == 0`,
-/// `params[1] == KIND_GLYPH`) or overwritten on emit (`clip`, `fade`).
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct GlyphQuad {
-    rect: [f32; 4],
-    fill: [f32; 4],
-    uv: [f32; 4],
-    coverage: f32,
-    page: u16,
-    lcd: bool,
-}
-
-const _: () = assert!(size_of::<GlyphQuad>() == 56);
-const _: () = assert!(size_of::<GlyphQuad>() <= 64);
-
-impl GlyphQuad {
-    #[inline]
-    fn from_instance(inst: &Instance) -> Self {
-        let page = inst.params[2] as u16;
-        let lcd = inst.radii[0] != 0.0;
-        let q = Self {
-            rect: inst.rect,
-            fill: inst.fill,
-            uv: inst.uv,
-            coverage: inst.params[3],
-            page,
-            lcd,
-        };
-        debug_assert_eq!(inst.radii.map(f32::to_bits), [lcd as u8 as f32, 0.0, 0.0, 0.0].map(f32::to_bits));
-        debug_assert_eq!(inst.border.map(f32::to_bits), [0u32; 4]);
-        debug_assert_eq!(inst.params[0].to_bits(), 0);
-        debug_assert_eq!(inst.params[1].to_bits(), KIND_GLYPH.to_bits());
-        debug_assert_eq!(inst.params[2].to_bits(), (page as f32).to_bits());
-        q
-    }
-
-    #[inline]
-    fn to_instance(self, dx: f32, dy: f32, clip: [f32; 4], fade: [u32; 4]) -> Instance {
-        let mut rect = self.rect;
-        if dx != 0.0 { rect[0] += dx; }
-        if dy != 0.0 { rect[1] += dy; }
-        Instance {
-            rect,
-            radii: [self.lcd as u8 as f32, 0.0, 0.0, 0.0],
-            fill: self.fill,
-            border: [0.0; 4],
-            params: [0.0, KIND_GLYPH, self.page as f32, self.coverage],
-            uv: self.uv,
-            clip,
-            fade,
-        }
-    }
-}
+/// Hashbrown 64-bucket capacity (`7/8 * 64 = 56`), avoiding no-op `shrink_to` churn.
+const MAX_ACTIVE_STYLE_MAP_CAP: usize = 56;
+const MAX_ACTIVE_COLOR_SCRATCH_CAP: usize = 64;
+/// Bounded ring of `LayoutId`s whose whole-piece expansion proved uncacheable or incomplete.
+const MAX_UNCACHEABLE_WHOLE: usize = 64;
 
 type Slot = (NodeId, usize);
-type SpareBufs = (Vec<GlyphQuad>, Vec<(u16, u32)>);
+
+#[derive(Default)]
+struct SpareBufs {
+    instances: Vec<GlyphQuad>,
+    pages: Vec<(u16, u32)>,
+    extra_styles: Vec<QuadStyle>,
+    extra_uvs: Vec<[f32; 4]>,
+}
+
+impl SpareBufs {
+    #[inline]
+    fn cap_bytes(&self) -> usize {
+        self.instances.capacity() * size_of::<GlyphQuad>()
+            + self.pages.capacity() * size_of::<(u16, u32)>()
+            + self.extra_styles.capacity() * size_of::<QuadStyle>()
+            + self.extra_uvs.capacity() * size_of::<[f32; 4]>()
+    }
+}
 
 /// Geometry and draw-state fingerprint at the origin where a text piece's quads were recorded.
 #[derive(Clone, Copy)]
@@ -89,173 +66,83 @@ pub(in crate::runtime) struct QuadMeta {
     pub(in crate::runtime) margin: f32,
     /// Minimum `[x, y]` origin needed to keep every glyph pen in `band` non-negative.
     pub(in crate::runtime) lead: [f32; 2],
+    /// Minimum `[x, y]` device-pixel clearance across every emitted line/glyph from a subpixel or
+    /// half-integer rounding boundary (net of `old` ULP error); `0.0` fails closed to the exact
+    /// dyadic translation check.
+    pub(in crate::runtime) min_half_dist: [f32; 2],
+    /// Whether every emitted pen on `[x, y]` sits strictly on the `1/256` dyadic grid.
+    pub(in crate::runtime) dyadic_pens: [bool; 2],
     pub(in crate::runtime) ltr_unindented: bool,
 }
 
 pub(in crate::runtime) struct CachedQuads<'a> {
     pub(super) instances: &'a [GlyphQuad],
+    pub(super) base_style: QuadStyle,
+    pub(super) extra_styles: &'a [QuadStyle],
+    pub(super) extra_uvs: &'a [[f32; 4]],
     pub(in crate::runtime) pages: &'a [(u16, u32)],
     pub(in crate::runtime) delta: [f32; 2],
     pub(in crate::runtime) cull: [f32; 4],
 }
 
-impl CachedQuads<'_> {
-    /// Appends the cached piece's visible instances translated by `self.delta` under `clip` and
-    /// `packed_fade`, returning the number of emitted glyphs.
-    pub(in crate::runtime) fn emit_into(
-        &self,
-        out: &mut Vec<Instance>,
-        cycles: &mut super::keep::cycle::CyclePaint,
-        clip: [f32; 4],
-        packed_fade: [u32; 4],
-    ) -> usize {
-        let [dx, dy] = self.delta;
-        let all_in = self.cull[2] + dx <= clip[2]
-            && self.cull[0] + dx >= clip[0]
-            && self.cull[3] + dy <= clip[3]
-            && self.cull[1] + dy >= clip[1];
-        if all_in {
-            out.reserve(self.instances.len());
-            for &q in self.instances {
-                let inst = q.to_instance(dx, dy, clip, packed_fade);
-                cycles.glyph([inst.rect[0], inst.rect[1], inst.rect[0] + inst.rect[2], inst.rect[1] + inst.rect[3]], true);
-                out.push(inst);
-            }
-            return self.instances.len();
-        }
-        let mut emitted = 0usize;
-        for &q in self.instances {
-            let (x0, y0) = (q.rect[0] + dx, q.rect[1] + dy);
-            let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
-            let clipped = y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0];
-            cycles.glyph([x0, y0, x1, y1], !clipped);
-            if clipped {
-                continue;
-            }
-            out.push(q.to_instance(dx, dy, clip, packed_fade));
-            emitted += 1;
-        }
-        emitted
-    }
-}
-
 struct Entry {
     layout: LayoutId,
     meta: QuadMeta,
+    base_style: QuadStyle,
     complete: bool,
     instances: Vec<GlyphQuad>,
     pages: Vec<(u16, u32)>,
+    extra_styles: Vec<QuadStyle>,
+    extra_uvs: Vec<[f32; 4]>,
     used: u64,
     stamp: u64,
 }
 
-fn entry_bytes(inst_cap: usize, page_cap: usize) -> usize {
+fn entry_bytes(inst_cap: usize, page_cap: usize, style_cap: usize, uv_cap: usize) -> usize {
     size_of::<(Slot, Entry)>()
         + inst_cap * size_of::<GlyphQuad>()
         + page_cap * size_of::<(u16, u32)>()
+        + style_cap * size_of::<QuadStyle>()
+        + uv_cap * size_of::<[f32; 4]>()
 }
 
-fn fill_bufs(
-    instances: &mut Vec<GlyphQuad>,
-    pages: &mut Vec<(u16, u32)>,
-    src_instances: &[Instance],
-    src_pages: &[(u16, u32)],
-) -> usize {
-    instances.clear();
-    pages.clear();
-    if instances.capacity() > src_instances.len().saturating_mul(2).max(16) {
-        instances.shrink_to(src_instances.len().max(8));
+impl Entry {
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        entry_bytes(
+            self.instances.capacity(),
+            self.pages.capacity(),
+            self.extra_styles.capacity(),
+            self.extra_uvs.capacity(),
+        )
     }
-    if pages.capacity() > src_pages.len().saturating_mul(2).max(8) {
-        pages.shrink_to(src_pages.len().max(4));
-    }
-    instances.extend(src_instances.iter().map(GlyphQuad::from_instance));
-    pages.extend_from_slice(src_pages);
-    entry_bytes(instances.capacity(), pages.capacity())
-}
 
-fn translation_delta(
-    meta: &QuadMeta,
-    instances: &[GlyphQuad],
-    origin: [f32; 2],
-    clip: [f32; 4],
-    tk: f32,
-    raster: f32,
-) -> Option<[f32; 2]> {
-    let same_x = origin[0].to_bits() == meta.origin[0].to_bits();
-    let same_y = origin[1].to_bits() == meta.origin[1].to_bits();
-    if same_x && same_y {
-        return Some([0.0, 0.0]);
+    #[inline]
+    fn take_bufs(&mut self) -> SpareBufs {
+        SpareBufs {
+            instances: std::mem::take(&mut self.instances),
+            pages: std::mem::take(&mut self.pages),
+            extra_styles: std::mem::take(&mut self.extra_styles),
+            extra_uvs: std::mem::take(&mut self.extra_uvs),
+        }
     }
-    // Non-unit zoom scales glyph offsets around `origin`; empty entries match only at `meta.origin`.
-    if instances.is_empty() || tk != 1.0 || raster != 1.0 {
-        return None;
+
+    #[inline]
+    fn into_bufs(self) -> SpareBufs {
+        SpareBufs {
+            instances: self.instances,
+            pages: self.pages,
+            extra_styles: self.extra_styles,
+            extra_uvs: self.extra_uvs,
+        }
     }
-    const MAX_COORD: f32 = 16_384.0;
-    let m = meta.margin;
-    let dx = if same_x {
-        0.0
-    } else {
-        let d = origin[0] - meta.origin[0];
-        if !d.is_finite()
-            || d == 0.0
-            || d != d.trunc()
-            || meta.origin[0] + d != origin[0]
-            || (origin[0] * 256.0).fract() != 0.0
-            || origin[0].abs() >= MAX_COORD
-            || meta.origin[0].abs() >= MAX_COORD
-        {
-            return None;
-        }
-        let safe_sign = (meta.ltr_unindented && meta.origin[0] >= meta.lead[0] && origin[0] >= meta.lead[0])
-            || (meta.bounds[0] > m && meta.bounds[0] + d > m)
-            || (meta.bounds[2] < -m && meta.bounds[2] + d < -m);
-        if !safe_sign {
-            return None;
-        }
-        d
-    };
-    let dy = if same_y {
-        0.0
-    } else {
-        let d = origin[1] - meta.origin[1];
-        if !d.is_finite()
-            || d == 0.0
-            || d != d.trunc()
-            || meta.origin[1] + d != origin[1]
-            || (origin[1] * 256.0).fract() != 0.0
-            || origin[1].abs() >= MAX_COORD
-            || meta.origin[1].abs() >= MAX_COORD
-        {
-            return None;
-        }
-        let safe_fast = (meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1])
-            || (meta.bounds[1] > m && meta.bounds[1] + d > m)
-            || (meta.bounds[3] < -m && meta.bounds[3] + d < -m);
-        if !safe_fast {
-            let crossed_visible = instances.iter().any(|q| {
-                let (y0, y1) = (q.rect[1], q.rect[1] + q.rect[3]);
-                y0.min(y0 + d) <= m
-                    && y1.max(y1 + d) >= -m
-                    && y1 + d + 1.0 >= clip[1]
-                    && y0 + d - 1.0 <= clip[3]
-            });
-            if crossed_visible {
-                return None;
-            }
-        }
-        d
-    };
-    Some([dx, dy])
 }
 
 static TEXT_QUADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.text_quads");
 
 #[inline]
 fn spare_bytes(spare: &Option<SpareBufs>) -> usize {
-    spare.as_ref().map_or(0, |(si, sp)| {
-        si.capacity() * size_of::<GlyphQuad>() + sp.capacity() * size_of::<(u16, u32)>()
-    })
+    spare.as_ref().map_or(0, SpareBufs::cap_bytes)
 }
 
 /// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
@@ -264,6 +151,10 @@ fn spare_bytes(spare: &Option<SpareBufs>) -> usize {
 pub(in crate::runtime) struct TextQuads {
     entries: HashMap<Slot, Entry>,
     spare: Option<SpareBufs>,
+    style_map_scratch: StyleMap,
+    piece_color_scratch: Vec<crate::text::ColorSpan>,
+    uncacheable_whole: Vec<LayoutId>,
+    uncacheable_whole_next: usize,
     bytes: usize,
     frame: u64,
     stamp: u64,
@@ -278,6 +169,10 @@ impl TextQuads {
         Self {
             entries: HashMap::default(),
             spare: None,
+            style_map_scratch: HashMap::default(),
+            piece_color_scratch: Vec::new(),
+            uncacheable_whole: Vec::new(),
+            uncacheable_whole_next: 0,
             bytes: 0,
             frame: 0,
             stamp: 0,
@@ -287,13 +182,75 @@ impl TextQuads {
         }
     }
 
-    /// Approximate O(1) retained heap bytes: live entry payloads and table slots (`self.bytes`),
-    /// unused slot capacity in `entries` (excluding hashbrown bucket/control overhead), and the
-    /// recycled `spare` buffer pair.
+    /// Whether quad caching is enabled (`max_entries > 0 && max_bytes > 0`).
+    #[inline]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.max_entries > 0 && self.max_bytes > 0
+    }
+
+    /// Whether `layout` previously proved uncacheable or incomplete under whole-piece expansion.
+    #[inline]
+    pub(super) fn is_whole_uncacheable(&self, layout: LayoutId) -> bool {
+        self.uncacheable_whole.contains(&layout)
+    }
+
+    /// Records `layout` in a bounded ring so subsequent frames stay on `vis_lines` for it.
+    pub(super) fn mark_whole_uncacheable(&mut self, layout: LayoutId) {
+        if self.uncacheable_whole.contains(&layout) {
+            return;
+        }
+        if self.uncacheable_whole.len() < MAX_UNCACHEABLE_WHOLE {
+            self.uncacheable_whole.push(layout);
+        } else {
+            self.uncacheable_whole[self.uncacheable_whole_next] = layout;
+            self.uncacheable_whole_next = (self.uncacheable_whole_next + 1) % MAX_UNCACHEABLE_WHOLE;
+        }
+        self.sync_gauge();
+    }
+
+    #[inline]
+    pub(super) fn piece_color_scratch(&self) -> &[crate::text::ColorSpan] {
+        &self.piece_color_scratch
+    }
+
+    #[inline]
+    pub(super) fn piece_color_scratch_cap(&self) -> usize {
+        self.piece_color_scratch.capacity()
+    }
+
+    #[inline]
+    pub(super) fn piece_color_scratch_mut(&mut self) -> &mut Vec<crate::text::ColorSpan> {
+        &mut self.piece_color_scratch
+    }
+
+    #[inline]
+    pub(super) fn note_piece_color_scratch_cap(&mut self, cap_before: usize) {
+        if self.piece_color_scratch.capacity() != cap_before {
+            self.sync_gauge();
+        }
+    }
+
     #[inline]
     fn retained_bytes(&self) -> usize {
-        let slack = self.entries.capacity().saturating_sub(self.entries.len()) * size_of::<(Slot, Entry)>();
-        self.bytes + slack + spare_bytes(&self.spare)
+        let cap_slack = self.entries.capacity().saturating_sub(self.entries.len());
+        let style_map_bytes = self
+            .style_map_scratch
+            .capacity()
+            .saturating_mul(size_of::<(([u32; 4], u32), u16)>() + 1);
+        let color_scratch_bytes = self
+            .piece_color_scratch
+            .capacity()
+            .saturating_mul(size_of::<crate::text::ColorSpan>());
+        let uncacheable_bytes = self
+            .uncacheable_whole
+            .capacity()
+            .saturating_mul(size_of::<LayoutId>());
+        self.bytes
+            + cap_slack * size_of::<(Slot, Entry)>()
+            + spare_bytes(&self.spare)
+            + style_map_bytes
+            + color_scratch_bytes
+            + uncacheable_bytes
     }
 
     #[inline]
@@ -303,43 +260,80 @@ impl TextQuads {
         }
     }
 
-    fn stash_spare(
-        spare: &mut Option<SpareBufs>,
+    fn stash_spare(spare: &mut Option<SpareBufs>, max_bytes: usize, mut bufs: SpareBufs) {
+        bufs.instances.clear();
+        bufs.pages.clear();
+        bufs.extra_styles.clear();
+        bufs.extra_uvs.clear();
+        let cap = bufs.cap_bytes();
+        if cap > 0 && cap <= MAX_SPARE_BYTES && cap <= max_bytes && spare_bytes(spare) < cap {
+            *spare = Some(bufs);
+        }
+    }
+
+    fn retain_entries(&mut self, mut keep: impl FnMut(Slot, &Entry) -> bool) {
+        let bytes = &mut self.bytes;
+        self.entries.retain(|&slot, e| {
+            let k = keep(slot, e);
+            if !k {
+                *bytes -= e.heap_bytes();
+            }
+            k
+        });
+    }
+
+    fn evict_lru_to(
+        &mut self,
+        max_entries: usize,
         max_bytes: usize,
-        mut instances: Vec<GlyphQuad>,
-        mut pages: Vec<(u16, u32)>,
+        keep_stamp: u64,
+        stash: bool,
+        eligible: impl Fn(Slot, &Entry) -> bool,
     ) {
-        instances.clear();
-        pages.clear();
-        let cap_bytes = instances.capacity() * size_of::<GlyphQuad>() + pages.capacity() * size_of::<(u16, u32)>();
-        if cap_bytes == 0 || cap_bytes > MAX_SPARE_BYTES || cap_bytes > max_bytes {
+        if self.entries.len() <= max_entries && self.bytes <= max_bytes {
             return;
         }
-        if spare_bytes(spare) < cap_bytes {
-            *spare = Some((instances, pages));
+        let mut order: Vec<(u64, Slot)> = self
+            .entries
+            .iter()
+            .filter(|&(&slot, e)| eligible(slot, e))
+            .map(|(&slot, e)| (e.stamp, slot))
+            .collect();
+        order.sort_unstable_by_key(|&(stamp, _)| stamp);
+        for (stamp, slot) in order {
+            if self.entries.len() <= max_entries && self.bytes <= max_bytes {
+                break;
+            }
+            if stamp != keep_stamp
+                && let Some(old) = self.entries.remove(&slot)
+            {
+                self.bytes -= old.heap_bytes();
+                if stash {
+                    Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
+                }
+            }
         }
     }
 
     #[inline]
     pub(super) fn begin_frame(&mut self) {
         self.frame += 1;
-        if self.frame.is_multiple_of(PRUNE_FRAMES) && !self.entries.is_empty() {
-            let before = self.entries.len();
-            let frame = self.frame;
-            let bytes = &mut self.bytes;
-            let spare = &mut self.spare;
-            let max_bytes = self.max_bytes;
-            self.entries.retain(|_, e| {
-                let keep = frame - e.used < PRUNE_FRAMES;
-                if !keep {
-                    *bytes -= entry_bytes(e.instances.capacity(), e.pages.capacity());
-                    Self::stash_spare(spare, max_bytes, std::mem::take(&mut e.instances), std::mem::take(&mut e.pages));
-                }
-                keep
-            });
-            if self.entries.len() != before {
-                self.sync_gauge();
+        if !self.frame.is_multiple_of(PRUNE_FRAMES) || self.entries.is_empty() {
+            return;
+        }
+        let before = self.entries.len();
+        let (frame, bytes) = (self.frame, &mut self.bytes);
+        let (spare, max_b) = (&mut self.spare, self.max_bytes);
+        self.entries.retain(|_, e| {
+            let keep = frame - e.used < PRUNE_FRAMES;
+            if !keep {
+                *bytes -= e.heap_bytes();
+                Self::stash_spare(spare, max_b, e.take_bufs());
             }
+            keep
+        });
+        if self.entries.len() != before {
+            self.sync_gauge();
         }
     }
 
@@ -368,10 +362,12 @@ impl TextQuads {
         }
         let delta = translation_delta(&e.meta, &e.instances, origin, clip, tk, raster)?;
         self.stamp += 1;
-        e.used = self.frame;
-        e.stamp = self.stamp;
+        (e.used, e.stamp) = (self.frame, self.stamp);
         Some(CachedQuads {
             instances: &e.instances,
+            base_style: e.base_style,
+            extra_styles: &e.extra_styles,
+            extra_uvs: &e.extra_uvs,
             pages: &e.pages,
             delta,
             cull: e.meta.cull,
@@ -383,8 +379,8 @@ impl TextQuads {
         if !self.entries.is_empty()
             && let Some(old) = self.entries.remove(&(node, piece))
         {
-            self.bytes -= entry_bytes(old.instances.capacity(), old.pages.capacity());
-            Self::stash_spare(&mut self.spare, self.max_bytes, old.instances, old.pages);
+            self.bytes -= old.heap_bytes();
+            Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
             self.sync_gauge();
         }
     }
@@ -397,132 +393,207 @@ impl TextQuads {
         layout: LayoutId,
         meta: QuadMeta,
         complete: bool,
-        src_instances: &[Instance],
+        src: &[Instance],
         src_pages: &[(u16, u32)],
     ) {
         let slot = (node, piece);
-        if self.max_entries == 0 || entry_bytes(src_instances.len(), src_pages.len()) > self.max_bytes {
+        if self.max_entries == 0 || entry_bytes(src.len(), src_pages.len(), 0, 0) > self.max_bytes {
             self.remove(node, piece);
             return;
         }
-        if let Some(e) = self.entries.get_mut(&slot) {
-            self.bytes -= entry_bytes(e.instances.capacity(), e.pages.capacity());
-            let cost = fill_bufs(&mut e.instances, &mut e.pages, src_instances, src_pages);
-            if cost > self.max_bytes {
+        let newest = if let Some(e) = self.entries.get_mut(&slot) {
+            self.bytes -= e.heap_bytes();
+            let filled = fill_bufs(
+                &mut e.instances,
+                &mut e.pages,
+                &mut e.extra_styles,
+                &mut e.extra_uvs,
+                &mut self.style_map_scratch,
+                src,
+                src_pages,
+            );
+            let cost = filled.map_or(usize::MAX, |_| e.heap_bytes());
+            let Some(base) = filled.filter(|_| cost <= self.max_bytes) else {
                 if let Some(old) = self.entries.remove(&slot) {
-                    Self::stash_spare(&mut self.spare, self.max_bytes, old.instances, old.pages);
+                    Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
                 }
+                self.sync_gauge();
+                return;
+            };
+            self.stamp += 1;
+            let s = self.stamp;
+            (e.layout, e.meta, e.base_style, e.complete, e.used, e.stamp) =
+                (layout, meta, base, complete, self.frame, s);
+            self.bytes += cost;
+            s
+        } else {
+            let mut bufs = self.spare.take().unwrap_or_default();
+            let Some(base) = fill_bufs(
+                &mut bufs.instances,
+                &mut bufs.pages,
+                &mut bufs.extra_styles,
+                &mut bufs.extra_uvs,
+                &mut self.style_map_scratch,
+                src,
+                src_pages,
+            ) else {
+                Self::stash_spare(&mut self.spare, self.max_bytes, bufs);
+                self.sync_gauge();
+                return;
+            };
+            let cost = entry_bytes(
+                bufs.instances.capacity(),
+                bufs.pages.capacity(),
+                bufs.extra_styles.capacity(),
+                bufs.extra_uvs.capacity(),
+            );
+            if cost > self.max_bytes {
+                Self::stash_spare(&mut self.spare, self.max_bytes, bufs);
                 self.sync_gauge();
                 return;
             }
             self.stamp += 1;
-            let newest = self.stamp;
-            (e.layout, e.meta, e.complete, e.used, e.stamp) = (layout, meta, complete, self.frame, newest);
             self.bytes += cost;
-            if self.bytes > self.max_bytes {
-                self.evict(newest);
-            }
-            self.sync_gauge();
-            return;
-        }
-        let (mut instances, mut pages) = self.spare.take().unwrap_or_default();
-        let cost = fill_bufs(&mut instances, &mut pages, src_instances, src_pages);
-        if cost > self.max_bytes {
-            self.sync_gauge();
-            return;
-        }
-        self.stamp += 1;
-        let newest = self.stamp;
-        self.bytes += cost;
-        self.entries.insert(
-            slot,
-            Entry { layout, meta, complete, instances, pages, used: self.frame, stamp: newest },
-        );
+            self.entries.insert(
+                slot,
+                Entry {
+                    layout,
+                    meta,
+                    base_style: base,
+                    complete,
+                    instances: bufs.instances,
+                    pages: bufs.pages,
+                    extra_styles: bufs.extra_styles,
+                    extra_uvs: bufs.extra_uvs,
+                    used: self.frame,
+                    stamp: self.stamp,
+                },
+            );
+            self.stamp
+        };
         if self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             self.evict(newest);
         }
         self.sync_gauge();
     }
 
-    /// Drops every cached quad entry and spare buffer, freeing their heap storage.
+    /// Drops every cached quad entry, spare buffer, and scratch table, freeing their heap storage.
     pub(in crate::runtime) fn clear(&mut self) {
         self.entries = HashMap::default();
         self.spare = None;
+        self.style_map_scratch = HashMap::default();
+        self.piece_color_scratch = Vec::new();
+        self.uncacheable_whole = Vec::new();
+        self.uncacheable_whole_next = 0;
         self.bytes = 0;
         self.sync_gauge();
     }
 
-    /// Drops cached quads for unkept nodes and shrinks the bucket table.
-    ///
-    /// During periodic soft trims (`idle_rest == false`), `keep_node` matches every live mounted
-    /// node so off-screen scrolled text stays warm. At idle rest (`idle_rest == true`), `keep_node`
-    /// matches only currently visible nodes, stale pieces of multi-piece nodes are dropped,
-    /// per-entry buffer slack is reclaimed, and surviving entries are capped to
-    /// `IDLE_TEXT_QUAD_ENTRIES` / `IDLE_TEXT_QUAD_BYTES`.
+    /// Active soft trim (`TrimUnused`): drops unmounted nodes and spare buffers, drops stale
+    /// secondary/superseded multi-piece entries not used recently, shrinks per-entry `Vec` slack
+    /// over 25%, and LRU-evicts unseen offscreen entries (`!is_seen(id)`) down to
+    /// `ACTIVE_SOFT_TEXT_QUAD_BYTES` while keeping currently visible/seen entries warm.
+    pub(in crate::runtime) fn trim_unused(
+        &mut self,
+        is_mounted: impl Fn(NodeId) -> bool,
+        is_seen: impl Fn(NodeId) -> bool,
+    ) {
+        self.trim_pass(false, is_mounted, is_seen);
+    }
+
+    /// Drops cached quads for unkept nodes and shrinks the bucket table. When `idle_rest == false`,
+    /// runs an active soft trim treating every `keep_node` match as mounted and seen.
     pub(in crate::runtime) fn rest(&mut self, idle_rest: bool, keep_node: impl Fn(NodeId) -> bool) {
+        self.trim_pass(idle_rest, &keep_node, &keep_node);
+    }
+
+    fn trim_pass(
+        &mut self,
+        idle: bool,
+        keep_node: impl Fn(NodeId) -> bool,
+        is_seen: impl Fn(NodeId) -> bool,
+    ) {
         self.spare = None;
-        let bytes = &mut self.bytes;
-        self.entries.retain(|&(id, _), e| {
-            let keep = keep_node(id);
-            if !keep {
-                *bytes -= entry_bytes(e.instances.capacity(), e.pages.capacity());
+        self.style_map_scratch.clear();
+        self.piece_color_scratch.clear();
+        if idle {
+            self.style_map_scratch = HashMap::default();
+            self.piece_color_scratch = Vec::new();
+            self.uncacheable_whole = Vec::new();
+            self.uncacheable_whole_next = 0;
+        } else {
+            if self.style_map_scratch.capacity() > MAX_ACTIVE_STYLE_MAP_CAP {
+                self.style_map_scratch.shrink_to(MAX_ACTIVE_STYLE_MAP_CAP);
             }
-            keep
-        });
-        if !idle_rest {
-            let cap = (self.entries.len().saturating_mul(2)).max(64);
-            if self.entries.capacity() > cap {
-                self.entries.shrink_to(cap);
+            if self.piece_color_scratch.capacity() > MAX_ACTIVE_COLOR_SCRATCH_CAP {
+                self.piece_color_scratch
+                    .shrink_to(MAX_ACTIVE_COLOR_SCRATCH_CAP);
             }
-            self.sync_gauge();
-            return;
         }
+        self.retain_entries(|(id, _), _| keep_node(id));
         if self.entries.keys().any(|&(_, piece)| piece > 0) {
-            let mut newest_by_node: HashMap<NodeId, u64> = HashMap::default();
+            let mut newest: HashMap<NodeId, u64> = HashMap::default();
             for (&(id, _), e) in &self.entries {
-                newest_by_node
-                    .entry(id)
-                    .and_modify(|u| *u = (*u).max(e.used))
-                    .or_insert(e.used);
+                let u = newest.entry(id).or_insert(e.used);
+                *u = (*u).max(e.used);
             }
-            let bytes = &mut self.bytes;
-            self.entries.retain(|&(id, _), e| {
-                let keep = newest_by_node.get(&id).is_none_or(|&u| e.used == u);
-                if !keep {
-                    *bytes -= entry_bytes(e.instances.capacity(), e.pages.capacity());
+            let frame = self.frame;
+            self.retain_entries(|(id, piece), e| {
+                let superseded = newest.get(&id).is_some_and(|&u| e.used < u);
+                if idle {
+                    !superseded
+                } else {
+                    let stale = frame.saturating_sub(e.used) >= ACTIVE_STALE_PIECE_FRAMES;
+                    !(stale && (superseded || (piece > 0 && !is_seen(id))))
                 }
-                keep
             });
         }
+        let shrink =
+            |len: usize, cap: usize| cap > len && (idle || (cap - len).saturating_mul(4) > cap);
         for e in self.entries.values_mut() {
-            if e.instances.capacity() > e.instances.len() || e.pages.capacity() > e.pages.len() {
-                let before = entry_bytes(e.instances.capacity(), e.pages.capacity());
+            let before = e.heap_bytes();
+            if shrink(e.instances.len(), e.instances.capacity()) {
                 e.instances.shrink_to_fit();
+            }
+            if shrink(e.pages.len(), e.pages.capacity()) {
                 e.pages.shrink_to_fit();
-                let after = entry_bytes(e.instances.capacity(), e.pages.capacity());
-                self.bytes = self.bytes - before + after;
             }
-        }
-        let idle_entries = self.max_entries.min(IDLE_TEXT_QUAD_ENTRIES);
-        let idle_bytes = self.max_bytes.min(IDLE_TEXT_QUAD_BYTES);
-        if self.entries.len() > idle_entries || self.bytes > idle_bytes {
-            let mut order: Vec<(u64, Slot)> =
-                self.entries.iter().map(|(&slot, e)| (e.stamp, slot)).collect();
-            order.sort_unstable_by_key(|&(stamp, _)| stamp);
-            for (_, slot) in order {
-                if self.entries.len() <= idle_entries && self.bytes <= idle_bytes {
-                    break;
-                }
-                if let Some(old) = self.entries.remove(&slot) {
-                    self.bytes -= entry_bytes(old.instances.capacity(), old.pages.capacity());
-                }
+            if shrink(e.extra_styles.len(), e.extra_styles.capacity()) {
+                e.extra_styles.shrink_to_fit();
             }
+            if shrink(e.extra_uvs.len(), e.extra_uvs.capacity()) {
+                e.extra_uvs.shrink_to_fit();
+            }
+            self.bytes = self.bytes - before + e.heap_bytes();
         }
-        if self.entries.is_empty() {
-            self.entries = HashMap::default();
+        let max_e = if idle {
+            self.max_entries.min(IDLE_TEXT_QUAD_ENTRIES)
         } else {
-            let cap = self.entries.len().max(16);
-            if self.entries.capacity() > cap.saturating_mul(2) {
+            usize::MAX
+        };
+        let cap_b = self.max_bytes.min(if idle {
+            IDLE_TEXT_QUAD_BYTES
+        } else {
+            ACTIVE_SOFT_TEXT_QUAD_BYTES
+        });
+        self.evict_lru_to(max_e, cap_b, u64::MAX, false, |(id, _), _| {
+            idle || !is_seen(id)
+        });
+        let len = self.entries.len();
+        if len == 0 {
+            self.entries = HashMap::default();
+            self.style_map_scratch = HashMap::default();
+            self.piece_color_scratch = Vec::new();
+            self.uncacheable_whole = Vec::new();
+            self.uncacheable_whole_next = 0;
+        } else {
+            let cap = if idle {
+                len.max(16)
+            } else {
+                len.saturating_mul(2).max(64)
+            };
+            let lim = if idle { cap.saturating_mul(2) } else { cap };
+            if self.entries.capacity() > lim {
                 self.entries.shrink_to(cap);
             }
         }
@@ -533,25 +604,16 @@ impl TextQuads {
         if self.max_entries == 0 || self.max_bytes == 0 {
             self.entries.clear();
             self.spare = None;
+            self.style_map_scratch.clear();
+            self.piece_color_scratch.clear();
+            self.uncacheable_whole.clear();
+            self.uncacheable_whole_next = 0;
             self.bytes = 0;
             return;
         }
-        let target_entries = (self.max_entries - self.max_entries / 4).max(1);
-        let target_bytes = self.max_bytes - self.max_bytes / 4;
-        let mut order: Vec<(u64, Slot)> = self.entries.iter().map(|(&slot, e)| (e.stamp, slot)).collect();
-        order.sort_unstable_by_key(|&(stamp, _)| stamp);
-        for (stamp, slot) in order {
-            if self.entries.len() <= target_entries && self.bytes <= target_bytes {
-                break;
-            }
-            if stamp == keep_stamp {
-                continue;
-            }
-            if let Some(old) = self.entries.remove(&slot) {
-                self.bytes -= entry_bytes(old.instances.capacity(), old.pages.capacity());
-                Self::stash_spare(&mut self.spare, self.max_bytes, old.instances, old.pages);
-            }
-        }
+        let max_e = (self.max_entries - self.max_entries / 4).max(1);
+        let max_b = self.max_bytes - self.max_bytes / 4;
+        self.evict_lru_to(max_e, max_b, keep_stamp, true, |_, _| true);
     }
 }
 
@@ -560,34 +622,53 @@ impl TextQuads {
     pub(in crate::runtime) fn len(&self) -> usize {
         self.entries.len()
     }
-
     pub(in crate::runtime) fn bytes(&self) -> usize {
         self.bytes
     }
-
+    pub(super) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
+    }
     pub(in crate::runtime) fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
-        self.max_entries = max_entries;
-        self.max_bytes = max_bytes;
-        self.spare = None;
+        (self.max_entries, self.max_bytes, self.spare) = (max_entries, max_bytes, None);
         if self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             self.evict(u64::MAX);
         }
         self.sync_gauge();
     }
-
-    pub(super) fn gauge_bytes(&self) -> usize {
-        self.gauge.bytes()
+    pub(super) fn instance_ptr_and_cap(
+        &self,
+        n: NodeId,
+        p: usize,
+    ) -> Option<(*const GlyphQuad, usize)> {
+        let e = self.entries.get(&(n, p))?;
+        Some((e.instances.as_ptr(), e.instances.capacity()))
     }
-
-    pub(super) fn instance_ptr_and_cap(&self, node: NodeId, piece: usize) -> Option<(*const GlyphQuad, usize)> {
-        self.entries.get(&(node, piece)).map(|e| (e.instances.as_ptr(), e.instances.capacity()))
+    pub(super) fn extra_ptrs_and_caps(
+        &self,
+        n: NodeId,
+        p: usize,
+    ) -> Option<((*const QuadStyle, usize), (*const [f32; 4], usize))> {
+        let e = self.entries.get(&(n, p))?;
+        Some((
+            (e.extra_styles.as_ptr(), e.extra_styles.capacity()),
+            (e.extra_uvs.as_ptr(), e.extra_uvs.capacity()),
+        ))
     }
-
-    pub(super) fn cached_pages(&self, node: NodeId, piece: usize) -> Option<&[(u16, u32)]> {
-        self.entries.get(&(node, piece)).map(|e| e.pages.as_slice())
+    pub(super) fn scratch_caps(&self) -> (usize, usize) {
+        (
+            self.style_map_scratch.capacity(),
+            self.piece_color_scratch.capacity(),
+        )
+    }
+    pub(super) fn cached_pages(&self, n: NodeId, p: usize) -> Option<&[(u16, u32)]> {
+        self.entries.get(&(n, p)).map(|e| e.pages.as_slice())
     }
 }
 
 #[cfg(test)]
 #[path = "quads_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "quads_fractional_tests.rs"]
+mod fractional_tests;

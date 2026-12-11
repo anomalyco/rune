@@ -33,7 +33,7 @@ impl fmt::Debug for Keyed {
 /// The key an app's settings sit under: `rune.prefs.<app id>`, the id cleaned as a folder
 /// name would be so it matches the native store's folder.
 pub(crate) fn key(app_id: &str) -> String {
-    format!("rune.prefs.{}", super::sanitize(app_id))
+    ["rune.prefs.", super::sanitize(app_id).as_str()].concat()
 }
 
 impl Keyed {
@@ -46,7 +46,7 @@ impl Keyed {
     pub(super) fn load(&self) -> BTreeMap<String, Value> {
         let Ok(Some(text)) = self.store.get(&self.key) else { return BTreeMap::new() };
         if let Ok(values) = serde_json::from_str(&text) { return values; }
-        self.store.set(&format!("{}.bad", self.key), &text).ok();
+        self.store.set(&[self.key.as_str(), ".bad"].concat(), &text).ok();
         self.store.remove(&self.key).ok();
         BTreeMap::new()
     }
@@ -72,21 +72,29 @@ impl LocalStorage {
 
     fn storage() -> Result<web_sys::Storage, String> {
         let window = web_sys::window().ok_or("no window")?;
-        window.local_storage().map_err(|e| format!("{e:?}"))?.ok_or_else(|| "no localStorage".to_owned())
+        window.local_storage().map_err(js_error)?.ok_or_else(|| "no localStorage".to_owned())
     }
+}
+
+/// A `Storage` call's thrown value as text: outlined so each `map_err` site stays one call.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cold]
+#[inline(never)]
+fn js_error(e: impl fmt::Debug) -> String {
+    format!("{e:?}")
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 impl StringStore for LocalStorage {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        Self::storage()?.get_item(key).map_err(|e| format!("{e:?}"))
+        Self::storage()?.get_item(key).map_err(js_error)
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        Self::storage()?.set_item(key, value).map_err(|e| format!("{e:?}"))
+        Self::storage()?.set_item(key, value).map_err(js_error)
     }
 
     fn remove(&self, key: &str) -> Result<(), String> {
-        Self::storage()?.remove_item(key).map_err(|e| format!("{e:?}"))
+        Self::storage()?.remove_item(key).map_err(js_error)
     }
 }

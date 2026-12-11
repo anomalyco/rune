@@ -19,7 +19,7 @@ use super::resource::BufferRaw;
 /// Spares a written buffer keeps: one per frame the GPU may still be reading.
 const SPARES: usize = 2;
 /// Written ranges remembered, to bring a spare up to date by copying only what it misses.
-const LOG: usize = 64;
+pub(super) const LOG: usize = 256;
 /// Idle duration without a swap before idle spares are released back to Metal.
 pub(super) const SPARE_IDLE_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -65,18 +65,150 @@ impl Slots {
         let Some(current) = &self.current else { return };
         current.write(offset, data);
         self.writes += 1;
+        if self.log.len() == LOG { self.log.pop_front(); }
         self.log.push_back((self.writes, offset..offset + data.len() as u64));
-        if self.log.len() > LOG { self.log.pop_front(); }
     }
 
-    /// The span written since a storage holding `held` writes: everything if the log has lost
-    /// some of them.
-    fn missed(&self, held: u64, size: u64) -> Range<u64> {
-        if self.log.front().is_none_or(|(at, _)| *at > held + 1) && held < self.writes { return 0..size }
-        self.log.iter().filter(|(at, _)| *at > held).fold(0..0, |hull, (_, r)| {
-            if hull.is_empty() { r.clone() } else { hull.start.min(r.start)..hull.end.max(r.end) }
-        })
+    /// The disjoint, coalesced byte spans written since a storage holding `held` writes, with
+    /// `write_range` already clipped out. Falls back to `0..size` (clipped) if the log wrapped
+    /// past `held + 1` or `held == u64::MAX` (a freshly allocated spare).
+    fn missed_plan(&self, held: u64, size: u64, write_range: Range<u64>) -> CopyPlan {
+        plan_missed_copies(&self.log, self.writes, held, size, write_range)
     }
+}
+
+/// Disjoint, sorted, non-empty `(start, end)` byte spans to copy forward into a spare buffer.
+/// Sized `LOG + 1` because clipping one incoming write out of `LOG` disjoint missed spans can
+/// split at most one span into two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CopyPlan {
+    spans: [(u64, u64); LOG + 1],
+    len: usize,
+}
+
+impl CopyPlan {
+    const fn empty() -> Self {
+        Self {
+            spans: [(0, 0); LOG + 1],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, start: u64, end: u64) {
+        debug_assert!(start < end);
+        self.spans[self.len] = (start, end);
+        self.len += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_slice(&self) -> &[(u64, u64)] {
+        &self.spans[..self.len]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        self.spans[..self.len].iter().map(|&(start, end)| start..end)
+    }
+
+    /// Sorts `self.spans[..self.len]` by start offset and coalesces overlapping or directly
+    /// adjacent spans in place.
+    fn sort_and_coalesce(&mut self) {
+        if self.len <= 1 {
+            return;
+        }
+        self.spans[..self.len].sort_unstable_by_key(|&(start, _)| start);
+        let mut merged = 0usize;
+        for i in 0..self.len {
+            let (start, end) = self.spans[i];
+            if merged > 0 && start <= self.spans[merged - 1].1 {
+                if end > self.spans[merged - 1].1 {
+                    self.spans[merged - 1].1 = end;
+                }
+            } else {
+                self.spans[merged] = (start, end);
+                merged += 1;
+            }
+        }
+        self.len = merged;
+    }
+
+    /// Subtracts the incoming write `[w_start, w_end)` from a sorted, pairwise-disjoint plan
+    /// in place so no byte is copied and immediately overwritten.
+    fn clip_write(&mut self, w_start: u64, w_end: u64) {
+        if w_start >= w_end || self.len == 0 {
+            return;
+        }
+        let mut out = 0usize;
+        for i in 0..self.len {
+            let (s, e) = self.spans[i];
+            if e <= w_start || s >= w_end {
+                self.spans[out] = (s, e);
+                out += 1;
+            } else if s < w_start && w_end < e {
+                // This single span strictly contains `[w_start, w_end)`, so no later disjoint
+                // span (all have `start > e > w_end`) can overlap the incoming write.
+                let tail = self.len - (i + 1);
+                self.spans.copy_within(i + 1..self.len, out + 2);
+                self.spans[out] = (s, w_start);
+                self.spans[out + 1] = (w_end, e);
+                self.len = out + 2 + tail;
+                return;
+            } else if s < w_start {
+                self.spans[out] = (s, w_start);
+                out += 1;
+            } else if w_end < e {
+                self.spans[out] = (w_end, e);
+                out += 1;
+            }
+        }
+        self.len = out;
+    }
+}
+
+/// Builds the disjoint, coalesced copy spans needed to bring a spare holding `held` writes up
+/// to date with `writes` before applying the incoming write `write_range` on a buffer of
+/// `size` bytes.
+///
+/// Pass `held == u64::MAX` for a freshly allocated spare (forces a full `0..size` baseline).
+/// Falls back fail-closed to `0..size` (clipped by `write_range`) whenever `log` has wrapped
+/// past `held + 1`.
+pub(super) fn plan_missed_copies(
+    log: &VecDeque<(u64, Range<u64>)>,
+    writes: u64,
+    held: u64,
+    size: u64,
+    write_range: Range<u64>,
+) -> CopyPlan {
+    let mut plan = CopyPlan::empty();
+    if size == 0 {
+        return plan;
+    }
+    let overflow = held < writes && log.front().is_none_or(|(at, _)| *at > held.saturating_add(1));
+    if held == u64::MAX || overflow {
+        plan.push(0, size);
+        plan.clip_write(write_range.start, write_range.end);
+        return plan;
+    }
+    if held >= writes {
+        return plan;
+    }
+    for (at, r) in log.iter().rev() {
+        if *at <= held {
+            break;
+        }
+        if r.start < r.end {
+            debug_assert!(r.end <= size);
+            if plan.len == LOG {
+                plan.len = 0;
+                plan.push(0, size);
+                plan.clip_write(write_range.start, write_range.end);
+                return plan;
+            }
+            plan.push(r.start, r.end);
+        }
+    }
+    plan.sort_and_coalesce();
+    plan.clip_write(write_range.start, write_range.end);
+    plan
 }
 
 impl Store {
@@ -159,14 +291,24 @@ impl Store {
                 (Arc::new(fresh), u64::MAX)
             }
         };
-        let missed = if held == u64::MAX { 0..size } else { slots.missed(held, size) };
         let end = offset + data.len() as u64; // in bounds, checked on entry
-        // Only what the write leaves: a write over everything it missed copies nothing.
-        let (before, after) = (missed.start..missed.end.min(offset), missed.start.max(end)..missed.end);
-        #[cfg(test)] { slots.copied += before.end.saturating_sub(before.start) + after.end.saturating_sub(after.start); }
+        // Only what the spare missed and this write leaves: replaying coalesced disjoint spans
+        // avoids copying unchanged middle bytes when small writes sit at opposite ends of a buffer.
+        let plan = slots.missed_plan(held, size, offset..end);
+        #[cfg(test)]
+        let mut copied_bytes = 0u64;
         if let Some(current) = &slots.current {
-            next.copy_from(current, before);
-            next.copy_from(current, after);
+            for range in plan.iter() {
+                #[cfg(test)]
+                {
+                    copied_bytes += range.end - range.start;
+                }
+                next.copy_from(current, range);
+            }
+        }
+        #[cfg(test)]
+        {
+            slots.copied += copied_bytes;
         }
         let held = slots.writes;
         let Some(old) = slots.current.replace(next) else { unreachable!("checked above") };
@@ -177,8 +319,10 @@ impl Store {
         if register { slots.registered = true; }
         slots.write(offset, data);
         slots.swaps += 1;
+        // Publish with Release before unlocking `slots` so a pass observing `SWAPS` with Acquire
+        // cannot resolve the old storage under the new counter or miss the new allocation.
+        SWAPS.fetch_add(1, Ordering::Release);
         drop(slots);
-        SWAPS.fetch_add(1, Ordering::Relaxed);
         if register { shared.register_spare_store(self); }
         true
     }
@@ -262,7 +406,7 @@ impl Shared {
             }
             std::mem::take(&mut *stores)
         };
-        let mut keep = Vec::new();
+        let mut keep = Vec::with_capacity(batch.len());
         for weak in batch {
             if let Some(store) = weak.upgrade()
                 && store.trim_idle_spares(now, force_idle)

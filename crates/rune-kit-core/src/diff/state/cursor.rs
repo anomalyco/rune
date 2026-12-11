@@ -54,9 +54,9 @@ impl DiffState {
         let wrapped = self.has_annotation.get() && self.row_has_annotations(row);
         match (self.mode, wrapped) {
             (DiffMode::Unified, false) => Some(key.to_owned()),
-            (DiffMode::Unified, true) => Some(format!("{key}/line")),
-            (DiffMode::Split, false) => Some(format!("{key}/{}", side_key(c.at.side))),
-            (DiffMode::Split, true) => Some(format!("{key}/line/{}", side_key(c.at.side))),
+            (DiffMode::Unified, true) => Some([key, "/line"].concat()),
+            (DiffMode::Split, false) => Some([key, "/", side_key(c.at.side)].concat()),
+            (DiffMode::Split, true) => Some([key, "/line/", side_key(c.at.side)].concat()),
         }
     }
 
@@ -194,7 +194,7 @@ impl DiffState {
             return None;
         }
         let end = up_to.min(self.rows.len() - 1);
-        (0..=end).rev().find(|&r| self.is_line_row(r))
+        (0..=end).rfind(|&r| self.is_line_row(r))
     }
 
     fn step_line_row(&self, from: usize, delta: isize) -> Option<usize> {

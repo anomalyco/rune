@@ -36,15 +36,8 @@ pub(super) const MB_DEFBUTTON3: u32 = 0x0000_0200;
 
 /// Encodes `text` as a NUL-terminated UTF-16 buffer, stripping any interior NUL characters.
 pub(super) fn encode_wide(text: &str) -> Vec<u16> {
-    let mut wide: Vec<u16> = text
-        .chars()
-        .filter(|&c| c != '\0')
-        .flat_map(|c| {
-            let mut buf = [0u16; 2];
-            let slice = c.encode_utf16(&mut buf);
-            slice.to_vec()
-        })
-        .collect();
+    let mut wide = Vec::with_capacity(text.len() + 1);
+    wide.extend(text.encode_utf16().filter(|&u| u != 0));
     wide.push(0);
     wide
 }
@@ -128,17 +121,44 @@ impl TaskDialogPlan {
     }
 }
 
+/// Niche-packed `u32` button index (`val + 1`) so `Option<ButtonIx>` occupies 4 bytes
+/// instead of 16 bytes on 64-bit targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub(super) struct ButtonIx(std::num::NonZeroU32);
+
+impl ButtonIx {
+    const ZERO: Self = Self(std::num::NonZeroU32::MIN);
+
+    #[inline]
+    fn from_usize(v: usize) -> Option<Self> {
+        u32::try_from(v)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .and_then(std::num::NonZeroU32::new)
+            .map(Self)
+    }
+
+    #[inline]
+    const fn get(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
+
 /// Fallback configuration and return-code mapping for Win32 `MessageBoxW`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MessageBoxPlan {
     pub title: String,
     pub body: String,
     pub flags: u32,
-    pub ok_idx: Option<usize>,
-    pub yes_idx: Option<usize>,
-    pub no_idx: Option<usize>,
-    pub cancel_idx: Option<usize>,
+    pub ok_idx: Option<ButtonIx>,
+    pub yes_idx: Option<ButtonIx>,
+    pub no_idx: Option<ButtonIx>,
+    pub cancel_idx: Option<ButtonIx>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<MessageBoxPlan>() <= 72);
 
 impl MessageBoxPlan {
     pub(super) fn from_dialog(dialog: &MessageDialog) -> Self {
@@ -167,13 +187,16 @@ impl MessageBoxPlan {
     }
 
     pub(super) fn map_response(&self, ret: i32) -> MessageResult {
+        let map_ix = |ix: Option<ButtonIx>| {
+            ix.map_or(MessageResult::Dismissed, |i| {
+                MessageResult::Clicked(i.get())
+            })
+        };
         match ret {
-            WIN32_IDOK => self.ok_idx.map_or(MessageResult::Dismissed, MessageResult::Clicked),
-            WIN32_IDYES => self.yes_idx.map_or(MessageResult::Dismissed, MessageResult::Clicked),
-            WIN32_IDNO => self.no_idx.map_or(MessageResult::Dismissed, MessageResult::Clicked),
-            WIN32_IDCANCEL => {
-                self.cancel_idx.map_or(MessageResult::Dismissed, MessageResult::Clicked)
-            }
+            WIN32_IDOK => map_ix(self.ok_idx),
+            WIN32_IDYES => map_ix(self.yes_idx),
+            WIN32_IDNO => map_ix(self.no_idx),
+            WIN32_IDCANCEL => map_ix(self.cancel_idx),
             _ => MessageResult::Dismissed,
         }
     }
@@ -183,24 +206,62 @@ fn plan_message_box_buttons(
     buttons: &[MessageButton],
     default_idx: usize,
     cancel_idx: Option<usize>,
-) -> (u32, u32, Option<usize>, Option<usize>, Option<usize>, Option<usize>) {
+) -> (
+    u32,
+    u32,
+    Option<ButtonIx>,
+    Option<ButtonIx>,
+    Option<ButtonIx>,
+    Option<ButtonIx>,
+) {
     match buttons.len() {
-        0 | 1 => (MB_OK, MB_DEFBUTTON1, Some(0), None, None, cancel_idx),
+        0 | 1 => (
+            MB_OK,
+            MB_DEFBUTTON1,
+            Some(ButtonIx::ZERO),
+            None,
+            None,
+            cancel_idx.and_then(ButtonIx::from_usize),
+        ),
         2 => {
             if let Some(c_idx) = cancel_idx {
-                let primary = if c_idx == 0 { 1 } else { 0 };
-                let def = if default_idx == c_idx { MB_DEFBUTTON2 } else { MB_DEFBUTTON1 };
-                (MB_OKCANCEL, def, Some(primary), None, None, Some(c_idx))
+                let primary = usize::from(c_idx == 0);
+                let def = if default_idx == c_idx {
+                    MB_DEFBUTTON2
+                } else {
+                    MB_DEFBUTTON1
+                };
+                (
+                    MB_OKCANCEL,
+                    def,
+                    ButtonIx::from_usize(primary),
+                    None,
+                    None,
+                    ButtonIx::from_usize(c_idx),
+                )
             } else {
-                let def = if default_idx == 1 { MB_DEFBUTTON2 } else { MB_DEFBUTTON1 };
-                (MB_YESNO, def, None, Some(0), Some(1), None)
+                let def = if default_idx == 1 {
+                    MB_DEFBUTTON2
+                } else {
+                    MB_DEFBUTTON1
+                };
+                (
+                    MB_YESNO,
+                    def,
+                    None,
+                    Some(ButtonIx::ZERO),
+                    ButtonIx::from_usize(1),
+                    None,
+                )
             }
         }
         _ => {
             let c_idx = cancel_idx.unwrap_or(2);
-            let non_cancel: Vec<usize> = (0..buttons.len()).filter(|&i| i != c_idx).collect();
-            let yes = non_cancel.first().copied().unwrap_or(0);
-            let no = non_cancel.get(1).copied().unwrap_or(1);
+            let (yes, no) = match c_idx {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
             let def = if default_idx == no {
                 MB_DEFBUTTON2
             } else if default_idx == c_idx {
@@ -208,7 +269,14 @@ fn plan_message_box_buttons(
             } else {
                 MB_DEFBUTTON1
             };
-            (MB_YESNOCANCEL, def, None, Some(yes), Some(no), Some(c_idx))
+            (
+                MB_YESNOCANCEL,
+                def,
+                None,
+                ButtonIx::from_usize(yes),
+                ButtonIx::from_usize(no),
+                ButtonIx::from_usize(c_idx),
+            )
         }
     }
 }
@@ -263,7 +331,13 @@ pub(super) mod native {
                 .iter()
                 .map(|(id, label)| (*id, encode_wide(label)))
                 .collect();
-            Self { plan, window_title, main_instruction, content, button_labels }
+            Self {
+                plan,
+                window_title,
+                main_instruction,
+                content,
+                button_labels,
+            }
         }
 
         /// Builds a stack-scoped `TASKDIALOGCONFIG` referencing this buffer's UTF-16 strings and
@@ -301,8 +375,13 @@ pub(super) mod native {
                 hwndParent: hwnd_parent,
                 dwFlags: flags,
                 pszWindowTitle: self.window_title.as_deref().map_or(null(), <[u16]>::as_ptr),
-                Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: main_icon },
-                pszMainInstruction: self.main_instruction.as_deref().map_or(null(), <[u16]>::as_ptr),
+                Anonymous1: TASKDIALOGCONFIG_0 {
+                    pszMainIcon: main_icon,
+                },
+                pszMainInstruction: self
+                    .main_instruction
+                    .as_deref()
+                    .map_or(null(), <[u16]>::as_ptr),
                 pszContent: self.content.as_deref().map_or(null(), <[u16]>::as_ptr),
                 cButtons: td_buttons.len() as u32,
                 pButtons: td_buttons.as_ptr(),
@@ -325,9 +404,8 @@ pub(super) mod native {
             // SAFETY: `dll` is a NUL-terminated UTF-16 system DLL name;
             // `LOAD_LIBRARY_SEARCH_SYSTEM32` honors active SxS ComCtl32 v6 activation contexts
             // while never searching the current working directory.
-            let module = unsafe {
-                LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
-            };
+            let module =
+                unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
             if module.is_null() {
                 return None;
             }
@@ -367,9 +445,7 @@ pub(super) mod native {
                 // SAFETY: `config` and every UTF-16 buffer / button array it points to remain
                 // alive for the entire synchronous `TaskDialogIndirect` call; `pressed_id` is a
                 // valid out-pointer.
-                unsafe {
-                    task_dialog_indirect(config, &mut pressed_id, null_mut(), null_mut())
-                }
+                unsafe { task_dialog_indirect(config, &mut pressed_id, null_mut(), null_mut()) }
             });
             if hr >= 0 {
                 return prepared.map_pressed(pressed_id);
@@ -383,7 +459,11 @@ pub(super) mod native {
         let plan = MessageBoxPlan::from_dialog(dialog);
         let title = encode_wide(&plan.title);
         let body = encode_wide(&plan.body);
-        let title_ptr = if plan.title.is_empty() { null() } else { title.as_ptr() };
+        let title_ptr = if plan.title.is_empty() {
+            null()
+        } else {
+            title.as_ptr()
+        };
         // SAFETY: `body` and `title` are NUL-terminated UTF-16 strings alive for the call;
         // `hwnd_parent` is either null or the calling thread's active window.
         let ret = unsafe { MessageBoxW(hwnd_parent, body.as_ptr(), title_ptr, plan.flags) };

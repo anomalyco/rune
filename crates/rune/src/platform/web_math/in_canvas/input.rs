@@ -298,8 +298,8 @@ impl InCanvasManager {
             let hit = self.hit_test_top(pos);
             let hit_slot = hit.map(|(idx, _)| idx);
             // Notify visible overlays that registered `on_outside_press` when pressing elsewhere.
-            let order = self.z_order.clone();
-            for idx in order {
+            // `z_order` and `slots` are disjoint fields: walk the order in place, no per-press clone.
+            for &idx in &self.z_order {
                 if hit_slot == Some(idx) {
                     continue;
                 }

@@ -128,8 +128,14 @@ impl Slots {
         debug_assert_eq!(pages[index].live_slots, 0);
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
+    pub(crate) fn clear_and_shrink(&mut self) {
+        self.map = HashMap::default();
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(SlotKey, Slot)>() + 1)
     }
 
     /// Releases excess bucket capacity after a burst of evicted slots while keeping 2x headroom.

@@ -7,8 +7,8 @@ use rune_staging::Staging;
 use super::*;
 
 
-/// Rows the texture starts with (256 KB).
-pub const MIN_ROWS: u32 = 16;
+/// Rows the texture starts with (64 KiB), matching [`rune_text::outline::OutlineStore::MIN_ROWS`].
+pub const MIN_ROWS: u32 = rune_text::outline::OutlineStore::MIN_ROWS;
 
 /// On non-Apple targets (`DX12`, `Vulkan`, `WebGPU`, `GL`), outline textures already live in
 /// GPU-private memory, so enabling `COPY_SRC` lets growth copy existing rows GPU-to-GPU and drop
@@ -16,7 +16,81 @@ pub const MIN_ROWS: u32 = 16;
 /// `COPY_SRC` keeps `outline_texture` in `MTLStorageMode::Shared` for zero-blit `replaceRegion`.
 const GPU_OUTLINE_BACKING: bool = !cfg!(target_vendor = "apple");
 
+/// Whether the Windfoil outline texture (`cur_rows` tall) needs growth or shrink for `rows` live
+/// outline rows under `max_rows` and `gpu_outline_backing`, preserving Apple CPU-backed 4×
+/// hysteresis shrink vs non-Apple GPU-backed idle-deferred shrink identically.
+#[inline]
+pub(crate) fn outline_resize_needed(
+    cur_rows: u32,
+    rows: u32,
+    max_rows: u32,
+    has_full_cpu_texels: bool,
+    gpu_outline_backing: bool,
+) -> bool {
+    if rows > max_rows {
+        return false;
+    }
+    let min_rows = MIN_ROWS.min(max_rows);
+    let target_rows = rows.max(min_rows).next_power_of_two().min(max_rows);
+    rows > cur_rows
+        || (rows == 0 && cur_rows > min_rows)
+        || (!gpu_outline_backing
+            && cur_rows >= target_rows.saturating_mul(4)
+            && has_full_cpu_texels)
+}
+
+/// Whether `store` has pending dirty outline texels or requires Windfoil outline texture
+/// resize/shrink against `(cur_rows, max_rows, gpu_outline_backing)`.
+#[inline]
+pub(crate) fn outline_store_needs_upload(
+    store: &rune_text::outline::OutlineStore,
+    cur_rows: u32,
+    max_rows: u32,
+    gpu_outline_backing: bool,
+    staging_lost: bool,
+) -> bool {
+    let rows = store.rows();
+    if outline_resize_needed(
+        cur_rows,
+        rows,
+        max_rows,
+        store.has_full_cpu_texels(),
+        gpu_outline_backing,
+    ) {
+        return true;
+    }
+    if store.backing() == rune_text::OutlineBacking::Gpu {
+        store.has_dirty_texels()
+            || store.used_len() > store.gpu_uploaded_texels()
+            || store.cpu_texel_bytes() > 0
+    } else {
+        store.has_dirty_texels() || (staging_lost && store.has_records())
+    }
+}
+
 impl Renderer {
+    /// Whether `store` requires Windfoil adoption, outline texture resize/shrink, or pending
+    /// dirty-texel upload on this frame. Steady frames return `false` in O(1) so
+    /// `prepare_inner_impl` skips `FrameStage::GlyphAtlas`.
+    #[inline]
+    pub(crate) fn outlines_need_upload(
+        &self,
+        store: &rune_text::outline::OutlineStore,
+        staging_lost: bool,
+    ) -> bool {
+        let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else {
+            return store.has_records()
+                && self.uber.support() != rune_text::outline::Support::Unavailable;
+        };
+        outline_store_needs_upload(
+            store,
+            cur_rows,
+            self.max_texture_dim,
+            GPU_OUTLINE_BACKING,
+            staging_lost,
+        )
+    }
+
     pub fn outline_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
         let usage = if GPU_OUTLINE_BACKING {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
@@ -48,6 +122,25 @@ impl Renderer {
         if rows > max_rows { store.clear_dirty(); return false; }
         let min_rows = MIN_ROWS.min(max_rows);
         let target_rows = rows.max(min_rows).next_power_of_two().min(max_rows);
+        let needs_resize = outline_resize_needed(
+            cur_rows,
+            rows,
+            max_rows,
+            store.has_full_cpu_texels(),
+            GPU_OUTLINE_BACKING,
+        );
+        if !needs_resize
+            && !store.has_dirty_texels()
+            && (store.backing() == rune_text::OutlineBacking::Cpu
+                || (store.used_len() == store.gpu_uploaded_texels()
+                    && store.cpu_texel_bytes() == 0))
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.uploads.outline_used_rows = rows;
+            }
+            return false;
+        }
         let mut mutated = false;
         if rows > cur_rows {
             self.submit_fills();
@@ -152,12 +245,21 @@ impl Renderer {
         false
     }
 
+    /// Syncs the last-seen [`rune_text::outline::OutlineStore::rows`] count before idle trim
+    /// (`trim_unused` / `give_back`) so [`Self::shrink_idle_outlines`] immediately reclaims a
+    /// settled outline store released during `TextSystem::trim_unused` or `TextSystem::rest`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync_outline_used_rows(&mut self, rows: u32) {
+        self.uploads.outline_used_rows = rows;
+    }
+
     /// Shrinks oversized glyph atlas pages and idle Windfoil outline textures during `trim_unused`
     /// and `give_back`, refreshing live layer bindings and releasing stale spare views.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_idle_text_textures(&mut self) {
         self.shrink_oversized_glyph_atlas();
         self.shrink_idle_outlines();
+        self.trim_damage_unused();
     }
 
     /// Transitions `OutlineStore` to `OutlineBacking::Gpu` after `fill_atlas` has
@@ -194,3 +296,7 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "outlines_tests.rs"]
+mod outlines_tests;

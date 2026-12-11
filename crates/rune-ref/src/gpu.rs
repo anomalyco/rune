@@ -204,18 +204,25 @@ pub fn text_run(scene: &mut Scene, seed: u64) {
     if text.atlas.data.len() < need_bytes {
         text.atlas.data.resize(need_bytes, 0);
     }
+    let cols = scene.atlas.width.min(32) as usize;
+    let src_stride = scene.atlas.width as usize;
     for y in 0..copy_rows {
-        let n = scene.atlas.width.min(32) as usize;
         let start = (y + 960) * ATLAS_SIZE as usize + 960;
-        text.atlas.data[start..start + n].copy_from_slice(
-            &scene.atlas.data[y * scene.atlas.width as usize..y * scene.atlas.width as usize + n],
-        );
+        let src = y * src_stride;
+        text.atlas.data[start..start + cols].copy_from_slice(&scene.atlas.data[src..src + cols]);
     }
     let first = scene.primitives.len() as u32 + 1;
+    scene.primitives.reserve(quads.len());
+    // The run's shared `text/<seed>/byte-` prefix is formatted once; each glyph appends its byte.
+    let prefix = format!("text/{seed}/byte-");
     for (n, q) in quads.iter().enumerate() {
+        use std::fmt::Write as _;
+        let mut source = String::with_capacity(prefix.len() + 4);
+        source.push_str(&prefix);
+        write!(source, "{}", q.byte).ok();
         scene.primitives.push(Primitive {
             node: first + n as u32,
-            source: format!("text/{seed}/byte-{}", q.byte),
+            source,
             rect: q.rect,
             radii: [0.0; 4],
             fill: [0.7, 0.6, 0.5, 0.8],

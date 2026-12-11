@@ -148,10 +148,13 @@ impl Sims {
     pub fn begin_frame(&mut self) {
         self.frame += 1;
         let f = self.frame;
-        self.grids.retain(|g| g.claim.alive(f));
-        for g in &mut self.grids {
-            g.for_each_grid_mut(|grid| grid.phase = Phase::Idle);
-        }
+        self.grids.retain_mut(|g| {
+            let alive = g.claim.alive(f);
+            if alive {
+                g.for_each_grid_mut(|grid| grid.phase = Phase::Idle);
+            }
+            alive
+        });
     }
 
     /// Find or make the grid for a fire layer covering `domain` (pt) and plan this frame's steps.

@@ -456,9 +456,9 @@ impl View {
         let rows_parent = if self.whole {
             Cow::Borrowed(key.as_str())
         } else if self.scroll_bar.is_some() {
-            Cow::Owned(format!("{key}/scroll-scroll-area/scroll"))
+            Cow::Owned([key.as_str(), "/scroll-scroll-area/scroll"].concat())
         } else {
-            Cow::Owned(format!("{key}/scroll"))
+            Cow::Owned([key.as_str(), "/scroll"].concat())
         };
         if !self.whole
             && !wrap

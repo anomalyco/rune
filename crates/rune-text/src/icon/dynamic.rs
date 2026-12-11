@@ -428,7 +428,7 @@ impl IconSource {
     #[inline]
     pub fn cache_key(&self) -> IconCacheKey {
         match self {
-            Self::Static(ic) => IconCacheKey::Static(std::ptr::from_ref(*ic) as usize),
+            Self::Static(ic) => IconCacheKey::Static(std::ptr::from_ref(*ic).addr()),
             Self::Dynamic(owned) => IconCacheKey::Dynamic(owned.id()),
         }
     }
@@ -441,7 +441,7 @@ impl IconSource {
                 let swapped = super::swapped(ic);
                 (
                     IconData::from_icon(swapped),
-                    IconCacheKey::Static(std::ptr::from_ref(swapped) as usize),
+                    IconCacheKey::Static(std::ptr::from_ref(swapped).addr()),
                 )
             }
             Self::Dynamic(owned) => (

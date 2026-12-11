@@ -230,7 +230,9 @@ pub fn surface_alpha<T>(device: &wgpu::Device, wgsl: &str, make_pipeline: impl F
 /// uber shader's); says so when it didn't.
 #[cfg(target_os = "windows")]
 fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
-    let now = blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex();
+    // Copy the source only when it has a `\r` to normalize; LF-only WGSL hashes as it is.
+    let lf: std::borrow::Cow<'_, str> = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
+    let now = blake3::hash(lf.as_bytes()).to_hex();
     if now.as_str() == recorded { return true; }
     eprintln!("rune: the precompiled DX12 {what} shader was built from other WGSL (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
     false

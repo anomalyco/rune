@@ -53,8 +53,9 @@ fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[B
     let mut cur = loop {
         match (b, m) {
             (Block::List { start, items }, BlockMap::List(imaps)) => {
-                if pb.items.len() != items.len() { return None; }
-                let (item_pb, item_blocks, item_maps) = (pb.items.last()?, items.last()?, imaps.last()?);
+                let pb_items = pb.items();
+                if pb_items.len() != items.len() { return None; }
+                let (item_pb, item_blocks, item_maps) = (pb_items.last()?, items.last()?, imaps.last()?);
                 if item_pb.inner.len() != item_blocks.len() { return None; }
                 spine.push(Spine::List(*start, pb, item_pb));
                 b = item_blocks.last()?;
@@ -62,11 +63,12 @@ fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[B
                 pb = item_pb.inner.last()?.as_ref();
             }
             (Block::Quote(inner), BlockMap::Quote(imaps)) => {
-                if pb.inner.len() != inner.len() { return None; }
+                let pb_inner = pb.inner();
+                if pb_inner.len() != inner.len() { return None; }
                 spine.push(Spine::Quote(pb));
                 b = inner.last()?;
                 m = imaps.last()?;
-                pb = pb.inner.last()?.as_ref();
+                pb = pb_inner.last()?.as_ref();
             }
             (Block::Para(_), BlockMap::DeepTail { .. }) => break memo::precompute_block(b, Some(m)),
             _ => return None,
@@ -75,7 +77,8 @@ fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[B
     while let Some(step) = spine.pop() {
         cur = match step {
             Spine::Quote(old_q) => {
-                let mut children: Vec<_> = old_q.inner[..old_q.inner.len() - 1].to_vec();
+                let old_inner = old_q.inner();
+                let mut children: Vec<_> = old_inner[..old_inner.len() - 1].to_vec();
                 children.push(cur);
                 memo::rebuild_quote_meta(children.into_boxed_slice())
             }
@@ -83,7 +86,8 @@ fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[B
                 let mut item_children: Vec<_> = old_it.inner[..old_it.inner.len() - 1].to_vec();
                 item_children.push(cur);
                 let new_item = memo::rebuild_item_meta(item_children.into_boxed_slice());
-                let mut items: Vec<_> = old_l.items[..old_l.items.len() - 1].to_vec();
+                let old_items = old_l.items();
+                let mut items: Vec<_> = old_items[..old_items.len() - 1].to_vec();
                 items.push(new_item);
                 memo::rebuild_list_meta(start, items.into_boxed_slice())
             }

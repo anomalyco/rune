@@ -27,8 +27,19 @@ pub const DEFAULT_NUDGE_STEP: f32 = 16.0;
 pub const COARSE_NUDGE_MULTIPLIER: f32 = 4.0;
 
 /// Stable identifier for a node in a [`NodeGraphState`](super::NodeGraphState).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphNodeId(String);
+
+impl Clone for GraphNodeId {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    /// Reuses `self`'s string buffer, which a derived `Clone` would drop.
+    fn clone_from(&mut self, source: &Self) {
+        self.0.clone_from(&source.0);
+    }
+}
 
 impl GraphNodeId {
     /// Creates a new node identifier.
@@ -209,31 +220,25 @@ pub struct PortSpec {
 
 impl PortSpec {
     /// Creates an input port anchored to the left edge of its node.
+    #[inline]
     pub fn input(id: impl Into<GraphPortId>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            direction: PortDirection::Input,
-            side: PortSide::Left,
-            data_type: None,
-            max_connections: None,
-            offset: None,
-            tone: PortTone::Neutral,
-        }
+        Self::port_inner(id.into(), label.into(), PortDirection::Input, PortSide::Left, PortTone::Neutral)
     }
 
     /// Creates an output port anchored to the right edge of its node.
+    #[inline]
     pub fn output(id: impl Into<GraphPortId>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            direction: PortDirection::Output,
-            side: PortSide::Right,
-            data_type: None,
-            max_connections: None,
-            offset: None,
-            tone: PortTone::Accent,
-        }
+        Self::port_inner(id.into(), label.into(), PortDirection::Output, PortSide::Right, PortTone::Accent)
+    }
+
+    fn port_inner(
+        id: GraphPortId,
+        label: String,
+        direction: PortDirection,
+        side: PortSide,
+        tone: PortTone,
+    ) -> Self {
+        Self { id, label, direction, side, data_type: None, max_connections: None, offset: None, tone }
     }
 
     /// Sets the node side where this port sits.
@@ -305,14 +310,19 @@ pub struct GraphNode {
 
 impl GraphNode {
     /// Creates a new node at `position` with [`DEFAULT_NODE_SIZE`].
+    #[inline]
     pub fn new(
         id: impl Into<GraphNodeId>,
         title: impl Into<String>,
         position: [f32; 2],
     ) -> Self {
+        Self::new_inner(id.into(), title.into(), position)
+    }
+
+    fn new_inner(id: GraphNodeId, title: String, position: [f32; 2]) -> Self {
         Self {
-            id: id.into(),
-            title: title.into(),
+            id,
+            title,
             subtitle: None,
             position: sanitize_point(position),
             size: DEFAULT_NODE_SIZE,

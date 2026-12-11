@@ -2,6 +2,7 @@
 //! blocks and whole selected list-item subsets inside a single list block (preserving inline
 //! Markdown, source markers such as `1.`, `3)`, `-`, `*`, task checkboxes, loose blank lines,
 //! and nested lists).
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -115,7 +116,7 @@ fn under_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn first_segment(rest: &str) -> &str {
-    rest.split('/').next().unwrap_or(rest)
+    rest.split_once('/').map_or(rest, |(head, _)| head)
 }
 
 fn parse_prefixed_index(seg: &str, ch: char) -> Option<usize> {
@@ -126,7 +127,7 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
     match node {
         SrcNode::Leaf => None,
         SrcNode::Quote(children) => {
-            let body_prefix = format!("{prefix}/#1");
+            let body_prefix = [prefix, "/#1"].concat();
             let mut touched: Option<usize> = None;
             for t in sel.texts().iter().filter(|t| t.is_selected()) {
                 let rest = under_prefix(t.path(), &body_prefix)?;
@@ -138,7 +139,9 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
             }
             let idx = touched?;
             let child = children.get(idx)?;
-            let child_prefix = format!("{body_prefix}/b{idx}");
+            // Extends the now-unused `body_prefix` buffer in place of a fresh `format!`.
+            let mut child_prefix = body_prefix;
+            write!(child_prefix, "/b{idx}").ok();
             slice_within_node(block_src, child, &child_prefix, sel)
         }
         SrcNode::List(items) => {
@@ -181,7 +184,8 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
                 }
                 let idx = child_idx?;
                 let child = items[first].children.get(idx)?;
-                let child_prefix = format!("{body_prefix}/b{idx}");
+                let mut child_prefix = body_prefix;
+                write!(child_prefix, "/b{idx}").ok();
                 return slice_within_node(block_src, child, &child_prefix, sel);
             }
             None

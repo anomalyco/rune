@@ -29,7 +29,7 @@ struct TextSnapshot {
     height_bits: u32,
 }
 
-fn snapshot_node(n: &Node) -> TextSnapshot {
+fn snapshot_node(n: &Node, tables: &crate::runtime::types::NodeTables) -> TextSnapshot {
     let (lines, width_bits, full_width_bits, height_bits) = match n.text_layout() {
         Some(l) => {
             let v = l.view();
@@ -46,7 +46,7 @@ fn snapshot_node(n: &Node) -> TextSnapshot {
     TextSnapshot {
         local: [n.local.x.to_bits(), n.local.y.to_bits(), n.local.w.to_bits(), n.local.h.to_bits()],
         target: n.target.map(f32::to_bits),
-        inset: n.inset.map(f32::to_bits),
+        inset: tables.node_inset(n).map(f32::to_bits),
         elided: n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)),
         lines,
         width_bits,
@@ -66,8 +66,8 @@ fn assert_matches_fresh<S: Clone + 'static>(
     let mut fresh = Runtime::new(state, view, viewport, env);
     fresh.frame(0.0);
     for key in keys {
-        let a = snapshot_node(node_by_key(actual, key));
-        let b = snapshot_node(node_by_key(&fresh, key));
+        let a = snapshot_node(node_by_key(actual, key), &actual.tree.tables);
+        let b = snapshot_node(node_by_key(&fresh, key), &fresh.tree.tables);
         assert_eq!(a, b, "node {key:?} diverged from fresh uncached layout");
     }
 }
@@ -161,7 +161,7 @@ fn streaming_sibling_update_preserves_reused_text_layouts_and_skips_lay_out_text
             let n = node_by_key(&rt, k);
             let addr = n.text_layout().expect("initial layout").address();
             let elided = n.elided.map(|e| (e.head, e.tail, e.ellipsis_len));
-            (addr, elided, n.epoch, n.text_epoch(), snapshot_node(n))
+            (addr, elided, n.epoch, n.text_epoch(), snapshot_node(n, &rt.tree.tables))
         })
         .collect();
     assert!(node_by_key(&rt, "trunc_0").elided.is_some());
@@ -183,7 +183,7 @@ fn streaming_sibling_update_preserves_reused_text_layouts_and_skips_lay_out_text
         assert_eq!(n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)), *elided, "{k} must preserve elided");
         assert_eq!(n.epoch, *epoch, "{k} must preserve PaintKeep epoch");
         assert_eq!(n.text_epoch(), *text_epoch, "{k} must preserve text_epoch");
-        assert_eq!(snapshot_node(n), *snap, "{k} geometry must stay identical");
+        assert_eq!(snapshot_node(n, &rt.tree.tables), *snap, "{k} geometry must stay identical");
     }
 
     let mut all_keys = memo_keys;
@@ -801,34 +801,35 @@ fn can_keep_reused_text_layout_and_take_moved_direct_invariants() {
     rt.frame(0.0);
 
     // Baseline valid node.
+    let tables = &rt.tree.tables;
     let base = node_by_key(&rt, "plain").clone();
-    let w = super::content_width(&base);
-    assert!(can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, w, 1.0, false));
+    let w = super::content_width(&base, tables);
+    assert!(can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false));
     // Stale epoch, scale mismatch, width mismatch all reject.
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, w, 1.0, true));
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, w, 2.0, false));
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, w + 1.0, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, true));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 2.0, false));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w + 1.0, 1.0, false));
 
     // Redacted, advance_in, and input reject.
     let mut redacted = base.clone();
     redacted.text_mut().unwrap().redacted = true;
-    assert!(!can_keep_reused_text_layout(&redacted, redacted.text_spec().unwrap(), &base, w, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&redacted, redacted.text_spec().unwrap(), &base, tables, w, 1.0, false));
 
     let mut adv = base.clone();
     adv.text_mut().unwrap().cold.advance_in = Some((Run::new("AB"), 0));
-    assert!(!can_keep_reused_text_layout(&adv, adv.text_spec().unwrap(), &base, w, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&adv, adv.text_spec().unwrap(), &base, tables, w, 1.0, false));
 
     let inp = node_by_key(&rt, "inp").clone();
-    assert!(!can_keep_reused_text_layout(&inp, inp.text_spec().unwrap(), &inp, super::content_width(&inp), 1.0, false));
+    assert!(!can_keep_reused_text_layout(&inp, inp.text_spec().unwrap(), &inp, tables, super::content_width(&inp, tables), 1.0, false));
 
     // Sequential columns height change rejects; matching height accepts.
     let mut seq = base.clone();
     seq.text_mut().unwrap().cold.text_columns = TextColumns::new(2, 8.0).policy(ColumnPolicy::Sequential);
     let mut taller = seq.clone();
     taller.local = MRect::new(0.0, 0.0, seq.local.w, seq.local.h + 12.0);
-    assert!(!seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &seq));
-    assert!(seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &taller));
-    assert!(!can_keep_reused_text_layout(&taller, taller.text_spec().unwrap(), &seq, w, 1.0, false));
+    assert!(!seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &seq, tables));
+    assert!(seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &taller, tables));
+    assert!(!can_keep_reused_text_layout(&taller, taller.text_spec().unwrap(), &seq, tables, w, 1.0, false));
 
     // Direct Node::take_moved check: non-secure keeps text_layout, secure clears it.
     let mut plain_slot = base.clone();

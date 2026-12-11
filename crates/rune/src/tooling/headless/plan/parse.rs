@@ -119,7 +119,7 @@ pub(super) fn parse_plan_json(raw: &str) -> Result<Vec<RawPlanShot>, String> {
 
 fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Result<(), String> {
     let Some(obj) = item.as_object() else {
-        return Err(format!("shot #{idx}: expected a JSON object"));
+        return Err(shot_err(idx, "expected a JSON object"));
     };
     for key in obj.keys() {
         if !matches!(
@@ -127,7 +127,7 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
             "story" | "out" | "variant" | "size" | "stage" | "theme" | "prefer"
                 | "text_scale" | "at" | "crop" | "scale" | "whole_window" | "settle" | "fps"
         ) {
-            return Err(format!("shot #{idx}: unknown field {key:?}"));
+            return Err(shot_err_fmt(idx, format_args!("unknown field {key:?}")));
         }
     }
     let story = parse_non_empty_string(idx, "story", obj.get("story"))?;
@@ -135,7 +135,7 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
     let size = opt_field(obj, "size").map(|v| parse_dims(idx, "size", v)).transpose()?;
     let stage = opt_field(obj, "stage").map(|v| parse_dims(idx, "stage", v)).transpose()?;
     let sizing = match (size, stage) {
-        (Some(_), Some(_)) => return Err(format!("shot #{idx}: \"stage\" conflicts with \"size\"")),
+        (Some(_), Some(_)) => return Err(shot_err(idx, "\"stage\" conflicts with \"size\"")),
         (Some(s), None) => ShotSizing::Window(s),
         (None, Some(st)) => ShotSizing::Stage(st),
         (None, None) => ShotSizing::Default,
@@ -143,7 +143,7 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
     let dark = opt_field(obj, "theme").map(|v| parse_theme(idx, v)).transpose()?;
     let prefer = opt_field(obj, "prefer").map(|v| parse_prefer_json(idx, v)).transpose()?.unwrap_or_default();
     let text_scale = opt_field(obj, "text_scale")
-        .map(|v| parse_text_scale_event(v).map_err(|e| format!("shot #{idx}: {e}")))
+        .map(|v| parse_text_scale_event(v).map_err(|e| shot_err(idx, &e)))
         .transpose()?;
     let crop = opt_field(obj, "crop").map(|v| parse_crop(idx, v)).transpose()?;
     let scale = opt_field(obj, "scale").map(|v| parse_positive_f32(idx, "scale", v)).transpose()?;
@@ -154,7 +154,7 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
     let raw_out = obj
         .get("out")
         .filter(|v| !v.is_null())
-        .ok_or_else(|| format!("shot #{idx}: missing required field \"out\""))?;
+        .ok_or_else(|| shot_err(idx, "missing required field \"out\""))?;
     let raw_at = opt_field(obj, "at");
     let make = |at, path| RawPlanShot {
         index: idx,
@@ -175,13 +175,16 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
     match (raw_at, raw_out) {
         (Some(Value::Array(times)), Value::Array(paths)) => {
             if times.is_empty() {
-                return Err(format!("shot #{idx}: \"at\" array must not be empty"));
+                return Err(shot_err(idx, "\"at\" array must not be empty"));
             }
             if times.len() != paths.len() {
-                return Err(format!(
-                    "shot #{idx}: \"at\" array length ({}) must match \"out\" array length ({})",
-                    times.len(),
-                    paths.len()
+                return Err(shot_err_fmt(
+                    idx,
+                    format_args!(
+                        "\"at\" array length ({}) must match \"out\" array length ({})",
+                        times.len(),
+                        paths.len()
+                    ),
                 ));
             }
             let mut pairs = Vec::with_capacity(times.len());
@@ -191,15 +194,16 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
                 pairs.push((secs, path));
             }
             pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out.reserve(pairs.len());
             for (secs, path) in pairs {
                 out.push(make(Some(secs), path));
             }
         }
         (Some(Value::Array(_)), _) => {
-            return Err(format!("shot #{idx}: when \"at\" is an array, \"out\" must be an array of the same length"));
+            return Err(shot_err(idx, "when \"at\" is an array, \"out\" must be an array of the same length"));
         }
         (_, Value::Array(_)) => {
-            return Err(format!("shot #{idx}: \"out\" array requires a matching \"at\" array of the same length"));
+            return Err(shot_err(idx, "\"out\" array requires a matching \"at\" array of the same length"));
         }
         (at_val, path_val) => {
             let at = at_val.map(|v| parse_at_secs(idx, v)).transpose()?;
@@ -210,26 +214,40 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
     Ok(())
 }
 
+/// `shot #idx: detail`, built out of line: only a rejected plan pays for it.
+#[cold]
+#[inline(never)]
+fn shot_err(idx: usize, detail: &str) -> String {
+    format!("shot #{idx}: {detail}")
+}
+
+/// [`shot_err`] for a detail with formatted fields.
+#[cold]
+#[inline(never)]
+fn shot_err_fmt(idx: usize, detail: std::fmt::Arguments<'_>) -> String {
+    format!("shot #{idx}: {detail}")
+}
+
 fn opt_field<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
     obj.get(key).filter(|v| !v.is_null())
 }
 
 fn parse_non_empty_string(idx: usize, field: &str, val: Option<&Value>) -> Result<String, String> {
     let Some(s) = val.and_then(Value::as_str) else {
-        return Err(format!("shot #{idx}: \"{field}\" must be a non-empty string"));
+        return Err(shot_err_fmt(idx, format_args!("\"{field}\" must be a non-empty string")));
     };
     if s.trim().is_empty() {
-        return Err(format!("shot #{idx}: \"{field}\" must not be empty"));
+        return Err(shot_err_fmt(idx, format_args!("\"{field}\" must not be empty")));
     }
     Ok(s.to_owned())
 }
 
 fn parse_out_path(idx: usize, val: &Value) -> Result<PathBuf, String> {
     let Some(s) = val.as_str() else {
-        return Err(format!("shot #{idx}: \"out\" must be a non-empty path string"));
+        return Err(shot_err(idx, "\"out\" must be a non-empty path string"));
     };
     if s.trim().is_empty() || s.contains('\0') {
-        return Err(format!("shot #{idx}: \"out\" must be a non-empty path without NUL bytes"));
+        return Err(shot_err(idx, "\"out\" must be a non-empty path without NUL bytes"));
     }
     Ok(PathBuf::from(s))
 }
@@ -237,36 +255,36 @@ fn parse_out_path(idx: usize, val: &Value) -> Result<PathBuf, String> {
 fn parse_variant(idx: usize, val: &Value) -> Result<String, String> {
     if let Some(s) = val.as_str() {
         if s.trim().is_empty() {
-            return Err(format!("shot #{idx}: \"variant\" must not be empty"));
+            return Err(shot_err(idx, "\"variant\" must not be empty"));
         }
         return Ok(s.to_owned());
     }
     if let Some(n) = val.as_u64() && n >= 1 {
         return Ok(n.to_string());
     }
-    Err(format!("shot #{idx}: \"variant\" must be a non-empty string or positive integer (>= 1)"))
+    Err(shot_err(idx, "\"variant\" must be a non-empty string or positive integer (>= 1)"))
 }
 
 fn parse_dims(idx: usize, field: &str, val: &Value) -> Result<(f32, f32), String> {
     if let Some(s) = val.as_str() {
         let parsed = if field == "stage" { parse_stage(s) } else { parse_size(s) };
-        return parsed.map_err(|e| format!("shot #{idx}: {e}"));
+        return parsed.map_err(|e| shot_err(idx, &e));
     }
     if let Some(items) = val.as_array() && items.len() == 2 {
         let w = parse_positive_f32(idx, field, &items[0])?;
         let h = parse_positive_f32(idx, field, &items[1])?;
         return Ok((w, h));
     }
-    Err(format!("shot #{idx}: \"{field}\" must be \"WxH\" or [width, height], both finite numbers above 0"))
+    Err(shot_err_fmt(idx, format_args!("\"{field}\" must be \"WxH\" or [width, height], both finite numbers above 0")))
 }
 
 fn parse_positive_f32(idx: usize, field: &str, val: &Value) -> Result<f32, String> {
     let Some(raw) = val.as_f64().filter(|v| v.is_finite() && *v > 0.0) else {
-        return Err(format!("shot #{idx}: \"{field}\" must be a finite number above 0"));
+        return Err(shot_err_fmt(idx, format_args!("\"{field}\" must be a finite number above 0")));
     };
     let v = raw as f32;
     if !v.is_finite() || v <= 0.0 {
-        return Err(format!("shot #{idx}: \"{field}\" must be a finite f32 above 0: {raw}"));
+        return Err(shot_err_fmt(idx, format_args!("\"{field}\" must be a finite f32 above 0: {raw}")));
     }
     Ok(v)
 }
@@ -275,29 +293,31 @@ fn parse_theme(idx: usize, val: &Value) -> Result<bool, String> {
     match val.as_str() {
         Some("dark") => Ok(true),
         Some("light") => Ok(false),
-        _ => Err(format!("shot #{idx}: \"theme\" must be \"dark\" or \"light\"")),
+        _ => Err(shot_err(idx, "\"theme\" must be \"dark\" or \"light\"")),
     }
 }
 
 fn parse_prefer_json(idx: usize, val: &Value) -> Result<PreferPrefs, String> {
     match val {
-        Value::String(s) => parse_prefer(s).map_err(|e| format!("shot #{idx}: {e}")),
+        Value::String(s) => parse_prefer(s).map_err(|e| shot_err(idx, &e)),
         Value::Array(items) => {
             let mut merged = PreferPrefs::default();
             for item in items {
                 let Some(s) = item.as_str().filter(|s| !s.contains(',')) else {
-                    return Err(format!(
-                        "shot #{idx}: \"prefer\" array entries must be \"reduce-motion\", \"reduce-transparency\", or \"increase-contrast\""
+                    return Err(shot_err(
+                        idx,
+                        "\"prefer\" array entries must be \"reduce-motion\", \"reduce-transparency\", or \"increase-contrast\"",
                     ));
                 };
-                let one = parse_prefer(s).map_err(|e| format!("shot #{idx}: {e}"))?;
+                let one = parse_prefer(s).map_err(|e| shot_err(idx, &e))?;
                 merged = one.merge(merged);
             }
             Ok(merged)
         }
-        Value::Object(_) => parse_prefer_event(val).map_err(|e| format!("shot #{idx}: {e}")),
-        _ => Err(format!(
-            "shot #{idx}: \"prefer\" must be a comma-separated string, array of names, or boolean object"
+        Value::Object(_) => parse_prefer_event(val).map_err(|e| shot_err(idx, &e)),
+        _ => Err(shot_err(
+            idx,
+            "\"prefer\" must be a comma-separated string, array of names, or boolean object",
         )),
     }
 }
@@ -305,17 +325,17 @@ fn parse_prefer_json(idx: usize, val: &Value) -> Result<PreferPrefs, String> {
 fn parse_at_secs(idx: usize, val: &Value) -> Result<f64, String> {
     val.as_f64()
         .filter(|v| v.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(v))
-        .ok_or_else(|| format!("shot #{idx}: \"at\" must be a finite number between 0 and {MAX_SCRIPT_SECS}"))
+        .ok_or_else(|| shot_err_fmt(idx, format_args!("\"at\" must be a finite number between 0 and {MAX_SCRIPT_SECS}")))
 }
 
 fn parse_fps(idx: usize, val: &Value) -> Result<f64, String> {
     val.as_f64()
         .filter(|v| v.is_finite() && *v > 0.0 && *v <= MAX_PLAN_FPS)
-        .ok_or_else(|| format!("shot #{idx}: \"fps\" must be a finite number in (0, {MAX_PLAN_FPS}]"))
+        .ok_or_else(|| shot_err_fmt(idx, format_args!("\"fps\" must be a finite number in (0, {MAX_PLAN_FPS}]")))
 }
 
 fn parse_bool(idx: usize, field: &str, val: &Value) -> Result<bool, String> {
-    val.as_bool().ok_or_else(|| format!("shot #{idx}: \"{field}\" must be a boolean"))
+    val.as_bool().ok_or_else(|| shot_err_fmt(idx, format_args!("\"{field}\" must be a boolean")))
 }
 
 fn parse_crop_rect_f32(idx: usize, rect: [f64; 4]) -> Result<PlanCrop, String> {
@@ -323,12 +343,12 @@ fn parse_crop_rect_f32(idx: usize, rect: [f64; 4]) -> Result<PlanCrop, String> {
     for (i, raw) in rect.into_iter().enumerate() {
         let v = raw as f32;
         if !raw.is_finite() || !v.is_finite() {
-            return Err(format!("shot #{idx}: \"crop\" rectangle values must be finite numbers"));
+            return Err(shot_err(idx, "\"crop\" rectangle values must be finite numbers"));
         }
         out[i] = v;
     }
     if out[0] < 0.0 || out[1] < 0.0 || out[2] <= 0.0 || out[3] <= 0.0 {
-        return Err(format!("shot #{idx}: \"crop\" rectangle needs x >= 0, y >= 0, w > 0, h > 0"));
+        return Err(shot_err(idx, "\"crop\" rectangle needs x >= 0, y >= 0, w > 0, h > 0"));
     }
     Ok(PlanCrop::Rect(out))
 }
@@ -336,29 +356,38 @@ fn parse_crop_rect_f32(idx: usize, rect: [f64; 4]) -> Result<PlanCrop, String> {
 fn parse_crop(idx: usize, val: &Value) -> Result<PlanCrop, String> {
     if let Some(s) = val.as_str() {
         if s.trim().is_empty() {
-            return Err(format!("shot #{idx}: \"crop\" must not be empty"));
+            return Err(shot_err(idx, "\"crop\" must not be empty"));
         }
         if s.contains(',') {
-            let parts: Vec<f64> = s
-                .split(',')
-                .map(|p| p.trim().parse::<f64>())
-                .collect::<Result<_, _>>()
-                .map_err(|_| format!("shot #{idx}: \"crop\" must be a key/path or x,y,w,h in points"))?;
-            if parts.len() != 4 {
-                return Err(format!("shot #{idx}: \"crop\" rectangle must have 4 values (x,y,w,h)"));
+            // Parsed into a fixed array, no `Vec`: every part must parse (first error wins, as
+            // a collect would), then exactly 4 must be present.
+            let mut rect = [0.0f64; 4];
+            let mut count = 0usize;
+            for part in s.split(',') {
+                let v = part
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| shot_err(idx, "\"crop\" must be a key/path or x,y,w,h in points"))?;
+                if let Some(slot) = rect.get_mut(count) {
+                    *slot = v;
+                }
+                count += 1;
             }
-            return parse_crop_rect_f32(idx, [parts[0], parts[1], parts[2], parts[3]]);
+            if count != 4 {
+                return Err(shot_err(idx, "\"crop\" rectangle must have 4 values (x,y,w,h)"));
+            }
+            return parse_crop_rect_f32(idx, rect);
         }
         return Ok(PlanCrop::Key(s.to_owned()));
     }
     if let Some(items) = val.as_array() && items.len() == 4 {
         let mut rect = [0.0f64; 4];
         for (i, item) in items.iter().enumerate() {
-            rect[i] = item.as_f64().ok_or_else(|| format!("shot #{idx}: \"crop\" array must contain 4 numbers"))?;
+            rect[i] = item.as_f64().ok_or_else(|| shot_err(idx, "\"crop\" array must contain 4 numbers"))?;
         }
         return parse_crop_rect_f32(idx, rect);
     }
-    Err(format!("shot #{idx}: \"crop\" must be a non-empty key/path string, \"x,y,w,h\", or [x, y, w, h]"))
+    Err(shot_err(idx, "\"crop\" must be a non-empty key/path string, \"x,y,w,h\", or [x, y, w, h]"))
 }
 
 /// Resolves raw plan shots against the CLI flags and runtime baseline defaults.
@@ -380,9 +409,9 @@ pub(super) fn resolve_shots(
         let fps = shot.fps.unwrap_or(base.fps);
         let frames_f = at * fps;
         if !frames_f.is_finite() || frames_f < 0.0 || frames_f > MAX_PLAN_FRAMES {
-            return Err(format!(
-                "shot #{}: at ({at} s) * fps ({fps}) exceeds the {MAX_PLAN_FRAMES} frame limit",
-                shot.index
+            return Err(shot_err_fmt(
+                shot.index,
+                format_args!("at ({at} s) * fps ({fps}) exceeds the {MAX_PLAN_FRAMES} frame limit"),
             ));
         }
         resolved.push(ResolvedShot {

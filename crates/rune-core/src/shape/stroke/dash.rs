@@ -1,26 +1,78 @@
-//! SVG 2 / Canvas 2D polyline dashing for [`StrokeStyle`](super::StrokeStyle).
+//! SVG 2 / Canvas 2D polyline dashing for [`StrokeStyle`](super::StrokeStyle), backed by reused
+//! flat TLS scratch buffers to avoid per-piece `Vec` allocations.
 
 use super::{
     DASH_EPS, GEOM_EPS, LineCap, MAX_STROKE_DASH_ARRAY, MAX_STROKE_DASH_SEGMENTS,
     MAX_STROKE_DASH_VALUE, dist2_sq, lerp2,
 };
 
-/// One contiguous visible subpath produced by [`dash_polyline`].
-pub(super) struct DashPiece {
-    pub(super) points: Vec<[f64; 2]>,
+/// Index range into [`DashScratch::pts`] for one contiguous visible subpath produced by
+/// [`dash_polyline_into`].
+#[derive(Clone, Copy)]
+pub(super) struct DashPieceRange {
+    pub(super) start: u32,
+    pub(super) len: u32,
     pub(super) closed: bool,
-    /// Unit tangent direction used when `points.len() == 1` (zero-length dash dot/square).
+    /// Unit tangent direction used when `len == 1` (zero-length dash dot/square).
     pub(super) dot_dir: [f64; 2],
 }
 
-/// Outcome of dashing a polyline before contour expansion.
-pub(super) enum DashSubpaths {
+/// Outcome of dashing a polyline into [`DashScratch`].
+#[derive(Clone, Copy)]
+pub(super) enum DashOutcome {
     /// Draw the contour undashed (invalid pattern or segment budget fallback).
     Solid,
     /// Dash pattern produces zero visible ink.
     Empty,
-    /// One or more visible dash subpaths.
-    Pieces(Vec<DashPiece>),
+    /// One or more visible dash subpaths populated in [`DashScratch::pieces`].
+    Pieces,
+}
+
+/// Flat TLS scratch buffers reused across dashed stroke expansions and AABB clustering so
+/// steady-state dashing performs zero per-piece `Vec` heap allocations.
+pub(super) struct DashScratch {
+    pub(super) pts: Vec<[f64; 2]>,
+    pub(super) pieces: Vec<DashPieceRange>,
+    pub(super) boxes: Vec<[f64; 4]>,
+    pub(super) parent: Vec<usize>,
+    pub(super) order: Vec<usize>,
+    pub(super) group_members: Vec<usize>,
+    pub(super) group_ranges: Vec<(u32, u32)>,
+    pub(super) group_counts: Vec<u32>,
+}
+
+impl DashScratch {
+    pub(super) const fn new() -> Self {
+        Self {
+            pts: Vec::new(),
+            pieces: Vec::new(),
+            boxes: Vec::new(),
+            parent: Vec::new(),
+            order: Vec::new(),
+            group_members: Vec::new(),
+            group_ranges: Vec::new(),
+            group_counts: Vec::new(),
+        }
+    }
+
+    pub(super) fn trim_retained(&mut self, max_cap: usize) {
+        trim_vec(&mut self.pts, max_cap);
+        trim_vec(&mut self.pieces, max_cap);
+        trim_vec(&mut self.boxes, max_cap);
+        trim_vec(&mut self.parent, max_cap);
+        trim_vec(&mut self.order, max_cap);
+        trim_vec(&mut self.group_members, max_cap);
+        trim_vec(&mut self.group_ranges, max_cap);
+        trim_vec(&mut self.group_counts, max_cap);
+    }
+}
+
+#[inline]
+fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+    v.clear();
+    if v.capacity() > max_cap {
+        *v = Vec::new();
+    }
 }
 
 /// Normalizes a raw dash slice per SVG 2 / Canvas 2D rules (empty slice = solid).
@@ -55,24 +107,28 @@ pub(super) fn normalize_dash_array(raw: &[f32]) -> Vec<f32> {
     vals
 }
 
-/// Applies SVG 2 / Canvas 2D dashing along a local `f64` polyline with strict segment bounds.
-pub(super) fn dash_polyline(
+/// Applies SVG 2 / Canvas 2D dashing along a local `f64` polyline with strict segment bounds,
+/// storing all dash vertices contiguously inside `out`.
+pub(super) fn dash_polyline_into(
     points: &[[f64; 2]],
     closed: bool,
     dash: &[f32],
     offset: f32,
     cap: LineCap,
-) -> DashSubpaths {
+    out: &mut DashScratch,
+) -> DashOutcome {
+    out.pts.clear();
+    out.pieces.clear();
     if dash.len() < 2 || !dash.len().is_multiple_of(2) || !offset.is_finite() {
-        return DashSubpaths::Solid;
+        return DashOutcome::Solid;
     }
     let period: f64 = dash.iter().map(|&v| f64::from(v)).sum();
     if !period.is_finite() || period <= 0.0 {
-        return DashSubpaths::Solid;
+        return DashOutcome::Solid;
     }
     let all_on_zero = dash.iter().step_by(2).all(|&v| v == 0.0);
     if all_on_zero && cap == LineCap::Butt {
-        return DashSubpaths::Empty;
+        return DashOutcome::Empty;
     }
 
     let n = points.len();
@@ -83,11 +139,11 @@ pub(super) fn dash_polyline(
         let b = points[(i + 1) % n];
         let d = (b[0] - a[0]).hypot(b[1] - a[1]);
         if !d.is_finite() {
-            return DashSubpaths::Solid;
+            return DashOutcome::Solid;
         }
         total_len += d;
         if !total_len.is_finite() {
-            return DashSubpaths::Solid;
+            return DashOutcome::Solid;
         }
     }
 
@@ -95,24 +151,23 @@ pub(super) fn dash_polyline(
     if total_len <= DASH_EPS {
         let is_on = dash_idx.is_multiple_of(2);
         return if is_on && cap != LineCap::Butt {
-            DashSubpaths::Solid
+            DashOutcome::Solid
         } else {
-            DashSubpaths::Empty
+            DashOutcome::Empty
         };
     }
 
     let est_segments = (total_len / period) * (dash.len() / 2) as f64;
     if !est_segments.is_finite() || est_segments > MAX_STROKE_DASH_SEGMENTS as f64 {
         return if all_on_zero && cap == LineCap::Butt {
-            DashSubpaths::Empty
+            DashOutcome::Empty
         } else {
-            DashSubpaths::Solid
+            DashOutcome::Solid
         };
     }
 
     let started_on = dash_idx.is_multiple_of(2) && rem > DASH_EPS;
-    let mut pieces: Vec<DashPiece> = Vec::new();
-    let mut cur: Option<Vec<[f64; 2]>> = None;
+    let mut cur_start: Option<u32> = None;
     let mut last_dir = [1.0f64, 0.0f64];
     let mut last_pt = points[0];
 
@@ -133,19 +188,20 @@ pub(super) fn dash_polyline(
             if rem <= DASH_EPS {
                 let mut zero_guard = 0usize;
                 while rem <= DASH_EPS && zero_guard < dash.len() {
-                    if dash_idx.is_multiple_of(2) && cur.is_none() && cap != LineCap::Butt {
-                        if pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
-                            return DashSubpaths::Solid;
+                    if dash_idx.is_multiple_of(2) && cur_start.is_none() && cap != LineCap::Butt {
+                        if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS || out.pts.len() >= (1 << 28) {
+                            return DashOutcome::Solid;
                         }
-                        let pos = lerp2(a, b, walked / edge_len);
-                        pieces.push(DashPiece { points: vec![pos], closed: false, dot_dir: dir });
+                        let start = out.pts.len() as u32;
+                        out.pts.push(lerp2(a, b, walked / edge_len));
+                        out.pieces.push(DashPieceRange { start, len: 1, closed: false, dot_dir: dir });
                     }
                     dash_idx = (dash_idx + 1) % dash.len();
                     rem = f64::from(dash[dash_idx]);
                     zero_guard += 1;
                 }
                 if rem <= DASH_EPS {
-                    return DashSubpaths::Solid;
+                    return DashOutcome::Solid;
                 }
                 continue;
             }
@@ -154,9 +210,18 @@ pub(super) fn dash_polyline(
             let p0 = lerp2(a, b, walked / edge_len);
             let p1 = lerp2(a, b, (walked + step) / edge_len);
             if is_on {
-                let pts = cur.get_or_insert_with(|| vec![p0]);
-                if pts.last().is_none_or(|&prev| dist2_sq(prev, p1) > DASH_EPS * DASH_EPS) {
-                    pts.push(p1);
+                if cur_start.is_none() {
+                    if out.pts.len() >= (1 << 28) {
+                        return DashOutcome::Solid;
+                    }
+                    cur_start = Some(out.pts.len() as u32);
+                    out.pts.push(p0);
+                }
+                if out.pts.last().is_none_or(|&prev| dist2_sq(prev, p1) > DASH_EPS * DASH_EPS) {
+                    if out.pts.len() >= (1 << 28) {
+                        return DashOutcome::Solid;
+                    }
+                    out.pts.push(p1);
                 }
             }
             walked += step;
@@ -168,65 +233,77 @@ pub(super) fn dash_polyline(
                 rem = f64::from(dash[dash_idx]);
                 if finished_on
                     && rem > DASH_EPS
-                    && let Some(pts) = cur.take()
+                    && let Some(start) = cur_start.take()
                 {
-                    if pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
-                        return DashSubpaths::Solid;
+                    if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
+                        return DashOutcome::Solid;
                     }
-                    if pts.len() >= 2 {
-                        pieces.push(DashPiece { points: pts, closed: false, dot_dir: dir });
+                    let len = (out.pts.len() as u32) - start;
+                    if len >= 2 {
+                        out.pieces.push(DashPieceRange { start, len, closed: false, dot_dir: dir });
+                    } else {
+                        out.pts.truncate(start as usize);
                     }
                 }
             }
         }
     }
 
-    let ended_on = cur.as_ref().is_some_and(|pts| pts.len() >= 2);
-    if let Some(pts) = cur.take() {
-        if pts.len() >= 2 {
-            if pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
-                return DashSubpaths::Solid;
+    let ended_on = cur_start.is_some_and(|start| out.pts.len() - (start as usize) >= 2);
+    if let Some(start) = cur_start.take() {
+        let len = (out.pts.len() as u32) - start;
+        if len >= 2 {
+            if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
+                return DashOutcome::Solid;
             }
-            pieces.push(DashPiece { points: pts, closed: false, dot_dir: last_dir });
+            out.pieces.push(DashPieceRange { start, len, closed: false, dot_dir: last_dir });
+        } else {
+            out.pts.truncate(start as usize);
         }
     } else if !closed
         && dash_idx.is_multiple_of(2)
         && rem <= DASH_EPS
         && f64::from(dash[dash_idx]) <= DASH_EPS
         && cap != LineCap::Butt
-        && pieces.len() < MAX_STROKE_DASH_SEGMENTS
+        && out.pieces.len() < MAX_STROKE_DASH_SEGMENTS
+        && out.pts.len() < (1 << 28)
     {
         // Trailing zero-length dash dot landing on the exact end of an open polyline.
-        pieces.push(DashPiece { points: vec![last_pt], closed: false, dot_dir: last_dir });
+        let start = out.pts.len() as u32;
+        out.pts.push(last_pt);
+        out.pieces.push(DashPieceRange { start, len: 1, closed: false, dot_dir: last_dir });
     }
 
     if closed && started_on && ended_on {
-        if pieces.len() == 1 {
-            let p = &mut pieces[0];
-            if p.points.len() >= 3
-                && dist2_sq(p.points[0], p.points[p.points.len() - 1]) <= GEOM_EPS * GEOM_EPS
-            {
-                p.points.pop();
+        if out.pieces.len() == 1 {
+            let p = &mut out.pieces[0];
+            let st = p.start as usize;
+            let en = st + p.len as usize;
+            if p.len >= 3 && dist2_sq(out.pts[st], out.pts[en - 1]) <= GEOM_EPS * GEOM_EPS {
+                p.len -= 1;
                 p.closed = true;
             }
-        } else if pieces.len() >= 2 {
-            let first_has_seg = pieces[0].points.len() >= 2;
-            let last_has_seg = pieces[pieces.len() - 1].points.len() >= 2;
-            if first_has_seg && last_has_seg {
-                let first = pieces.remove(0);
-                if let Some(last) = pieces.last_mut() {
-                    let skip = usize::from(
-                        last.points.last().is_some_and(|&end| {
-                            dist2_sq(end, first.points[0]) <= GEOM_EPS * GEOM_EPS
-                        }),
-                    );
-                    last.points.extend_from_slice(&first.points[skip..]);
-                }
+        } else if out.pieces.len() >= 2 {
+            let first = out.pieces[0];
+            let last_idx = out.pieces.len() - 1;
+            let last = out.pieces[last_idx];
+            if first.len >= 2 && last.len >= 2 {
+                let f_st = first.start as usize;
+                let f_en = f_st + first.len as usize;
+                let l_en = (last.start + last.len) as usize;
+                debug_assert_eq!(l_en, out.pts.len());
+                let skip = usize::from(
+                    dist2_sq(out.pts[l_en - 1], out.pts[f_st]) <= GEOM_EPS * GEOM_EPS,
+                );
+                let added = (f_en - (f_st + skip)) as u32;
+                out.pts.extend_from_within(f_st + skip..f_en);
+                out.pieces[last_idx].len += added;
+                out.pieces.remove(0);
             }
         }
     }
 
-    if pieces.is_empty() { DashSubpaths::Empty } else { DashSubpaths::Pieces(pieces) }
+    if out.pieces.is_empty() { DashOutcome::Empty } else { DashOutcome::Pieces }
 }
 
 /// Resolves `(dash_index, remaining_in_interval)` for `offset` wrapped modulo `period`.

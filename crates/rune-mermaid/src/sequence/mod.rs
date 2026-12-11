@@ -264,13 +264,12 @@ impl Parser {
     fn note(&mut self, rest: &str) -> Option<()> {
         let (place, text) = rest.split_once(':')?;
         let place = place.trim();
-        let lower = place.to_ascii_lowercase();
-        let pos = if lower.starts_with("left of ") {
-            NotePos::Left(self.id(&place["left of ".len()..])?)
-        } else if lower.starts_with("right of ") {
-            NotePos::Right(self.id(&place["right of ".len()..])?)
-        } else if lower.starts_with("over ") {
-            let who = &place["over ".len()..];
+        let pos = if place.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("left of ")) {
+            NotePos::Left(self.id(&place[8..])?)
+        } else if place.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("right of ")) {
+            NotePos::Right(self.id(&place[9..])?)
+        } else if place.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("over ")) {
+            let who = &place[5..];
             match who.split_once(',') {
                 Some((a, b)) => {
                     let (a, b) = (self.id(a)?, self.id(b)?);

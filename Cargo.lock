@@ -3964,9 +3964,10 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.5.1"
-source = "git+https://github.com/anomalyco/psychoscript?rev=7d682a3275adadeb48cf32629fc6f0649ac9a8bc#7d682a3275adadeb48cf32629fc6f0649ac9a8bc"
+version = "0.7.0"
+source = "git+https://github.com/anomalyco/psychoscript?rev=4e1afbf68af95a3fcd8de66a0a7c6d7f5f78c6c8#4e1afbf68af95a3fcd8de66a0a7c6d7f5f78c6c8"
 dependencies = [
+ "hashbrown 0.17.1",
  "icu_locale_core",
  "idna_adapter",
  "libc",
@@ -4596,6 +4597,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "png",
+ "procwatch",
  "rav1d",
  "resvg",
  "rune-core",
@@ -4861,6 +4863,7 @@ dependencies = [
 name = "rune-spell"
 version = "0.0.1"
 dependencies = [
+ "block2 0.6.2",
  "js-sys",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",

@@ -242,7 +242,12 @@ pub(super) fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec
 fn mapped_files(chars: &[char], locale: Option<&str>, whole_family: bool) -> Vec<PathBuf> {
     DW.with(|dw| {
         let Some(dw) = dw else { return Vec::new() };
-        let text: Vec<u16> = chars.iter().collect::<String>().encode_utf16().collect();
+        // Encode straight to UTF-16 without an intermediate `String`.
+        let mut text: Vec<u16> = Vec::with_capacity(chars.len());
+        let mut unit = [0u16; 2];
+        for &c in chars {
+            text.extend_from_slice(c.encode_utf16(&mut unit));
+        }
         let len = text.len() as u32;
         let source: IDWriteTextAnalysisSource = Source { text, len, locale: locale_name(locale) }.into();
         let mut out: Vec<PathBuf> = Vec::new();

@@ -4,6 +4,7 @@
 //! embedded images, external fonts, or `url()` references so the output is safe for rich copy,
 //! HTML/DOCX/PDF export, and lightbox save-as-SVG.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use rune::{Align, Color, LineCap, TextStyle};
@@ -250,38 +251,47 @@ fn push_text_attrs(out: &mut String, color: Color, font: TextStyle, family: &str
     }
 }
 
-fn svg_font_family(family: rune::tok::Family) -> String {
+fn svg_font_family(family: rune::tok::Family) -> Cow<'static, str> {
     match family {
         rune::tok::Family::Sans => {
-            "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif".to_owned()
+            Cow::Borrowed("system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif")
         }
         rune::tok::Family::Mono | rune::tok::Family::SystemMono => {
-            "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace".to_owned()
+            Cow::Borrowed("ui-monospace, SFMono-Regular, Menlo, Consolas, monospace")
         }
         rune::tok::Family::Named(list) => {
-            let mut names = Vec::new();
+            let mut out = String::new();
+            let mut clean = String::new();
             for raw in list.split(',') {
-                let clean: String = raw
-                    .trim()
-                    .trim_matches(['\'', '"'])
-                    .chars()
-                    .filter(|&c| !c.is_control() && !matches!(c, '"' | '\'' | ';' | '(' | ')' | '<' | '>'))
-                    .collect();
-                let clean = clean.trim();
-                if clean.is_empty() || clean.to_ascii_lowercase().contains("url") {
+                clean.clear();
+                clean.extend(
+                    raw.trim()
+                        .trim_matches(['\'', '"'])
+                        .chars()
+                        .filter(|&c| !c.is_control() && !matches!(c, '"' | '\'' | ';' | '(' | ')' | '<' | '>')),
+                );
+                let trimmed = clean.trim();
+                if trimmed.is_empty() || trimmed.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"url")) {
                     continue;
                 }
-                if clean.contains(char::is_whitespace) {
-                    names.push(format!("'{clean}'"));
+                if out.is_empty() {
+                    out.reserve(list.len() + 16);
                 } else {
-                    names.push(clean.to_owned());
+                    out.push_str(", ");
+                }
+                if trimmed.contains(char::is_whitespace) {
+                    out.push('\'');
+                    out.push_str(trimmed);
+                    out.push('\'');
+                } else {
+                    out.push_str(trimmed);
                 }
             }
-            if names.is_empty() {
-                "system-ui, sans-serif".to_owned()
+            if out.is_empty() {
+                Cow::Borrowed("system-ui, sans-serif")
             } else {
-                names.push("sans-serif".to_owned());
-                names.join(", ")
+                out.push_str(", sans-serif");
+                Cow::Owned(out)
             }
         }
     }
@@ -320,15 +330,22 @@ fn fmt_num(out: &mut String, v: f32) {
     if (r - r.round()).abs() < 1e-4 {
         write!(out, "{}", r.round() as i64).expect("writing to a String cannot fail");
     } else {
-        let s = format!("{r:.2}");
-        out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+        push_trimmed(out, format_args!("{r:.2}"));
     }
 }
 
 fn fmt_alpha(out: &mut String, a: f32) {
     let r = (a * 1000.0).round() / 1000.0;
-    let s = format!("{r:.3}");
-    out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+    push_trimmed(out, format_args!("{r:.3}"));
+}
+
+/// Writes a fixed-precision number straight into `out`, then drops its trailing zeros and any
+/// bare decimal point, without a temporary `String`.
+fn push_trimmed(out: &mut String, num: std::fmt::Arguments<'_>) {
+    let start = out.len();
+    out.write_fmt(num).expect("writing to a String cannot fail");
+    let kept = out[start..].trim_end_matches('0').trim_end_matches('.').len();
+    out.truncate(start + kept);
 }
 
 fn push_xml_escaped(out: &mut String, text: &str) {

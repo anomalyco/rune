@@ -5,13 +5,16 @@
 //! cancelled, escaped, or completed remotely in another window).
 
 use crate::app_drag::{
-    ActiveAppDrag, AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn,
-    PayloadDragOutcome, PayloadHover, PayloadHoverFn, PayloadHoverPhase,
+    AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn,
+    PayloadDragOutcome, PayloadHoverFn,
 };
 use crate::machine::Effects;
 
 use super::*;
+
+mod dispatch;
 mod handoff;
+mod pointer;
 
 /// Explicit lifecycle state machine for an in-app payload drag owned by one window.
 #[derive(Clone, Debug, Default)]
@@ -244,213 +247,6 @@ impl Drop for AppDragState {
 }
 
 impl RuntimeCore {
-    /// Arms a pending in-app drag on primary press-down over an `app_drag` source element.
-    pub(super) fn arm_app_drag(&mut self, path: String, origin: (f32, f32), threshold: f32) {
-        let armed_rect = self.live_index(&path).and_then(|i| self.source_drag_rect(i));
-        self.pointer.app_drag.preview.note_armed_rect(armed_rect);
-        let effects = step_app_drag(
-            &mut self.pointer.app_drag.phase,
-            AppDragEvent::Arm { path, origin, threshold },
-        );
-        for effect in effects {
-            if let AppDragEffect::Finish { id, source_path, outcome } = effect {
-                crate::app_drag::clear_global_if_owner(self.pointer.app_drag.window_id, id);
-                self.frame.queue.push(Action::AppDrag(AppDragAction::End {
-                    path: source_path,
-                    outcome,
-                }));
-            }
-        }
-    }
-
-    /// Advances a `Pending` in-app drag on pointer movement. Returns `true` if the drag crossed
-    /// `drag_threshold` and started (claiming the press).
-    pub(super) fn step_pending_app_drag(
-        &mut self,
-        app: &dyn ViewDriver,
-        at: (f32, f32),
-    ) -> bool {
-        if !self.pointer.app_drag.is_pending() {
-            return false;
-        }
-        let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Move { at });
-        let mut started = false;
-        for effect in effects {
-            if let AppDragEffect::RequestStart { path } = effect {
-                started |= self.try_start_app_drag(app, &path, at);
-            }
-        }
-        started
-    }
-
-    pub(super) fn try_start_app_drag(&mut self, app: &dyn ViewDriver, path: &str, at: (f32, f32)) -> bool {
-        let Some(i) = self.live_index(path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else {
-            let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
-            return false;
-        };
-        let Some(spec) = self.tree.nodes[i].handlers.app_drag.as_deref().cloned() else {
-            let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
-            return false;
-        };
-        let Some(payload) = spec.payload.as_ref().and_then(|f| f(app.states_ref())) else {
-            let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
-            return false;
-        };
-        let origin = match self.pointer.app_drag.phase { AppDragPhase::Pending { origin, .. } => origin, _ => at };
-        let (grab_offset, source_size, prepared) = self.init_app_drag_preview(i, origin, &spec);
-        let handoff = self.capture_app_drag_handoff(i, origin, grab_offset);
-        let can_drag_out = handoff.has_drag_out();
-        let (id, source_window) = (crate::app_drag::alloc_drag_id(), self.pointer.app_drag.window_id);
-        crate::app_drag::publish_global(ActiveAppDrag {
-            id, payload: payload.clone(), preview: spec.preview, source_window,
-            source_path: path.to_owned(), grab_offset, source_size, can_drag_out, prepared,
-        });
-        self.pointer.app_drag.handoff = Some(handoff);
-        self.pointer.app_drag.end_handler = spec.on_end;
-        let effects = step_app_drag(
-            &mut self.pointer.app_drag.phase,
-            AppDragEvent::Started { id, payload: payload.clone(), source_window },
-        );
-        self.drop_press();
-        for effect in effects {
-            if let AppDragEffect::NotifyStart { source_path, payload } = effect {
-                self.frame.queue.push(Action::AppDrag(AppDragAction::Start {
-                    path: source_path,
-                    payload,
-                }));
-            }
-        }
-        self.queue_app_drag_hover_move(id, payload, at);
-        self.drag_edge_scroll_moved(at.0, at.1);
-        true
-    }
-
-    /// Routes pointer motion over this window while an in-app drag is globally active (same
-    /// window or cross-window).
-    pub(super) fn app_drag_pointer_move(&mut self, x: f32, y: f32) {
-        self.pointer.app_drag.preview.set_pointer_left(false);
-        let Some(active) = crate::app_drag::peek_global() else { return };
-        self.queue_app_drag_hover_move(active.id, active.payload, (x, y));
-    }
-
-    pub(in crate::runtime) fn queue_app_drag_hover_move(&mut self, id: AppDragId, payload: DragPayload, at: (f32, f32)) {
-        if let Some(Action::AppDrag(AppDragAction::HoverMove {
-            id: prev_id,
-            at: prev_at,
-            ..
-        })) = self.frame.queue.last_mut()
-            && *prev_id == id
-        {
-            *prev_at = at;
-            return;
-        }
-        self.frame.queue.push(Action::AppDrag(AppDragAction::HoverMove { id, payload, at }));
-    }
-
-    /// Pointer left this window: clear any hovered in-app drop target here without cancelling the
-    /// active cross-window drag session.
-    pub(super) fn app_drag_pointer_leave(&mut self) {
-        self.stop_drag_edge_scroll();
-        self.pointer.app_drag.preview.set_pointer_left(true);
-        self.frame.queue.retain(|a| !matches!(a, Action::AppDrag(AppDragAction::HoverMove { .. })));
-        if self.pointer.app_drag.has_hover()
-            && !matches!(self.frame.queue.last_mut(), Some(Action::AppDrag(AppDragAction::HoverLeave)))
-        {
-            self.frame.queue.push(Action::AppDrag(AppDragAction::HoverLeave));
-        }
-    }
-
-    /// Handles primary button release while an in-app drag is pending or globally active.
-    /// Returns `true` if release was consumed by an active drag (preventing ordinary `on_press`).
-    pub(super) fn finish_app_drag_on_up(&mut self, x: f32, y: f32) -> bool {
-        if self.pointer.app_drag.is_pending() {
-            let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Release);
-            return false;
-        }
-        self.stop_drag_edge_scroll();
-        let outside = !self.in_viewport(x, y);
-        let screen = outside.then(|| self.screen_at(x, y)).flatten();
-        if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
-            let id = *id;
-            if crate::app_drag::take_global_if_id(id).is_some() {
-                self.pointer.app_drag.handoff = None;
-                let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Release);
-                for effect in effects {
-                    if let AppDragEffect::ResolveLocalDrop { id, source_path, payload } = effect {
-                        self.frame.queue.push(Action::AppDrag(AppDragAction::Drop {
-                            id,
-                            payload,
-                            at: (x, y),
-                            outside,
-                            screen,
-                            source_window: self.pointer.app_drag.window_id,
-                            source_path,
-                        }));
-                    }
-                }
-            }
-            return true;
-        }
-        if let Some(active) = crate::app_drag::take_global() {
-            self.frame.queue.push(Action::AppDrag(AppDragAction::Drop {
-                id: active.id,
-                payload: active.payload,
-                at: (x, y),
-                outside,
-                screen,
-                source_window: active.source_window,
-                source_path: active.source_path,
-            }));
-            return true;
-        }
-        false
-    }
-
-    /// Cancels an active in-app drag (via Escape, `cancel_pointer`, modal open, or new press).
-    /// Returns `true` if an active drag was cancelled (and consumed Escape).
-    pub(super) fn cancel_app_drag_with(&mut self, escaped: bool) -> bool {
-        if self.pointer.app_drag.is_pending() {
-            if !escaped {
-                let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Cancel);
-            }
-            return false;
-        }
-        if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
-            let id = *id;
-            let cleared = crate::app_drag::clear_global_if_owner(self.pointer.app_drag.window_id, id);
-            if !cleared {
-                self.app_drag_pointer_leave();
-                return false;
-            }
-            self.pointer.app_drag.handoff = None;
-            let event = if escaped { AppDragEvent::Escape } else { AppDragEvent::Cancel };
-            let effects = step_app_drag(&mut self.pointer.app_drag.phase, event);
-            self.app_drag_pointer_leave();
-            for effect in effects {
-                if let AppDragEffect::Finish { id: _, source_path, outcome } = effect {
-                    self.frame.queue.push(Action::AppDrag(AppDragAction::End {
-                        path: source_path,
-                        outcome,
-                    }));
-                }
-            }
-            return true;
-        }
-        if escaped && let Some(active) = crate::app_drag::take_global() {
-            self.app_drag_pointer_leave();
-            crate::app_drag::push_pending_end(
-                active.source_window,
-                active.id,
-                PayloadDragOutcome::Escaped,
-            );
-            return true;
-        }
-        if !escaped && self.pointer.app_drag.has_hover() {
-            self.app_drag_pointer_leave();
-        }
-        false
-    }
-
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.
     /// Zero lock acquisition when this window is neither dragging nor hovering a drop target.
     pub(in crate::runtime) fn sync_remote_app_drag(&mut self) {
@@ -473,10 +269,10 @@ impl RuntimeCore {
                     self.pointer.app_drag.handoff = None;
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.leave_after_release(false);
-                    self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                    self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
                         path: source_path,
                         outcome,
-                    }));
+                    })));
                 }
             }
         }
@@ -598,10 +394,10 @@ impl RuntimeCore {
                 self.app_drag_pointer_leave();
                 for effect in effects {
                     if let AppDragEffect::Finish { source_path, .. } = effect {
-                        self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                        self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
                             path: source_path,
                             outcome,
-                        }));
+                        })));
                     }
                 }
             }
@@ -622,179 +418,6 @@ impl RuntimeCore {
         let x = (sx - px) as f32 / s;
         let y = (sy - py) as f32 / s;
         self.in_viewport(x, y).then_some((x, y))
-    }
-
-    // ── Action dispatch ──────────────────────────────────────────────────────────────────────
-
-    pub(in crate::runtime) fn run_app_drag(
-        &mut self,
-        app: &mut dyn AppDriver,
-        action: AppDragAction,
-        tx: &mut Tx,
-    ) -> bool {
-        match action {
-            AppDragAction::Start { path, payload } => {
-                log_event!(self, "app-drag-start {path}");
-                let Some(f) = self
-                    .node(&path)
-                    .and_then(|n| n.handlers.app_drag.as_ref()?.on_start.clone())
-                else {
-                    return false;
-                };
-                f(app.states(), &payload, tx);
-                true
-            }
-            AppDragAction::HoverMove { id, payload, at } => {
-                if !crate::app_drag::is_global_id(id) {
-                    return self.clear_app_drag_hover(app, tx);
-                }
-                self.update_app_drag_hover(app, id, payload, at, tx)
-            }
-            AppDragAction::HoverLeave => self.clear_app_drag_hover(app, tx),
-            AppDragAction::Drop { id, payload, at, outside, screen, source_window, source_path } => {
-                let mut ran = false;
-                let outcome = if outside {
-                    log_event!(self, "app-drag-release-outside");
-                    PayloadDragOutcome::ReleasedOutside { screen }
-                } else {
-                    let chain = self.drop_hit_chain(Some(at));
-                    let target = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, true);
-                    if let Some(ti) = target
-                        && let Some(drop_fn) = self.tree.nodes[ti]
-                            .handlers
-                            .app_drop
-                            .as_ref()
-                            .and_then(|d| d.on_drop.clone())
-                    {
-                        let point = self.pointer_event(ti, at.0, at.1);
-                        log_event!(self, "app-drag-drop {}", self.tree.nodes[ti].path);
-                        drop_fn(app.states(), &payload, point, tx);
-                        ran = true;
-                        PayloadDragOutcome::Dropped
-                    } else {
-                        PayloadDragOutcome::Cancelled
-                    }
-                };
-                ran |= self.clear_app_drag_hover(app, tx);
-                if source_window == self.pointer.app_drag.window_id {
-                    ran |= self.deliver_app_drag_end(app, &source_path, outcome, tx);
-                } else {
-                    crate::app_drag::push_pending_end(source_window, id, outcome);
-                }
-                ran
-            }
-            AppDragAction::End { path, outcome } => {
-                let mut ran = self.clear_app_drag_hover(app, tx);
-                ran |= self.deliver_app_drag_end(app, &path, outcome, tx);
-                ran
-            }
-        }
-    }
-
-    fn app_drop_target_in_chain(
-        &self,
-        chain: &[usize],
-        states: crate::states::StatesRef<'_>,
-        payload: &DragPayload,
-        for_drop: bool,
-    ) -> Option<usize> {
-        chain.iter().copied().find(|&i| {
-            let Some(spec) = self.tree.nodes[i].handlers.app_drop.as_deref() else {
-                return false;
-            };
-            if for_drop {
-                spec.accepts_for_drop(states, payload)
-            } else {
-                spec.accepts_for_hover(states, payload)
-            }
-        })
-    }
-
-    fn update_app_drag_hover(
-        &mut self,
-        app: &mut dyn AppDriver,
-        id: AppDragId,
-        payload: DragPayload,
-        at: (f32, f32),
-        tx: &mut Tx,
-    ) -> bool {
-        let chain = self.drop_hit_chain(Some(at));
-        let next_idx = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, false);
-        let next_path = next_idx.map(|i| self.tree.nodes[i].path.clone());
-        let same_target = self
-            .pointer
-            .app_drag
-            .hovered
-            .as_ref()
-            .is_some_and(|h| h.id == id && next_path.as_deref() == Some(h.path.as_str()));
-
-        if same_target {
-            let Some(ti) = next_idx else { return false };
-            let on_hover = self.tree.nodes[ti]
-                .handlers
-                .app_drop
-                .as_ref()
-                .and_then(|d| d.on_hover.clone());
-            if let Some(hovered) = &mut self.pointer.app_drag.hovered {
-                hovered.on_hover = on_hover.clone();
-            }
-            let Some(f) = on_hover else { return false };
-            let point = self.pointer_event(ti, at.0, at.1);
-            let ev = PayloadHover::new(id, PayloadHoverPhase::Over, Some(point), payload);
-            f(app.states(), &ev, tx);
-            return true;
-        }
-
-        let mut ran = self.clear_app_drag_hover(app, tx);
-        let Some(ti) = next_idx else { return ran };
-        let path = self.tree.nodes[ti].path.clone();
-        let on_hover = self.tree.nodes[ti]
-            .handlers
-            .app_drop
-            .as_ref()
-            .and_then(|d| d.on_hover.clone());
-        self.pointer.app_drag.hovered = Some(HoveredAppDrop {
-            path: path.to_string(),
-            id,
-            payload: payload.clone(),
-            on_hover: on_hover.clone(),
-        });
-        if let Some(f) = on_hover {
-            let point = self.pointer_event(ti, at.0, at.1);
-            let ev = PayloadHover::new(id, PayloadHoverPhase::Enter, Some(point), payload);
-            f(app.states(), &ev, tx);
-            ran = true;
-        }
-        ran
-    }
-
-    fn clear_app_drag_hover(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
-        let Some(old) = self.pointer.app_drag.hovered.take() else { return false };
-        let live_fn = self
-            .node(&old.path)
-            .and_then(|n| n.handlers.app_drop.as_ref()?.on_hover.clone());
-        let Some(f) = live_fn.or(old.on_hover) else { return false };
-        let ev = PayloadHover::new(old.id, PayloadHoverPhase::Leave, None, old.payload);
-        f(app.states(), &ev, tx);
-        true
-    }
-
-    fn deliver_app_drag_end(
-        &mut self,
-        app: &mut dyn AppDriver,
-        path: &str,
-        outcome: PayloadDragOutcome,
-        tx: &mut Tx,
-    ) -> bool {
-        log_event!(self, "app-drag-end {outcome:?} {path}");
-        self.pointer.app_drag.preview.clear_session();
-        let fallback = self.pointer.app_drag.end_handler.take();
-        let live = self
-            .node(path)
-            .and_then(|n| n.handlers.app_drag.as_ref()?.on_end.clone());
-        let Some(f) = live.or(fallback) else { return false };
-        f(app.states(), outcome, tx);
-        true
     }
 }
 

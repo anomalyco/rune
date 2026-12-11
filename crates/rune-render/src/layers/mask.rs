@@ -311,7 +311,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
 
 /// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for linear-mask layer composites.
 pub fn source() -> String {
-    format!("{}\n{WGSL}", super::super::uber_wgsl::CLIP)
+    [super::super::uber_wgsl::CLIP, "\n", WGSL].concat()
 }
 
 fn make_uniform_slab(
@@ -347,12 +347,13 @@ fn make_uniform_slab(
 pub struct MaskPipelines {
     layout: wgpu::PipelineLayout,
     mask_layout: wgpu::BindGroupLayout,
-    shader: wgpu::ShaderModule,
+    shader: Option<wgpu::ShaderModule>,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
     uniforms: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    upload_meta: super::descriptor::SlotMeta,
 }
 
 impl MaskPipelines {
@@ -380,28 +381,60 @@ impl MaskPipelines {
             bind_group_layouts: &[Some(bind_layout), Some(&mask_layout)],
             immediate_size: 0,
         });
-        let wgsl = source();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("linear mask layer composite"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        });
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
         let stride = (size_of::<MaskUniforms>() as u32).next_multiple_of(align);
         let capacity = 8;
         let (uniforms, bind_group) = make_uniform_slab(device, &mask_layout, stride, capacity);
-        Self { layout, mask_layout, shader, entries: Vec::new(), stride, capacity, uniforms, bind_group }
+        Self {
+            layout,
+            mask_layout,
+            shader: None,
+            entries: Vec::new(),
+            stride,
+            capacity,
+            uniforms,
+            bind_group,
+            upload_meta: super::descriptor::SlotMeta::new(),
+        }
+    }
+
+    #[inline]
+    pub fn forget_descriptors(&mut self) {
+        self.upload_meta.invalidate();
+    }
+
+    #[inline]
+    pub fn is_confirmed_for(&self, ctx: super::descriptor::DescriptorCtx) -> bool {
+        self.upload_meta.is_confirmed_for(ctx)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drop_shader_module(&mut self) {
+        self.shader = None;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_shader_module(&self) -> bool {
+        self.shader.is_some()
     }
 
     pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: BlendMode) {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
+        let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
+            let wgsl = source();
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("linear mask layer composite"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            })
+        });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("linear mask layer composite"),
             layout: Some(&self.layout),
             vertex: wgpu::VertexState {
-                module: &self.shader,
+                module: shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[Some(super::super::metallib::uber_vertex_layout())],
@@ -410,7 +443,7 @@ impl MaskPipelines {
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
+                module: shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -427,18 +460,28 @@ impl MaskPipelines {
     }
 
     pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        let mut modes: Vec<BlendMode> = vec![BlendMode::Normal];
+        // At most `BlendMode::COUNT` distinct modes: dedup on the stack in first-seen order.
+        let mut modes = [BlendMode::Normal; BlendMode::COUNT];
+        let mut len = 1;
         for &(_, m, _) in &self.entries {
-            if !modes.contains(&m) {
-                modes.push(m);
+            if !modes[..len].contains(&m) {
+                modes[len] = m;
+                len += 1;
             }
         }
-        for mode in modes {
+        for &mode in &modes[..len] {
             self.ensure(device, format, mode);
         }
     }
 
-    fn upload(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging, masks: &[LayerMaskDraw]) {
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &rune_staging::Staging,
+        masks: &[LayerMaskDraw],
+        ctx: super::descriptor::DescriptorCtx,
+        commit: &mut super::descriptor::DescriptorCommit,
+    ) {
         if masks.is_empty() {
             return;
         }
@@ -448,11 +491,19 @@ impl MaskPipelines {
             self.uniforms = uniforms;
             self.bind_group = bind_group;
             self.capacity = new_cap;
+            self.upload_meta.on_new_buffer();
+            self.upload_meta.reset();
         }
         for (idx, draw) in masks.iter().enumerate() {
             let u = draw.to_uniforms();
             let offset = u64::from(self.stride) * (idx as u64);
             staging.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(&u));
+        }
+        if !ctx.device_lost {
+            self.upload_meta.stage_new_value(ctx);
+            self.upload_meta.record_flushed_write(ctx, commit);
+        } else {
+            self.upload_meta.invalidate();
         }
     }
 
@@ -471,29 +522,35 @@ impl Renderer {
     /// Ensures the lazy linear-mask composite pipeline exists for every active target format when
     /// the current frame contains at least one visible masked layer.
     pub fn ensure_mask_layer_pipelines(&mut self, device: &wgpu::Device, plus_lighter: bool) {
-        let mut modes: Vec<BlendMode> = Vec::new();
+        // Runs every frame with an isolated layer: dedup the (at most `BlendMode::COUNT`) modes
+        // on the stack in first-seen order instead of allocating a `Vec`.
+        let mut modes = [BlendMode::Normal; BlendMode::COUNT];
+        let mut len = 0;
         let mut has_mask = false;
         for l in &self.layers.plan {
             if l.planned != Planned::Hidden && l.mask.is_some() {
                 has_mask = true;
-                if !modes.contains(&l.blend_mode) {
-                    modes.push(l.blend_mode);
+                if !modes[..len].contains(&l.blend_mode) {
+                    modes[len] = l.blend_mode;
+                    len += 1;
                 }
             }
         }
         if !has_mask {
             return;
         }
-        if !modes.contains(&BlendMode::Normal) {
-            modes.push(BlendMode::Normal);
+        if !modes[..len].contains(&BlendMode::Normal) {
+            modes[len] = BlendMode::Normal;
+            len += 1;
         }
-        if plus_lighter && !modes.contains(&BlendMode::PlusLighter) {
-            modes.push(BlendMode::PlusLighter);
+        if plus_lighter && !modes[..len].contains(&BlendMode::PlusLighter) {
+            modes[len] = BlendMode::PlusLighter;
+            len += 1;
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
         let cache = self.layers.mask.get_or_insert_with(|| MaskPipelines::new(device, &self.bind_layout));
-        for &mode in &modes {
+        for &mode in &modes[..len] {
             cache.ensure(device, main_fmt, mode);
             cache.ensure(device, layer_fmt, mode);
             for fmt in self.layers.explicit_formats.iter().copied().chain(self.extra.iter().map(|&(f, _)| f)) {
@@ -504,10 +561,12 @@ impl Renderer {
 
     /// Uploads uniform blocks for this frame's pending linear-mask draws when the cache is active.
     pub fn upload_layer_masks(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
-        if let Some(cache) = self.layers.mask.as_mut()
-            && self.layers.plan.iter().any(|l| l.mask.is_some())
-        {
-            cache.upload(device, staging, &self.layers.pending_masks);
+        if self.layers.mask.is_some() && self.layers.plan.iter().any(|l| l.mask.is_some()) {
+            let ctx = self.descriptor_ctx(staging);
+            let layers = &mut self.layers;
+            if let Some(cache) = layers.mask.as_mut() {
+                cache.upload(device, staging, &layers.pending_masks, ctx, &mut layers.descriptor_commit);
+            }
         }
     }
 

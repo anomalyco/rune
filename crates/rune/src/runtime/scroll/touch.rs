@@ -265,7 +265,7 @@ impl RuntimeCore {
 
     #[inline]
     fn is_touch_viewport_hidden(&self, id: NodeId) -> bool {
-        self.tree.node_index.get(&id).is_some_and(|&i| self.tree.nodes[i].hidden)
+        self.tree.node_index.get(&id).is_some_and(|&i| self.tree.nodes[i].hidden())
     }
 
     /// Own the touched viewport's panned axis through momentum and its edge return. Other
@@ -292,6 +292,7 @@ impl RuntimeCore {
             match effect {
                 TouchEffect::Halt(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.halt(); }
+                    self.cancel_glide_reveal_for(id);
                 }
                 TouchEffect::StopAcross(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. }) { st.x.motion = XMotion::Rest; }
@@ -325,7 +326,8 @@ impl RuntimeCore {
                         st.note_source(crate::ScrollSource::Direct);
                         if track_hand { st.hand_moved(now); }
                     }
-                    self.pointer.scroll_cancels_press(&self.tree, id);
+                    if !horizontal { self.cancel_glide_reveal_for(id); }
+                    self.scroll_cancels_press(id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
                     if self.is_touch_viewport_hidden(id) { continue; }

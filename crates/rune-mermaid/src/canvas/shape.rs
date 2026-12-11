@@ -228,7 +228,8 @@ pub(crate) fn boundary(shape: NodeShape, c: [f32; 2], size: [f32; 2], toward: [f
     };
     let t = match shape {
         S::Circle | S::DoubleCircle | S::SmallCircle | S::FilledCircle | S::FramedCircle | S::CrossedCircle => {
-            1.0 / ((dx / a).powi(2) + (dy / b).powi(2)).sqrt()
+            let (ux, uy) = (dx / a, dy / b);
+            1.0 / (ux * ux + uy * uy).sqrt()
         }
         S::Diamond => 1.0 / (dx.abs() / a + dy.abs() / b),
         S::Rect
@@ -364,14 +365,16 @@ pub(crate) fn outline(shape: NodeShape, c: [f32; 2], s: [f32; 2]) -> Vec<[f32; 2
             .map(|i| {
                 let a = (i as f32 * 360.0 / 28.0).to_radians();
                 let r = if i % 2 == 0 { 1.0 } else { 0.8 };
-                [c[0] + s[0] / 2.0 * r * a.cos(), cy + s[1] / 2.0 * r * a.sin()]
+                let (sin, cos) = a.sin_cos();
+                [c[0] + s[0] / 2.0 * r * cos, cy + s[1] / 2.0 * r * sin]
             })
             .collect(),
         S::Cloud => (0..120)
             .map(|i| {
                 let a = (i as f32 * 3.0).to_radians();
                 let r = 0.84 + 0.16 * (5.0 * a).sin().abs().sqrt();
-                [c[0] + s[0] / 2.0 * r * a.cos(), cy + s[1] / 2.0 * r * a.sin()]
+                let (sin, cos) = a.sin_cos();
+                [c[0] + s[0] / 2.0 * r * cos, cy + s[1] / 2.0 * r * sin]
             })
             .collect(),
         S::Card => vec![[x0 + 12.0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0 + 12.0]],

@@ -374,9 +374,14 @@ pub struct Toast {
 
 impl Toast {
     /// Creates a headless toast keyed `key` with default polite `role="status"`.
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             content: None,
             role: DEFAULT_ROLE,
             live: None,

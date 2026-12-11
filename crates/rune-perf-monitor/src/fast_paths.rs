@@ -117,16 +117,20 @@ pub struct FastPathsReport {
     pub upload: Option<UploadFastPathsReport>,
 }
 
+/// Baseline and latest cumulative snapshots of one unbroken counter interval.
 #[derive(Clone, Copy, Debug)]
-struct RemountInterval {
-    baseline: RemountFastPathSnapshot,
-    latest: RemountFastPathSnapshot,
+struct Interval<T> {
+    baseline: T,
+    latest: T,
     samples: u64,
 }
 
-impl RemountInterval {
+type RemountInterval = Interval<RemountFastPathSnapshot>;
+type UploadInterval = Interval<UploadFastPathSnapshot>;
+
+impl<T: Copy> Interval<T> {
     #[inline]
-    const fn baseline(snap: RemountFastPathSnapshot) -> Self {
+    const fn baseline(snap: T) -> Self {
         Self {
             baseline: snap,
             latest: snap,
@@ -134,6 +138,29 @@ impl RemountInterval {
         }
     }
 
+    /// Extends `slot` with `snap` while `continues(snap, latest)` holds; otherwise restarts it
+    /// at `snap` (or clears it when `snap` is `None`), counting a dropped interval in `resets`.
+    fn track(
+        slot: &mut Option<Self>,
+        snap: Option<T>,
+        resets: &mut u64,
+        continues: impl FnOnce(&T, &T) -> bool,
+    ) {
+        if let (Some(cur), Some(snap)) = (slot.as_mut(), snap)
+            && continues(&snap, &cur.latest)
+        {
+            cur.latest = snap;
+            cur.samples = cur.samples.saturating_add(1);
+            return;
+        }
+        if slot.is_some() {
+            *resets = resets.saturating_add(1);
+        }
+        *slot = snap.map(Self::baseline);
+    }
+}
+
+impl RemountInterval {
     fn project(&self, interval_resets: u64) -> RemountFastPathsReport {
         let (bounded, blockers) = self
             .latest
@@ -148,23 +175,7 @@ impl RemountInterval {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct UploadInterval {
-    baseline: UploadFastPathSnapshot,
-    latest: UploadFastPathSnapshot,
-    samples: u64,
-}
-
 impl UploadInterval {
-    #[inline]
-    const fn baseline(snap: UploadFastPathSnapshot) -> Self {
-        Self {
-            baseline: snap,
-            latest: snap,
-            samples: 1,
-        }
-    }
-
     fn project(&self, interval_resets: u64) -> UploadFastPathsReport {
         let d = self
             .latest
@@ -192,33 +203,25 @@ impl UploadInterval {
     }
 }
 
+/// Live intervals plus the restart counts that survive each interval reset.
+#[derive(Clone, Debug, Default)]
+struct LiveState {
+    gate_epoch: Option<u64>,
+    remount: Option<RemountInterval>,
+    upload: Option<UploadInterval>,
+    remount_resets: u64,
+    upload_resets: u64,
+}
+
 #[derive(Clone, Debug)]
 enum ObserverState {
-    Live {
-        gate_epoch: Option<u64>,
-        remount: Option<RemountInterval>,
-        upload: Option<UploadInterval>,
-        remount_resets: u64,
-        upload_resets: u64,
-    },
+    Live(LiveState),
     Frozen(Option<FastPathsReport>),
 }
 
 impl Default for ObserverState {
     fn default() -> Self {
-        Self::empty_live()
-    }
-}
-
-impl ObserverState {
-    const fn empty_live() -> Self {
-        Self::Live {
-            gate_epoch: None,
-            remount: None,
-            upload: None,
-            remount_resets: 0,
-            upload_resets: 0,
-        }
+        Self::Live(LiveState::default())
     }
 }
 
@@ -256,100 +259,46 @@ impl FastPathObserver {
 
     pub(crate) fn live_report(&self) -> Option<FastPathsReport> {
         match &self.state {
-            ObserverState::Live {
-                remount: Some(rem),
-                upload,
-                remount_resets,
-                upload_resets,
-                ..
-            } => Some(FastPathsReport {
-                remount: rem.project(*remount_resets),
-                upload: upload.as_ref().map(|u| u.project(*upload_resets)),
+            ObserverState::Live(live) => live.remount.as_ref().map(|rem| FastPathsReport {
+                remount: rem.project(live.remount_resets),
+                upload: live.upload.as_ref().map(|u| u.project(live.upload_resets)),
             }),
-            ObserverState::Live { remount: None, .. } | ObserverState::Frozen(_) => None,
+            ObserverState::Frozen(_) => None,
         }
     }
 
     pub(crate) fn frozen_report(&self) -> Option<FastPathsReport> {
         match &self.state {
             ObserverState::Frozen(report) => *report,
-            ObserverState::Live { .. } => None,
+            ObserverState::Live(_) => None,
         }
     }
 
     fn step(&mut self, event: ObserverEvent<'_>) {
         match event {
-            ObserverEvent::ResetLive => {
-                self.state = ObserverState::empty_live();
-            }
+            ObserverEvent::ResetLive => self.state = ObserverState::default(),
             ObserverEvent::Freeze => {
-                if matches!(self.state, ObserverState::Live { .. }) {
-                    let pinned = self.live_report();
-                    self.state = ObserverState::Frozen(pinned);
+                if matches!(self.state, ObserverState::Live(_)) {
+                    self.state = ObserverState::Frozen(self.live_report());
                 }
             }
             ObserverEvent::Observe(sample) => {
-                let ObserverState::Live {
-                    gate_epoch,
-                    remount,
-                    upload,
-                    remount_resets,
-                    upload_resets,
-                } = &mut self.state
-                else {
+                let ObserverState::Live(live) = &mut self.state else {
                     return;
                 };
-
-                let gate_gap = gate_epoch.is_some_and(|prev| prev != sample.gate_epoch());
-                let window_switch = remount
-                    .as_ref()
-                    .is_some_and(|r| r.latest.producer_id() != sample.remount().producer_id());
-
-                if gate_gap || window_switch {
-                    if remount.is_some() {
-                        *remount_resets = remount_resets.saturating_add(1);
-                    }
-                    if upload.is_some() {
-                        *upload_resets = upload_resets.saturating_add(1);
-                    }
-                    *remount = Some(RemountInterval::baseline(*sample.remount()));
-                    *upload = sample.upload().copied().map(UploadInterval::baseline);
-                    *gate_epoch = Some(sample.gate_epoch());
-                    return;
-                }
-
-                match remount {
-                    None => *remount = Some(RemountInterval::baseline(*sample.remount())),
-                    Some(cur) if sample.remount().is_monotonic_from(&cur.latest) => {
-                        cur.latest = *sample.remount();
-                        cur.samples = cur.samples.saturating_add(1);
-                    }
-                    Some(_) => {
-                        *remount_resets = remount_resets.saturating_add(1);
-                        *remount = Some(RemountInterval::baseline(*sample.remount()));
-                    }
-                }
-
-                match sample.upload().copied() {
-                    None => {
-                        if upload.take().is_some() {
-                            *upload_resets = upload_resets.saturating_add(1);
-                        }
-                    }
-                    Some(u) => match upload {
-                        None => *upload = Some(UploadInterval::baseline(u)),
-                        Some(cur) if u.is_monotonic_from(&cur.latest) => {
-                            cur.latest = u;
-                            cur.samples = cur.samples.saturating_add(1);
-                        }
-                        Some(_) => {
-                            *upload_resets = upload_resets.saturating_add(1);
-                            *upload = Some(UploadInterval::baseline(u));
-                        }
-                    },
-                }
-
-                *gate_epoch = Some(sample.gate_epoch());
+                let epoch = sample.gate_epoch();
+                let gate_gap = live.gate_epoch.replace(epoch).is_some_and(|p| p != epoch);
+                let producer = sample.remount().producer_id();
+                let prev_producer = live.remount.as_ref().map(|r| r.latest.producer_id());
+                // A gate gap or window switch restarts both intervals from this sample.
+                let restart = gate_gap || prev_producer.is_some_and(|p| p != producer);
+                let (rem, up) = (Some(*sample.remount()), sample.upload().copied());
+                Interval::track(&mut live.remount, rem, &mut live.remount_resets, |s, l| {
+                    !restart && s.is_monotonic_from(l)
+                });
+                Interval::track(&mut live.upload, up, &mut live.upload_resets, |s, l| {
+                    !restart && s.is_monotonic_from(l)
+                });
             }
         }
     }

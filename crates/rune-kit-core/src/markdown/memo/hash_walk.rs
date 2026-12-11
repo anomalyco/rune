@@ -57,13 +57,13 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
                     (4u8, inner.len()).hash(h);
                     for b in inner.iter().rev() { stack.push(Step::Map(b)); }
                 }
-                BlockMap::Table { head, rows } => {
+                BlockMap::Table(t) => {
                     5u8.hash(h);
-                    hash_span_maps(head, h);
-                    rows.len().hash(h);
-                    for row in rows { hash_span_maps(row, h); }
+                    hash_span_maps(&t.head, h);
+                    t.rows.len().hash(h);
+                    for row in &t.rows { hash_span_maps(row, h); }
                 }
-                BlockMap::DeepTail { lines, map } => { (6u8, *lines).hash(h); hash_span_map(map, h); }
+                BlockMap::DeepTail { lines, map } => { (6u8, *lines as usize).hash(h); hash_span_map(map, h); }
                 BlockMap::Diff { open, map } => { (7u8, *open).hash(h); hash_span_map(map, h); }
                 BlockMap::None => 0u8.hash(h),
             },
@@ -137,7 +137,7 @@ impl Renderer<'_> {
             && self.link_keys.link_favicon.is_none()
             && self.s.link_icon.is_some()
             && let Some(host) = link_icon::link_host(url)
-            && host != "github.com"
+            && !host.eq_ignore_ascii_case("github.com")
             && let Some((fav, _)) = &self.link_favicon
         {
             match fav(url) {
@@ -194,7 +194,7 @@ impl Renderer<'_> {
             match step {
                 Step::Len(n) => n.hash(h),
                 Step::Block(b, map) => match (b, map) {
-                    (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines, &inl.text).hash(h),
+                    (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines as usize, &inl.text).hash(h),
                     (Block::Para(inl), _) => { 1u8.hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
                     (Block::Heading(level, inl), _) => { (2u8, *level).hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
                     (Block::Code(code), _) => {
@@ -249,8 +249,8 @@ impl Renderer<'_> {
     ) -> Option<(u64, u64)> {
         self.settled_common_digest(
             |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
-            |h| match pre.filter(|p| self.can_use_pre(p.flags, &p.links)) {
-                Some(p) => self.hash_pre_content(p.digest, p.flags, &p.links, h),
+            |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
+                Some(p) => self.hash_pre_content(p.digest, p.flags, p.links(), h),
                 None => self.hash_block_direct(b, Some(map), h),
             },
             |h| if !self.highlights.is_empty() { hash_block_map(map, h); },
@@ -265,8 +265,8 @@ impl Renderer<'_> {
     ) -> Option<(u64, u64)> {
         self.settled_common_digest(
             |h| (2u8, self.base_hash()).hash(h),
-            |h| match pre.filter(|p| self.can_use_pre(p.flags, &p.links)) {
-                Some(p) => self.hash_pre_content(p.digest, p.flags, &p.links, h),
+            |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
+                Some(p) => self.hash_pre_content(p.digest, p.flags, p.links(), h),
                 None => {
                     item.len().hash(h);
                     item.iter().enumerate().all(|(j, b)| self.hash_block_direct(b, imap.get(j), h))
@@ -389,7 +389,7 @@ impl Renderer<'_> {
 
     pub(in crate::markdown) fn table_row_width_key(
         &self, cells: &[Inline], pre: Option<&PreRow>, (n, is_head, cell_color): (usize, bool, Color),
-        fkey: &(u32, u32, u32, u32, String), inline_code_key: (u32, u32, u32, u32, bool, Family), epoch: u64,
+        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), epoch: u64,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (

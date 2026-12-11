@@ -38,7 +38,9 @@ pub(crate) fn capture_frames<R>(f: impl FnOnce() -> R) -> (R, Vec<serde_json::Va
     struct Guard(Option<Vec<serde_json::Value>>);
     impl Drop for Guard {
         fn drop(&mut self) {
-            CAPTURED.with_borrow_mut(|slot| { *slot = self.0.take(); });
+            CAPTURED.with_borrow_mut(|slot| {
+                *slot = self.0.take();
+            });
         }
     }
     let prev = CAPTURED.with_borrow_mut(|slot| slot.replace(Vec::new()));
@@ -62,7 +64,9 @@ pub(crate) fn on() -> bool {
     OUT.with_borrow_mut(|out| {
         out.get_or_insert_with(|| {
             let path = std::env::var_os("RUNE_FRAME_LOG")?;
-            std::fs::File::create(&path).ok().map(std::io::BufWriter::new)
+            std::fs::File::create(&path)
+                .ok()
+                .map(std::io::BufWriter::new)
         })
         .is_some()
     })
@@ -82,7 +86,11 @@ pub(crate) fn wake(start: u64) {
 
 /// A frame asked for at t.
 pub(crate) fn asked(at: &'static std::panic::Location<'static>) {
-    ASKED.with_borrow_mut(|a| if !a.contains(&at) { a.push(at) });
+    ASKED.with_borrow_mut(|a| {
+        if !a.contains(&at) {
+            a.push(at)
+        }
+    });
 }
 
 /// A frame that got no drawable: `kind` 0 occluded, 1 timeout, 2 outdated, 3 unconfigured.
@@ -140,20 +148,33 @@ pub(crate) fn waker(at: &'static std::panic::Location<'static>, wait: std::time:
 }
 
 /// Now on the monotonic clock, in ns.
-pub(crate) fn now() -> u64 { now_ns() }
+pub(crate) fn now() -> u64 {
+    now_ns()
+}
 
 /// The clocks at a stage boundary: monotonic in ns and this thread's raw CPU mark, converted
 /// when the frame is logged so stamps taken before Windows knows the cycles' rate still measure
 /// from that boundary once it does.
 #[derive(Clone, Copy)]
-pub(crate) struct Stamp { pub(crate) wall: u64, pub(crate) cpu: Option<ThreadCpuMark> }
+pub(crate) struct Stamp {
+    pub(crate) wall: u64,
+    pub(crate) cpu: Option<ThreadCpuMark>,
+}
 
 impl Stamp {
-    pub(crate) fn now() -> Self { Stamp { wall: now_ns(), cpu: thread_cpu_mark() } }
+    pub(crate) fn now() -> Self {
+        Stamp {
+            wall: now_ns(),
+            cpu: thread_cpu_mark(),
+        }
+    }
 }
 
 fn cpu_delta(a: Stamp, b: Stamp) -> Option<u64> {
-    a.cpu.zip(b.cpu).and_then(|(a, b)| a.delta_ns(b)).map(|ns| ns as u64)
+    a.cpu
+        .zip(b.cpu)
+        .and_then(|(a, b)| a.delta_ns(b))
+        .map(|ns| ns as u64)
 }
 
 /// One drawn frame's stage boundaries and counts.
@@ -200,13 +221,35 @@ pub(crate) struct Frame {
 pub(crate) fn frame(f: Frame) {
     let (inputs, input_ns) = INPUT.replace((0, 0));
     let (wakes, wake_ns) = WAKE.replace((0, 0));
-    let wakers: Vec<String> = WAKERS.with_borrow_mut(std::mem::take).iter().map(|(l, d)| format!("{}:{} {}ms", l.file(), l.line(), d.as_millis())).collect();
-    let asked: Vec<String> = ASKED.with_borrow_mut(std::mem::take).iter().map(|l| format!("{}:{}", l.file(), l.line())).collect();
+    let wakers: Vec<String> = WAKERS
+        .with_borrow_mut(std::mem::take)
+        .iter()
+        .map(|(l, d)| format!("{}:{} {}ms", l.file(), l.line(), d.as_millis()))
+        .collect();
+    let asked: Vec<String> = ASKED
+        .with_borrow_mut(std::mem::take)
+        .iter()
+        .map(|l| format!("{}:{}", l.file(), l.line()))
+        .collect();
     let d = |a: Stamp, b: Stamp| b.wall.saturating_sub(a.wall);
     let ns = |ms: f64| (ms * 1e6) as u64;
     let p = &f.phases;
-    let next: Vec<&str> = ["motion", "frame_move", "commit", "relayout_or_queue", "input", "live", "window_frame", "timer"]
-        .into_iter().enumerate().filter(|(i, _)| f.next & (1 << i) != 0).map(|(_, n)| n).collect();
+    const NEXT_NAMES: [&str; 8] = [
+        "motion",
+        "frame_move",
+        "commit",
+        "relayout_or_queue",
+        "input",
+        "live",
+        "window_frame",
+        "timer",
+    ];
+    let mut next: Vec<&str> = Vec::with_capacity((f.next & 0xFF).count_ones() as usize);
+    for (i, name) in NEXT_NAMES.into_iter().enumerate() {
+        if f.next & (1 << i) != 0 {
+            next.push(name);
+        }
+    }
     let line = serde_json::json!({
         "t": f.entry.wall, "inputs": inputs, "input": input_ns, "wakes": wakes, "wake": wake_ns, "asked": asked, "wakers": wakers,
         "prebuild": d(f.entry, f.start), "acquire": d(f.start, f.acquired), "build": d(f.acquired, f.built),
@@ -244,7 +287,10 @@ pub(crate) fn frame(f: Frame) {
             "next_drawable_nil": pressure[1],
         });
     }
-    line["loop_check"] = serde_json::json!(f.loop_check.map(|(n, d)| [n as f64, if d.is_finite() { f64::from(d) } else { -1.0 }]));
+    line["loop_check"] = serde_json::json!(
+        f.loop_check
+            .map(|(n, d)| [n as f64, if d.is_finite() { f64::from(d) } else { -1.0 }])
+    );
     #[cfg(test)]
     CAPTURED.with_borrow_mut(|slot| {
         if let Some(lines) = slot.as_mut() {

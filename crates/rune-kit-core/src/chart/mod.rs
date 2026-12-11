@@ -47,15 +47,7 @@ pub(crate) fn hover<S: 'static>(f: impl Fn(&mut S, Option<usize>) + 'static) -> 
 pub(crate) fn nice(raw: f32) -> f32 {
     let p = 10f32.powf(raw.max(1e-9).log10().floor());
     let m = raw / p;
-    p * if m <= 1.0 {
-        1.0
-    } else if m <= 2.0 {
-        2.0
-    } else if m <= 5.0 {
-        5.0
-    } else {
-        10.0
-    }
+    p * [1.0, 2.0, 5.0].into_iter().find(|&s| m <= s).unwrap_or(10.0)
 }
 
 /// A value axis: its ends, rounded out to whole steps and taking in zero, and the ticks between.
@@ -114,8 +106,7 @@ pub(crate) fn plain(v: f32) -> String {
     let trimmed_len = s.trim_end_matches('0').trim_end_matches('.').len();
     s.truncate(trimmed_len);
     if s == "-0" {
-        s.clear();
-        s.push('0');
+        s.remove(0);
     }
     s
 }
@@ -146,12 +137,11 @@ const PLOT_WIDTH_EPS: f32 = 0.5;
 const MAX_STRIDE_PROBES: usize = 64;
 
 #[derive(Default)]
-pub(crate) struct PlotWidths(HashMap<String, f32>);
+pub(crate) struct PlotWidths(HashMap<Box<str>, f32>);
 
 impl PlotWidths {
     fn rest(&mut self, _commit_gen: u64) {
-        self.0.clear();
-        self.0.shrink_to_fit();
+        self.0 = HashMap::new();
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<f32> {
@@ -163,16 +153,14 @@ impl PlotWidths {
             return false;
         }
         if let Some(prev) = self.0.get_mut(key) {
-            if (*prev - width).abs() <= PLOT_WIDTH_EPS {
-                return false;
-            }
-            *prev = width;
-            return true;
+            let moved = (*prev - width).abs() > PLOT_WIDTH_EPS;
+            *prev = if moved { width } else { *prev };
+            return moved;
         }
         if self.0.len() >= MAX_PLOT_WIDTHS {
             self.0.clear();
         }
-        self.0.insert(key.to_owned(), width);
+        self.0.insert(key.into(), width);
         true
     }
 }
@@ -205,8 +193,7 @@ pub(crate) struct PlacedLabel {
 /// Logical alignment and `[start, end]` span of band `i`'s label measured from the plot's
 /// inline start edge (`0.0..=plot_width`).
 pub(crate) fn x_label_span(i: usize, bands: usize, label_width: f32, plot_width: f32) -> (LabelAlign, [f32; 2]) {
-    let n = bands.max(1) as f32;
-    let band_w = plot_width / n;
+    let band_w = plot_width / bands.max(1) as f32;
     let w = if label_width.is_finite() { label_width.max(0.0) } else { 0.0 };
     if bands > 1 && i == 0 && w > band_w {
         (LabelAlign::Start, [0.0, w])
@@ -218,34 +205,15 @@ pub(crate) fn x_label_span(i: usize, bands: usize, label_width: f32, plot_width:
     }
 }
 
-fn try_x_label_stride(
-    bands: usize,
-    widths: &[Option<f32>],
-    plot_width: f32,
-    stride: usize,
-    gap: f32,
-    cap: usize,
-) -> Option<Vec<PlacedLabel>> {
-    let mut placed = Vec::with_capacity(cap.min(widths.len().div_ceil(stride.max(1))));
-    let mut prev_end: Option<f32> = None;
-    for i in (0..widths.len()).step_by(stride.max(1)) {
-        let Some(w) = widths[i] else { continue };
-        let (align, span) = x_label_span(i, bands, w, plot_width);
-        if let Some(end) = prev_end {
-            if span[0] < end + gap - 1e-3 {
-                return None;
-            }
-            if i + 1 < bands && span[1] > plot_width + 0.5 {
-                return None;
-            }
-        }
-        placed.push(PlacedLabel { index: i, align });
-        if placed.len() > cap {
-            return None;
-        }
-        prev_end = Some(span[1]);
-    }
-    Some(placed)
+/// The finite label widths, floored at zero.
+fn finite_widths(widths: &[Option<f32>]) -> impl Iterator<Item = f32> + '_ {
+    widths.iter().flatten().copied().filter(|w| w.is_finite()).map(|w| w.max(0.0))
+}
+
+/// The fewest bands that span `w` plus `gap`, at least one and at most `bands`.
+fn stride_over(w: f32, gap: f32, band_w: f32, bands: usize) -> usize {
+    let raw = ((w + gap - 1e-3).max(0.0) / band_w).ceil();
+    if raw >= bands as f32 { bands } else { (raw as usize).max(1) }
 }
 
 /// Picks non-overlapping x-axis labels in ascending band order for `plot_width`.
@@ -270,20 +238,17 @@ pub(crate) fn plan_x_labels(
         return Vec::new();
     };
     let last = widths.iter().rposition(Option::is_some).unwrap_or(first);
-    let first_w = widths[first].unwrap_or(0.0);
     let Some(pw) = plot_width.filter(|w| w.is_finite() && *w > 0.0) else {
         let stride = label_stride(bands, cap);
-        let mut out: Vec<PlacedLabel> = (0..widths.len())
+        let out: Vec<PlacedLabel> = (0..widths.len())
             .step_by(stride)
             .filter(|&i| widths[i].is_some())
             .map(|index| PlacedLabel { index, align: LabelAlign::Center })
             .collect();
-        if out.is_empty() {
-            out.push(PlacedLabel { index: first, align: LabelAlign::Center });
-        }
-        return out;
+        return if out.is_empty() { vec![PlacedLabel { index: first, align: LabelAlign::Center }] } else { out };
     };
-    let (first_align, first_span) = x_label_span(first, bands, first_w, pw);
+    let span_of = |i: usize| x_label_span(i, bands, widths[i].unwrap_or(0.0), pw);
+    let (first_align, first_span) = span_of(first);
     if first == last || cap == 1 {
         return vec![PlacedLabel { index: first, align: first_align }];
     }
@@ -292,89 +257,78 @@ pub(crate) fn plan_x_labels(
     let band_w = pw / bands as f32;
     let min_stride = label_stride(bands, cap);
     let all_present = widths.len() == bands && widths.iter().all(Option::is_some);
-    let start_stride = if all_present && band_w > 0.0 {
-        let min_w = widths
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|w| w.is_finite())
-            .map(|w| w.max(0.0))
-            .fold(f32::INFINITY, f32::min);
-        if min_w.is_finite() {
-            let raw = ((min_w + gap - 1e-3).max(0.0) / band_w).ceil();
-            min_stride.max(if raw >= bands as f32 { bands } else { (raw as usize).max(1) })
-        } else {
-            min_stride
-        }
+    let min_w = finite_widths(widths).fold(f32::INFINITY, f32::min);
+    let start_stride = if all_present && band_w > 0.0 && min_w.is_finite() {
+        min_stride.max(stride_over(min_w, gap, band_w, bands))
     } else {
         min_stride
+    };
+    // Places every `stride`-th label in order; fails on an overlap, an overflow past the plot, or
+    // more than `cap` labels.
+    let fits = |stride: usize, placed: &mut Vec<PlacedLabel>| {
+        placed.clear();
+        let mut prev_end: Option<f32> = None;
+        for i in (0..widths.len()).step_by(stride.max(1)).filter(|&i| widths[i].is_some()) {
+            let (align, span) = span_of(i);
+            if placed.len() >= cap
+                || prev_end.is_some_and(|end| span[0] < end + gap - 1e-3 || (i + 1 < bands && span[1] > pw + 0.5))
+            {
+                return false;
+            }
+            placed.push(PlacedLabel { index: i, align });
+            prev_end = Some(span[1]);
+        }
+        true
     };
 
     let mut stride = start_stride;
     let mut probes = 0usize;
-    let mut chosen_stride = bands;
-    let mut placed = Vec::new();
+    let mut chosen = None;
+    let mut placed = Vec::with_capacity(cap.min(widths.len().div_ceil(start_stride.max(1))));
     while stride <= bands {
-        if let Some(found) = try_x_label_stride(bands, widths, pw, stride, gap, cap) {
-            chosen_stride = stride;
-            placed = found;
+        if fits(stride, &mut placed) {
+            chosen = Some(stride);
             break;
         }
         probes += 1;
-        if probes == MAX_STRIDE_PROBES && band_w > 0.0 {
-            let max_w = widths
-                .iter()
-                .flatten()
-                .copied()
-                .filter(|w| w.is_finite())
-                .map(|w| w.max(0.0))
-                .fold(0.0_f32, f32::max);
-            let jump = ((1.5 * max_w + gap - 1e-3).max(0.0) / band_w).ceil();
-            let jump = if jump >= bands as f32 { bands } else { (jump as usize).max(1) };
-            stride = (stride + 1).max(jump);
+        stride = if probes == MAX_STRIDE_PROBES && band_w > 0.0 {
+            let max_w = finite_widths(widths).fold(0.0_f32, f32::max);
+            (stride + 1).max(stride_over(1.5 * max_w, gap, band_w, bands))
         } else {
-            stride += 1;
-        }
+            stride + 1
+        };
     }
-
-    if placed.is_empty() {
+    if chosen.is_none() || placed.is_empty() {
+        placed.clear();
         placed.push(PlacedLabel { index: first, align: first_align });
     }
 
-    let last_w = widths[last].unwrap_or(0.0);
-    let (last_align, last_span) = x_label_span(last, bands, last_w, pw);
+    let (last_align, last_span) = span_of(last);
     let last_in_bounds = last + 1 == bands || last_span[1] <= pw + 0.5;
     if placed.len() <= 2 && cap >= 2 {
-        let first_in_bounds = first == 0 || first_span[0] >= -0.5;
-        if first_in_bounds && last_in_bounds && last_span[0] >= first_span[1] + gap - 1e-3 {
+        if (first == 0 || first_span[0] >= -0.5) && last_in_bounds && last_span[0] >= first_span[1] + gap - 1e-3 {
             return vec![
                 PlacedLabel { index: first, align: first_align },
                 PlacedLabel { index: last, align: last_align },
             ];
         }
-        if placed.len() == 1 {
-            return placed;
-        }
     } else if placed.len() < cap
         && last + 1 == bands
         && let Some(prev) = placed.last().copied()
         && prev.index < last
-        && (last - prev.index).saturating_mul(3) >= chosen_stride.saturating_mul(2)
+        && (last - prev.index).saturating_mul(3) >= chosen.unwrap_or(bands).saturating_mul(2)
+        && last_span[0] >= span_of(prev.index).1[1] + gap - 1e-3
     {
-        let prev_w = widths[prev.index].unwrap_or(0.0);
-        let (_, prev_span) = x_label_span(prev.index, bands, prev_w, pw);
-        if last_span[0] >= prev_span[1] + gap - 1e-3 {
-            placed.push(PlacedLabel { index: last, align: last_align });
-        }
+        placed.push(PlacedLabel { index: last, align: last_align });
     }
 
     placed
 }
 
 fn measure_x_labels(labels: &[String], bands: usize, font: TextStyle) -> Rc<[Option<f32>]> {
-    let limit = bands.min(labels.len());
-    labels[..limit]
+    labels
         .iter()
+        .take(bands)
         .map(|s| if s.is_empty() { None } else { Some(rune::text::measure(s, &[], font, None).0) })
         .collect()
 }
@@ -426,9 +380,8 @@ impl Frame<'_> {
         let mut top = 0.0;
         for (i, &t) in s.ticks.iter().rev().enumerate() {
             let at = (1.0 - s.frac(t)) * self.height;
-            axis = axis.child(el().h((at - top).max(0.0)));
-            axis = axis
-                .child(text((self.format)(t)).key(format!("y-{i}")).font(font).color(c.text_weak).single_line().h(lh));
+            let label = text((self.format)(t)).key(format!("y-{i}")).font(font).color(c.text_weak).single_line();
+            axis = axis.child(el().h((at - top).max(0.0))).child(label.h(lh));
             top = at.max(top) + lh;
         }
         let mut plot = el()
@@ -440,17 +393,9 @@ impl Frame<'_> {
         let n = self.bands.max(1);
         let mut hits = row().key("bands").role("list").absolute(0.0, 0.0).w_full().h_full();
         for (i, item) in self.items.into_iter().enumerate() {
-            let band = el()
-                .key(format!("{}-band-{i}", self.key))
-                .role("listitem")
-                .label(item)
-                .position_in_set(i + 1, self.bands)
-                .w_frac(1.0 / n as f32)
-                .h_full();
-            hits = hits.child(match self.hover {
-                Some(h) => h(band, Some(i)),
-                None => band,
-            });
+            let band = el().key(format!("{}-band-{i}", self.key)).role("listitem").label(item);
+            let band = band.position_in_set(i + 1, self.bands).w_frac(1.0 / n as f32).h_full();
+            hits = hits.child(if let Some(h) = self.hover { h(band, Some(i)) } else { band });
         }
         plot = plot.child(hits);
         if let Some(h) = self.hover {
@@ -459,28 +404,21 @@ impl Frame<'_> {
         let mut body = col().grow(1.0).min_w(0.0);
         if self.auto_fit_x {
             let hide_strip = self.max_x_labels == Some(0);
-            let widths = if hide_strip {
-                Rc::from([])
-            } else {
-                measure_x_labels(self.labels, self.bands, font)
-            };
-            let has_labels = widths.iter().any(Option::is_some);
-            let widths_slot = has_labels.then(plot_widths_slot);
+            let widths = if hide_strip { Rc::from([]) } else { measure_x_labels(self.labels, self.bands, font) };
+            let widths_slot = widths.iter().any(Option::is_some).then(plot_widths_slot);
             let plot_width = widths_slot.as_ref().and_then(|s| s.borrow().get(self.key));
             let placed = plan_x_labels(self.bands, &widths, plot_width, self.max_x_labels, X_LABEL_MIN_GAP);
-            if self.bands > 1 && let Some(widths_slot) = widths_slot && !hide_strip {
-                let cache_key = self.key.to_owned();
-                let bands = self.bands;
-                let max_x = self.max_x_labels;
-                let rendered = placed.clone();
-                let widths_for_layout = Rc::clone(&widths);
+            if self.bands > 1
+                && let Some(widths_slot) = widths_slot
+                && !hide_strip
+            {
+                let (cache_key, rendered) = (self.key.to_owned(), placed.clone());
+                let (bands, max_x) = (self.bands, self.max_x_labels);
                 plot = plot.on_layout_any(move |rect, tx| {
-                    if !widths_slot.borrow_mut().update(&cache_key, rect[2]) {
-                        tx.live_only();
-                        return;
-                    }
-                    let next = plan_x_labels(bands, &widths_for_layout, Some(rect[2]), max_x, X_LABEL_MIN_GAP);
-                    if next == rendered {
+                    // Only a width change that moves the labels needs a rebuild.
+                    if !widths_slot.borrow_mut().update(&cache_key, rect[2])
+                        || plan_x_labels(bands, &widths, Some(rect[2]), max_x, X_LABEL_MIN_GAP) == rendered
+                    {
                         tx.live_only();
                     }
                 });
@@ -502,14 +440,8 @@ impl Frame<'_> {
                             LabelAlign::End => slot.justify_end(),
                         };
                         if let Some(words) = self.labels.get(i) {
-                            slot = slot.child(
-                                text(words.clone())
-                                    .key(format!("{}-x-{i}", self.key))
-                                    .font(font)
-                                    .color(c.text_weak)
-                                    .single_line()
-                                    .shrink_by(0.0),
-                            );
+                            let label = text(words.clone()).key(format!("{}-x-{i}", self.key)).font(font);
+                            slot = slot.child(label.color(c.text_weak).single_line().shrink_by(0.0));
                         }
                     }
                     xs = xs.child(slot);
@@ -521,13 +453,10 @@ impl Frame<'_> {
             let stride = label_stride(self.bands, DEFAULT_MAX_X_LABELS);
             let mut xs = row().key("x-axis").w_full().pt(4.0).a11y_hidden();
             for i in 0..self.bands {
-                let words = if i % stride == 0 { self.labels.get(i).cloned().unwrap_or_default() } else { String::new() };
-                xs = xs.child(
-                    row()
-                        .w_frac(1.0 / n as f32)
-                        .justify_center()
-                        .child(text(words).font(font).color(c.text_weak).single_line()),
-                );
+                let words =
+                    if i % stride == 0 { self.labels.get(i).cloned().unwrap_or_default() } else { String::new() };
+                let label = text(words).font(font).color(c.text_weak).single_line();
+                xs = xs.child(row().w_frac(1.0 / n as f32).justify_center().child(label));
             }
             body = body.child(xs);
         }

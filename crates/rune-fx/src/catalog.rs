@@ -4,6 +4,8 @@
 //!
 //! Param ids are the Rust field names, so `FillParams::to_rust` can write struct literals.
 
+use std::fmt::Write;
+
 use crate::*;
 
 /// How a number reads in an inspector.
@@ -142,9 +144,15 @@ pub(crate) trait ParamValue: Sized {
     fn rust(&self) -> String;
 }
 
-fn float(v: f32) -> String {
+fn write_float(out: &mut String, v: f32) {
     let v = if v.is_finite() { v } else { 0.0 };
-    format!("{v:?}")
+    write!(out, "{v:?}").ok();
+}
+
+fn float(v: f32) -> String {
+    let mut out = String::with_capacity(12);
+    write_float(&mut out, v);
+    out
 }
 
 impl ParamValue for f32 {
@@ -190,7 +198,9 @@ impl ParamValue for bool {
         }
     }
     fn rust(&self) -> String {
-        self.to_string()
+        // The literal itself, exact-size, without going through `Display`.
+        let lit = if *self { "true" } else { "false" };
+        lit.to_owned()
     }
 }
 
@@ -228,8 +238,17 @@ impl ParamValue for Stops {
         }
     }
     fn rust(&self) -> String {
-        let hex: Vec<String> = self.as_slice().iter().map(|c| format!("0x{:06x}", c.hex())).collect();
-        format!("Stops::hex(&[{}])", hex.join(", "))
+        let slice = self.as_slice();
+        let mut out = String::with_capacity(16 + slice.len() * 10);
+        out.push_str("Stops::hex(&[");
+        for (i, c) in slice.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write!(out, "0x{:06x}", c.hex()).ok();
+        }
+        out.push_str("])");
+        out
     }
 }
 
@@ -244,7 +263,13 @@ impl ParamValue for [f32; 2] {
         }
     }
     fn rust(&self) -> String {
-        format!("[{}, {}]", float(self[0]), float(self[1]))
+        let mut out = String::with_capacity(24);
+        out.push('[');
+        write_float(&mut out, self[0]);
+        out.push_str(", ");
+        write_float(&mut out, self[1]);
+        out.push(']');
+        out
     }
 }
 
@@ -259,8 +284,20 @@ impl ParamValue for [[f32; 2]; MAX_STOPS] {
         }
     }
     fn rust(&self) -> String {
-        let v: Vec<String> = self.iter().map(|p| p.rust()).collect();
-        format!("[{}]", v.join(", "))
+        let mut out = String::with_capacity(2 + self.len() * 16);
+        out.push('[');
+        for (i, p) in self.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push('[');
+            write_float(&mut out, p[0]);
+            out.push_str(", ");
+            write_float(&mut out, p[1]);
+            out.push(']');
+        }
+        out.push(']');
+        out
     }
 }
 
@@ -361,28 +398,59 @@ impl FillParams {
     /// Rust that rebuilds these params: `Fx::fill(...)`, written against the closest preset.
     pub fn to_rust(&self) -> String {
         let info = self.info();
-        let mut best: Option<(usize, &Preset, Vec<String>)> = None;
+        let mut best: Option<(usize, &Preset, FillStyle)> = None;
         for p in info.presets {
             let base = p.style();
-            let diff: Vec<String> = info
+            let count = info
                 .params
                 .iter()
                 .filter(|q| base.get_param(q.id) != self.style.get_param(q.id))
-                .filter_map(|q| self.style.rust_field(q.id).map(|v| format!("{}: {v}", q.id)))
-                .collect();
-            if best.as_ref().is_none_or(|b| diff.len() < b.0) {
-                best = Some((diff.len(), p, diff));
+                .count();
+            if best.as_ref().is_none_or(|b| count < b.0) {
+                best = Some((count, p, base));
             }
         }
-        let (_, preset, diff) = best.expect("every style has a preset");
-        let mut s = if diff.is_empty() { preset.rust.to_string() } else { format!("{} {{ {}, ..{} }}", info.rust, diff.join(", "), preset.rust) };
+        let (count, preset, base) = best.expect("every style has a preset");
+        let mut out = String::with_capacity(64 + count * 24);
+        out.push_str("Fx::fill(");
+        let mut wrote_field = false;
+        if count > 0 {
+            for q in info.params {
+                if base.get_param(q.id) != self.style.get_param(q.id)
+                    && let Some(v) = self.style.rust_field(q.id)
+                {
+                    if !wrote_field {
+                        out.push_str(info.rust);
+                        out.push_str(" { ");
+                        wrote_field = true;
+                    } else {
+                        out.push_str(", ");
+                    }
+                    out.push_str(q.id);
+                    out.push_str(": ");
+                    out.push_str(&v);
+                }
+            }
+        }
+        if wrote_field {
+            out.push_str(", ..");
+            out.push_str(preset.rust);
+            out.push_str(" }");
+        } else {
+            out.push_str(preset.rust);
+        }
         if self.border != 0.0 {
-            s += &format!(".border({})", float(self.border));
+            out.push_str(".border(");
+            write_float(&mut out, self.border);
+            out.push(')');
         }
         if self.intensity != 1.0 {
-            s += &format!(".intensity({})", float(self.intensity));
+            out.push_str(".intensity(");
+            write_float(&mut out, self.intensity);
+            out.push(')');
         }
-        format!("Fx::fill({s})")
+        out.push(')');
+        out
     }
 }
 

@@ -7,11 +7,11 @@ impl tracks::MotionState {
     pub(crate) fn record_rewind(&self, clock: f64, viewport: (f32, f32), nodes: &[Node], paint: &paint_state::PaintState) {
         let Some(rewind) = &self.rewind else { return };
         let mut tape = rewind.lock();
-        if tape.paused { return; }
+        if tape.is_paused() { return; }
         tape.begin(clock, viewport);
         if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
             for (i, n) in nodes.iter().enumerate() {
-                let secure = n.is_secure();
+                let secure = types::TreeState::node_is_secure_in(nodes, i);
                 if (n.key.is_none() && n.trace_name.is_none()) || !paint.was_seen(i, true) {
                     if secure {
                         tape.scrub_node_name(n.id.0);
@@ -24,7 +24,71 @@ impl tracks::MotionState {
                 });
             }
         }
-        tape.end();
+        tape.end_for(self.rewind_writer_id());
+    }
+
+    /// Whether the attached `Rewind` tape (if any) can append an unchanged frame for this
+    /// window's writer ID and viewport without running a full sample pass.
+    #[inline]
+    pub(crate) fn rewind_can_record_unchanged(&self, viewport: (f32, f32)) -> bool {
+        self.rewind
+            .as_ref()
+            .is_none_or(|r| r.can_record_unchanged(self.rewind_writer_id(), viewport))
+    }
+
+    /// Records an unchanged frame in O(1) when the attached `Rewind` tape is already synced,
+    /// falling back to a full sample pass if another handle resumed or reset it concurrently.
+    #[inline]
+    pub(crate) fn record_rewind_unchanged(
+        &self,
+        clock: f64,
+        viewport: (f32, f32),
+        nodes: &[Node],
+        paint: &paint_state::PaintState,
+    ) {
+        let Some(rewind) = &self.rewind else { return };
+        if rewind.record_unchanged(self.rewind_writer_id(), clock, viewport) {
+            return;
+        }
+        self.record_rewind(clock, viewport, nodes, paint);
+    }
+
+    /// Records an incremental O(slots) frame for `changed_nodes` (node indices in ascending
+    /// preorder order), reusing `deltas` to avoid per-frame allocations when the attached `Rewind`
+    /// tape is synced, falling back to a full sample pass if another handle resumed, reset, or
+    /// desynced it concurrently.
+    pub(crate) fn record_rewind_slot_deltas(
+        &self,
+        clock: f64,
+        viewport: (f32, f32),
+        nodes: &[Node],
+        paint: &paint_state::PaintState,
+        changed_nodes: &[usize],
+        deltas: &mut Vec<(u64, crate::rewind::Q, bool)>,
+    ) {
+        let Some(rewind) = &self.rewind else { return };
+        if rewind.is_paused() {
+            return;
+        }
+        if changed_nodes.is_empty() {
+            self.record_rewind_unchanged(clock, viewport, nodes, paint);
+            return;
+        }
+        if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
+            deltas.clear();
+            for &i in changed_nodes {
+                let n = &nodes[i];
+                if (n.key.is_none() && n.trace_name.is_none()) || !paint.was_seen(i, true) {
+                    continue;
+                }
+                let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                deltas.push((n.id.0, q, types::TreeState::node_is_secure_in(nodes, i)));
+            }
+            if rewind.record_slot_deltas(self.rewind_writer_id(), clock, viewport, deltas) {
+                return;
+            }
+        }
+        self.record_rewind(clock, viewport, nodes, paint);
     }
 
     /// The recorder attached with `Tx::record_rewind`, if any.

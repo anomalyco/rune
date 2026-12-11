@@ -2,6 +2,7 @@
 //! drawn as columns of nodes joined by bands as thick as their flow.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use rune::Align;
 
@@ -39,11 +40,13 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Sankey,
             continue;
         }
         let mut node = |name: String| {
+            if let Some(&id) = ids.get(&name) {
+                return id;
+            }
             let next = ids.len();
-            *ids.entry(name.clone()).or_insert_with(|| {
-                s.nodes.push(name);
-                next
-            })
+            s.nodes.push(name.clone());
+            ids.insert(name, next);
+            next
         };
         let (from, to) = (node(a), node(b));
         s.links.push((from, to, v));
@@ -59,7 +62,10 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Sankey,
 
 /// One CSV row: commas split fields outside `"…"`, and `""` inside quotes is a quote.
 fn fields(l: &str) -> Vec<String> {
-    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    if !l.contains('"') {
+        return l.split(',').map(str::to_owned).collect();
+    }
+    let (mut out, mut cur, mut quoted) = (Vec::with_capacity(3), String::new(), false);
     let mut chars = l.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -93,9 +99,13 @@ pub(crate) fn columns(s: &Sankey) -> Vec<usize> {
             break;
         }
     }
+    let mut has_out = vec![false; n];
+    for &(a, _, _) in &s.links {
+        has_out[a] = true;
+    }
     let last = depth.iter().copied().max().unwrap_or(0);
     for (i, d) in depth.iter_mut().enumerate() {
-        if !s.links.iter().any(|l| l.0 == i) {
+        if !has_out[i] {
             *d = last;
         }
     }
@@ -117,7 +127,10 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
         ins[b] += v;
     }
     let value: Vec<f32> = (0..n).map(|i| ins[i].max(outs[i])).collect();
-    let members: Vec<Vec<usize>> = (0..cols).map(|c| (0..n).filter(|&i| col[i] == c).collect()).collect();
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); cols];
+    for (i, &c) in col.iter().enumerate() {
+        members[c].push(i);
+    }
     let ky = members
         .iter()
         .map(|m| (HEIGHT - PAD * (m.len() as f32 - 1.0)) / m.iter().map(|&i| value[i]).sum::<f32>().max(1e-6))
@@ -135,10 +148,11 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
             at += h[i] + PAD;
         }
     };
-    let mut order = members.clone();
+    let mut order = members;
     for m in &order {
         stack(&mut y, m);
     }
+    let mut keyed: Vec<(f32, usize, usize)> = Vec::new();
     for pass in 0..4 {
         let forward = pass % 2 == 0;
         for c in 0..cols {
@@ -152,9 +166,11 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
                 }
                 if w > 0.0 { sum / w } else { y[i] + h[i] / 2.0 }
             };
-            let mut keyed: Vec<(f32, usize)> = order[c].iter().map(|&i| (mid(i), i)).collect();
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
-            order[c] = keyed.into_iter().map(|k| k.1).collect();
+            keyed.clear();
+            keyed.extend(order[c].iter().enumerate().map(|(pos, &i)| (mid(i), pos, i)));
+            keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            order[c].clear();
+            order[c].extend(keyed.iter().map(|k| k.2));
             stack(&mut y, &order[c]);
         }
     }
@@ -164,7 +180,7 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
     let x_of = |c: usize| if cols == 1 { 0.0 } else { c as f32 * (width - NODE_W) / (cols - 1) as f32 };
     let mut c = Canvas::default();
     let mut links: Vec<usize> = (0..s.links.len()).collect();
-    links.sort_by(|&p, &q| y[s.links[p].1].total_cmp(&y[s.links[q].1]));
+    links.sort_unstable_by(|&p, &q| y[s.links[p].1].total_cmp(&y[s.links[q].1]).then_with(|| p.cmp(&q)));
     let mut out_at: Vec<f32> = y.clone();
     let mut in_at: Vec<f32> = y.clone();
     let mut ends = vec![[0.0f32; 2]; s.links.len()];
@@ -173,7 +189,12 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
         ends[k][0] = out_at[a];
         out_at[a] += v * ky;
     }
-    links.sort_by(|&p, &q| y[s.links[p].0].total_cmp(&y[s.links[q].0]));
+    links.sort_unstable_by(|&p, &q| {
+        y[s.links[p].0]
+            .total_cmp(&y[s.links[q].0])
+            .then_with(|| y[s.links[p].1].total_cmp(&y[s.links[q].1]))
+            .then_with(|| p.cmp(&q))
+    });
     for &k in &links {
         let (_, b, v) = s.links[k];
         ends[k][1] = in_at[b];
@@ -186,10 +207,13 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
         band.extend(s_curve([tx, ends[k][1] + t], [sx, ends[k][0] + t], false));
         c.fill(band, solid(paint, hue(a)).alpha(0.42));
     }
+    let mut label = String::new();
     for i in 0..n {
         let x = x_of(col[i]);
         c.fill(vec![[x, y[i]], [x + NODE_W, y[i]], [x + NODE_W, y[i] + h[i]], [x, y[i] + h[i]]], solid(paint, hue(i)));
-        let m = measure(&format!("{} {}", s.nodes[i], number(f64::from(value[i]))), note);
+        label.clear();
+        write!(label, "{} {}", s.nodes[i], number(f64::from(value[i]))).ok();
+        let m = measure(&label, note);
         let mid = y[i] + h[i] / 2.0 - m.size[1] / 2.0;
         if col[i] + 1 == cols && cols > 1 {
             c.label_at(&m, [x - 6.0 - m.size[0], mid], note, paint.text, Align::End);

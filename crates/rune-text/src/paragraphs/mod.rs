@@ -25,6 +25,10 @@ mod keying;
 mod layout;
 mod lazy;
 #[cfg(test)]
+mod nowrap_tests;
+#[cfg(test)]
+mod piece_tests;
+#[cfg(test)]
 mod tests;
 mod types;
 

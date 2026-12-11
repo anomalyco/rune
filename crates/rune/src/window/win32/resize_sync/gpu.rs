@@ -9,16 +9,20 @@
 #![allow(unsafe_code)]
 
 use rune_gpu::d3d11_interop::{
-    D3d11Device, SharedFence, SharedRenderTarget, create_d3d11_device_for_luid,
-    create_shared_fence, create_shared_render_target, d3d12_device_luid,
+    D3d11Device, SharedFence, create_d3d11_device_for_luid, create_shared_fence, d3d12_device_luid,
 };
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::core::Interface;
+
+mod ring;
+#[cfg(test)]
+mod test_support;
+
+pub(crate) use ring::{DragSlot, DragTargetRing, SharedDragTarget};
 
 /// Allocation granularity (in pixels) for capacited drag shared textures so drag steps inside the
 /// allocated bounds create zero textures or shared handles.
@@ -171,7 +175,7 @@ impl DragDevice {
             .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
         // SAFETY: `self.release.d3d12` was created on this queue's device.
         unsafe { hal.as_raw().Wait(&self.release.d3d12, release_value) }
-            .map_err(|e| format!("D3D12 queue wait on release fence: {e}"))
+            .map_err(|e| d3d_err("D3D12 queue wait on release fence", &e))
     }
 
     /// Signals the shared `ready` fence on `queue` after D3D12 submitted a drag frame, returning
@@ -185,7 +189,7 @@ impl DragDevice {
             .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
         // SAFETY: `self.ready.d3d12` was created on this queue's device.
         unsafe { hal.as_raw().Signal(&self.ready.d3d12, value) }
-            .map_err(|e| format!("D3D12 queue signal on ready fence: {e}"))?;
+            .map_err(|e| d3d_err("D3D12 queue signal on ready fence", &e))?;
         Ok(value)
     }
 
@@ -206,7 +210,7 @@ impl DragDevice {
             self.d3d11
                 .context
                 .Signal(&self.release.d3d11, value)
-                .map_err(|e| format!("D3D11 post-present signal: {e}"))?;
+                .map_err(|e| d3d_err("D3D11 post-present signal", &e))?;
             self.d3d11.context.Flush();
         }
         Ok(value)
@@ -241,7 +245,7 @@ impl DragDevice {
                         .d3d11
                         .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE(self.fence_event))
                 }
-                .map_err(|e| format!("D3D11 release fence SetEventOnCompletion: {e}"))
+                .map_err(|e| d3d_err("D3D11 release fence SetEventOnCompletion", &e))
             },
             |remaining_ms| match unsafe { WaitForSingleObject(self.fence_event, remaining_ms) } {
                 WAIT_OBJECT_0 => FenceWaitOutcome::Signaled,
@@ -252,333 +256,6 @@ impl DragDevice {
         )
     }
 
-    /// Waits for `ready_value` on D3D11, copies the top-left `copy_size` sub-rectangle of `target`
-    /// into a CPU-readable D3D11 staging texture, signals `release`, and returns `(pixels,
-    /// release_value)` with tightly-packed 4-byte-per-pixel rows.
-    /// Used by off-screen tests to prove bit-exact sub-rect D3D12 -> D3D11 transfer without an HWND.
-    #[cfg(test)]
-    pub(super) fn readback_via_d3d11(
-        &mut self,
-        target: &SharedDragTarget,
-        copy_size: (u32, u32),
-        ready_value: u64,
-    ) -> Result<(Vec<u8>, u64), String> {
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-
-        let (width, height) = copy_size;
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: target.dxgi_format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let src_box = D3D11_BOX { left: 0, top: 0, front: 0, right: width, bottom: height, back: 1 };
-        let release_value = self.next_release_value();
-        // SAFETY: COM calls on our live D3D11 device and immediate context; `src_box` lies inside
-        // `target.d3d11_texture` (`target.size >= copy_size`).
-        unsafe {
-            let mut staging = None;
-            self.d3d11
-                .device
-                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                .map_err(|e| format!("staging texture: {e}"))?;
-            let staging = staging.ok_or("staging texture")?;
-            self.d3d11
-                .context
-                .Wait(&self.ready.d3d11, ready_value)
-                .map_err(|e| format!("D3D11 wait: {e}"))?;
-            self.d3d11.context.CopySubresourceRegion(
-                &staging,
-                0,
-                0,
-                0,
-                0,
-                &target.d3d11_texture,
-                0,
-                Some(&src_box),
-            );
-            self.d3d11
-                .context
-                .Signal(&self.release.d3d11, release_value)
-                .map_err(|e| format!("D3D11 signal: {e}"))?;
-            self.d3d11.context.Flush();
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.d3d11
-                .context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| format!("D3D11 map: {e}"))?;
-            let row_bytes = (width as usize) * 4;
-            let pitch = mapped.RowPitch as usize;
-            let mut out = vec![0u8; row_bytes * (height as usize)];
-            for y in 0..height as usize {
-                let src = std::slice::from_raw_parts(
-                    (mapped.pData as *const u8).add(y * pitch),
-                    row_bytes,
-                );
-                out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
-            }
-            self.d3d11.context.Unmap(&staging, 0);
-            Ok((out, release_value))
-        }
-    }
-
-    /// Creates a plain default-usage BGRA8 D3D11 texture for off-screen GPU-copy tests.
-    #[cfg(test)]
-    pub(super) fn create_test_dst_texture(&self, size: (u32, u32)) -> Result<ID3D11Texture2D, String> {
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: size.0,
-            Height: size.1,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        // SAFETY: plain default-usage D3D11 texture on our live test D3D11 device.
-        unsafe {
-            let mut raw = None;
-            self.d3d11
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut raw))
-                .map_err(|e| format!("test dst texture: {e}"))?;
-            raw.ok_or_else(|| "test dst texture".to_owned())
-        }
-    }
-
-    /// GPU-only D3D11 copy without CPU map/readback, for measuring steady-state off-screen
-    /// D3D12 -> D3D11 shared-texture transfer latency.
-    #[cfg(test)]
-    pub(super) fn gpu_copy_only_via_d3d11(
-        &mut self,
-        target: &SharedDragTarget,
-        dst: &ID3D11Texture2D,
-        copy_size: (u32, u32),
-        ready_value: u64,
-    ) -> Result<u64, String> {
-        use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
-        let src_box = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: copy_size.0,
-            bottom: copy_size.1,
-            back: 1,
-        };
-        let release_value = self.next_release_value();
-        // SAFETY: live D3D11 context and textures; `src_box` lies within both.
-        unsafe {
-            self.d3d11
-                .context
-                .Wait(&self.ready.d3d11, ready_value)
-                .map_err(|e| format!("D3D11 wait: {e}"))?;
-            self.d3d11.context.CopySubresourceRegion(
-                dst,
-                0,
-                0,
-                0,
-                0,
-                &target.d3d11_texture,
-                0,
-                Some(&src_box),
-            );
-            self.d3d11
-                .context
-                .Signal(&self.release.d3d11, release_value)
-                .map_err(|e| format!("D3D11 signal: {e}"))?;
-            self.d3d11.context.Flush();
-        }
-        Ok(release_value)
-    }
-}
-
-/// One D3D12-rendered, D3D11-readable shared 2D texture wrapped as a `wgpu::Texture`.
-pub(crate) struct SharedDragTarget {
-    pub(crate) wgpu_texture: wgpu::Texture,
-    pub(crate) view: wgpu::TextureView,
-    pub(crate) d3d11_texture: ID3D11Texture2D,
-    /// Allocated capacity `(width, height)` in pixels (`>= frame_size`).
-    #[cfg(test)]
-    pub(crate) size: (u32, u32),
-    pub(crate) format: wgpu::TextureFormat,
-    #[cfg(test)]
-    pub(super) dxgi_format: DXGI_FORMAT,
-}
-
-impl SharedDragTarget {
-    /// Creates a shared render-target texture of `size` and `format` on `device`, opens it on
-    /// `drag`'s D3D11 device, and wraps the D3D12 resource as a `wgpu::Texture`.
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        drag: &DragDevice,
-        size: (u32, u32),
-        format: wgpu::TextureFormat,
-    ) -> Result<Self, String> {
-        let dxgi_format = dxgi_format_for(format)?;
-        let (d3d12, _) =
-            d3d12_device_luid(device).ok_or_else(|| "drag resize sync requires D3D12".to_owned())?;
-        let SharedRenderTarget { d3d12: resource12, d3d11: d3d11_texture, .. } =
-            create_shared_render_target(&d3d12, &drag.d3d11.device1, size, dxgi_format)?;
-        let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
-        let desc = wgpu::TextureDescriptor {
-            label: Some("rune drag resize shared"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        };
-        // SAFETY: `resource12` is a single-mip, single-sample 2D texture created on `device`'s
-        // raw D3D12 device with matching `size` and `format`, starting in `COMMON` (which wgpu's
-        // DX12 backend models as `TextureUses::PRESENT`).
-        let wgpu_texture = unsafe {
-            let hal = wgpu::hal::dx12::Device::texture_from_raw(
-                resource12,
-                desc.format,
-                desc.dimension,
-                desc.size,
-                desc.mip_level_count,
-                desc.sample_count,
-            );
-            device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
-                hal,
-                &desc,
-                wgpu::TextureUses::PRESENT,
-            )
-        };
-        let view = wgpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(Self {
-            wgpu_texture,
-            view,
-            d3d11_texture,
-            #[cfg(test)]
-            size,
-            format,
-            #[cfg(test)]
-            dxgi_format,
-        })
-    }
-
-    /// Transitions the shared texture back to `COMMON` (`TextureUses::PRESENT`) at the end of a
-    /// D3D12 command encoder so render-target caches flush before D3D11 reads it.
-    pub(crate) fn transition_for_d3d11(&self, encoder: &mut wgpu::CommandEncoder) {
-        encoder.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: &self.wgpu_texture,
-                selector: None,
-                state: wgpu::TextureUses::PRESENT,
-            }),
-        );
-    }
-}
-
-/// One slot of [`DragTargetRing`], pairing a shared texture with its last D3D11 release fence.
-pub(crate) struct DragSlot {
-    pub(crate) target: SharedDragTarget,
-    pub(crate) last_release: u64,
-}
-
-/// Bounded 2-slot capacited ring of shared drag render targets.
-#[derive(Default)]
-pub(crate) struct DragTargetRing {
-    slots: [Option<DragSlot>; RING_SLOTS],
-    next_slot: usize,
-    capacity: Option<(u32, u32)>,
-    format: Option<wgpu::TextureFormat>,
-    exact: bool,
-    #[cfg(test)]
-    pub(super) allocations: u64,
-}
-
-impl DragTargetRing {
-    /// Acquires the next slot covering `size` and `format`. Reuses existing capacited textures
-    /// without allocation whenever `capacity >= size` and `format` matches.
-    pub(crate) fn acquire_slot(
-        &mut self,
-        device: &wgpu::Device,
-        drag: &DragDevice,
-        size: (u32, u32),
-        format: wgpu::TextureFormat,
-        exact: bool,
-    ) -> Result<(usize, &DragSlot), String> {
-        let max_dim = device.limits().max_texture_dimension_2d.max(1);
-        let compatible = self.format == Some(format)
-            && self.exact == exact
-            && match self.capacity {
-                Some(cap) if exact => cap == size,
-                Some(cap) => cap.0 >= size.0 && cap.1 >= size.1,
-                None => false,
-            };
-        if !compatible {
-            let prev_cap = if self.format == Some(format) && !exact && !self.exact {
-                self.capacity
-            } else {
-                None
-            };
-            let next_cap = grow_capacity(prev_cap, size, max_dim, exact);
-            self.slots = [None, None];
-            self.capacity = Some(next_cap);
-            self.format = Some(format);
-            self.exact = exact;
-            self.next_slot = 0;
-        }
-        let cap = self.capacity.ok_or("drag target ring capacity missing")?;
-        let idx = self.next_slot;
-        self.next_slot = (self.next_slot + 1) % RING_SLOTS;
-        if self.slots[idx].is_none() {
-            let target = SharedDragTarget::new(device, drag, cap, format)?;
-            #[cfg(test)]
-            { self.allocations += 1; }
-            self.slots[idx] = Some(DragSlot { target, last_release: 0 });
-        }
-        let slot = self.slots[idx].as_ref().ok_or("drag target slot missing")?;
-        Ok((idx, slot))
-    }
-
-    /// Borrows slot `idx` after it was acquired.
-    pub(crate) fn slot(&self, idx: usize) -> Option<&DragSlot> {
-        self.slots.get(idx)?.as_ref()
-    }
-
-    /// Records the D3D11 release-fence value for the copy that just read slot `idx`.
-    pub(crate) fn note_release(&mut self, idx: usize, release_value: u64) {
-        if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
-            slot.last_release = release_value;
-        }
-    }
-
-    /// Whether zero shared textures are currently allocated.
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
-    }
-
-    /// Current allocated texture capacity, if any.
-    #[cfg(test)]
-    pub(super) fn capacity(&self) -> Option<(u32, u32)> {
-        self.capacity
-    }
 }
 
 /// Maps Rune's swap-chain target formats to their DXGI equivalents.
@@ -588,8 +265,22 @@ pub(crate) fn dxgi_format_for(format: wgpu::TextureFormat) -> Result<DXGI_FORMAT
         wgpu::TextureFormat::Bgra8UnormSrgb => Ok(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
         wgpu::TextureFormat::Rgba8Unorm => Ok(DXGI_FORMAT_R8G8B8A8_UNORM),
         wgpu::TextureFormat::Rgba8UnormSrgb => Ok(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
-        other => Err(format!("drag resize sync does not support surface format {other:?}")),
+        other => Err(unsupported_format(other)),
     }
+}
+
+/// [`dxgi_format_for`]'s refusal, outlined so the format match stays a small jump table.
+#[cold]
+#[inline(never)]
+fn unsupported_format(format: wgpu::TextureFormat) -> String {
+    format!("drag resize sync does not support surface format {format:?}")
+}
+
+/// `what: e` for a failed D3D call, outlined so the fence and copy paths stay small.
+#[cold]
+#[inline(never)]
+fn d3d_err(what: &str, e: &dyn std::fmt::Display) -> String {
+    format!("{what}: {e}")
 }
 
 /// Narrow seam isolating the HWND-bound presentation and DirectComposition calls so the state

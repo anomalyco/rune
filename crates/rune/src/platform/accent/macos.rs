@@ -1,6 +1,9 @@
 #![allow(unsafe_code)]
 
-use std::{cell::Cell, rc::Rc, sync::Mutex};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
@@ -11,13 +14,48 @@ use super::SystemAccent;
 use crate::Color;
 
 static CURRENT: Mutex<Option<SystemAccent>> = Mutex::new(None);
+/// Monotonic generation bumped on `NSSystemColorsDidChangeNotification` and initial read so
+/// steady-state frames read the cached accent via a single atomic load with zero mutex lock.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static CACHE: Cell<(u64, SystemAccent)> = const { Cell::new((0, SystemAccent::DEFAULT)) };
+}
+
+fn store(accent: SystemAccent) {
+    let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    *current = Some(accent);
+    let next = GENERATION.fetch_add(1, Ordering::Release).wrapping_add(1);
+    drop(current);
+    if next != 0 {
+        CACHE.with(|c| c.set((next, accent)));
+    }
+}
 
 pub(super) fn current() -> SystemAccent {
-    let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-    if current.is_none() && MainThreadMarker::new().is_some() {
-        *current = Some(read());
+    let stamp = GENERATION.load(Ordering::Acquire);
+    if stamp != 0 {
+        let (cached_stamp, cached) = CACHE.with(Cell::get);
+        if cached_stamp == stamp {
+            return cached;
+        }
     }
-    current.unwrap_or_default()
+    let existing = {
+        let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        current.map(|accent| (GENERATION.load(Ordering::Acquire), accent))
+    };
+    if let Some((settled, accent)) = existing {
+        if settled != 0 {
+            CACHE.with(|c| c.set((settled, accent)));
+        }
+        return accent;
+    }
+    if MainThreadMarker::new().is_none() {
+        return SystemAccent::DEFAULT;
+    }
+    let accent = read();
+    store(accent);
+    accent
 }
 
 fn read() -> SystemAccent {
@@ -101,9 +139,9 @@ pub(super) fn watch() {
     if !MainThreadMarker::new().is_some() || WATCHING.replace(true) {
         return;
     }
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(read());
+    store(read());
     let block = block2::RcBlock::new(|_: *mut AnyObject| {
-        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(read());
+        store(read());
         // SAFETY: main thread (the observer has no queue, and AppKit posts this there);
         // `windows` is an NSArray of NSWindow, each with a content view or nil.
         unsafe {

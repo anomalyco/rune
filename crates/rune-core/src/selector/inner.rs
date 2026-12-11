@@ -1,6 +1,7 @@
 //! Internal evaluation state machine, cycle stack, and [`PullDep`] implementation for [`super::Selector`].
 
 use std::cell::{Cell, RefCell};
+use std::fmt::{self, Write as _};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,17 +35,25 @@ fn pop_active(id: u64) {
         .ok();
 }
 
-pub(super) fn format_node(id: u64, label: Option<&str>) -> String {
-    match label {
-        Some(name) => format!("{name} (#{id})"),
-        None => format!("#{id}"),
+struct NodeDisplay<'a>(u64, Option<&'a str>);
+
+impl fmt::Display for NodeDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.1 {
+            Some(name) => write!(f, "{name} (#{})", self.0),
+            None => write!(f, "#{}", self.0),
+        }
     }
+}
+
+pub(super) fn format_node(id: u64, label: Option<&str>) -> String {
+    NodeDisplay(id, label).to_string()
 }
 
 #[cold]
 #[inline(never)]
 pub(super) fn panic_cycle(id: u64, label: Option<&str>) -> ! {
-    let current = format_node(id, label);
+    let current = NodeDisplay(id, label);
     let chain = ACTIVE_STACK
         .try_with(|s| {
             let stack = s.borrow();
@@ -52,15 +61,28 @@ pub(super) fn panic_cycle(id: u64, label: Option<&str>) -> ! {
                 .iter()
                 .position(|&(entry, _)| entry == id)
                 .unwrap_or(0);
-            let mut parts: Vec<String> = stack[start..]
-                .iter()
-                .map(|(entry_id, entry_label)| format_node(*entry_id, entry_label.as_deref()))
-                .collect();
-            parts.push(current.clone());
-            parts.join(" -> ")
+            let mut out = String::with_capacity((stack.len() - start + 1).saturating_mul(24));
+            for (entry_id, entry_label) in &stack[start..] {
+                write!(out, "{} -> ", NodeDisplay(*entry_id, entry_label.as_deref())).ok();
+            }
+            write!(out, "{current}").ok();
+            out
         })
         .unwrap_or_else(|_| format!("{current} -> {current}"));
     panic!("Selector cycle detected: {chain}");
+}
+
+/// Non-generic so every `Inner<T>` shares one copy of the message and formatting code.
+#[cold]
+#[inline(never)]
+fn panic_output_rev_exhausted() -> ! {
+    panic!("Selector output revision counter exhausted")
+}
+
+#[cold]
+#[inline(never)]
+fn panic_not_computed() -> ! {
+    panic!("Selector::read/revalidate requires Selector::computed*; use get / get_or_compute on Selector::new()")
 }
 
 pub(super) struct Entry<T> {
@@ -196,7 +218,7 @@ impl<T> SelectorInner<T> {
     #[inline]
     pub(super) fn advance_output_rev(&self) {
         let Some(next_rev) = self.output_rev.get().checked_add(1) else {
-            panic!("Selector output revision counter exhausted");
+            panic_output_rev_exhausted();
         };
         self.output_rev.set(next_rev);
     }
@@ -288,9 +310,7 @@ impl<T> SelectorInner<T> {
 
     pub(super) fn eval_computed(&self) -> (Rc<T>, bool) {
         let Source::Computed { compute, eq } = &self.source else {
-            panic!(
-                "Selector::read/revalidate requires Selector::computed*; use get / get_or_compute on Selector::new()"
-            );
+            panic_not_computed();
         };
         self.eval_with(0, compute.as_ref(), *eq)
     }

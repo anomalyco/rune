@@ -207,7 +207,7 @@ pub(super) fn text_runs(path: &str, spec: &crate::el::TextSpec) -> Vec<A11yRun> 
         let t = clean_slice(spec, 0, content_len);
         return if t.is_empty() { Vec::new() } else { vec![A11yRun::plain(t)] };
     }
-    let mut out: Vec<A11yRun> = Vec::new();
+    let mut out: Vec<A11yRun> = Vec::with_capacity(spec.cold.links.len().saturating_mul(2).saturating_add(1));
     let mut at = 0usize;
     let push_plain = |out: &mut Vec<A11yRun>, text: String| {
         if text.is_empty() { return; }
@@ -320,18 +320,36 @@ impl Inline {
 
 /// Appends a sibling's text to the line item before it, with a space when a visible gap stands
 /// for one.
-pub(super) fn join_inline(prev: &mut A11yItem, rect: [f32; 4], mut runs: Vec<A11yRun>, gap: bool) {
+pub(super) fn join_inline(prev: &mut A11yItem, rect: [f32; 4], runs: Vec<A11yRun>, gap: bool) {
     prev.rect = union(prev.rect, rect);
-    let ends_blank = if prev.runs.is_empty() { prev.text.ends_with(char::is_whitespace) } else { prev.runs.last().is_some_and(|r| r.text.ends_with(char::is_whitespace)) };
-    if gap && !ends_blank && runs.first().is_some_and(|r| !r.text.starts_with(char::is_whitespace)) {
-        runs.insert(0, A11yRun::plain(" ".into()));
-    }
+    let ends_blank = if prev.runs.is_empty() {
+        prev.text.ends_with(char::is_whitespace)
+    } else {
+        prev.runs.last().is_some_and(|r| r.text.ends_with(char::is_whitespace))
+    };
+    let needs_space = gap
+        && !ends_blank
+        && runs.first().is_some_and(|r| !r.text.starts_with(char::is_whitespace));
     if prev.runs.is_empty() && runs.iter().all(|r| r.is_plain()) {
-        for r in runs { prev.text.push_str(&r.text); }
+        if needs_space {
+            prev.text.push(' ');
+        }
+        for r in runs {
+            prev.text.push_str(&r.text);
+        }
         return;
     }
     if prev.runs.is_empty() {
-        prev.runs.push(A11yRun::plain(std::mem::take(&mut prev.text)));
+        let mut text = std::mem::take(&mut prev.text);
+        if needs_space {
+            text.push(' ');
+        }
+        prev.runs.push(A11yRun::plain(text));
+    } else if needs_space {
+        match prev.runs.last_mut() {
+            Some(last) if last.is_plain() => last.text.push(' '),
+            _ => prev.runs.push(A11yRun::plain(" ".into())),
+        }
     }
     for r in runs {
         match prev.runs.last_mut() {

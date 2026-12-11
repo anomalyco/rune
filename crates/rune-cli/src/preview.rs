@@ -5,7 +5,9 @@
 //! story WASM activation.
 
 mod cli_args;
+mod interactive;
 mod io;
+mod pipeline;
 
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -13,15 +15,14 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::CliError;
+use crate::args::usage_fmt;
 use crate::git_rev;
 
 pub use cli_args::PreviewArgs;
 pub(crate) use cli_args::{PREVIEW_HELP, parse_preview};
+use io::LoadedSide;
 pub use io::build_html_export_flags;
-use io::{
-    LoadedSide, acquire_head, ensure_safe_out_dir, load_interactive_dir, load_side_from_dir,
-    read_action_script,
-};
+pub use pipeline::{PipelineEffect, PipelineEvent, PipelinePlan, PipelineStage, run, step_pipeline};
 pub use rune_preview::bundle::{
     InteractiveInput, NamedBytes, PreviewBuildInput, RenderedBundle, ViewportInput, build_bundle,
     load_manifest, parse_action_script_json, verify_bundle_assets, write_bundle,
@@ -49,293 +50,22 @@ const DEFAULT_SCALE: f32 = 2.0;
 const DEFAULT_FONT_PACK: &str = "builtin-inter";
 const DEFAULT_VIRTUAL_CLOCK: &str = "1970-01-01T00:00:00Z";
 
-/// Explicit CLI execution pipeline stages for `rune preview`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PipelineStage {
-    ValidatingInput,
-    AcquiringHead,
-    AcquiringBaseline,
-    LoadingActions,
-    LoadingInteractive,
-    BuildingBundle,
-    WritingBundle { out_dir: PathBuf },
-    Complete { out_dir: PathBuf },
-    Failed { message: String },
-}
-
-/// Optional stages declared by the parsed CLI flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PipelinePlan {
-    pub has_baseline: bool,
-    pub has_script: bool,
-    pub has_interactive: bool,
-}
-
-/// Events advancing [`step_pipeline`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PipelineEvent {
-    InputValidated,
-    HeadAcquired,
-    BaselineAcquired,
-    ActionsLoaded,
-    InteractiveLoaded,
-    BundleBuilt { out_dir: PathBuf },
-    BundleWritten,
-    Fail(String),
-}
-
-/// Side effect returned by [`step_pipeline`] for the caller to execute.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PipelineEffect {
-    AcquireHead,
-    AcquireBaseline,
-    LoadActions,
-    LoadInteractive,
-    BuildBundle,
-    WriteBundle(PathBuf),
-    EmitSummary(PathBuf),
-    Abort(String),
-}
-
-/// Pure transition function driving the `rune preview` CLI pipeline.
-pub fn step_pipeline(
-    stage: &mut PipelineStage,
-    plan: PipelinePlan,
-    event: PipelineEvent,
-) -> Option<PipelineEffect> {
-    if let PipelineEvent::Fail(message) = event {
-        *stage = PipelineStage::Failed {
-            message: message.clone(),
-        };
-        return Some(PipelineEffect::Abort(message));
-    }
-
-    match (&*stage, event) {
-        (PipelineStage::ValidatingInput, PipelineEvent::InputValidated) => {
-            *stage = PipelineStage::AcquiringHead;
-            Some(PipelineEffect::AcquireHead)
-        }
-        (PipelineStage::AcquiringHead, PipelineEvent::HeadAcquired) => {
-            if plan.has_baseline {
-                *stage = PipelineStage::AcquiringBaseline;
-                Some(PipelineEffect::AcquireBaseline)
-            } else if plan.has_script {
-                *stage = PipelineStage::LoadingActions;
-                Some(PipelineEffect::LoadActions)
-            } else if plan.has_interactive {
-                *stage = PipelineStage::LoadingInteractive;
-                Some(PipelineEffect::LoadInteractive)
-            } else {
-                *stage = PipelineStage::BuildingBundle;
-                Some(PipelineEffect::BuildBundle)
-            }
-        }
-        (PipelineStage::AcquiringBaseline, PipelineEvent::BaselineAcquired) => {
-            if plan.has_script {
-                *stage = PipelineStage::LoadingActions;
-                Some(PipelineEffect::LoadActions)
-            } else if plan.has_interactive {
-                *stage = PipelineStage::LoadingInteractive;
-                Some(PipelineEffect::LoadInteractive)
-            } else {
-                *stage = PipelineStage::BuildingBundle;
-                Some(PipelineEffect::BuildBundle)
-            }
-        }
-        (PipelineStage::LoadingActions, PipelineEvent::ActionsLoaded) => {
-            if plan.has_interactive {
-                *stage = PipelineStage::LoadingInteractive;
-                Some(PipelineEffect::LoadInteractive)
-            } else {
-                *stage = PipelineStage::BuildingBundle;
-                Some(PipelineEffect::BuildBundle)
-            }
-        }
-        (PipelineStage::LoadingInteractive, PipelineEvent::InteractiveLoaded) => {
-            *stage = PipelineStage::BuildingBundle;
-            Some(PipelineEffect::BuildBundle)
-        }
-        (PipelineStage::BuildingBundle, PipelineEvent::BundleBuilt { out_dir }) => {
-            *stage = PipelineStage::WritingBundle {
-                out_dir: out_dir.clone(),
-            };
-            Some(PipelineEffect::WriteBundle(out_dir))
-        }
-        (PipelineStage::WritingBundle { out_dir }, PipelineEvent::BundleWritten) => {
-            let done = out_dir.clone();
-            *stage = PipelineStage::Complete {
-                out_dir: done.clone(),
-            };
-            Some(PipelineEffect::EmitSummary(done))
-        }
-        _ => None,
-    }
-}
-
-/// Executes `rune preview`.
-pub fn run(args: &PreviewArgs) -> Result<(), CliError> {
-    if let Some(bundle_dir) = &args.verify {
-        return run_verify(bundle_dir, args.json);
-    }
-
-    let story = args
-        .story
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CliError::usage(
-                "`rune preview` requires --story <name> (or --verify <bundle-dir>). Run `rune help preview` for usage.",
-            )
-        })?
-        .to_owned();
-
-    let plan = PipelinePlan {
-        has_baseline: args.baseline.is_some(),
-        has_script: args.script.is_some(),
-        has_interactive: args.interactive.is_some(),
-    };
-    let mut stage = PipelineStage::ValidatingInput;
-
-    let validated = validate_inputs(&story, args)?;
-    let mut effect = step_pipeline(&mut stage, plan, PipelineEvent::InputValidated);
-
-    let mut read_budget = ByteBudget::new(MAX_TOTAL_BUNDLE_BYTES);
-    let mut head_side: Option<LoadedSide> = None;
-    let mut base_side: Option<LoadedSide> = None;
-    let mut actions: Vec<ActionStep> = Vec::new();
-    let mut interactive: Option<InteractiveInput> = None;
-    let mut rendered: Option<RenderedBundle> = None;
-
-    while let Some(next) = effect {
-        effect = match next {
-            PipelineEffect::AcquireHead => match acquire_head(&validated, args, &mut read_budget) {
-                Ok(loaded) => {
-                    head_side = Some(loaded);
-                    step_pipeline(&mut stage, plan, PipelineEvent::HeadAcquired)
-                }
-                Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-            },
-            PipelineEffect::AcquireBaseline => {
-                let Some(base_dir) = args.baseline.as_deref() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing baseline dir",
-                    ));
-                };
-                let widths = head_side
-                    .as_ref()
-                    .map(|s| s.viewports.keys().copied().collect::<Vec<_>>())
-                    .unwrap_or_else(|| validated.widths.clone());
-                match load_side_from_dir(
-                    base_dir,
-                    &widths,
-                    validated.height_px,
-                    "baseline",
-                    &mut read_budget,
-                ) {
-                    Ok(loaded) => {
-                        base_side = Some(loaded);
-                        step_pipeline(&mut stage, plan, PipelineEvent::BaselineAcquired)
-                    }
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
-            }
-            PipelineEffect::LoadActions => {
-                let Some(script_path) = args.script.as_deref() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing script path",
-                    ));
-                };
-                match read_action_script(script_path) {
-                    Ok(steps) => {
-                        actions = steps;
-                        step_pipeline(&mut stage, plan, PipelineEvent::ActionsLoaded)
-                    }
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
-            }
-            PipelineEffect::LoadInteractive => {
-                let Some(inter_dir) = args.interactive.as_deref() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing interactive dir",
-                    ));
-                };
-                match load_interactive_dir(
-                    inter_dir,
-                    args.requires_jspi,
-                    !args.no_webgpu,
-                    args.webgl2,
-                    &mut read_budget,
-                ) {
-                    Ok(loaded) => {
-                        interactive = Some(loaded);
-                        step_pipeline(&mut stage, plan, PipelineEvent::InteractiveLoaded)
-                    }
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
-            }
-            PipelineEffect::BuildBundle => {
-                let Some(head) = head_side.take() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing head capture",
-                    ));
-                };
-                match assemble_bundle(
-                    &validated,
-                    args,
-                    head,
-                    base_side.take(),
-                    actions.clone(),
-                    interactive.take(),
-                ) {
-                    Ok(bundle) => {
-                        rendered = Some(bundle);
-                        step_pipeline(
-                            &mut stage,
-                            plan,
-                            PipelineEvent::BundleBuilt {
-                                out_dir: validated.out_dir.clone(),
-                            },
-                        )
-                    }
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
-            }
-            PipelineEffect::WriteBundle(out_dir) => {
-                let Some(bundle) = rendered.as_ref() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing rendered bundle",
-                    ));
-                };
-                match ensure_safe_out_dir(&out_dir, args.force)
-                    .and_then(|()| write_bundle(&out_dir, bundle).map_err(CliError::new))
-                {
-                    Ok(()) => step_pipeline(&mut stage, plan, PipelineEvent::BundleWritten),
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
-            }
-            PipelineEffect::EmitSummary(out_dir) => {
-                if let Some(bundle) = rendered.as_ref() {
-                    print_build_summary(&out_dir, &bundle.manifest, args.json)?;
-                }
-                return Ok(());
-            }
-            PipelineEffect::Abort(message) => return Err(CliError::new(message)),
-        };
-    }
-
-    Ok(())
+/// Formats a `{err_prefix}: {err}` failure off the hot path.
+#[cold]
+#[inline(never)]
+fn prefixed_err(err_prefix: &str, err: &dyn std::fmt::Display) -> CliError {
+    CliError::new(format!("{err_prefix}: {err}"))
 }
 
 fn write_json_pretty_stdout(value: &serde_json::Value, err_prefix: &str) -> Result<(), CliError> {
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     serde_json::to_writer_pretty(&mut writer, value)
-        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))?;
+        .map_err(|e| prefixed_err(err_prefix, &e))?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
-        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))
+        .map_err(|e| prefixed_err(err_prefix, &e))
 }
 
 fn run_verify(bundle_dir: &Path, json_output: bool) -> Result<(), CliError> {
@@ -388,7 +118,7 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
     widths.sort_unstable();
     widths.dedup();
     if widths.len() > MAX_VIEWPORTS {
-        return Err(CliError::usage(format!(
+        return Err(usage_fmt(format_args!(
             "too many --width values ({}); maximum is {MAX_VIEWPORTS}",
             widths.len()
         )));
@@ -404,9 +134,9 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
         Some(raw) => {
             let parsed = raw
                 .parse::<f32>()
-                .map_err(|_| CliError::usage(format!("invalid --scale '{raw}'")))?;
+                .map_err(|_| usage_fmt(format_args!("invalid --scale '{raw}'")))?;
             if !(parsed.is_finite() && parsed > 0.0 && parsed <= 16.0) {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "invalid --scale '{raw}'; expected finite number in (0, 16]"
                 )));
             }
@@ -422,9 +152,9 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
         Some(raw) => {
             let parsed = raw
                 .parse::<f64>()
-                .map_err(|_| CliError::usage(format!("invalid --handoff-displacement '{raw}'")))?;
+                .map_err(|_| usage_fmt(format_args!("invalid --handoff-displacement '{raw}'")))?;
             if !(parsed.is_finite() && parsed >= 0.0) {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "invalid --handoff-displacement '{raw}'; expected finite number >= 0"
                 )));
             }
@@ -437,34 +167,10 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from("target").join("rune-preview").join(&slug));
-    let title = args
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(story)
-        .to_owned();
-    let fixture_id = args
-        .fixture
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&slug)
-        .to_owned();
-    let font_pack_id = args
-        .font_pack
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_FONT_PACK)
-        .to_owned();
-    let virtual_clock = args
-        .clock
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_VIRTUAL_CLOCK)
-        .to_owned();
+    let title = trimmed_or(args.title.as_deref(), story);
+    let fixture_id = trimmed_or(args.fixture.as_deref(), &slug);
+    let font_pack_id = trimmed_or(args.font_pack.as_deref(), DEFAULT_FONT_PACK);
+    let virtual_clock = trimmed_or(args.clock.as_deref(), DEFAULT_VIRTUAL_CLOCK);
 
     if args.head.is_none()
         && args.variant.is_some()
@@ -489,6 +195,15 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
         handoff_displacement,
         out_dir,
     })
+}
+
+/// Trims `value`, falling back to `default` when it is absent or blank.
+fn trimmed_or(value: Option<&str>, default: &str) -> String {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default)
+        .to_owned()
 }
 
 fn assemble_bundle(

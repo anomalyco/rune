@@ -9,6 +9,14 @@ pub(in crate::runtime) fn take_cleared<T>(v: &mut Vec<T>) -> Vec<T> {
     out
 }
 
+/// Identity of a text layout released by `release_kept_layouts` before measuring, so `apply`
+/// can preserve paint epochs for rebuilt text nodes that kept the exact same cached layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum ReleasedLayoutId {
+    Single(crate::text::LayoutId),
+    Paragraphs(std::num::NonZeroU64),
+}
+
 #[derive(Default)]
 pub(crate) struct ApplyScratch {
     pub(in crate::runtime) culled: Vec<bool>,
@@ -18,6 +26,12 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) new_set: HashSet<NodeId>,
     pub(in crate::runtime) order: Vec<NodeId>,
     pub(in crate::runtime) order_seen: HashSet<NodeId>,
+    pub(in crate::runtime) live_by_id: HashMap<NodeId, row_reorder::LiveRow>,
+    pub(in crate::runtime) exit_parents: HashSet<NodeId>,
+    pub(in crate::runtime) opened: Vec<NodeId>,
+    pub(in crate::runtime) shut: Vec<NodeId>,
+    pub(in crate::runtime) reopened: Vec<(usize, bool, bool)>,
+    pub(in crate::runtime) held_folds: Vec<(NodeId, f32)>,
     pub(in crate::runtime) time_scales: Vec<f32>,
     pub(in crate::runtime) arrivals: Vec<(Rc<str>, usize, bool)>,
     pub(in crate::runtime) mounted: Vec<bool>,
@@ -38,9 +52,9 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) old_ids: Vec<NodeId>,
     pub(in crate::runtime) moved_spans: Vec<(usize, usize)>,
     pub(in crate::runtime) remap: Vec<Option<usize>>,
-    /// `TextSystem::layout_id` of each old single-layout text released by `release_kept_layouts`,
-    /// indexed by old node index, so `apply` can check whether a rebuilt text kept the same layout.
-    pub(in crate::runtime) released_layouts: Vec<Option<(NodeId, crate::text::LayoutId)>>,
+    /// Cached layout identity of each old text released by `release_kept_layouts`, indexed by old
+    /// node index, so `apply` can check whether a rebuilt text kept the same layout.
+    pub(in crate::runtime) released_layouts: Vec<Option<(NodeId, ReleasedLayoutId)>>,
     /// Whether the currently committed `tree.nodes` contains any revealed secure field or
     /// redacted text, gating `apply`'s conceal-detection scan. Retained across `rest()`.
     pub(in crate::runtime) has_revealed: bool,
@@ -141,6 +155,14 @@ impl ApplyScratch {
         shrink_clear(&mut self.order, 64);
         self.order_seen.clear();
         shrink_set(&mut self.order_seen, 64);
+        self.live_by_id.clear();
+        crate::runtime::rest::shrink_map(&mut self.live_by_id, 64);
+        self.exit_parents.clear();
+        shrink_set(&mut self.exit_parents, 64);
+        shrink_clear(&mut self.opened, 64);
+        shrink_clear(&mut self.shut, 64);
+        shrink_clear(&mut self.reopened, 64);
+        shrink_clear(&mut self.held_folds, 64);
         shrink_clear(&mut self.time_scales, 64);
         shrink_clear(&mut self.arrivals, 64);
         shrink_clear(&mut self.mounted, 64);
@@ -174,6 +196,12 @@ impl ApplyScratch {
             + self.new_set.capacity() * size_of::<NodeId>()
             + self.order.capacity() * size_of::<NodeId>()
             + self.order_seen.capacity() * size_of::<NodeId>()
+            + self.live_by_id.capacity() * (size_of::<(NodeId, row_reorder::LiveRow)>() + 1)
+            + self.exit_parents.capacity() * (size_of::<NodeId>() + 1)
+            + self.opened.capacity() * size_of::<NodeId>()
+            + self.shut.capacity() * size_of::<NodeId>()
+            + self.reopened.capacity() * size_of::<(usize, bool, bool)>()
+            + self.held_folds.capacity() * size_of::<(NodeId, f32)>()
             + self.time_scales.capacity() * size_of::<f32>()
             + self.arrivals.capacity() * size_of::<(Rc<str>, usize, bool)>()
             + self.mounted.capacity() * size_of::<bool>()
@@ -189,7 +217,7 @@ impl ApplyScratch {
             + self.old_ids.capacity() * size_of::<NodeId>()
             + self.moved_spans.capacity() * size_of::<(usize, usize)>()
             + self.remap.capacity() * size_of::<Option<usize>>()
-            + self.released_layouts.capacity() * size_of::<Option<(NodeId, crate::text::LayoutId)>>()
+            + self.released_layouts.capacity() * size_of::<Option<(NodeId, ReleasedLayoutId)>>()
             + self.pruned.capacity() * size_of::<Node>()
             + self.entering_ids.capacity() * size_of::<NodeId>()
             + self.virtual_scroll_owners.capacity()
@@ -219,7 +247,7 @@ impl RuntimeCore {
             let Some(ln) = nodes.get(li) else {
                 continue;
             };
-            if ln.id != list_id || ln.hidden || !ln.virtual_list() {
+            if ln.id != list_id || ln.hidden() || !ln.virtual_list() {
                 continue;
             }
             let resolved_scroll = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
@@ -267,7 +295,7 @@ impl RuntimeCore {
             else {
                 continue;
             };
-            if ii >= nodes.len() || nodes[ii].hidden {
+            if ii >= nodes.len() || nodes[ii].hidden() {
                 continue;
             }
             let mut cur = Some(ii);

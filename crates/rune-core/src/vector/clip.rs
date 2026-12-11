@@ -68,13 +68,15 @@ pub(super) fn extract_convex_clip(path: &Path, world_transform: Affine2) -> Opti
 
 pub(super) fn clip_poly_against_convex(mut poly: Vec<[f32; 2]>, clip: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let cn = clip.len();
+    // Two buffers trade places after each clip edge instead of allocating one per edge.
+    let mut out = Vec::with_capacity(poly.len() + 2);
     for i in 0..cn {
         if poly.len() < 3 {
             return Vec::new();
         }
         let a = clip[i];
         let b = clip[(i + 1) % cn];
-        let mut out = Vec::with_capacity(poly.len() + 2);
+        out.clear();
         let mut prev = poly[poly.len() - 1];
         let mut prev_d = cross2(a, b, prev);
         for &curr in &poly {
@@ -106,7 +108,7 @@ pub(super) fn clip_poly_against_convex(mut poly: Vec<[f32; 2]>, clip: &[[f32; 2]
             prev = curr;
             prev_d = curr_d;
         }
-        poly = out;
+        std::mem::swap(&mut poly, &mut out);
     }
     if poly.len() < 3 { Vec::new() } else { poly }
 }

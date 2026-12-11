@@ -70,115 +70,11 @@ impl<S: 'static> AppSpec<S> {
     }
 }
 
-/// Window frame options. Elements marked `.window_drag()` move the window on every platform;
-/// a double press there zooms (macOS follows System Settings' titlebar double-click action;
-/// elsewhere it toggles maximised).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Chrome {
-    /// macOS: the content view fills the window under a transparent, title-less titlebar (the
-    /// app draws its own titlebar area). Off: a standard titled window. Other platforms keep
-    /// their native frame either way.
-    pub full_size_content: bool,
-    /// macOS: the close button's top-left, in points from the window's top-left, kept there
-    /// across resizes and full screen (Electron's `trafficLightPosition`). `None` leaves
-    /// AppKit's placement. The three buttons keep AppKit's own size and spacing.
-    pub traffic_lights: Option<(f32, f32)>,
-    /// macOS: only `.window_drag()` regions move the window, so content under a full-size
-    /// titlebar stays clickable (Electron's app regions). Off: AppKit's titlebar band drags too.
-    /// Applies only to this window's content view when borderless or full-size-content.
-    /// Ordinary titled windows and NSPanel overlays keep their native behaviour.
-    pub drag_regions: bool,
-}
-
-impl Chrome {
-    pub const DEFAULT: Chrome = Chrome { full_size_content: true, traffic_lights: None, drag_regions: false };
-    /// Headless `--chrome` overlay and checks: macOS 26 draws 14 pt buttons on a 23 pt pitch.
-    pub const TRAFFIC_LIGHT: f32 = 14.0;
-    pub const TRAFFIC_PITCH: f32 = 23.0;
-
-    /// Where macOS will draw the three buttons (x, y, w, h in points), assuming macOS 26 metrics
-    /// and AppKit's default origin (7, 6) when unpositioned.
-    pub fn traffic_light_rects(&self) -> Option<[[f32; 4]; 3]> {
-        self.traffic_light_rects_in(0.0, false)
-    }
-
-    /// Where macOS will draw the three buttons (x, y, w, h in points) inside a window `width`
-    /// points wide; right to left mirrors them to the right edge with Close outermost, matching
-    /// native macOS placement and [`Chrome::titlebar_inset`].
-    pub(crate) fn traffic_light_rects_in(&self, width: f32, rtl: bool) -> Option<[[f32; 4]; 3]> {
-        if !self.full_size_content && self.traffic_lights.is_none() {
-            return None;
-        }
-        let (x, y) = self.traffic_lights.unwrap_or((7.0, 6.0));
-        Some(std::array::from_fn(|i| {
-            let at = x + i as f32 * Self::TRAFFIC_PITCH;
-            let left = if rtl { width - at - Self::TRAFFIC_LIGHT } else { at };
-            [left, y, Self::TRAFFIC_LIGHT, Self::TRAFFIC_LIGHT]
-        }))
-    }
-
-    /// The trailing edge of [`Chrome::traffic_light_rects`]' zoom button, or 0 without them:
-    /// what [`Cx::titlebar_inset`](crate::Cx::titlebar_inset) reports in a headless run.
-    pub fn titlebar_inset(&self) -> f32 {
-        self.traffic_light_rects().map_or(0.0, |r| r[2][0] + r[2][2])
-    }
-}
-
-impl Default for Chrome {
-    fn default() -> Self {
-        Chrome::DEFAULT
-    }
-}
-
 type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
 
 static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static APP_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
-
-thread_local! {
-    // Active thread-local `extra_args` slice for fallible `try_run*` calls so consecutive and
-    // parallel tests stay isolated without latching the process-wide `EXTRA` `OnceLock`.
-    static SCOPED_EXTRA: std::cell::Cell<Option<&'static [String]>> = const { std::cell::Cell::new(None) };
-}
-
-fn intern_extra_args(extra: Vec<String>) -> &'static [String] {
-    if extra.is_empty() { return &[]; }
-    static POOL: std::sync::Mutex<Vec<&'static [String]>> = std::sync::Mutex::new(Vec::new());
-    let mut pool = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&existing) = pool.iter().find(|s| **s == extra.as_slice()) {
-        return existing;
-    }
-    let leaked: &'static [String] = Box::leak(extra.into_boxed_slice());
-    pool.push(leaked);
-    leaked
-}
-
-/// Scopes [`extra_args`] to the current thread and restores the previous value on drop
-/// (including during unwind).
-#[must_use = "hold the guard for the duration of the scoped run"]
-pub(crate) struct ExtraArgsGuard {
-    prev: Option<&'static [String]>,
-}
-
-impl ExtraArgsGuard {
-    pub(crate) fn push(extra: Vec<String>) -> Self {
-        let slice = intern_extra_args(extra);
-        let prev = SCOPED_EXTRA.with(|slot| slot.replace(Some(slice)));
-        Self { prev }
-    }
-}
-
-impl Drop for ExtraArgsGuard {
-    fn drop(&mut self) {
-        SCOPED_EXTRA.with(|slot| slot.set(self.prev));
-    }
-}
-
-/// Latches `extra` into the process-wide `EXTRA` slot (for CLI `run*` entry points).
-pub(crate) fn set_process_extra_args(extra: Vec<String>) {
-    EXTRA.set(extra).ok();
-}
 
 /// Whether a run latches process-wide CLI/headless state (`App::run`, `run_windows*`) or scopes
 /// it to the calling thread via RAII guards (`App::try_run`, `try_run_windows*`).
@@ -249,7 +145,14 @@ pub(crate) fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<
     if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(path, text).map_err(|e| path_error(path, &e))
+}
+
+/// `"{path}: {err}"` for a failed file operation, outlined so callers' success paths stay small.
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cold] #[inline(never)]
+pub(crate) fn path_error(path: &std::path::Path, err: &dyn std::fmt::Display) -> String {
+    format!("{}: {err}", path.display())
 }
 
 /// The default application id windows report to the desktop (Wayland `app_id`, X11 `WM_CLASS`),
@@ -281,20 +184,6 @@ fn set_app_id_in(slot: &std::sync::OnceLock<String>, id: impl Into<String>) {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn app_id_in(slot: &std::sync::OnceLock<String>) -> Option<&str> {
     slot.get().map(String::as_str)
-}
-
-/// Command-line arguments Rune didn't recognise, in order, for the app to interpret. Ready
-/// before any window: called before `run` (to pick the file a window opens, say), it reads
-/// Rune's flags from the process's arguments as `run` will, `--help` and a malformed flag
-/// included. In a release build without Rune's `tooling` feature, Rune parses no process flags
-/// and returns every argument untouched. The first read wins, so an app that passes `App::args`
-/// reads this after `run` starts.
-pub fn extra_args() -> &'static [String] {
-    if let Some(scoped) = SCOPED_EXTRA.with(std::cell::Cell::get) {
-        return scoped;
-    }
-    if EXTRA.get().is_none() { Args::parse(); }
-    EXTRA.get().map_or(&[], |v| v.as_slice())
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "ios", desktop_embed, test)), allow(dead_code))]
@@ -375,8 +264,10 @@ pub(crate) fn runtime_for_configured<S: 'static>(
     rt
 }
 
+mod app_args;
 #[path = "tooling/args.rs"]
 mod args;
+mod chrome_spec;
 #[path = "tooling/crop.rs"]
 mod crop;
 mod discovery;
@@ -404,8 +295,11 @@ mod strip;
 #[path = "tooling/trace.rs"]
 mod trace;
 
+pub use app_args::extra_args;
+pub(crate) use app_args::{ExtraArgsGuard, set_process_extra_args};
 pub use args::{Args, is_headless};
 pub use args::{RELAUNCH_DROPS, without_relaunch_drops};
+pub use chrome_spec::Chrome;
 pub use flags::{FlagSpec, FlagValue, flags};
 pub use frame_sink::{CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink, capture_color_info, frame_sink_fn};
 pub(crate) use args::*;
@@ -685,16 +579,27 @@ pub(crate) fn with_scene<S: 'static>(spec: &AppSpec<S>, mut s: S, scene: Option<
     s
 }
 
+struct SceneList<'a, S>(&'a [(&'static str, fn(&mut S))]);
+
+impl<S> std::fmt::Display for SceneList<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (name, _)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(name)?;
+        }
+        Ok(())
+    }
+}
+
 /// Resolves `name` in `spec.scenes`, returning the scene callback or the CLI error message.
 pub(crate) fn resolve_scene<S: 'static>(spec: &AppSpec<S>, name: &str) -> Result<fn(&mut S), String> {
     spec.scenes
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, f)| *f)
-        .ok_or_else(|| {
-            let names: Vec<_> = spec.scenes.iter().map(|(n, _)| *n).collect();
-            format!("no scene {name:?}; scenes: {}", names.join(", "))
-        })
+        .ok_or_else(|| format!("no scene {name:?}; scenes: {}", SceneList(spec.scenes)))
 }
 
 /// Applies the named scene to `s`, returning an error when `scene` is not in `spec.scenes`.
@@ -722,7 +627,7 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
         None => {
             #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
             {
-                let (w, h) = ::image::image_dimensions(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let (w, h) = ::image::image_dimensions(path).map_err(|e| path_error(path, &e))?;
                 Ok((f64::from(w) / scale, f64::from(h) / scale))
             }
             #[cfg(all(target_arch = "wasm32", not(feature = "png")))]

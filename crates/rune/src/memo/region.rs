@@ -7,6 +7,7 @@ use std::hash::Hash;
 
 use crate::El;
 
+use super::key::{IntoMemoKey, MemoKeySlot};
 use super::{hash_of, memo_inner};
 
 /// The version every [`region`] passes: a region's reads are its version.
@@ -26,7 +27,7 @@ const REGION: u64 = 0x7265_6769_6f6e_0001;
 /// [`El::virtual_rows`](crate::El::virtual_rows) with a `region` or `memo` per mounted row.
 #[inline]
 #[cfg_attr(debug_assertions, track_caller)]
-pub fn region(id: impl Into<String>, build: impl FnOnce() -> El) -> El {
+pub fn region(id: impl IntoMemoKey, build: impl FnOnce() -> El) -> El {
     region_with(id, (), build)
 }
 
@@ -35,20 +36,22 @@ pub fn region(id: impl Into<String>, build: impl FnOnce() -> El) -> El {
 /// caller. Debug builds check its reuse as `region`'s.
 #[inline]
 #[cfg_attr(debug_assertions, track_caller)]
-pub fn region_with(id: impl Into<String>, inputs: impl Hash, build: impl FnOnce() -> El) -> El {
+pub fn region_with(id: impl IntoMemoKey, inputs: impl Hash, build: impl FnOnce() -> El) -> El {
+    let mut key = Some(id);
     let mut build = Some(build);
-    region_inner(id.into(), hash_of(&(REGION, inputs)), &mut || build.take().expect("a region builds once")())
+    region_inner(&mut key, hash_of(&(REGION, inputs)), &mut || {
+        build.take().expect("a region builds once")()
+    })
 }
 
 #[cfg_attr(debug_assertions, track_caller)]
-fn region_inner(key: String, version: u64, build: &mut dyn FnMut() -> El) -> El {
+fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut() -> El) -> El {
     #[cfg(not(debug_assertions))]
     {
         memo_inner(key, version, true, build)
     }
     #[cfg(debug_assertions)]
     {
-        let check = key.clone();
         let mut called = false;
         let el = memo_inner(key, version, true, &mut || {
             called = true;
@@ -56,19 +59,22 @@ fn region_inner(key: String, version: u64, build: &mut dyn FnMut() -> El) -> El 
         });
         // Reused: debug builds build it again to show it was right to.
         if !called {
+            let check = key.as_str();
             // memo_inner keys the cached root; compare the fresh tree with that same key.
             let fresh = {
                 let _verify = Verification::enter();
-                build().key(check.clone())
+                build().key(check)
             };
             let (mut a, mut b) = (Vec::new(), Vec::new());
             print_el(&el, "", &mut a);
             print_el(&fresh, "", &mut b);
             if let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) {
                 REGION_WARNINGS.with_borrow_mut(|w| {
-                    if w.iter().any(|x: &String| x.starts_with(&format!("rune: region {check:?} "))) { return; }
+                    // One prefix for the whole scan, not one `format!` per earlier warning.
+                    let prefix = format!("rune: region {check:?} ");
+                    if w.iter().any(|x: &String| x.starts_with(&prefix)) { return; }
                     let warning = format!(
-                        "rune: region {check:?} was reused, but building it again gives something else at element {i}: \
+                        "{prefix}was reused, but building it again gives something else at element {i}: \
                          reused {:?}, built {:?}. It reads state that isn't Tracked.",
                         a.get(i).map_or("(none)", String::as_str), b.get(i).map_or("(none)", String::as_str));
                     eprintln!("{warning}");
@@ -97,7 +103,7 @@ pub fn region_warnings() -> Vec<String> {
 /// without its handlers. What a region's debug check compares.
 #[cfg(debug_assertions)]
 pub(crate) fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
-    let path = format!("{parent}/{}", el.key.as_deref().unwrap_or("#"));
+    let path = [parent, "/", el.key.as_deref().unwrap_or("#")].concat();
     let text = el.text.as_ref().map(|t| {
         let content = if t.redacted { "[redacted]" } else { t.display_str(el.cold.get().and_then(|c| c.input.as_deref())) };
         format!("{content:?} {:?} {}/{} {} spans", t.color, t.style.size, t.style.weight, t.spans.len())

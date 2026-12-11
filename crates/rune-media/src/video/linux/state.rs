@@ -27,6 +27,8 @@ pub(super) const MISSING_GSTREAMER_HINT: &str =
 
 /// Formats a clear diagnostic when a required GStreamer shared library cannot be loaded via
 /// `dlopen` on a minimal Linux host.
+#[cold]
+#[inline(never)]
 pub(super) fn format_missing_library_error(library: &str, detail: &str) -> String {
     let detail = detail.trim();
     if detail.is_empty() {
@@ -39,11 +41,22 @@ pub(super) fn format_missing_library_error(library: &str, detail: &str) -> Strin
 }
 
 /// Formats a clear diagnostic when a required GStreamer plugin element factory is missing.
+#[cold]
+#[inline(never)]
 pub(super) fn format_missing_element_error(element: &str) -> String {
     format!("GStreamer element '{element}' is not installed; {MISSING_GSTREAMER_HINT}")
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Formats a GStreamer bus error message concisely without leaking raw multiline debug dumps.
+#[cold]
+#[inline(never)]
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
     let msg = message.trim();
     let base = if msg.is_empty() { "GStreamer playback error" } else { msg };
@@ -51,8 +64,7 @@ pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
         .map(str::trim)
         .filter(|d| !d.is_empty())
         .and_then(|d| {
-            let lower = d.to_ascii_lowercase();
-            if lower.contains("missing") && lower.contains("plugin") {
+            if contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin") {
                 Some("missing GStreamer codec plugin")
             } else {
                 None
@@ -84,7 +96,7 @@ pub(super) fn validate_headers(headers: &[(String, String)]) -> Result<(), Strin
             return Err("invalid HTTP request header name".into());
         }
         if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-            return Err(format!("invalid HTTP request header value for '{trimmed}'"));
+            return Err(invalid(format_args!("invalid HTTP request header value for '{trimmed}'")));
         }
     }
     Ok(())
@@ -133,25 +145,28 @@ pub(super) fn validate_url(url: &str) -> Result<String, String> {
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return Err("media URL is missing a scheme".into());
     };
-    let scheme_lower = scheme.to_ascii_lowercase();
-    match scheme_lower.as_str() {
-        "http" | "https" | "rtsp" | "rtsps" | "rtp" | "udp" => {
-            if rest.is_empty() {
-                return Err("media URL has an empty host".into());
-            }
+    if scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("rtsp")
+        || scheme.eq_ignore_ascii_case("rtsps")
+        || scheme.eq_ignore_ascii_case("rtp")
+        || scheme.eq_ignore_ascii_case("udp")
+    {
+        if rest.is_empty() {
+            return Err("media URL has an empty host".into());
+        }
+        Ok(trimmed.to_owned())
+    } else if scheme.eq_ignore_ascii_case("file") {
+        // Only local file URLs (`file:///...` or `file://localhost/...`) are permitted.
+        if rest.starts_with('/') {
             Ok(trimmed.to_owned())
+        } else if let Some(after) = rest.strip_prefix("localhost/") {
+            Ok(format!("file:///{after}"))
+        } else {
+            Err("unsupported file URL host (only local file:/// URLs are allowed)".into())
         }
-        "file" => {
-            // Only local file URLs (`file:///...` or `file://localhost/...`) are permitted.
-            if rest.starts_with('/') {
-                Ok(trimmed.to_owned())
-            } else if let Some(after) = rest.strip_prefix("localhost/") {
-                Ok(format!("file:///{after}"))
-            } else {
-                Err("unsupported file URL host (only local file:/// URLs are allowed)".into())
-            }
-        }
-        _ => Err(format!("unsupported media URL scheme '{scheme_lower}'")),
+    } else {
+        Err(invalid(format_args!("unsupported media URL scheme '{}'", scheme.to_ascii_lowercase())))
     }
 }
 
@@ -192,7 +207,7 @@ pub(super) fn path_to_file_uri(path: &Path) -> Result<String, String> {
         path.to_path_buf()
     } else {
         std::env::current_dir()
-            .map_err(|e| format!("could not resolve current directory: {e}"))?
+            .map_err(|e| invalid(format_args!("could not resolve current directory: {e}")))?
             .join(path)
     };
     let meta = std::fs::metadata(&abs).map_err(|e| {
@@ -203,7 +218,7 @@ pub(super) fn path_to_file_uri(path: &Path) -> Result<String, String> {
         }
     })?;
     if !meta.is_file() {
-        return Err(format!("not a file: {}", path.display()));
+        return Err(invalid(format_args!("not a file: {}", path.display())));
     }
     let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
     let Some(s) = canonical.to_str() else {
@@ -441,4 +456,11 @@ pub(super) fn next_due(c: &Control, now: Instant) -> Option<Instant> {
         }
         _ => None,
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

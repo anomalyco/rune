@@ -4,11 +4,15 @@ use super::imported::needs_submit_tracking;
 #[cfg(target_os = "macos")]
 use super::imported::stage_wgpu_waits;
 pub use super::imported::{ImportResidency, ImportedSurface};
-use super::{supports_16bit_unorm, upload};
 #[cfg(not(target_arch = "wasm32"))]
 use super::completion::{CompletionWorker, Parked};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod frame;
+mod residency;
+
+use frame::ImportResult;
 
 /// Maximum tracked frames queued in `pending_submit` when a standalone `SurfaceImporter` user
 /// never calls `SurfaceImporter::submit`, preventing unbounded retention.
@@ -42,7 +46,7 @@ pub struct SurfaceImporter {
     cache: HashMap<usize, CachedImport>,
     frame_gen: AtomicU64,
     last_prune_gen: u64,
-    pending_submit: Mutex<Vec<Arc<Imported>>>,
+    pending_submit: Mutex<VecDeque<Arc<Imported>>>,
     #[cfg(not(target_arch = "wasm32"))]
     completion: Mutex<Option<CompletionWorker>>,
     #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
@@ -86,7 +90,7 @@ impl SurfaceImporter {
             cache: HashMap::new(),
             frame_gen: AtomicU64::new(0),
             last_prune_gen: 0,
-            pending_submit: Mutex::new(Vec::new()),
+            pending_submit: Mutex::new(VecDeque::new()),
             #[cfg(not(target_arch = "wasm32"))]
             completion: Mutex::new(None),
             #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
@@ -407,7 +411,7 @@ impl SurfaceImporter {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn take_pending_submit(&self) -> Vec<Arc<Imported>> {
+    pub(super) fn take_pending_submit(&self) -> VecDeque<Arc<Imported>> {
         std::mem::take(&mut *self.pending_submit.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -425,7 +429,7 @@ impl SurfaceImporter {
         &self,
         queue: &wgpu::Queue,
         encoder: wgpu::CommandEncoder,
-        in_flight: Vec<Arc<Imported>>,
+        in_flight: VecDeque<Arc<Imported>>,
         completion: Option<&CompletionWorker>,
     ) -> wgpu::SubmissionIndex {
         self.advance_gen();
@@ -548,10 +552,10 @@ impl SurfaceImporter {
             let mut pending = self.pending_submit.lock().unwrap_or_else(|e| e.into_inner());
             if pending.iter().any(|existing| Arc::ptr_eq(&existing.frame, &imported.frame)) { return; }
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "android"))]
-            let evicted = (pending.len() >= MAX_PENDING_SUBMIT).then(|| pending.remove(0));
+            let evicted = if pending.len() >= MAX_PENDING_SUBMIT { pending.pop_front() } else { None };
             #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "android")))]
             let evicted: Option<Arc<Imported>> = None;
-            pending.push(imported.clone());
+            pending.push_back(imported.clone());
             evicted
         };
         drop(evicted);
@@ -569,221 +573,4 @@ impl SurfaceImporter {
         });
         worker.wake();
     }
-
-    fn import_frame(
-        &mut self,
-        queue: &wgpu::Queue,
-        surface: usize,
-        frame: Arc<Frame>,
-        batch: bool,
-    ) -> Result<ImportResult, String> {
-        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
-        let _ = surface;
-        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
-        let _ = batch;
-        let device = &self.device;
-        let max_dim = self.max_texture_dimension_2d;
-        let (textures, reusable, lease) = match &frame.source {
-            // Checks the size itself, so every failure reaches the producer.
-            #[cfg(target_os = "linux")]
-            Source::Dmabuf(d) => match linux::import(&mut self.linux, device, queue, surface, d, max_dim, batch)? {
-                fence::ImportStep::Ready((textures, reusable)) => (textures, reusable, None),
-                fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
-            },
-            #[cfg(target_os = "android")]
-            Source::HardwareBuffer(b) => match android::import(&mut self.android, device, queue, surface, b, max_dim, batch)? {
-                fence::ImportStep::Ready((textures, lease)) => {
-                    let reusable = lease.is_some();
-                    (textures, reusable, lease)
-                }
-                fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
-            },
-            _ if frame.size.iter().any(|v| *v > max_dim) => {
-                return Err("video dimensions exceed this GPU device's texture limit".into());
-            }
-            Source::Bytes(b) => match b.format {
-                Format::Bgra => {
-                    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-                    let a = {
-                        // WebGL2 lacks GL_BGRA in texSubImage2D; swizzle into Rgba8Unorm so
-                        // placeholders and ByteFrames work identically on WebGPU and WebGL2.
-                        let mut rgba = b.planes[0].clone();
-                        for px in rgba.as_chunks_mut::<4>().0 {
-                            px.swap(0, 2);
-                        }
-                        upload(device, queue, b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &rgba)
-                    };
-                    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-                    let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::Bgra8Unorm, &b.planes[0]);
-                    ([a.clone(), a], false, None)
-                }
-                Format::Rgba16Float => {
-                    let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::Rgba16Float, &b.planes[0]);
-                    ([a.clone(), a], false, None)
-                }
-                Format::Nv12Video | Format::Nv12Full => {
-                    let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::R8Unorm, &b.planes[0]);
-                    let c = upload(device, queue, b.width / 2, b.height / 2, wgpu::TextureFormat::Rg8Unorm, &b.planes[1]);
-                    ([a, c], false, None)
-                }
-                Format::P010Video | Format::P010Full => {
-                    if !supports_16bit_unorm(device) {
-                        return Err(
-                            "10-bit P010 upload requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices"
-                                .into(),
-                        );
-                    }
-                    let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::R16Unorm, &b.planes[0]);
-                    let c = upload(device, queue, b.width / 2, b.height / 2, wgpu::TextureFormat::Rg16Unorm, &b.planes[1]);
-                    ([a, c], false, None)
-                }
-            },
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-            Source::WebVideo(wv) => {
-                let video = wv.video();
-                if video.ready_state() < 2 {
-                    return Err("video frame is not yet decoded".into());
-                }
-                let [width, height] = frame.size;
-                if [video.video_width(), video.video_height()] != frame.size {
-                    return Err("video dimensions changed before upload".into());
-                }
-                let reusable_tex = self.cache.get(&surface).and_then(|entry| {
-                    (!entry.exported && matches!(entry.imported.frame.source, Source::WebVideo(_)))
-                        .then(|| &entry.imported.textures[0])
-                        .filter(|tex| tex.width() == width && tex.height() == height)
-                        .cloned()
-                });
-                let tex = reusable_tex.unwrap_or_else(|| {
-                    let mut desc = super::descriptor(width, height, wgpu::TextureFormat::Rgba8Unorm);
-                    // WebGPU requires RENDER_ATTACHMENT alongside COPY_DST for copyExternalImageToTexture.
-                    desc.usage |= wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
-                    device.create_texture(&desc)
-                });
-                queue.copy_external_image_to_texture(
-                    &wgpu::CopyExternalImageSourceInfo {
-                        source: wgpu::ExternalImageSource::HTMLVideoElement(video.clone()),
-                        origin: wgpu::Origin2d::ZERO,
-                        flip_y: false,
-                    },
-                    wgpu::CopyExternalImageDestInfo {
-                        texture: &tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                        color_space: wgpu::PredefinedColorSpace::Srgb,
-                        premultiplied_alpha: false,
-                    },
-                    wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                );
-                ([tex.clone(), tex], true, None)
-            }
-            #[cfg(target_os = "macos")]
-            Source::PixelBuffer(b) => {
-                if self.macos.is_none() {
-                    self.macos = Some(macos::Importer::new(device)?);
-                }
-                match objc2::rc::autoreleasepool(|_| self.macos.as_ref().unwrap().import(queue, b, frame.format, frame.size))? {
-                    fence::ImportStep::Ready(textures) => (textures, false, None),
-                    fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
-                }
-            }
-            #[cfg(target_os = "windows")]
-            Source::Shared(t) => {
-                if self.windows.is_none() {
-                    self.windows = Some(windows::Importer::new(device)?);
-                }
-                let importer = self.windows.as_mut().unwrap();
-                let step = if batch { importer.import_batched(queue, surface, t)? } else { importer.import(queue, surface, t)? };
-                match step {
-                    fence::ImportStep::Ready((textures, lease)) => { let r = lease.is_some(); (textures, r, lease) }
-                    fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
-                }
-            }
-            #[cfg(target_os = "windows")]
-            Source::Decoded(planes, value) => {
-                if self.windows.is_none() {
-                    self.windows = Some(windows::Importer::new(device)?);
-                }
-                (self.windows.as_mut().unwrap().import_decoded(queue, planes, *value)?, true, None)
-            }
-        };
-        Ok(ImportResult::Ready(Imported { frame, textures, reusable, _lease: lease }))
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn live_planes(&self) -> usize {
-        self.macos.as_ref().map_or(0, |i| i.live_planes.load(Ordering::SeqCst))
-    }
-
-    #[cfg(all(test, target_os = "windows"))]
-    pub(crate) fn windows_importer(&self) -> Option<&windows::Importer> {
-        self.windows.as_ref()
-    }
-
-    /// Zero-allocation logical GPU residency snapshot for imported native-surface textures and
-    /// unleased platform copy pools, deduplicating frames shared between `cache` and `pending_submit`.
-    pub fn residency(&self) -> ImportResidency {
-        let (mut out, mut seen, mut seen_len) = (ImportResidency::default(), [0usize; 64], 0usize);
-        if let Ok(pending) = self.pending_submit.try_lock() {
-            for imp in pending.iter() {
-                let ptr = Arc::as_ptr(imp).addr();
-                if seen[..seen_len].contains(&ptr) { continue; }
-                if seen_len < seen.len() { seen[seen_len] = ptr; seen_len += 1; }
-                let (bytes, planes) = imp.logical_plane_bytes();
-                out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
-                out.used_bytes = out.used_bytes.saturating_add(bytes);
-                out.in_flight_bytes = out.in_flight_bytes.saturating_add(bytes);
-                out.allocations = out.allocations.saturating_add(planes);
-            }
-        }
-        let frame_gen = self.frame_gen.load(Ordering::Acquire);
-        for entry in self.cache.values() {
-            let ptr = Arc::as_ptr(&entry.imported).addr();
-            if !seen[..seen_len].contains(&ptr) {
-                let (bytes, planes) = entry.imported.logical_plane_bytes();
-                out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
-                out.used_bytes = out.used_bytes.saturating_add(bytes);
-                if entry.direct && entry.last_direct_gen < frame_gen {
-                    out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
-                } else {
-                    out.pinned_bytes = out.pinned_bytes.saturating_add(bytes);
-                }
-                out.allocations = out.allocations.saturating_add(planes);
-            }
-        }
-        #[cfg(target_os = "windows")]
-        if let Some(win) = &self.windows {
-            let (bytes, slots) = win.idle_pool_residency();
-            out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
-            out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
-            out.allocations = out.allocations.saturating_add(slots);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(linux) = &self.linux {
-            let (bytes, slots) = linux.idle_pool_residency();
-            out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
-            out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
-            out.allocations = out.allocations.saturating_add(slots);
-        }
-        #[cfg(target_os = "android")]
-        if let Some(ahb) = &self.android {
-            let (bytes, slots) = ahb.idle_pool_residency();
-            out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
-            out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
-            out.allocations = out.allocations.saturating_add(slots);
-        }
-        out
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cached_len(&self) -> usize {
-        self.cache.len()
-    }
-}
-
-enum ImportResult {
-    Ready(Imported),
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows"))]
-    Deferred(fence::WaitStep),
 }

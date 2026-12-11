@@ -1,10 +1,11 @@
 //! Sibling key checks and repair. They run on the view before virtualization, so offscreen
 //! siblings are checked too; a `virtualize` list's own rows are checked as it windows them.
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
 use crate::El;
+use crate::runtime::{HashMap, HashSet};
 
 /// Environment variable that turns duplicate sibling keys into a panic when set to `"1"`,
 /// `"true"`, `"yes"`, or `"on"`.
@@ -34,7 +35,10 @@ pub struct DuplicateKey {
 }
 
 fn parse_strict_env(raw: &str) -> bool {
-    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// Resolves whether duplicate sibling keys panic for a runtime given an explicit setting
@@ -94,16 +98,24 @@ fn env_strict_keys() -> bool {
         return res;
     }
     let primary = rune_core::env::var(STRICT_KEYS_ENV);
-    let alias = primary.is_none().then(|| rune_core::env::var(STRICT_KEYS_ALIAS_ENV)).flatten();
+    let alias = primary
+        .is_none()
+        .then(|| rune_core::env::var(STRICT_KEYS_ALIAS_ENV))
+        .flatten();
     resolve_strict(None, primary.as_deref(), alias.as_deref())
 }
 
 #[cold]
 #[inline(never)]
+#[track_caller]
 fn panic_on_duplicates(duplicates: &[DuplicateKey]) -> ! {
     let first = &duplicates[0];
     let extra = duplicates.len().saturating_sub(1);
-    let siblings = if first.sibling_count == 1 { "sibling" } else { "siblings" };
+    let siblings = if first.sibling_count == 1 {
+        "sibling"
+    } else {
+        "siblings"
+    };
     if extra == 0 {
         panic!(
             "rune: strict_keys: {} (parent {:?}, {} {siblings})",
@@ -137,7 +149,11 @@ impl KeyDiagnostics {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn non_strict() -> Self {
-        Self { warnings: None, duplicate_keys: Vec::new(), strict: Some(false) }
+        Self {
+            warnings: None,
+            duplicate_keys: Vec::new(),
+            strict: Some(false),
+        }
     }
 
     #[inline]
@@ -189,6 +205,7 @@ impl KeyDiagnostics {
     }
 
     #[inline]
+    #[track_caller]
     pub(crate) fn record_duplicates(&mut self, duplicates: Vec<DuplicateKey>) {
         if !duplicates.is_empty() {
             self.record_duplicates_cold(duplicates);
@@ -197,6 +214,7 @@ impl KeyDiagnostics {
 
     #[cold]
     #[inline(never)]
+    #[track_caller]
     fn record_duplicates_cold(&mut self, duplicates: Vec<DuplicateKey>) {
         if let Some(warnings) = self.warnings.as_mut() {
             warnings.extend(duplicates.iter().map(|d| d.message.clone()));
@@ -226,12 +244,17 @@ impl KeyDiagnostics {
 /// Whether no two of these siblings share a key. A hash collision can say false for unique
 /// keys, which only sends the caller to the exact check. Allocates nothing once `hashes` has
 /// grown to the widest parent.
-fn unique(shared: &[El], own: &[El], hashes: &mut Vec<u64>) -> bool {
+pub(crate) fn unique(shared: &[El], own: &[El], hashes: &mut Vec<u64>) -> bool {
     let keys = shared.iter().chain(own).filter_map(|c| c.key.as_deref());
     let n = keys.clone().count();
-    if n < 2 { return true; }
+    if n < 2 {
+        return true;
+    }
     if n <= 8 {
-        return keys.clone().enumerate().all(|(i, a)| keys.clone().skip(i + 1).all(|b| a != b));
+        return keys
+            .clone()
+            .enumerate()
+            .all(|(i, a)| keys.clone().skip(i + 1).all(|b| a != b));
     }
     hashes.clear();
     hashes.extend(keys.map(|k| {
@@ -254,8 +277,12 @@ fn shared_children(el: &El) -> &[El] {
 }
 
 fn clean_with(el: &El, hashes: &mut Vec<u64>) -> bool {
-    if el.memo_children().is_some_and(|m| m.duplicate_keys) { return false; }
-    if checks_siblings(el) && !unique(shared_children(el), &el.children, hashes) { return false; }
+    if el.memo_children().is_some_and(|m| m.duplicate_keys) {
+        return false;
+    }
+    if checks_siblings(el) && !unique(shared_children(el), &el.children, hashes) {
+        return false;
+    }
     el.children.iter().all(|c| clean_with(c, hashes))
 }
 
@@ -267,6 +294,7 @@ pub(crate) fn clean(root: &El) -> bool {
 }
 
 /// Whether a memo's children, as built, hold duplicate keys anywhere below the memo's root.
+#[cfg(test)]
 pub(crate) fn memo_children_have_duplicates(root: &El, children: &[El]) -> bool {
     let mut hashes = Vec::new();
     (root.cold.virtual_estimate.is_none() && !unique(children, &[], &mut hashes))
@@ -279,33 +307,44 @@ fn find(root: &El, path: &str) -> Vec<DuplicateKey> {
     fn walk(el: &El, path: &str, hashes: &mut Vec<u64>, out: &mut Vec<DuplicateKey>) {
         let shared = el.memo_children().is_some_and(|m| m.duplicate_keys);
         if checks_siblings(el) || (shared && el.cold.virtual_estimate.is_none()) {
-            let mut seen: HashMap<&str, &El> = HashMap::new();
+            let mut seen: HashMap<&str, &El> = HashMap::default();
             let mut sibling_count = 0usize;
             let start = out.len();
             for child in el.all_children() {
                 sibling_count += 1;
-                let Some(key) = child.key.as_deref() else { continue };
-                if let Some(first) = seen.get(key) {
-                    out.push(DuplicateKey {
-                        key: key.to_owned(),
-                        parent_path: path.to_owned(),
-                        sibling_count: 0,
-                        message: format!(
-                            "duplicate sibling key {key:?} under {path:?}: first at {}, again at {}; give siblings unique keys",
-                            first.key_location(), child.key_location(),
-                        ),
-                    });
-                } else {
-                    seen.insert(key, child);
-                }
+                let Some(key) = child.key.as_deref() else {
+                    continue;
+                };
+                // Single probe per keyed sibling (`entry` instead of `get` + `insert`).
+                let first = match seen.entry(key) {
+                    Entry::Occupied(e) => *e.get(),
+                    Entry::Vacant(e) => {
+                        e.insert(child);
+                        continue;
+                    }
+                };
+                out.push(DuplicateKey {
+                    key: key.to_owned(),
+                    parent_path: path.to_owned(),
+                    sibling_count: 0,
+                    message: format!(
+                        "duplicate sibling key {key:?} under {path:?}: first at {}, again at {}; give siblings unique keys",
+                        first.key_location(), child.key_location(),
+                    ),
+                });
             }
             for dup in &mut out[start..] {
                 dup.sibling_count = sibling_count;
             }
         }
         for (index, child) in el.all_children().enumerate() {
-            if clean_with(child, hashes) { continue; }
-            let segment = child.key.as_deref().map_or_else(|| format!("#{index}"), str::to_owned);
+            if clean_with(child, hashes) {
+                continue;
+            }
+            let segment = child
+                .key
+                .as_deref()
+                .map_or_else(|| format!("#{index}"), str::to_owned);
             walk(child, &format!("{path}/{segment}"), hashes, out);
         }
     }
@@ -320,25 +359,40 @@ fn root_path(root: &El) -> &str {
 
 #[cfg(test)]
 pub(crate) fn warnings(root: &El) -> Vec<String> {
-    find(root, root_path(root)).into_iter().map(|d| d.message).collect()
+    find(root, root_path(root))
+        .into_iter()
+        .map(|d| d.message)
+        .collect()
 }
 
 /// Renames each later copy of a key `key#dup1`, `key#dup2`, ... in order, skipping names
 /// already taken, so the first keeps its key. Returns each renamed index with its old key.
-pub(crate) fn rename_duplicates<'a>(keys: impl Iterator<Item = &'a mut String>) -> Vec<(usize, String)> {
+pub(crate) fn rename_duplicates<'a>(
+    keys: impl Iterator<Item = &'a mut String>,
+) -> Vec<(usize, String)> {
     let mut keys: Vec<&mut String> = keys.collect();
     // Unique keys, the usual case, are found so by borrowing them: no copy of each.
-    let mut seen: crate::runtime::HashSet<&str> = crate::runtime::HashSet::with_capacity_and_hasher(keys.len(), Default::default());
+    let mut seen: HashSet<&str> = HashSet::with_capacity_and_hasher(keys.len(), Default::default());
     if keys.iter().all(|k| seen.insert(k.as_str())) {
         return Vec::new();
     }
     drop(seen);
-    let mut taken: HashSet<String> = keys.iter().map(|k| k.to_string()).collect();
-    let mut kept: HashSet<String> = HashSet::new();
+    // Fx-hashed (app-authored sibling keys are trusted); `as_str().to_owned()` skips the
+    // `Display`-formatting `to_string` path, and `kept` is pre-sized to the key count.
+    let mut taken: HashSet<String> =
+        HashSet::with_capacity_and_hasher(keys.len(), Default::default());
+    taken.extend(keys.iter().map(|k| k.as_str().to_owned()));
+    let mut kept: HashSet<String> =
+        HashSet::with_capacity_and_hasher(keys.len(), Default::default());
     let mut renamed = Vec::new();
     for (i, key) in keys.iter_mut().enumerate() {
-        if kept.insert(key.to_string()) { continue; }
-        let name = (1..).map(|n| format!("{key}#dup{n}")).find(|k| !taken.contains(k)).unwrap();
+        if kept.insert(key.as_str().to_owned()) {
+            continue;
+        }
+        let name = (1..)
+            .map(|n| format!("{key}#dup{n}"))
+            .find(|k| !taken.contains(k))
+            .unwrap();
         taken.insert(name.clone());
         kept.insert(name.clone());
         renamed.push((i, std::mem::replace(*key, name)));
@@ -351,21 +405,29 @@ pub(crate) fn rename_duplicates<'a>(keys: impl Iterator<Item = &'a mut String>) 
 /// it still draws and keeps a stable identity across builds. Returns what it renamed; a tree
 /// without duplicates costs one allocation-free walk.
 pub(crate) fn repair(root: &mut El) -> Vec<DuplicateKey> {
-    if clean(root) { return Vec::new(); }
+    if clean(root) {
+        return Vec::new();
+    }
     let path = root_path(root).to_owned();
     repair_at(root, &path)
 }
 
 /// [`repair`] for a subtree whose root sits at `path`.
 pub(crate) fn repair_at(root: &mut El, path: &str) -> Vec<DuplicateKey> {
-    if clean(root) { return Vec::new(); }
+    if clean(root) {
+        return Vec::new();
+    }
     let found = find(root, path);
-    if found.is_empty() { return found; }
+    if found.is_empty() {
+        return found;
+    }
     // Only memos on the way to a duplicate are copied out of the cache.
     fn walk(el: &mut El, hashes: &mut Vec<u64>) {
         let shared = el.memo_children().is_some_and(|m| m.duplicate_keys);
         let siblings = checks_siblings(el) && !unique(shared_children(el), &el.children, hashes);
-        if shared || siblings { el.expand_memo(); }
+        if shared || siblings {
+            el.expand_memo();
+        }
         if siblings || (shared && el.cold.virtual_estimate.is_none()) {
             let mut slots: Vec<(usize, String)> = el
                 .children
@@ -379,7 +441,9 @@ pub(crate) fn repair_at(root: &mut El, path: &str) -> Vec<DuplicateKey> {
             }
         }
         for child in &mut el.children {
-            if !clean_with(child, hashes) { walk(child, hashes); }
+            if !clean_with(child, hashes) {
+                walk(child, hashes);
+            }
         }
     }
     walk(root, &mut Vec::new());
@@ -389,10 +453,19 @@ pub(crate) fn repair_at(root: &mut El, path: &str) -> Vec<DuplicateKey> {
 /// Prints each duplicate once per key for the life of the process.
 pub(crate) fn warn_once(found: &[DuplicateKey]) {
     thread_local! { static WARNED: RefCell<HashSet<String>> = Default::default(); }
-    if found.is_empty() { return; }
+    if found.is_empty() {
+        return;
+    }
     WARNED.with_borrow_mut(|warned| {
         for d in found {
-            if warned.insert(d.key.clone()) { eprintln!("rune: {}; the later one is renamed {:?}", d.message, format!("{}#dupN", d.key)); }
+            // Already-warned keys (the common repeat) are found by borrowing: no `String` clone.
+            if !warned.contains(d.key.as_str()) && warned.insert(d.key.clone()) {
+                eprintln!(
+                    "rune: {}; the later one is renamed {:?}",
+                    d.message,
+                    format!("{}#dupN", d.key)
+                );
+            }
         }
     });
 }
@@ -420,11 +493,15 @@ mod tests {
         assert!(found[0].contains(&second_source));
         #[cfg(debug_assertions)]
         assert_ne!(first_source, second_source);
-        assert!(warnings(&col().children([
-            col().key("a").child(el().key("card")),
-            col().key("b").child(el().key("card")),
-            el(), el(),
-        ])).is_empty());
+        assert!(
+            warnings(&col().children([
+                col().key("a").child(el().key("card")),
+                col().key("b").child(el().key("card")),
+                el(),
+                el(),
+            ]))
+            .is_empty()
+        );
     }
 
     /// A memo's children are checked once, when it builds: a clean memo is skipped and left
@@ -434,14 +511,45 @@ mod tests {
         fn memo(key: &str, children: Vec<El>) -> El {
             let mut root = el().key(key);
             let duplicate_keys = memo_children_have_duplicates(&root, &children);
-            let children = std::rc::Rc::new(crate::memo::Shared { children, focused_input: false, duplicate_keys, has_virtual: false, has_portal: false, has_overlay_target: false, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false, has_retained: false });
-            root.memo = Some(std::rc::Rc::new(crate::memo::Built { id: 0, identity: None, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false, has_portal: false, has_overlay_target: false, has_retained: false, retained_siblings: None, region: false, own_bytes: 0, max_subtree_bytes: 0, root: el(), children }));
+            let children = std::rc::Rc::new(crate::memo::Shared {
+                children: children.into_boxed_slice(),
+                focused_input: false,
+                duplicate_keys,
+                has_virtual: false,
+                has_portal: false,
+                has_overlay_target: false,
+                reusable: false,
+                has_path_bind: false,
+                has_pixels: false,
+                has_surface: false,
+                has_retained: false,
+            });
+            root.cold.set_memo(crate::memo::BuiltRc::new(crate::memo::Built {
+                id: 0,
+                identity: None,
+                reusable: false,
+                has_path_bind: false,
+                has_pixels: false,
+                has_surface: false,
+                has_portal: false,
+                has_overlay_target: false,
+                has_retained: false,
+                retained_siblings: None,
+                region: false,
+                own_bytes: 0,
+                max_subtree_bytes: 0,
+                root: el(),
+                children,
+            }));
             root
         }
         let clean_memo = || memo("a", vec![el().key("x"), el().key("y").child(el().key("z"))]);
         let tree = col().children([clean_memo(), memo("b", vec![el().key("x")])]);
         assert!(clean(&tree));
-        let dirty = memo("c", vec![el().key("p").children([el().key("x"), el().key("x")])]);
+        let dirty = memo(
+            "c",
+            vec![el().key("p").children([el().key("x"), el().key("x")])],
+        );
         assert!(dirty.memo_children().unwrap().duplicate_keys);
         let mut tree = col().children([clean_memo(), dirty]);
         assert!(!clean(&tree));
@@ -449,14 +557,33 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].parent_path, "#0/c/p");
         assert_eq!(found[0].sibling_count, 2);
-        assert!(found[0].message.contains("under \"#0/c/p\""), "{}", found[0].message);
-        assert!(tree.children[0].memo_children().is_some(), "the clean memo stays shared");
+        assert!(
+            found[0].message.contains("under \"#0/c/p\""),
+            "{}",
+            found[0].message
+        );
+        assert!(
+            tree.children[0].memo_children().is_some(),
+            "the clean memo stays shared"
+        );
         assert!(tree.children[1].memo_children().is_none());
-        let keys: Vec<_> = tree.children[1].children[0].children.iter().map(|c| c.key.to_string_opt().unwrap()).collect();
+        let keys: Vec<_> = tree.children[1].children[0]
+            .children
+            .iter()
+            .map(|c| c.key.to_string_opt().unwrap())
+            .collect();
         assert_eq!(keys, ["x", "x#dup1"]);
         assert!(clean(&tree));
         // Sibling keys past the short-list compare go through the hashes.
-        let wide = |dup: bool| col().children((0..40).map(|i| el().key(if dup && i == 39 { "k3".to_string() } else { format!("k{i}") })));
+        let wide = |dup: bool| {
+            col().children((0..40).map(|i| {
+                el().key(if dup && i == 39 {
+                    "k3".to_string()
+                } else {
+                    format!("k{i}")
+                })
+            }))
+        };
         assert!(clean(&wide(false)));
         assert!(!clean(&wide(true)));
     }
@@ -464,8 +591,14 @@ mod tests {
     /// The per-commit repair of a 3,700-row tree without duplicates allocates nothing.
     #[test]
     fn repairing_a_tree_without_duplicates_allocates_nothing() {
-        let row = |i: usize| el().key(format!("row:{i}")).children([el().key("title"), el().key("meta").child(el().key("time"))]);
-        let mut tree = col().key("root").children([col().key("rows").children((0..3700).map(row)), el().key("footer")]);
+        let row = |i: usize| {
+            el().key(format!("row:{i}"))
+                .children([el().key("title"), el().key("meta").child(el().key("time"))])
+        };
+        let mut tree = col().key("root").children([
+            col().key("rows").children((0..3700).map(row)),
+            el().key("footer"),
+        ]);
         assert!(repair(&mut tree).is_empty());
         let before = crate::tooling::test_alloc::allocs();
         let t = crate::time::now();
@@ -477,24 +610,52 @@ mod tests {
 
     #[test]
     fn repair_keeps_the_first_and_renames_later_duplicates_deterministically() {
-        let keys = |el: &El| el.children.iter().map(|c| c.key.to_string_opt().unwrap_or_default()).collect::<Vec<_>>();
-        let build = || col().children([
-            el().key("row:R-94"), el().key("row:R-94#dup1"), el(), el().key("row:R-94"), el().key("row:R-94"),
-            col().key("inner").children([el().key("x"), el().key("x")]),
-        ]);
+        let keys = |el: &El| {
+            el.children
+                .iter()
+                .map(|c| c.key.to_string_opt().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        let build = || {
+            col().children([
+                el().key("row:R-94"),
+                el().key("row:R-94#dup1"),
+                el(),
+                el().key("row:R-94"),
+                el().key("row:R-94"),
+                col().key("inner").children([el().key("x"), el().key("x")]),
+            ])
+        };
         let mut tree = build();
         let found = repair(&mut tree);
-        assert_eq!(found.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["row:R-94", "row:R-94", "x"]);
+        assert_eq!(
+            found.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(),
+            ["row:R-94", "row:R-94", "x"]
+        );
         assert_eq!(found[0].parent_path, "#0");
         assert_eq!(found[0].sibling_count, 6);
         assert_eq!(found[2].parent_path, "#0/inner");
         assert_eq!(found[2].sibling_count, 2);
-        assert_eq!(keys(&tree), ["row:R-94", "row:R-94#dup1", "", "row:R-94#dup2", "row:R-94#dup3", "inner"]);
+        assert_eq!(
+            keys(&tree),
+            [
+                "row:R-94",
+                "row:R-94#dup1",
+                "",
+                "row:R-94#dup2",
+                "row:R-94#dup3",
+                "inner"
+            ]
+        );
         assert_eq!(keys(&tree.children[5]), ["x", "x#dup1"]);
         assert!(warnings(&tree).is_empty());
         let mut again = build();
         repair(&mut again);
-        assert_eq!(keys(&again), keys(&tree), "the same tree repairs the same way every build");
+        assert_eq!(
+            keys(&again),
+            keys(&tree),
+            "the same tree repairs the same way every build"
+        );
         let mut clean = col().children([el().key("a"), el().key("b")]);
         assert!(repair(&mut clean).is_empty());
     }

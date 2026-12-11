@@ -5,17 +5,41 @@ use super::*;
 #[inline]
 pub const fn is_sdr_8bit(f: wgpu::TextureFormat) -> bool {
     use wgpu::TextureFormat as F;
-    matches!(f, F::Rgba8Unorm | F::Bgra8Unorm | F::Rgba8UnormSrgb | F::Bgra8UnormSrgb)
+    matches!(
+        f,
+        F::Rgba8Unorm | F::Bgra8Unorm | F::Rgba8UnormSrgb | F::Bgra8UnormSrgb
+    )
 }
 /// Aligned 8-bit SDR reuses `surface_format` (no extra uber PSO); mismatched SDR uses `Rgba8Unorm*`; HDR/10-bit uses `Rgba16Float`.
 #[inline]
-pub const fn format_for(surface_format: wgpu::TextureFormat, srgb_blend: bool) -> wgpu::TextureFormat {
+pub const fn format_for(
+    surface_format: wgpu::TextureFormat,
+    srgb_blend: bool,
+) -> wgpu::TextureFormat {
     use wgpu::TextureFormat as F;
     match (surface_format, srgb_blend) {
-        (F::Bgra8Unorm | F::Rgba8Unorm, true) | (F::Bgra8UnormSrgb | F::Rgba8UnormSrgb, false) => surface_format,
+        (F::Bgra8Unorm | F::Rgba8Unorm, true) | (F::Bgra8UnormSrgb | F::Rgba8UnormSrgb, false) => {
+            surface_format
+        }
         (F::Bgra8UnormSrgb | F::Rgba8UnormSrgb, true) => F::Rgba8Unorm,
         (F::Bgra8Unorm | F::Rgba8Unorm, false) => F::Rgba8UnormSrgb,
         _ => F::Rgba16Float,
+    }
+}
+
+/// Compact 3-bit discriminant for the five formats `Renderer::layer_format` can return (avoiding
+/// storing 12-byte `#[repr(C)] wgpu::TextureFormat` inside per-target render signatures and plan
+/// guards).
+#[inline]
+pub(crate) const fn layer_format_tag(f: wgpu::TextureFormat) -> u8 {
+    use wgpu::TextureFormat as F;
+    match f {
+        F::Rgba8Unorm => 0,
+        F::Bgra8Unorm => 1,
+        F::Rgba8UnormSrgb => 2,
+        F::Bgra8UnormSrgb => 3,
+        F::Rgba16Float => 4,
+        _ => 5,
     }
 }
 /// Reference pixel stride (`Rgba16Float`, 8 B/px) for [`DEFAULT_CACHE_BUDGET`] and [`SPARE_BYTES`].
@@ -69,7 +93,6 @@ pub fn step_budget_sync(state: &mut BudgetSync, observed_budget: u64, bpp: u64) 
     }
 }
 
-
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn spec_isolates(
@@ -100,41 +123,53 @@ pub fn spec_isolates(
 /// `Feature::PlusLighter`, or `Feature::LayerBlur`, matching `prepare_layers` / `isolates`.
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
 pub fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool) {
+    const FLAG_HIDDEN: u8 = 1 << 0;
+    const FLAG_ADDITIVE: u8 = 1 << 1;
     let (mut isolation, mut plus_lighter, mut blur) = (false, false, false);
-    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut stack: Vec<u8> = Vec::new();
     for i in instances {
         match i.kind() {
             Some(Kind::Layer) => {
-                let (parent_hidden, parent_additive) = stack.last().copied().unwrap_or((false, false));
+                let parent_flags = stack.last().copied().unwrap_or(0);
+                let parent_hidden = (parent_flags & FLAG_HIDDEN) != 0;
+                let parent_additive = (parent_flags & FLAG_ADDITIVE) != 0;
                 let opacity = i.fill[3].clamp(0.0, 1.0);
                 let hidden = parent_hidden || opacity == 0.0;
                 let blend = i.layer_blend();
                 let blend_mode = i.layer_blend_mode();
                 let additive = blend == Blend::PlusLighter;
-                stack.push((hidden, additive));
+                stack.push(
+                    if hidden { FLAG_HIDDEN } else { 0 } | if additive { FLAG_ADDITIVE } else { 0 },
+                );
                 if !hidden {
                     let sigma = layer_blur::sigma(i.params[2]);
                     let cache = i.params[3] == 1.0;
-                    let shader = i.params[3] == LAYER_SHADER_PARAM || i.params[3] == LAYER_MASK_PARAM || i.params[3] == LAYER_MOTION_BLUR_PARAM || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM;
+                    let shader = i.params[3] == LAYER_SHADER_PARAM
+                        || i.params[3] == LAYER_MASK_PARAM
+                        || i.params[3] == LAYER_MOTION_BLUR_PARAM
+                        || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM;
                     let turn = i.layer_transform().is_some();
                     let hole = if cache { [0.0; 4] } else { i.radii };
                     plus_lighter |= additive;
                     blur |= sigma > 0.0;
-                    isolation |= !blend_mode.is_normal() || spec_isolates(
-                        cache,
-                        shader,
-                        opacity,
-                        blend,
-                        parent_additive,
-                        sigma,
-                        i.fade,
-                        i.clip,
-                        turn,
-                        hole,
-                    );
+                    isolation |= !blend_mode.is_normal()
+                        || spec_isolates(
+                            cache,
+                            shader,
+                            opacity,
+                            blend,
+                            parent_additive,
+                            sigma,
+                            i.fade,
+                            i.clip,
+                            turn,
+                            hole,
+                        );
                 }
             }
-            Some(Kind::LayerEnd) => { stack.pop(); }
+            Some(Kind::LayerEnd) => {
+                stack.pop();
+            }
             _ => {}
         }
     }

@@ -37,7 +37,7 @@ pub(crate) fn inks(ranges: &[Range<usize>], spans: &[Span]) -> Vec<(Range<usize>
             (s.start as usize..s.end as usize, ink)
         }),
     );
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(ranges.len());
     for r in ranges {
         map.for_each_in(r.clone(), |piece, ink| {
             out.push((piece, ink.unwrap_or(0) | SYNTHETIC_BOLD));

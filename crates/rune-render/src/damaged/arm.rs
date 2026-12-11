@@ -1,0 +1,468 @@
+//! Arming partial-frame rectangles: the plain, culled, cycle and loop entry points.
+
+use super::*;
+
+impl Renderer {
+    /// The next `draw` may redraw only `rects` (`[x, y, width, height]` each, target pixels, at
+    /// most `MAX_RECTS`) of a `size` drawable of `format`, cleared to `clear`. `copy_dst` is
+    /// whether the presentation target supports `COPY_DST`; when false, a fullscreen exact-texel
+    /// blit pipeline is prepared instead.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn arm_damage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) {
+        self.arm_damage_target(device, queue, rects, DamageTarget { clear, size, format, copy_dst }, None);
+    }
+
+    fn arm_damage_target(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], target: DamageTarget, precomputed_pixels: Option<u64>) {
+        let DamageTarget { clear, size, format, copy_dst } = target;
+        let mut d = lock(&self.damage);
+        if !supports_clear(clear) {
+            d.armed.clear(); d.loop_armed = false;
+            d.drawn = Some(Err("clear"));
+            return;
+        }
+        if size.0 == 0 || size.1 == 0 {
+            d.armed.clear(); d.loop_armed = false;
+            d.drawn = Some(Err("size"));
+            return;
+        }
+        let clear_transparent = clear == [0.0; 4];
+        let needs_blit = !copy_dst;
+        let spec = RetainedSpec { size, format, view_format: self.format, needs_blit };
+        let armed_pixels = if IS_APPLE_SILICON_TBDR && !spec.exceeds_apple_tbdr_cap() && spec.exceeds_apple_tbdr_gate() {
+            precomputed_pixels.unwrap_or_else(|| armed_rect_pixels(rects, size))
+        } else {
+            0
+        };
+        let (effect, retired) = d.retained.step(RetainedEvent::Arm { spec, armed_pixels });
+        if effect == RetainedEffect::None {
+            d.armed.clear(); d.loop_armed = false; d.hazard_scratch.reset_armed();
+            let old_runs = d.runs.take(); d.scratch.stash_runs(old_runs);
+            let reason = if spec.exceeds_apple_tbdr_cap() { "apple tbdr size" } else { "apple tbdr area" };
+            (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err(reason)));
+            #[cfg(not(target_arch = "wasm32"))]
+            d.present_baseline.begin_frame();
+            d.sync_gauge();
+            drop(d); drop(retired);
+            return;
+        }
+        if effect != RetainedEffect::PrimeDirect {
+            if clear_transparent && d.clear_transparent.as_ref().is_none_or(|c| c.format != self.format) {
+                d.clear_transparent = Some(Clear::new(device, self.format));
+            }
+            if needs_blit && d.blit.as_ref().is_none_or(|b| b.format != self.format) {
+                d.blit = Some(Blit::new(device, self.format));
+            }
+            if effect == RetainedEffect::Allocate {
+                let view_formats = if self.format != format { &[self.format][..] } else { &[] };
+                let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | if needs_blit { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("last frame"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats,
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: (self.format != format).then_some(self.format),
+                    ..Default::default()
+                });
+                let blit_bind = needs_blit.then(|| d.blit.as_ref().expect("blit prepared").bind(device, &view));
+                d.retained.install(Retained { texture, view, view_format: self.format, blit_bind, hazards: RetainedHazards::default() });
+            }
+            if !clear_transparent && d.retained.is_current() {
+                let fill_count = rects.len().min(MAX_RECTS);
+                let mut fills: [Instance; MAX_RECTS] = [bytemuck::Zeroable::zeroed(); MAX_RECTS];
+                for (dst, &[x, y, w, h]) in fills[..fill_count].iter_mut().zip(rects) {
+                    *dst = Instance {
+                        rect: [x as f32, y as f32, w as f32, h as f32],
+                        radii: [0.0; 4], fill: clear, border: [0.0; 4], params: [0.0; 4], uv: [0.0; 4],
+                        clip: [x as f32, y as f32, (x + w) as f32, (y + h) as f32], fade: [0; 4],
+                    };
+                }
+                let existed = self.clear_quad.get().is_some();
+                let quads = self.clear_quad.get_or_init(|| device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("damage clear"),
+                    size: (std::mem::size_of::<Instance>() * MAX_RECTS) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                if !existed {
+                    d.clear_quad_cache.invalidate();
+                }
+                // Through the renderer's staging, as a layer's quad: `Queue::write_buffer` makes a buffer each call.
+                if fill_count > 0 {
+                    let (device_lost, error_gen) = match &self.host_hooks {
+                        Some(h) => (h.is_lost(), h.error_gen()),
+                        None => (true, 0),
+                    };
+                    let cached_ctx = self.uploads.staging.as_ref().map(|s| {
+                        crate::layers::descriptor::DescriptorCtx {
+                            lost_gen: s.lost(),
+                            error_gen,
+                            device_lost,
+                        }
+                    });
+                    if cached_ctx
+                        .is_none_or(|ctx| d.clear_quad_cache.needs_upload(&fills[..fill_count], ctx))
+                    {
+                        let staging = self.uploads.staging(device, queue);
+                        let ctx = crate::layers::descriptor::DescriptorCtx {
+                            lost_gen: staging.lost(),
+                            error_gen,
+                            device_lost,
+                        };
+                        staging.write_buffer(quads, 0, bytemuck::cast_slice(&fills[..fill_count]));
+                        d.clear_quad_cache.record_upload(
+                            &fills[..fill_count],
+                            ctx,
+                            &mut self.layers.descriptor_commit,
+                        );
+                    }
+                }
+            }
+        }
+        d.armed.clear(); d.hazard_scratch.reset_armed();
+        d.armed.extend(rects.iter().take(MAX_RECTS).copied());
+        let old_runs = d.runs.take();
+        d.scratch.stash_runs(old_runs);
+        (d.layers_reached, d.loop_armed, d.use_copy, d.clear, d.last_restore) = (false, false, copy_dst, clear, Default::default());
+        d.drawn = Some(Err("drawn by the compositor"));
+        #[cfg(not(target_arch = "wasm32"))]
+        d.present_baseline.begin_frame();
+        d.sync_gauge();
+        drop(d);
+        drop(retired);
+    }
+
+    /// Like [`Self::arm_damage`], additionally culling `instances` and isolated layers per armed
+    /// rectangle (`units` + `cull_runs`) so untouched instances and offscreen layers are skipped
+    /// during the partial pass. Falls back to unculled arming if layers are unbalanced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_damage_culled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        rects: &[[u32; 4]],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        copy_dst: bool,
+    ) {
+        let target = DamageTarget { clear, size, format, copy_dst };
+        let tbdr_cap = IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format);
+        let tbdr_pixels = (IS_APPLE_SILICON_TBDR && !tbdr_cap && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
+            .then(|| armed_rect_pixels(rects, size));
+        let tbdr_skip = tbdr_cap || tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
+        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || tbdr_skip {
+            self.arm_damage_target(device, queue, rects, target, tbdr_pixels);
+            return;
+        }
+        let rect_count = rects.len().min(MAX_RECTS);
+        let (mut i32_rects, mut draw) = ([[0i32; 4]; MAX_RECTS], [[0u32; 4]; MAX_RECTS]);
+        for (k, &rect) in rects.iter().take(rect_count).enumerate() {
+            let r = u32_rect_to_i32(rect);
+            (i32_rects[k], draw[k]) = (r, rect_to_u32(&r));
+        }
+        let culled = {
+            let mut guard = lock(&self.damage);
+            let d = &mut *guard;
+            d.scratch.cull_instances(&mut d.runs, instances, size, &i32_rects[..rect_count])
+        };
+        let armed_rects = if culled.is_some() { &draw[..rect_count] } else { rects };
+        self.arm_damage_target(device, queue, armed_rects, target, tbdr_pixels);
+        let mut d = lock(&self.damage);
+        if d.armed.is_empty() {
+            if let Some((runs, _)) = culled { d.scratch.stash_runs(Some(runs)); d.sync_gauge(); }
+            return;
+        }
+        if let Some((runs, layers)) = culled { (d.runs, d.layers_reached) = (Some(runs), layers); }
+        d.record_armed_prefix(instances);
+        d.sync_gauge();
+    }
+
+    fn cached_by_paint<T: Clone>(
+        &self,
+        key: PaintKey,
+        slot: fn(&mut DamageState) -> &mut PaintCache<T>,
+        build: impl FnOnce() -> T,
+    ) -> T {
+        if let Some((_, value)) = slot(&mut lock(&self.damage)).as_ref().filter(|c| c.0 == key) {
+            return value.clone();
+        }
+        let value = build();
+        *slot(&mut lock(&self.damage)) = Some((key, value.clone()));
+        value
+    }
+
+    fn arm_culled<C: std::borrow::Borrow<Cull>, R>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: DamageTarget,
+        plan: impl FnOnce(&Self) -> Result<(C, R), &'static str>,
+    ) -> Result<R, &'static str> {
+        if !supports_clear(target.clear) { return Err("clear"); }
+        if IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(target.size, target.format) { self.arm_damage_target(device, queue, &[], target, None); return Err("apple tbdr size"); }
+        let (cull, out) = plan(self)?;
+        let (draw, runs, layers) = cull.borrow();
+        self.arm_damage_target(device, queue, draw, target, None);
+        let mut d = lock(&self.damage);
+        if d.armed.is_empty() {
+            return Err(d.drawn.and_then(Result::err).unwrap_or("apple tbdr area"));
+        }
+        (d.runs, d.layers_reached, d.loop_armed) = (Some(std::sync::Arc::clone(runs)), *layers, true);
+        Ok(out)
+    }
+
+    /// A loop-only frame (`runtime/paint/cycle.rs`): only the instances at `slots` changed since
+    /// the frame the kept texture holds, and only in colour. Arms the rectangles they draw in,
+    /// each with only the instances whose quads reach it (what the rest drew there stays as
+    /// drawn). `Err` says why this frame draws whole.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_cycle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], slots: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<(), &'static str> {
+        self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
+            if slots.is_empty() { return Err("no slots"); }
+            let compositor = this.armed_for_compositor();
+            this.check_cycle_slots(compositor, slots, instances)?;
+            let cull = this.cached_by_paint((paint, size), |d| &mut d.cycle, || cycle_cull(instances, slots, size).map(std::sync::Arc::new))?;
+            this.check_u32_rects_in_place(compositor, &cull.0, size, hazards::min_slot(slots))?;
+            Ok((cull, ()))
+        })?;
+        lock(&self.damage).record_armed_prefix(instances);
+        Ok(())
+    }
+
+    /// Zero-allocation variant of [`Self::arm_loop`] returning inline [`RectList`] present
+    /// rectangles and reusing `DamageState::filtered_patched` across frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_loop_inline(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        paint: u64,
+        instances: &[Instance],
+        patched: &[u32],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        copy_dst: bool,
+    ) -> Result<RectList<[i32; 4]>, &'static str> {
+        let target = DamageTarget { clear, size, format, copy_dst };
+        if !supports_clear(clear) { return Err("clear"); }
+        if IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format) {
+            self.arm_damage_target(device, queue, &[], target, None);
+            return Err("apple tbdr size");
+        }
+        let compositor = self.armed_for_compositor();
+        self.non_spatial_in_place(compositor)?;
+        let mut filtered = std::mem::take(&mut lock(&self.damage).filtered_patched);
+        let res = self.arm_loop_inline_with(
+            device, queue, paint, instances, patched, &mut filtered, target, compositor,
+        );
+        {
+            let mut d = lock(&self.damage);
+            filtered.clear();
+            d.filtered_patched = filtered;
+            d.sync_gauge();
+        }
+        res
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn arm_loop_inline_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        paint: u64,
+        instances: &[Instance],
+        patched: &[u32],
+        filtered: &mut Vec<u32>,
+        target: DamageTarget,
+        compositor: bool,
+    ) -> Result<RectList<[i32; 4]>, &'static str> {
+        let DamageTarget { size, format, .. } = target;
+        let held = self.held_instances(paint, instances.len()).ok_or("buffer")?;
+        // Only what differs from what the buffer holds, which is what the last frame drew (a
+        // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
+        // steps, while the shine drives frames, aren't redrawn; a dot a missed frame stepped is.
+        filtered.clear();
+        filtered.extend(
+            patched
+                .iter()
+                .copied()
+                .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize])),
+        );
+        let geom_changed = filtered.iter().any(|&i| loop_instance_geom_changed(&held[i as usize], &instances[i as usize]));
+        // Also catch a `Kind::Layer` / `Kind::LayerEnd` marker replaced by a non-marker.
+        let held_has_layer = geom_changed && filtered.iter().any(|&i| cull::is_layer_marker(&held[i as usize]));
+        if let Err(e) = hazards::check_patched_slots(filtered, instances, Some(held), &self.layers.hazards) {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            return Err(e);
+        }
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        let Some(mut rects) = gather_bounds_inline(
+            || filtered.iter().flat_map(|&i| [patched_bounds(held, i as usize, w, h), patched_bounds(instances, i as usize, w, h)]),
+            size,
+        ) else {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            return Err("rects");
+        };
+        // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
+        if rects.is_empty() && !rects.try_push([0, 0, 1, 1]) {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            return Err("rects");
+        }
+        let rect_count = rects.len();
+        let mut draw = [[0u32; 4]; MAX_RECTS];
+        for (dst, r) in draw[..rect_count].iter_mut().zip(rects.as_slice()) { *dst = rect_to_u32(r); }
+        let tbdr_pixels = (IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
+            .then(|| armed_rect_pixels(&draw[..rect_count], size));
+        if tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
+            return Err("apple tbdr area");
+        }
+        if let Err(e) = self.check_i32_rects_in_place(compositor, rects.as_slice(), size, Some(hazards::min_slot(filtered).unwrap_or(usize::MAX))) {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            return Err(e);
+        }
+        let (runs, layers) = {
+            let mut guard = lock(&self.damage);
+            let d = &mut *guard;
+            let units_ref = d.loop_units.sync_for_loop((paint, size), instances, filtered, geom_changed, held_has_layer)?;
+            d.scratch.cull_into(&mut d.runs, instances, units_ref, rects.as_slice(), filtered)
+        };
+        self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
+        {
+            let mut d = lock(&self.damage);
+            if d.armed.is_empty() {
+                d.loop_units.invalidate();
+                d.scratch.stash_runs(Some(runs));
+                d.sync_gauge();
+                return Err(d.drawn.and_then(Result::err).unwrap_or("apple tbdr area"));
+            }
+            (d.runs, d.layers_reached, d.loop_armed) = (Some(runs), layers, true);
+            d.record_armed_prefix(instances);
+        }
+        if crate::pixel_check::on() { self.pixel_check_arm(device, size, format); }
+        Ok(rects)
+    }
+
+    /// A window's loop-only frame (`Runtime::loop_step`): only the instances at `patched`
+    /// (ascending) changed since the frame the kept texture and the instance buffer hold, both
+    /// paint `paint`'s. Arms the pixels they drew on and draw on now, each with only the instances
+    /// that reach it (what the rest drew there stays as drawn). Returns those rectangles (x0, y0,
+    /// x1, y1) to present, or why this frame draws whole.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
+        self.arm_loop_inline(device, queue, paint, instances, patched, clear, size, format, copy_dst)
+            .map(|r| r.to_vec())
+    }
+}
+
+/// Stack-backed equivalent of [`gather_bounds`] for `<= 64` non-near rectangles (zero heap
+/// allocations on steady frames), falling back to [`gather_bounds`] only when `> 64` disjoint
+/// rectangles accumulate before min-waste coalescing.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gather_bounds_inline<I: Iterator<Item = [i32; 4]>>(
+    make_bounds: impl Fn() -> I,
+    size: (u32, u32),
+) -> Option<RectList<[i32; 4]>> {
+    const STACK_CAP: usize = 64;
+    let w = size.0.min(i32::MAX as u32) as i32;
+    let h = size.1.min(i32::MAX as u32) as i32;
+    if w == 0 || h == 0 {
+        return Some(RectList::new());
+    }
+    let mut buf = [[0i32; 4]; STACK_CAP];
+    let mut len = 0usize;
+    for b in make_bounds() {
+        if b[2] <= b[0] || b[3] <= b[1] {
+            continue;
+        }
+        let mut r = [
+            b[0].saturating_sub(2).max(0),
+            b[1].saturating_sub(2).max(0),
+            b[2].saturating_add(2).min(w),
+            b[3].saturating_add(2).min(h),
+        ];
+        if r[2] <= r[0] || r[3] <= r[1] {
+            continue;
+        }
+        while let Some(k) = buf[..len].iter().position(|q| {
+            q[0] <= r[2].saturating_add(8)
+                && r[0] <= q[2].saturating_add(8)
+                && q[1] <= r[3].saturating_add(8)
+                && r[1] <= q[3].saturating_add(8)
+        }) {
+            len -= 1;
+            let q = buf[k];
+            buf[k] = buf[len];
+            r = [r[0].min(q[0]), r[1].min(q[1]), r[2].max(q[2]), r[3].max(q[3])];
+        }
+        if len == STACK_CAP {
+            return RectList::try_from_slice(&gather_bounds(make_bounds(), size));
+        }
+        buf[len] = r;
+        len += 1;
+    }
+    let rect_area = |r: [i32; 4]| -> u64 {
+        if r[2] <= r[0] || r[3] <= r[1] {
+            0
+        } else {
+            u64::from(r[2].abs_diff(r[0])) * u64::from(r[3].abs_diff(r[1]))
+        }
+    };
+    while len > MAX_RECTS {
+        let mut areas = [0u64; STACK_CAP];
+        for (slot, &r) in areas.iter_mut().zip(&buf[..len]) {
+            *slot = rect_area(r);
+        }
+        let (mut best_a, mut best_b) = (0usize, 1usize);
+        let mut best_cost = (i128::MAX, u64::MAX);
+        for a in 0..len {
+            let (ra, area_a) = (buf[a], areas[a]);
+            for b in a + 1..len {
+                let rb = buf[b];
+                let u = [ra[0].min(rb[0]), ra[1].min(rb[1]), ra[2].max(rb[2]), ra[3].max(rb[3])];
+                let union_area = rect_area(u);
+                let waste = i128::from(union_area) - i128::from(area_a) - i128::from(areas[b]);
+                let cost = (waste, union_area);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_a = a;
+                    best_b = b;
+                }
+            }
+        }
+        len -= 1;
+        let rb = buf[best_b];
+        buf[best_b] = buf[len];
+        len -= 1;
+        let ra = buf[best_a];
+        buf[best_a] = buf[len];
+        let merged = [ra[0].min(rb[0]), ra[1].min(rb[1]), ra[2].max(rb[2]), ra[3].max(rb[3])];
+        let mut write = 0usize;
+        for read in 0..len {
+            let q = buf[read];
+            let contained = merged[0] <= q[0] && merged[1] <= q[1] && q[2] <= merged[2] && q[3] <= merged[3];
+            if !contained {
+                buf[write] = q;
+                write += 1;
+            }
+        }
+        buf[write] = merged;
+        len = write + 1;
+    }
+    RectList::try_from_slice(&buf[..len])
+}

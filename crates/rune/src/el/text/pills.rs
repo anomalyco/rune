@@ -366,41 +366,103 @@ impl El {
         }
         let (mut base_spans, mut strikes, rich_links, blocks) =
             inp.edit.rich_display_specs(t.style, inp.rich_style);
-        for d in &inp.decorations {
-            for (ds, de) in inp.edit.map_range_to_display(d.start as usize, d.end as usize) {
-                let mut sp = d.clone();
-                sp.start = ds;
-                sp.end = de;
-                base_spans.push(sp);
+        let has_mapped_ranges = !inp.edit.is_masked()
+            && (!inp.decorations.is_empty()
+                || !inp.decoration_strikes.is_empty()
+                || !inp.decoration_double_strikes.is_empty()
+                || !inp.decoration_double_underlines.is_empty()
+                || !inp.decoration_overlines.is_empty()
+                || !inp.decoration_lines.is_empty()
+                || !inp.line_fills.is_empty()
+                || !inp.no_wrap_ranges.is_empty());
+        let needs_widget_map = !inp.line_widgets.is_empty()
+            && !inp.edit.is_secure()
+            && !inp.single_line
+            && (inp.edit.has_concealed() || inp.edit.preedit().is_some());
+        let dmap = (has_mapped_ranges || needs_widget_map).then(|| inp.edit.display_map_cow());
+        let mut double_strikes = Vec::new();
+        let mut double_underlines = Vec::new();
+        let mut overlines = Vec::new();
+        let mut text_decorations = Vec::new();
+        let mut line_fills = Vec::new();
+        let mut no_wrap_ranges = Vec::new();
+        if has_mapped_ranges && let Some(map) = dmap.as_deref() {
+            for d in &inp.decorations {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    d.start as usize,
+                    d.end as usize,
+                    |ds, de| {
+                        let mut sp = d.clone();
+                        sp.start = ds;
+                        sp.end = de;
+                        base_spans.push(sp);
+                    },
+                );
             }
-        }
-        for &(start, end, color) in &inp.decoration_strikes {
-            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
-                strikes.push((ds, de, color));
+            for &(start, end, color) in &inp.decoration_strikes {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    strikes.push((ds, de, color));
+                });
             }
-        }
-        let mut double_strikes = Vec::with_capacity(inp.decoration_double_strikes.len());
-        for &(start, end, color) in &inp.decoration_double_strikes {
-            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
-                double_strikes.push((ds, de, color));
+            double_strikes.reserve(inp.decoration_double_strikes.len());
+            for &(start, end, color) in &inp.decoration_double_strikes {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    double_strikes.push((ds, de, color));
+                });
             }
-        }
-        let mut double_underlines = Vec::with_capacity(inp.decoration_double_underlines.len());
-        for &(start, end, color) in &inp.decoration_double_underlines {
-            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
-                double_underlines.push((ds, de, color));
+            double_underlines.reserve(inp.decoration_double_underlines.len());
+            for &(start, end, color) in &inp.decoration_double_underlines {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    double_underlines.push((ds, de, color));
+                });
             }
-        }
-        let mut overlines = Vec::with_capacity(inp.decoration_overlines.len());
-        for &(start, end, color) in &inp.decoration_overlines {
-            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
-                overlines.push((ds, de, color));
+            overlines.reserve(inp.decoration_overlines.len());
+            for &(start, end, color) in &inp.decoration_overlines {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    overlines.push((ds, de, color));
+                });
             }
-        }
-        let mut text_decorations = Vec::with_capacity(inp.decoration_lines.len());
-        for &d in &inp.decoration_lines {
-            for (ds, de) in inp.edit.map_range_to_display(d.start as usize, d.end as usize) {
-                text_decorations.push(d.with_range(ds as usize..de as usize));
+            text_decorations.reserve(inp.decoration_lines.len());
+            for &d in &inp.decoration_lines {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    d.start as usize,
+                    d.end as usize,
+                    |ds, de| {
+                        text_decorations.push(d.with_range(ds as usize..de as usize));
+                    },
+                );
+            }
+            line_fills.reserve(inp.line_fills.len());
+            for &fill in &inp.line_fills {
+                if !fill.is_visible() {
+                    continue;
+                }
+                let mut first_ds: Option<u32> = None;
+                let mut last_de = 0u32;
+                inp.edit.for_each_display_range_in(
+                    map,
+                    fill.start as usize,
+                    fill.end as usize,
+                    |ds, de| {
+                        if first_ds.is_none() {
+                            first_ds = Some(ds);
+                        }
+                        last_de = de;
+                    },
+                );
+                if let Some(ds) = first_ds
+                    && ds < last_de
+                {
+                    line_fills.push(LineFill { start: ds, end: last_de, ..fill });
+                }
+            }
+            no_wrap_ranges.reserve(inp.no_wrap_ranges.len());
+            for &(start, end) in &inp.no_wrap_ranges {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    no_wrap_ranges.push((ds, de));
+                });
             }
         }
         let pill_fg = t.cold.pill_colors.and_then(|(_, fg)| fg);
@@ -413,19 +475,7 @@ impl El {
                 s.underline = Some(s.color.unwrap_or(t.color));
             }
         }
-        let mut line_fills = Vec::with_capacity(inp.line_fills.len());
-        for &fill in &inp.line_fills {
-            if !fill.is_visible() {
-                continue;
-            }
-            let mapped = inp.edit.map_range_to_display(fill.start as usize, fill.end as usize);
-            if let (Some(&(ds, _)), Some(&(_, de))) = (mapped.first(), mapped.last())
-                && ds < de
-            {
-                line_fills.push(LineFill { start: ds, end: de, ..fill });
-            }
-        }
-        t.spans = flat;
+        t.spans = SharedSpans::from_vec(flat);
         t.cold.strikes = strikes;
         t.cold.double_strikes = double_strikes;
         t.cold.double_underlines = double_underlines;
@@ -435,10 +485,10 @@ impl El {
         if !inp.line_widgets.is_empty() && !inp.edit.is_secure() && !inp.single_line {
             let content = t.display_str(Some(inp));
             let content_len = content.len();
-            let dmap = (inp.edit.has_concealed() || inp.edit.preedit().is_some()).then(|| inp.edit.display_map());
+            let widget_map = if needs_widget_map { dmap.as_deref() } else { None };
             for &w in &inp.line_widgets {
                 let model_at = (w.at as usize).min(inp.edit.text.len());
-                let disp = match &dmap {
+                let disp = match widget_map {
                     Some(m) => m.model_to_display(model_at),
                     None => model_at,
                 };
@@ -453,10 +503,6 @@ impl El {
         };
         let ll_len = crate::text::trim_line_layouts(&line_layouts).len();
         line_layouts.truncate(ll_len);
-        let mut no_wrap_ranges = Vec::with_capacity(inp.no_wrap_ranges.len());
-        for &(start, end) in &inp.no_wrap_ranges {
-            no_wrap_ranges.extend(inp.edit.map_range_to_display(start as usize, end as usize));
-        }
         super::wrap::merge_no_wrap_ranges(&mut no_wrap_ranges);
         t.cold.line_fills = line_fills;
         t.cold.line_widgets = line_widgets;

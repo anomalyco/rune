@@ -569,6 +569,11 @@ fn process_shaped_clusters<'a>(
     }
 
     /// Flush `cluster`, whose characters end at `char_end`, onto `shaped_clusters`.
+    ///
+    /// A pathological cluster spanning more than [`ShapedCluster::MAX_CHAR_LEN`] (511) characters
+    /// is split into contiguous chunks of at most `MAX_CHAR_LEN` characters: the first chunk
+    /// carries the cluster's glyphs and advance, and continuation chunks carry zero glyphs and
+    /// zero advance while preserving each chunk's first-character flags.
     #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
     fn flush(
         cluster: &mut Cluster,
@@ -576,26 +581,35 @@ fn process_shaped_clusters<'a>(
         characters: &[Character],
         shaped_clusters: &mut Vec<ShapedCluster>,
     ) {
-        let first_character = &characters[cluster.characters_start];
-        let is_newline = first_character.whitespace == Whitespace::Newline;
-        let (glyph_offset, glyph_len, inline_glyph, advance) = if is_newline {
-            // Elide glyphs of newlines.
-            (cluster.glyphs_start as u32, 0, false, 0.)
-        } else if let Some(inline_glyph) = cluster.inline_glyph.take() {
-            (inline_glyph.id, 1, true, cluster.advance)
-        } else {
-            (
-                cluster.glyphs_start as u32,
-                cluster.glyphs as u8,
-                false,
-                cluster.advance,
-            )
-        };
+        let mut chunk_start = cluster.characters_start;
+        let mut first_chunk = true;
+        loop {
+            let chunk_end = chunk_start
+                .saturating_add(ShapedCluster::MAX_CHAR_LEN)
+                .min(char_end);
+            let first_character = &characters[chunk_start];
+            let (glyph_offset, glyph_len, inline_glyph, advance) = if first_chunk {
+                first_chunk = false;
+                let is_newline = first_character.whitespace == Whitespace::Newline;
+                if is_newline {
+                    // Elide glyphs of newlines.
+                    (cluster.glyphs_start as u32, 0, false, 0.)
+                } else if let Some(inline_glyph) = cluster.inline_glyph.take() {
+                    (inline_glyph.id, 1, true, cluster.advance)
+                } else {
+                    (
+                        cluster.glyphs_start as u32,
+                        cluster.glyphs as u8,
+                        false,
+                        cluster.advance,
+                    )
+                }
+            } else {
+                (cluster.glyphs_start as u32, 0, false, 0.)
+            };
 
-        shaped_clusters.push(ShapedCluster {
-            chars_range: (cluster.characters_start as u32, char_end as u32),
-            style_index: first_character.style_index,
-            flags: ShapedClusterFlags::new(glyph_len)
+            let char_len = chunk_end.saturating_sub(chunk_start);
+            let flags = ShapedClusterFlags::new(glyph_len)
                 .with_grapheme_start(first_character.grapheme_start)
                 // TODO: fill with actual shaping data (`parley` currently just ignores this)
                 .with_safe_to_break_before(false)
@@ -603,10 +617,22 @@ fn process_shaped_clusters<'a>(
                 .with_first_char(
                     first_character.flags.is_soft_wrap_opportunity(),
                     first_character.whitespace,
-                ),
-            glyph_offset,
-            advance,
-        });
+                );
+            let packed_start = u32::try_from(chunk_start).unwrap_or(u32::MAX);
+            shaped_clusters.push(ShapedCluster::new(
+                packed_start,
+                char_len as u32,
+                first_character.style_index,
+                glyph_offset,
+                flags,
+                advance,
+            ));
+
+            if chunk_end >= char_end {
+                break;
+            }
+            chunk_start = chunk_end;
+        }
     }
 
     let mut cluster = Cluster {

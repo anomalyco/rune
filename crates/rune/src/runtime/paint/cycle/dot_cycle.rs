@@ -51,6 +51,7 @@ pub(in crate::runtime) struct CaDotCandidate {
     pub(in crate::runtime::paint) rect: [f32; 4],
     pub(in crate::runtime::paint) visible_edges: [f32; 4],
     pub(in crate::runtime::paint) content_clip: [f32; 4],
+    pub(in crate::runtime::paint) packed_fade: [u32; 4],
     pub(in crate::runtime::paint) color: Color,
     pub(in crate::runtime::paint) opacity: f32,
     pub(in crate::runtime::paint) srgb: bool,
@@ -194,12 +195,100 @@ pub(in crate::runtime::paint) fn resample_dot_slice(
     }
 }
 
-/// Validates finite positive geometry and keyframe stops for Core Animation offload (>= 1 animated dot).
+/// Anti-aliasing apron (device pixels) matching `shader.wgsl`'s `grow = 1.0` for `KIND_RECT`
+/// (`blur == 0.0`), ensuring no dot fragment or AA pixel can touch an active soft-fade ramp or
+/// hard-AA clip boundary on a faded edge.
+const DOT_FADE_AA_MARGIN: f32 = 1.0;
+
+/// Open-clip sentinel threshold matching `rune_paint::place::OPEN_EDGE`
+/// (`NO_CLIP = [-1e6, -1e6, 1e6, 1e6]`).
+const OPEN_CLIP_EDGE: f32 = 1e6;
+
+/// Verifies that `bounds` (`[left, top, right, bottom]` in device pixels), padded by
+/// [`DOT_FADE_AA_MARGIN`], lies strictly clear of every active soft-fade ramp on `clip`
+/// (`[left, top, right, bottom]` matching `pack_fade` and `clip.wgsl`'s `clip_alpha_stops`),
+/// returning the packed fade words for reuse on late overlap fallback.
+///
+/// Fails closed (`None`) if any fade/clip/origin coordinate is non-finite, `clip` is empty, or an
+/// active faded edge sits at `NO_CLIP` (`|edge| >= 1e6`). Supports smoothstep (`> 0`), linear
+/// (`< 0`), and explicit-stop (`> STOP_FADE_BIAS`) widths as well as partial `scroll_fade` ramps
+/// whose `fade_origin` starts outside `clip`. Saturated (`off_u >= 127`) and underflowed
+/// (`w_shader == 0.0`) faded edges still enforce full `DOT_FADE_AA_MARGIN` hard-AA clearance.
+pub(in crate::runtime::paint) fn clear_of_soft_fade(
+    bounds: [f32; 4],
+    clip: [f32; 4],
+    fade: [f32; 4],
+    fade_origin: [f32; 4],
+) -> Option<[u32; 4]> {
+    if fade == [0.0; 4] {
+        // Pack even on zero fade so `-0.0` sign bits match `pack_fade` bit-for-bit on fallback.
+        return Some(crate::render::pack_fade(fade, fade_origin, clip));
+    }
+    if bounds.iter().any(|v| !v.is_finite())
+        || bounds[2] <= bounds[0]
+        || bounds[3] <= bounds[1]
+        || clip.iter().any(|v| !v.is_finite())
+        || clip[2] <= clip[0]
+        || clip[3] <= clip[1]
+        || fade.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let packed = crate::render::pack_fade(fade, fade_origin, clip);
+    let (unpacked_w, unpacked_off) = crate::render::unpack_fade(packed);
+    let pad = DOT_FADE_AA_MARGIN;
+    for edge in 0..4 {
+        if fade[edge] == 0.0 {
+            continue;
+        }
+        // Active soft-fade edges must be bounded by a real clip and origin (never `NO_CLIP`).
+        if !fade_origin[edge].is_finite()
+            || clip[edge].abs() >= OPEN_CLIP_EDGE
+            || fade_origin[edge].abs() >= OPEN_CLIP_EDGE
+        {
+            return None;
+        }
+        let off_u = (packed[2] >> (edge * 8)) & 0x7f;
+        let band = if off_u >= 127 {
+            // `clip.wgsl` evaluates `off_u >= 127` as a hard clip (`ramp(hard[edge], 0.0)`),
+            // which still applies 1 px AA across `clip[edge]`.
+            0.0
+        } else {
+            let w_shader = unpacked_w[edge].abs();
+            if !w_shader.is_finite() {
+                return None;
+            }
+            if w_shader == 0.0 {
+                // Subnormal / underflowed f16 width also evaluates as a hard clip in `clip.wgsl`.
+                0.0
+            } else {
+                // `clip.wgsl` reaches alpha 1.0 once
+                // `hard[edge] + unpacked_off[edge] * w_shader >= w_shader`, i.e.
+                // `hard[edge] >= w_shader * (1.0 - unpacked_off[edge])`.
+                w_shader * (1.0 - unpacked_off[edge])
+            }
+        };
+        let clear = match edge {
+            0 => bounds[0] - pad >= clip[0] + band, // left
+            1 => bounds[1] - pad >= clip[1] + band, // top
+            2 => bounds[2] + pad <= clip[2] - band, // right
+            _ => bounds[3] + pad <= clip[3] - band, // bottom
+        };
+        if !clear {
+            return None;
+        }
+    }
+    Some(packed)
+}
+
+/// Validates finite positive geometry (all dots inside `[0, spec.view]`) and keyframe stops for
+/// Core Animation offload (>= 1 animated dot).
 fn ca_stops_valid(spec: &crate::DotCycle) -> bool {
     if !spec.view.is_finite() || spec.view <= 0.0 || spec.dots.is_empty() { return false; }
     let mut any_anim = false;
     for d in spec.dots {
         if !(d.x.is_finite() && d.y.is_finite() && d.size.is_finite() && d.size > 0.0
+            && d.x >= 0.0 && d.y >= 0.0 && d.x + d.size <= spec.view && d.y + d.size <= spec.view
             && d.radius.is_finite() && d.radius >= 0.0 && d.still.is_finite())
         { return false; }
         if let Some(c) = d.cycle {
@@ -343,7 +432,7 @@ impl RuntimeCore {
         let Some(spec) = self.tree.nodes[p.i].vis.cold.get().and_then(|c| c.dot_cycle.as_deref()).copied() else { return };
         if !(spec.view.is_finite() && spec.view > 0.0 && p.w > 0.0 && p.h > 0.0 && spec.color.a > 0.0) { return; }
         let n = &self.tree.nodes[p.i];
-        let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow == crate::el::Flow::Rtl);
+        let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow() == crate::el::Flow::Rtl);
         let node_time_scale = self.scene.store().node_time_scale(node_id);
         let wakes = !spec.held(self.reduced_motion) && p.loop_vis && p.base_opacity >= 1.0 / 255.0 && spec.has_animated_dots();
         let visible_edges = intersect(p.r, intersect(p.content_clip, p.vp));
@@ -354,7 +443,10 @@ impl RuntimeCore {
             && n.vis.resolve_color_matrix(p.pcold.color_matrix).is_none();
 
         let in_cached_subtree = p.in_cache || self.paint.cache_inside_scratch.get(p.i).copied().unwrap_or(false);
-        let ca_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !spec.held(self.reduced_motion)
+        let own_mask_or_fold = self.paint.row_mask_at(p.i) >= 0.0
+            || self.scene.presented(node_id).is_some_and(|pr| !pr.mask.is_none());
+        let fade_origin = p.pcold.paint_fade_origin;
+        let ca_base_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !spec.held(self.reduced_motion)
             && self.frame.live.visible() && self.time_scale > 0.0 && node_time_scale > 0.0 && self.paint.srgb_blend
             && !self.paint.is_capturing_retained() && !self.paint.has_manual_retained_layers() && self.motion.flying.is_empty() && self.motion.flights().is_empty()
             && !self.subtree_exiting(p.i) && self.modal_member(p.i)
@@ -365,16 +457,22 @@ impl RuntimeCore {
             && n.vis.paint_alpha >= 1.0 - 1e-4 && p.hairline_alpha >= 1.0 - 1e-4
             && p.pcold.blur == 0.0 && n.vis.blur == 0.0 && n.vis.backdrop_blur == 0.0
             && p.pcold.rounded.is_none() && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none()
-            && p.fade == [0.0; 4] && n.vis.slant == 0.0 && !n.vis.has_layer_affine() && n.vis.rotate == 0.0 && n.vis.rotate_y == 0.0
+            && n.vis.slant == 0.0 && !n.vis.has_layer_affine() && n.vis.rotate == 0.0 && n.vis.rotate_y == 0.0
             && n.vis.blend_mode.is_normal() && n.vis.cutouts.is_empty() && n.vis.mask.is_none()
             && n.vis.motion_blur.is_none() && n.vis.shader.is_none() && n.vis.effect.is_none() && !n.vis_flags.cache()
+            && n.text().is_none_or(|t| !t.truncate_fade && t.cold.live.is_none())
             && no_filter && vis_non_empty && ca_stops_valid(&spec);
 
-        if ca_eligible {
+        let ca_packed_fade = (ca_base_eligible && (p.fade == [0.0; 4] || !own_mask_or_fold))
+            .then(|| clear_of_soft_fade(p.r, p.content_clip, p.fade, fade_origin))
+            .flatten();
+
+        if let Some(packed_fade) = ca_packed_fade {
             let cand = CaDotCandidate {
                 node: p.i, id: node_id, after_instance: self.instances.len(),
                 retained_slot: self.paint.eligible_retained_capture_count(),
                 rect: [p.r[0], p.r[1], p.w, p.h], visible_edges, content_clip: p.content_clip,
+                packed_fade,
                 color: spec.color, opacity: 1.0, srgb: self.paint.srgb_blend,
                 continuous, mirror_x, mark: p.mark, wakes, node_time_scale, spec,
             };
@@ -457,12 +555,27 @@ impl RuntimeCore {
     }
 
     /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` folds into its lone primitive.
-    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize) {
+    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize, owner_slot: u8) {
         for kd in &mut k.dot_cycles {
+            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
             match &mut kd.kind {
                 KeptDotKind::Gpu(g) if g.slot.first_inst > start => g.slot.first_inst -= 1,
                 KeptDotKind::Ca(c) if c.after_instance > start => c.after_instance -= 1,
                 _ => {}
+            }
+        }
+    }
+
+    /// Rebases GPU `KeptDotCycle` instance offsets inside a closing eligible retained capture.
+    pub(in crate::runtime::paint) fn rebase_retained_dot_cycles(
+        k: &mut PaintKeep, start_node: usize, end_node: usize, inst_start: usize, slot: u8,
+    ) {
+        for kd in &mut k.dot_cycles {
+            if kd.node < start_node || kd.node >= end_node { continue; }
+            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot != slot) { continue; }
+            if let KeptDotKind::Gpu(g) = &mut kd.kind {
+                g.slot.first_inst = g.slot.first_inst.saturating_sub(inst_start);
+                g.steppable = false;
             }
         }
     }
@@ -538,7 +651,7 @@ impl RuntimeCore {
             scratch.clear();
             let count = emit_gpu_dots(
                 &mut scratch, &cand.spec, cand.rect, cand.mirror_x, cand.continuous,
-                cand.color, cand.opacity, cand.srgb, cand.content_clip, [0; 4], self.clock, self.reduced_motion,
+                cand.color, cand.opacity, cand.srgb, cand.content_clip, cand.packed_fade, self.clock, self.reduced_motion,
             );
             if count > 0 {
                 let first_rect = scratch[0].rect;
@@ -561,6 +674,7 @@ impl RuntimeCore {
                 for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
                 for mb in &mut self.paint.layer_motion_blurs { if mb.layer_instance as usize >= at { mb.layer_instance += count as u32; } }
                 for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
+                for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
                 self.paint.keep.cycles.shift_after(at, count);
                 self.paint.keep.off_once = true;
                 self.paint.keep.recording = false;

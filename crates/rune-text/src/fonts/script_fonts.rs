@@ -236,9 +236,13 @@ impl TextSystem {
     /// assert!(!text.set_script_fallback(*b"Hebr", "SBL Hebrew"));
     /// assert_eq!(text.script_fallback(*b"Hebr"), &["SBL Hebrew"]);
     /// ```
+    #[inline]
     pub fn set_script_fallback(&mut self, script: impl Into<ScriptTag>, family: impl AsRef<str>) -> bool {
-        let key = script.into().as_bytes();
-        let names = parse_script_families(family.as_ref());
+        self.set_script_fallback_inner(script.into().as_bytes(), family.as_ref())
+    }
+
+    fn set_script_fallback_inner(&mut self, key: [u8; 4], family: &str) -> bool {
+        let names = parse_script_families(family);
         let changed = if names.is_empty() {
             self.script_fallbacks.remove(&key).is_some()
         } else if self.script_fallbacks.get(&key).is_some_and(|cur| *cur == names) {
@@ -260,9 +264,13 @@ impl TextSystem {
     /// Appends `family` (or comma-separated CSS family list, deduplicated) to the fallback list
     /// for ISO 15924 `script` on this text system without removing earlier fallbacks for that
     /// script. Returns `true` if any new family was added.
+    #[inline]
     pub fn add_script_fallback(&mut self, script: impl Into<ScriptTag>, family: impl AsRef<str>) -> bool {
-        let key = script.into().as_bytes();
-        let names = parse_script_families(family.as_ref());
+        self.add_script_fallback_inner(script.into().as_bytes(), family.as_ref())
+    }
+
+    fn add_script_fallback_inner(&mut self, key: [u8; 4], family: &str) -> bool {
+        let names = parse_script_families(family);
         if names.is_empty() {
             return false;
         }
@@ -285,8 +293,12 @@ impl TextSystem {
 
     /// Removes any registered fallback families for `script` on this text system. Returns
     /// `true` if an entry was removed.
+    #[inline]
     pub fn clear_script_fallback(&mut self, script: impl Into<ScriptTag>) -> bool {
-        let key = script.into().as_bytes();
+        self.clear_script_fallback_inner(script.into().as_bytes())
+    }
+
+    fn clear_script_fallback_inner(&mut self, key: [u8; 4]) -> bool {
         if self.script_fallbacks.remove(&key).is_none() {
             return false;
         }

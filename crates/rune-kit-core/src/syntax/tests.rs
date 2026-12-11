@@ -421,7 +421,9 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
         }
     });
 
-    // 3. rest() drops streams not used in the active commit, clears `last`, and releases `whole`.
+    // 3. rest() drops settled streams unconditionally even on the active commit, clears `last`,
+    //    and releases `whole`.
+    reset_lexers_and_count();
     let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
     rt.invalidate();
     rt.frame(0.01);
@@ -429,19 +431,12 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
     let keep2 = "// keep\nlet k = 1;\nlet k2 = 2;\n";
     let _ = uncached(Some("rust"), keep1);
     let _ = uncached(Some("rust"), keep2);
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1));
     LEXERS.with_borrow_mut(Lexers::rest);
     LEXERS.with_borrow(|l| {
-        assert_eq!(l.streams.len(), 1, "active commit's stream survives rest");
+        assert!(l.streams.is_empty(), "rest() drops settled streams unconditionally");
         assert!(l.last.is_empty(), "last is cleared at rest");
         assert_eq!(l.whole.heap_bytes(), 0, "whole linear memory is released at rest");
-    });
-    // Advance commit without touching the stream -> next rest() drops it.
-    rt.invalidate();
-    rt.frame(0.01);
-    LEXERS.with_borrow_mut(Lexers::rest);
-    LEXERS.with_borrow(|l| {
-        assert!(l.streams.is_empty(), "stale stream is dropped at rest");
-        assert_eq!(l.whole.heap_bytes(), 0, "whole stays released at rest");
         if procwatch::gauges_enabled() {
             assert_eq!(l.gauge.bytes(), 0, "empty Lexers reports zero leased bytes");
         }
@@ -742,4 +737,237 @@ fn streaming_reset_and_trim_unused_shrink_oversized_buffers_keeping_active_strea
         );
     });
     LEXERS.with_borrow_mut(Lexers::rest);
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge() {
+    rest_syntax_cache();
+    assert_eq!(shared_span_cache_stats(), (0, 0, 0));
+
+    let hl = Highlighter::builtin();
+    let dark = SyntaxTheme::neutral(true);
+    let light = SyntaxTheme::neutral(false);
+    let src = "fn add(a: i32, b: i32) -> i32 { a + b }\n";
+
+    // Cache hit returns the exact same Rc<[Span]> allocation.
+    let s1 = hl.shared_spans(Some("rust"), src, &dark, 0);
+    let s2 = hl.shared_spans(Some("rust"), src, &dark, 0);
+    assert!(!s1.is_empty());
+    assert!(Rc::ptr_eq(&s1, &s2), "shared_spans cache hit must return same Rc<[Span]>");
+
+    // Different theme and different byte offset produce distinct cached entries without colliding.
+    let s_light = hl.shared_spans(Some("rust"), src, &light, 0);
+    let s_off = hl.shared_spans(Some("rust"), src, &dark, 12);
+    assert!(!Rc::ptr_eq(&s1, &s_light));
+    assert!(!Rc::ptr_eq(&s1, &s_off));
+    assert_eq!(s_off[0].start, s1[0].start + 12);
+    let (entries, bytes, gauge) = shared_span_cache_stats();
+    let (gauge_payload, table_bytes) =
+        SHARED_SPAN_CACHE.with_borrow(|c| (c.gauge_payload_bytes(), c.table_bytes()));
+    assert_eq!(entries, 3);
+    assert!(bytes > gauge_payload, "budget bytes must include shared src.len() to bound eviction");
+    assert!(table_bytes > 0, "populated shared span cache must account for bucket table capacity");
+    assert_eq!(gauge, gauge_payload + table_bytes);
+    assert!(SYNTAX_GAUGE.get() >= (gauge + src.len()) as i64);
+
+    // Filling past SHARED_SPAN_CACHE_BYTES evicts older entries so retained bytes stay bounded.
+    for i in 0..40 {
+        let block: String = (0..180)
+            .map(|j| format!("let v_{i}_{j}: usize = compute_{j}(alpha_{i}, beta_{j}) + {j};\n"))
+            .collect();
+        let _ = hl.shared_spans(Some("rust"), &block, &dark, 0);
+    }
+    let (entries_after, bytes_after, gauge_after) = shared_span_cache_stats();
+    let (payload_after, table_after) =
+        SHARED_SPAN_CACHE.with_borrow(|c| (c.gauge_payload_bytes(), c.table_bytes()));
+    assert!(entries_after > 0 && entries_after < 43, "expected LRU eviction under budget, got {entries_after} entries");
+    assert_eq!(gauge_after, payload_after + table_after);
+    assert!(
+        bytes_after <= SHARED_SPAN_CACHE_BYTES,
+        "shared span cache must evict under budget (got {bytes_after} B, budget {SHARED_SPAN_CACHE_BYTES} B)",
+    );
+
+    // trim_unused preserves warm entries while rest_syntax_cache drops them and releases gauge bytes.
+    trim_unused();
+    let (_, bytes_trim, gauge_trim) = shared_span_cache_stats();
+    let (payload_trim, table_trim) =
+        SHARED_SPAN_CACHE.with_borrow(|c| (c.gauge_payload_bytes(), c.table_bytes()));
+    assert_eq!(bytes_trim, bytes_after);
+    assert_eq!(gauge_trim, payload_trim + table_trim);
+    rest_syntax_cache();
+    assert_eq!(shared_span_cache_stats(), (0, 0, 0));
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn lexers_trim_unused_evicts_idle_streams_after_two_ticks_and_rest_drops_unconditionally() {
+    reset_lexers_and_count();
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    rt.invalidate();
+    rt.frame(0.01);
+
+    // Promote a streaming fence on `rt`'s live commit. Soft trim_unused ticks (such as sibling
+    // overlay rests) preserve active sibling streams while their commit remains live.
+    let s1 = "fn stream() {\n    let a = 1;\n";
+    let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s1);
+    for _ in 0..3 {
+        crate::syntax::trim_unused();
+    }
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "live sibling stream survives trim_unused"));
+
+    // Once `rt` advances to a newer commit without touching the stream, one idle trim keeps it
+    // warm (idle_trims: 0 -> 1) and extending resets idle_trims back to 0.
+    rt.invalidate();
+    rt.frame(0.01);
+    crate::syntax::trim_unused();
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "non-live stream survives one idle trim tick"));
+
+    let s2 = "fn stream() {\n    let a = 1;\n    let b = 2;\n";
+    let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s2);
+    rt.invalidate();
+    rt.frame(0.01);
+    crate::syntax::trim_unused();
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "extend resets idle_trims"));
+
+    // A second consecutive idle trim tick without extension evicts the non-live stream.
+    crate::syntax::trim_unused();
+    LEXERS.with_borrow(|l| {
+        assert!(l.streams.is_empty(), "non-live stream un-extended for >= 2 trim ticks must evict");
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0);
+        }
+    });
+
+    // rest() drops settled streams immediately even on the active live commit.
+    let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s2);
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1));
+    LEXERS.with_borrow_mut(Lexers::rest);
+    LEXERS.with_borrow(|l| {
+        assert!(l.streams.is_empty(), "rest() must drop settled streams unconditionally");
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0);
+        }
+    });
+}
+
+#[test]
+fn shared_spans_reuses_cache_rc_str_without_double_counting_source_bytes() {
+    std::thread::spawn(|| {
+        rest_syntax_cache();
+        let hl = Highlighter::new(|_, code| vec![(0..code.len().min(4), Paint::Kind(Syntax::Keyword))]);
+        let dark = SyntaxTheme::neutral(true);
+        let light = SyntaxTheme::neutral(false);
+        let src = "let x = 1;\n".repeat(1500);
+        assert!(src.len() > 16 * 1024);
+
+        let _ = hl.shared_spans(Some("rust"), &src, &dark, 0);
+        let _ = hl.shared_spans(Some("rust"), &src, &light, 0);
+        let _ = hl.shared_spans(Some("rust"), &src, &dark, 16);
+
+        let cache_src = cached_src(hl.id, Some("rust"), &src).expect("CACHE entry present");
+        let dark_src = shared_span_cached_src(hl.id, Some("rust"), &dark, 0, &src).expect("dark span entry present");
+        let light_src = shared_span_cached_src(hl.id, Some("rust"), &light, 0, &src).expect("light span entry present");
+        let off_src = shared_span_cached_src(hl.id, Some("rust"), &dark, 16, &src).expect("offset span entry present");
+        assert!(Rc::ptr_eq(&cache_src, &dark_src), "SHARED_SPAN_CACHE must share SharedSource with CACHE");
+        assert!(Rc::ptr_eq(&cache_src, &light_src), "light theme entry must share SharedSource with CACHE");
+        assert!(Rc::ptr_eq(&cache_src, &off_src), "offset entry must share SharedSource with CACHE");
+        assert_eq!(cache_src.leased_bytes(), src.len(), "SharedSource leases src.len() once on SYNTAX_GAUGE");
+
+        // SHARED_SPAN_CACHE charges src.len() against its 1 MiB eviction cap while excluding it
+        // from its Budget lease (already leased once by SharedSource).
+        let (span_budget, span_gauge_payload, span_gauge) =
+            SHARED_SPAN_CACHE.with_borrow(|c| (c.bytes(), c.gauge_payload_bytes(), c.gauge_bytes()));
+        assert!(span_budget >= 3 * src.len(), "eviction budget must bound shared src.len() per entry");
+        assert!(span_gauge_payload < src.len(), "Budget lease must not double-count SharedSource");
+
+        let weak_src = Rc::downgrade(&cache_src);
+        drop((cache_src, dark_src, light_src, off_src));
+
+        // Evicting CACHE first keeps SharedSource and its SYNTAX_GAUGE lease alive while
+        // SHARED_SPAN_CACHE still retains the Rc, then releases it once SHARED_SPAN_CACHE rests.
+        CACHE.with_borrow_mut(Budget::rest);
+        assert_eq!(CACHE.with_borrow(Budget::gauge_bytes), 0);
+        let pinned = weak_src.upgrade().expect("SharedSource stays alive while SHARED_SPAN_CACHE holds it");
+        assert_eq!(pinned.leased_bytes(), src.len());
+        if procwatch::gauges_enabled() {
+            assert!(SYNTAX_GAUGE.get() >= (src.len() + span_gauge) as i64);
+        }
+        drop(pinned);
+        SHARED_SPAN_CACHE.with_borrow_mut(Budget::rest);
+        assert_eq!(SHARED_SPAN_CACHE.with_borrow(Budget::gauge_bytes), 0);
+        assert!(weak_src.upgrade().is_none(), "SharedSource lease must drop once all caches evict it");
+
+        // Reverse eviction order: resting SHARED_SPAN_CACHE first keeps SharedSource alive in CACHE.
+        let _ = hl.shared_spans(Some("rust"), &src, &dark, 0);
+        let weak_rev = Rc::downgrade(&cached_src(hl.id, Some("rust"), &src).unwrap());
+        SHARED_SPAN_CACHE.with_borrow_mut(Budget::rest);
+        assert!(weak_rev.upgrade().is_some_and(|s| s.leased_bytes() == src.len()));
+        CACHE.with_borrow_mut(Budget::rest);
+        assert!(weak_rev.upgrade().is_none());
+
+        // Builtin highlighter skips caching unknown/plain languages in SHARED_SPAN_CACHE.
+        for lang in [None, Some("plain"), Some("not-a-language")] {
+            assert!(Highlighter::builtin().shared_spans(lang, &src, &dark, 0).is_empty());
+        }
+        assert_eq!(SHARED_SPAN_CACHE.with_borrow(|c| c.keys().count()), 0);
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn cached_stream_continues_handles_append_mid_edit_shrink_and_line_endings() {
+    let lang = Lang::from_name("rust").unwrap();
+    let head = "// head_segment ".repeat(6);
+    let mid = "// middle_segment ".repeat(6);
+    let tail = "// tail_segment ".repeat(6);
+    let base = format!("{head}\n{mid}\n{tail}\n");
+    assert!(base.len() > 192, "exercise head, middle-only hash, and tail sentinels");
+
+    let mut cs = CachedStream::from_code(lang, &base);
+    let appended = format!("{base}let tail = 42;");
+    assert!(cs.continues(&appended), "extending settled prefix must continue");
+    cs.update(&appended);
+    let grown = format!("{base}let tail = 42;\nlet next = 99;");
+    assert!(cs.continues(&grown));
+    cs.update(&grown);
+    assert_eq!(cs.highlights, reference_builtin(Some("rust"), &grown));
+
+    // Mutating head, middle (outside both 64-byte sentinels), or tail bytes must reject.
+    let mut head_edit = grown.clone().into_bytes();
+    head_edit[4] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&head_edit).unwrap()));
+
+    let mut mid_edit = grown.clone().into_bytes();
+    mid_edit[head.len() + 20] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&mid_edit).unwrap()));
+
+    let mut tail_edit = grown.clone().into_bytes();
+    tail_edit[base.len() - 4] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&tail_edit).unwrap()));
+
+    // Changing a settled line ending (`\n` -> `\r\n`), shrinking, or crossing UTF-8 boundaries rejects.
+    let lf_to_crlf = grown.replacen('\n', "\r\n", 1);
+    assert!(lf_to_crlf.len() >= base.len());
+    assert!(!cs.continues(&lf_to_crlf));
+    assert!(!cs.continues(&base[..32]));
+    assert!(!cs.continues(""));
+    let settled_len = base.len() + "let tail = 42;\n".len();
+    let utf8_cross = if settled_len % 2 == 0 {
+        format!("a{}", "é".repeat(settled_len))
+    } else {
+        "é".repeat(settled_len)
+    };
+    assert!(!utf8_cross.is_char_boundary(settled_len));
+    assert!(!cs.continues(&utf8_cross));
+
+    // CRLF-settled streams continue on CRLF appends and reject LF conversion even when long enough.
+    let crlf = format!("{head}\r\n{mid}\r\n");
+    let mut cs_crlf = CachedStream::from_code(lang, &crlf);
+    assert!(cs_crlf.continues(&format!("{crlf}let x = 1;")));
+    let crlf_to_lf = format!("{}let x = 1;", crlf.replace("\r\n", "\n"));
+    assert!(crlf_to_lf.len() >= crlf.len());
+    assert!(!cs_crlf.continues(&crlf_to_lf));
 }

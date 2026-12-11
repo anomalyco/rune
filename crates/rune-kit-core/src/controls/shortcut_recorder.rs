@@ -3,12 +3,8 @@
 use std::rc::Rc;
 
 use rune::{El, Shortcut, ShortcutError, Tx, col, row, text};
-use rune_headless::shortcut::{
-    DEFAULT_PLACEHOLDER, DEFAULT_RECORDING_PLACEHOLDER, ShortcutAccess, ShortcutChange,
-};
-pub use rune_headless::{
-    ShortcutRecorderState, ShortcutRejection, shortcut_error_message, shortcut_rejection_message,
-};
+use rune_headless::shortcut::{DEFAULT_PLACEHOLDER, DEFAULT_RECORDING_PLACEHOLDER, ShortcutAccess, ShortcutChange};
+pub use rune_headless::{ShortcutRecorderState, ShortcutRejection, shortcut_error_message, shortcut_rejection_message};
 
 use crate::{Keybind, Kit, headless};
 
@@ -70,10 +66,7 @@ impl<S: 'static> ShortcutRecorder<S> {
     /// Words the error shown under the recorder, given the refused chord (None when clearing
     /// was refused). The default, `shortcut_error_message`, is sentence-case and names the
     /// chord: "⌃J is already in use."
-    pub fn error_message(
-        mut self,
-        message: impl Fn(&ShortcutError, Option<&Shortcut>) -> String + 'static,
-    ) -> Self {
+    pub fn error_message(mut self, message: impl Fn(&ShortcutError, Option<&Shortcut>) -> String + 'static) -> Self {
         self.message = Box::new(message);
         self
     }
@@ -122,40 +115,18 @@ fn build_control_visual(k: &Kit, state: &ShortcutRecorderState, width: f32) -> E
     } else {
         Keybind::new(&labels).build(k)
     };
-    k.focus_ring(
-        row()
-            .w(width)
-            .h(k.text_size(32.0))
-            .px(8.0)
-            .center_y()
-            .radius(k.radius.md)
-            .fill(k.c.bg_base)
-            .border(1.0, border)
-            .child(inner.a11y_hidden()),
-        2.0,
-        2.0,
-    )
+    let field = row().w(width).h(k.text_size(32.0)).px(8.0).center_y().radius(k.radius.md).fill(k.c.bg_base);
+    k.focus_ring(field.border(1.0, border).child(inner.a11y_hidden()), 2.0, 2.0)
 }
 
-fn wrap_field(
-    k: &Kit,
-    key: &str,
-    width: f32,
-    state: &ShortcutRecorderState,
-    message: Message,
-    control: El,
-) -> El {
-    let mut root = col().key(format!("{key}-field")).w(width).gap(4.0).child(control);
+fn wrap_field(k: &Kit, key: &str, width: f32, state: &ShortcutRecorderState, message: Message, control: El) -> El {
+    let mut root = col().key([key, "-field"].concat()).w(width).gap(4.0).child(control);
     if let Some(rejection) = state.rejection() {
         let copy = match rejection {
             ShortcutRejection::Error(error) => message(error, state.refused()),
             ShortcutRejection::Message(_) => shortcut_rejection_message(rejection, state.refused()),
         };
-        let err = text(copy)
-            .font(k.ty.small_medium)
-            .color(k.c.danger.fg)
-            .wrap()
-            .w_full();
+        let err = text(copy).font(k.ty.small_medium).color(k.c.danger.fg).wrap().w_full();
         root = root.child(headless::ShortcutRecorder::<()>::error_alert(err));
     }
     root

@@ -6,7 +6,8 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
@@ -14,8 +15,18 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_WTSSESSION_CHANGE};
 
 const SUBCLASS: usize = 0x5255_4e4c;
+/// `WTS_CONSOLE_CONNECT`.
+const CONSOLE_CONNECT: usize = 0x1;
+/// `WTS_CONSOLE_DISCONNECT`.
+const CONSOLE_DISCONNECT: usize = 0x2;
+/// `WTS_REMOTE_CONNECT`.
+const REMOTE_CONNECT: usize = 0x3;
+/// `WTS_REMOTE_DISCONNECT`.
+const REMOTE_DISCONNECT: usize = 0x4;
 /// `WTS_SESSION_LOCK`.
 const SESSION_LOCK: usize = 0x7;
+/// `WTS_SESSION_UNLOCK`.
+const SESSION_UNLOCK: usize = 0x8;
 /// `NOTIFY_FOR_THIS_SESSION`.
 const THIS_SESSION: u32 = 0;
 
@@ -23,6 +34,68 @@ pub(crate) type Register = unsafe extern "system" fn(HWND, u32) -> i32;
 pub(crate) type Unregister = unsafe extern "system" fn(HWND) -> i32;
 
 static EXPORTS: OnceLock<Option<(Register, Unregister)>> = OnceLock::new();
+static REVALIDATE_PENDING: AtomicBool = AtomicBool::new(false);
+static REVALIDATE_WAKER: Mutex<Option<crate::Waker>> = Mutex::new(None);
+
+/// Classification of a Win32 `WM_WTSSESSION_CHANGE` `wParam` transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionChange {
+    /// Console or RDP session attached (`WTS_CONSOLE_CONNECT` / `WTS_REMOTE_CONNECT`).
+    Attached,
+    /// Console or RDP session detached (`WTS_CONSOLE_DISCONNECT` / `WTS_REMOTE_DISCONNECT`).
+    Detached,
+    /// Interactive desktop locked (`WTS_SESSION_LOCK`).
+    Locked,
+    /// Interactive desktop unlocked (`WTS_SESSION_UNLOCK`).
+    Unlocked,
+}
+
+impl SessionChange {
+    /// Whether this transition should trigger surface/DirectComposition revalidation on live
+    /// windows (without unconditionally recreating healthy devices).
+    pub(crate) const fn should_revalidate_surface(self) -> bool {
+        match self {
+            Self::Attached | Self::Unlocked => true,
+            Self::Detached | Self::Locked => false,
+        }
+    }
+}
+
+/// Pure classifier for Win32 `WM_WTSSESSION_CHANGE` `wParam` codes.
+pub(crate) const fn classify_session_change(wparam: usize) -> Option<SessionChange> {
+    match wparam {
+        CONSOLE_CONNECT | REMOTE_CONNECT => Some(SessionChange::Attached),
+        CONSOLE_DISCONNECT | REMOTE_DISCONNECT => Some(SessionChange::Detached),
+        SESSION_LOCK => Some(SessionChange::Locked),
+        SESSION_UNLOCK => Some(SessionChange::Unlocked),
+        _ => None,
+    }
+}
+
+/// Registers the event-loop waker that delivers `WakeEvent::SessionRevalidate` when
+/// `WM_WTSSESSION_CHANGE` signals a console/RDP attach or desktop unlock. Performs zero OS calls.
+pub(crate) fn set_revalidate_waker(waker: crate::Waker) {
+    *REVALIDATE_WAKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
+}
+
+/// Consumes a coalesced pending session-revalidation wake.
+pub(crate) fn take_revalidate_pending() -> bool {
+    REVALIDATE_PENDING.swap(false, Ordering::AcqRel)
+}
+
+fn notify_session_revalidate() {
+    if REVALIDATE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let waker = REVALIDATE_WAKER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(wake) = waker {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err() {
+            REVALIDATE_PENDING.store(false, Ordering::Release);
+        }
+    } else {
+        REVALIDATE_PENDING.store(false, Ordering::Release);
+    }
+}
 
 /// Loads `wtsapi32.dll` from System32 once via the process-wide cache and caches both
 /// session-notification exports.
@@ -47,27 +120,67 @@ pub(crate) fn cached_exports() -> Option<(Register, Unregister)> {
     EXPORTS.get().copied().flatten()
 }
 
+/// How `install` went, for the startup spans (`startup.hook.session_lock`). Nothing acts on
+/// it: a window whose registration failed goes on without the wipe, as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Installed {
+    Registered,
+    /// `WTSRegisterSessionNotification` returned false; the subclass stays.
+    RegisterFailed,
+    SubclassFailed,
+    /// `wtsapi32.dll` or its exports couldn't be loaded.
+    NoExports,
+    NoWindow,
+}
+
+impl Installed {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Registered => "installed",
+            Self::RegisterFailed => "register_failed",
+            Self::SubclassFailed => "subclass_failed",
+            Self::NoExports => "no_exports",
+            Self::NoWindow => "no_window",
+        }
+    }
+}
+
 /// Asks for `window`'s session notifications. Call it once, after the first frame.
-pub(crate) fn install(window: &winit::window::Window) {
-    let Some(hwnd) = super::hwnd(window) else { return };
-    let Some((register, _)) = exports() else { return };
+pub(crate) fn install(window: &winit::window::Window) -> Installed {
+    let Some(hwnd) = super::hwnd(window) else {
+        return Installed::NoWindow;
+    };
+    let Some((register, _)) = exports() else {
+        return Installed::NoExports;
+    };
     // SAFETY: the subclass keeps no pointer and goes at WM_NCDESTROY; registering for a live
     // window this thread owns.
     unsafe {
-        if SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) == 0 { return; }
-        register(hwnd, THIS_SESSION);
+        if SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) == 0 {
+            return Installed::SubclassFailed;
+        }
+        if register(hwnd, THIS_SESSION) != 0 {
+            Installed::Registered
+        } else {
+            Installed::RegisterFailed
+        }
     }
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
     if msg == WM_WTSSESSION_CHANGE {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if w == SESSION_LOCK {
-                crate::clipboard::clear_secret_now();
-            }
-            #[cfg(feature = "windows-system-material")]
-            if matches!(w, 0x1..=0x4) {
-                crate::system_material::windows::notify_wm_setting_change();
+            if let Some(change) = classify_session_change(w) {
+                if change == SessionChange::Locked {
+                    crate::clipboard::clear_secret_now();
+                }
+                #[cfg(feature = "windows-system-material")]
+                if matches!(change, SessionChange::Attached | SessionChange::Detached) {
+                    crate::system_material::windows::notify_wm_setting_change();
+                }
+                if change.should_revalidate_surface() {
+                    notify_session_revalidate();
+                }
             }
         }))
         .ok();

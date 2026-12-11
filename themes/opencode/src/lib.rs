@@ -75,14 +75,52 @@ pub fn ember(dark: bool, step: u8) -> Color {
 #[track_caller]
 pub fn scale(name: &str, dark: bool, step: u8) -> Color {
     assert!((1..=12).contains(&step), "colour scale steps run 1 to 12, got {step}");
-    theme(dark).color(&format!("{name}-{}-{step}", if dark { "dark" } else { "light" }))
+    let mode = if dark { "dark" } else { "light" };
+    let needed = name.len() + 1 + mode.len() + 1 + if step >= 10 { 2 } else { 1 };
+    let mut stack = [0u8; 48];
+    if needed <= stack.len() {
+        let mut at = 0;
+        let mut push = |bytes: &[u8]| {
+            stack[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        };
+        push(name.as_bytes());
+        push(b"-");
+        push(mode.as_bytes());
+        push(b"-");
+        if step >= 10 {
+            push(&[b'0' + step / 10, b'0' + step % 10]);
+        } else {
+            push(&[b'0' + step]);
+        }
+        if let Ok(token) = std::str::from_utf8(&stack[..at]) {
+            return theme(dark).color(token);
+        }
+    }
+    theme(dark).color(&format!("{name}-{mode}-{step}"))
 }
 
 /// Token `name` as the theme authors it, without sRGB re-solving: translucent tokens keep their
 /// authored alpha.
 #[track_caller]
 fn authored(dark: bool, name: &str) -> Color {
-    theme(dark).authored(name).unwrap_or_else(|| panic!("theme.json has no {name:?}"))
+    match theme(dark).authored(name) {
+        Some(color) => color,
+        None => missing_token(name),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn missing_token(name: &str) -> ! {
+    panic!("theme.json has no {name:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn missing_shadow(mode: &str, name: &str) -> ! {
+    panic!("theme.json has no {mode} shadow {name:?}")
 }
 
 /// The kit tokens for one appearance, resolved for the blend mode of the window building the
@@ -113,12 +151,13 @@ pub const GLYPHS: Glyphs = Glyphs {
 fn build(dark: bool) -> Kit {
     let t = theme(dark);
     let c = |n: &str| t.color(n);
-    let v = |n: &str| t.color(&format!("v2-{n}"));
-    let raw = |n: &str| authored(dark, &format!("v2-{n}"));
+    let v = |n: &str| t.color(&["v2-", n].concat());
+    let raw = |n: &str| authored(dark, &["v2-", n].concat());
+    // Each state token is built in one exact-size allocation, not a `state-*` name and then a `v2-` one.
     let state = |n: &str, icon: Color| StateColors {
-        bg: v(&format!("state-bg-{n}")),
-        fg: v(&format!("state-fg-{n}")),
-        border: v(&format!("state-border-{n}")),
+        bg: t.color(&["v2-state-bg-", n].concat()),
+        fg: t.color(&["v2-state-fg-", n].concat()),
+        border: t.color(&["v2-state-border-", n].concat()),
         icon,
     };
     let blend = v("background-bg-base");
@@ -126,7 +165,7 @@ fn build(dark: bool) -> Kit {
     let data = document();
     let mode = if dark { "dark" } else { "light" };
     let sh = |n: &str| {
-        let src = data["shadows"][mode][n].as_str().unwrap_or_else(|| panic!("theme.json has no {mode} shadow {n:?}"));
+        let Some(src) = data["shadows"][mode][n].as_str() else { missing_shadow(mode, n) };
         css::box_shadows(src, solve)
     };
     let opaque = |n: &str| t.color(n).alpha(1.0);

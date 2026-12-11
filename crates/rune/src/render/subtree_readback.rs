@@ -10,6 +10,12 @@ use super::{Gpu, Renderer};
 /// A completed or immediately failed subtree capture paired with its runtime-owned request ID.
 pub(crate) type SubtreeReadbackResult = (u64, Result<crate::Pixels, String>);
 
+#[cold]
+#[inline(never)]
+fn oversize(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// One GPU subtree capture awaiting its non-blocking `map_async` readback completion.
 struct InFlightCapture {
     id: u64,
@@ -57,9 +63,9 @@ impl SubtreeReadbackQueue {
             if w > max_dim || h > max_dim {
                 immediate.push((
                     *id,
-                    Err(format!(
+                    Err(oversize(format_args!(
                         "subtree capture ({w}x{h}) exceeds GPU max texture size {max_dim}"
-                    )),
+                    ))),
                 ));
                 continue;
             }
@@ -84,8 +90,8 @@ impl SubtreeReadbackQueue {
                 .buffer()
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |res| {
-                    *crate::sync::lock_unpoisoned(&slot) =
-                        Some(res.map_err(|e| format!("GPU readback failed: {e}")));
+                    let outcome = res.map_err(|e| format!("GPU readback failed: {e}"));
+                    *crate::sync::lock_unpoisoned(&slot) = Some(outcome);
                     wake_map();
                 });
             let wake_done = wake.clone();

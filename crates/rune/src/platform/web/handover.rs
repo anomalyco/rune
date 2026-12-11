@@ -88,6 +88,7 @@ impl Browser {
                 crate::marks::mark("web.gpu.lost");
                 side.gpu.device.destroy();
                 drop(side);
+                r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
                 r.in_canvas.release_gpu();
                 return false;
@@ -176,6 +177,7 @@ impl Browser {
         let window = self.window.clone();
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.last_presented = None;
+            r.shutdown_retained_present();
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
             r.in_canvas.release_gpu();
@@ -309,13 +311,7 @@ impl Browser {
                                 rt.invalidate();
                             }
                             let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
-                            r.draw = Draw::HandingOver {
-                                cpu,
-                                side,
-                                seq: crate::machine::Seq::default(),
-                                state: web_math::handover_machine::HandoverState::default(),
-                                barrier: Some(barrier),
-                            };
+                            r.draw = Draw::handing_over(cpu, side, Some(barrier));
                             if restored { crate::marks::mark("web.gpu.restored"); }
                             crate::marks::mark("web.gpu.ready");
                         }
@@ -344,7 +340,8 @@ impl Browser {
             let mut running = self.running.borrow_mut();
             let Some(r) = &mut *running else { return };
             match &mut r.draw {
-                Draw::HandingOver { side, seq, state, .. } => {
+                Draw::HandingOver(h) => {
+                    let super::draw::HandingOver { side, seq, state, .. } = &mut **h;
                     let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
                     let effects = state.step(seq, HandoverEvent::ChecksSettled {
                         still_checking: side.renderer.checking_gpu(),
@@ -373,7 +370,8 @@ impl Browser {
         let effects = {
             let mut running = self.running.borrow_mut();
             let Some(r) = &mut *running else { return };
-            let Draw::HandingOver { side, seq, state, barrier, .. } = &mut r.draw else { return };
+            let Draw::HandingOver(h) = &mut r.draw else { return };
+            let super::draw::HandingOver { side, seq, state, barrier, .. } = &mut **h;
             *barrier = None;
             let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
             state.step(seq, HandoverEvent::Built { checking_gpu: side.renderer.checking_gpu() })
@@ -393,13 +391,17 @@ impl Browser {
         let polled_done = {
             let running = self.running.borrow();
             match running.as_ref().map(|r| &r.draw) {
-                Some(Draw::HandingOver { side, barrier: Some(barrier), state, .. })
-                    if state.waiting_for_gpu() && web_math::needs_device_poll(side.backend) =>
+                Some(Draw::HandingOver(h))
+                    if h.state.waiting_for_gpu() && web_math::needs_device_poll(h.side.backend) =>
                 {
-                    // A lost device fails the poll; the barrier then stays unfinished and the
-                    // timeout below falls back to the CPU as it would without the poll.
-                    side.gpu.device.poll(wgpu::PollType::Poll).ok();
-                    barrier.is_done()
+                    if let Some(barrier) = h.barrier.as_ref() {
+                        // A lost device fails the poll; the barrier then stays unfinished and the
+                        // timeout below falls back to the CPU as it would without the poll.
+                        h.side.gpu.device.poll(wgpu::PollType::Poll).ok();
+                        barrier.is_done()
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             }
@@ -420,7 +422,8 @@ impl Browser {
         let effects = {
             let mut running = self.running.borrow_mut();
             let Some(r) = &mut *running else { return };
-            let Draw::HandingOver { seq, state, .. } = &mut r.draw else { return };
+            let Draw::HandingOver(h) = &mut r.draw else { return };
+            let super::draw::HandingOver { seq, state, .. } = &mut **h;
             state.step(seq, event)
         };
         self.apply_handover_effects(effects);

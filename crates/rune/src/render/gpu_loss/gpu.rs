@@ -1,0 +1,175 @@
+//! `Gpu`'s device-loss surface: construction over a device made elsewhere, loss checks and the
+//! `Recover` / `Terminal` policy hooks.
+
+use super::*;
+
+impl Gpu {
+    /// A GPU over a device made elsewhere (`device_on`, a native backend, an example): Rune
+    /// watches it for loss, and on a surface device logs its uncaptured errors rather than
+    /// letting wgpu's default handler panic the app. That handler replaces any handler set on
+    /// the device before it was handed over.
+    pub fn from_device(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Gpu {
+        Self::made(instance, adapter, device, queue, true)
+    }
+
+    /// `from_device`, saying whether this device draws surfaces (`Host::try_create`,
+    /// `Overlay::attach`): only those log uncaptured errors. A headless device is usually a
+    /// test's or an offscreen render's, where a validation error should still fail loudly, and
+    /// under `cfg(test)` nothing logs so Rune's own tests see wgpu's panic.
+    pub(crate) fn made(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue,
+        draws_surfaces: bool) -> Gpu {
+        let info = adapter.get_info();
+        let backend = info.backend;
+        #[cfg(not(target_arch = "wasm32"))]
+        let whole_frames_reason = rune_gpu::present_policy::whole_frames_reason(&info);
+        crate::render::gpu_events::record_ready(draws_surfaces, backend);
+        crate::render::ensure_host_services();
+        let pipelines = crate::render::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
+        let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines);
+        let removal = rune_gpu::health::Removal::watch(&device);
+        let lease = crate::compose::Lease::new(&device, &queue);
+        Gpu {
+            instance,
+            adapter,
+            pipelines,
+            device,
+            queue,
+            #[cfg(not(target_arch = "wasm32"))]
+            backend,
+            #[cfg(not(target_arch = "wasm32"))]
+            whole_frames_reason,
+            callbacks,
+            removal,
+            lease,
+            device_key: crate::compose::DeviceKey::next(),
+        }
+    }
+
+    /// Cached wgpu backend for this device (avoids per-frame `adapter.get_info()` allocations).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn backend(&self) -> wgpu::Backend {
+        self.backend
+    }
+
+    /// Installs Rune's uncaptured-error logger on a device that draws surfaces, at most once.
+    ///
+    /// Headless devices (`Gpu::headless`, `Gpu::try_new(_, None)`, `Gpu::for_headless_setup`)
+    /// never call this so offscreen renders and tests keep wgpu's validation panic. Surface
+    /// devices call it at creation (`Gpu::made(..., true)`) and on surface adoption
+    /// (`Gpu::for_surface_setup`); repeat calls are no-ops so the handler is never installed twice.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn install_surface_error_policy(&self) {
+        self.callbacks.install_surface_error_policy(&self.device);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_surface_error_policy(&self) -> bool {
+        self.callbacks.has_surface_error_policy()
+    }
+
+    /// Whether the device went away: a driver reset, a GPU removed, a resume from Modern Standby.
+    /// Nothing can be drawn with it, and its surfaces can't be configured, so its owner makes a
+    /// new GPU and surface instead (`Host::reattach`).
+    /// On D3D12 the device is asked too: wgpu hears of a removal only at the next submission.
+    pub fn is_lost(&self) -> bool {
+        if self.callbacks.is_lost() {
+            return true;
+        }
+        if self.removal.removed() {
+            self.pipelines.evict();
+            return true;
+        }
+        false
+    }
+
+    /// Registers a one-shot wake hook for an active `GpuLossPolicy::Recover` host until the
+    /// returned [`RecoverWake`] drops. Invokes `wake` immediately if an unintentional loss already
+    /// fired on this device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_recover_wake(&self, wake: crate::runtime::Waker) -> RecoverWake {
+        self.callbacks.add_recover_wake(wake)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn recover_wake_count(&self) -> usize {
+        self.callbacks.recover_wake_count()
+    }
+
+    /// Attaches a `GpuLossPolicy::Terminal` latch onto this GPU's shared `GpuCallbacks`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn attach_terminal_latch(&self, latch: Arc<crate::render::loss_latch::GpuLossLatch>) {
+        self.callbacks.attach_terminal_latch(&self.device, latch);
+    }
+
+    /// Samples Windows D3D12 device removal and latches attached terminal latches immediately.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sample_removal(&self) -> bool {
+        if self.removal.removed() {
+            self.callbacks.notify_removed();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks this GPU lost so shared overlays and sibling windows stop using it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn mark_lost(&self) { self.callbacks.mark_lost(); }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn bump_error_gen(&self) { self.callbacks.error_gen.fetch_add(1, Ordering::Release); }
+
+    /// Removes one registration of `latch` from this GPU's shared callbacks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn detach_terminal_latch(&self, latch: &Arc<crate::render::loss_latch::GpuLossLatch>) {
+        self.callbacks.detach_terminal_latch(latch);
+    }
+
+    /// Marks an upcoming drop of this healthy GPU as intentional ONLY when the caller holds the
+    /// final `Arc` (`is_last_arc == true`), after detaching `latch` from this GPU's callbacks.
+    /// When other owners still share this `Gpu`, removes only `latch` without setting the
+    /// device-wide `clean_drop` flag so sibling `Terminal` windows still catch `Destroyed`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_clean_drop_for(
+        &self,
+        latch: &Arc<crate::render::loss_latch::GpuLossLatch>,
+        is_last_arc: bool,
+    ) {
+        self.callbacks.detach_terminal_latch(latch);
+        if is_last_arc && !latch.is_failed() {
+            self.callbacks.mark_clean_drop();
+            latch.detach();
+        }
+    }
+
+    /// Process-unique key identifying this GPU's device (`Frame::device_key`).
+    #[inline]
+    pub(crate) fn device_key(&self) -> crate::compose::DeviceKey { self.device_key }
+
+    /// A handle to this GPU's device for worker threads, for the frames whose key is `key` (the
+    /// renderer drawing them).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn handle(&self, key: crate::compose::DeviceKey) -> crate::compose::GpuHandle {
+        crate::compose::GpuHandle::new(Arc::downgrade(&self.lease), self.callbacks.lost_flag(), key)
+    }
+
+    /// Captures the owning instance, adapter, and shared callback state for a [`crate::render::Renderer`].
+    pub(crate) fn host(&self) -> GpuHost {
+        GpuHost {
+            instance: self.instance.clone(),
+            adapter: self.adapter.clone(),
+            callbacks: self.callbacks.clone(),
+            lease: Arc::downgrade(&self.lease),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn lost_flag(&self) -> Arc<AtomicBool> {
+        self.callbacks.lost_flag()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_web_restore(&self, restore: crate::platform::web::health::WebRestore) {
+        self.callbacks.set_web_restore(restore);
+    }
+}

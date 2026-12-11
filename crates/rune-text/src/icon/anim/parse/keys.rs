@@ -3,7 +3,7 @@
 use super::*;
 use super::scan::{parse_finite, parse_small_numbers};
 
-pub(super) fn uniform_key_times(count: usize, mode: CalcMode) -> Vec<f32> {
+pub(super) fn uniform_key_times(count: usize, mode: CalcMode) -> Box<[f32]> {
     if mode == CalcMode::Discrete {
         (0..count).map(|i| i as f32 / count as f32).collect()
     } else {
@@ -12,7 +12,7 @@ pub(super) fn uniform_key_times(count: usize, mode: CalcMode) -> Vec<f32> {
     }
 }
 
-pub(super) fn paced_key_times(values: &TrackValues) -> Vec<f32> {
+pub(super) fn paced_key_times(values: &TrackValues) -> Box<[f32]> {
     let n = values.len();
     let mut dists = Vec::with_capacity(n);
     dists.push(0.0f32);
@@ -101,7 +101,7 @@ pub(super) fn clamp_key_val(mut kv: KeyVal, attr: AttrKind, is_delta: bool) -> K
     kv
 }
 
-pub(super) fn parse_key_times(raw: &str, count: usize, mode: CalcMode) -> Option<Vec<f32>> {
+pub(super) fn parse_key_times(raw: &str, count: usize, mode: CalcMode) -> Option<Box<[f32]>> {
     let mut parsed = Vec::with_capacity(count);
     let mut raw_parts = 0usize;
     for part in raw.split(';') {
@@ -133,10 +133,10 @@ pub(super) fn parse_key_times(raw: &str, count: usize, mode: CalcMode) -> Option
     if mode != CalcMode::Discrete && (parsed[count - 1] - 1.0).abs() > 1e-4 {
         return None;
     }
-    Some(parsed)
+    Some(parsed.into_boxed_slice())
 }
 
-pub(super) fn parse_key_splines(raw: &str, segments: usize) -> Option<Vec<[f32; 4]>> {
+pub(super) fn parse_key_splines(raw: &str, segments: usize) -> Option<Box<[[f32; 4]]>> {
     let mut out = Vec::with_capacity(segments);
     let mut raw_parts = 0usize;
     for part in raw.split(';') {
@@ -165,7 +165,7 @@ pub(super) fn parse_key_splines(raw: &str, segments: usize) -> Option<Vec<[f32; 
     if out.len() != segments {
         return None;
     }
-    Some(out)
+    Some(out.into_boxed_slice())
 }
 
 /// Parses SMIL clock values: `hh:mm:ss(.fff)`, `mm:ss(.fff)`, `h`, `min`, `s`, `ms`, or bare

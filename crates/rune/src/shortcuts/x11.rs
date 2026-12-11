@@ -51,7 +51,11 @@ pub(super) struct Native {
     listener: Option<JoinHandle<()>>,
 }
 
+#[cold]
+#[inline(never)]
 fn error(e: impl std::fmt::Display) -> ShortcutError { ShortcutError::Backend(e.to_string()) }
+#[cold]
+#[inline(never)]
 fn reply_error(e: ReplyError) -> ShortcutError {
     match e {
         ReplyError::X11Error(e) if e.error_kind == ErrorKind::Access => ShortcutError::Conflict,

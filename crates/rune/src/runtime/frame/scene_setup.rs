@@ -100,7 +100,8 @@ pub fn scene_window<S: 'static>(spec: crate::SharedWindowSpec<S>) {
     {
         let mut spec = Some(spec);
         SCENE_WINDOWS.with(|cell| {
-            if let Some(windows) = &mut *cell.borrow_mut()
+            let mut guard = cell.borrow_mut();
+            if let Some(windows) = guard.as_mut()
                 && let Some(spec) = spec.take()
             {
                 windows.push(Box::new(spec));

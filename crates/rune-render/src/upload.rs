@@ -31,10 +31,13 @@ pub use block_hash::{
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
+pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
 
 #[cfg(test)]
 mod prefix_tests;
+#[cfg(test)]
+mod streaming_tests;
 
 /// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
 /// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
@@ -88,8 +91,13 @@ impl Renderer {
 
     /// Readies the frame's `encoder` for submission: submits pending uploads ahead of it, and
     /// seals the compositor's writes recorded into it.
+    ///
+    /// Callers must invoke `before_submit` immediately prior to `queue.submit` in exact GPU
+    /// submission order (do not reorder finished command buffers across `before_submit` calls),
+    /// so layer target reuse confirmation matches the actual GPU write order.
     pub fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
         self.submit_uploads();
+        self.layers.encode_tracker.confirm_submit(encoder);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         if let Some(s) = &self.uploads.frame_writes {
             s.flush(encoder);
@@ -220,6 +228,9 @@ impl Renderer {
         }
         self.uploads.next = None;
         self.uploads.next_prefix = None;
+        crate::damaged::lock(&self.damage)
+            .scratch
+            .clear_pending_verified_prefix();
         self.prepare(device, queue, atlas, &all, viewport);
         self.uploads.invalidate_ui_baseline();
         all.clear();
@@ -397,6 +408,9 @@ impl Renderer {
         let staging_lost = staging.lost() != self.uploads.lost.0;
         if staging_lost {
             self.uploads.lost.0 = staging.lost();
+            crate::damaged::lock(&self.damage)
+                .scratch
+                .clear_pending_verified_prefix();
             self.resend_uploads(atlas);
         }
         let atlas_work = rune_present::timing::stage::active()
@@ -409,7 +423,7 @@ impl Renderer {
                     .iter()
                     .enumerate()
                     .any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
-                || atlas.outlines.has_records());
+                || self.outlines_need_upload(&atlas.outlines, staging_lost));
         let mut glyph_atlas_stage = if atlas_work {
             rune_present::timing::stage::StageGuard::enter(
                 rune_present::timing::stage::FrameStage::GlyphAtlas,
@@ -426,18 +440,28 @@ impl Renderer {
         }
         let (mut atlas_mutated, mut glyph_dropped_or_replaced, mut atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
-        // The first page's texture grows with what its shelves hold and its pending explicit rows;
-        // a new one starts empty, so every placed row goes up again with those rows and every
-        // GPU-filled mask is filled again (rows_uploaded). Only this page's texture changed: pages
-        // 1..N keep theirs and everything they uploaded.
+        // The first page's texture grows with what its shelves hold and its pending explicit rows.
+        // Pages holding settled `Residency::GpuMask` entries copy existing rows GPU-to-GPU via
+        // `COPY_SRC` (preserving promoted masks with zero re-fill); all other growths start empty
+        // and resend placed rows / refill pending masks (`rows_uploaded`). Pages 1..N keep theirs.
         let rows = atlas.page_rows(0);
         let filled = self.uber.outlines().is_some();
         if rows > self.atlas.height() {
             self.submit_fills();
             let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            self.atlas = Self::atlas_texture(device, filled, height);
+            let grown = Self::atlas_texture(device, filled, height);
+            let old = std::mem::replace(&mut self.atlas, grown);
+            let copy_gpu = !staging_lost
+                && old.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                && atlas.has_gpu_masks_on_page(0)
+                && self.uploads.external_atlas_rows(0) == 0
+                && atlas.page_data(0).is_none_or(<[u8]>::is_empty);
+            if copy_gpu {
+                staging.copy_texture_rows(&old, &self.atlas, old.height());
+            } else {
+                atlas.resend_page(0);
+            }
             self.rebind_all(device);
-            atlas.resend_page(0);
             atlas_mutated = true;
         } else if rows == 0
             && self.uploads.external_atlas_rows(0) == 0
@@ -507,11 +531,20 @@ impl Renderer {
                     &self.image_sampler,
                     None,
                 );
-                self.atlas_pages[index] = (texture, bind);
+                let (old, _) = std::mem::replace(&mut self.atlas_pages[index], (texture, bind));
+                let copy_gpu = !staging_lost
+                    && old.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                    && atlas.has_gpu_masks_on_page(index + 1)
+                    && self.uploads.external_atlas_rows(index + 1) == 0
+                    && atlas.page_data(index + 1).is_none_or(<[u8]>::is_empty);
+                if copy_gpu {
+                    staging.copy_texture_rows(&old, &self.atlas_pages[index].0, old.height());
+                } else {
+                    atlas.resend_page(index + 1);
+                }
                 self.layers.bump_glyph_version(index);
                 atlas_changed = true;
                 glyph_dropped_or_replaced = true;
-                atlas.resend_page(index + 1);
             } else if page_rows == 0
                 && self.uploads.external_atlas_rows(index + 1) == 0
                 && self.atlas_pages[index].0.height() > ATLAS_START_ROWS
@@ -555,7 +588,8 @@ impl Renderer {
             self.layers.prune_stale_glyph_bindings();
         }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated = self.fill_atlas(device, queue, &staging, atlas);
+        let fills_mutated =
+            atlas.has_pending_fills() && self.fill_atlas(device, queue, &staging, atlas);
         if atlas_mutated || atlas_changed || atlas_reset || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
@@ -563,7 +597,10 @@ impl Renderer {
         glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure(device, instances.len());
         if buffer_reallocated {
-            self.uploads.forget_instances();
+            self.forget_instances();
+            crate::damaged::lock(&self.damage)
+                .scratch
+                .clear_pending_verified_prefix();
         }
         let mode = (
             self.srgb_blend,
@@ -574,18 +611,39 @@ impl Renderer {
             || atlas_changed
             || glyph_dropped_or_replaced
             || self.layers.binding_generation() != bindings_before;
-        let prefix_env = self.build_prefix_env(
-            viewport,
-            mode,
-            buffer_reallocated,
-            staging_lost,
-            unsubmitted_flush,
-            host_lost,
-            atlas_rebound,
-            atlas_gen_before,
+        let id = (instances.as_ptr().addr(), instances.len());
+        let has_prefix_candidate = !self
+            .uploads
+            .next
+            .as_ref()
+            .is_some_and(|(_, patched, expected)| *expected == id && patched.is_some())
+            && self
+                .uploads
+                .next_prefix
+                .as_ref()
+                .is_some_and(|(p, expected)| *expected == id && p.prefix_len > 0);
+        let prefix_env = has_prefix_candidate.then(|| {
+            self.build_prefix_env(
+                viewport,
+                mode,
+                buffer_reallocated,
+                staging_lost,
+                unsubmitted_flush,
+                host_lost,
+                atlas_rebound,
+                atlas_gen_before,
+            )
+        });
+        let write_out = self.write_instances(
+            device,
+            &staging,
+            instances,
+            is_ui,
+            prefix_env.as_ref(),
+            !arming_pose,
         );
-        let (matched_ui, layers_touched, same_layer_structure, installed_proof) =
-            self.write_instances(&staging, instances, is_ui, &prefix_env);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         if self
             .uploads
@@ -623,25 +681,33 @@ impl Renderer {
         self.count = instances.len() as u32;
         self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
         if !self.uploads.batched {
-            self.batch(instances);
+            if let Some((fc, prev_len)) = write_out.batch_resume {
+                self.batch_from(fc, prev_len, instances);
+            } else {
+                self.batch(instances);
+            }
         } else {
             // Same batches: only the effects' copies of their instances can be out of date.
             for (at, effect) in &mut self.effects {
                 *effect = instances[*at as usize];
             }
         }
+        let occ_before = self.uploads.occlusion.heap_bytes();
         self.uploads
             .occlusion
             .ensure(instances, self.surfaces.as_ref());
+        if self.uploads.occlusion.heap_bytes() != occ_before {
+            self.uploads.sync_gauge();
+        }
         let has_layers = self.uploads.has_layers;
         // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
         // scope untouched under matching renderer state, keeps the last frame's layer plan.
         let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
             || (has_layers
-                && !layers_touched
+                && !write_out.layers_touched
                 && self.can_keep_unchanged_layers(instances.len(), viewport, &staging));
         if !layers_kept {
-            let scoped = has_layers && same_layer_structure;
+            let scoped = has_layers && write_out.same_layer_structure;
             self.prepare_layers_inner(
                 device,
                 queue,
@@ -664,12 +730,12 @@ impl Renderer {
         self.prepare_backdrops(device, viewport);
         // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
         self.prepare_backdrop_blur(device, queue, instances, viewport);
-        self.finalize_shadow_prefix_stamp(installed_proof, viewport, mode);
+        self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {
             self.warm_effects(device);
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
-        matched_ui
+        write_out.matched_ui
     }
 }

@@ -16,7 +16,7 @@ pub(super) fn pending_table(src: &str, base_offset: usize, dialect: Dialect) -> 
         return None;
     }
     let cells = split_row(head, base_offset + lead_ws);
-    if cells.len() < 2 || delim.is_some_and(|d| !d.starts_with('|') || !d.chars().all(|c| "|:- ".contains(c))) {
+    if cells.len() < 2 || delim.is_some_and(|d| !d.starts_with('|') || !d.bytes().all(|b| matches!(b, b'|' | b':' | b'-' | b' '))) {
         return None;
     }
     let mut align = vec![Align::Start; cells.len()];
@@ -38,7 +38,7 @@ pub(super) fn pending_table(src: &str, base_offset: usize, dialect: Dialect) -> 
     }
     Some((
         Table { align, head: head_inlines, rows: Vec::new(), open: true },
-        BlockMap::Table { head: head_maps, rows: Vec::new() },
+        BlockMap::table(head_maps, Vec::new()),
     ))
 }
 

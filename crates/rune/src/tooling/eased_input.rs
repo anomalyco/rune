@@ -13,7 +13,7 @@ const MAX_GESTURE_STEPS: usize = 72_000;
 /// field instead, as `drag`'s does.
 pub(super) fn gesture_steps(dur: f64, gesture: &str) -> Result<(f64, usize), String> {
     if !(dur.is_finite() && (0.0..=MAX_GESTURE_SECS).contains(&dur)) {
-        return Err(format!("{gesture} \"dur\" must be between 0 and {MAX_GESTURE_SECS} seconds: {dur}"));
+        return Err(bad_dur(gesture, dur));
     }
     let dur = dur.max(0.01);
     Ok((dur, ((dur * 120.0).ceil() as usize).clamp(1, MAX_GESTURE_STEPS)))
@@ -28,12 +28,21 @@ pub(super) fn check_event_budget(
     if let Some(limit) = max_events
         && current.saturating_add(add) > limit
     {
-        return Err(format!(
-            "input expanded to {} events, exceeding the {limit}-event limit",
-            current.saturating_add(add)
-        ));
+        return Err(over_budget(current.saturating_add(add), limit));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn bad_dur(gesture: &str, dur: f64) -> String {
+    format!("{gesture} \"dur\" must be between 0 and {MAX_GESTURE_SECS} seconds: {dur}")
+}
+
+#[cold]
+#[inline(never)]
+fn over_budget(events: usize, limit: usize) -> String {
+    format!("input expanded to {events} events, exceeding the {limit}-event limit")
 }
 
 /// `{"type": "scroll"}`: a trackpad swipe, deltas eased over `dur`, then (with "fling") the

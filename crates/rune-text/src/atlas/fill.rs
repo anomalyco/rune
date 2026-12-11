@@ -6,6 +6,9 @@
 //! live only on the GPU, so the page's CPU copy keeps zeros there, and when the renderer uploads
 //! CPU rows over it (an icon placed beside it, a new texture) it is filled again.
 
+mod outline_epoch;
+mod readback;
+
 use crate::*;
 use rune_core::machine::Effects;
 
@@ -31,8 +34,12 @@ pub(crate) enum Residency {
     Uploaded(AtlasGlyph),
     /// Its fill hasn't run since its texels last changed; it's in its page's queue.
     Pending(AtlasGlyph, Fill),
-    /// Filled on the GPU.
+    /// Filled on the GPU, with its outline record still live in `OutlineStore`.
     Filled(AtlasGlyph, Fill),
+    /// Filled on the GPU (`Renderer::atlas` holds its texels) after its settled outline epoch was
+    /// released (`OutlineStore::release_keeping_backing`). Keeps `AtlasGlyph` hits warm with zero
+    /// re-rasterization and zero retained `OutlineStore` rows.
+    GpuMask(AtlasGlyph),
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +57,8 @@ pub(crate) enum ResidencyEvent {
 pub(crate) enum ResidencyEffect {
     /// Queue the entry's fill on its page.
     Queue,
+    /// Drop the entry from `Atlas::map` (its GPU-only texels were overwritten without a `Fill`).
+    Evict,
 }
 
 impl Residency {
@@ -65,9 +74,17 @@ impl Residency {
             }
             // The rows hold the CPU copy's zeros over its texels (and their one-texel border).
             (Residency::Filled(g, f), ResidencyEvent::RowsUploaded { page, rows: (y0, y1) })
-                if u16::from(g.page) == page && u32::from(g.y) < y1 + 1 && u32::from(g.y) + u32::from(g.h) + 1 > y0 => {
+                if u16::from(g.page) == page && u32::from(g.y) < y1 + 1 && u32::from(g.y) + u32::from(g.h) + 1 > y0 =>
+            {
                 *self = Residency::Pending(g, f);
                 Effects::one(ResidencyEffect::Queue)
+            }
+            // A settled GPU-only mask has no retained outline record to refill, so evict it to
+            // re-extract on demand if an overlapping upload or resend overwrites its rows.
+            (Residency::GpuMask(g), ResidencyEvent::RowsUploaded { page, rows: (y0, y1) })
+                if u16::from(g.page) == page && u32::from(g.y) < y1 + 1 && u32::from(g.y) + u32::from(g.h) + 1 > y0 =>
+            {
+                Effects::one(ResidencyEffect::Evict)
             }
             _ => Effects::none(),
         }
@@ -77,15 +94,69 @@ impl Residency {
     pub(crate) fn mask(&self) -> Option<AtlasGlyph> {
         match *self {
             Residency::Blank => None,
-            Residency::Uploaded(g) | Residency::Pending(g, _) | Residency::Filled(g, _) => Some(g),
+            Residency::Uploaded(g)
+            | Residency::Pending(g, _)
+            | Residency::Filled(g, _)
+            | Residency::GpuMask(g) => Some(g),
         }
     }
 
-    /// Whether its texels come from an outline record.
+    /// Whether its texels live only on the GPU (not in the page's CPU copy), so `rows_uploaded`
+    /// must visit it.
     pub(super) fn outline_filled(&self) -> bool {
+        matches!(self, Residency::Pending(..) | Residency::Filled(..) | Residency::GpuMask(_))
+    }
+
+    /// Whether this entry still references a live record inside [`crate::outline::OutlineStore`].
+    pub(super) fn uses_outline_record(&self) -> bool {
         matches!(self, Residency::Pending(..) | Residency::Filled(..))
     }
 }
+
+/// Consecutive quiet `trim_unused` ticks in [`OutlineEpochState::Settled`] before promoting
+/// GPU-resident `Residency::Filled` masks to `Residency::GpuMask` and releasing `OutlineStore`.
+pub(crate) const QUIET_TRIMS_BEFORE_RELEASE: u8 = 2;
+
+/// Explicit lifecycle state machine for the active [`crate::outline::OutlineStore`] epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OutlineEpochState {
+    /// No outline records awaiting compaction (empty or already compacted into `Residency::GpuMask`).
+    #[default]
+    Empty,
+    /// Outlines/fills were added in the current epoch and pending fills have not yet settled.
+    Filling,
+    /// The latest frame pinned glyph pages or text flights (`pinned_mask != 0`); blocks active
+    /// `trim_unused` release until an unpinned frame runs.
+    Pinned,
+    /// All queued fills for this epoch have run (`take_fills`) with no pending fills and no
+    /// pinned frame; counts consecutive quiet `trim_unused` ticks before promoting `Filled` ->
+    /// `GpuMask` and releasing `OutlineStore`.
+    Settled { idle_trims: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutlineEpochEvent {
+    /// A GPU fill was queued (`reserve`, `rows_uploaded` re-queue, or `refill_gpu_masks`).
+    FillQueued,
+    /// Queued GPU fills were drained by the renderer (`take_fills`), leaving zero pending fills.
+    FillsDrained { has_records: bool },
+    /// Frame boundary (`Atlas::begin_frame`).
+    BeginFrame { pinned: bool, has_pending: bool, has_records: bool },
+    /// Periodic active soft trim (`Atlas::trim_unused`).
+    TrimUnused { can_release: bool },
+    /// Idle rest (`Atlas::rest_outlines` / `TextSystem::rest`).
+    Rest { can_release: bool },
+    /// Store or masks were explicitly cleared or reset.
+    Cleared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutlineEpochEffect {
+    /// Promote `Residency::Filled(g, _)` to `Residency::GpuMask(g)` and call
+    /// `outlines.release_keeping_backing()`.
+    PromoteAndRelease,
+}
+
 
 /// One fill for the renderer: the mask's place on its page and its outline.
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +185,7 @@ impl Atlas {
         self.map.insert(key, Residency::Pending(g, fill));
         self.outline_fills = true;
         self.queue(page, key);
+        self.step_outline_epoch(OutlineEpochEvent::FillQueued);
         rune_core::marks::add("text.gpu_fills", 1);
         Some(g)
     }
@@ -138,13 +210,43 @@ impl Atlas {
         if !self.outline_fills { return; }
         let event = ResidencyEvent::RowsUploaded { page: page as u16, rows };
         let mut queued = Vec::new();
+        let mut evicted = Vec::new();
+        let mut evicted_texels = 0u32;
         let mut any = false;
         for (key, entry) in self.map.iter_mut() {
-            if entry.step(event).into_iter().any(|e| e == ResidencyEffect::Queue) { queued.push(*key); }
-            any |= entry.outline_filled();
+            let mut evict = false;
+            for effect in entry.step(event) {
+                match effect {
+                    ResidencyEffect::Queue => queued.push(*key),
+                    ResidencyEffect::Evict => evict = true,
+                }
+            }
+            if evict {
+                if let Some(g) = entry.mask() {
+                    evicted_texels = evicted_texels.saturating_add(g.texels());
+                }
+                evicted.push(*key);
+            } else {
+                any |= entry.outline_filled();
+            }
+        }
+        if !evicted.is_empty() {
+            for key in evicted {
+                self.map.remove(&key);
+            }
+            if page < self.page_count() {
+                let s = self.shelf_mut(page);
+                s.live_texels = s.live_texels.saturating_sub(evicted_texels);
+            }
+            self.clock += 1;
+            self.outlines.bump_generation();
         }
         self.outline_fills = any;
+        let requeued = !queued.is_empty();
         for key in queued { self.queue(page, key); }
+        if requeued {
+            self.step_outline_epoch(OutlineEpochEvent::FillQueued);
+        }
     }
 
     /// Whether any page has queued GPU fills waiting for the renderer.
@@ -167,8 +269,12 @@ impl Atlas {
     }
 
     fn take_fills_as(&mut self, ran: ResidencyEvent) -> Vec<(usize, Vec<QueuedFill>)> {
-        let mut out = Vec::new();
-        for (page, keys) in std::mem::take(&mut self.fills).into_iter().enumerate() {
+        if self.fills.is_empty() {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.fills);
+        let mut out = Vec::with_capacity(pending.len());
+        for (page, keys) in pending.into_iter().enumerate() {
             let mut fills = Vec::with_capacity(keys.len());
             for key in keys {
                 // A key whose page went since may live on another page now, queued there.
@@ -182,206 +288,177 @@ impl Atlas {
         }
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
         super::fill_bench::record(&self.outlines, &out);
+        if matches!(ran, ResidencyEvent::FillRan) && !self.has_pending_fills() {
+            self.step_outline_epoch(OutlineEpochEvent::FillsDrained {
+                has_records: self.outlines.has_records(),
+            });
+        }
         out
     }
 
     /// Every mask the GPU filled goes back in its page's queue, for the CPU to fill
     /// (`render::cpu_boot::fill_masks`): the GPU that held its texels is gone (a page whose
-    /// device was lost), and the page's CPU copy has zeros under it.
+    /// device was lost), and the page's CPU copy has zeros under it. Settled `Residency::GpuMask`
+    /// entries whose outlines were already released are evicted so they re-extract cleanly.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)]
     pub fn refill_gpu_masks(&mut self) {
         let mut queued = Vec::new();
+        let mut evicted = Vec::new();
         for (key, entry) in self.map.iter_mut() {
-            if let Residency::Filled(g, fill) = *entry {
-                *entry = Residency::Pending(g, fill);
-                queued.push((usize::from(g.page), *key));
+            match *entry {
+                Residency::Filled(g, fill) => {
+                    *entry = Residency::Pending(g, fill);
+                    queued.push((usize::from(g.page), *key));
+                }
+                Residency::GpuMask(_) => evicted.push(*key),
+                Residency::Blank | Residency::Uploaded(_) | Residency::Pending(..) => {}
             }
         }
+        if !evicted.is_empty() {
+            for key in evicted {
+                self.map.remove(&key);
+            }
+            self.clock += 1;
+            self.outline_fills = self.map.values().any(Residency::outline_filled);
+        }
+        let requeued = !queued.is_empty();
         for (page, key) in queued { self.queue(page, key); }
+        if requeued {
+            self.step_outline_epoch(OutlineEpochEvent::FillQueued);
+        }
     }
 
     /// Invalidates outline records for re-upload, forgetting GPU-filled outline masks if
-    /// GPU-backed storage had already dropped CPU texels and reset the store.
+    /// GPU-backed storage had already dropped CPU texels and reset the store, or if settled
+    /// [`Residency::GpuMask`] entries had already released their outline records.
     #[doc(hidden)]
     pub fn invalidate_outlines(&mut self) {
-        if self.outlines.invalidate() {
+        let reset = self.outlines.invalidate();
+        let had_gpu_masks = self.has_gpu_masks();
+        if reset || had_gpu_masks {
             self.forget_outline_masks();
+            if !reset {
+                // `outlines` was already empty after settled release; still advance generation so
+                // `RuntimeCore::invalidate_text_atlas` invalidates cached runtime instances.
+                self.outlines.bump_generation();
+            }
         }
     }
 
-    /// Drops every mask an outline record filled: the outline store started again, so their
-    /// records are gone. Their texels stay until their shelves are reused.
+    /// Drops every GPU-only outline mask (`Pending`, `Filled`, and `GpuMask`). Their texels stay
+    /// until their shelves are reused.
     pub(crate) fn forget_outline_masks(&mut self) {
         self.map.retain(|_, e| !e.outline_filled());
         self.outline_fills = false;
         self.fills.clear();
         self.clock += 1;
+        self.step_outline_epoch(OutlineEpochEvent::Cleared);
     }
-}
 
-impl Atlas {
+    /// Drops masks that still reference records inside `OutlineStore` (`Pending` and `Filled`)
+    /// after `OutlineStore::begin_frame` resets, preserving already-settled `Residency::GpuMask`
+    /// entries whose texels remain live on `Renderer::atlas`.
+    pub(crate) fn forget_outline_records(&mut self) {
+        let mut any_gpu_only = false;
+        self.map.retain(|_, e| {
+            let keep = !e.uses_outline_record();
+            if keep {
+                any_gpu_only |= e.outline_filled();
+            }
+            keep
+        });
+        self.outline_fills = any_gpu_only;
+        self.fills.clear();
+        self.clock += 1;
+        self.step_outline_epoch(OutlineEpochEvent::Cleared);
+    }
+
+    /// Whether any entry in `map` is a settled GPU-only mask (`Residency::GpuMask`).
+    #[doc(hidden)]
+    pub fn has_gpu_masks(&self) -> bool {
+        self.outline_fills && self.map.values().any(|r| matches!(r, Residency::GpuMask(_)))
+    }
+
+    /// Whether `page` holds any settled GPU-only mask (`Residency::GpuMask`) whose texels exist
+    /// only on the GPU atlas texture and must be preserved across page growth via GPU-to-GPU copy.
+    #[doc(hidden)]
+    pub fn has_gpu_masks_on_page(&self, page: usize) -> bool {
+        self.outline_fills
+            && self
+                .map
+                .values()
+                .any(|r| matches!(r, Residency::GpuMask(g) if usize::from(g.page) == page))
+    }
+
     /// Monotonic atlas revision advanced on page eviction or outline-mask reset.
     #[doc(hidden)]
     #[inline]
     pub fn clock(&self) -> u64 {
         self.clock
     }
+}
 
-    pub(crate) fn outline_fill_for_quad(&self, quad: &GlyphQuad) -> Option<(Fill, [u32; 2], u32, u32, bool, u32, usize)> {
-        if quad.color != 0 {
-            return None;
-        }
-        let w = quad.rect[2].round() as u32;
-        let h = quad.rect[3].round() as u32;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let need = (w as usize).checked_mul(h as usize)?;
-        if let Some(o) = quad.outline {
-            let lcd = o.coverage == 3;
-            let fill = Fill {
-                record: o.record,
-                hint: o.hint,
-                scale: o.scale,
-                radius: o.radius,
-                pen: [if lcd { (o.pen[0] - quad.rect[0]) * 3.0 } else { o.pen[0] - quad.rect[0] }, o.pen[1] - quad.rect[1]],
-                coverage: o.coverage,
-            };
-            return Some((fill, [0, 0], if lcd { w * 3 } else { w }, h, lcd, w, need));
-        }
-        if !self.outline_fills {
-            return None;
-        }
-        let page = quad.atlas_page();
-        let [uxf, uyf] = quad.atlas_uv();
-        if uxf < 0.0 || uyf < 0.0 {
-            return None;
-        }
-        let (ux, uy) = (uxf as u32, uyf as u32);
-        let (g, fill) = self.map.values().find_map(|r| match *r {
-            Residency::Pending(g, fill) | Residency::Filled(g, fill)
-                if usize::from(g.page) == page && u32::from(g.x) == ux && u32::from(g.y) == uy => Some((g, fill)),
-            _ => None,
-        })?;
-        Some((fill, [u32::from(g.x), u32::from(g.y)], u32::from(g.w), u32::from(g.h), g.lcd, w, need))
-    }
+impl GlyphKey {
+    pub(crate) const MAX_GLYPH: u32 = (1 << 24) - 1;
+    pub(crate) const MAX_SUBPX: u8 = (1 << 6) - 1;
+    pub(crate) const MAX_SUBPY: u8 = (1 << 2) - 1;
+    pub(crate) const MAX_SKEW: u8 = (1 << 6) - 1;
+    const COLOR_BIT: u64 = 1u64 << 63;
+    const COLOR_META_MASK: u64 = (1u64 << 40) - 1;
 
-    /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
-    ///
-    /// Works for CPU-uploaded alpha and LCD masks (averaging 3-subpixel LCD masks to grayscale
-    /// coverage per pixel) as well as GPU-filled Windfoil masks (`Residency::Pending` /
-    /// `Residency::Filled`) and direct outline quads while their outline texels are retained on
-    /// the CPU. Returns `None` for outline quads whose texels were dropped in
-    /// [`crate::outline::OutlineBacking::Gpu`] (call [`crate::TextSystem::copy_glyph_mask`] to
-    /// re-extract on demand).
-    #[doc(hidden)]
-    pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
-        if quad.color != 0 {
-            return None;
-        }
-        if let Some((fill, at, raw_w, h, lcd, w, need)) = self.outline_fill_for_quad(quad) {
-            if !self.outlines.has_cpu_record(fill.record, fill.hint) {
-                return None;
-            }
-            return self.fill_grayscale_mask(&fill, at, raw_w, h, lcd, w, need, out);
-        }
-        let w = quad.rect[2].round() as u32;
-        let h = quad.rect[3].round() as u32;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let need = (w as usize).checked_mul(h as usize)?;
-        let page = quad.atlas_page();
-        let [uxf, uyf] = quad.atlas_uv();
-        if uxf < 0.0 || uyf < 0.0 {
-            return None;
-        }
-        let (ux, uy) = (uxf as u32, uyf as u32);
-        let src_w = if quad.lcd { w.checked_mul(3)? } else { w };
-        if ux.checked_add(src_w)? > ATLAS_SIZE {
-            return None;
-        }
-        if let Some(data) = self.page_data(page).filter(|d| !d.is_empty()) {
-            let stride = ATLAS_SIZE as usize;
-            let end_row = (uy.checked_add(h)? as usize).checked_mul(stride)?;
-            if end_row > data.len() {
-                return None;
-            }
-            out.clear();
-            out.reserve(need);
-            for row in 0..h {
-                let base = (uy + row) as usize * stride + ux as usize;
-                if quad.lcd {
-                    for x in 0..w as usize {
-                        let p = base + x * 3;
-                        out.push(((u16::from(data[p]) + u16::from(data[p + 1]) + u16::from(data[p + 2]) + 1) / 3) as u8);
-                    }
-                } else {
-                    out.extend_from_slice(&data[base..base + w as usize]);
-                }
-            }
-            return Some((w, h));
-        }
-        let raw = self.sparse(page)?.find_mask(ux, uy, src_w, h)?;
-        out.clear();
-        out.reserve(need);
-        if quad.lcd {
-            for px in raw.as_chunks::<3>().0 {
-                out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
-            }
-        } else {
-            out.extend_from_slice(raw);
-        }
-        Some((w, h))
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) const fn from_raw(
+        font: u64, index: u32, glyph: u32, size: u32, coords: u64,
+        subpx: u8, subpy: u8, dilation: u32, apple: u8, skew: u8, bold: bool, color: bool,
+    ) -> Self {
+        let mut meta = (glyph & Self::MAX_GLYPH) as u64;
+        meta |= ((index & 0xFFFF) as u64) << 24;
+        meta |= ((subpx & Self::MAX_SUBPX) as u64) << 40;
+        meta |= ((subpy & Self::MAX_SUBPY) as u64) << 46;
+        meta |= (apple as u64) << 48;
+        meta |= ((skew & Self::MAX_SKEW) as u64) << 56;
+        if bold { meta |= 1u64 << 62; }
+        if color { meta |= Self::COLOR_BIT; }
+        Self { font, coords, size, dilation, meta }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fill_grayscale_mask(
-        &self,
-        fill: &Fill,
-        at: [u32; 2],
-        raw_w: u32,
-        h: u32,
-        lcd: bool,
-        w: u32,
-        need: usize,
-        out: &mut Vec<u8>,
-    ) -> Option<(u32, u32)> {
-        if lcd {
-            let mut raw = Vec::with_capacity((raw_w as usize).checked_mul(h as usize)?);
-            crate::outline::fill_mask(&self.outlines, fill, at, raw_w, h, &mut raw);
-            if raw.len() != need.checked_mul(3)? {
-                return None;
-            }
-            out.clear();
-            out.reserve(need);
-            for px in raw.as_chunks::<3>().0 {
-                out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
-            }
-        } else {
-            out.clear();
-            out.reserve(need);
-            crate::outline::fill_mask(&self.outlines, fill, at, raw_w, h, out);
-            if out.len() != need {
-                return None;
-            }
-        }
-        Some((w, h))
+    #[inline]
+    pub(crate) fn new(
+        font: u64, index: u32, glyph: u32, size: u32, coords: u64,
+        subpx: u8, subpy: u8, dilation: u32, apple: u8, skew: u8, bold: bool,
+    ) -> Self {
+        debug_assert!(glyph <= Self::MAX_GLYPH && index <= u32::from(u16::MAX));
+        debug_assert!(subpx <= Self::MAX_SUBPX && subpy <= Self::MAX_SUBPY && skew <= Self::MAX_SKEW);
+        Self::from_raw(font, index, glyph, size, coords, subpx, subpy, dilation, apple, skew, bold, false)
     }
 
-    /// Every mask the GPU filled, by page, with the bytes `outline::fill_mask` gives for it:
-    /// what a CPU fill of the same mask writes (`Renderer::fill_drift` compares the two).
-    #[doc(hidden)]
-    pub fn gpu_fills(&self) -> Vec<(u16, [u32; 4], Vec<u8>)> {
-        self.map.values().filter_map(|r| match *r {
-            Residency::Filled(g, fill) => {
-                let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
-                let mut bytes = Vec::with_capacity(g.texels() as usize);
-                crate::outline::fill_mask(&self.outlines, &fill, [x, y], w, h, &mut bytes);
-                Some((u16::from(g.page), [x, y, w, h], bytes))
-            }
-            _ => None,
-        }).collect()
+    #[inline]
+    pub(crate) const fn for_color(self) -> Self {
+        Self { dilation: 0, meta: self.meta & Self::COLOR_META_MASK, ..self }
     }
+
+    #[inline]
+    pub(super) const fn with_font(self, font: u64, color: bool) -> Self {
+        let meta = if color { self.meta | Self::COLOR_BIT } else { self.meta & !Self::COLOR_BIT };
+        Self { font, meta, ..self }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn with_glyph(self, glyph: u32) -> Self {
+        debug_assert!(glyph <= Self::MAX_GLYPH);
+        Self { meta: (self.meta & !u64::from(Self::MAX_GLYPH)) | u64::from(glyph & Self::MAX_GLYPH), ..self }
+    }
+
+    #[inline] pub(crate) const fn glyph(self) -> u32 { (self.meta & 0x00FF_FFFF) as u32 }
+    #[inline] pub(crate) const fn index(self) -> u32 { ((self.meta >> 24) & 0xFFFF) as u32 }
+    #[inline] pub(crate) const fn subpx(self) -> u8 { ((self.meta >> 40) & 0x3F) as u8 }
+    #[inline] pub(crate) const fn subpy(self) -> u8 { ((self.meta >> 46) & 0x03) as u8 }
+    #[inline] pub(crate) const fn apple(self) -> u8 { ((self.meta >> 48) & 0xFF) as u8 }
+    #[inline] pub(crate) const fn skew(self) -> u8 { ((self.meta >> 56) & 0x3F) as u8 }
+    #[inline] pub(crate) const fn bold(self) -> bool { (self.meta & (1u64 << 62)) != 0 }
+    #[inline] pub(super) const fn color(self) -> bool { (self.meta & Self::COLOR_BIT) != 0 }
 }

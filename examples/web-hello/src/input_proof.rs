@@ -1,5 +1,5 @@
 //! Browser input regression fixture, selected only by ?input-proof (and ?input-proof&audit).
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, fmt::Write as _, rc::Rc};
 
 use rune::{
     App, AppHandle, AppSpec, Cx, Drag, El, Key, Phase, PhysicalInput, ScrollPos, TextEdit, Tx, col, el,
@@ -136,7 +136,9 @@ fn json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_control() => {
+                write!(out, "\\u{:04x}", c as u32).ok();
+            }
             c => out.push(c),
         }
     }
@@ -280,9 +282,13 @@ impl Default for KeyboardResizeState {
     }
 }
 
+fn char_count(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.chars().count() }
+}
+
 fn keyboard_resize_view(s: &KeyboardResizeState, _: &mut Cx<KeyboardResizeState>) -> El {
     report_keyboard_resize(
-        s.secret.text.chars().count(),
+        char_count(&s.secret.text),
         &s.bottom.text,
         s.dismisses,
         s.shifted_clicks,
@@ -327,7 +333,7 @@ fn run_keyboard_resize() {
     let mut spec = AppSpec::new("Keyboard resize proof", (390.0, 699.0), KeyboardResizeState::default, keyboard_resize_view);
     spec.poll = Some(|s, _, _| {
         report_keyboard_resize(
-            s.secret.text.chars().count(),
+            char_count(&s.secret.text),
             &s.bottom.text,
             s.dismisses,
             s.shifted_clicks,
@@ -352,7 +358,7 @@ pub fn run() {
     }
     let mut spec = AppSpec::new("Input proof", (390.0, 760.0), State::default, view);
     spec.poll = Some(|s, _, tx| {
-        report(&s.plain.text, &s.plain.display().0, &s.single.text, s.secret.text.chars().count(),
+        report(&s.plain.text, &s.plain.display().0, &s.single.text, char_count(&s.secret.text),
             s.submits, s.shortcuts, s.handle.as_ref().is_some_and(AppHandle::is_visible), tx.window_visible());
         false
     });

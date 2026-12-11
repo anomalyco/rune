@@ -2,6 +2,7 @@
 
 //! Deterministic static HTML/CSS extraction and per-viewport diff stats.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::manifest::{MAX_SAMPLE_CHANGES, ViewportDiffStats};
@@ -318,18 +319,20 @@ fn diff_text_samples(base: &[String], head: &[String]) -> (usize, usize, Vec<Str
     (added, removed, samples)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+/// `s` cut to `max_chars` chars with a trailing `…`, borrowed when it already fits so the
+/// caller's `format!` is the only allocation.
+fn truncate_chars(s: &str, max_chars: usize) -> Cow<'_, str> {
     if s.len() <= max_chars {
-        return s.to_owned();
+        return Cow::Borrowed(s);
     }
     match s.char_indices().nth(max_chars) {
         Some((idx, _)) => {
             let mut out = String::with_capacity(idx + '…'.len_utf8());
             out.push_str(&s[..idx]);
             out.push('…');
-            out
+            Cow::Owned(out)
         }
-        None => s.to_owned(),
+        None => Cow::Borrowed(s),
     }
 }
 
@@ -356,12 +359,31 @@ fn decode_basic_entities(s: String) -> String {
     if !s.contains('&') {
         return s;
     }
-    s.replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    // One left-to-right pass into one buffer. Same result as the old chain of six `.replace()`
+    // passes: every entity starts with its only `&`, so two can never overlap, and no decoded
+    // char is part of an entity, so a decode can't make a new one (`&amp;lt;` stays `&lt;`).
+    const ENTITIES: [(&str, char); 6] = [
+        ("&quot;", '"'),
+        ("&#39;", '\''),
+        ("&apos;", '\''),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&amp;", '&'),
+    ];
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (len, ch) = ENTITIES
+            .iter()
+            .find(|(entity, _)| rest.starts_with(entity))
+            .map_or((1, '&'), |&(entity, ch)| (entity.len(), ch));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_body_inner(html: &str) -> Option<String> {

@@ -61,11 +61,11 @@ fn click_at<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
 
 #[test]
 fn struct_sizes_stay_pinned() {
-    assert_eq!(core::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(core::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         core::mem::size_of::<crate::runtime::Node>(),
-        192,
-        "Node must remain 192 bytes"
+        144,
+        "Node must remain 144 bytes"
     );
 }
 
@@ -215,13 +215,14 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         base_clip: PresentRect::new(0.0, 0.0, 400.0, 200.0),
         base_scroll_offset: Vec2::ZERO,
         dpi_scale: 1.0,
-        instances: Arc::from([sample_inst]),
+        instances: Arc::new(vec![sample_inst]),
         marks: None,
         z_slot: 1,
         surface_slot: 0,
         hit_slot: 0,
         wheel_slot: 0,
         help_slot: 0,
+        drop_slot: 0,
         overlay_slot: 0,
         overlay_occluders: Vec::new(),
         occluders_overflowed: false,

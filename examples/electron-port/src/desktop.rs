@@ -226,9 +226,9 @@ pub(crate) fn open_row_context_menu(
         Some("duplicate") => s.duplicate_doc(idx, slot, tx),
         Some("toggle-dirty") => s.toggle_dirty(idx, slot, tx),
         Some("copy-link") => {
-            let link = format!("{URL_SCHEME}://open/{doc_id}");
-            tx.copy(link.clone());
-            s.status = format!("Copied {link}");
+            let link = [URL_SCHEME, "://open/", doc_id.as_str()].concat();
+            s.status = ["Copied ", link.as_str()].concat();
+            tx.copy(link);
         }
         Some("delete") => s.delete_doc(idx, slot, tx),
         _ => {}
@@ -247,10 +247,13 @@ pub(crate) fn trigger_background_notification(s: &mut Workspace, slot: WindowSlo
     };
     s.status = format!("Background task posting notification for \"{doc_title}\"…");
     if let Err(err) = rune::task::spawn("electron-port notify", move || {
-        let note = Notification::new(format!("doc-{doc_id}"), format!("Review: {doc_title}"))
-            .body("Click to focus this document window in Electron Port.")
-            .info("doc", doc_id.as_str())
-            .sound(!quiet);
+        let note = Notification::new(
+            ["doc-", doc_id.as_str()].concat(),
+            ["Review: ", doc_title.as_str()].concat(),
+        )
+        .body("Click to focus this document window in Electron Port.")
+        .info("doc", doc_id.as_str())
+        .sound(!quiet);
         let posted = rune_notify::post(&note);
         handle.update(move |s: &mut Workspace, _: &mut Tx| {
             s.status = if posted {

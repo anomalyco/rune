@@ -86,7 +86,7 @@ fn assert_no_scroll_actions(node: &Node) {
 
 #[test]
 fn el_and_tx_sizes_and_cold_allocation_stay_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     let plain = el();
     assert!(plain.cold.a11y.more.is_none());
@@ -790,11 +790,11 @@ fn a11y_actions_delegates_explicit_set_keeps_custom_actions_and_expires_stale() 
     assert!(!core.run_a11y(
         &mut app,
         path.to_string(),
-        super::actions::A11yAct::Delegate {
+        super::actions::A11yAct::Delegate(Box::new(super::actions::DelegateAct {
             target_key: "tab".into(),
             action: Ak::Click,
             proxy: Some(nid),
-        },
+        })),
         &mut Tx::default(),
     ));
     assert!(rt.accessibility_action("tab", Ak::Focus, None));

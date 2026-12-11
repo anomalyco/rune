@@ -120,14 +120,15 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BoolHandler, ButtonHandler,
+    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackdropBlur, BoolHandler, ButtonHandler,
     CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle, DotCycleDot, Drag,
     DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
     DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler, DropFilesHandler,
     DropInfo, DropTextHandler, EditLens, El, ElementShader, EscapeBand, FieldMenuBuildHandler,
     FieldMenuPickHandler, FileDragId, GestureArenaHandler, GridAutoFlow, GridRow, GridTrack,
-    GrowthSpec, HasPopup, HelpKey, ImePurpose, InlineIcon, InlineImage, InputCopyHandler,
-    InputMode, InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, JustifyItems,
+    GrowthSpec, HasPopup, HelpKey, ImePurpose, InlineIcon, InlineImage, InlineTextStr,
+    InputCopyHandler, InputMode, InputPasteHandler, InputPress, InputPressHandler,
+    IntoPressHandler, IntoTextStr, JustifyItems,
     JustifySelf, KeyHandler, LayoutHandler, LineFill, LinkHandler, LinkHoverHandler,
     LinkSecondaryHandler, LiveRegion, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS,
     MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, PasteContentHandler,
@@ -137,13 +138,13 @@ pub use el::{
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
     ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
     ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderSpec, ShaderUniforms,
-    Shadow, Shell, Side, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
-    TextGeometryLine, TextHelp, TextShadow, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler,
-    VirtualItems, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect, anchor_rect_in,
-    auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
+    Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler,
+    SwipeEdge, TextGeometryLine, TextHelp, TextShadow, TextStr, TextStroke, TouchHandler, Tx,
+    TxHandler, ValueHandler, VirtualItems, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
+    anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
-    lottie_fit, lottie_static, positioned_text, rich, row, rule, secret_edit_access,
-    secret_edit_access_opt, secret_input, spacer, text, text_input,
+    lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,
+    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
 };
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
@@ -180,8 +181,8 @@ pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
 pub use image::{
     AnimationControl, ColorGamut, FrameRgba, Image, ImageCache, ImageError, ImageFilter, ImageId,
     ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
-    LottieUrlPolicy, PixelsWrap, RgbaError, SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind,
-    SvgLimits, admit_icon_svg, sanitize_svg,
+    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterInfo, RgbaError,
+    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, probe_raster, sanitize_svg,
 };
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
@@ -189,10 +190,10 @@ pub use input::canvas_input::{
 pub use input::chord::{Chord, ChordError, ChordKey, ChordMod, KeyPlatform, Keybind};
 pub use input::key_table::{dom_code, dom_key, key_from_dom, physical_key_from_dom};
 pub use input::keymap::{
-    Action, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine, ChordState,
-    DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind, KeyContext,
-    KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope, StrokeMatch,
-    StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
+    Action, ActionScope, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine,
+    ChordState, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind,
+    KeyContext, KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope,
+    StrokeMatch, StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
 };
 pub use input::physical_input::{KeyFallback, PhysicalInput};
 pub use input::pointer_input::{
@@ -210,8 +211,8 @@ pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
 };
 pub use memo::{
-    RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey, RetainedRegion,
-    RetainedStats, memo, region, region_with,
+    IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
+    RetainedRegion, RetainedStats, memo, region, region_with,
 };
 pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
@@ -348,13 +349,13 @@ pub use runtime::gesture_arena::{
     PinchRotateRecognizer, RecognizerOutput, TapRecognizer,
 };
 pub use runtime::{
-    ClickError, Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind,
+    CaretKind, ClickError, Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind,
     DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, DuplicateKey,
     EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor, HighlightLayout,
     HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, LayoutSeed, MatchedHandover,
     MotionElement, Occluder, PaintCluster, PaintCommand, PaintTextRun, PanicPhase, PanicReport,
-    Pick, Picked, Pose, Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText,
-    SelectionChange, SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob,
+    PasteRequest, Pick, Picked, Pose, Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock,
+    SelectedText, SelectionChange, SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob,
     SelectionCopyProgress, SelectionCopyResult, SelectionCopyStep, SnapshotFrame, TextLine,
     TextMark, TextSelection, TitlebarAction, TouchHandleAnchor, TouchPhase, TouchSelectionHandle,
     TouchSelectionKind, TouchSelectionSnapshot, UnsupportedPaint, VirtualDocumentCopyRange,
@@ -391,7 +392,7 @@ pub use system_material::{
 };
 pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{
-    ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
+    ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
     DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
     LineHeightMode, LineLayout, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,

@@ -5,6 +5,8 @@
 //! `rune-cli` itself free of GPU and windowing dependencies.
 
 use std::env;
+use std::fmt;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,7 +14,8 @@ use serde_json::json;
 
 use crate::CliError;
 use crate::args::{
-    CaptureCommand, CaptureViewArgs, Command as CliCommand, split_flag, value_or_next,
+    CaptureCommand, CaptureViewArgs, Command as CliCommand, error_fmt, split_flag, usage_fmt,
+    value_or_next,
 };
 use crate::config::strip_windows_verbatim;
 
@@ -32,79 +35,34 @@ pub struct ViewerLaunchPlan {
 
 /// Parses `rune capture view <file.runecap> [options]`.
 pub fn parse_view(args: &[String]) -> Result<CliCommand, CliError> {
-    let mut path: Option<PathBuf> = None;
-    let mut viewer_bin: Option<PathBuf> = None;
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut dry_run = false;
-    let mut json = false;
-    let mut after_double_dash = false;
+    let (mut path, mut viewer_bin, mut manifest_path) = (None, None, None);
+    let (mut dry_run, mut json, mut after_double_dash) = (false, false, false);
 
     let mut i = 0;
     while i < args.len() {
         let raw = args[i].as_str();
-        if !after_double_dash && raw == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
         if after_double_dash {
-            if path.is_some() {
-                return Err(CliError::usage(format!(
-                    "unexpected extra argument for `rune capture view`: {raw}"
-                )));
-            }
-            path = Some(PathBuf::from(raw));
-            i += 1;
-            continue;
-        }
-        let (flag, inline) = split_flag(raw);
-        match flag {
-            "-h" | "--help" => {
-                if inline.is_some() {
-                    return Err(CliError::usage("`--help` does not take a value"));
+            set_path(&mut path, raw)?;
+        } else if raw == "--" {
+            after_double_dash = true;
+        } else {
+            let (flag, inline) = split_flag(raw);
+            let value = |i: &mut usize| value_or_next(args, i, flag, inline).map(PathBuf::from);
+            match flag {
+                "-h" | "--help" => {
+                    no_value("--help", inline)?;
+                    return Ok(CliCommand::Help(Some("capture".to_string())));
                 }
-                return Ok(CliCommand::Help(Some("capture".to_string())));
-            }
-            "--viewer-bin" => {
-                viewer_bin = Some(PathBuf::from(value_or_next(
-                    args,
-                    &mut i,
-                    "--viewer-bin",
-                    inline,
-                )?));
-            }
-            "--manifest-path" => {
-                manifest_path = Some(PathBuf::from(value_or_next(
-                    args,
-                    &mut i,
-                    "--manifest-path",
-                    inline,
-                )?));
-            }
-            "--dry-run" => {
-                if inline.is_some() {
-                    return Err(CliError::usage("`--dry-run` does not take a value"));
-                }
-                dry_run = true;
-            }
-            "--json" => {
-                if inline.is_some() {
-                    return Err(CliError::usage("`--json` does not take a value"));
-                }
-                json = true;
-            }
-            other if other.starts_with('-') => {
-                return Err(CliError::usage(format!(
-                    "unknown flag for `rune capture view`: {other}"
-                )));
-            }
-            pos => {
-                if path.is_some() {
-                    return Err(CliError::usage(format!(
-                        "unexpected extra argument for `rune capture view`: {pos}"
+                "--viewer-bin" => viewer_bin = Some(value(&mut i)?),
+                "--manifest-path" => manifest_path = Some(value(&mut i)?),
+                "--dry-run" => dry_run = no_value(flag, inline).map(|()| true)?,
+                "--json" => json = no_value(flag, inline).map(|()| true)?,
+                other if other.starts_with('-') => {
+                    return Err(usage_fmt(format_args!(
+                        "unknown flag for `rune capture view`: {other}"
                     )));
                 }
-                path = Some(PathBuf::from(pos));
+                pos => set_path(&mut path, pos)?,
             }
         }
         i += 1;
@@ -121,6 +79,23 @@ pub fn parse_view(args: &[String]) -> Result<CliCommand, CliError> {
     })))
 }
 
+fn set_path(path: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
+    if path.is_some() {
+        return Err(usage_fmt(format_args!(
+            "unexpected extra argument for `rune capture view`: {raw}"
+        )));
+    }
+    *path = Some(PathBuf::from(raw));
+    Ok(())
+}
+
+fn no_value(flag: &str, inline: Option<&str>) -> Result<(), CliError> {
+    match inline {
+        Some(_) => Err(usage_fmt(format_args!("`{flag}` does not take a value"))),
+        None => Ok(()),
+    }
+}
+
 fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
     if let Ok(canon) = path.canonicalize() {
         return Ok(strip_windows_verbatim(canon));
@@ -129,8 +104,14 @@ fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
         return Ok(path.to_path_buf());
     }
     let cwd = env::current_dir()
-        .map_err(|e| CliError::new(format!("failed to resolve current directory: {e}")))?;
+        .map_err(|e| error_fmt(format_args!("failed to resolve current directory: {e}")))?;
     Ok(cwd.join(path))
+}
+
+#[cold]
+#[inline(never)]
+fn launch_plan_err(e: &dyn fmt::Display) -> CliError {
+    error_fmt(format_args!("failed to serialize launch plan: {e}"))
 }
 
 /// Executes `rune capture view`: validates the untrusted `.runecap` file first, resolves the
@@ -162,11 +143,14 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
                     "currentDir": plan.current_dir.as_ref().map(|p| p.to_string_lossy()),
                 },
             });
-            let text = serde_json::to_string_pretty(&out)
-                .map_err(|e| CliError::new(format!("failed to serialize launch plan: {e}")))?;
-            println!("{text}");
+            let mut writer = BufWriter::new(io::stdout().lock());
+            serde_json::to_writer_pretty(&mut writer, &out).map_err(|e| launch_plan_err(&e))?;
+            writer
+                .write_all(b"\n")
+                .and_then(|()| writer.flush())
+                .map_err(|e| launch_plan_err(&e))?;
         } else {
-            println!("{} {}", plan.program.display(), plan.args.join(" "));
+            println!("{} {}", plan.program.display(), Joined(&plan.args, " "));
         }
         return Ok(());
     }
@@ -177,7 +161,7 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
         cmd.current_dir(dir);
     }
     let status = cmd.status().map_err(|e| {
-        CliError::new(format!(
+        error_fmt(format_args!(
             "failed to launch capture viewer ({}): {e}",
             plan.program.display()
         ))
@@ -204,63 +188,46 @@ pub fn resolve_launch_plan(
     explicit_bin: Option<&Path>,
     explicit_manifest: Option<&Path>,
 ) -> Result<ViewerLaunchPlan, CliError> {
-    let cap_str = capture_path.to_string_lossy().into_owned();
-
-    if let Some(bin) = explicit_bin {
-        return Ok(ViewerLaunchPlan {
-            program: bin.to_path_buf(),
-            args: vec!["--".into(), cap_str],
-            capture_path: capture_path.to_path_buf(),
-            current_dir: None,
-        });
+    let env_bin = || env::var_os("RUNE_CAPTURE_VIEWER").filter(|v| !v.is_empty());
+    if let Some(bin) = explicit_bin
+        .map(Path::to_path_buf)
+        .or_else(|| env_bin().map(PathBuf::from))
+    {
+        return Ok(direct_plan(bin, capture_path));
     }
-
-    if let Some(env_bin) = env::var_os("RUNE_CAPTURE_VIEWER").filter(|v| !v.is_empty()) {
-        return Ok(ViewerLaunchPlan {
-            program: PathBuf::from(env_bin),
-            args: vec!["--".into(), cap_str],
-            capture_path: capture_path.to_path_buf(),
-            current_dir: None,
-        });
-    }
-
     let current_exe = env::current_exe().ok();
-    if let Some(dir) = current_exe.as_deref().and_then(Path::parent) {
-        for name in sibling_viewer_names() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Ok(ViewerLaunchPlan {
-                    program: candidate,
-                    args: vec!["--".into(), cap_str],
-                    capture_path: capture_path.to_path_buf(),
-                    current_dir: None,
-                });
-            }
-        }
+    if let Some(dir) = current_exe.as_deref().and_then(Path::parent)
+        && let Some(found) = SIBLING_VIEWER_NAMES
+            .iter()
+            .map(|n| dir.join(n))
+            .find(|c| c.is_file())
+    {
+        return Ok(direct_plan(found, capture_path));
     }
 
-    let manifest = if let Some(m) = explicit_manifest {
-        let resolved = absolutize_path(m)?;
-        if resolved.is_dir() {
-            return Err(CliError::usage(format!(
-                "`--manifest-path` must point to a Cargo.toml file, not a directory: {}",
-                resolved.display()
-            )));
+    let manifest = match explicit_manifest {
+        Some(m) => {
+            let resolved = absolutize_path(m)?;
+            if resolved.is_dir() {
+                return Err(usage_fmt(format_args!(
+                    "`--manifest-path` must point to a Cargo.toml file, not a directory: {}",
+                    resolved.display()
+                )));
+            }
+            resolved
         }
-        resolved
-    } else if let Some(found) = find_rune_workspace_manifest_from_exe(current_exe.as_deref()) {
-        found
-    } else {
-        return Err(CliError::new(
-            "could not locate `rune-capture-viewer` or a trusted Rune workspace Cargo.toml; pass --viewer-bin <path>, set RUNE_CAPTURE_VIEWER, or pass --manifest-path <Cargo.toml>",
-        ));
+        None => find_rune_workspace_manifest_from_exe(current_exe.as_deref()).ok_or_else(|| {
+            CliError::new(
+                "could not locate `rune-capture-viewer` or a trusted Rune workspace Cargo.toml; pass --viewer-bin <path>, set RUNE_CAPTURE_VIEWER, or pass --manifest-path <Cargo.toml>",
+            )
+        })?,
     };
 
     let manifest_dir = manifest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "could not determine workspace directory for manifest {}",
                 manifest.display()
             ))
@@ -289,16 +256,20 @@ pub fn resolve_launch_plan(
     })
 }
 
-fn sibling_viewer_names() -> &'static [&'static str] {
-    #[cfg(windows)]
-    {
-        &["rune-capture-viewer.exe", "runecap_viewer.exe"]
-    }
-    #[cfg(not(windows))]
-    {
-        &["rune-capture-viewer", "runecap_viewer"]
+/// Launches `program` directly with `-- <capture_path>`.
+fn direct_plan(program: PathBuf, capture_path: &Path) -> ViewerLaunchPlan {
+    ViewerLaunchPlan {
+        program,
+        args: vec!["--".into(), capture_path.to_string_lossy().into_owned()],
+        capture_path: capture_path.to_path_buf(),
+        current_dir: None,
     }
 }
+
+#[cfg(windows)]
+const SIBLING_VIEWER_NAMES: [&str; 2] = ["rune-capture-viewer.exe", "runecap_viewer.exe"];
+#[cfg(not(windows))]
+const SIBLING_VIEWER_NAMES: [&str; 2] = ["rune-capture-viewer", "runecap_viewer"];
 
 /// Searches only ancestors of the running `rune` executable (never `cwd`) for a trusted Rune
 /// workspace containing `crates/rune/examples/runecap_viewer.rs`.
@@ -308,16 +279,25 @@ fn find_rune_workspace_manifest_from_exe(exe: Option<&Path>) -> Option<PathBuf> 
         .canonicalize()
         .map(strip_windows_verbatim)
         .unwrap_or_else(|_| exe.to_path_buf());
-    let dir = canon.parent()?;
-    for ancestor in dir.ancestors() {
-        let manifest = ancestor.join("Cargo.toml");
-        if manifest.is_file()
-            && ancestor
-                .join("crates/rune/examples/runecap_viewer.rs")
-                .is_file()
-        {
-            return Some(manifest);
+    let viewer = "crates/rune/examples/runecap_viewer.rs";
+    canon
+        .parent()?
+        .ancestors()
+        .map(|ancestor| (ancestor, ancestor.join("Cargo.toml")))
+        .find(|(ancestor, manifest)| manifest.is_file() && ancestor.join(viewer).is_file())
+        .map(|(_, manifest)| manifest)
+}
+
+struct Joined<'a, T>(&'a [T], &'static str);
+
+impl<T: fmt::Display> fmt::Display for Joined<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, item) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(self.1)?;
+            }
+            fmt::Display::fmt(item, f)?;
         }
+        Ok(())
     }
-    None
 }

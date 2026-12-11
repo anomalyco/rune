@@ -155,11 +155,12 @@ struct ScaledGuard<'a> {
     text_quads: quads::TextQuads,
     text_rows: HashMap<NodeId, (f32, f32)>,
     pending_shape_slot: Option<super::super::content::shape_patch::PendingShapeSlot>,
+    caret_pulse: Option<paint_keep::cycle::CaretPulseSlot>,
     node_image: paint_keep::NodeImage,
     caret_blink_seen: bool,
     input_scroll: Option<HashMap<String, f32>>,
     stuck: Option<Vec<[f32; 2]>>,
-    nodes: Vec<SavedNodeScratch>,
+    nodes: SavedNodeScratch,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,
 }
@@ -172,6 +173,7 @@ impl<'a> ScaledGuard<'a> {
         let text_quads = std::mem::replace(&mut core.paint.text_quads, quads::TextQuads::new());
         let text_rows = std::mem::take(&mut core.paint.text_rows);
         let pending_shape_slot = core.paint.fast.pending_shape_slot.take();
+        let caret_pulse = core.paint.keep.cycles.caret_pulse.take();
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
         let caret_blink_seen = core.paint.caret_blink_seen;
         let has_inputs = !core.edit.input_scroll.is_empty()
@@ -202,6 +204,7 @@ impl<'a> ScaledGuard<'a> {
             text_quads,
             text_rows,
             pending_shape_slot,
+            caret_pulse,
             node_image,
             caret_blink_seen,
             input_scroll,
@@ -222,6 +225,7 @@ impl Drop for ScaledGuard<'_> {
         self.core.paint.text_quads = std::mem::replace(&mut self.text_quads, quads::TextQuads::new());
         self.core.paint.text_rows = std::mem::take(&mut self.text_rows);
         self.core.paint.fast.pending_shape_slot = self.pending_shape_slot;
+        self.core.paint.keep.cycles.caret_pulse = self.caret_pulse.take();
         self.core.paint.node_image = self.node_image;
         self.core.paint.caret_blink_seen = self.caret_blink_seen;
         if let Some(scroll) = self.input_scroll.take() {
@@ -255,6 +259,7 @@ impl RuntimeCore {
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
             layer_scroll_fade_blurs: Vec::new(),
+            backdrop_filters: Vec::new(),
         }
     }
 
@@ -288,6 +293,7 @@ impl RuntimeCore {
                 layer_masks: self.paint.layer_masks.clone(),
                 layer_motion_blurs: self.paint.layer_motion_blurs.clone(),
                 layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
+                backdrop_filters: self.paint.backdrop_filters.clone(),
                 ..self.empty_scaled_paint_parts(size, scale)
             }));
         }
@@ -351,6 +357,7 @@ impl RuntimeCore {
             layer_masks: out.layer_masks,
             layer_motion_blurs: out.layer_motion_blurs,
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+            backdrop_filters: out.backdrop_filters,
         }))
     }
 }

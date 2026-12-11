@@ -173,7 +173,19 @@ struct HinterKey {
     index: u32,
     ppem: u32,
     kind: HintKind,
-    coords: Vec<i16>,
+    coords: Box<[i16]>,
+}
+
+impl HinterKey {
+    /// Whether this key was made for these inputs, compared field by field so a hit builds no key.
+    #[inline]
+    fn is(&self, font: u64, index: u32, ppem: u32, kind: HintKind, coords: &[i16]) -> bool {
+        self.font == font
+            && self.index == index
+            && self.ppem == ppem
+            && self.kind == kind
+            && *self.coords == *coords
+    }
 }
 
 thread_local! {
@@ -194,11 +206,22 @@ fn skrifa_hinted(font: &skrifa::FontRef<'_>, id: u64, index: u32, coords: &[i16]
     use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, SmoothMode, Target};
     let outlines = font.outline_glyphs();
     let g = outlines.get(skrifa::GlyphId::new(glyph as u32))?;
-    let key = HinterKey { font: id, index, ppem: ppem.to_bits(), kind, coords: coords.to_vec() };
+    let ppem_bits = ppem.to_bits();
     HINTERS.with_borrow_mut(|kept| {
-        let at = match kept.iter().position(|(made_for, _)| *made_for == key) {
+        // Hit first: compare in place; only a miss copies `coords` into a new key.
+        let hit = kept
+            .iter()
+            .position(|(k, _)| k.is(id, index, ppem_bits, kind, coords));
+        let at = match hit {
             Some(at) => at,
             None => {
+                let key = HinterKey {
+                    font: id,
+                    index,
+                    ppem: ppem_bits,
+                    kind,
+                    coords: coords.into(),
+                };
                 let location: Vec<skrifa::instance::NormalizedCoord> = coords.iter().map(|&c| skrifa::instance::NormalizedCoord::from_bits(c)).collect();
                 let options = match kind {
                     HintKind::TrueType => HintingOptions { engine: Engine::AutoFallback, target: Target::Smooth { mode: SmoothMode::Lcd, symmetric_rendering: true, preserve_linear_metrics: true } },
@@ -232,6 +255,26 @@ impl skrifa::outline::OutlinePen for Pen {
         self.0.push(zeno::Command::CurveTo([cx0, cy0].into(), [cx1, cy1].into(), [x, y].into()));
     }
     fn close(&mut self) { self.0.push(zeno::Command::Close); }
+}
+
+/// Shrinks this thread's outline-fill scratch buffers and, on `idle_rest`, clears cached
+/// thread-local hinting instances and [`crate::measure::ink`] entries.
+pub(crate) fn trim_thread_scratch(idle_rest: bool) {
+    fill::trim_scratch(idle_rest);
+    if idle_rest {
+        HINTERS.try_with(|cell| {
+            if let Ok(mut kept) = cell.try_borrow_mut() {
+                kept.clear();
+                kept.shrink_to(0);
+            }
+        }).ok();
+        crate::measure::ink::clear_cache();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn hinters_len_for_test() -> usize {
+    HINTERS.with_borrow(Vec::len)
 }
 
 #[cfg(test)]

@@ -11,15 +11,20 @@ include!(concat!(env!("OUT_DIR"), "/uber_wgsl.rs"));
 /// `clip.wgsl` followed by `shader.wgsl`, assembled once on first shader compile.
 pub fn classic() -> &'static str {
     static CLASSIC: OnceLock<String> = OnceLock::new();
-    CLASSIC.get_or_init(|| format!("{CLIP}\n{SHADER}")).as_str()
+    CLASSIC.get_or_init(|| [CLIP, "\n", SHADER].concat()).as_str()
 }
 
 /// Classic with `outline.wgsl`'s glyph branch spliced in, followed by `outline.wgsl`.
 pub fn windfoil() -> &'static str {
     static WINDFOIL: OnceLock<String> = OnceLock::new();
     WINDFOIL
-        .get_or_init(|| format!("{CLIP}\n{}\n{OUTLINE}", SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1)))
+        .get_or_init(|| [CLIP, "\n", SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1).as_str(), "\n", OUTLINE].concat())
         .as_str()
+}
+
+/// Specialized 24 B compact gray-glyph WGSL (`src/shaders/glyph_compact.wgsl`).
+pub fn glyph_compact() -> &'static str {
+    GLYPH_COMPACT
 }
 
 /// Build-time digest covering Rune's built-in WGSL shaders so persisted Vulkan pipeline caches
@@ -31,6 +36,7 @@ pub fn vulkan_shader_fingerprint() -> String {
         WINDFOIL_BLAKE3,
         CLASSIC_BLAKE3,
         IMAGE_FAST,
+        GLYPH_COMPACT,
         LAYER_BLUR,
         BACKDROP_BLUR,
         BACKDROP_COMPOSITE,

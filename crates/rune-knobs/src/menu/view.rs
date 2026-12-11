@@ -9,7 +9,7 @@ use rune::{
 use super::{Event, Hit, Menu, choice_anchor_key, group_hits};
 use crate::{
     Group, Knobs, Style, icons,
-    rows::{CHIP, LABEL, PAD, VALUE},
+    rows::{CHIP, DIGITS, LABEL, PAD, VALUE},
 };
 
 const TAG: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0);
@@ -49,7 +49,7 @@ pub(crate) fn group_picker<S: 'static>(
     let pill = row()
         .key("knobs-group")
         .role("button")
-        .label(format!("Group: {label_text}"))
+        .label(["Group: ", label_text].concat())
         .expanded(open)
         .preserve_focus_on_press(preserve_focus)
         .h(28.0)
@@ -104,8 +104,8 @@ pub(crate) fn group_picker<S: 'static>(
             .child(icon(glyph, 12.0).color(st.fg3))
     };
 
-    let prev_hint = format!("Previous group ({})", crate::keys::prev_group_keybind().label());
-    let next_hint = format!("Next group ({})", crate::keys::next_group_keybind().label());
+    let prev_hint = ["Previous group (", crate::keys::prev_group_keybind().label().as_str(), ")"].concat();
+    let next_hint = ["Next group (", crate::keys::next_group_keybind().label().as_str(), ")"].concat();
     row()
         .key("knobs-group-bar")
         .w_full()
@@ -279,7 +279,7 @@ fn group_overlay<S: 'static>(
                     row()
                         .key(format!("knobs-group-hit-{idx}"))
                         .role("option")
-                        .label(format!("{} — {}", d.title(), gname))
+                        .label([d.title(), " — ", gname].concat())
                         .w_full()
                         .h(MENU_ROW_H)
                         .px(8.0)
@@ -453,7 +453,7 @@ fn choice_overlay<S: 'static>(
                 row()
                     .w(14.0)
                     .justify_end()
-                    .child(text((j + 1).to_string()).font(VALUE).color(st.fg3))
+                    .child(text(DIGITS[j]).font(VALUE).color(st.fg3))
             } else {
                 el().w(14.0)
             });

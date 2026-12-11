@@ -10,6 +10,22 @@ index 4bfded8..b3eb69b 100644
      "xinput",
      "xkb",
  ]
+diff --git a/src/event_loop.rs b/src/event_loop.rs
+index 233374b..5cd0ae3 100644
+--- a/src/event_loop.rs
++++ b/src/event_loop.rs
+@@ -424,7 +424,10 @@ impl ActiveEventLoop {
+     ///
+     /// ## Platform-specific
+     ///
+-    /// - **Wayland / macOS / iOS / Android / Orbital:** Unsupported.
++    /// - **macOS:** Filters eligible AppKit events delivered to this process (`WhenFocused` checks
++    ///   whether the application has a key window; `Always` forwards eligible AppKit events
++    ///   delivered to this process).
++    /// - **Wayland / iOS / Android / Orbital:** Unsupported.
+     ///
+     /// [`DeviceEvent`]: crate::event::DeviceEvent
+     pub fn listen_device_events(&self, allowed: DeviceEvents) {
 diff --git a/src/keyboard.rs b/src/keyboard.rs
 index 7b406f0..a0eb287 100644
 --- a/src/keyboard.rs
@@ -4609,10 +4625,52 @@ index 79da0d1..0866c2a 100644
      /// Get the underlying XCB connection.
      #[inline]
      pub fn xcb_connection(&self) -> &XCBConnection {
+diff --git a/src/platform_impl/macos/app.rs b/src/platform_impl/macos/app.rs
+index 4fb95db..8f01742 100644
+--- a/src/platform_impl/macos/app.rs
++++ b/src/platform_impl/macos/app.rs
+@@ -108,6 +108,9 @@ fn maybe_dispatch_device_event(delegate: &ApplicationDelegate, event: &NSEvent)
+         | NSEventType::LeftMouseDragged
+         | NSEventType::OtherMouseDragged
+         | NSEventType::RightMouseDragged => {
++            if !delegate.allows_device_events() {
++                return;
++            }
+             let delta_x = unsafe { event.deltaX() } as f64;
+             let delta_y = unsafe { event.deltaY() } as f64;
+ 
+@@ -126,12 +129,18 @@ fn maybe_dispatch_device_event(delegate: &ApplicationDelegate, event: &NSEvent)
+             }
+         },
+         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
++            if !delegate.allows_device_events() {
++                return;
++            }
+             delegate.maybe_queue_device_event(DeviceEvent::Button {
+                 button: unsafe { event.buttonNumber() } as u32,
+                 state: ElementState::Pressed,
+             });
+         },
+         NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
++            if !delegate.allows_device_events() {
++                return;
++            }
+             delegate.maybe_queue_device_event(DeviceEvent::Button {
+                 button: unsafe { event.buttonNumber() } as u32,
+                 state: ElementState::Released,
 diff --git a/src/platform_impl/macos/app_state.rs b/src/platform_impl/macos/app_state.rs
-index dd2ccd1..628959d 100644
+index dd2ccd1..076b055 100644
 --- a/src/platform_impl/macos/app_state.rs
 +++ b/src/platform_impl/macos/app_state.rs
+@@ -15,7 +15,7 @@ use super::event_loop::{notify_windows_of_exit, stop_app_immediately, ActiveEven
+ use super::observer::{EventLoopWaker, RunLoop};
+ use super::{menu, WindowId, DEVICE_ID};
+ use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
+-use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
++use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow, DeviceEvents};
+ use crate::window::WindowId as RootWindowId;
+ 
+ #[derive(Debug)]
 @@ -23,6 +23,9 @@ pub(super) struct AppState {
      activation_policy: Option<NSApplicationActivationPolicy>,
      default_menu: bool,
@@ -4623,7 +4681,15 @@ index dd2ccd1..628959d 100644
      run_loop: RunLoop,
      event_handler: EventHandler,
      stop_on_launch: Cell<bool>,
-@@ -61,6 +64,11 @@ declare_class!(
+@@ -36,6 +39,7 @@ pub(super) struct AppState {
+     /// Whether the user has requested the event loop to exit.
+     exit: Cell<bool>,
+     control_flow: Cell<ControlFlow>,
++    device_events: Cell<DeviceEvents>,
+     waker: RefCell<EventLoopWaker>,
+     start_time: Cell<Option<Instant>>,
+     wait_timeout: Cell<Option<Instant>>,
+@@ -61,6 +65,11 @@ declare_class!(
      unsafe impl NSObjectProtocol for ApplicationDelegate {}
  
      unsafe impl NSApplicationDelegate for ApplicationDelegate {
@@ -4635,7 +4701,7 @@ index dd2ccd1..628959d 100644
          #[method(applicationDidFinishLaunching:)]
          fn app_did_finish_launching(&self, notification: &NSNotification) {
              self.did_finish_launching(notification)
-@@ -79,11 +87,14 @@ impl ApplicationDelegate {
+@@ -79,11 +88,14 @@ impl ApplicationDelegate {
          activation_policy: Option<NSApplicationActivationPolicy>,
          default_menu: bool,
          activate_ignoring_other_apps: bool,
@@ -4650,7 +4716,15 @@ index dd2ccd1..628959d 100644
              run_loop: RunLoop::main(mtm),
              event_handler: EventHandler::new(),
              stop_on_launch: Cell::new(false),
-@@ -102,6 +113,35 @@ impl ApplicationDelegate {
+@@ -94,6 +106,7 @@ impl ApplicationDelegate {
+             is_running: Cell::new(false),
+             exit: Cell::new(false),
+             control_flow: Cell::new(ControlFlow::default()),
++            device_events: Cell::new(DeviceEvents::default()),
+             waker: RefCell::new(EventLoopWaker::new()),
+             start_time: Cell::new(None),
+             wait_timeout: Cell::new(None),
+@@ -102,6 +115,35 @@ impl ApplicationDelegate {
          unsafe { msg_send_id![super(this), init] }
      }
  
@@ -4686,7 +4760,7 @@ index dd2ccd1..628959d 100644
      // NOTE: This will, globally, only be run once, no matter how many
      // `EventLoop`s the user creates.
      fn did_finish_launching(&self, _notification: &NSNotification) {
-@@ -132,20 +172,25 @@ impl ApplicationDelegate {
+@@ -132,20 +174,25 @@ impl ApplicationDelegate {
              }
          }
  
@@ -4723,6 +4797,64 @@ index dd2ccd1..628959d 100644
  
          // If the application is being launched via `EventLoop::pump_app_events()` then we'll
          // want to stop the app once it is launched (and return to the external loop)
+@@ -262,6 +309,20 @@ impl ApplicationDelegate {
+         self.ivars().control_flow.get()
+     }
+ 
++    pub(crate) fn set_device_events(&self, allowed: DeviceEvents) {
++        self.ivars().device_events.set(allowed);
++    }
++
++    pub(crate) fn allows_device_events(&self) -> bool {
++        device_events_allowed(self.ivars().device_events.get(), || {
++            let mtm = MainThreadMarker::from(self);
++            // Match `Window::has_focus` (`NSWindow::isKeyWindow`) so both normal focused windows
++            // and key nonactivating panels receive `DeviceEvents::WhenFocused` while unfocused
++            // windows do not.
++            NSApplication::sharedApplication(mtm).keyWindow().is_some()
++        })
++    }
++
+     pub fn maybe_queue_window_event(&self, window_id: WindowId, event: WindowEvent) {
+         self.maybe_queue_event(Event::WindowEvent { window_id: RootWindowId(window_id), event });
+     }
+@@ -412,6 +473,15 @@ impl ApplicationDelegate {
+     }
+ }
+ 
++#[inline]
++fn device_events_allowed(policy: DeviceEvents, is_active: impl FnOnce() -> bool) -> bool {
++    match policy {
++        DeviceEvents::Never => false,
++        DeviceEvents::Always => true,
++        DeviceEvents::WhenFocused => is_active(),
++    }
++}
++
+ #[derive(Debug)]
+ pub(crate) struct HandlePendingUserEvents;
+ 
+@@ -444,3 +514,20 @@ fn window_activation_hack(app: &NSApplication) {
+         }
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn device_events_policy_gating() {
++        assert!(!device_events_allowed(DeviceEvents::Never, || {
++            panic!("Never must not query NSApplication::keyWindow")
++        }));
++        assert!(device_events_allowed(DeviceEvents::Always, || {
++            panic!("Always must not query NSApplication::keyWindow")
++        }));
++        assert!(device_events_allowed(DeviceEvents::WhenFocused, || true));
++        assert!(!device_events_allowed(DeviceEvents::WhenFocused, || false));
++    }
++}
 diff --git a/src/platform_impl/macos/event.rs b/src/platform_impl/macos/event.rs
 index 9b7f35b..a92d086 100644
 --- a/src/platform_impl/macos/event.rs
@@ -4740,10 +4872,21 @@ index 9b7f35b..a92d086 100644
  }
  
 diff --git a/src/platform_impl/macos/event_loop.rs b/src/platform_impl/macos/event_loop.rs
-index 5c093d5..7890d95 100644
+index 5c093d5..fc44ddb 100644
 --- a/src/platform_impl/macos/event_loop.rs
 +++ b/src/platform_impl/macos/event_loop.rs
-@@ -205,11 +205,17 @@ pub(crate) struct PlatformSpecificEventLoopAttributes {
+@@ -98,7 +98,9 @@ impl ActiveEventLoop {
+     }
+ 
+     #[inline]
+-    pub fn listen_device_events(&self, _allowed: DeviceEvents) {}
++    pub fn listen_device_events(&self, allowed: DeviceEvents) {
++        self.delegate.set_device_events(allowed);
++    }
+ 
+     #[cfg(feature = "rwh_05")]
+     #[inline]
+@@ -205,11 +207,17 @@ pub(crate) struct PlatformSpecificEventLoopAttributes {
      pub(crate) activation_policy: Option<ActivationPolicy>,
      pub(crate) default_menu: bool,
      pub(crate) activate_ignoring_other_apps: bool,
@@ -4762,7 +4905,7 @@ index 5c093d5..7890d95 100644
      }
  }
  
-@@ -234,6 +240,7 @@ impl<T> EventLoop<T> {
+@@ -234,6 +242,7 @@ impl<T> EventLoop<T> {
              activation_policy,
              attributes.default_menu,
              attributes.activate_ignoring_other_apps,
@@ -5418,7 +5561,7 @@ index 0000000..dcb6330
 +    }
 +}
 diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
-index c7ca5bc..95471a7 100644
+index c7ca5bc..de709d5 100644
 --- a/src/platform_impl/macos/view.rs
 +++ b/src/platform_impl/macos/view.rs
 @@ -7,8 +7,9 @@ use objc2::rc::{Retained, WeakId};
@@ -5433,7 +5576,15 @@ index c7ca5bc..95471a7 100644
  };
  use objc2_foundation::{
      MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
-@@ -31,6 +32,8 @@ use crate::event::{
+@@ -24,13 +25,15 @@ use super::event::{
+ };
+ use super::window::WinitWindow;
+ use super::DEVICE_ID;
+-use crate::dpi::{LogicalPosition, LogicalSize};
++use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+ use crate::event::{
+     DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
+     WindowEvent,
  };
  use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
  use crate::platform::macos::OptionAsAlt;
@@ -5466,7 +5617,16 @@ index c7ca5bc..95471a7 100644
  bitflags::bitflags! {
      #[derive(Debug, Clone, Copy, PartialEq)]
      struct ModLocationMask: u8 {
-@@ -119,19 +105,19 @@ pub struct ViewState {
+@@ -114,24 +100,28 @@ pub struct ViewState {
+     app_delegate: Retained<ApplicationDelegate>,
+ 
+     cursor_state: RefCell<CursorState>,
++    /// Last converted physical cursor position (as `f64` bit patterns) emitted via `CursorMoved`.
++    /// Cleared on cursor enter/exit and view geometry or backing scale changes so stationary
++    /// scroll, momentum, and gesture ticks can skip redundant synthetic `CursorMoved` events.
++    last_mouse_location: Cell<Option<(u64, u64)>>,
+     ime_position: Cell<NSPoint>,
+     ime_size: Cell<NSSize>,
      modifiers: Cell<Modifiers>,
      phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
      tracking_rect: Cell<Option<NSTrackingRectTag>>,
@@ -5491,7 +5651,39 @@ index c7ca5bc..95471a7 100644
      accepts_first_mouse: bool,
  
      // Weak reference because the window keeps a strong reference to the view
-@@ -217,6 +203,25 @@ declare_class!(
+@@ -165,6 +155,7 @@ declare_class!(
+         #[method(viewDidMoveToWindow)]
+         fn view_did_move_to_window(&self) {
+             trace_scope!("viewDidMoveToWindow");
++            self.ivars().last_mouse_location.set(None);
+             if let Some(tracking_rect) = self.ivars().tracking_rect.take() {
+                 self.removeTrackingRect(tracking_rect);
+             }
+@@ -180,6 +171,7 @@ declare_class!(
+         #[method(frameDidChange:)]
+         fn frame_did_change(&self, _event: &NSEvent) {
+             trace_scope!("frameDidChange:");
++            self.ivars().last_mouse_location.set(None);
+             if let Some(tracking_rect) = self.ivars().tracking_rect.take() {
+                 self.removeTrackingRect(tracking_rect);
+             }
+@@ -199,6 +191,15 @@ declare_class!(
+             self.queue_event(WindowEvent::Resized(size));
+         }
+ 
++        #[method(viewDidChangeBackingProperties)]
++        fn view_did_change_backing_properties(&self) {
++            trace_scope!("viewDidChangeBackingProperties");
++            self.ivars().last_mouse_location.set(None);
++            // SAFETY: `WinitView` inherits from `NSView`; forward to `super` so AppKit
++            // keeps the view's backing properties (such as layer `contentsScale`) updated.
++            let _: () = unsafe { objc2::msg_send![super(self), viewDidChangeBackingProperties] };
++        }
++
+         #[method(drawRect:)]
+         fn draw_rect(&self, _rect: NSRect) {
+             trace_scope!("drawRect:");
+@@ -217,6 +218,25 @@ declare_class!(
              true
          }
  
@@ -5517,7 +5709,7 @@ index c7ca5bc..95471a7 100644
          // This is necessary to prevent a beefy terminal error on MacBook Pros:
          // IMKInputSession [0x7fc573576ff0 presentFunctionRowItemTextInputViewWithEndpoint:completionHandler:] : [self textInputContext]=0x7fc573558e10 *NO* NSRemoteViewController to client, NSError=Error Domain=NSCocoaErrorDomain Code=4099 "The connection from pid 0 was invalidated from this process." UserInfo={NSDebugDescription=The connection from pid 0 was invalidated from this process.}, com.apple.inputmethod.EmojiFunctionRowItem
          // TODO: Add an API extension for using `NSTouchBar`
-@@ -231,11 +236,32 @@ declare_class!(
+@@ -231,11 +251,32 @@ declare_class!(
              trace_scope!("resetCursorRects");
              let bounds = self.bounds();
              let cursor_state = self.ivars().cursor_state.borrow();
@@ -5554,7 +5746,7 @@ index c7ca5bc..95471a7 100644
              }
          }
      }
-@@ -262,6 +288,16 @@ declare_class!(
+@@ -262,6 +303,16 @@ declare_class!(
          #[method(selectedRange)]
          fn selected_range(&self) -> NSRange {
              trace_scope!("selectedRange");
@@ -5571,7 +5763,7 @@ index c7ca5bc..95471a7 100644
              // Documented to return `{NSNotFound, 0}` if there is no selection.
              NSRange::new(NSNotFound as NSUInteger, 0)
          }
-@@ -271,16 +307,27 @@ declare_class!(
+@@ -271,16 +322,27 @@ declare_class!(
              &self,
              string: &NSObject,
              selected_range: NSRange,
@@ -5601,7 +5793,7 @@ index c7ca5bc..95471a7 100644
                  (
                      NSMutableAttributedString::from_attributed_nsstring(string),
                      string.string(),
-@@ -298,19 +345,13 @@ declare_class!(
+@@ -298,19 +360,13 @@ declare_class!(
              // Update marked text.
              *self.ivars().marked_text.borrow_mut() = marked_text;
  
@@ -5623,7 +5815,7 @@ index c7ca5bc..95471a7 100644
              let cursor_range = if string.is_empty() {
                  // An empty string basically means that there's no preedit, so indicate that by
                  // sending a `None` cursor range.
-@@ -339,14 +380,12 @@ declare_class!(
+@@ -339,14 +395,12 @@ declare_class!(
              trace_scope!("unmarkText");
              *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
  
@@ -5642,7 +5834,7 @@ index c7ca5bc..95471a7 100644
                  tracing::warn!("Expected to have IME enabled when receiving unmarkText");
              }
          }
-@@ -354,17 +393,30 @@ declare_class!(
+@@ -354,17 +408,30 @@ declare_class!(
          #[method_id(validAttributesForMarkedText)]
          fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
              trace_scope!("validAttributesForMarkedText");
@@ -5677,7 +5869,7 @@ index c7ca5bc..95471a7 100644
          }
  
          #[method(characterIndexForPoint:)]
-@@ -390,8 +442,7 @@ declare_class!(
+@@ -390,8 +457,7 @@ declare_class!(
          }
  
          #[method(insertText:replacementRange:)]
@@ -5687,7 +5879,7 @@ index c7ca5bc..95471a7 100644
              trace_scope!("insertText:replacementRange:");
  
              // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
-@@ -405,34 +456,46 @@ declare_class!(
+@@ -405,34 +471,46 @@ declare_class!(
                  unsafe { &*string }.to_string()
              };
  
@@ -5755,7 +5947,7 @@ index c7ca5bc..95471a7 100644
              }
          }
      }
-@@ -441,20 +504,25 @@ declare_class!(
+@@ -441,20 +519,25 @@ declare_class!(
          #[method(keyDown:)]
          fn key_down(&self, event: &NSEvent) {
              trace_scope!("keyDown:");
@@ -5789,7 +5981,7 @@ index c7ca5bc..95471a7 100644
              let event = replace_event(event, self.option_as_alt());
  
              // The `interpretKeyEvents` function might call
-@@ -468,7 +536,7 @@ declare_class!(
+@@ -468,7 +551,7 @@ declare_class!(
                  unsafe { self.interpretKeyEvents(&events_for_nsview) };
  
                  // If the text was committed we must treat the next keyboard event as IME related.
@@ -5798,7 +5990,7 @@ index c7ca5bc..95471a7 100644
                      // Remove any marked text, so normal input can continue.
                      *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
                  }
-@@ -476,18 +544,13 @@ declare_class!(
+@@ -476,18 +559,13 @@ declare_class!(
  
              self.update_modifiers(&event, false);
  
@@ -5823,7 +6015,7 @@ index c7ca5bc..95471a7 100644
                  let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
                  self.queue_event(WindowEvent::KeyboardInput {
                      device_id: DEVICE_ID,
-@@ -505,10 +568,7 @@ declare_class!(
+@@ -505,10 +583,7 @@ declare_class!(
              self.update_modifiers(&event, false);
  
              // We want to send keyboard input when we are currently in the ground state.
@@ -5835,7 +6027,7 @@ index c7ca5bc..95471a7 100644
                  self.queue_event(WindowEvent::KeyboardInput {
                      device_id: DEVICE_ID,
                      event: create_key_event(&event, false, false),
-@@ -521,6 +581,7 @@ declare_class!(
+@@ -521,6 +596,7 @@ declare_class!(
          fn flags_changed(&self, event: &NSEvent) {
              trace_scope!("flagsChanged:");
  
@@ -5843,7 +6035,7 @@ index c7ca5bc..95471a7 100644
              self.update_modifiers(event, true);
          }
  
-@@ -581,6 +642,7 @@ declare_class!(
+@@ -581,6 +657,7 @@ declare_class!(
          #[method(mouseDown:)]
          fn mouse_down(&self, event: &NSEvent) {
              trace_scope!("mouseDown:");
@@ -5851,7 +6043,7 @@ index c7ca5bc..95471a7 100644
              self.mouse_motion(event);
              self.mouse_click(event, ElementState::Pressed);
          }
-@@ -595,6 +657,7 @@ declare_class!(
+@@ -595,6 +672,7 @@ declare_class!(
          #[method(rightMouseDown:)]
          fn right_mouse_down(&self, event: &NSEvent) {
              trace_scope!("rightMouseDown:");
@@ -5859,7 +6051,7 @@ index c7ca5bc..95471a7 100644
              self.mouse_motion(event);
              self.mouse_click(event, ElementState::Pressed);
          }
-@@ -609,6 +672,7 @@ declare_class!(
+@@ -609,6 +687,7 @@ declare_class!(
          #[method(otherMouseDown:)]
          fn other_mouse_down(&self, event: &NSEvent) {
              trace_scope!("otherMouseDown:");
@@ -5867,7 +6059,32 @@ index c7ca5bc..95471a7 100644
              self.mouse_motion(event);
              self.mouse_click(event, ElementState::Pressed);
          }
-@@ -677,18 +741,13 @@ declare_class!(
+@@ -645,6 +724,7 @@ declare_class!(
+         #[method(mouseEntered:)]
+         fn mouse_entered(&self, _event: &NSEvent) {
+             trace_scope!("mouseEntered:");
++            self.ivars().last_mouse_location.set(None);
+             self.queue_event(WindowEvent::CursorEntered {
+                 device_id: DEVICE_ID,
+             });
+@@ -653,6 +733,7 @@ declare_class!(
+         #[method(mouseExited:)]
+         fn mouse_exited(&self, _event: &NSEvent) {
+             trace_scope!("mouseExited:");
++            self.ivars().last_mouse_location.set(None);
+ 
+             self.queue_event(WindowEvent::CursorLeft {
+                 device_id: DEVICE_ID,
+@@ -663,7 +744,7 @@ declare_class!(
+         fn scroll_wheel(&self, event: &NSEvent) {
+             trace_scope!("scrollWheel:");
+ 
+-            self.mouse_motion(event);
++            self.mouse_motion_if_changed(event);
+ 
+             let delta = {
+                 let (x, y) = unsafe { (event.scrollingDeltaX(), event.scrollingDeltaY()) };
+@@ -677,22 +758,21 @@ declare_class!(
  
              // The "momentum phase," if any, has higher priority than touch phase (the two should
              // be mutually exclusive anyhow, which is why the API is rather incoherent). If no momentum
@@ -5893,7 +6110,46 @@ index c7ca5bc..95471a7 100644
  
              self.update_modifiers(event, false);
  
-@@ -755,6 +814,45 @@ declare_class!(
+-            self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
++            if self.ivars().app_delegate.allows_device_events() {
++                self.ivars()
++                    .app_delegate
++                    .maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
++            }
+             self.queue_event(WindowEvent::MouseWheel {
+                 device_id: DEVICE_ID,
+                 delta,
+@@ -704,7 +784,8 @@ declare_class!(
+         fn magnify_with_event(&self, event: &NSEvent) {
+             trace_scope!("magnifyWithEvent:");
+ 
+-            self.mouse_motion(event);
++            self.mouse_motion_if_changed(event);
++            self.update_modifiers(event, false);
+ 
+             #[allow(non_upper_case_globals)]
+             let phase = match unsafe { event.phase() } {
+@@ -726,7 +807,8 @@ declare_class!(
+         fn smart_magnify_with_event(&self, event: &NSEvent) {
+             trace_scope!("smartMagnifyWithEvent:");
+ 
+-            self.mouse_motion(event);
++            self.mouse_motion_if_changed(event);
++            self.update_modifiers(event, false);
+ 
+             self.queue_event(WindowEvent::DoubleTapGesture {
+                 device_id: DEVICE_ID,
+@@ -737,7 +819,8 @@ declare_class!(
+         fn rotate_with_event(&self, event: &NSEvent) {
+             trace_scope!("rotateWithEvent:");
+ 
+-            self.mouse_motion(event);
++            self.mouse_motion_if_changed(event);
++            self.update_modifiers(event, false);
+ 
+             #[allow(non_upper_case_globals)]
+             let phase = match unsafe { event.phase() } {
+@@ -755,6 +838,45 @@ declare_class!(
              });
          }
  
@@ -5921,7 +6177,7 @@ index c7ca5bc..95471a7 100644
 +                return;
 +            };
 +
-+            self.mouse_motion(event);
++            self.mouse_motion_if_changed(event);
 +            self.update_modifiers(event, false);
 +
 +            self.queue_event(WindowEvent::MouseInput {
@@ -5939,7 +6195,7 @@ index c7ca5bc..95471a7 100644
          #[method(pressureChangeWithEvent:)]
          fn pressure_change_with_event(&self, event: &NSEvent) {
              trace_scope!("pressureChangeWithEvent:");
-@@ -776,13 +874,103 @@ declare_class!(
+@@ -776,13 +898,107 @@ declare_class!(
          }
  
          #[method(acceptsFirstMouse:)]
@@ -5984,10 +6240,14 @@ index c7ca5bc..95471a7 100644
 +            let id = self.window().id();
 +            QUICK_LOOK.set(Some((id, view_point.x as f64, view_point.y as f64)));
 +            let logical = LogicalPosition::new(view_point.x as f64, view_point.y as f64);
++            let position: PhysicalPosition<f64> = logical.to_physical(self.scale_factor());
 +            self.update_modifiers(event, false);
++            self.ivars()
++                .last_mouse_location
++                .set(Some(physical_position_key(position)));
 +            self.queue_event(WindowEvent::CursorMoved {
 +                device_id: DEVICE_ID,
-+                position: logical.to_physical(self.scale_factor()),
++                position,
 +            });
          }
      }
@@ -6045,7 +6305,13 @@ index c7ca5bc..95471a7 100644
  impl WinitView {
      pub(super) fn new(
          app_delegate: &ApplicationDelegate,
-@@ -799,11 +987,12 @@ impl WinitView {
+@@ -794,16 +1010,18 @@ impl WinitView {
+         let this = mtm.alloc().set_ivars(ViewState {
+             app_delegate: app_delegate.retain(),
+             cursor_state: Default::default(),
++            last_mouse_location: Cell::new(None),
+             ime_position: Default::default(),
+             ime_size: Default::default(),
              modifiers: Default::default(),
              phys_modifiers: Default::default(),
              tracking_rect: Default::default(),
@@ -6060,7 +6326,7 @@ index c7ca5bc..95471a7 100644
              accepts_first_mouse,
              _ns_window: WeakId::new(&window.retain()),
              option_as_alt: Cell::new(option_as_alt),
-@@ -821,7 +1010,10 @@ impl WinitView {
+@@ -821,7 +1039,10 @@ impl WinitView {
              )
          }
  
@@ -6072,7 +6338,7 @@ index c7ca5bc..95471a7 100644
  
          this
      }
-@@ -843,14 +1035,53 @@ impl WinitView {
+@@ -843,14 +1064,53 @@ impl WinitView {
          self.window().backingScaleFactor() as f64
      }
  
@@ -6129,7 +6395,7 @@ index c7ca5bc..95471a7 100644
              .map(|input_source| input_source.to_string())
              .unwrap_or_default()
      }
-@@ -882,24 +1113,49 @@ impl WinitView {
+@@ -882,24 +1142,49 @@ impl WinitView {
              return;
          }
          self.ivars().ime_allowed.set(ime_allowed);
@@ -6184,7 +6450,7 @@ index c7ca5bc..95471a7 100644
      }
  
      /// Reset modifiers and emit a synthetic ModifiersChanged event if deemed necessary.
-@@ -1046,6 +1302,49 @@ impl WinitView {
+@@ -1046,6 +1331,49 @@ impl WinitView {
          self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
      }
  
@@ -6234,7 +6500,48 @@ index c7ca5bc..95471a7 100644
      fn mouse_click(&self, event: &NSEvent, button_state: ElementState) {
          let button = mouse_button(event);
  
-@@ -1140,3 +1439,216 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
+@@ -1059,6 +1387,14 @@ impl WinitView {
+     }
+ 
+     fn mouse_motion(&self, event: &NSEvent) {
++        self.mouse_motion_inner(event, false);
++    }
++
++    fn mouse_motion_if_changed(&self, event: &NSEvent) {
++        self.mouse_motion_inner(event, true);
++    }
++
++    fn mouse_motion_inner(&self, event: &NSEvent, dedup: bool) {
+         let window_point = unsafe { event.locationInWindow() };
+         let view_point = self.convertPoint_fromView(window_point, None);
+         let frame = self.frame();
+@@ -1075,13 +1411,23 @@ impl WinitView {
+             }
+         }
+ 
+-        let view_point = LogicalPosition::new(view_point.x, view_point.y);
++        let position: PhysicalPosition<f64> =
++            LogicalPosition::new(view_point.x, view_point.y).to_physical(self.scale_factor());
++        if dedup
++            && !should_emit_synthetic_mouse_motion(self.ivars().last_mouse_location.get(), position)
++        {
++            return;
++        }
+ 
+         self.update_modifiers(event, false);
+ 
++        self.ivars()
++            .last_mouse_location
++            .set(Some(physical_position_key(position)));
++
+         self.queue_event(WindowEvent::CursorMoved {
+             device_id: DEVICE_ID,
+-            position: view_point.to_physical(self.scale_factor()),
++            position,
+         });
+     }
+ }
+@@ -1140,3 +1486,244 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
          event.copy()
      }
  }
@@ -6324,6 +6631,19 @@ index c7ca5bc..95471a7 100644
 +        bounds
 +    };
 +    Some((CursorRectKind::Custom, rect))
++}
++
++#[inline]
++fn physical_position_key(position: PhysicalPosition<f64>) -> (u64, u64) {
++    (position.x.to_bits(), position.y.to_bits())
++}
++
++#[inline]
++fn should_emit_synthetic_mouse_motion(
++    last_location: Option<(u64, u64)>,
++    position: PhysicalPosition<f64>,
++) -> bool {
++    last_location != Some(physical_position_key(position))
 +}
 +
 +#[allow(non_upper_case_globals)]
@@ -6449,6 +6769,21 @@ index c7ca5bc..95471a7 100644
 +        assert_eq!(scroll_wheel_phase(NSEventPhase::Cancelled, NSEventPhase::None), TouchPhase::Cancelled);
 +        assert_eq!(scroll_wheel_phase(NSEventPhase::Cancelled, NSEventPhase::Ended), TouchPhase::Cancelled);
 +        assert_eq!(scroll_wheel_phase(NSEventPhase::Ended, NSEventPhase::Cancelled), TouchPhase::Ended);
++    }
++
++    #[test]
++    fn synthetic_mouse_motion_skips_only_exact_cached_location() {
++        let p0 = PhysicalPosition::new(241.0, 680.5);
++        let p1 = PhysicalPosition::new(242.0, 680.5);
++        let p2 = PhysicalPosition::new(241.0, 681.0);
++
++        assert!(should_emit_synthetic_mouse_motion(None, p0));
++        let cached = Some(physical_position_key(p0));
++        assert!(!should_emit_synthetic_mouse_motion(cached, p0));
++        assert!(should_emit_synthetic_mouse_motion(cached, p1));
++        assert!(should_emit_synthetic_mouse_motion(cached, p2));
++        // Clearing on cursor enter/exit, frame resize, or backing scale change re-enables emit.
++        assert!(should_emit_synthetic_mouse_motion(None, p0));
 +    }
 +}
 diff --git a/src/platform_impl/macos/window_delegate.rs b/src/platform_impl/macos/window_delegate.rs

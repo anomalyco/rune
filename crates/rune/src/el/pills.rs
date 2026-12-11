@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::Color;
-use crate::el::{El, PillStyle};
+use crate::el::{El, PillStyle, SharedSpans};
 use crate::text::{BareIcon, PillChip, Replace, Span};
 
 impl El {
@@ -60,7 +60,12 @@ impl El {
                 bare: None,
             });
         }
-        t.spans = with_pill_colors(&t.spans, &t.cold.pills);
+        if t.spans.is_color_shared() {
+            let expanded = t.spans.to_spans_vec();
+            t.spans = SharedSpans::from_vec(with_pill_colors(&expanded, &t.cold.pills));
+        } else {
+            t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
+        }
         self
     }
 
@@ -108,7 +113,12 @@ impl El {
             margin_x: style.margin_x,
             bare: None,
         });
-        t.spans = with_pill_colors(&t.spans, &t.cold.pills);
+        if t.spans.is_color_shared() {
+            let expanded = t.spans.to_spans_vec();
+            t.spans = SharedSpans::from_vec(with_pill_colors(&expanded, &t.cold.pills));
+        } else {
+            t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
+        }
         self
     }
 }
@@ -244,7 +254,7 @@ impl El {
             return self;
         }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
-        let has_memo = self.memo.is_some();
+        let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
         if at > t.content.len() || !t.content.is_char_boundary(at) {
             return self;
@@ -302,7 +312,7 @@ impl El {
             return self;
         }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
-        let has_memo = self.memo.is_some();
+        let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
         let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
         if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
@@ -353,7 +363,7 @@ impl El {
             return self;
         }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
-        let has_memo = self.memo.is_some();
+        let has_memo = self.cold.has_memo();
         let valid = self.cold.input.as_deref().is_some_and(|inp| {
             !inp.single_line
                 && !inp.edit.is_secure()
@@ -557,7 +567,8 @@ pub(crate) fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> 
     if pills.iter().all(|p| p.fg.is_none()) {
         return crate::text::flatten_spans(spans);
     }
-    let mut all = spans.to_vec();
+    let mut all = Vec::with_capacity(spans.len() + pills.len());
+    all.extend_from_slice(spans);
     all.extend(pills.iter().filter_map(|p| Some(Span { start: p.start, end: p.end, color: Some(p.fg?), ..Span::default() })));
     crate::text::flatten_spans(&all)
 }

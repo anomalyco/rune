@@ -11,7 +11,8 @@ mod table;
 mod text;
 
 use builder::{
-    Builder, Container, Fence, InlineKind, ListSlot, MAX_ELEMENT_DEPTH, MAX_FLATTENED_TAIL_ITEMS, QuoteSlot, close, open,
+    Builder, Container, Fence, InlineKind, ListSlot, MAX_ELEMENT_DEPTH, MAX_FLATTENED_TAIL_ITEMS, QuoteSlot,
+    TableContainer, close, open,
 };
 use map::{code_span_content_range, map_code_span};
 use table::pending_table;
@@ -89,14 +90,50 @@ pub(super) const BREAK_CLOSE: &str = "\u{2069}\u{202f}\u{202f}\u{200b}";
 pub(super) const LINK_OPEN: &str = "\u{2066}";
 pub(super) const LINK_CLOSE: &str = "\u{2069}";
 
+/// `text` without inline code's padding, isolates, and outer break opportunities, borrowing
+/// directly when no inline-code isolate markers are present.
+pub(super) fn unpadded_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() || (!text.contains('\u{2066}') && !text.contains('\u{2069}')) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copy_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == 0xE2) else {
+            break;
+        };
+        i += rel;
+        let rest = &text[i..];
+        let skip = if rest.starts_with(BREAK_OPEN) {
+            BREAK_OPEN.len()
+        } else if rest.starts_with(BREAK_CLOSE) {
+            BREAK_CLOSE.len()
+        } else if rest.starts_with(OPEN) {
+            OPEN.len()
+        } else if rest.starts_with(CLOSE) {
+            CLOSE.len()
+        } else if rest.starts_with(LINK_OPEN) {
+            LINK_OPEN.len()
+        } else if rest.starts_with(LINK_CLOSE) {
+            LINK_CLOSE.len()
+        } else {
+            i += 1;
+            continue;
+        };
+        out.push_str(&text[copy_start..i]);
+        i += skip;
+        copy_start = i;
+    }
+    out.push_str(&text[copy_start..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// `text` without inline code's padding, isolates, and outer break opportunities.
+#[cfg(test)]
 pub(super) fn unpadded(text: &str) -> String {
-    text.replace(BREAK_OPEN, "")
-        .replace(BREAK_CLOSE, "")
-        .replace(OPEN, "")
-        .replace(CLOSE, "")
-        .replace(LINK_OPEN, "")
-        .replace(LINK_CLOSE, "")
+    unpadded_cow(text).into_owned()
 }
 
 /// Parses `src` into blocks. Unclosed constructs are closed at the end of input.
@@ -278,10 +315,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                         CodeBlockKind::Fenced(info) => {
                             // `rust,ignore` and `ts title="a.ts"` name their language first.
                             let word = info.split(|c: char| c.is_whitespace() || c == ',').next().unwrap_or("");
-                            match word.to_ascii_lowercase().as_str() {
-                                "diff" | "patch" => Fence::Diff(fence_closed(&src[range])),
-                                "mermaid" => Fence::Mermaid(fence_closed(&src[range])),
-                                _ => Fence::Plain((!word.is_empty()).then(|| word.into()), fence_closed(&src[range])),
+                            let closed = fence_closed(&src[range]);
+                            if word.eq_ignore_ascii_case("diff") || word.eq_ignore_ascii_case("patch") {
+                                Fence::Diff(closed)
+                            } else if word.eq_ignore_ascii_case("mermaid") {
+                                Fence::Mermaid(closed)
+                            } else {
+                                Fence::Plain((!word.is_empty()).then(|| word.into()), closed)
                             }
                         }
                         CodeBlockKind::Indented => Fence::Plain(None, true),
@@ -300,10 +340,19 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 Tag::List(start) => {
                     b.flush_inline();
                     if (b.depth() + 2 <= MAX_ELEMENT_DEPTH && b.layout_fits(3))
-                        || !matches!(b.stack.last(), Some((Container::List(..) | Container::Item(_), _, _)))
+                        || !matches!(b.stack.last(), Some((Container::List { .. } | Container::Item(_), _, _)))
                     {
                         b.list_slots.push(ListSlot::Nested);
-                        b.stack.push((Container::List(start, Vec::new(), Vec::new()), Vec::new(), Vec::new()));
+                        b.stack.push((
+                            Container::List {
+                                ordered: start.is_some(),
+                                start: start.unwrap_or(0),
+                                items: Vec::new(),
+                                item_maps: Vec::new(),
+                            },
+                            Vec::new(),
+                            Vec::new(),
+                        ));
                     } else {
                         b.list_slots.push(ListSlot::SiblingItems);
                     }
@@ -348,7 +397,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                         })
                         .collect();
                     b.stack.push((
-                        Container::Table(Table { align, ..Table::default() }, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                        Container::Table(Box::new(TableContainer {
+                            table: Table { align, ..Table::default() },
+                            cells: Vec::new(),
+                            head: Vec::new(),
+                            rows: Vec::new(),
+                            cell_maps: Vec::new(),
+                        })),
                         Vec::new(),
                         Vec::new(),
                     ));
@@ -554,6 +609,178 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         *maps.last_mut().unwrap() = map;
     }
     ((blocks, b.sources, b.tasks, b.cuts, b.block_starts, maps), b.tail, has_ref_def)
+}
+
+/// Nesting ceiling below `MAX_ELEMENT_DEPTH` (511) and `MAX_UNGUARDED_LAYOUT_DEPTH` (770) where
+/// [`probe_doc_tail`] cannot hit quote/list flattening; deeper inputs fall back to [`parse_doc_tail`].
+const PROBE_FAST_DEPTH_CAP: usize = 250;
+
+#[derive(Clone, Copy)]
+enum ProbeFrame { Other, Item, Table(u16, u16, u16) }
+#[derive(Clone, Copy)]
+enum ProbeInline { Para, Heading, Cell }
+#[derive(Clone, Copy)]
+enum RootLast { Other, Para, Table(usize) }
+
+struct Probe {
+    stack: Vec<ProbeFrame>,
+    inline: Option<(ProbeInline, bool, u32)>,
+    image_dests: Vec<bool>,
+    root_last: RootLast,
+    in_code: bool,
+}
+
+impl Probe {
+    fn flush(&mut self) {
+        let Some((kind, non_ws, _)) = self.inline.take() else { return };
+        self.image_dests.clear();
+        match kind {
+            ProbeInline::Cell => {
+                if let Some(ProbeFrame::Table(_, _, c)) = self.stack.last_mut()
+                    && (*c as usize) < MAX_TABLE_COLUMNS
+                {
+                    *c += 1;
+                }
+            }
+            ProbeInline::Para if non_ws && self.stack.is_empty() => self.root_last = RootLast::Para,
+            ProbeInline::Heading if non_ws && self.stack.is_empty() => self.root_last = RootLast::Other,
+            _ => {}
+        }
+    }
+    fn begin(&mut self, kind: ProbeInline) { self.flush(); self.inline = Some((kind, false, 0)); }
+    fn pop(&mut self) {
+        self.flush();
+        if let Some(frame) = self.stack.pop() && self.stack.is_empty() {
+            match frame {
+                ProbeFrame::Table(a, h, _) => self.root_last = RootLast::Table(a.max(h) as usize),
+                ProbeFrame::Other => self.root_last = RootLast::Other,
+                ProbeFrame::Item => {}
+            }
+        }
+    }
+    fn pop_item(&mut self) { if matches!(self.stack.last(), Some(ProbeFrame::Item)) { self.pop(); } }
+    fn push_frame(&mut self, frame: ProbeFrame) { self.flush(); self.stack.push(frame); }
+    fn ensure_inline(&mut self) -> &mut (ProbeInline, bool, u32) {
+        self.inline.get_or_insert((ProbeInline::Para, false, 0))
+    }
+    fn mark_non_ws(&mut self, s: &str) {
+        if !self.in_code && self.stack.is_empty() {
+            let inl = self.ensure_inline();
+            if !inl.1 && s.chars().any(|c| !c.is_whitespace()) { inl.1 = true; }
+        }
+    }
+    fn cell_full(&self) -> bool {
+        matches!(self.stack.last(), Some(ProbeFrame::Table(_, _, c)) if *c as usize >= MAX_TABLE_COLUMNS)
+    }
+}
+
+fn fallback_probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, Option<ParsedDoc>) {
+    let (doc, tail, has_ref_def) = parse_doc_tail(src, dialect);
+    let cols = match doc.0.last() { Some(Block::Table(t)) => t.align.len().max(t.head.len()), _ => 0 };
+    (tail, has_ref_def, cols, Some(doc))
+}
+
+/// Zero-AST event walk returning `(tail, has_ref_def, last_table_cols, fallback_doc)` matching
+/// [`parse_doc_tail`] without building `Block`s, `String`s, or `SpanMap`s; returns `Some(doc)`
+/// only when a fallback full parse ran (math or deep nesting) so callers reuse it without reparsing.
+pub(super) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, Option<ParsedDoc>) {
+    #[cfg(feature = "math")]
+    if crate::math::may_have_inline_math(src) { return fallback_probe_doc_tail(src, dialect); }
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(src, opts);
+    let has_ref_def = parser.reference_definitions().iter().next().is_some();
+    let mut p = Probe {
+        stack: Vec::new(), inline: None, image_dests: Vec::new(), root_last: RootLast::Other, in_code: false,
+    };
+    let (mut last_root_para_start, mut tail, mut skip_cell) = (None, Tail::None, false);
+    for (ev, range) in super::interrupt::list_interrupts(src, parser.into_offset_iter()) {
+        if skip_cell {
+            match ev {
+                Event::End(TagEnd::TableCell) => { skip_cell = false; continue; }
+                Event::End(TagEnd::TableHead | TagEnd::TableRow | TagEnd::Table) => skip_cell = false,
+                _ => continue,
+            }
+        }
+        tail = match &ev {
+            Event::Start(Tag::Paragraph | Tag::Item) => Tail::Inline(range.start, Scope::Para),
+            Event::Start(Tag::Heading { .. }) => Tail::Inline(range.start, Scope::Line),
+            Event::Start(Tag::TableCell) if !range.is_empty() && !p.cell_full() => Tail::Inline(range.start, Scope::Cell),
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Tail::Code,
+            Event::Start(Tag::Table(_)) | Event::Rule => Tail::None,
+            _ => tail,
+        };
+        match ev {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => {
+                    if p.stack.is_empty() { last_root_para_start = Some(range.start); }
+                    p.begin(ProbeInline::Para);
+                }
+                Tag::Heading { .. } => p.begin(ProbeInline::Heading),
+                Tag::CodeBlock(_) => { p.flush(); p.in_code = true; }
+                Tag::BlockQuote(_) | Tag::List(_) => p.push_frame(ProbeFrame::Other),
+                Tag::Item => { p.pop_item(); p.push_frame(ProbeFrame::Item); }
+                Tag::Table(aligns) => p.push_frame(ProbeFrame::Table(aligns.len().min(MAX_TABLE_COLUMNS) as u16, 0, 0)),
+                Tag::TableCell if p.cell_full() => { p.flush(); skip_cell = true; }
+                Tag::TableCell => p.begin(ProbeInline::Cell),
+                Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } if p.stack.is_empty() => {
+                    p.ensure_inline().2 += 1;
+                }
+                Tag::Image { dest_url, .. } if p.stack.is_empty() => {
+                    p.ensure_inline();
+                    p.image_dests.push(!dest_url.is_empty());
+                }
+                Tag::HtmlBlock if dialect.html_as_text => p.begin(ProbeInline::Para),
+                Tag::HtmlBlock if p.stack.is_empty() && !p.in_code => p.flush(),
+                _ => {}
+            },
+            Event::End(tag) => match tag {
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => p.flush(),
+                TagEnd::HtmlBlock if dialect.html_as_text => p.flush(),
+                TagEnd::CodeBlock if p.in_code => { p.in_code = false; if p.stack.is_empty() { p.root_last = RootLast::Other; } }
+                TagEnd::TableHead => {
+                    p.flush();
+                    if let Some(ProbeFrame::Table(_, h, c)) = p.stack.last_mut() { *h = *c; *c = 0; }
+                }
+                TagEnd::TableRow => {
+                    p.flush();
+                    if let Some(ProbeFrame::Table(_, _, c)) = p.stack.last_mut() { *c = 0; }
+                }
+                TagEnd::Item => { p.flush(); p.pop_item(); }
+                TagEnd::List(_) => { p.pop_item(); p.pop(); }
+                TagEnd::BlockQuote(_) | TagEnd::Table => p.pop(),
+                TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link if p.stack.is_empty() => {
+                    let d = &mut p.ensure_inline().2;
+                    *d = d.saturating_sub(1);
+                }
+                TagEnd::Image if p.stack.is_empty() => if let Some(non_empty) = p.image_dests.pop() {
+                    p.ensure_inline();
+                    if non_empty && matches!(p.inline, Some((ProbeInline::Para, _, 0))) {
+                        p.flush();
+                        p.root_last = RootLast::Other;
+                        p.inline = Some((ProbeInline::Para, false, 0));
+                    }
+                },
+                _ => {}
+            },
+            Event::Text(t) => p.mark_non_ws(&t),
+            Event::InlineHtml(t) | Event::Html(t) if dialect.html_as_text => p.mark_non_ws(&t),
+            Event::Code(_) if p.stack.is_empty() => p.ensure_inline().1 = true,
+            Event::Rule => { p.flush(); if p.stack.is_empty() { p.root_last = RootLast::Other; } }
+            _ => {}
+        }
+        if p.stack.len() >= PROBE_FAST_DEPTH_CAP {
+            return fallback_probe_doc_tail(src, dialect);
+        }
+    }
+    p.flush();
+    if p.in_code && p.stack.is_empty() { p.root_last = RootLast::Other; }
+    while !p.stack.is_empty() { p.pop(); }
+    let cols = match p.root_last {
+        RootLast::Table(c) => c,
+        RootLast::Para => last_root_para_start.map_or(0, |s| super::stream::pending_table_cols(&src[s..])),
+        RootLast::Other => 0,
+    };
+    (tail, has_ref_def, cols, None)
 }
 
 #[cfg(test)]

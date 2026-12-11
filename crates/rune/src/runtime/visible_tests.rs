@@ -325,7 +325,7 @@ fn unclipped_opaque_element_reports_visible_unchanged() {
 
 #[test]
 fn el_and_tx_sizes_remain_within_budget() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -49,13 +50,13 @@ fn cargo_metadata_members(cargo: &OsStr, ws_manifest: &Path) -> Result<Vec<PathB
         .arg(ws_manifest)
         .stdin(Stdio::null())
         .output()
-        .map_err(|err| format!("could not run cargo metadata: {err}"))?;
+        .map_err(|err| metadata_err("could not run cargo metadata", &err))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let reason = stderr
             .lines()
             .find(|line| line.starts_with("error"))
-            .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
+            .or_else(|| stderr.lines().rfind(|line| !line.trim().is_empty()))
             .unwrap_or("no output")
             .trim();
         return Err(format!("cargo metadata failed ({reason})"));
@@ -63,10 +64,17 @@ fn cargo_metadata_members(cargo: &OsStr, ws_manifest: &Path) -> Result<Vec<PathB
     parse_metadata_members(&output.stdout)
 }
 
+/// `<what>: <err>`, built off the `cargo metadata` success path.
+#[cold]
+#[inline(never)]
+fn metadata_err(what: &str, err: &dyn fmt::Display) -> String {
+    format!("{what}: {err}")
+}
+
 /// Picks the workspace members' manifest paths out of `cargo metadata` JSON.
 pub(super) fn parse_metadata_members(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
     let value: JsonValue = serde_json::from_slice(stdout)
-        .map_err(|err| format!("cargo metadata printed invalid JSON: {err}"))?;
+        .map_err(|err| metadata_err("cargo metadata printed invalid JSON", &err))?;
     let members: BTreeSet<&str> = value
         .get("workspace_members")
         .and_then(JsonValue::as_array)
@@ -114,7 +122,7 @@ pub(super) fn fallback_member_manifests(
         .map(|member| glob::normalize_rel(member))
         .collect();
 
-    let mut manifests = Vec::new();
+    let mut manifests = Vec::with_capacity(members.len());
     for pattern in &members {
         for dir in expand_member_dirs(root, pattern)? {
             let relative =
@@ -170,20 +178,13 @@ fn expand_member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CliErr
         .split(['/', '\\'])
         .filter(|part| !part.is_empty() && *part != ".")
     {
-        let mut next = Vec::new();
+        let mut next = Vec::with_capacity(dirs.len());
         for dir in dirs {
             if part == "**" {
                 next.push(dir.clone());
                 push_descendants(&dir, &mut next)?;
             } else if has_wildcard(part) {
-                for child in child_dirs(&dir)? {
-                    let matched = child
-                        .file_name()
-                        .is_some_and(|name| glob::matches(&name.to_string_lossy(), part));
-                    if matched {
-                        next.push(child);
-                    }
-                }
+                push_matching_child_dirs(&dir, part, &mut next)?;
             } else {
                 let path = dir.join(part);
                 if path.is_dir() {
@@ -206,9 +207,39 @@ fn push_descendants(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> 
     Ok(())
 }
 
+/// Builds the "failed to read" error for `dir` off the happy path.
+#[cold]
+#[inline(never)]
+fn read_dir_failed(dir: &Path, err: std::io::Error) -> CliError {
+    CliError::new(format!("failed to read {}: {err}", dir.display()))
+}
+
+fn push_matching_child_dirs(
+    dir: &Path,
+    pattern: &str,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    let read_error = |err: std::io::Error| read_dir_failed(dir, err);
+    for entry in fs::read_dir(dir).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let name = entry.file_name();
+        if SKIPPED_DIRS
+            .iter()
+            .any(|skipped| name.as_os_str() == OsStr::new(skipped))
+            || !glob::matches(&name.to_string_lossy(), pattern)
+        {
+            continue;
+        }
+        // `file_type` does not follow symlinks, so a link cycle cannot loop `**` forever.
+        if entry.file_type().map_err(read_error)?.is_dir() {
+            out.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
 fn child_dirs(dir: &Path) -> Result<Vec<PathBuf>, CliError> {
-    let read_error =
-        |err: std::io::Error| CliError::new(format!("failed to read {}: {err}", dir.display()));
+    let read_error = |err: std::io::Error| read_dir_failed(dir, err);
     let mut children = Vec::new();
     for entry in fs::read_dir(dir).map_err(read_error)? {
         let entry = entry.map_err(read_error)?;

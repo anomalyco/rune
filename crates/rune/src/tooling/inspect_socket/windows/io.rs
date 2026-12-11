@@ -175,6 +175,8 @@ pub(super) fn overlapped_io(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn win32_to_io_error(code: u32) -> io::Error {
     match code {
         ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED => io::Error::new(

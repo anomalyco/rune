@@ -60,7 +60,7 @@ pub(super) fn count_newlines(s: &[u8]) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_key: u64, disjoint_spans: bool, a: usize, z: usize, start_flow: Flow, forced: Option<Flow>, runs: Option<Runs<'_>>, scan: &mut Option<LineScan>, found: &mut Vec<Found>) {
     // The other width's keying of these bytes, this layout pass, read them already.
-    let key = [spec.content.as_ptr() as usize, spec.content.len(), a, z];
+    let key = [spec.content.as_ptr().addr(), spec.content.len(), a, z];
     let cache = scan.take_if(|s| runs.is_some() && s.key == key);
     let lines = match (&cache, runs) {
         (Some(c), _) => c.ends.len(),
@@ -247,7 +247,7 @@ pub(super) fn reuse_keys(
     let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow)?;
     let (old, new) = (keyed.content.as_bytes(), content.as_bytes());
     // The same two texts as the last comparison this commit (both are alive till it ends).
-    let texts = [old.as_ptr() as usize, old.len(), new.as_ptr() as usize, new.len()];
+    let texts = [old.as_ptr().addr(), old.len(), new.as_ptr().addr(), new.len()];
     let (raw_prefix, raw_suffix) = match *last {
         Some((t, p, s)) if t == texts => (p, s),
         _ => {
@@ -262,13 +262,13 @@ pub(super) fn reuse_keys(
     let suffix = suffix.min(old.len().min(new.len()) - prefix);
     let ps = &prev.paragraphs;
     // Before the edit: its newline too. After it: the newline before it too.
-    let h = ps.partition_point(|p| next_line_start(old, p.end) <= prefix);
-    let t = ps.partition_point(|p| p.start + suffix <= old.len());
+    let h = ps.partition_point(|p| next_line_start(old, p.end_byte()) <= prefix);
+    let t = ps.partition_point(|p| p.start_byte() + suffix <= old.len());
     let moved = |at: usize| at + new.len() - old.len();
     Some(Reuse {
-        head: ps[..h].iter().map(|p| (p.start, p.end, p.flow, p.key, Box::default(), p.run.then_some((p.height, p.widths[0], p.lines)))).collect(),
-        tail: ps[t..].iter().map(|p| (moved(p.start), moved(p.end), p.flow, p.key, Box::default(), p.run.then_some((p.height, p.widths[0], p.lines)))).collect(),
-        entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow),
+        head: ps[..h].iter().map(|p| (p.start_byte(), p.end_byte(), p.flow(), p.key, Box::default(), p.is_run().then_some((p.height, p.widths[0], p.lines)))).collect(),
+        tail: ps[t..].iter().map(|p| (moved(p.start_byte()), moved(p.end_byte()), p.flow(), p.key, Box::default(), p.is_run().then_some((p.height, p.widths[0], p.lines)))).collect(),
+        entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()),
     })
 }
 

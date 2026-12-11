@@ -8,7 +8,7 @@ mod rules;
 
 use std::time::Duration;
 
-use super::drain::{PresentDrain, TickDecision};
+use super::drain::{DrainPhase, PresentDrain, TickDecision};
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
 
@@ -21,11 +21,22 @@ pub use machine::{
     UrgentEffect, UrgentEvent, keep_alive_ticks, power_poll_due, step, step_urgent,
 };
 pub use rules::{
-    Opportunity, PacingSkip, defers_start, pacing_of, rested, tick_is_fresh,
+    Opportunity, PacingSkip, defers_start, min_tick_lead, pacing_of, rested, tick_is_fresh,
     tick_is_fresh_for_scroll,
 };
 #[doc(hidden)]
 pub use rules::{opportunity, permits};
+
+/// Saved pre-claim pacing state returned by [`DisplayLinkCore::rollback_snapshot`] /
+/// [`DisplayLinkCore::claim_with_rollback`] so an unchanged quiet display tick can release its
+/// tentative vsync slot without presenting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimRollback {
+    last_target: Option<Instant>,
+    last_tick: Option<(Instant, Instant)>,
+    urgent: UrgentAdmission,
+    drain_phase: DrainPhase,
+}
 
 /// Pure, clock-injected core of macOS display-link pacing.
 #[derive(Clone, Debug)]
@@ -224,6 +235,14 @@ impl DisplayLinkCore {
         )
     }
 
+    /// Pauses an active or coasting link immediately (`LinkEvent::CoastImmediate`) for backends
+    /// whose hardware link pauses and resumes synchronously on the main run loop (macOS 14+
+    /// `CADisplayLink`), preserving pacing history (`last_tick`, `precise_scroll_until`, `drain`,
+    /// `urgent`) without arming `KEEP_ALIVE` coasting ticks.
+    pub fn coast_immediate(&mut self) -> Effects<LinkEffect> {
+        step(&mut self.state, LinkEvent::CoastImmediate)
+    }
+
     #[doc(hidden)]
     pub fn coast_tick(&mut self) -> Effects<LinkEffect> {
         step(&mut self.state, LinkEvent::CoastTick)
@@ -286,6 +305,39 @@ impl DisplayLinkCore {
     #[doc(hidden)]
     pub fn drain(&self) -> &PresentDrain {
         &self.drain
+    }
+
+    /// Snapshots pre-claim pacing state before a tentative claim.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn rollback_snapshot(&self) -> ClaimRollback {
+        ClaimRollback {
+            last_target: self.last_target,
+            last_tick: self.last_tick,
+            urgent: self.urgent,
+            drain_phase: self.drain.phase(),
+        }
+    }
+
+    /// Snapshot of pre-claim pacing state so an unchanged quiet `DisplayTick` can roll back a
+    /// tentative claim without consuming the vsync slot or advancing `last_target`.
+    pub fn claim_with_rollback(
+        &mut self,
+        tick: Option<Instant>,
+        now: Instant,
+    ) -> (Opportunity, ClaimRollback) {
+        let rollback = self.rollback_snapshot();
+        let opp = self.claim(tick, now);
+        (opp, rollback)
+    }
+
+    /// Restores pacing state after an unchanged quiet `DisplayTick` declined to acquire or
+    /// present a drawable, so a real input arriving later in the same refresh interval can still
+    /// claim this vsync slot.
+    pub fn unclaim(&mut self, rollback: ClaimRollback) {
+        self.last_target = rollback.last_target;
+        self.last_tick = rollback.last_tick;
+        self.urgent = rollback.urgent;
+        self.drain.restore_phase(rollback.drain_phase);
     }
 
     pub fn claim(&mut self, tick: Option<Instant>, now: Instant) -> Opportunity {
@@ -393,7 +445,11 @@ impl DisplayLinkCore {
                 let _ = self.take_urgent();
                 return (Opportunity::Tick(orig_target), None);
             }
-        } else if retry_urgent && !self.is_urgent() {
+            if !retry_urgent && !self.is_urgent() {
+                return (Opportunity::Wait, stale_tick.then_some(PacingSkip::Stale));
+            }
+        }
+        if retry_urgent && !self.is_urgent() {
             self.admit_once();
         }
         self.claim_with_skip(None, stale_tick, now)

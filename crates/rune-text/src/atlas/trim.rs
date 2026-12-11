@@ -186,6 +186,7 @@ impl Atlas {
         if self.fills.capacity() > fills_cap {
             self.fills.shrink_to(fills_cap);
         }
+        self.trim_settled_outlines();
         self.sync_gauge();
         self.outlines.trim_unused();
     }
@@ -237,6 +238,7 @@ impl Atlas {
         self.pages = Vec::new();
         self.clock += 1;
         self.resets += 1;
+        self.missed_this_frame = false;
         self.shelf.reset(self.clock);
         if reset_backing {
             self.backing = AtlasBacking::Cpu;
@@ -245,6 +247,7 @@ impl Atlas {
         self.page0_gen = self.alloc_page_gen();
         self.map = GlyphMap::default();
         self.outline_fills = false;
+        self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();
         self.icons = HashMap::new();
         self.sync_gauge();

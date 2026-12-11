@@ -112,16 +112,9 @@ impl Hunk {
     /// The first line number the hunk covers on `side` (its start, or the line after it when
     /// it covers none there).
     pub const fn first(&self, side: Side) -> u32 {
-        let (start, count) = match side {
-            Side::Old => (self.old_start, self.old_count),
-            Side::New => (self.new_start, self.new_count),
-        };
-        if count == 0 {
-            start.saturating_add(1)
-        } else if start == 0 {
-            1
-        } else {
-            start
+        match self.first_u64(side) {
+            first if first <= u32::MAX as u64 => first as u32,
+            _ => u32::MAX,
         }
     }
 
@@ -153,23 +146,32 @@ impl Hunk {
 
     /// The header line as a patch writes it, `@@ -1,4 +1,5 @@ section`.
     pub fn header(&self) -> String {
-        let range = |start: u32, count: u32| {
+        // One buffer instead of three `format!` strings: `@@ -` + two ranges (each at most
+        // `u32::MAX,u32::MAX`, 21 bytes) + ` +` + ` @@` fit in 51 bytes before ` section`.
+        let mut h = String::with_capacity(51 + 1 + self.section.len());
+        self.push_header(&mut h);
+        h
+    }
+
+    /// Appends [`Self::header`] to `h`, so a whole-patch writer needs no String per hunk.
+    pub(crate) fn push_header(&self, h: &mut String) {
+        use std::fmt::Write as _;
+        let range = |h: &mut String, start: u32, count: u32| {
             if count == 1 {
-                format!("{start}")
+                write!(h, "{start}").ok();
             } else {
-                format!("{start},{count}")
+                write!(h, "{start},{count}").ok();
             }
         };
-        let mut h = format!(
-            "@@ -{} +{} @@",
-            range(self.old_start, self.old_count),
-            range(self.new_start, self.new_count)
-        );
+        h.push_str("@@ -");
+        range(h, self.old_start, self.old_count);
+        h.push_str(" +");
+        range(h, self.new_start, self.new_count);
+        h.push_str(" @@");
         if !self.section.is_empty() {
             h.push(' ');
             h.push_str(&self.section);
         }
-        h
     }
 }
 
@@ -262,26 +264,24 @@ mod serde_sources {
         sources: &Sources,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match sources {
-            Sources::PatchOnly => Option::<(&str, &str)>::None.serialize(serializer),
-            Sources::Both { old, new } => {
-                Some((old.text.as_str(), new.text.as_str())).serialize(serializer)
-            }
-        }
+        let texts = match sources {
+            Sources::PatchOnly => None,
+            Sources::Both { old, new } => Some((old.text.as_str(), new.text.as_str())),
+        };
+        texts.serialize(serializer)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Sources, D::Error> {
-        Ok(
-            match Option::<(String, String)>::deserialize(deserializer)? {
-                None => Sources::PatchOnly,
-                Some((old, new)) => Sources::Both {
-                    old: Arc::new(Source::from_string(old)),
-                    new: Arc::new(Source::from_string(new)),
-                },
+        let texts = Option::<(String, String)>::deserialize(deserializer)?;
+        Ok(match texts {
+            None => Sources::PatchOnly,
+            Some((old, new)) => Sources::Both {
+                old: Arc::new(Source::from_string(old)),
+                new: Arc::new(Source::from_string(new)),
             },
-        )
+        })
     }
 }
 
@@ -299,19 +299,15 @@ impl Source {
     }
 
     pub(super) fn from_string(text: String) -> Source {
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity(text.bytes().filter(|&b| b == b'\n').count() + 1);
         let mut start = 0;
         for (i, _) in text.match_indices('\n') {
-            let end = if text[..i].ends_with('\r') { i - 1 } else { i };
+            let end = i - usize::from(text[..i].ends_with('\r'));
             lines.push((start as u32, end as u32));
             start = i + 1;
         }
         if start < text.len() {
-            let end = if text.ends_with('\r') {
-                text.len() - 1
-            } else {
-                text.len()
-            };
+            let end = text.len() - usize::from(text.ends_with('\r'));
             lines.push((start as u32, end as u32));
         }
         Source { text, lines }
@@ -474,13 +470,8 @@ impl FileDiff {
         new: &str,
         context: u32,
     ) -> FileDiff {
-        FileDiff::between_with(
-            old_path,
-            new_path,
-            old,
-            new,
-            DiffOptions::new().context(context),
-        )
+        let options = DiffOptions::new().context(context);
+        FileDiff::between_with(old_path, new_path, old, new, options)
     }
 
     /// [`FileDiff::between`] configured with `options`.
@@ -531,20 +522,21 @@ impl FileDiff {
             .unwrap_or("")
     }
 
+    /// Every line of every hunk, in order.
+    fn hunk_lines(&self) -> impl Iterator<Item = &Line> {
+        self.hunks.iter().flat_map(|h| &h.lines)
+    }
+
     /// Lines added across all hunks.
     pub fn additions(&self) -> usize {
-        self.hunks
-            .iter()
-            .flat_map(|h| &h.lines)
+        self.hunk_lines()
             .filter(|l| l.kind == LineKind::Added)
             .count()
     }
 
     /// Lines removed across all hunks.
     pub fn deletions(&self) -> usize {
-        self.hunks
-            .iter()
-            .flat_map(|h| &h.lines)
+        self.hunk_lines()
             .filter(|l| l.kind == LineKind::Removed)
             .count()
     }
@@ -602,14 +594,16 @@ impl FileDiff {
         match self.status {
             FileStatus::Added => Some(Side::New),
             FileStatus::Deleted => Some(Side::Old),
-            FileStatus::Modified => match &self.sources {
-                Sources::Both { old, new } => match (old.text.is_empty(), new.text.is_empty()) {
+            FileStatus::Modified => {
+                match (
+                    self.text(Side::Old)?.is_empty(),
+                    self.text(Side::New)?.is_empty(),
+                ) {
                     (true, false) => Some(Side::New),
                     (false, true) => Some(Side::Old),
                     _ => None,
-                },
-                Sources::PatchOnly => None,
-            },
+                }
+            }
             FileStatus::Renamed | FileStatus::Copied => None,
         }
     }
@@ -617,9 +611,14 @@ impl FileDiff {
     /// The whole text of `side`, when the diff is [`DiffBacking::SourceBacked`]
     /// ([`FileDiff::from_texts`], [`FileDiff::between`], [`FileDiff::fold`]).
     pub fn text(&self, side: Side) -> Option<&str> {
+        self.source(side).map(|s| s.text.as_str())
+    }
+
+    /// The stored whole text of `side`, when source-backed.
+    fn source(&self, side: Side) -> Option<&Source> {
         match (&self.sources, side) {
-            (Sources::Both { old, .. }, Side::Old) => Some(old.text.as_str()),
-            (Sources::Both { new, .. }, Side::New) => Some(new.text.as_str()),
+            (Sources::Both { old, .. }, Side::Old) => Some(old.as_ref()),
+            (Sources::Both { new, .. }, Side::New) => Some(new.as_ref()),
             (Sources::PatchOnly, _) => None,
         }
     }
@@ -641,11 +640,7 @@ impl FileDiff {
     /// assert_eq!(file.side_text_line(Side::New, 1), Some("\tkeep"));
     /// ```
     pub fn side_text_line(&self, side: Side, n: u32) -> Option<&str> {
-        match (&self.sources, side) {
-            (Sources::Both { old, .. }, Side::Old) => old.line(n),
-            (Sources::Both { new, .. }, Side::New) => new.line(n),
-            (Sources::PatchOnly, _) => None,
-        }
+        self.source(side)?.line(n)
     }
 
     /// The raw (unexpanded) text of line `at` (`1`-based), read from the stored whole texts
@@ -669,39 +664,28 @@ impl FileDiff {
         if at.line == 0 {
             return None;
         }
-        if let Some(line) = self.side_text_line(at.side, at.line) {
-            return Some(line);
-        }
-        self.hunks
-            .iter()
-            .flat_map(|h| &h.lines)
-            .find(|l| l.number(at.side) == Some(at.line))
-            .map(|l| l.text.as_str())
+        self.side_text_line(at.side, at.line).or_else(|| {
+            self.hunk_lines()
+                .find(|l| l.number(at.side) == Some(at.line))
+                .map(|l| l.text.as_str())
+        })
     }
 
     /// Unchanged line `old` of the old side (falling back to `new` on the new side), when
     /// whole texts are stored.
     pub fn context_line(&self, old: u32, new: u32) -> Option<&str> {
-        match &self.sources {
-            Sources::Both { old: o, new: n } => o.line(old).or_else(|| n.line(new)),
-            Sources::PatchOnly => None,
-        }
+        let (o, n) = (self.source(Side::Old)?, self.source(Side::New)?);
+        o.line(old).or_else(|| n.line(new))
     }
 
     /// Number of lines on the old side, when whole texts are stored.
     pub fn old_len(&self) -> Option<u32> {
-        match &self.sources {
-            Sources::Both { old, .. } => Some(old.len()),
-            Sources::PatchOnly => None,
-        }
+        self.source(Side::Old).map(Source::len)
     }
 
     /// Number of lines on the new side, when whole texts are stored.
     pub fn new_len(&self) -> Option<u32> {
-        match &self.sources {
-            Sources::Both { new, .. } => Some(new.len()),
-            Sources::PatchOnly => None,
-        }
+        self.source(Side::New).map(Source::len)
     }
 
     /// Calls `f` with every code line this file can display (its hunk lines and, when
@@ -711,47 +695,24 @@ impl FileDiff {
         if self.hunks.is_empty() && !include_zero_hunk {
             return;
         }
-        for h in &self.hunks {
-            for l in &h.lines {
-                f(&l.text);
-            }
+        for l in self.hunk_lines() {
+            f(&l.text);
         }
         if let Sources::Both { old, new } = &self.sources {
-            for t in [old.as_ref(), new.as_ref()] {
-                for n in 1..=t.len() {
-                    if let Some(line) = t.line(n) {
-                        f(line);
-                    }
-                }
+            for t in [old, new] {
+                (1..=t.len()).filter_map(|n| t.line(n)).for_each(&mut f);
             }
         }
     }
 
     /// The largest 1-based line number either side shows.
     pub fn last_line(&self) -> u32 {
-        let hunks = self
-            .hunks
-            .iter()
-            .map(|h| {
-                let end = h
-                    .end_u64(Side::Old)
-                    .max(h.end_u64(Side::New))
-                    .saturating_sub(1)
-                    .min(u64::from(u32::MAX)) as u32;
-                let lines = h
-                    .lines
-                    .iter()
-                    .filter_map(|l| l.old.max(l.new))
-                    .max()
-                    .unwrap_or(0);
-                end.max(lines)
-            })
-            .max()
-            .unwrap_or(0);
-        let texts = match &self.sources {
-            Sources::Both { old, new } => old.len().max(new.len()),
-            Sources::PatchOnly => 0,
-        };
-        hunks.max(texts)
+        let ends = self.hunks.iter().map(|h| {
+            let end = h.end_u64(Side::Old).max(h.end_u64(Side::New));
+            u32::try_from(end.saturating_sub(1)).unwrap_or(u32::MAX)
+        });
+        let numbers = self.hunk_lines().filter_map(|l| l.old.max(l.new));
+        let texts = self.old_len().max(self.new_len());
+        ends.chain(numbers).chain(texts).max().unwrap_or(0)
     }
 }

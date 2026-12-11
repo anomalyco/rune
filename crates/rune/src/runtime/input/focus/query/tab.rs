@@ -1,0 +1,214 @@
+//! Tab order: the sequence Tab and Shift+Tab walk, and where Tab lands entering a scrolled view.
+
+use super::*;
+
+impl RuntimeCore {
+    pub(in crate::runtime) fn tab_order(&self) -> Vec<usize> {
+        let mut all: Vec<_> = (0..self.tree.nodes.len())
+            .filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i))
+            .collect();
+        if all
+            .iter()
+            .any(|&i| self.tree.nodes[i].native_view.is_some())
+        {
+            let mut write = 0;
+            for pos in 0..all.len() {
+                let i = all[pos];
+                if let Some(nv) = self.tree.nodes[i].native_view.as_ref() {
+                    let id = nv.id();
+                    if all[pos + 1..].iter().any(|&j| {
+                        self.tree.nodes[j]
+                            .native_view
+                            .as_ref()
+                            .is_some_and(|o| o.id() == id)
+                    }) {
+                        continue;
+                    }
+                }
+                all[write] = i;
+                write += 1;
+            }
+            all.truncate(write);
+        }
+        // When focus sits on a `tab_index(-1)` member of a roving `focus_group` that still has at
+        // least one non-negative Tab stop (for example after arrow-key roving or
+        // `Cx::tab_into_view`), substitute that focused member as the group's single Tab stop so
+        // Tab and Shift+Tab leave the group instead of jumping back to its fallback stop.
+        let focused_neg_member = self
+            .focused_index()
+            .filter(|&f| self.tree.nodes[f].focus.order < 0 && self.can_focus(f))
+            .and_then(|f| self.focus_group(f).map(|g| (g, f)));
+        let mut order: Vec<(usize, (i32, usize))> = Vec::with_capacity(all.len());
+        for &i in &all {
+            let entry = match self.focus_group(i) {
+                None => (i, tab_sort_key(&self.tree.nodes, i)),
+                Some(g) => {
+                    let chosen = all
+                        .iter()
+                        .copied()
+                        .filter(|&j| self.focus_group(j) == Some(g))
+                        .find(|&j| self.kbd.focus.is(&self.tree.nodes[j].path))
+                        .or_else(|| {
+                            all.iter().copied().find(|&j| {
+                                self.focus_group(j) == Some(g) && self.tree.nodes[j].focus.selected
+                            })
+                        })
+                        .or_else(|| {
+                            all.iter()
+                                .copied()
+                                .find(|&j| self.focus_group(j) == Some(g))
+                        });
+                    if chosen != Some(i) {
+                        continue;
+                    }
+                    if let Some((fg, fi)) = focused_neg_member
+                        && fg == g
+                    {
+                        let key = if self.tree.nodes[i].focus.order > 0 {
+                            (self.tree.nodes[i].focus.order, fi)
+                        } else {
+                            tab_sort_key(&self.tree.nodes, fi)
+                        };
+                        (fi, key)
+                    } else {
+                        (i, tab_sort_key(&self.tree.nodes, i))
+                    }
+                }
+            };
+            order.push(entry);
+        }
+        order.sort_unstable_by_key(|&(_, key)| key);
+        order.into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// Tab into a scrolled view from outside it starts where the reader is: at its first stop
+    /// not above the view (Shift+Tab: its last not below it). When a stop represents a roving
+    /// [`El::focus_group`](crate::El::focus_group), the chosen member stays if it still intersects
+    /// the view; when scrolled off-screen (above or below), the group's first focusable member in
+    /// view (Shift+Tab: its last) is picked instead, including `tab_index(-1)` group members. With
+    /// no stop in or past the view, `target` (the view's first or last) stays. From inside the
+    /// view, or from where a press in it left Tab's start, Tab goes on as before. Only the run of
+    /// the view's stops Tab reaches next (`order[next..]`, Shift+Tab `order[..=next]`) counts, so
+    /// a stop of the view placed elsewhere in the order (an explicit `tab_index`) is never jumped
+    /// back to, and a stop counts as in view only inside every scrolled view around it.
+    pub(in crate::runtime) fn tab_into_view(
+        &self,
+        order: &[usize],
+        next: usize,
+        from: Option<usize>,
+        back: bool,
+        ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,
+    ) -> usize {
+        let nodes = &self.tree.nodes;
+        let target = order[next];
+        // The outermost scrolled view around the target that focus comes into.
+        let mut view = None;
+        let mut up = nodes[target].parent();
+        while let Some(v) = up {
+            if nodes[v].scroll.is_some() && from.is_none_or(|f| !path_inside(nodes, f, v)) {
+                view = Some(v);
+            }
+            up = nodes[v].parent();
+        }
+        let Some(v) = view else { return target };
+        let rect = |i: usize| {
+            (self.paint.drawn.len() == nodes.len())
+                .then(|| self.paint.drawn[i])
+                .filter(|r| r[2] > 0.0 || r[3] > 0.0)
+                .map(|r| self.offset_xywh_for_presented(i, r))
+        };
+        // Not above (Shift+Tab: not below) each scrolled view from `j` out to `v`.
+        let in_view = |j: usize| {
+            let Some(r) = rect(j) else { return false };
+            let mut up = nodes[j].parent();
+            while let Some(s) = up {
+                if nodes[s].scroll.is_some() {
+                    let Some([_, top, _, h]) = rect(s) else {
+                        return false;
+                    };
+                    if if back {
+                        r[1] >= top + h - 1.0
+                    } else {
+                        r[1] + r[3] <= top + 1.0
+                    } {
+                        return false;
+                    }
+                }
+                if s == v {
+                    break;
+                }
+                up = nodes[s].parent();
+            }
+            true
+        };
+        // Intersects (neither above nor below) each scrolled view from `j` out to `v`.
+        let overlaps_view = |j: usize| {
+            let Some(r) = rect(j) else { return false };
+            let mut up = nodes[j].parent();
+            while let Some(s) = up {
+                if nodes[s].scroll.is_some() {
+                    let Some([_, top, _, h]) = rect(s) else {
+                        return false;
+                    };
+                    if r[1] + r[3] <= top + 1.0 || r[1] >= top + h - 1.0 {
+                        return false;
+                    }
+                }
+                if s == v {
+                    break;
+                }
+                up = nodes[s].parent();
+            }
+            true
+        };
+        let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
+        let layer_scope = ctx.layer_scope_path.as_deref().and_then(|p| self.live(p));
+        let group_member_in_view = |g: usize| {
+            let end = (g + 1..nodes.len())
+                .find(|&m| nodes[m].parent() < Some(g))
+                .unwrap_or(nodes.len());
+            let ok = |&m: &usize| {
+                self.locally_focusable(&nodes[m])
+                    && path_inside(nodes, m, v)
+                    && overlaps_view(m)
+                    && self.focus_group(m) == Some(g)
+                    && self.can_focus(m)
+                    && trap_modal.is_none_or(|modal| self.modal_own_member(modal, m))
+                    && layer_scope.is_none_or(|layer| path_inside(nodes, m, layer))
+                    && self.tab_mode_admits(m, ctx.option_tab)
+            };
+            if back {
+                (g + 1..end).rfind(ok)
+            } else {
+                (g + 1..end).find(ok)
+            }
+        };
+        let resolve = |j: usize| {
+            if let Some(g) = self.focus_group(j) {
+                if overlaps_view(j) {
+                    return Some(j);
+                }
+                if let Some(member) = group_member_in_view(g) {
+                    return Some(member);
+                }
+            }
+            in_view(j).then_some(j)
+        };
+        let inside = |j: &usize| path_inside(nodes, *j, v);
+        let pick = if back {
+            order[..=next]
+                .iter()
+                .rev()
+                .copied()
+                .take_while(inside)
+                .find_map(resolve)
+        } else {
+            order[next..]
+                .iter()
+                .copied()
+                .take_while(inside)
+                .find_map(resolve)
+        };
+        pick.unwrap_or(target)
+    }
+}

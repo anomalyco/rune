@@ -35,7 +35,7 @@ fn scroll_resize_proportion_builder_toggles_without_growing_el_or_tx() {
     enabled.set_scroll_resize_proportion(false);
     assert!(!enabled.cold.scroll_edges.resize_proportion);
 
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 
@@ -50,7 +50,7 @@ fn scroll_x_wheel_builder_toggles_without_growing_el_or_tx() {
     enabled.set_scroll_x_wheel(false);
     assert!(!enabled.cold.scroll_edges.x_wheel);
 
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 
@@ -82,6 +82,6 @@ fn stick_bottom_stop_at_normalizes_and_clears_without_growing_el_or_tx() {
     let untouched = crate::el().stick_bottom_stop_at("", 4.0);
     assert!(untouched.cold.stick_bottom_stop.is_none());
 
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

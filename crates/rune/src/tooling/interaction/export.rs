@@ -87,34 +87,57 @@ pub(crate) fn body(resource: &Value, spans: Vec<Value>) -> String {
     }]}).to_string()
 }
 
+fn commit_why_string(bits: u16) -> Option<String> {
+    let mask = bits & ((1u16 << crate::runtime::CommitWhy::NAMES.len()) - 1);
+    if mask == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(64);
+    for (i, name) in crate::runtime::CommitWhy::NAMES.iter().enumerate() {
+        if mask & (1u16 << i) != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(name);
+        }
+    }
+    Some(out)
+}
+
 /// A slow interaction as a trace: `ui.interaction` from input to present, with its stretches
 /// (`queue_wait`, `update`, `encode`, `present_wait`) as children and the update's phases on
 /// the `update` span.
 pub(crate) fn slow_spans(s: &Slow) -> Vec<Value> {
     let trace = (u128::from(id()) << 64) | u128::from(id());
     let root = id();
-    let mut attrs = vec![
+    let cap = 12
+        + s.rebuilt.len().min(3)
+        + usize::from(s.cpu_ms.is_some())
+        + if s.stacks.is_some() { 6 } else { 0 };
+    let mut attrs = Vec::with_capacity(cap);
+    attrs.extend([
         kv("rune.route", s.route.as_ref().into()),
         kv("rune.control", s.control.as_ref().into()),
         kv("rune.action", s.action.into()),
-        kv("rune.signature", format!("{} {} {}", s.route, s.control, s.action).into()),
+        kv("rune.signature", [&*s.route, " ", &*s.control, " ", s.action].concat().into()),
         kv("rune.input_to_present_ms", ms(s.arrived, s.present).into()),
         kv("rune.work_ms", ms(s.frame_start, s.submitted).into()),
         kv("rune.nodes", (s.nodes as u64).into()),
         kv("rune.reused_nodes", (s.reused as u64).into()),
         kv("rune.commits", u64::from(s.commits).into()),
         kv("rune.shaped", u64::from(s.shaped).into()),
-    ];
-    let why = crate::runtime::CommitWhy::names(s.why);
-    if !why.is_empty() { attrs.push(kv("rune.commit_why", why.join(",").into())); }
+    ]);
+    if let Some(why) = commit_why_string(s.why) { attrs.push(kv("rune.commit_why", why.into())); }
     for (i, (key, n)) in s.rebuilt.iter().enumerate().take(3) {
         attrs.push(kv(["rune.rebuilt.0", "rune.rebuilt.1", "rune.rebuilt.2"][i], format!("{key} ({n})").into()));
     }
     attrs.push(kv("rune.cause", s.cause.name().into()));
     if let Some(cpu) = s.cpu_ms { attrs.push(kv("rune.cpu_ms", round(cpu).into())); }
     if let Some(stacks) = &s.stacks { stack_attrs(stacks, &mut attrs); }
-    let mut out = vec![span(trace, root, None, "ui.interaction", s.arrived, s.present, attrs)];
-    let mut update = vec![kv("rune.handler_ms", round(s.handler_ms).into())];
+    let mut out = Vec::with_capacity(5);
+    out.push(span(trace, root, None, "ui.interaction", s.arrived, s.present, attrs));
+    let mut update = Vec::with_capacity(1 + PHASE_NAMES.len());
+    update.push(kv("rune.handler_ms", round(s.handler_ms).into()));
     for (name, ms) in PHASE_NAMES.iter().zip(s.phases) {
         if ms > 0.0 { update.push(kv(name, round(ms).into())); }
     }
@@ -132,13 +155,13 @@ pub(crate) fn slow_spans(s: &Slow) -> Vec<Value> {
 /// A slow frame no input caused: its work, why it committed, and where its time went.
 pub(crate) fn frame_span(f: &SlowFrame) -> Value {
     let trace = (u128::from(id()) << 64) | u128::from(id());
-    let mut attrs = vec![
+    let mut attrs = Vec::with_capacity(10);
+    attrs.extend([
         kv("rune.work_ms", ms(f.start, f.built).into()),
         kv("rune.nodes", (f.nodes as u64).into()),
         kv("rune.cause", f.cause.name().into()),
-    ];
-    let why = crate::runtime::CommitWhy::names(f.why);
-    if !why.is_empty() { attrs.push(kv("rune.commit_why", why.join(",").into())); }
+    ]);
+    if let Some(why) = commit_why_string(f.why) { attrs.push(kv("rune.commit_why", why.into())); }
     stack_attrs(&f.stacks, &mut attrs);
     span(trace, id(), None, "ui.frame", f.start, f.built, attrs)
 }
@@ -217,12 +240,22 @@ fn unix_nanos(t: Instant) -> u128 {
 
 /// One HTTP/1.1 POST on loopback.
 fn post(to: SocketAddr, body: &str) {
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufWriter, Read as _, Write as _};
     let Ok(mut s) = std::net::TcpStream::connect_timeout(&to, Duration::from_millis(250)) else { return };
     s.set_write_timeout(Some(Duration::from_secs(2))).ok();
     s.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    let head = format!("POST /v1/traces HTTP/1.1\r\nHost: {to}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    if s.write_all(head.as_bytes()).and_then(|()| s.write_all(body.as_bytes())).is_ok() {
+    let sent = {
+        let mut w = BufWriter::new(&mut s);
+        write!(
+            w,
+            "POST /v1/traces HTTP/1.1\r\nHost: {to}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .and_then(|()| w.write_all(body.as_bytes()))
+        .and_then(|()| w.flush())
+        .is_ok()
+    };
+    if sent {
         let _bytes = s.read(&mut [0; 256]).unwrap_or(0);
     }
 }

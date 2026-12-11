@@ -6,13 +6,17 @@
 //! Everything here works in the layout's own axes (ranks run down `y`); callers map points to
 //! the screen with [`Ctx::screen`].
 
+mod curve;
+mod lanes;
+
 use std::collections::HashMap;
 
 use super::draw::{NodeShape, boundary, outline};
 use super::fan::{FanEnd, departure, spread};
 use super::grid::{Grid, overlaps};
 use super::layered::Placed;
-use crate::canvas::{bezier, contains_polygon as inside, dist, lerp};
+use curve::{along, anchor_slopes, curve_with_slopes, samples_ok, seg_dist};
+use crate::canvas::contains_polygon as inside;
 
 /// Clearance between an edge and nodes it passes.
 const NODE_GAP: f32 = 5.0;
@@ -490,11 +494,12 @@ impl<'a> Ctx<'a> {
         pts[n - 1] = end;
 
         // Greedy: from each kept point, jump to the farthest point the curve reaches cleanly.
-        let mut kept = vec![0];
+        let mut kept = Vec::with_capacity(n);
+        kept.push(0);
         let mut k = 0;
         while k < n - 1 {
             let stop = (k + 1..n).find(|&j| j == n - 1 || keep(j)).unwrap_or(n - 1);
-            let next = (k + 1..=stop).rev().find(|&j| j == k + 1 || self.clear(i, pts[k], pts[j], ends)).unwrap_or(k + 1);
+            let next = (k + 1..=stop).rfind(|&j| j == k + 1 || self.clear(i, pts[k], pts[j], ends)).unwrap_or(k + 1);
             kept.push(next);
             k = next;
         }
@@ -503,8 +508,12 @@ impl<'a> Ctx<'a> {
         let near = |v: usize, toward: [f32; 2], s: f32, slotted: Option<f32>| {
             let (c, r) = (self.centers[v][0], self.port_reach(v));
             let (span, aim) = if r > 0.0 { (r, toward[0]) } else { (self.shape_reach(v), c) };
-            let mut xs: Vec<f32> = (0..=8).map(|k| c - span + 2.0 * span * k as f32 / 8.0).chain([aim.clamp(c - span, c + span)]).collect();
-            xs.sort_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()));
+            let mut xs = [0.0f32; 10];
+            for (k, slot) in xs[..9].iter_mut().enumerate() {
+                *slot = c - span + 2.0 * span * k as f32 / 8.0;
+            }
+            xs[9] = aim.clamp(c - span, c + span);
+            xs.sort_unstable_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()).then_with(|| a.total_cmp(b)));
             slotted.into_iter().chain(xs).map(|x| self.port_within(v, x, s)).find(|&p| self.clear(i, p, toward, ends))
         };
         if let Some(a) = near(from, out[1], s0, slot[0]) {
@@ -515,158 +524,6 @@ impl<'a> Ctx<'a> {
         }
         out
     }
-
-    /// Routes `a` → `b` along one rank-parallel lane `x`: either a straight extension from one
-    /// port plus a single S-curve into the other, or balanced entry/exit S-curves into a level
-    /// bypass channel at `path`'s detour depth.
-    fn single_lane(&self, i: usize, path: &[[f32; 2]], a: [f32; 2], b: [f32; 2], s: f32) -> Option<Vec<[f32; 2]>> {
-        let span = (b[1] - a[1]) * s;
-        if span < 24.0 || path.len() < 3 {
-            return None;
-        }
-        let ends = self.ends[i];
-        // Head insets in `route` pull the curve's start/end inward by up to ~8 pt; checking both
-        // the port and its inset keeps the final curve clear of corners too.
-        let ok_ramp = |p: [f32; 2], dir: f32, q: [f32; 2]| self.clear(i, p, q, ends) && self.clear(i, [p[0], p[1] + dir * 6.0], q, ends);
-        let ramp = |p: [f32; 2], x: f32, dir: f32, cap: f32| -> Option<f32> {
-            let dx = (x - p[0]).abs();
-            let (lo, hi) = ((0.75 * dx).max(20.0).min(cap), (2.8 * dx).max(52.0).min(cap));
-            (hi >= lo - 1e-3).then_some(())?;
-            let step = (0..12).rev().find(|&k| ok_ramp(p, dir, [x, p[1] + dir * (lo + (hi - lo) * k as f32 / 11.0)]))?;
-            let d = lo + (hi - lo) * step as f32 / 11.0;
-            let eased = (d * 0.92).max(lo);
-            Some(if step < 11 && ok_ramp(p, dir, [x, p[1] + dir * eased]) { eased } else { d })
-        };
-
-        if (b[0] - a[0]).abs() >= 0.5 {
-            let g0 = ramp(b, a[0], -s, span - 4.0).and_then(|d| {
-                let p = [a[0], b[1] - s * d];
-                self.clear(i, a, p, ends).then(|| (d, vec![a, p, b]))
-            });
-            let g1 = ramp(a, b[0], s, span - 4.0).and_then(|d| {
-                let p = [b[0], a[1] + s * d];
-                self.clear(i, p, b, ends).then(|| (d, vec![a, p, b]))
-            });
-            if let Some((_, best)) = [g0, g1].into_iter().flatten().max_by(|p, q| p.0.total_cmp(&q.0)) {
-                return Some(best);
-            }
-        }
-
-        let mut lanes: Vec<f32> = path[1..path.len() - 1].iter().map(|p| p[0]).collect();
-        lanes.sort_by(|x, y| ((x - a[0]).abs() + (x - b[0]).abs()).total_cmp(&((y - a[0]).abs() + (y - b[0]).abs())));
-        lanes.dedup_by(|x, y| (*x - *y).abs() < 1.0);
-        for x in lanes {
-            if (x - a[0]).abs() < 0.5 || (x - b[0]).abs() < 0.5 {
-                continue;
-            }
-            let mut u_range = (f32::MAX, f32::MIN);
-            for p in &path[1..path.len() - 1] {
-                if (p[0] - x).abs() < 2.0 {
-                    let u = ((p[1] - a[1]) * s).clamp(0.0, span);
-                    u_range = (u_range.0.min(u), u_range.1.max(u));
-                }
-            }
-            let mid_u = if u_range.0 <= u_range.1 { (u_range.0 + u_range.1) * 0.5 } else { span * 0.5 };
-            let (Some(mut d1), Some(mut d2)) = (
-                ramp(a, x, s, mid_u.max(24.0).min(span * 0.8)),
-                ramp(b, x, -s, (span - mid_u).max(24.0).min(span * 0.8)),
-            ) else {
-                continue;
-            };
-            if d1 + d2 > span {
-                let k = span / (d1 + d2);
-                (d1, d2) = (d1 * k, d2 * k);
-            }
-            let (p1, p2) = ([x, a[1] + s * d1], [x, b[1] - s * d2]);
-            if ok_ramp(a, s, p1) && ok_ramp(b, -s, p2) && self.clear(i, p1, p2, ends) {
-                return Some(if (p2[1] - p1[1]).abs() < 1.0 { vec![a, p1, b] } else { vec![a, p1, p2, b] });
-            }
-        }
-        None
-    }
-
-    /// One curve straight from node to node, as straight as the nodes allow: the ports'
-    /// offsets come from the layout's bend points and the nodes' own reach, and the pair with
-    /// the least sideways travel that stays clear wins.
-    fn direct(&self, i: usize, path: &[[f32; 2]], s0: f32, s1: f32) -> Option<[[f32; 2]; 2]> {
-        const TRIES: usize = 16;
-        let (from, to) = self.ends[i];
-        let (c0, c1) = (self.centers[from][0], self.centers[to][0]);
-        let (r0, r1) = (self.port_reach(from), self.port_reach(to));
-        let mut xs: Vec<f32> = path[1..path.len() - 1].iter().map(|p| p[0]).collect();
-        xs.extend([c0, c1, c0 - r0, c0 + r0, c1 - r1, c1 + r1]);
-        let mut xa: Vec<f32> = Vec::with_capacity(xs.len().min(16));
-        let mut xb: Vec<f32> = Vec::with_capacity(xs.len().min(16));
-        for &x in &xs {
-            let a = x.clamp(c0 - r0, c0 + r0);
-            if !xa.iter().any(|&v| v.to_bits() == a.to_bits()) {
-                xa.push(a);
-            }
-            let b = x.clamp(c1 - r1, c1 + r1);
-            if !xb.iter().any(|&v| v.to_bits() == b.to_bits()) {
-                xb.push(b);
-            }
-        }
-        let pairs: Vec<(f32, f32)> = xa.iter().flat_map(|&a| xb.iter().map(move |&b| (a, b))).collect();
-        let cost = |&(a, b): &(f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
-        let best = |mut pairs: Vec<(f32, f32)>| {
-            pairs.sort_by(|p, q| cost(p).total_cmp(&cost(q)));
-            pairs.dedup_by(|p, q| (p.0 - q.0).abs() < 0.5 && (p.1 - q.1).abs() < 0.5);
-            pairs.into_iter().take(TRIES).find_map(|(x0, x1)| {
-                let (a, b) = (self.port_within(from, x0, s0), self.port_within(to, x1, -s1));
-                self.clear(i, a, b, (from, to)).then_some([a, b])
-            })
-        };
-        // Keep fanned ends on their assigned slots; if a direct S-curve can't clear there, return
-        // `None` so `anchors` falls through to lane/bend routing instead of snapping onto center.
-        let slot = self.slot(i);
-        if slot != [None, None] {
-            return best(pairs.into_iter().map(|(a, b)| (slot[0].unwrap_or(a), slot[1].unwrap_or(b))).collect());
-        }
-        best(pairs)
-    }
-
-    /// Whether edge `i`'s label, centred at `p`, keeps clear of every node and other label.
-    fn label_fits(&self, i: usize, p: [f32; 2], size: [f32; 2]) -> bool {
-        let (hw, hh) = (size[0] / 2.0 + LABEL_GAP, size[1] / 2.0 + LABEL_GAP);
-        let corners = [[p[0] - hw, p[1] - hh], [p[0] + hw, p[1] - hh], [p[0] + hw, p[1] + hh], [p[0] - hw, p[1] + hh], p];
-        let rect = [p[0] - hw, p[1] - hh, p[0] + hw, p[1] + hh];
-        let mut nodes_ok = true;
-        self.node_grid.query(rect, |v| {
-            if !nodes_ok {
-                return;
-            }
-            let (c, s) = (self.centers[v], self.size(v));
-            let apart = (p[0] - c[0]).abs() > hw + s[0] / 2.0 || (p[1] - c[1]).abs() > hh + s[1] / 2.0;
-            if !apart
-                && !(corners.iter().all(|&q| !inside(&self.outlines[v], q))
-                    && self.outlines[v].iter().all(|q| (q[0] - p[0]).abs() > hw || (q[1] - p[1]).abs() > hh))
-            {
-                nodes_ok = false;
-            }
-        });
-        if !nodes_ok {
-            return false;
-        }
-        let mut borders_ok = true;
-        self.cluster_grid.query(rect, |idx| {
-            let (c, _) = self.cluster_rects[idx];
-            if borders_ok && straddles(rect, self.placed.clusters[c]) {
-                borders_ok = false;
-            }
-        });
-        if !borders_ok {
-            return false;
-        }
-        let mut labels_ok = true;
-        self.label_grid.query(rect, |idx| {
-            let (j, r) = self.label_rects[idx];
-            if labels_ok && j != i && !(p[0] + hw < r[0] || p[0] - hw > r[2] || p[1] + hh < r[1] || p[1] - hh > r[3]) {
-                labels_ok = false;
-            }
-        });
-        labels_ok
-    }
 }
 
 fn compute_twins(ends: &[(usize, usize)]) -> Vec<bool> {
@@ -675,100 +532,6 @@ fn compute_twins(ends: &[(usize, usize)]) -> Vec<bool> {
         *counts.entry((a.min(b), a.max(b))).or_insert(0) += 1;
     }
     ends.iter().map(|&(a, b)| counts[&(a.min(b), a.max(b))] > 1).collect()
-}
-
-/// Controls and sample count for the cubic from `a` to `b` with endpoint slopes `m0`, `m1`;
-/// `None` when aligned straight along the rank axis.
-fn controls(a: [f32; 2], b: [f32; 2], m0: f32, m1: f32) -> Option<([f32; 2], [f32; 2], usize)> {
-    let dy = b[1] - a[1];
-    let (c1, c2) = if m0 == 0.0 && m1 == 0.0 {
-        if (b[0] - a[0]).abs() < 0.25 {
-            return None;
-        }
-        ([a[0], a[1] + dy * 0.5], [b[0], b[1] - dy * 0.5])
-    } else {
-        ([a[0] + m0 * dy / 3.0, a[1] + dy / 3.0], [b[0] - m1 * dy / 3.0, b[1] - dy / 3.0])
-    };
-    let len = dist(a, c1) + dist(c1, c2) + dist(c2, b);
-    Some((c1, c2, (len / 3.0).ceil().clamp(8.0, 96.0) as usize))
-}
-
-/// Tests every 3-point sample along a cubic/Hermite segment from `a` to `b` (ending at `b`).
-fn samples_ok(a: [f32; 2], b: [f32; 2], m0: f32, m1: f32, mut ok: impl FnMut([f32; 2]) -> bool) -> bool {
-    let seg_ok = |w0: [f32; 2], w1: [f32; 2], ok: &mut dyn FnMut([f32; 2]) -> bool| -> bool {
-        let steps = (dist(w0, w1) / 3.0).ceil().max(1.0) as usize;
-        (0..steps).all(|k| ok(lerp(w0, w1, k as f32 / steps as f32)))
-    };
-    let Some((c1, c2, steps)) = controls(a, b, m0, m1) else {
-        return seg_ok(a, b, &mut ok) && ok(b);
-    };
-    let mut prev = a;
-    for s in 1..=steps {
-        let cur = bezier(a, c1, c2, b, s as f32 / steps as f32);
-        if !seg_ok(prev, cur, &mut ok) {
-            return false;
-        }
-        prev = cur;
-    }
-    ok(b)
-}
-
-/// Monotone cubic Hermite (Fritsch–Carlson) slopes `dx/dy` at each anchor: zero at both ends
-/// (leaving and arriving square along the rank axis) and at extrema/flats, and weighted harmonic
-/// mean at monotonic pass-through bends so multi-segment curves sweep cleanly without shelves.
-fn anchor_slopes(anchors: &[[f32; 2]]) -> Vec<f32> {
-    let n = anchors.len();
-    let mut slopes = vec![0.0; n];
-    let seg = |w: &[[f32; 2]]| {
-        let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
-        (dy, if dx.abs() < 0.25 || dy.abs() < 1e-4 { 0.0 } else { dx / dy })
-    };
-    for k in 1..n.saturating_sub(1) {
-        let ((dy0, d0), (dy1, d1)) = (seg(&anchors[k - 1..=k]), seg(&anchors[k..=k + 1]));
-        if dy0 * dy1 > 0.0 && d0 * d1 > 0.0 {
-            let (h0, h1) = (dy0.abs(), dy1.abs());
-            let (w1, w2) = (2.0 * h1 + h0, h1 + 2.0 * h0);
-            slopes[k] = (w1 + w2) / (w1 / d0 + w2 / d1);
-        }
-    }
-    slopes
-}
-
-fn curve_with_slopes(anchors: &[[f32; 2]], slopes: &[f32]) -> Vec<[f32; 2]> {
-    let mut out = vec![anchors[0]];
-    for k in 0..anchors.len().saturating_sub(1) {
-        let (a, b) = (anchors[k], anchors[k + 1]);
-        match controls(a, b, slopes[k], slopes[k + 1]) {
-            None => out.push(b),
-            Some((c1, c2, steps)) => out.extend((1..=steps).map(|s| bezier(a, c1, c2, b, s as f32 / steps as f32))),
-        }
-    }
-    out
-}
-
-/// Where `pts` crosses the rank coordinate `y`.
-fn along(pts: &[[f32; 2]], y: f32) -> Option<f32> {
-    pts.windows(2).find_map(|w| {
-        let (a, b) = (w[0], w[1]);
-        if (a[1] - y) * (b[1] - y) > 0.0 || (a[1] - b[1]).abs() < 1e-5 {
-            return None;
-        }
-        Some(a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]))
-    })
-}
-
-/// Whether rect `r` lies partly inside and partly outside rect `c` (both `[x0, y0, x1, y1]`).
-fn straddles(r: [f32; 4], c: [f32; 4]) -> bool {
-    let overlaps = r[0] < c[2] && r[2] > c[0] && r[1] < c[3] && r[3] > c[1];
-    let within = r[0] >= c[0] && r[2] <= c[2] && r[1] >= c[1] && r[3] <= c[3];
-    overlaps && !within
-}
-
-fn seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l = dx * dx + dy * dy;
-    let t = if l < 1e-6 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l).clamp(0.0, 1.0) };
-    dist(p, [a[0] + dx * t, a[1] + dy * t])
 }
 
 #[cfg(test)]

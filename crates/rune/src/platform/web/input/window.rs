@@ -1,0 +1,171 @@
+//! Winit window events on the web: the pointer, wheel, keys and touches the canvas hears,
+//! committed inside the DOM handler when the input needs a user activation.
+
+use std::sync::Arc;
+
+use winit::event::{ElementState, TouchPhase, WindowEvent};
+use winit::window::Window;
+
+use super::{performance_now, sync_key, sync_secondary, sync_wheel};
+use crate::platform::web::{Running, pointer_telemetry};
+use crate::platform::web_math;
+
+impl Running {
+    pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
+        if let Some(redraw) = self.in_canvas_window_input(event, window) { return self.frame_touch.mark_full_if(redraw); }
+        let scale = window.scale_factor() as f32;
+        let mut activate = crate::input::host_events::WebActivate::Never;
+        let (mut immediate, mut is_key_down) = (false, false);
+        match event {
+            WindowEvent::ModifiersChanged(mods) => {
+                return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
+            }
+            WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
+                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x, position.y);
+                if !self.app.rt().pointer_locked() {
+                    let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
+                    self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
+                }
+                return self.frame_touch.mark_full_if(changed);
+            }
+            WindowEvent::CursorLeft { .. } if !self.app.rt().touching() => {
+                self.app.rt_mut().pointer_leave();
+                if !self.app.rt().pointer_locked() {
+                    self.cursor.apply(window, crate::el::Cursor::Default, false);
+                }
+            }
+            WindowEvent::MouseInput { button, state, .. } if !self.app.rt().touching() => {
+                immediate = true;
+                let mapped_button = crate::window::pointer_button(*button);
+                // Off the pointer map's plane, or with no pointer, only a release is handled.
+                let off_plane = self.app.has_pointer_map() && self.app.rt().pointer_left();
+                let Some((x, y)) = self.app.rt().pointer().filter(|_| !off_plane) else {
+                    return self.frame_touch.mark_full_if(*state == ElementState::Released && self.app.release_off_plane(mapped_button));
+                };
+                let mods = crate::window::map_mods(self.input.mods);
+                let action = pointer_telemetry::mouse_button(
+                    &mut *self.app,
+                    &self.input.handle,
+                    crate::input::host_events::MouseButtonInput {
+                        x,
+                        y,
+                        button: mapped_button,
+                        pressed: *state == ElementState::Pressed,
+                        mods,
+                        ctrl_click_is_secondary: self.input.is_mac,
+                        // Queued after `web_focus_field` below so the text-field fast path still
+                        // sees `Action::Focus` as its sole activation-sensitive action.
+                        queue_mods_on_primary_down: false,
+                    },
+                    &mut self.input.control_click,
+                );
+                activate = crate::input::host_events::web_mouse_activate(action);
+                match action {
+                    crate::input::host_events::ButtonAction::PrimaryDown => {
+                        if self.input.is_mac && mods.ctrl { sync_secondary(&self.input.handle, "primary"); }
+                        // A press into a text field: the field takes focus now (a key may follow
+                        // before the next frame, and a phone's keyboard opens only inside the
+                        // press); the frame waits for the display's.
+                        if self.app.web_focus_field() && self.sync_live_edit() {
+                            self.app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(mods));
+                            super::activate(&self.input.handle);
+                            self.frame_touch.mark_full();
+                            return true;
+                        }
+                        self.app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(mods));
+                    }
+                    crate::input::host_events::ButtonAction::PrimaryUp => {
+                        // Only a release with a handler runs its frame inside the event. A field's
+                        // own selection step (a move while held) runs as a press into it does.
+                        immediate = self.app.rt().web_release_needs_frame() && !(self.app.web_focus_field() && self.sync_live_edit());
+                    }
+                    crate::input::host_events::ButtonAction::SecondaryDown => {
+                        // The browser's own menu opens where Rune's doesn't (bridge.js).
+                        sync_secondary(&self.input.handle, self.app.rt().secondary_claim());
+                    }
+                    crate::input::host_events::ButtonAction::SecondaryUp
+                    | crate::input::host_events::ButtonAction::OtherDown(_)
+                    | crate::input::host_events::ButtonAction::OtherUp(_) => {}
+                }
+            }
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
+                // desktop mouse wheels so WheelLock uses its idle timeout.
+                let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
+                let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
+                let input = crate::input::host_events::web_mouse_wheel_input_with_cancel(
+                    *delta, phase, cancelled, scale,
+                    crate::window::map_mods(self.input.mods),
+                    self.input.is_mac,
+                    points,
+                );
+                let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
+                if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
+                if !redraw { return false; }
+            }
+            // A page's Tab is the browser's, through the mirror's links and buttons.
+            WindowEvent::KeyboardInput { event, .. }
+                if self.input.document && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab) => return false,
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                self.observability.report_key(
+                    event.state == ElementState::Pressed,
+                    event.repeat,
+                    self.app.rt().has_focus(),
+                    crate::input::time::current(),
+                );
+                // Browsers expose no synchronous layout key_without_modifiers, so `key_base`
+                // derives `Tx::key_base` from `KeyboardEvent.key` when unmodified (or for shifted
+                // letters) while physical US positions arrive in `physical_key`.
+                is_key_down = event.state == ElementState::Pressed;
+                if is_key_down { self.app.rt_mut().take_key_consumed(); }
+                if !self.app.keyboard(event, self.input.mods) {
+                    if is_key_down { sync_key(&self.input.handle, false); }
+                    return false;
+                }
+                immediate = true;
+                // Any key that puts Rune's focus in a field (Tab, or a shortcut such as the
+                // prompt's) hands the page's own field the browser's focus, so a screen reader is
+                // in a real text field with its text, not on the canvas's stand-in for it.
+                activate = if is_key_down { crate::input::host_events::WebActivate::Always } else { crate::input::host_events::WebActivate::Never };
+            }
+            // On a canvas as tall as its content the browser takes vertical pans and cancels the
+            // touch; taps and horizontal drags stay Rune's.
+            WindowEvent::Touch(touch) => {
+                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, self.app.rt().zoom());
+                let event_time = web_math::web_touch_event_time(self.app.rt().now_clock(), ts_ms, performance_now());
+                let ended_in_menu = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_in_menu();
+                self.app.touch_at_with(touch, event_time, telemetry);
+                self.sync_touch_hold();
+                // A tap is a user activation: links, the clipboard and focus act before the handler
+                // returns. Lifting the finger after a long press opened a menu leaves DOM focus in
+                // the menu; in a page only a tap that left something focused needs activation.
+                if matches!(touch.phase, TouchPhase::Ended) {
+                    activate = crate::input::host_events::web_touch_end_activate(
+                        self.app.rt(),
+                        self.input.document,
+                        ended_in_menu,
+                    );
+                    immediate = true;
+                }
+            }
+            _ => return false,
+        }
+        // Moves and wheels are coalesced by rAF. Only activation-sensitive input must
+        // commit before the DOM handler returns (clipboard, links and keyboard focus).
+        if immediate {
+            self.app.frame(0.0);
+            if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
+            self.commit_requests(window);
+            let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
+            self.sync_input(focus);
+            let rt = self.app.rt();
+            if !rt.pointer_locked() {
+                self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
+            }
+        } else if matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::Touch(_)) {
+            self.sync_click_through_state();
+        }
+        if matches!(event, WindowEvent::MouseWheel { .. }) { self.frame_touch.mark_wheel(); } else { self.frame_touch.mark_full(); }
+        true
+    }
+}

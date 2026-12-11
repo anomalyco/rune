@@ -220,11 +220,14 @@ pub(crate) const fn needs_gpu_frame_action(
 }
 
 /// Formats a caught panic payload from the background GPU preparation worker.
+#[cold]
+#[inline(never)]
 pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    // Exact-size `concat` instead of `format!`'s growing buffer.
     if let Some(msg) = payload.downcast_ref::<&str>() {
-        format!("the GPU thread panicked: {msg}")
+        ["the GPU thread panicked: ", *msg].concat()
     } else if let Some(msg) = payload.downcast_ref::<String>() {
-        format!("the GPU thread panicked: {msg}")
+        ["the GPU thread panicked: ", msg.as_str()].concat()
     } else {
         "the GPU thread panicked".to_owned()
     }

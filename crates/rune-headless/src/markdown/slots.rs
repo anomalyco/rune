@@ -86,12 +86,17 @@ pub fn aria_markdown_heading(el: El, level: u8) -> El {
 /// Decorates `el` as a WAI-ARIA `checkbox` representing a GFM task (`Open` = unchecked, `Active` =
 /// mixed/indeterminate, `Done` = checked). Read-only tasks are marked `aria-disabled` and
 /// non-focusable; interactive tasks are focusable.
+#[inline]
 pub fn aria_markdown_task(
     el: El,
     state: MarkdownTaskState,
     label: impl Into<String>,
     interactive: bool,
 ) -> El {
+    aria_markdown_task_owned(el, state, label.into(), interactive)
+}
+
+fn aria_markdown_task_owned(el: El, state: MarkdownTaskState, label: String, interactive: bool) -> El {
     let mut e = el.role("checkbox").label(label).focusable(interactive);
     e = match state {
         MarkdownTaskState::Open => e.checked(false),
@@ -307,7 +312,6 @@ impl MarkdownSlots {
 
     fn render_block(&self, block: &MarkdownBlock, index: usize) -> El {
         let hl = self.highlights_for(block.source());
-        let block_key = format!("{}-b-{index}", self.key);
         let mut node = match block {
             MarkdownBlock::Heading { level, inlines, id, .. } => {
                 let inner = match &self.heading_slot {
@@ -339,7 +343,7 @@ impl MarkdownSlots {
                 let ctx = DiagramBlockCtx { kind, code, source: source.clone() };
                 match &self.diagram_slot {
                     Some(slot) => slot(&ctx),
-                    None => el().role("figure").label(format!("{kind} diagram")),
+                    None => el().role("figure").label([kind.as_str(), " diagram"].concat()),
                 }
             }
             MarkdownBlock::MathBlock { tex, source } => {
@@ -407,8 +411,8 @@ impl MarkdownSlots {
             MarkdownBlock::ThematicBreak { .. } => el().role("separator"),
         };
 
-        if node.key_ref().is_none() && !self.key.is_empty() {
-            node = node.key(block_key);
+        if !self.key.is_empty() && node.key_ref().is_none() {
+            node = node.key(format!("{}-b-{index}", self.key));
         }
         node
     }
@@ -449,7 +453,8 @@ impl MarkdownSlots {
                     | MarkdownBlock::Heading { inlines, .. } => {
                         MarkdownInline::plain_text(inlines)
                     }
-                    _ => format!("Task {}", item_index + 1),
+                    // Blank, so the `filter` below falls through to the one `Task N` label.
+                    _ => String::new(),
                 })
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("Task {}", item_index + 1));

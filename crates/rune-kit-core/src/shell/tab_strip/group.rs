@@ -246,7 +246,7 @@ impl PreparedGroups {
             .enumerate()
             .map(|(gi, g)| {
                 let u_idx = group_unit[gi];
-                let lo_unit = (0..=u_idx).rev().find(|&u| barrier[u]).unwrap_or(0);
+                let lo_unit = (0..=u_idx).rfind(|&u| barrier[u]).unwrap_or(0);
                 let hi_unit = ((u_idx + 1)..units_rc.len()).find(|&u| barrier[u]).unwrap_or(units_rc.len());
                 GroupLane {
                     id: g.id.clone(),
@@ -360,9 +360,9 @@ pub(super) fn build_header(
     let ghost_header = (torn && st.layered && !st.drag.handed_off()).then(|| g.header.clone());
 
     let mut wrap = if vertical {
-        el().key(format!("g-{}", g.id)).w_full().pt(pad[0]).pb(pad[1])
+        el().key(["g-", g.id.as_str()].concat()).w_full().pt(pad[0]).pb(pad[1])
     } else {
-        row().key(format!("g-{}", g.id)).h(st.row_height).center_y()
+        row().key(["g-", g.id.as_str()].concat()).h(st.row_height).center_y()
     };
     wrap = wrap
         .motion(if reordering { st.spring } else { rune_motion::motion::REFLOW })
@@ -371,7 +371,7 @@ pub(super) fn build_header(
 
     if torn && bind.has_access() {
         let place = el()
-            .key(format!("{}-anchor", st.list_key))
+            .key([st.list_key.as_str(), "-anchor"].concat())
             .pin(Some(0.0), Some(pad[0]), Some(0.0), None)
             .h(if vertical { g.header_length } else { st.row_height })
             .a11y_hidden();
@@ -418,10 +418,10 @@ pub(super) fn build_ghost(
     };
     let anchor_h = if vertical { st.drag.lifted_rect().map_or(st.row_height, |r| r[3]) } else { st.row_height };
     let float = el()
-        .key(format!("{}-ghost", st.list_key))
+        .key([st.list_key.as_str(), "-ghost"].concat())
         .child(body)
         .a11y_hidden()
-        .anchored(format!("{}-anchor", st.list_key), rune::Side::Bottom, rune::Align::Start, -anchor_h)
+        .anchored([st.list_key.as_str(), "-anchor"].concat(), rune::Side::Bottom, rune::Align::Start, -anchor_h)
         .offset(offset[0], offset[1])
         .offset_motion(Anim::INSTANT);
     k.elevate(

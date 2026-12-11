@@ -23,7 +23,7 @@ impl types::TreeState {
             if !p.waiting() { return false; }
             if n.input.is_some() { return true; }
             let reach = (r1 - r0).max(0.0) + 1.0;
-            p.paragraphs.iter().any(|q| !q.shaped && q.y + q.height >= r0 - reach && q.y <= r1 + reach)
+            p.paragraphs.iter().any(|q| !q.is_shaped() && q.y + q.height >= r0 - reach && q.y <= r1 + reach)
         })
     }
 }
@@ -80,18 +80,21 @@ impl RuntimeCore {
             Some((k, c)) => (r[1] + c[1] * s, r[1] + (c[1] + self.tree.nodes[i].local.h * k) * s),
             None => (r[1] + exact_dy, r[3] + exact_dy),
         };
-        let (y0, y1) = (zr1 + self.tree.nodes[i].inset[1] * zk * s, zr3 - self.tree.nodes[i].inset[3] * zk * s);
+        let ins = self.tree.tables.node_inset(&self.tree.nodes[i]);
+        let (y0, y1) = (zr1 + ins[1] * zk * s, zr3 - ins[3] * zk * s);
         let y_top = text_y(spec, y0, y1, text_height(spec, TextFlow::Paragraphs(p), s) * tk);
         let rest_y = y_top - if gliding && cover.is_none() && still { r[1] - r[1].round() } else { 0.0 };
         let rows = visible_text_rows(spec, rest_y, shown, tk, raster, s);
         let rows = (rows.start, rows.end);
-        if !p.paragraphs.iter().any(|q| !q.shaped && q.y + q.height >= rows.0 && q.y <= rows.1) { return; }
+        if !p.paragraphs.iter().any(|q| !q.is_shaped() && q.y + q.height >= rows.0 && q.y <= rows.1) { return; }
+        let unwrapped = !spec.wrap;
         let p = p.clone();
         if let Some((built, moved)) = self.text.fill_paragraphs(&p, std::time::Duration::MAX, rows, 0.0) {
+            let width_moved = unwrapped && (TextFlow::Paragraphs(&built).full_width() - TextFlow::Paragraphs(&p).full_width()).abs() > 0.5;
             self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
             self.tree.nodes[i].set_text_epoch(self.text.text_epoch());
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
-            if moved { self.commit.dirty = true; }
+            if moved || width_moved { self.commit.dirty = true; }
         }
     }
 
@@ -113,10 +116,12 @@ impl RuntimeCore {
                 (_, r) => (rows.1 - rows.0).max(0.0) * r.unwrap_or(1.0) + 1.0,
             };
             let Some((built, moved)) = self.text.fill_paragraphs(&p, budget, rows, eff_reach) else { continue };
+            let width_moved = self.tree.nodes[i].text().is_some_and(|spec| !spec.wrap)
+                && (TextFlow::Paragraphs(&built).full_width() - TextFlow::Paragraphs(&p).full_width()).abs() > 0.5;
             if is_input {
                 more |= built.waiting();
             } else {
-                more |= built.paragraphs.iter().any(|q| !q.shaped && q.y + q.height >= rows.0 - eff_reach && q.y <= rows.1 + eff_reach);
+                more |= built.paragraphs.iter().any(|q| !q.is_shaped() && q.y + q.height >= rows.0 - eff_reach && q.y <= rows.1 + eff_reach);
             }
             let n = &mut self.tree.nodes[i];
             n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
@@ -127,6 +132,8 @@ impl RuntimeCore {
             if moved {
                 #[cfg(debug_assertions)]
                 eprintln!("rune: text fill: a waiting paragraph of {} wasn't the height it waited at", self.tree.nodes[i].path);
+                self.commit.dirty = true;
+            } else if width_moved {
                 self.commit.dirty = true;
             }
         }

@@ -626,7 +626,8 @@ impl Demo for Raised {
         let u = (t / self.seconds()).clamp(0.0, 1.0);
         let e = u * u * (3.0 - 2.0 * u);
         let x = 40.0 + e * 1200.0;
-        let y = 560.0 - 300.0 * (1.0 - (2.0 * e - 1.0).powi(2));
+        let k = 2.0 * e - 1.0;
+        let y = 560.0 - 300.0 * (1.0 - k * k);
         let key_l = Light::point(x * sc(), y * sc(), 150.0 * sc()).color(lin(1.0, 0.93, 0.85)).intensity(3.4).radius(26.0 * sc()).range(2200.0 * sc()).specular(2.4);
         let fill = Light::point(1400.0 * sc(), 900.0 * sc(), 700.0 * sc())
             .color(lin(0.5, 0.62, 1.0))

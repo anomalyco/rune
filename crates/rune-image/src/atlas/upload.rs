@@ -2,7 +2,10 @@
 
 use std::sync::atomic::Ordering;
 
+use std::collections::HashMap;
+
 use super::{Backing, Held, ImageAtlas, ImagePage};
+use crate::animated::clock::AnimClock;
 use crate::pixels::FrameData;
 use crate::slots::Slot;
 
@@ -57,7 +60,95 @@ impl Held {
     }
 }
 
+/// Animation playback clock anchor and optional handle to trim a streamed decoder when evicted.
+pub(super) struct AnimTrack {
+    pub(super) start: f64,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(super) stream: Option<(u64, std::sync::Weak<crate::animated::StreamMotion>)>,
+}
+
+impl AnimTrack {
+    pub(super) fn new(start: f64, _motion: &crate::animated::Motion) -> Self {
+        Self {
+            start,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            stream: _motion.stream_id().zip(_motion.stream_weak()),
+        }
+    }
+
+    pub(super) fn trim(&self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some((_, stream)) = &self.stream
+            && let Some(stream) = stream.upgrade()
+        {
+            stream.trim();
+        }
+    }
+}
+
+impl Default for ImageAtlas {
+    fn default() -> Self {
+        Self {
+            pages: Vec::new(),
+            slots: crate::slots::Slots::default(),
+            starts: HashMap::new(),
+            anim_clock: AnimClock::default(),
+            frame: 0,
+            deferred_this_frame: Vec::new(),
+            deferred_prev_frame: Vec::new(),
+            backing: Backing::default(),
+            gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
+            #[cfg(debug_assertions)]
+            copies: 0,
+            #[cfg(test)]
+            last_lock_hold: std::time::Duration::ZERO,
+            #[cfg(test)]
+            frame_locks: 0,
+        }
+    }
+}
+
+impl Drop for ImageAtlas {
+    fn drop(&mut self) {
+        for (_, track) in self.starts.drain() {
+            track.trim();
+        }
+    }
+}
+
 impl ImageAtlas {
+    /// Retained CPU heap bytes across atlas pages, slot/animation tables, and deferred lists
+    /// (excluding `Arc`-shared `Decoded` pixel buffers tracked directly by `MipChain`).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let pages_vec = self.pages.capacity().saturating_mul(std::mem::size_of::<ImagePage>());
+        let pages_inner: usize = self.pages.iter().map(ImagePage::heap_bytes).sum();
+        let starts = self
+            .starts
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u64, AnimTrack)>() + 1);
+        let deferred = (self.deferred_this_frame.capacity() + self.deferred_prev_frame.capacity())
+            .saturating_mul(std::mem::size_of::<(usize, u32, u32, u32)>());
+        pages_vec
+            .saturating_add(pages_inner)
+            .saturating_add(self.slots.heap_bytes())
+            .saturating_add(starts)
+            .saturating_add(deferred)
+    }
+
+    /// Syncs `rune.image.caches` with [`Self::heap_bytes`].
+    #[inline]
+    pub(super) fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.heap_bytes());
+        }
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
+    }
+
     /// Current page-backing mode (`Backing::Cpu` or `Backing::Gpu`).
     pub fn backing(&self) -> Backing {
         self.backing
@@ -87,6 +178,7 @@ impl ImageAtlas {
                 }
             }
         }
+        self.sync_gauge();
     }
 
     /// Releases all retained `ImagePage::data` CPU buffers and switches to `Backing::Gpu`.
@@ -221,6 +313,9 @@ impl ImageAtlas {
             }
             updated.push((id, generation));
         }
+        if !updated.is_empty() {
+            self.sync_gauge();
+        }
         Some(updated)
     }
 
@@ -238,16 +333,18 @@ impl ImageAtlas {
             .is_some_and(|p| p.is_active() && p.data.is_empty() && !p.full_upload && p.resized)
     }
 
-    /// Flags high-`y` live slots on tall sparse shelf pages (`height >= 512`, live slot area
-    /// `< 25%` of `used_rows * width`) with `relocate = true` only when the slot actually fits in
-    /// a lower band below `height / 4`, so the next frame packs them down without re-flagging
-    /// unmovable slots every trim cycle.
+    /// Flags high-`y` live slots on sparse shelf pages (`height >= IMAGE_PAGE_START_ROWS * 2`,
+    /// live slot area `< 25%` of `used_rows * width`) whose bottom exceeds `target_packed_rows`
+    /// with `relocate = true` only when the slot actually fits in a lower band below
+    /// `(height / 2).min(slot.y)`, so the next frame packs them down without stranding slots when
+    /// band 0 is full or re-flagging unmovable slots every trim cycle.
     pub(super) fn flag_sparse_high_slots(&mut self, deferred: &[bool]) {
+        const MIN_SPARSE_HEIGHT: u32 = super::IMAGE_PAGE_START_ROWS * 2;
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
         let any_candidate = self.pages.iter().enumerate().any(|(i, page)| {
             i < super::IMAGE_ATLAS_MAX_PAGES
                 && page.is_shelf()
-                && page.height >= 512
+                && page.height >= MIN_SPARSE_HEIGHT
                 && page.live_slots > 0
                 && !held(i)
         });
@@ -265,15 +362,23 @@ impl ImageAtlas {
         for (i, page) in self.pages.iter().enumerate() {
             if i >= super::IMAGE_ATLAS_MAX_PAGES
                 || !page.is_shelf()
-                || page.height < 512
+                || page.height < MIN_SPARSE_HEIGHT
                 || page.live_slots == 0
+                || page.width == 0
                 || held(i)
             {
                 continue;
             }
-            let used_area = u64::from(page.shelves.used_rows()).saturating_mul(u64::from(page.width));
+            let width = u64::from(page.width);
+            let used_area = u64::from(page.shelves.used_rows()).saturating_mul(width);
             if used_area > 0 && live_area[i].saturating_mul(4) < used_area {
-                cutoffs[i] = page.height / 4;
+                let half_h = page.height / 2;
+                let est_rows = (live_area[i].saturating_mul(2) / width)
+                    .min(u64::from(half_h)) as u32;
+                let target_packed_rows = est_rows
+                    .next_power_of_two()
+                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
+                cutoffs[i] = target_packed_rows;
                 any_flagged = true;
             }
         }
@@ -287,7 +392,9 @@ impl ImageAtlas {
                 && slot.y > 0
                 && slot.y.saturating_add(slot.h) > cut
                 && slot.live.strong_count() > 0
-                && pages[slot.page].shelves.can_fit_below(slot.w, slot.h, cut.min(slot.y))
+                && pages[slot.page]
+                    .shelves
+                    .can_fit_below(slot.w, slot.h, (pages[slot.page].height / 2).min(slot.y))
             {
                 slot.relocate = true;
             }
@@ -324,6 +431,7 @@ impl ImageAtlas {
             page.dirty_rects.clear();
             page.dirty_overflow = false;
         }
+        self.sync_gauge();
     }
 
     /// Calls `upload(x, y, width, height, rgba_bytes)` for every rectangle on active page `index`
@@ -345,6 +453,7 @@ impl ImageAtlas {
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
+            self.sync_gauge();
             return;
         }
         let (page_w, page_h) = (page.width, page.height);
@@ -368,6 +477,7 @@ impl ImageAtlas {
                     upload(0, y0, page_w, y1 - y0, &page.data[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
                 }
             }
+            self.sync_gauge();
             return;
         }
         let need_full = force_full || page.full_upload || (page.dirty.is_some() && page.pending.is_empty());
@@ -402,6 +512,8 @@ impl ImageAtlas {
                 upload(p.x, p.y, p.w, p.h, bytes);
             }
         }
+        drop(pending);
+        self.sync_gauge();
     }
 
     /// Reconstructs a full tightly packed RGBA8 buffer (`width * height * 4` bytes) for active
@@ -472,8 +584,8 @@ impl ImageAtlas {
             (frame.width, frame.height, frame.data.clone())
         };
         let need = (slot.w as usize).checked_mul(slot.h as usize)?.checked_mul(4)?;
-        fn check_mip(mips: &[crate::Mip], level: usize, w: u32, h: u32, need: usize) -> Option<&[u8]> {
-            let mip = mips.get(level)?;
+        fn check_mip_entry(mip: Option<&crate::Mip>, w: u32, h: u32, need: usize) -> Option<&[u8]> {
+            let mip = mip?;
             (mip.width == w && mip.height == h && mip.pixels.len() == need)
                 .then_some(mip.pixels.as_ref())
         }
@@ -493,25 +605,28 @@ impl ImageAtlas {
             }
             FrameData::Mips(decoded) => match &decoded.motion {
                 None => {
-                    if slot.frame == 0 && let Some(bytes) = check_mip(&decoded.mips, level, slot.w, slot.h, need) {
+                    if slot.frame == 0 && let Some(bytes) = check_mip_entry(decoded.mips.get(level), slot.w, slot.h, need) {
                         f(bytes);
                     }
                     None
                 }
                 Some(motion) => match motion.reconstruct_frame(&decoded.mips, slot.frame)? {
-                    crate::animated::ReconstructedFrame::Borrowed(mips) => {
-                        if let Some(bytes) = check_mip(mips, level, slot.w, slot.h, need) { f(bytes); }
+                    crate::animated::ReconstructedFrame::Borrowed(chain) => {
+                        if let Some(bytes) = check_mip_entry(chain.get(level), slot.w, slot.h, need) { f(bytes); }
                         None
                     }
                     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                     crate::animated::ReconstructedFrame::StreamExact(mips) => {
-                        if let Some(bytes) = check_mip(&mips, level, slot.w, slot.h, need) { f(bytes); }
+                        if let Some(bytes) = check_mip_entry(mips.get(level), slot.w, slot.h, need) { f(bytes); }
                         None
                     }
                     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                     crate::animated::ReconstructedFrame::StreamFallback { actual_frame, mips } => {
-                        let slice = mips.as_deref().unwrap_or(&decoded.mips);
-                        if let Some(bytes) = check_mip(slice, level, slot.w, slot.h, need) {
+                        let mip = match &mips {
+                            Some(slice) => slice.get(level),
+                            None => decoded.mips.get(level),
+                        };
+                        if let Some(bytes) = check_mip_entry(mip, slot.w, slot.h, need) {
                             f(bytes);
                         }
                         if notify_fallback {

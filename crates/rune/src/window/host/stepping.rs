@@ -180,11 +180,14 @@ impl Host {
         self.run_on_ready();
     }
 
-    pub(in crate::window) fn run_on_ready(&mut self) {
+    /// Runs the app's `on_ready`; false when it panicked and the app recovered.
+    pub(in crate::window) fn run_on_ready(&mut self) -> bool {
+        let mut finished = true;
         if self.app.rt().panic_recovery_enabled() {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.hooks.run_ready(&self.native_handle);
             })) {
+                finished = false;
                 let mut caught = Some(payload);
                 self.app.with_driver(&mut |core, driver| {
                     if let Some(payload) = caught.take() {
@@ -205,6 +208,7 @@ impl Host {
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::platform::ready_signal::ready();
+        finished
     }
 
     /// Wayland: lazily binds the shared per-display backdrop controller after the first frame (and
@@ -447,19 +451,56 @@ impl Host {
         }
     }
 
-    /// Windows: the hooks a shown window takes once it's ready.
+    /// Windows: the hooks a shown window takes once it's ready. With startup spans on
+    /// (`rune::marks::spans_on`), each is timed (`startup.hook.<name>`) and noted: installed,
+    /// failed, or already there.
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn run_ready_hooks(&mut self) {
+        use crate::marks::{span_end, span_note, span_start};
+        const DROP_TARGET: (&str, &str) = (
+            "startup.hook.drop_target.begin",
+            "startup.hook.drop_target.end",
+        );
+        const DIRECT_MANIPULATION: (&str, &str) = (
+            "startup.hook.direct_manipulation.begin",
+            "startup.hook.direct_manipulation.end",
+        );
+        const SESSION_LOCK: (&str, &str) = (
+            "startup.hook.session_lock.begin",
+            "startup.hook.session_lock.end",
+        );
+        let installed = |ok: bool| if ok { "installed" } else { "failed" };
         // After the first frame: files can only be dragged onto a window a person has seen.
         if let Some(w) = &mut self.win {
             if w.native.drop_target.is_none() {
+                let begin = span_start();
                 w.native.drop_target = crate::platform::win32::drop_target::install(&w.window);
+                span_end(begin, DROP_TARGET);
+                if begin.is_some() {
+                    let ok = w.native.drop_target.is_some();
+                    span_note("startup.hook.drop_target", installed(ok));
+                }
+            } else {
+                span_note("startup.hook.drop_target", "present");
             }
             if w.native.direct_manipulation.is_none() {
+                let begin = span_start();
                 w.native.direct_manipulation = crate::platform::win32::direct_manipulation::install(&w.window);
+                span_end(begin, DIRECT_MANIPULATION);
+                if begin.is_some() {
+                    let ok = w.native.direct_manipulation.is_some();
+                    span_note("startup.hook.direct_manipulation", installed(ok));
+                }
+            } else {
+                span_note("startup.hook.direct_manipulation", "present");
             }
             // Win+L wipes a secret left on the clipboard.
-            crate::platform::win32::session_lock::install(&w.window);
+            let begin = span_start();
+            let session_lock = crate::platform::win32::session_lock::install(&w.window);
+            span_end(begin, SESSION_LOCK);
+            if begin.is_some() {
+                span_note("startup.hook.session_lock", session_lock.name());
+            }
         }
     }
 

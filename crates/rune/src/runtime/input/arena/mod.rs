@@ -19,24 +19,24 @@
 //!   [`GestureArena::cancel`] to abort all active members, or [`GestureArena::reset`] to reuse
 //!   the same arena for the next gesture sequence.
 
-
 use std::cmp::Reverse;
 
 mod dispatch;
+#[cfg(test)]
+mod dispatch_tests;
 mod drag;
 mod multi;
 mod tap;
-mod types;
-#[cfg(test)]
-mod dispatch_tests;
 #[cfg(test)]
 mod tests;
+mod types;
 
 pub(in crate::runtime) use dispatch::{GestureArenaAction, GestureArenaState, MOUSE_CONTACT_ID};
 
 pub use drag::{LongPressRecognizer, PanAxis, PanRecognizer};
 pub use multi::{GestureChannel, GestureDominance, PinchRotateRecognizer};
 pub use tap::{DoubleTapRecognizer, RecognizerOutput, TapRecognizer};
+use types::sanitize_pos;
 pub use types::{
     ArenaContact, ArenaDecision, ArenaEvent, ArenaMember, ArenaMemberId, ArenaMemberStatus,
     ArenaOutput, ArenaPointerEvent, ArenaPointerKind, ArenaResolution, ArenaState, ContactTracker,
@@ -44,7 +44,6 @@ pub use types::{
     DEFAULT_MULTI_TAP_SLOP, DEFAULT_PAN_SLOP, DEFAULT_ROTATE_SLOP_DEG, DEFAULT_SPAN_SLOP,
     DEFAULT_TAP_SLOP,
 };
-use types::sanitize_pos;
 
 struct Entry {
     id: ArenaMemberId,
@@ -56,7 +55,22 @@ struct Entry {
 impl Entry {
     #[inline]
     fn effective_priority(&self) -> i32 {
-        self.priority_override.unwrap_or_else(|| self.member.priority())
+        self.priority_override
+            .unwrap_or_else(|| self.member.priority())
+    }
+
+    #[inline]
+    fn is_pending(&self) -> bool {
+        self.status == ArenaMemberStatus::Pending
+    }
+
+    /// `Pending` or `Accepted`: still receives events and can still be cancelled.
+    #[inline]
+    fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            ArenaMemberStatus::Pending | ArenaMemberStatus::Accepted
+        )
     }
 }
 
@@ -172,12 +186,11 @@ impl GestureArena {
 
     /// Returns `true` if any explicit hold or pending member hold keeps the arena open.
     pub fn is_held(&self) -> bool {
-        if !self.holds.is_empty() {
-            return true;
-        }
-        self.entries
-            .iter()
-            .any(|e| e.status == ArenaMemberStatus::Pending && e.member.wants_hold())
+        !self.holds.is_empty()
+            || self
+                .entries
+                .iter()
+                .any(|e| e.status == ArenaMemberStatus::Pending && e.member.wants_hold())
     }
 
     /// First accepted winner in this competition, if any.
@@ -195,33 +208,18 @@ impl GestureArena {
     /// Earliest finite virtual-clock deadline (in seconds) requested by any `Pending` or
     /// `Accepted` member, suitable for feeding into a runtime wake scheduler.
     pub fn next_deadline(&self) -> Option<f64> {
-        let mut best: Option<f64> = None;
-        for entry in &self.entries {
-            if !matches!(
-                entry.status,
-                ArenaMemberStatus::Pending | ArenaMemberStatus::Accepted
-            ) {
-                continue;
-            }
-            if let Some(d) = entry.member.next_deadline() {
-                if d.is_finite() {
-                    best = Some(match best {
-                        Some(cur) if cur <= d => cur,
-                        _ => d,
-                    });
-                }
-            }
-        }
-        best
+        let deadlines = self.entries.iter().filter(|e| e.is_active());
+        let finite = deadlines.filter_map(|e| e.member.next_deadline().filter(|d| d.is_finite()));
+        finite.fold(None, |best, d| match best {
+            Some(cur) if cur <= d => Some(cur),
+            _ => Some(d),
+        })
     }
 
     /// Places an explicit hold owned by pending member `id`, preventing automatic sweep until
     /// [`Self::release`], [`Self::resolve`], or [`Self::cancel`].
     pub fn hold(&mut self, id: ArenaMemberId) -> bool {
-        let Some(entry) = self.entries.get(id.0 as usize) else {
-            return false;
-        };
-        if entry.status != ArenaMemberStatus::Pending {
+        if self.member_status(id) != Some(ArenaMemberStatus::Pending) {
             return false;
         }
         if !self.holds.contains(&id) {
@@ -254,10 +252,7 @@ impl GestureArena {
     /// contender when no hold remains.
     pub fn resolve(&mut self, id: ArenaMemberId, decision: ArenaDecision) -> Vec<ArenaOutput> {
         let mut out = Vec::new();
-        let Some(entry) = self.entries.get(id.0 as usize) else {
-            return out;
-        };
-        if entry.status != ArenaMemberStatus::Pending {
+        if self.member_status(id) != Some(ArenaMemberStatus::Pending) {
             return out;
         }
         match decision {
@@ -442,12 +437,7 @@ impl GestureArena {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.simultaneous.clear();
-        self.holds.clear();
-        self.winners.clear();
-        self.contacts.clear();
-        self.state = ArenaState::Open;
-        self.had_rejection = false;
-        self.scratch.clear();
+        self.reset();
     }
 
     fn step_members(&mut self, event: &ArenaEvent, allow_accept: bool, out: &mut Vec<ArenaOutput>) {
@@ -455,16 +445,16 @@ impl GestureArena {
         let mut accepts: Vec<(i32, ArenaMemberId)> = Vec::new();
 
         for entry in &mut self.entries {
-            if !matches!(
-                entry.status,
-                ArenaMemberStatus::Pending | ArenaMemberStatus::Accepted
-            ) {
+            if !entry.is_active() {
                 continue;
             }
             self.scratch.clear();
-            let decision = entry.member.on_event(event, &self.contacts, &mut self.scratch);
-            for item in self.scratch.drain(..) {
-                out.push(ArenaOutput { member: entry.id, output: item });
+            let decision = entry
+                .member
+                .on_event(event, &self.contacts, &mut self.scratch);
+            let member = entry.id;
+            for output in self.scratch.drain(..) {
+                out.push(ArenaOutput { member, output });
             }
             if entry.status == ArenaMemberStatus::Pending {
                 match decision {
@@ -484,13 +474,9 @@ impl GestureArena {
         }
 
         if !accepts.is_empty() {
-            accepts.sort_by_key(|&(prio, id)| (Reverse(prio), id));
+            accepts.sort_unstable_by_key(|&(prio, id)| (Reverse(prio), id));
             for (_, id) in accepts {
-                let pending = self
-                    .entries
-                    .get(id.0 as usize)
-                    .is_some_and(|e| e.status == ArenaMemberStatus::Pending);
-                if !pending {
+                if self.member_status(id) != Some(ArenaMemberStatus::Pending) {
                     continue;
                 }
                 if self.compatible_with_winners(id) {
@@ -509,49 +495,56 @@ impl GestureArena {
     }
 
     fn compatible_with_winners(&self, candidate: ArenaMemberId) -> bool {
-        self.winners.iter().all(|&w| self.are_simultaneous(w, candidate))
+        self.winners
+            .iter()
+            .all(|&w| self.are_simultaneous(w, candidate))
     }
 
     fn accept_member(&mut self, id: ArenaMemberId, out: &mut Vec<ArenaOutput>) {
         self.holds.retain(|&h| h != id);
-        if let Some(entry) = self.entries.get_mut(id.0 as usize) {
-            if entry.status != ArenaMemberStatus::Pending {
-                return;
-            }
-            entry.status = ArenaMemberStatus::Accepted;
+        if self.member_status(id) == Some(ArenaMemberStatus::Pending) {
             self.winners.push(id);
-            self.scratch.clear();
-            entry.member.on_resolve(ArenaResolution::Accepted, &mut self.scratch);
-            for item in self.scratch.drain(..) {
-                out.push(ArenaOutput { member: id, output: item });
-            }
+            self.settle(id, ArenaResolution::Accepted, out);
         }
     }
 
     fn reject_member(&mut self, id: ArenaMemberId, out: &mut Vec<ArenaOutput>) {
         self.holds.retain(|&h| h != id);
-        if let Some(entry) = self.entries.get_mut(id.0 as usize) {
-            if entry.status != ArenaMemberStatus::Pending {
-                return;
-            }
-            entry.status = ArenaMemberStatus::Rejected;
-            self.scratch.clear();
-            entry.member.on_resolve(ArenaResolution::Rejected, &mut self.scratch);
-            for item in self.scratch.drain(..) {
-                out.push(ArenaOutput { member: id, output: item });
-            }
+        if self.member_status(id) == Some(ArenaMemberStatus::Pending) {
+            self.settle(id, ArenaResolution::Rejected, out);
         }
     }
 
-    fn reject_incompatible_pending(&mut self, winner: ArenaMemberId, out: &mut Vec<ArenaOutput>) {
-        let to_reject: Vec<ArenaMemberId> = self
-            .entries
+    /// Moves member `id` to the status matching `res`, tells it, and forwards its outputs.
+    fn settle(&mut self, id: ArenaMemberId, res: ArenaResolution, out: &mut Vec<ArenaOutput>) {
+        let Some(entry) = self.entries.get_mut(id.0 as usize) else {
+            return;
+        };
+        entry.status = match res {
+            ArenaResolution::Accepted => ArenaMemberStatus::Accepted,
+            ArenaResolution::Rejected => ArenaMemberStatus::Rejected,
+            ArenaResolution::Cancelled => ArenaMemberStatus::Cancelled,
+        };
+        self.scratch.clear();
+        entry.member.on_resolve(res, &mut self.scratch);
+        for output in self.scratch.drain(..) {
+            out.push(ArenaOutput { member: id, output });
+        }
+    }
+
+    /// Ids of the members matching `keep`, in registration order.
+    fn ids_where(&self, keep: impl Fn(&Entry) -> bool) -> Vec<ArenaMemberId> {
+        self.entries
             .iter()
-            .filter(|e| {
-                e.status == ArenaMemberStatus::Pending && !self.are_simultaneous(winner, e.id)
-            })
+            .filter(|e| keep(e))
             .map(|e| e.id)
-            .collect();
+            .collect()
+    }
+
+    fn reject_incompatible_pending(&mut self, winner: ArenaMemberId, out: &mut Vec<ArenaOutput>) {
+        let to_reject = self.ids_where(|e| {
+            e.status == ArenaMemberStatus::Pending && !self.are_simultaneous(winner, e.id)
+        });
         for id in to_reject {
             self.reject_member(id, out);
             self.had_rejection = true;
@@ -565,19 +558,13 @@ impl GestureArena {
         if !self.had_rejection && !matches!(self.state, ArenaState::Closed | ArenaState::Held) {
             return;
         }
-        let mut survivor: Option<ArenaMemberId> = None;
-        for entry in &self.entries {
-            if entry.status == ArenaMemberStatus::Pending {
-                if survivor.is_some() {
-                    return;
-                }
-                survivor = Some(entry.id);
-            }
-        }
-        if let Some(id) = survivor {
-            self.accept_member(id, out);
-            self.refresh_state();
-        }
+        let mut pending = self.entries.iter().filter(|e| e.is_pending());
+        let (Some(sole), None) = (pending.next(), pending.next()) else {
+            return;
+        };
+        let id = sole.id;
+        self.accept_member(id, out);
+        self.refresh_state();
     }
 
     fn sweep_into(&mut self, out: &mut Vec<ArenaOutput>) {
@@ -586,13 +573,7 @@ impl GestureArena {
             return;
         }
         if !self.winners.is_empty() {
-            let remaining: Vec<ArenaMemberId> = self
-                .entries
-                .iter()
-                .filter(|e| e.status == ArenaMemberStatus::Pending)
-                .map(|e| e.id)
-                .collect();
-            for id in remaining {
+            for id in self.ids_where(Entry::is_pending) {
                 self.reject_member(id, out);
             }
             self.state = ArenaState::Resolved;
@@ -609,13 +590,7 @@ impl GestureArena {
             self.reject_incompatible_pending(winner, out);
             // Any remaining pending members after sweeping all contacts lose if unaccepted.
             if self.contacts.is_empty() {
-                let rest: Vec<ArenaMemberId> = self
-                    .entries
-                    .iter()
-                    .filter(|e| e.status == ArenaMemberStatus::Pending)
-                    .map(|e| e.id)
-                    .collect();
-                for id in rest {
+                for id in self.ids_where(Entry::is_pending) {
                     self.reject_member(id, out);
                 }
             }
@@ -631,33 +606,14 @@ impl GestureArena {
         self.contacts.clear();
         self.holds.clear();
         self.winners.clear();
-        let active: Vec<ArenaMemberId> = self
-            .entries
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.status,
-                    ArenaMemberStatus::Pending | ArenaMemberStatus::Accepted
-                )
-            })
-            .map(|e| e.id)
-            .collect();
-        for id in active {
-            if let Some(entry) = self.entries.get_mut(id.0 as usize) {
-                entry.status = ArenaMemberStatus::Cancelled;
-                self.scratch.clear();
-                entry.member.on_resolve(ArenaResolution::Cancelled, &mut self.scratch);
-                for item in self.scratch.drain(..) {
-                    out.push(ArenaOutput { member: id, output: item });
-                }
-            }
+        for id in self.ids_where(Entry::is_active) {
+            self.settle(id, ArenaResolution::Cancelled, out);
         }
         self.state = ArenaState::Resolved;
     }
 
     fn refresh_state(&mut self) {
-        let has_pending = self.entries.iter().any(|e| e.status == ArenaMemberStatus::Pending);
-        if !has_pending {
+        if !self.entries.iter().any(Entry::is_pending) {
             self.state = ArenaState::Resolved;
         } else if self.is_held() && self.contacts.is_empty() {
             self.state = ArenaState::Held;

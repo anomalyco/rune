@@ -1,32 +1,46 @@
-//! Compact node style representation (64 bytes inline — one CPU cache line — vs 552 bytes for `taffy::Style`).
+//! Compact node style representation (48 bytes inline vs 552 bytes for `taffy::Style`).
 //!
-//! Stores the hot Flexbox/Block/Core properties inline in 56 bytes plus an 8-byte `Option<Box<Style>>`
-//! for cold CSS properties (Grid tracks/placement, non-zero margin/border/inset, `aspect_ratio`,
-//! or exotic sizing keywords).
+//! Stores the hot Flexbox/Block/Core properties inline in 40 bytes (exact `f32` `size.width` /
+//! `size.height` plus exact IEEE-754 `f16` `min_size`, `max_size`, `padding`, `gap`,
+//! `flex_grow`, and `flex_shrink`) plus an 8-byte `Option<Rc<ColdStyle>>` shared across
+//! clones (`El`, `Node`, and `LayoutStore`):
+//! - `ColdStyle::BoxModel` (~120 B) holds common box-model and item-placement fields (`margin`,
+//!   `inset`, `border`, exact-`f32` `padding` / `gap` / `flex_grow` / `flex_shrink`, `flex_basis`,
+//!   `aspect_ratio`, non-named `grid_row` / `grid_column`, `position`, `contain`,
+//!   `justify_items`, `justify_self`, `grid_auto_flow`).
+//! - `ColdStyle::Full(Box<Style>)` handles CSS Grid container tracks/areas/names and exotic
+//!   layout properties without inflating `size_of::<ColdStyle>()`.
 
 #![forbid(unsafe_code)]
 
+use std::rc::Rc;
+
 use taffy::geometry::{Line, Point, Rect, Size};
 use taffy::style::{
-    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, BlockContainerStyle,
-    BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain, CoreStyle, Dimension, Direction, Display,
-    FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle,
-    GridPlacement, GridTemplateComponent, JustifyContent, JustifyItems, JustifySelf, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
-    RepetitionCount, Style, TextAlign, TrackSizingFunction,
+    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety,
+    BlockContainerStyle, BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain,
+    CoreStyle, Dimension, Direction, Display, FlexDirection, FlexWrap, FlexboxContainerStyle,
+    FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle, GridPlacement,
+    GridTemplateComponent, JustifyContent, JustifyItems, JustifySelf, LengthPercentage,
+    LengthPercentageAuto, OofItemStyle, Overflow, Position, RepetitionCount, Style, TextAlign,
+    TrackSizingFunction,
 };
 use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, length, line, minmax, repeat, span};
 
+use cold::{BoxModelStyle, ColdStyle, ColdTier, CompactGridPlacement, pack_rect_lpa};
+use half::{ONE_F16, pack_f16_bits_exact, pack_f16_exact, unpack_f16, unpack_f16_bits};
+
 const IDX_SIZE_W: usize = 0;
 const IDX_SIZE_H: usize = 1;
-const IDX_MIN_W: usize = 2;
-const IDX_MIN_H: usize = 3;
-const IDX_MAX_W: usize = 4;
-const IDX_MAX_H: usize = 5;
-const IDX_PAD_L: usize = 6;
-const IDX_PAD_R: usize = 7;
-const IDX_PAD_T: usize = 8;
-const IDX_PAD_B: usize = 9;
-const HOT_VAL_COUNT: usize = 10;
+const F16_MIN_W: usize = 0;
+const F16_MIN_H: usize = 1;
+const F16_MAX_W: usize = 2;
+const F16_MAX_H: usize = 3;
+const F16_PAD_L: usize = 4;
+const F16_PAD_R: usize = 5;
+const F16_PAD_T: usize = 6;
+const F16_PAD_B: usize = 7;
+const F16_VAL_COUNT: usize = 8;
 
 const MODE_DISPLAY_MASK: u8 = 0b0000_0111;
 const MODE_POS_SHIFT: u8 = 3;
@@ -37,7 +51,6 @@ const MODE_BASIS_ZERO: u8 = 1 << 7;
 const JUSTIFY_WHOLE_ROWS: u8 = 1 << 7;
 
 const BASE_LEN_TAGS: u16 = 0b0000_1010_1010_1010;
-const ONE_BF16: u16 = 0x3F80;
 
 #[inline(always)]
 fn pack_raw_len(len: CompactLength) -> (u32, u8) {
@@ -85,17 +98,6 @@ fn unpack_lp(bits: u32, is_pct: bool) -> LengthPercentage {
 }
 
 #[inline(always)]
-fn pack_bf16_exact(v: f32) -> Option<u16> {
-    let bits = v.to_bits();
-    ((bits & 0xFFFF) == 0).then_some((bits >> 16) as u16)
-}
-
-#[inline(always)]
-fn unpack_bf16(b: u16) -> f32 {
-    f32::from_bits((b as u32) << 16)
-}
-
-#[inline(always)]
 fn rect_is_zero_lpa(r: &Rect<LengthPercentageAuto>) -> bool {
     const ZERO: Rect<LengthPercentageAuto> = Rect {
         left: LengthPercentageAuto::ZERO,
@@ -140,26 +142,31 @@ fn has_grid_container_fields(s: &Style) -> bool {
 }
 
 #[inline(always)]
-fn has_cold_fields(s: &Style) -> bool {
+fn has_full_only_fields(s: &Style) -> bool {
     s.display == Display::Grid
-        || s.aspect_ratio.is_some()
-        || !rect_is_zero_lpa(&s.margin)
-        || !rect_is_auto_lpa(&s.inset)
-        || !rect_is_zero_lp(&s.border)
         || s.box_sizing != BoxSizing::BorderBox
         || s.direction != Direction::Ltr
         || s.scrollbar_width != 0.0
-        || s.contain != Contain::NONE
-        || s.justify_items != AlignItems::NORMAL
-        || s.justify_self.is_some()
         || s.text_align != TextAlign::Auto
         || s.item_is_table
         || s.item_is_replaced
         || s.item_is_compressible_replaced
+        || has_grid_container_fields(s)
+}
+
+#[inline(always)]
+fn has_cold_fields(s: &Style) -> bool {
+    has_full_only_fields(s)
+        || s.aspect_ratio.is_some()
+        || !rect_is_zero_lpa(&s.margin)
+        || !rect_is_auto_lpa(&s.inset)
+        || !rect_is_zero_lp(&s.border)
+        || s.contain != Contain::NONE
+        || s.justify_items != AlignItems::NORMAL
+        || s.justify_self.is_some()
         || s.grid_auto_flow != GridAutoFlow::Row
         || s.grid_row != Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
         || s.grid_column != Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
-        || has_grid_container_fields(s)
 }
 
 #[inline(always)]
@@ -195,12 +202,16 @@ const fn encode_position(p: Position) -> Option<u8> {
 }
 
 #[inline(always)]
-fn decode_position(mode_flags: u8, extra: Option<&Style>) -> Position {
+fn decode_position(mode_flags: u8, extra: Option<&ColdStyle>) -> Position {
     match (mode_flags & MODE_POS_MASK) >> MODE_POS_SHIFT {
         0 => Position::Static,
         1 => Position::Relative,
         2 => Position::Absolute,
-        _ => extra.map_or(Position::Static, |s| s.position),
+        _ => match extra {
+            Some(ColdStyle::BoxModel(bm)) => bm.position,
+            Some(ColdStyle::Full(s)) => s.position,
+            None => Position::Static,
+        },
     }
 }
 
@@ -311,12 +322,15 @@ const fn encode_wrap(w: FlexWrap) -> Option<u8> {
 }
 
 #[inline(always)]
-fn decode_wrap(box_flags: u8, extra: Option<&Style>) -> FlexWrap {
+fn decode_wrap(box_flags: u8, extra: Option<&ColdStyle>) -> FlexWrap {
     match (box_flags >> 2) & 0b11 {
         0 => FlexWrap::NoWrap,
         1 => FlexWrap::Wrap,
         2 => FlexWrap::WrapReverse,
-        _ => extra.map_or(FlexWrap::Wrap, |s| s.flex_wrap),
+        _ => match extra {
+            Some(ColdStyle::Full(s)) => s.flex_wrap,
+            _ => FlexWrap::Wrap,
+        },
     }
 }
 
@@ -345,20 +359,21 @@ const fn pack_box_flags(dir: FlexDirection, wrap_code: u8, ox: Overflow, oy: Ove
     encode_dir(dir) | ((wrap_code & 0b11) << 2) | (encode_overflow(ox) << 4) | (encode_overflow(oy) << 6)
 }
 
-/// Compact representation of `taffy::Style` (64 bytes inline — one cache line).
+/// Compact representation of `taffy::Style` (48 bytes inline on 64-bit).
 #[derive(Debug)]
 pub struct CompactStyle {
-    vals: [u32; HOT_VAL_COUNT],
-    gap_w_bf16: u16,
-    gap_h_bf16: u16,
-    flex_grow_bf16: u16,
-    flex_shrink_bf16: u16,
+    size_vals: [u32; 2],
+    f16_vals: [u16; F16_VAL_COUNT],
+    gap_w_f16: u16,
+    gap_h_f16: u16,
+    flex_grow_f16: u16,
+    flex_shrink_f16: u16,
     /// Bits 0..12: 2-bit tags for `size.w/h`, `min_size.w/h`, `max_size.w/h`.
     /// Bits 12..16: 1-bit tags (`0 = Length`, `1 = Percent`) for `pad.l/r/t/b`.
     len_tags: u16,
     box_flags: u8,
     /// Bits 0..3: `Display`.
-    /// Bits 3..5: `Position` (`Static`, `Relative`, `Absolute`).
+    /// Bits 3..5: `Position` (`Static`, `Relative`, `Absolute`, or `0b11` sentinel for cold).
     /// Bit 5: `gap.width` is `Percent`.
     /// Bit 6: `gap.height` is `Percent`.
     /// Bit 7: `flex_basis` is `Length(0.0)` (otherwise `Auto`).
@@ -367,23 +382,24 @@ pub struct CompactStyle {
     align_self_u8: u8,
     justify_content_u8: u8,
     align_content_u8: u8,
-    extra: Option<Box<Style>>,
+    extra: Option<Rc<ColdStyle>>,
 }
 
-const _: () = assert!(core::mem::size_of::<CompactStyle>() <= 64);
+const _: () = assert!(core::mem::size_of::<CompactStyle>() <= 48);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<CompactStyle>() == 64);
+const _: () = assert!(core::mem::size_of::<CompactStyle>() == 48);
 
 impl Clone for CompactStyle {
     #[inline(always)]
     fn clone(&self) -> Self {
         if self.extra.is_none() {
             Self {
-                vals: self.vals,
-                gap_w_bf16: self.gap_w_bf16,
-                gap_h_bf16: self.gap_h_bf16,
-                flex_grow_bf16: self.flex_grow_bf16,
-                flex_shrink_bf16: self.flex_shrink_bf16,
+                size_vals: self.size_vals,
+                f16_vals: self.f16_vals,
+                gap_w_f16: self.gap_w_f16,
+                gap_h_f16: self.gap_h_f16,
+                flex_grow_f16: self.flex_grow_f16,
+                flex_shrink_f16: self.flex_shrink_f16,
                 len_tags: self.len_tags,
                 box_flags: self.box_flags,
                 mode_flags: self.mode_flags,
@@ -403,11 +419,12 @@ impl Default for CompactStyle {
     #[inline(always)]
     fn default() -> Self {
         Self {
-            vals: [0; HOT_VAL_COUNT],
-            gap_w_bf16: 0,
-            gap_h_bf16: 0,
-            flex_grow_bf16: 0,
-            flex_shrink_bf16: ONE_BF16,
+            size_vals: [0; 2],
+            f16_vals: [0; F16_VAL_COUNT],
+            gap_w_f16: 0,
+            gap_h_f16: 0,
+            flex_grow_f16: 0,
+            flex_shrink_f16: ONE_F16,
             len_tags: BASE_LEN_TAGS,
             box_flags: 0,
             mode_flags: encode_display(Display::Flex),
@@ -425,11 +442,12 @@ impl CompactStyle {
     #[inline(always)]
     pub const fn rune_base(dir: FlexDirection) -> Self {
         Self {
-            vals: [0; HOT_VAL_COUNT],
-            gap_w_bf16: 0,
-            gap_h_bf16: 0,
-            flex_grow_bf16: 0,
-            flex_shrink_bf16: 0,
+            size_vals: [0; 2],
+            f16_vals: [0; F16_VAL_COUNT],
+            gap_w_f16: 0,
+            gap_h_f16: 0,
+            flex_grow_f16: 0,
+            flex_shrink_f16: 0,
             len_tags: BASE_LEN_TAGS,
             box_flags: encode_dir(dir),
             mode_flags: encode_display(Display::Flex) | (1 << MODE_POS_SHIFT),
@@ -441,15 +459,75 @@ impl CompactStyle {
         }
     }
 
+    #[inline(always)]
+    fn is_full(&self) -> bool {
+        matches!(self.extra.as_deref(), Some(ColdStyle::Full(_)))
+    }
+
+    #[inline(always)]
+    fn full_style(&self) -> Option<&Style> {
+        match self.extra.as_deref() {
+            Some(ColdStyle::Full(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn has_cold_padding(&self) -> bool {
+        matches!(self.extra.as_deref(), Some(ColdStyle::BoxModel(bm)) if bm.has_padding())
+    }
+
+    #[inline(always)]
+    fn inline_pad_raw(&self) -> ([u32; 4], u8) {
+        (
+            [
+                unpack_f16_bits(self.f16_vals[F16_PAD_L]),
+                unpack_f16_bits(self.f16_vals[F16_PAD_R]),
+                unpack_f16_bits(self.f16_vals[F16_PAD_T]),
+                unpack_f16_bits(self.f16_vals[F16_PAD_B]),
+            ],
+            (self.len_tags >> 12) as u8,
+        )
+    }
+
+    #[inline(always)]
+    fn sync_pad_from_box_model(&mut self, pad_sync: Option<([u16; 4], u8)>, cold_pad_active: bool) {
+        if let Some((f16s, pct_mask)) = pad_sync {
+            self.f16_vals[F16_PAD_L..=F16_PAD_B].copy_from_slice(&f16s);
+            self.len_tags = (self.len_tags & 0x0FFF) | ((pct_mask as u16) << 12);
+        } else if cold_pad_active {
+            self.f16_vals[F16_PAD_L..=F16_PAD_B].fill(0);
+            self.len_tags &= 0x0FFF;
+        }
+    }
+
+    /// Returns `[left, top, right, bottom]` padding in px when `self` uses `Length` padding
+    /// (inline or `BoxModel`, with no `Full` style override and no `Percent` padding sides).
+    #[inline(always)]
+    pub(crate) fn inline_length_padding(&self) -> Option<[f32; 4]> {
+        match self.extra.as_deref() {
+            Some(ColdStyle::Full(_)) => None,
+            Some(ColdStyle::BoxModel(bm)) if bm.has_padding() => bm.length_padding(),
+            _ if (self.len_tags >> 12) == 0 => Some([
+                unpack_f16(self.f16_vals[F16_PAD_L]),
+                unpack_f16(self.f16_vals[F16_PAD_T]),
+                unpack_f16(self.f16_vals[F16_PAD_R]),
+                unpack_f16(self.f16_vals[F16_PAD_B]),
+            ]),
+            _ => None,
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn clone_cold(&self) -> Self {
         Self {
-            vals: self.vals,
-            gap_w_bf16: self.gap_w_bf16,
-            gap_h_bf16: self.gap_h_bf16,
-            flex_grow_bf16: self.flex_grow_bf16,
-            flex_shrink_bf16: self.flex_shrink_bf16,
+            size_vals: self.size_vals,
+            f16_vals: self.f16_vals,
+            gap_w_f16: self.gap_w_f16,
+            gap_h_f16: self.gap_h_f16,
+            flex_grow_f16: self.flex_grow_f16,
+            flex_shrink_f16: self.flex_shrink_f16,
             len_tags: self.len_tags,
             box_flags: self.box_flags,
             mode_flags: self.mode_flags,
@@ -461,18 +539,96 @@ impl CompactStyle {
         }
     }
 
+    #[inline(always)]
+    fn apply_inline_resume(&mut self, r: cold::InlineResume) {
+        self.gap_w_f16 = r.gap_w_f16;
+        self.gap_h_f16 = r.gap_h_f16;
+        self.flex_grow_f16 = r.flex_grow_f16;
+        self.flex_shrink_f16 = r.flex_shrink_f16;
+        self.mode_flags = (self.mode_flags & MODE_DISPLAY_MASK) | r.mode_non_display;
+    }
+
+    /// Mutates a non-`Full` style in the compact `BoxModelStyle` cold tier using copy-on-write
+    /// (`Rc::make_mut`), collapsing back to inline (`extra = None`) if all cold properties
+    /// return to their inline-representable values.
+    #[cold]
+    #[inline(never)]
+    fn modify_box_model(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
+        debug_assert!(!self.is_full());
+        if let Some(rc) = &mut self.extra {
+            let (pad_sync, cold_pad_active, outcome) = {
+                let ColdStyle::BoxModel(bm) = Rc::make_mut(rc) else {
+                    unreachable!("caller checked !self.is_full()");
+                };
+                f(bm);
+                let pad_sync = bm.try_pack_padding_inline();
+                let cold_pad_active = bm.has_padding();
+                let outcome = match bm.can_pack_inline() {
+                    Some(resume) => Ok(resume),
+                    None => Err(encode_position(bm.position).unwrap_or(0b11)),
+                };
+                (pad_sync, cold_pad_active, outcome)
+            };
+            self.sync_pad_from_box_model(pad_sync, cold_pad_active);
+            match outcome {
+                Ok(resume) => {
+                    self.apply_inline_resume(resume);
+                    self.extra = None;
+                }
+                Err(pos_code) => {
+                    self.mode_flags =
+                        (self.mode_flags & !MODE_POS_MASK) | (pos_code << MODE_POS_SHIFT);
+                }
+            }
+        } else {
+            let mut bm = BoxModelStyle::from_inline(self);
+            f(&mut bm);
+            let pad_sync = bm.try_pack_padding_inline();
+            let cold_pad_active = bm.has_padding();
+            self.sync_pad_from_box_model(pad_sync, cold_pad_active);
+            if let Some(resume) = bm.can_pack_inline() {
+                self.apply_inline_resume(resume);
+                return;
+            }
+            let pos_code = encode_position(bm.position).unwrap_or(0b11);
+            self.mode_flags = (self.mode_flags & !MODE_POS_MASK) | (pos_code << MODE_POS_SHIFT);
+            self.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
-        let mut next = if let Some(mut b) = self.extra.take() {
-            f(&mut b);
-            Self::from_boxed_style(b)
-        } else {
-            let mut s = self.to_style();
-            f(&mut s);
-            Self::from_style(s)
-        };
+        if let Some(rc) = &mut self.extra
+            && matches!(rc.as_ref(), ColdStyle::Full(_))
+        {
+            let (mut next, tier) = {
+                let ColdStyle::Full(b) = Rc::make_mut(rc) else {
+                    unreachable!();
+                };
+                f(b);
+                Self::pack_inline(b)
+            };
+            if whole {
+                next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
+            }
+            match tier {
+                ColdTier::Full => {
+                    // Reuse the uniquely owned `Rc<ColdStyle::Full(Box<Style>)>` in place.
+                    next.extra = self.extra.take();
+                }
+                ColdTier::BoxModel(bm) => {
+                    next.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
+                }
+                ColdTier::Inline => {}
+            }
+            *self = next;
+            return;
+        }
+        let mut s = self.to_style();
+        f(&mut s);
+        let mut next = Self::from_style(s);
         if whole {
             next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
@@ -598,6 +754,10 @@ impl CompactStyle {
     }
 }
 
+mod cold;
 mod convert;
+mod half;
 mod setters;
+#[cfg(test)]
+mod tests;
 mod traits;

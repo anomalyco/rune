@@ -7,7 +7,9 @@ use rune::{Color, TextStyle, oklch};
 pub const BG: Color = Color::BLACK;
 
 pub fn fg() -> Color {
-    rune::color::hex("#ededed").unwrap_or(Color::WHITE)
+    // Parsed and sRGB-decoded once: views read `fg()` many times per frame.
+    static FG: std::sync::OnceLock<Color> = std::sync::OnceLock::new();
+    *FG.get_or_init(|| rune::color::hex("#ededed").unwrap_or(Color::WHITE))
 }
 pub fn fg2() -> Color {
     Color::WHITE.alpha(0.62)
@@ -75,7 +77,7 @@ impl Bp {
     pub const STEPS: [u16; 6] = [0, 400, 560, 760, 860, 1000];
 
     pub fn of(width: f32) -> Bp {
-        let at = Self::STEPS.iter().rev().copied().find(|&s| width >= f32::from(s)).unwrap_or(0);
+        let at = Self::STEPS.iter().copied().rfind(|&s| width >= f32::from(s)).unwrap_or(0);
         Bp { at }
     }
     /// Under 400: 16 pt gutters.

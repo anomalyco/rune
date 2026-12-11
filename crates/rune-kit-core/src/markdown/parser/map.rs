@@ -163,6 +163,14 @@ impl SpanMap {
     }
 }
 
+/// Boxed table cell source maps kept out of line from [`BlockMap`] so non-table blocks avoid
+/// paying for two `Vec` headers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::markdown) struct TableMap {
+    pub(in crate::markdown) head: Vec<SpanMap>,
+    pub(in crate::markdown) rows: Vec<Vec<SpanMap>>,
+}
+
 /// Source-to-rendered byte mappings parallel to [`Block`], kept beside `Block` so `Block` keeps
 /// its shape.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -170,15 +178,22 @@ pub(in crate::markdown) enum BlockMap {
     Inline(SpanMap),
     Code(SpanMap),
     Diff { open: bool, map: SpanMap },
-    DeepTail { lines: usize, map: SpanMap },
+    DeepTail { lines: u32, map: SpanMap },
     List(Vec<Vec<BlockMap>>),
     Quote(Vec<BlockMap>),
-    Table { head: Vec<SpanMap>, rows: Vec<Vec<SpanMap>> },
+    Table(Box<TableMap>),
     #[default]
     None,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<BlockMap>() <= 48);
+
 impl BlockMap {
+    pub(in crate::markdown) fn table(head: Vec<SpanMap>, rows: Vec<Vec<SpanMap>>) -> Self {
+        Self::Table(Box::new(TableMap { head, rows }))
+    }
+
     pub(in crate::markdown) fn shift_src(mut self, offset: usize) -> Self {
         if offset == 0 {
             return self;
@@ -197,11 +212,11 @@ impl BlockMap {
                     *b = std::mem::take(b).shift_src(offset);
                 }
             }
-            BlockMap::Table { head, rows } => {
-                for m in head {
+            BlockMap::Table(table) => {
+                for m in &mut table.head {
                     m.shift_src(offset);
                 }
-                for row in rows {
+                for row in &mut table.rows {
                     for m in row {
                         m.shift_src(offset);
                     }
@@ -220,7 +235,7 @@ pub(super) fn code_span_content_range(src: &str, range: Range<usize>, rendered: 
     let close = raw[open..].bytes().rev().take_while(|&b| b == b'`').count();
     let mut start = range.start + open;
     let mut end = range.end.saturating_sub(close);
-    if !rendered.chars().all(|c| c == ' ')
+    if !rendered.bytes().all(|b| b == b' ')
         && src.as_bytes().get(start).is_some_and(|b| matches!(b, b' ' | b'\r' | b'\n'))
         && src.as_bytes().get(end.saturating_sub(1)).is_some_and(|b| matches!(b, b' ' | b'\r' | b'\n'))
     {

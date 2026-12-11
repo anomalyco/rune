@@ -1,0 +1,163 @@
+use super::{IME_WINDOW_BYTES, Ime, splits_crlf};
+use crate::TextEdit;
+
+#[test]
+fn empty_secure_and_composing_states() {
+    let mut edit = TextEdit::new("");
+    let w = edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
+    assert_eq!(w.text, "");
+    assert_eq!(w.start, 0);
+    assert_eq!(w.selection, 0..0);
+
+    edit.set_secure(true);
+    edit.replace_text("secret\nline");
+    assert_eq!(edit.ime_text_window(None, IME_WINDOW_BYTES), None);
+
+    edit.set_secure(false);
+    edit.replace_text("dagk\nhell");
+    edit.set_caret(4);
+    let _ = edit.ime(&Ime::Preedit("x".into(), Some((1, 1)), Vec::new()));
+    assert_eq!(edit.ime_text_window(None, IME_WINDOW_BYTES), None);
+}
+
+#[test]
+fn small_multiline_fits_whole_while_ime_text_stays_single_paragraph() {
+    let mut edit = TextEdit::new("dagk\nhell");
+    edit.set_caret(4);
+    let w = edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
+    assert_eq!(w.text, "dagk\nhell");
+    assert_eq!(w.start, 0);
+    assert_eq!(w.selection, 4..4);
+
+    // Existing single-paragraph contract for desktop/iOS reconversion is untouched.
+    let p = edit.ime_text().unwrap();
+    assert_eq!(p.text, "dagk");
+    assert_eq!(p.start, 0);
+    assert_eq!(p.selection, 4..4);
+}
+
+#[test]
+fn origin_holds_inside_budget_and_re_centers_without_ping_pong() {
+    let doc = "line123456\n".repeat(1200); // 13,200 bytes
+    let mut edit = TextEdit::new(&doc);
+    edit.set_caret(0);
+
+    let w0 = edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
+    assert_eq!(w0.start, 0);
+    assert_eq!(w0.text.len(), IME_WINDOW_BYTES);
+
+    // Caret moving across hundreds of lines up to (4096 - 512) keeps origin at 0.
+    let edge = IME_WINDOW_BYTES - (IME_WINDOW_BYTES / 8);
+    for pos in [11, 110, 1100, 2200, edge] {
+        edit.set_caret(pos);
+        let w = edit.ime_text_window(Some(w0.start), IME_WINDOW_BYTES).unwrap();
+        assert_eq!(w.start, 0, "origin should hold at pos={pos}");
+        assert_eq!(w.selection, pos..pos);
+    }
+
+    // Stepping one byte past the margin re-centers with generous slack on both sides.
+    edit.set_caret(edge + 1);
+    let w1 = edit.ime_text_window(Some(w0.start), IME_WINDOW_BYTES).unwrap();
+    assert!(w1.start > 0);
+    assert!(w1.text.len() <= IME_WINDOW_BYTES);
+    assert_eq!(w1.start + w1.selection.start, edge + 1);
+
+    // Stepping back immediately must NOT ping-pong back to 0.
+    edit.set_caret(edge);
+    let w2 = edit.ime_text_window(Some(w1.start), IME_WINDOW_BYTES).unwrap();
+    assert_eq!(w2.start, w1.start);
+    assert_eq!(w2.start + w2.selection.start, edge);
+}
+
+#[test]
+fn eof_typing_above_budget_keeps_origin_steady() {
+    let mut edit = TextEdit::new(&"a".repeat(5000));
+    edit.set_caret(5000);
+    let first = edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
+    let origin = first.start;
+    assert!(origin > 0);
+    assert_eq!(first.start + first.text.len(), 5000);
+
+    // Appending 1,500 bytes at EOF must keep the exact same origin (no per-keystroke shift).
+    for _ in 0..1500 {
+        edit.insert("x");
+        let w = edit.ime_text_window(Some(origin), IME_WINDOW_BYTES).unwrap();
+        assert_eq!(w.start, origin);
+        assert!(w.text.len() <= IME_WINDOW_BYTES);
+        assert_eq!(w.start + w.selection.end, edit.text.len());
+    }
+}
+
+#[test]
+fn huge_doc_and_multibyte_emoji_and_crlf_stay_bounded_and_valid() {
+    // 64+ KiB document of 4-byte emoji + CRLF pairs so raw slices frequently land mid-scalar
+    // or between '\r' and '\n'.
+    let unit = "😀aé日\r\n"; // 4 + 1 + 2 + 3 + 2 = 12 bytes
+    let doc = unit.repeat(6000); // 72,000 bytes
+    let mut edit = TextEdit::new(&doc);
+
+    let mut prev = None;
+    for step in (0..doc.len()).step_by(337) {
+        let pos = doc.floor_char_boundary(step);
+        edit.set_caret(pos);
+        let w = edit.ime_text_window(prev, IME_WINDOW_BYTES).unwrap();
+        assert!(w.text.len() <= IME_WINDOW_BYTES);
+        assert!(doc.is_char_boundary(w.start));
+        assert!(doc.is_char_boundary(w.start + w.text.len()));
+        assert!(!splits_crlf(&doc, w.start));
+        assert!(!splits_crlf(&doc, w.start + w.text.len()));
+        assert_eq!(&doc[w.start..w.start + w.text.len()], w.text);
+        assert_eq!(w.start + w.selection.start, pos);
+        assert_eq!(w.selection.start, w.selection.end);
+        // Valid Rust &str never starts/ends with an unpaired UTF-16 surrogate.
+        assert!(char::decode_utf16(w.text.encode_utf16()).all(|r| r.is_ok()));
+        prev = Some(w.start);
+    }
+
+    // Single-line text larger than budget is strictly bounded too.
+    let single = "😀".repeat(2000); // 8,000 bytes
+    let mut s_edit = TextEdit::new(&single);
+    s_edit.set_caret(4000);
+    let sw = s_edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
+    assert!(sw.text.len() <= IME_WINDOW_BYTES);
+    assert_eq!(sw.start + sw.selection.start, 4000);
+
+    // Oversized selection (e.g. Select All on 72 KiB) returns None instead of cloning.
+    edit.set_selection(0, doc.len());
+    assert_eq!(edit.ime_text_window(prev, IME_WINDOW_BYTES), None);
+
+    // Invalid mid-char prev_start after external mutation safely re-centers.
+    let emoji_doc = "😀".repeat(2000);
+    let mut e2 = TextEdit::new(&emoji_doc);
+    e2.set_caret(4000);
+    let w = e2.ime_text_window(Some(2001), IME_WINDOW_BYTES).unwrap();
+    assert!(emoji_doc.is_char_boundary(w.start));
+    assert_eq!(w.start + w.selection.start, 4000);
+}
+
+#[test]
+fn exact_budget_crlf_boundary_and_shrink_no_ping_pong() {
+    // Caret right between '\r' and '\n' with full-budget selection stays within max_bytes.
+    let mut edit = TextEdit::new("ab\r\ncd");
+    edit.anchor = 3; // between '\r' and '\n'
+    edit.focus = 5;
+    let w = edit.ime_text_window(None, 2).unwrap();
+    assert_eq!(w.text.len(), 2);
+    assert_eq!(w.start, 3);
+    assert_eq!(w.selection, 0..2);
+
+    // Crossing 4096 -> 4097 re-centers; deleting back to 4096 holds the new origin.
+    let mut grow = TextEdit::new(&"z".repeat(IME_WINDOW_BYTES));
+    grow.set_caret(IME_WINDOW_BYTES);
+    let at_cap = grow.ime_text_window(Some(0), IME_WINDOW_BYTES).unwrap();
+    assert_eq!(at_cap.start, 0);
+
+    grow.insert("z");
+    let over = grow.ime_text_window(Some(0), IME_WINDOW_BYTES).unwrap();
+    assert!(over.start > 0);
+
+    grow.set_selection(IME_WINDOW_BYTES, IME_WINDOW_BYTES + 1);
+    grow.insert("");
+    let back = grow.ime_text_window(Some(over.start), IME_WINDOW_BYTES).unwrap();
+    assert_eq!(back.start, over.start);
+}

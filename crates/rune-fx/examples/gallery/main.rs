@@ -12,6 +12,7 @@ use scenes::{fling, scene};
 
 use rune::render::{Gpu, Offscreen, write_png};
 use rune_fx::*;
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use ui::{col, TextAtlas, UiInst, UiRenderer};
@@ -496,7 +497,7 @@ fn timings() -> String {
         let sources: Vec<&wgpu::TextureView> = vec![&ctx.pyramid.view, &src_view];
         let frame = FxFrame { viewport: [w, h], scale: S, layers: &layers, backdrop: Some(&ctx.backdrop_view), sources: &sources };
         let stats = ctx.fx.prepare(&ctx.device, &ctx.queue, &frame);
-        let mut samples = Vec::new();
+        let mut samples = Vec::with_capacity(24);
         for round in 0..4 {
             let mut enc = ctx.device.create_command_encoder(&Default::default());
             for k in 0..8u32 {
@@ -526,10 +527,19 @@ fn timings() -> String {
             }
             rbuf.unmap();
         }
-        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
         let med = if samples.is_empty() { f64::NAN } else { samples[samples.len() / 2] };
         let c = layers[0].fx.cost();
-        out += &format!("| {name} | {} | {} | {} | {} | {:.3} |\n", stats.pixels, c.samples, c.alu, if c.backdrop { "yes" } else { "" }, med);
+        writeln!(
+            out,
+            "| {name} | {} | {} | {} | {} | {:.3} |",
+            stats.pixels,
+            c.samples,
+            c.alu,
+            if c.backdrop { "yes" } else { "" },
+            med
+        )
+        .ok();
     }
     // Empty pass baseline.
     out

@@ -8,7 +8,6 @@
 //! on native Metal, so averaging runs in hardware-decoded linear space — [`MipmapGenerator`]
 //! encodes cached bilinear fullscreen-triangle render passes across every array layer and mip.
 
-use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
@@ -325,7 +324,9 @@ struct DownsampleCache {
     sampler: Sampler,
     bind_group_layout: BindGroupLayout,
     pipeline_layout: PipelineLayout,
-    pipelines: HashMap<TextureFormat, RenderPipeline>,
+    /// One pipeline per target format; a generator sees one or two formats, so a linear scan of
+    /// a small `Vec` beats SipHash-hashing `TextureFormat` on every lookup.
+    pipelines: Vec<(TextureFormat, RenderPipeline)>,
 }
 
 impl DownsampleCache {
@@ -375,40 +376,42 @@ impl DownsampleCache {
             sampler,
             bind_group_layout,
             pipeline_layout,
-            pipelines: HashMap::new(),
+            pipelines: Vec::new(),
         }
     }
 
     fn ensure_pipeline(&mut self, device: &Device, format: TextureFormat) {
+        if self.pipelines.iter().any(|(f, _)| *f == format) {
+            return;
+        }
         let shader = &self.shader;
         let layout = &self.pipeline_layout;
-        let _inserted = self.pipelines.entry(format).or_insert_with(|| {
-            device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some("rune_gpu mipmap downsample pipeline"),
-                layout: Some(layout),
-                vertex: VertexState {
-                    module: shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(FragmentState {
-                    module: shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("rune_gpu mipmap downsample pipeline"),
+            layout: Some(layout),
+            vertex: VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
+        self.pipelines.push((format, pipeline));
     }
 }
 
@@ -487,7 +490,8 @@ impl MipmapGenerator {
                     .cache
                     .get_or_insert_with(|| DownsampleCache::new(&self.device));
                 cache.ensure_pipeline(&self.device, texture.format());
-                let Some(pipeline) = cache.pipelines.get(&texture.format()) else {
+                let format = texture.format();
+                let Some((_, pipeline)) = cache.pipelines.iter().find(|(f, _)| *f == format) else {
                     return Err(MipmapError::UnsupportedFormat(texture.format()));
                 };
                 let layers = texture.depth_or_array_layers();

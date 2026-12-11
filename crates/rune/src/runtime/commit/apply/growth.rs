@@ -136,7 +136,7 @@ impl RuntimeCore {
         // live tail (`live_rows`) closes the rows it loses even when no input caused the
         // commit, as it grows the ones it gains: a Retry row clearing glides shut.
         let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
-        let (mut opened, mut shut) = (Vec::new(), Vec::new());
+        let (mut opened, mut shut) = (apply_scratch::take_cleared(&mut scratch.opened), apply_scratch::take_cleared(&mut scratch.shut));
         let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
         let mut order = std::mem::take(&mut scratch.order);
         let mut order_seen = std::mem::take(&mut scratch.order_seen);
@@ -167,7 +167,7 @@ impl RuntimeCore {
         let pad_top = rows.first().map_or(stack.pad_top, |&j| nodes[j].target[1] - ctop);
         stack.pad_bottom = rows.last().map_or(nodes[c].target[3] - ctop - pad_top, |&j| nodes[c].target[3] - nodes[j].target[3]);
         stack.pad_top = pad_top;
-        let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, Vec::new(), Vec::new());
+        let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
         for &j in rows {
             let id = nodes[j].id;
             let mut h = nodes[j].target[3] - nodes[j].target[1];
@@ -201,7 +201,8 @@ impl RuntimeCore {
                     && let Some(laid) = &nodes[k].text_layout()
                 {
                     let n = &nodes[k];
-                    let width = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]) * scale;
+                    let ins = self.tree.tables.node_inset(n);
+                    let width = (n.target[2] - n.target[0] - ins[0] - ins[2]) * scale;
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
             }
@@ -253,12 +254,12 @@ impl RuntimeCore {
         }
         // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
         // the track's own height, or the row would jump to where it stood two commits ago.
-        if stack.handoff.row() != running_handoff && let row_reorder::handoff::Handoff::Growing { rows, .. } = &mut stack.handoff {
-            for (id, from, _) in rows { if let Some(g) = self.motion.grows.get(id) { *from = g.h; } }
+        if stack.handoff.row() != running_handoff {
+            stack.handoff.sync_row_heights(&self.motion.grows);
         }
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
-        if !held_folds.is_empty() { self.give_way(nodes, c, &std::mem::take(&mut held_folds)); }
+        if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }
         if !reopened.is_empty() {
             let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
             let mut remaining_spare = self.viewport_spare(nodes, c, stack_h);
@@ -306,6 +307,8 @@ impl RuntimeCore {
                 self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
             }));
         }
+        opened.clear(); shut.clear(); reopened.clear(); held_folds.clear();
+        (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds) = (opened, shut, reopened, held_folds);
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
     }

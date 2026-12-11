@@ -112,9 +112,9 @@ impl AnyHost for Host {
         // running link, a timer due sooner than a frame waits a frame (`timer_deadline`).
         let now = crate::time::now();
         let win = self.win.as_ref();
-        // A frame waiting for room in the swap chain comes when there is (`slot`): its timers
-        // would turn the loop at once until then.
-        let runtime = self.poll_deadline().filter(|_| !win.is_some_and(|w| w.paced() || w.waits_for_slot()));
+        // A paced window (display link or swap-chain slot wait) wakes on its own cadence.
+        let paced = win.is_some_and(|w| w.paced() || w.waits_for_slot());
+        let runtime = self.poll_deadline().filter(|_| !paced);
         // A due timer whose frame is still on its way takes the frame's bound instead
         // (`TimerFrame`), so the loop sleeps rather than waking at once for a frame that can't
         // come.
@@ -150,7 +150,7 @@ impl AnyHost for Host {
             .chain(look_deadline(win, self.life))
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
-            .chain(self.rest.deadline())
+            .chain(self.rest.wake_deadline(paced, now))
             .chain(self.retire.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
@@ -402,7 +402,7 @@ impl Host {
     }
 
     /// Runs `f` inside the app's turn scope, entered once however deep the turn's calls go.
-    fn in_turn<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(in crate::window::host) fn in_turn<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         if self.turn != Turn::Between || !self.app.enter_turn() { return f(self); }
         struct Guard<'a>(&'a mut Host);
         impl Drop for Guard<'_> {

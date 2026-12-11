@@ -86,9 +86,14 @@ pub struct HeadlessDiff {
 
 impl HeadlessDiff {
     /// Creates a headless virtualized diff builder keyed `key`.
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: None,
             estimated_row_height: 20.0,
             page_step: 20,
@@ -218,7 +223,7 @@ impl HeadlessDiff {
             let prefix_b = self.key.clone();
             let render_row = self.render_row;
             let list = col()
-                .key(format!("{}-rows", self.key))
+                .key([self.key.as_str(), "-rows"].concat())
                 .role("list")
                 .w_full()
                 .growth(GrowthSpec::default())
@@ -237,13 +242,12 @@ impl HeadlessDiff {
                         let Some(row) = st.visible_rows().get(i) else {
                             return el();
                         };
-                        let key = row.element_key(&prefix_b);
                         let mut node = match &render_row {
                             Some(r) => r(s, i, row),
                             None => el(),
                         };
                         if node.key_ref().is_none() {
-                            node = node.key(key);
+                            node = node.key(row.element_key(&prefix_b));
                         }
                         node
                     },

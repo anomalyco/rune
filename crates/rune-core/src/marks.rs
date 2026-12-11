@@ -48,11 +48,20 @@
 //!     IME sync), `frame.first.gpu_done`, `frame.first.on_display` (real display timestamp when
 //!     reported by Metal or Wayland `wp_presentation`), `text.complete`, `window.uncovered` /
 //!     `window.shown`.
+//! - **After the first frame (opt-in startup spans):** `startup.<step>.begin` /
+//!   `startup.<step>.end` pairs and outcome notes for each step a window takes once its first
+//!   frame is up, and `startup.input.first`. See [`spans()`] and [`record_spans`].
 
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::time::Instant;
+
+mod spans;
+pub use spans::{
+    Span, first_input, next_span, pair_spans, record_spans, span_end, span_note, span_start, spans,
+    spans_on, timed,
+};
 
 #[derive(Default)]
 struct Book {
@@ -73,6 +82,8 @@ struct LocalStore {
     key_handled: bool,
     press_arrived: bool,
     press_handled: bool,
+    spans: bool,
+    first_input: bool,
 }
 
 static BOOK: Mutex<Book> = Mutex::new(Book { marks: Vec::new(), metrics: Vec::new(), notes: Vec::new() });

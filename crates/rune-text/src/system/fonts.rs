@@ -155,6 +155,7 @@ impl TextSystem {
             None,
         );
         text.script_fonts_epoch = script_fonts_epoch;
+        text.lazy_pua_reg_epoch = fonts::lazy_pua::reg_epoch();
         text.follow_full_faces();
         text.load_installed(families.0);
         text.load_installed(families.1);
@@ -260,6 +261,7 @@ impl TextSystem {
             system_faces: Default::default(),
             family_aliases: Default::default(),
             family_stacks: Default::default(),
+            feature_cache: Default::default(),
             installed: Default::default(),
             installed_lists: Default::default(),
             #[cfg(test)]
@@ -305,6 +307,8 @@ impl TextSystem {
             outline_coords: Default::default(),
             instance_id: next_instance_id(),
             isolated: false,
+            local_lazy_pua: None,
+            lazy_pua_reg_epoch: 0,
             system_fonts: None,
             measurer: None,
         }

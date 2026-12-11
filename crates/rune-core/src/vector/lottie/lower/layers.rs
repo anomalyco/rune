@@ -1,0 +1,274 @@
+//! Lower composition layers and their parent chains into retained groups.
+
+use std::collections::HashMap;
+
+use rustc_hash::FxHashMap;
+use serde_json::{Map, Value};
+
+use crate::color::Color;
+use crate::shape::Path;
+use crate::vector::{MAX_GROUP_DEPTH, Track, VectorGroup, VectorMatte, VectorMatteMode, VectorNode, VectorShape};
+use crate::vector::lottie::anim::{LowerCtx, TimeMap, path_track_vertex_count};
+use crate::vector::lottie::compose::parse_transform;
+use crate::vector::lottie::limits::{LottieError, LottieWarningKind};
+use crate::vector::lottie::parse::{field_array, field_bool, field_f32, field_f64, field_i64, field_str, parse_hex_color};
+use crate::vector::lottie::shapes::lower_shape_items;
+
+use super::masks::{extract_layer_mask, extract_matte_path};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_layers<'a>(
+    layers: &'a [Value],
+    comp_ip: f64,
+    comp_op: f64,
+    comp_dur: f32,
+    time: TimeMap,
+    precomps: &HashMap<&'a str, &'a Map<String, Value>>,
+    precomp_stack: &mut Vec<&'a str>,
+    depth: usize,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Vec<VectorNode>, LottieError> {
+    ctx.count_layers(layers.len())?;
+    ctx.count_walk_steps(layers.len().max(1))?;
+
+    let mut by_ind: FxHashMap<i64, usize> =
+        FxHashMap::with_capacity_and_hasher(layers.len(), Default::default());
+    let mut matte_sources = vec![false; layers.len()];
+
+    for (idx, lv) in layers.iter().enumerate() {
+        let Some(layer) = lv.as_object() else { continue };
+        if let Some(ind) = field_i64(layer, "ind") {
+            by_ind.insert(ind, idx);
+        }
+        if field_bool(layer, "td") {
+            matte_sources[idx] = true;
+        }
+    }
+
+    for (idx, lv) in layers.iter().enumerate() {
+        let Some(layer) = lv.as_object() else { continue };
+        let tt = field_i64(layer, "tt").unwrap_or(0);
+        if (1..=4).contains(&tt) {
+            if let Some(tp) = field_i64(layer, "tp") {
+                if let Some(&src) = by_ind.get(&tp) {
+                    matte_sources[src] = true;
+                }
+            } else if idx > 0 {
+                matte_sources[idx - 1] = true;
+            }
+        }
+    }
+
+    let mut matte_cache: FxHashMap<usize, Option<Track<Path>>> = FxHashMap::default();
+    let mut out = Vec::new();
+    for idx in (0..layers.len()).rev() {
+        if matte_sources[idx] {
+            continue;
+        }
+        let Some(layer) = layers[idx].as_object() else { continue };
+        if field_bool(layer, "hd") {
+            continue;
+        }
+
+        if field_bool(layer, "ddd") {
+            ctx.warn(LottieWarningKind::ThreeDLayerFlattened, "3D layers are flattened to 2D");
+        }
+        if field_i64(layer, "bm").is_some_and(|bm| bm != 0) {
+            ctx.warn(
+                LottieWarningKind::UnsupportedBlendMode,
+                "non-normal blend modes degrade to source-over",
+            );
+        }
+        if field_array(layer, "ef").is_some_and(|ef| !ef.is_empty()) {
+            ctx.warn(LottieWarningKind::UnsupportedEffect, "layer effects are ignored");
+        }
+
+        let ty = field_i64(layer, "ty").unwrap_or(-1);
+        if ty == 3 {
+            continue;
+        }
+        if ty == 2 {
+            ctx.warn(LottieWarningKind::ImageLayerSkipped, "image layers are skipped");
+            continue;
+        }
+        if ty == 5 {
+            ctx.warn(LottieWarningKind::TextLayerSkipped, "text layers are skipped");
+            continue;
+        }
+        if !matches!(ty, 0 | 1 | 4) {
+            ctx.warn(LottieWarningKind::UnsupportedLayerType, "unsupported layer type skipped");
+            continue;
+        }
+
+        let l_ip = field_f64(layer, "ip").unwrap_or(comp_ip);
+        let l_op = field_f64(layer, "op").unwrap_or(comp_op);
+        let start_s = time.frame_to_raw_secs(l_ip).max(0.0) as f32;
+        let end_s = time.frame_to_raw_secs(l_op).max(0.0) as f32;
+        if end_s <= start_s + 1e-6 {
+            continue;
+        }
+
+        let children = match ty {
+            4 => {
+                if let Some(shapes) = field_array(layer, "shapes") {
+                    lower_shape_items(shapes, time, None, depth + 1, ctx)?
+                } else {
+                    Vec::new()
+                }
+            }
+            1 => {
+                let sw = field_f32(layer, "sw").unwrap_or(0.0);
+                let sh = field_f32(layer, "sh").unwrap_or(0.0);
+                let sc = field_str(layer, "sc").and_then(parse_hex_color).unwrap_or(Color::BLACK);
+                if sw > 0.0 && sh > 0.0 {
+                    ctx.count_shape()?;
+                    vec![VectorNode::Shape(VectorShape::rect([0.0, 0.0, sw, sh]).fill_color(sc))]
+                } else {
+                    Vec::new()
+                }
+            }
+            0 => {
+                let Some(ref_id) = field_str(layer, "refId") else {
+                    ctx.warn(LottieWarningKind::MissingPrecompAsset, "precomp layer missing refId");
+                    continue;
+                };
+                if precomp_stack.contains(&ref_id) || precomp_stack.len() >= ctx.limits.max_precomp_depth {
+                    return Err(LottieError::PrecompDepthExceeded {
+                        max: ctx.limits.max_precomp_depth,
+                    });
+                }
+                let Some(asset) = precomps.get(ref_id) else {
+                    ctx.warn(LottieWarningKind::MissingPrecompAsset, "precomp asset not found");
+                    continue;
+                };
+                let st = field_f64(layer, "st").unwrap_or(0.0);
+                let sr = field_f64(layer, "sr").unwrap_or(1.0);
+                let child_time = time.child(st, sr);
+                precomp_stack.push(ref_id);
+                let res = if let Some(sub_layers) = field_array(asset, "layers") {
+                    lower_layers(
+                        sub_layers,
+                        comp_ip,
+                        comp_op,
+                        comp_dur,
+                        child_time,
+                        precomps,
+                        precomp_stack,
+                        depth + 1,
+                        ctx,
+                    )
+                } else {
+                    Ok(Vec::new())
+                };
+                precomp_stack.pop();
+                res?
+            }
+            _ => Vec::new(),
+        };
+
+        if children.is_empty() {
+            continue;
+        }
+
+        let (xform, opacity) = parse_transform(layer.get("ks"), time, ctx)?;
+        let mut group = VectorGroup::new().transform(xform).opacity(opacity);
+        if let Some(nm) = field_str(layer, "nm") {
+            group = group.name(nm);
+        }
+        if start_s > 1e-4 || (comp_dur > 0.0 && end_s + 1e-4 < comp_dur) {
+            group = group.time_range(start_s, end_s);
+        }
+        if let Some(clip) = extract_layer_mask(layer, time, ctx)? {
+            group = group.clip(clip);
+        }
+        for child in children {
+            group.push(child);
+        }
+
+        // Track matte operates in the layer's parent coordinate space.
+        let mut wrapped = group;
+        let tt = field_i64(layer, "tt").unwrap_or(0);
+        if (1..=4).contains(&tt) {
+            let mode = match tt {
+                1 => VectorMatteMode::Alpha,
+                2 => VectorMatteMode::AlphaInverted,
+                3 => VectorMatteMode::Luma,
+                _ => VectorMatteMode::LumaInverted,
+            };
+            if mode != VectorMatteMode::Alpha {
+                ctx.warn(
+                    LottieWarningKind::UnsupportedMatteMode,
+                    "inverted and luma track mattes degrade on the shape backend",
+                );
+            }
+            let src_idx = if let Some(tp) = field_i64(layer, "tp") {
+                by_ind.get(&tp).copied()
+            } else {
+                idx.checked_sub(1)
+            };
+            if let Some(s_idx) = src_idx {
+                let matte_path = if let Some(cached) = matte_cache.get(&s_idx) {
+                    if let Some(path) = cached {
+                        let verts = path_track_vertex_count(path);
+                        if verts > 0 {
+                            ctx.count_vertices(verts)?;
+                        }
+                        let keys = path.key_count();
+                        if keys > 0 {
+                            ctx.count_keyframes(keys)?;
+                        }
+                    }
+                    cached.clone()
+                } else {
+                    let extracted = match layers[s_idx].as_object() {
+                        Some(src_layer) => extract_matte_path(src_layer, time, ctx)?,
+                        None => None,
+                    };
+                    matte_cache.insert(s_idx, extracted.clone());
+                    extracted
+                };
+                if let Some(matte_path) = matte_path {
+                    wrapped = VectorGroup::new()
+                        .matte(VectorMatte::new(mode, matte_path))
+                        .group(wrapped);
+                }
+            }
+        }
+
+        // Apply ancestor parent transform chain (transforms only, matching After Effects).
+        let final_group = wrap_with_parents(layer, wrapped, layers, &by_ind, time, ctx)?;
+        out.push(VectorNode::Group(final_group));
+    }
+
+    Ok(out)
+}
+
+fn wrap_with_parents(
+    layer: &Map<String, Value>,
+    mut group: VectorGroup,
+    layers: &[Value],
+    by_ind: &FxHashMap<i64, usize>,
+    time: TimeMap,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<VectorGroup, LottieError> {
+    let mut visited: Vec<i64> = Vec::new();
+    if let Some(ind) = field_i64(layer, "ind") {
+        visited.push(ind);
+    }
+    let mut cur_parent = field_i64(layer, "parent");
+    let mut hops = 0usize;
+    while let Some(pid) = cur_parent {
+        if hops >= MAX_GROUP_DEPTH / 2 || visited.contains(&pid) {
+            ctx.warn(LottieWarningKind::ParentCycleBroken, "cyclic layer parent chain broken");
+            break;
+        }
+        visited.push(pid);
+        hops += 1;
+        let Some(&p_idx) = by_ind.get(&pid) else { break };
+        let Some(p_layer) = layers[p_idx].as_object() else { break };
+        let (p_xform, _) = parse_transform(p_layer.get("ks"), time, ctx)?;
+        group = VectorGroup::new().transform(p_xform).group(group);
+        cur_parent = field_i64(p_layer, "parent");
+    }
+    Ok(group)
+}

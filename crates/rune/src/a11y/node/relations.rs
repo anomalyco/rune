@@ -129,7 +129,7 @@ pub(crate) fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
 /// Whether node `j` and its ancestors pass non-modal accessibility visibility checks.
 pub(in crate::a11y) fn in_tree_visible(view: SemanticView<'_>, j: usize) -> bool {
     let hidden = |n: &Node| {
-        n.is_moved_stub() || n.a11y.hidden || n.hidden || n.vis.opacity <= 0.01
+        n.is_moved_stub() || n.a11y.hidden || n.hidden() || n.vis.opacity <= 0.01
             || view.is_exiting(n.id) || !view.scene_contains(n.id)
     };
     let nodes = view.nodes();
@@ -164,15 +164,16 @@ pub(in crate::a11y) fn in_tree(view: SemanticView<'_>, j: usize) -> bool {
 /// `RUNE_A11Y_WARN=0` silences it.
 #[cfg(debug_assertions)]
 pub(crate) fn warn_nameless(view: SemanticView<'_>) {
-    use std::{collections::HashSet, sync::{Mutex, OnceLock}};
+    use std::sync::{Mutex, OnceLock};
     static ON: OnceLock<bool> = OnceLock::new();
-    static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    // Fx-hashed: keys are the app's own element paths (trusted), not external input.
+    static WARNED: Mutex<Option<rustc_hash::FxHashSet<String>>> = Mutex::new(None);
     if !*ON.get_or_init(|| std::env::var_os("RUNE_A11Y_WARN").is_none_or(|v| v != "0")) { return; }
     let rels = Relations::lazy();
     let nodes = view.nodes();
     for (i, n) in nodes.iter().enumerate() {
         let field = n.input.is_some();
-        if n.path.is_empty() || n.a11y.hidden || n.hidden || n.inert || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { continue; }
+        if n.path.is_empty() || n.a11y.hidden || n.hidden() || n.inert() || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { continue; }
         if super::acc_author_name(n, |k| rels.keyed(view, i, k).map(|j| words(view, j))).is_some() { continue; }
         if !field && (n.text_spec().is_some_and(|t| !text::spoken_text(t).trim().is_empty()) || !content_name(view, i).is_empty()) { continue; }
         if help_name(view, i).is_some() { continue; }
@@ -191,7 +192,7 @@ pub(crate) fn keyed(view: SemanticView<'_>, i: usize, key: &str) -> Option<usize
     let nodes = view.nodes();
     let mut scope = nodes[i].parent();
     while let Some(s) = scope {
-        if let Some(j) = find_in_scope(nodes, s, |j| j != i && nodes[j].named(key) && !nodes[j].hidden && !view.subtree_exiting(j)) {
+        if let Some(j) = find_in_scope(nodes, s, |j| j != i && nodes[j].named(key) && !nodes[j].hidden() && !view.subtree_exiting(j)) {
             return Some(j);
         }
         scope = nodes[s].parent();
@@ -201,8 +202,8 @@ pub(crate) fn keyed(view: SemanticView<'_>, i: usize, key: &str) -> Option<usize
 
 /// Node `j`'s words as a name: its label, else its text, else the text inside it.
 pub(crate) fn words(view: SemanticView<'_>, j: usize) -> String {
+    if view.node_is_secure(j) { return String::new(); }
     let n = &view.nodes()[j];
-    if n.is_secure() { return String::new(); }
     n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
         .or_else(|| n.text_spec().filter(|_| n.input.is_none()).map(|t| text::spoken_text(t).trim().to_owned()))
         .unwrap_or_else(|| content_name(view, j))

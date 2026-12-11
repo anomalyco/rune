@@ -234,7 +234,11 @@ impl LineBuilder<'_> {
             return;
         }
         self.spoken.push_str(label);
-        let count = label.chars().count();
+        let count = if label.is_ascii() {
+            label.len()
+        } else {
+            label.chars().count()
+        };
         let base_x = if p.min_x.is_finite() { p.min_x } else { 0.0 };
         let total_w = if p.min_x.is_finite() && p.max_x.is_finite() {
             (p.max_x - p.min_x).max(0.0)
@@ -474,7 +478,14 @@ fn strip_line(
         ws.retain(|&w| (w as usize) < word_len);
         ws
     } else {
-        let mut ws = Vec::with_capacity(line.word_starts.len());
+        let starts_word = line_idx > 0
+            && !line.continues_line
+            && word_len > 0
+            && vis_text.chars().next().is_some_and(|c| !c.is_whitespace());
+        let mut ws = Vec::with_capacity(line.word_starts.len() + usize::from(starts_word));
+        if starts_word {
+            ws.push(0);
+        }
         for &w in &line.word_starts {
             let wi = usize::from(w);
             let Some(&mapped) = old_to_new.get(wi) else { continue };
@@ -488,14 +499,6 @@ fn strip_line(
             if ws.last().is_none_or(|&prev| prev < m) {
                 ws.push(m);
             }
-        }
-        if line_idx > 0
-            && !line.continues_line
-            && word_len > 0
-            && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
-            && ws.first() != Some(&0)
-        {
-            ws.insert(0, 0);
         }
         ws
     };

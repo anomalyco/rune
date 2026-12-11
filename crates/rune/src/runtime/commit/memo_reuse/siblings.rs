@@ -34,7 +34,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
     parent: usize,
     parent_path: &str,
     inherited: InheritedFlatten,
-    hover_within: &Option<Rc<(Anim, Anim)>>,
+    hover_within: Option<(Anim, Anim)>,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
@@ -52,7 +52,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
     if flat.len == 0 || end > ctx.old_present_len || end > ctx.old_nodes.len() {
         return false;
     }
-    if flat.inherited != inherited || flat.hover_within.as_deref() != hover_within.as_deref() {
+    if flat.inherited != inherited || flat.hover_within != hover_within {
         return false;
     }
     let old_slice = &ctx.old_nodes[flat.start..end];
@@ -75,6 +75,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
             || old.path.is_empty()
             || old.is_secure()
             || old.input.is_some()
+            || old.has_table_overflow()
             || !taffy.can_reuse(old.id.0, old.taffy)
         {
             return false;
@@ -157,7 +158,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
             });
             n.target = [0.0; 4];
             n.local = MRect::ZERO;
-            n.inset = [0.0; 4];
+            n.clear_inset();
             n
         } else {
             let old = &ctx.old_nodes[old_idx];
@@ -298,12 +299,11 @@ fn retained_output_blocks_sibling_reuse(el: &El) -> bool {
 pub(in crate::runtime) fn take_retained_sibling_candidate(
     el: &El,
     allow: bool,
-) -> Option<Rc<crate::memo::Built>> {
+) -> Option<crate::memo::BuiltRc> {
     allow
         .then(|| {
-            el.memo_built()
+            el.memo_built_rc()
                 .filter(|b| b.retained_siblings.is_some() && super::same_root_el(el, b, false))
-                .cloned()
         })
         .flatten()
 }
@@ -313,7 +313,7 @@ pub(in crate::runtime) fn take_retained_sibling_candidate(
 pub(in crate::runtime) fn attach_retained_sibling_plan(
     el: &mut El,
     path: &str,
-    built: Rc<crate::memo::Built>,
+    built: crate::memo::BuiltRc,
     focused: Option<&str>,
     retained: &crate::memo::retained::RetainedRegistry,
 ) {

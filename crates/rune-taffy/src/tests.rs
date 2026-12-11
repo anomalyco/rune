@@ -2,8 +2,8 @@
 
 use crate::prelude::*;
 use crate::{
-    BaselineLayoutStore, BaselineTaffyTree, BoxLayout, CompactCache, CompactStyle, LayoutStore, SlotId,
-    baseline_storage_stats,
+    BaselineLayoutStore, BaselineTaffyTree, BoxLayout, CacheOverflowPool, CompactCache, CompactStyle, LayoutStore,
+    NO_OVERFLOW, SlotId, baseline_storage_stats,
 };
 use core::mem::size_of;
 use taffy::geometry::{Line, Point, Rect, Size};
@@ -12,8 +12,10 @@ use taffy::tree::{Baselines, CollapsibleMarginSet, LayoutInput, LayoutOutput, Re
 
 #[test]
 fn compact_types_stay_within_size_budgets() {
-    assert_eq!(size_of::<CompactStyle>(), 64);
-    assert_eq!(size_of::<CompactCache>(), 96);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(size_of::<CompactStyle>(), 48);
+    assert!(size_of::<CompactStyle>() <= 48);
+    assert_eq!(size_of::<CompactCache>(), 64);
     assert_eq!(size_of::<BoxLayout>(), 32);
 }
 
@@ -126,25 +128,28 @@ fn compact_cache_preserves_second_chance_and_overflow_semantics() {
     };
     let make_out = |w: f32| LayoutOutput::from_outer_size(Size { width: w, height: w * 2.0 });
 
+    let mut pool = CacheOverflowPool::new();
+    let mut overflow = NO_OVERFLOW;
     let mut cache = CompactCache::new();
-    cache.store(&make_input(0.0), make_out(0.0));
-    cache.store(&make_input(1.0), make_out(1.0));
-    assert_eq!(cache.heap_bytes(), 0);
+    cache.store(&mut overflow, &mut pool, &make_input(0.0), make_out(0.0));
+    assert_eq!(overflow, NO_OVERFLOW);
+    assert_eq!(pool.heap_bytes(), 0);
 
-    for w in 2..9 {
-        cache.store(&make_input(w as f32), make_out(w as f32));
+    for w in 1..9 {
+        cache.store(&mut overflow, &mut pool, &make_input(w as f32), make_out(w as f32));
     }
-    assert!(cache.heap_bytes() > 0);
-    cache.store(&make_input(9.0), make_out(9.0));
-    assert_eq!(cache.get(&make_input(1.0)), Some(make_out(1.0)));
-    cache.store(&make_input(10.0), make_out(10.0));
-    assert_eq!(cache.get(&make_input(1.0)), Some(make_out(1.0)));
-    assert_eq!(cache.get(&make_input(2.0)), None);
+    assert_ne!(overflow, NO_OVERFLOW);
+    assert!(pool.heap_bytes() > 0);
+    cache.store(&mut overflow, &mut pool, &make_input(9.0), make_out(9.0));
+    assert_eq!(cache.get(overflow, &pool, &make_input(1.0)), Some(make_out(1.0)));
+    cache.store(&mut overflow, &mut pool, &make_input(10.0), make_out(10.0));
+    assert_eq!(cache.get(overflow, &pool, &make_input(1.0)), Some(make_out(1.0)));
+    assert_eq!(cache.get(overflow, &pool, &make_input(2.0)), None);
 
     let mut collapse = make_out(99.0);
     collapse.top_margin = CollapsibleMarginSet::from_margin(8.0);
-    cache.store(&make_input(99.0), collapse);
-    assert_eq!(cache.get(&make_input(99.0)), None);
+    cache.store(&mut overflow, &mut pool, &make_input(99.0), collapse);
+    assert_eq!(cache.get(overflow, &pool, &make_input(99.0)), None);
 }
 
 #[test]

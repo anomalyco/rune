@@ -74,7 +74,7 @@ impl RuntimeCore {
         let mut out = vec![false; self.tree.nodes.len()];
         for (i, n) in self.tree.nodes.iter().enumerate() {
             let inherited = n.parent().is_none_or(|p| out[p]);
-            out[i] = inherited && !n.a11y.unselectable && !n.selection_off && !takes_pointer(n);
+            out[i] = inherited && !n.a11y.unselectable && !n.selection_off() && !takes_pointer(n);
         }
         out
     }
@@ -84,7 +84,7 @@ impl RuntimeCore {
     }
 
     fn descendant_label_with_mask(&self, root: usize, end: usize, mask: Option<&crate::a11y::node::A11yModalMask>) -> String {
-        let mut parts = Vec::new();
+        let mut out = String::new();
         let mut j = root;
         while j < end {
             let n = &self.tree.nodes[j];
@@ -93,27 +93,36 @@ impl RuntimeCore {
                 continue;
             }
             let modal_ok = match mask {
-                Some(m) => !n.inert && m.visible(j),
+                Some(m) => !n.inert() && m.visible(j),
                 None => self.allowed(j),
             };
-            if !modal_ok || n.hidden || self.subtree_exiting(j) || n.vis.opacity <= 0.01
+            if !modal_ok || n.hidden() || self.subtree_exiting(j) || n.vis.opacity <= 0.01
                 || (j > root && (n.a11y.hidden || n.handlers.on_press.is_some() || n.role() == "button" || roles::web_control_role(n.role()).is_some()))
             {
                 j = if j > root { self.subtree_end(j).min(end) } else { j + 1 };
                 continue;
             }
-            if let Some(lbl) = n.label.as_deref().filter(|s| !s.trim().is_empty()) {
-                parts.push(lbl.trim().to_owned());
+            if let Some(lbl) = n.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(lbl);
                 j += 1;
                 continue;
             }
             if let Some(spec) = n.text_spec().filter(|t| !t.redacted && n.input.is_none()) {
                 let s = clean_slice(spec, 0, spec.content_str().len());
-                if !s.trim().is_empty() { parts.push(s.trim().to_owned()); }
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(trimmed);
+                }
             }
             j += 1;
         }
-        parts.join(" ")
+        out
     }
 
     /// Node `i`'s drawn box in the mirror's coordinates (CSS pixels): the band's, plus where the
@@ -132,7 +141,7 @@ impl RuntimeCore {
 
     /// Resolved flow of the scene root (`Flow::Ltr` when empty).
     pub(crate) fn web_a11y_root_flow(&self) -> crate::el::Flow {
-        self.tree.nodes.first().map_or(crate::el::Flow::Ltr, |n| n.flow)
+        self.tree.nodes.first().map_or(crate::el::Flow::Ltr, |n| n.flow())
     }
 
     /// HTML `dir` attribute value for `[data-rune-a11y]` (`"ltr"` or `"rtl"`).
@@ -176,7 +185,7 @@ impl RuntimeCore {
             {
                 // Non-modal ancestors holding an open modal or kept popup trigger are entered
                 // silently; everything else outside the modal is omitted.
-                if !n.inert && !n.hidden && !self.subtree_exiting(i) && n.vis.opacity > 0.01 && !n.a11y.hidden && mask.ancestor[i] {
+                if !n.inert() && !n.hidden() && !self.subtree_exiting(i) && n.vis.opacity > 0.01 && !n.a11y.hidden && mask.ancestor[i] {
                     i += 1;
                 } else {
                     i = end;
@@ -184,7 +193,7 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
-            if n.inert || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
+            if n.inert() || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
                 || n.role() == "list-marker"
                 || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i)
             {
@@ -204,7 +213,7 @@ impl RuntimeCore {
             // A page hands every horizontal viewport to the DOM: iOS scrolls it natively, at the
             // compositor's rate, with axis locking, momentum and text selection.
             let parent_flow = parent.map_or(root_flow, |p| item_flows[p]);
-            let node_flow = n.flow;
+            let node_flow = n.flow();
             let item_dir = (node_flow != parent_flow).then(|| flow_name(node_flow));
             let last_item_flow = item_flows.last().copied();
             let mut push = |out: &mut Vec<A11yItem>, mut item: A11yItem| {
@@ -250,7 +259,7 @@ impl RuntimeCore {
                         let aria = self.mirror_aria(i);
                         let mut item = A11yItem::new(if is_combo && !automation { "button" } else { "textbox" }, &n.path, rect);
                         if automation {
-                            item.tag = Some(if !is_combo && aria.multiline { "textarea" } else { "input" });
+                            item.tag = Some(if !is_combo && aria.multiline() { "textarea" } else { "input" });
                             if !is_combo { item.secure = secure; }
                         }
                         item.role = Some(if is_combo { "combobox" } else if !secure && n.role() == "searchbox" { "searchbox" } else { "textbox" });
@@ -441,16 +450,17 @@ impl RuntimeCore {
             let is_live_text = live_role.is_some() || live.is_some();
             if !in_control && let Some(spec) = n.text_spec().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
                 let positioned = spec.positioned();
+                let nins = self.tree.tables.node_inset(n);
                 let (mut text_rect, runs) = if let Some(pt) = positioned {
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-                    let tr = inset_rect(rect, n.inset.map(|v| v * z * zoom));
+                    let tr = inset_rect(rect, nins.map(|v| v * z * zoom));
                     let scale = match pt.view_box_size() {
                         Some(_) => pt.scale_for(tr[2], tr[3]),
                         None => [z * zoom, z * zoom],
                     };
                     (tr, positioned_runs(&n.path, spec, pt, scale))
                 } else {
-                    (inset_rect(rect, n.inset.map(|v| v * zoom)), text_runs(&n.path, spec))
+                    (inset_rect(rect, nins.map(|v| v * zoom)), text_runs(&n.path, spec))
                 };
                 let selectable = spec.selectable || selects.get(i).copied().unwrap_or(false);
                 if !runs.is_empty() || is_live_text || test_id.is_some() {

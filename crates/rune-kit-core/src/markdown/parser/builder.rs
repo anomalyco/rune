@@ -55,13 +55,29 @@ pub(super) enum QuoteSlot {
     Merged { stack_len: usize, list_slots_len: usize },
 }
 
+pub(super) struct TableContainer {
+    pub(super) table: Table,
+    pub(super) cells: Vec<Inline>,
+    pub(super) head: Vec<SpanMap>,
+    pub(super) rows: Vec<Vec<SpanMap>>,
+    pub(super) cell_maps: Vec<SpanMap>,
+}
+
 pub(super) enum Container {
     Root,
     Quote,
-    List(Option<u64>, Vec<Vec<Block>>, Vec<Vec<BlockMap>>),
+    List {
+        ordered: bool,
+        start: u64,
+        items: Vec<Vec<Block>>,
+        item_maps: Vec<Vec<BlockMap>>,
+    },
     Item(usize),
-    Table(Table, Vec<Inline>, Vec<SpanMap>, Vec<Vec<SpanMap>>, Vec<SpanMap>),
+    Table(Box<TableContainer>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Container>() <= 64);
 
 pub(super) type OpenTable<'a> = (
     &'a mut Table,
@@ -168,9 +184,9 @@ impl Builder {
                 .iter()
                 .map(|(c, _, _)| match c {
                     Container::Quote => 2,
-                    Container::List(..) => 1,
+                    Container::List { .. } => 1,
                     Container::Item(_) => 2,
-                    Container::Table(..) => 2,
+                    Container::Table(_) => 2,
                     Container::Root => 0,
                 })
                 .sum();
@@ -188,7 +204,7 @@ impl Builder {
             return;
         }
         let (block, bmap) = build_deep_tail(src, range);
-        if let Some((Container::List(_, items, item_maps), _, _)) = self.stack.last_mut() {
+        if let Some((Container::List { items, item_maps, .. }, _, _)) = self.stack.last_mut() {
             self.tasks.push(None);
             items.push(vec![block]);
             item_maps.push(vec![bmap]);
@@ -207,7 +223,7 @@ impl Builder {
     pub(super) fn unwind_merged_quote(&mut self, q_idx: usize, stack_len: usize, list_slots_len: usize) -> usize {
         self.flush_inline();
         while self.stack.len() > stack_len {
-            if matches!(self.stack.last(), Some((Container::List(_, items, _), _, _)) if items.is_empty()) {
+            if matches!(self.stack.last(), Some((Container::List { items, .. }, _, _)) if items.is_empty()) {
                 self.stack.pop();
             } else {
                 self.pop_container();
@@ -225,7 +241,7 @@ impl Builder {
         }
         let Self { stack, tasks, .. } = self;
         let top = stack.last_mut().unwrap();
-        if let Container::List(_, items, item_maps) = &mut top.0 {
+        if let Container::List { items, item_maps, .. } = &mut top.0 {
             if let (Some(last_b), Some(last_m)) = (items.last_mut(), item_maps.last_mut()) {
                 last_b.push(b);
                 last_m.push(map);
@@ -310,11 +326,11 @@ impl Builder {
             self.image_starts.clear();
             if let InlineKind::Cell = kind {
                 // Empty cells still hold their column, up to MAX_TABLE_COLUMNS.
-                if let Some((Container::Table(_, cells, _, _, cell_maps), _, _)) = self.stack.last_mut()
-                    && cells.len() < MAX_TABLE_COLUMNS
+                if let Some((Container::Table(tc), _, _)) = self.stack.last_mut()
+                    && tc.cells.len() < MAX_TABLE_COLUMNS
                 {
-                    cells.push(inl);
-                    cell_maps.push(map);
+                    tc.cells.push(inl);
+                    tc.cell_maps.push(map);
                 }
                 return;
             }
@@ -341,19 +357,22 @@ impl Builder {
         let Some((c, blocks, maps)) = self.stack.pop() else { return };
         match c {
             Container::Item(_) => {
-                if let Some((Container::List(_, items, item_maps), _, _)) = self.stack.last_mut() {
+                if let Some((Container::List { items, item_maps, .. }, _, _)) = self.stack.last_mut() {
                     items.push(blocks);
                     item_maps.push(maps);
                 }
             }
-            Container::List(start, items, item_maps) => self.push(Block::List { start, items }, BlockMap::List(item_maps)),
+            Container::List { ordered, start, items, item_maps } => {
+                self.push(Block::List { start: ordered.then_some(start), items }, BlockMap::List(item_maps));
+            }
             Container::Quote => self.push(Block::Quote(blocks), BlockMap::Quote(maps)),
-            Container::Table(mut t, cells, head, mut rows, cell_maps) => {
+            Container::Table(tc) => {
+                let TableContainer { table: mut t, cells, head, mut rows, cell_maps } = *tc;
                 if !cells.is_empty() {
                     t.rows.push(cells);
                     rows.push(cell_maps);
                 }
-                self.push(Block::Table(t), BlockMap::Table { head, rows });
+                self.push(Block::Table(t), BlockMap::table(head, rows));
             }
             Container::Root => {}
         }
@@ -399,7 +418,10 @@ impl Builder {
 
     pub(super) fn table(&mut self) -> Option<OpenTable<'_>> {
         match self.stack.last_mut() {
-            Some((Container::Table(t, cells, head, rows, cell_maps), _, _)) => Some((t, cells, head, rows, cell_maps)),
+            Some((Container::Table(tc), _, _)) => {
+                let TableContainer { table, cells, head, rows, cell_maps } = &mut **tc;
+                Some((table, cells, head, rows, cell_maps))
+            }
             _ => None,
         }
     }
@@ -469,7 +491,10 @@ pub(in crate::markdown) fn build_deep_tail(src: &str, range: Range<usize>) -> (B
         }
         pos = if nl < end { nl + 1 } else { end };
     }
-    (Block::Para(Inline { text: out, spans: Vec::new(), links: Vec::new() }), BlockMap::DeepTail { lines: lines.max(1), map })
+    (
+        Block::Para(Inline { text: out, spans: Vec::new(), links: Vec::new() }),
+        BlockMap::DeepTail { lines: u32::try_from(lines.max(1)).unwrap_or(u32::MAX), map },
+    )
 }
 
 pub(in crate::markdown) fn line_indent_cols(line: &[u8]) -> (usize, bool, bool) {

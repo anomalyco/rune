@@ -98,7 +98,9 @@ impl ActiveEventLoop {
     }
 
     #[inline]
-    pub fn listen_device_events(&self, _allowed: DeviceEvents) {}
+    pub fn listen_device_events(&self, allowed: DeviceEvents) {
+        self.delegate.set_device_events(allowed);
+    }
 
     #[cfg(feature = "rwh_05")]
     #[inline]

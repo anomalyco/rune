@@ -1,0 +1,209 @@
+//! Rest, shutdown, generation pruning, and heap accounting for [`PresentBridge`].
+
+use rune_core::time::now;
+use rune_paint::Instance;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::super::{Executor, PendingHostFrame, PresentBridge};
+use crate::content::RetainedLayerContent;
+use crate::types::{RetainedLayerId, TargetGeneration, TargetId};
+
+/// Maximum retired (non-live) layer IDs retained in `PresentBridge::layer_gens` before pruning.
+const MAX_RETIRED_LAYER_GENS: usize = 512;
+/// Maximum retired (non-live) target IDs retained in `PresentBridge::target_gens` before pruning.
+const MAX_RETIRED_TARGET_GENS: usize = 4_096;
+
+fn drop_empty_vec<T>(v: &mut Vec<T>, cap: usize) {
+    if v.is_empty() && v.capacity() > cap {
+        *v = Vec::new();
+    }
+}
+
+fn shrink_vec_to_zero<T>(v: &mut Vec<T>, cap: usize) {
+    if v.capacity() > cap {
+        v.shrink_to(0);
+    }
+}
+
+fn prune_gen_table<K: Eq + core::hash::Hash>(
+    table: &mut FxHashMap<K, TargetGeneration>,
+    floor: &mut TargetGeneration,
+    min_cap_floor: usize,
+    mut keep_fn: impl FnMut(&K) -> bool,
+) {
+    table.retain(|id, generation| {
+        let keep = keep_fn(id);
+        if !keep {
+            floor.0 = floor.0.max(generation.0.saturating_add(1).max(1));
+        }
+        keep
+    });
+    let min_cap = (table.len() * 2).max(min_cap_floor);
+    if table.capacity() > min_cap.saturating_mul(2).max(min_cap_floor * 4) {
+        table.shrink_to(min_cap);
+    }
+}
+
+impl PresentBridge {
+    /// Trims transient buffers during rest; returns `true` when the bridge is completely idle and
+    /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
+    /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
+    pub fn rest(&mut self, idle_rest: bool) -> bool {
+        self.clear_lazy_pose_arm();
+        self.reset_pose_to_full_quiet();
+        self.prev_contents.clear();
+        if self.prev_contents.capacity() > 16 {
+            self.prev_contents.shrink_to(0);
+        }
+        self.capture_pool.clear();
+        shrink_vec_to_zero(&mut self.frame_captures, 16);
+        shrink_vec_to_zero(&mut self.drained_z_slots, 16);
+        self.chrome_paint_spans.clear();
+        shrink_vec_to_zero(&mut self.chrome_paint_spans, 16);
+        if !self.has_base_stream {
+            if self.base_instances.capacity() > 256 {
+                self.base_instances = Vec::new();
+            }
+            if self.base_overlay_hits.capacity() > 64 {
+                self.base_overlay_hits = Vec::new();
+            }
+        }
+        drop_empty_vec(&mut self.base_surface_offsets, 32);
+        drop_empty_vec(&mut self.base_shader_offsets, 32);
+        drop_empty_vec(&mut self.base_mask_offsets, 32);
+        drop_empty_vec(&mut self.spliced_captures, 32);
+        if self.last_fallback_poses.is_empty() && self.last_fallback_poses.capacity() > 16 {
+            self.last_fallback_poses.shrink_to(0);
+        }
+        self.prune_retired_generations(true);
+        // Tear down the background executor and release the bridge once all retained layers have
+        // unmounted, settled, and unpinned all fences — even if the app never polled feedback.
+        if idle_rest
+            && self.contents.is_empty()
+            && self.last_fallback_poses.is_empty()
+            && !self.is_animating()
+            && !self.has_pending_confirmations()
+            && self.active_fence_count() == 0
+        {
+            self.manual_active = false;
+            self.local_feedback.clear();
+            self.shutdown();
+            return true;
+        }
+        self.update_gauge();
+        false
+    }
+
+    /// Shuts down the active executor, joining any native presenter thread cleanly.
+    pub fn shutdown(&mut self) {
+        self.shutdown_executor_only();
+        self.pending_present.clear();
+        self.open_capture = None;
+        self.frame_captures.clear();
+        self.drained_z_slots.clear();
+        self.chrome_paint_spans.clear();
+        self.contents.clear();
+        self.prev_contents.clear();
+        self.capture_pool.clear();
+        self.base_instances = Vec::new();
+        self.base_marks = None;
+        self.base_overlay_hits = Vec::new();
+        self.spliced_captures.clear();
+        self.last_fallback_poses.clear();
+        self.committed.clear();
+        self.committed_order.clear();
+        self.prune_retired_generations(true);
+        self.clear_lazy_pose_arm();
+        self.reset_pose_to_full_quiet();
+        self.has_base_stream = false;
+        self.last_composited_frame_id = None;
+        self.last_target_stamped_frame_id = None;
+        self.glyph_pages = 0;
+        self.gauge.set(0);
+    }
+
+    /// Prunes retired layer/target generation entries that are neither live nor tracked on the
+    /// fallback path while advancing `layer_gen_floor` / `target_gen_floor` past every pruned
+    /// generation so re-inserted IDs never collide with stale `PresentedFrame` history entries.
+    pub(in super::super) fn prune_retired_generations(&mut self, force: bool) {
+        let live_layers = self.committed.len() + self.last_fallback_poses.len();
+        if force || self.layer_gens.len() > live_layers.saturating_add(MAX_RETIRED_LAYER_GENS) {
+            let (committed, fallbacks) = (&self.committed, &self.last_fallback_poses);
+            prune_gen_table(&mut self.layer_gens, &mut self.layer_gen_floor, 16, |id| {
+                committed.contains_key(id) || fallbacks.contains_key(id)
+            });
+        }
+
+        let live_target_count: usize = self.committed.values().map(|m| m.hit_regions.len()).sum();
+        if force
+            || self.target_gens.len() > live_target_count.saturating_add(MAX_RETIRED_TARGET_GENS)
+        {
+            let mut live_targets =
+                FxHashSet::with_capacity_and_hasher(live_target_count, Default::default());
+            live_targets.extend(
+                self.committed
+                    .values()
+                    .flat_map(|m| m.hit_regions.iter().map(|r| r.target))
+                    .chain(
+                        self.contents
+                            .iter()
+                            .flat_map(|c| c.targets.iter().map(|t| t.target)),
+                    ),
+            );
+            prune_gen_table(
+                &mut self.target_gens,
+                &mut self.target_gen_floor,
+                64,
+                |id| live_targets.contains(id),
+            );
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn gen_table_lens(&self) -> (usize, usize) {
+        (self.layer_gens.len(), self.target_gens.len())
+    }
+
+    pub(in super::super) fn shutdown_executor_only(&mut self) {
+        dispatch_exec!(&mut self.executor, p => p.shutdown());
+    }
+
+    /// Approximate Rust heap bytes held directly by this bridge.
+    pub fn approx_heap_bytes(&self) -> usize {
+        let contents: usize = self
+            .contents
+            .iter()
+            .map(RetainedLayerContent::approx_heap_bytes)
+            .sum();
+        let prev: usize = self
+            .prev_contents
+            .values()
+            .map(RetainedLayerContent::approx_heap_bytes)
+            .sum();
+        use core::mem::size_of;
+        let base = self.base_instances.capacity() * size_of::<Instance>()
+            + self.base_marks.as_ref().map_or(0, |m| m.capacity() * 4);
+        let offset_caps = self.base_surface_offsets.capacity()
+            + self.base_shader_offsets.capacity()
+            + self.base_mask_offsets.capacity();
+        let aux = offset_caps * 4
+            + self.spliced_captures.capacity() * size_of::<(usize, usize, usize, usize)>()
+            + self.pending_present.capacity() * size_of::<PendingHostFrame>()
+            + self.layer_gens.capacity() * size_of::<(RetainedLayerId, TargetGeneration)>()
+            + self.target_gens.capacity() * size_of::<(TargetId, TargetGeneration)>();
+        contents + prev + base + aux + self.capture_pool.approx_heap_bytes()
+    }
+
+    pub(in super::super) fn update_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.approx_heap_bytes());
+        }
+    }
+
+    /// Current wall clock seconds relative to `epoch` when not running under a virtual clock.
+    #[inline]
+    pub fn wall_now_s(&self) -> f64 {
+        now().saturating_duration_since(self.epoch).as_secs_f64()
+    }
+}

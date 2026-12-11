@@ -47,6 +47,17 @@ impl Pass {
     }
 }
 
+thread_local! {
+    static EMPTY_LAYOUT_RECTS: layout_read::LayoutRects = layout_read::LayoutRects::default();
+}
+
+/// Returns a shared empty `LayoutRects` without allocating fresh `Rc` boxes on every
+/// `MeasureMode::Light` live-resize pass.
+#[inline]
+fn empty_layout_rects() -> layout_read::LayoutRects {
+    EMPTY_LAYOUT_RECTS.with(Clone::clone)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum MeasureMode<'a> {
     Full {
@@ -132,7 +143,7 @@ impl RuntimeCore {
             MeasureMode::Light { app, content_sizing, content_limits } => (
                 app, true, false, false, content_sizing, content_limits,
                 cx::viewport::ViewportMetrics::from_window_size(window_size),
-                None, None, Default::default(), false, true,
+                None, None, empty_layout_rects(), false, true,
             ),
         };
         let mut m = measurement!(self, {
@@ -145,7 +156,7 @@ impl RuntimeCore {
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
-            path_ids: &mut self.tree.path_ids, memo: &mut self.commit.memo,
+            path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
             next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls,
             scroll_requests: &self.scroll.requests,
             resize_proportions: &mut self.commit.resize_proportions,
@@ -593,6 +604,7 @@ impl Measurement<'_> {
                     reused,
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
+                    tables: &mut *self.tables,
                     foreground: self.defaults.foreground,
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: tx.commit.lands(),

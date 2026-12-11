@@ -14,9 +14,10 @@ use crate::rewind::capture::{
 use crate::time::Instant;
 use crate::tooling::inspect_socket::MAX_PENDING_WAITS;
 use crate::tooling::inspect_socket::protocol::{
-    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED,
-    ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition,
-    hello_result_with_meta,
+    ActionMethod, CaptureSaveMethod, ClockMethod, ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK,
+    ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT,
+    ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod, TreeDiffMethod,
+    WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod, hello_result_with_meta,
 };
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
@@ -306,7 +307,8 @@ impl InspectBridge {
                 let tree = tree_json_core(host.app.rt(), host.app.rt().clock);
                 reply.send_ok(json!({ "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree }));
             }
-            Method::TreeDiff { window, since_revision, allow_keys } => {
+            Method::TreeDiff(m) => {
+                let TreeDiffMethod { window, since_revision, allow_keys } = *m;
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
@@ -328,8 +330,12 @@ impl InspectBridge {
                 );
                 reply.send_ok(payload);
             }
-            Method::Find { window, query } => self.dispatch_find(hosts, window, query, reply),
-            Method::Action { window, revision, target, action, custom_id, await_frame, timeout } => {
+            Method::Find(m) => {
+                let FindMethod { window, query } = *m;
+                self.dispatch_find(hosts, window, query, reply);
+            }
+            Method::Action(m) => {
+                let ActionMethod { window, revision, target, action, custom_id, await_frame, timeout } = *m;
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
@@ -434,7 +440,8 @@ impl InspectBridge {
                     }
                 }
             }
-            Method::CaptureSave { window, path, max_bytes, allow_keys, build_id } => {
+            Method::CaptureSave(m) => {
+                let CaptureSaveMethod { window, path, max_bytes, allow_keys, build_id } = *m;
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
@@ -491,7 +498,8 @@ impl InspectBridge {
                     reply,
                 });
             }
-            Method::Snap { window, path, rect } => {
+            Method::Snap(m) => {
+                let SnapMethod { window, path, rect } = *m;
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
@@ -510,7 +518,8 @@ impl InspectBridge {
                     }
                 }
             }
-            Method::Input { window, events, await_frame, paced, timeout } => {
+            Method::Input(m) => {
+                let InputMethod { window, events, await_frame, paced, timeout } = *m;
                 let Some(initial_idx) = resolve_host_index(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
@@ -575,7 +584,8 @@ impl InspectBridge {
                     }
                 }
             }
-            Method::Wait { window, condition, timeout } => {
+            Method::Wait(m) => {
+                let WaitMethod { window, condition, timeout } = *m;
                 if !reply.expects_reply() {
                     return;
                 }
@@ -607,7 +617,8 @@ impl InspectBridge {
                     self.push_wait_with_fallback(key, condition, now, timeout, fallback, PendingKind::Wait, reply);
                 }
             }
-            Method::Clock { window, mode, advance, await_frame, timeout } => {
+            Method::Clock(m) => {
+                let ClockMethod { window, mode, advance, await_frame, timeout } = *m;
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
@@ -670,16 +681,19 @@ impl InspectBridge {
                     "t": host.app.rt().clock, "anim_t": host.app.rt().t,
                 }));
             }
-            Method::WindowResize { window, width, height, await_frame, timeout } => {
+            Method::WindowResize(m) => {
+                let WindowResizeMethod { window, width, height, await_frame, timeout } = *m;
                 self.dispatch_window_resize(hosts, window, width, height, await_frame, timeout, now, reply);
             }
-            Method::WindowAppearance { window, patch, await_frame, timeout } => {
+            Method::WindowAppearance(m) => {
+                let WindowAppearanceMethod { window, patch, await_frame, timeout } = *m;
                 self.dispatch_window_appearance(hosts, window, patch, await_frame, timeout, now, reply);
             }
             Method::WindowForeground { window, confirm } => {
                 self.dispatch_window_foreground(hosts, event_loop, window, confirm, reply);
             }
-            Method::RecordStart { window, config } => {
+            Method::RecordStart(m) => {
+                let RecordStartMethod { window, config } = *m;
                 self.dispatch_record_start(hosts, window, config, now, reply);
             }
             Method::RecordStop { window } => {

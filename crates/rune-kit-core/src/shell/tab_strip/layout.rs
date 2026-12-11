@@ -349,7 +349,8 @@ impl<'a> TabStripCore<'a> {
             tab_w
         };
         let group_layout = prepared.layout(&pitches, pinned, &broken, gap, self.tear);
-        let auto = auto_scroll::view(&format!("{}-scroll", self.key));
+        let scroll_key = [self.key.as_str(), "-scroll"].concat();
+        let auto = auto_scroll::view(&scroll_key);
         let mut landing = None;
         if let Some(point) = drag.incoming() {
             // In ShrinkThenScroll, evaluate drop midpoints against the resting (pre-incoming)
@@ -404,8 +405,8 @@ impl<'a> TabStripCore<'a> {
             busy: self.busy.unwrap_or_else(|| default_busy(self.busy_essential)),
             words: self.words,
             auto,
-            scroll_key: format!("{}-scroll", self.key),
-            list_key: format!("{}-list", self.key),
+            scroll_key,
+            list_key: [self.key.as_str(), "-list"].concat(),
             layered: layer.is_some(),
             drag,
         };
@@ -491,7 +492,7 @@ impl<'a> TabStripCore<'a> {
         let mut place_breaks = |tabs: &mut Vec<El>, upto: usize, prev_was_tab: &mut bool| {
             while let Some((b, pad)) = pending.next_if(|(b, _)| b.before <= upto) {
                 let shift = st.drag.break_shift(b.before, vertical);
-                let wrap = el().key(format!("{}-break-{}", st.list_key, b.key)).motion(rune_motion::motion::REFLOW).offset(shift[0], shift[1]).child(b.el);
+                let wrap = el().key([st.list_key.as_str(), "-break-", b.key.as_str()].concat()).motion(rune_motion::motion::REFLOW).offset(shift[0], shift[1]).child(b.el);
                 tabs.push(if vertical { wrap.w_full().pt(pad[0]).pb(pad[1]) } else { wrap });
                 *prev_was_tab = false;
             }
@@ -573,7 +574,7 @@ impl<'a> TabStripCore<'a> {
         // The incoming tab's place: an empty slot its own length, which the tabs after it make
         // room for on the reorder spring and the tab takes when it's let go.
         if let Some((slot, pitch)) = st.drag.gap() {
-            let place = el().key(format!("{}-incoming", st.list_key)).a11y_hidden();
+            let place = el().key([st.list_key.as_str(), "-incoming"].concat()).a11y_hidden();
             let place = if vertical { place.w_full().h(pitch) } else { place.w((pitch - gap).max(0.0)).h(st.row_height) };
             let child = at_child.get(slot).copied().flatten().unwrap_or(tabs.len());
             tabs.insert(child, place);

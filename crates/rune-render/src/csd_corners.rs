@@ -160,23 +160,27 @@ struct Vertex {
     pub fn prepare(&mut self, queue: &wgpu::Queue, size: (u32, u32), radius: f32) {
         if self.is_prepared_for(size, radius) || radius <= 0. { return; }
         let (width, height) = (size.0.max(1) as f32, size.1.max(1) as f32);
-        let mut vertices: Vec<f32> = Vec::with_capacity(12 * 5);
+        // Two corners, six vertices each, five values a vertex: a fixed stack array, no heap.
+        let mut vertices = [0.0f32; 12 * 5];
+        let mut slots = vertices.as_chunks_mut::<5>().0.iter_mut();
         // Each corner's square runs from the arc's centre out to the window's edges, a radius
         // either way; the bottom two sit a radius in from the foot's sides and off its edge, one
         // reaching left and the other right.
         for (centre, side) in [((radius, height - radius), -1.), ((width - radius, height - radius), 1.)] {
             for (u, v) in [(0., 0.), (1., 0.), (0., 1.), (1., 0.), (1., 1.), (0., 1.)] {
                 let (x, y) = (centre.0 + side * u * radius, centre.1 + v * radius);
-                vertices.extend_from_slice(&[
-                    x / width * 2.0 - 1.0,
-                    1.0 - y / height * 2.0,
-                    centre.0,
-                    centre.1,
-                    radius,
-                ]);
+                if let Some(slot) = slots.next() {
+                    *slot = [
+                        x / width * 2.0 - 1.0,
+                        1.0 - y / height * 2.0,
+                        centre.0,
+                        centre.1,
+                        radius,
+                    ];
+                }
             }
         }
-        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&vertices));
+        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(vertices.as_slice()));
         self.prepared = Some((radius, size));
     }
 

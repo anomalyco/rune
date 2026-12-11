@@ -95,8 +95,14 @@ impl Lab {
 
     /// The current value of `scene`'s knob `id`.
     pub fn k(&self, scene: Scene, id: &str) -> f32 {
-        let i = specs(scene).iter().position(|k| k.id == id).unwrap_or_else(|| panic!("no knob {id} in {scene:?}"));
+        let Some(i) = specs(scene).iter().position(|k| k.id == id) else { Self::missing_knob(scene, id) };
         self.vals[scene.idx()][i]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn missing_knob(scene: Scene, id: &str) -> ! {
+        panic!("no knob {id} in {scene:?}")
     }
 
     pub fn on(&self, scene: Scene, id: &str) -> bool {

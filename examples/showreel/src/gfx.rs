@@ -197,7 +197,8 @@ impl Compositor<State> for Gfx {
         let clear = f.rt.clear_color();
         f.prepare_ui();
         f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s: &EffectSite<'_>| {
-            let Some(k) = at.iter().position(|n| *n == s.index) else { return };
+            // Effect indices follow paint order, so both render phases can look up the same slot.
+            let Ok(k) = at.binary_search(&s.index) else { return };
             match phase {
                 EffectPhase::Backdrop(enc) => {
                     if let Some(bd) = s.backdrop {

@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -156,53 +157,74 @@ fn report() {
     let epoch_ms = |at: Instant| wall.checked_add(at.saturating_duration_since(main_at)).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
     let micros = |at: Instant| (age + at.saturating_duration_since(main_at)).as_micros();
     let marks = rune::marks::marks();
-    let mut out = String::new();
+    let mut out = String::with_capacity(marks.len() * 48 + 256);
     for (name, at) in &marks {
-        out.push_str(&format!("launch-mark {name} {} at={}\n", micros(*at), epoch_ms(*at)));
+        writeln!(out, "launch-mark {name} {} at={}", micros(*at), epoch_ms(*at)).ok();
     }
-    let list = |items: Vec<String>| items.join(",");
-    let json = format!(
-        "{{\"scene\":\"{}\",\"first_views\":{},\"marks\":{{{}}},\"metrics\":{{{}}},\"notes\":{{{}}}}}",
-        if reads_scene() { "reads" } else if shell_scene() { "shell" } else { "bare" },
-        FIRST_VIEWS.load(Ordering::Relaxed),
-        list(marks.iter().map(|(name, at)| format!("\"{name}\":{}", micros(*at))).collect()),
-        list(rune::marks::metrics().iter().map(|(name, total)| format!("\"{name}\":{total}")).collect()),
-        list(rune::marks::notes().iter().map(|(key, value)| format!("\"{key}\":\"{value}\"")).collect()),
-    );
-    out.push_str(&format!("launch-floor {json}\n"));
+    // Written straight into one buffer: no `String` per entry and no `Vec<String>` per list to join.
+    let scene = if reads_scene() { "reads" } else if shell_scene() { "shell" } else { "bare" };
+    let mut json = String::with_capacity(marks.len() * 40 + 256);
+    write!(json, "{{\"scene\":\"{scene}\",\"first_views\":{},\"marks\":{{", FIRST_VIEWS.load(Ordering::Relaxed)).ok();
+    for (i, (name, at)) in marks.iter().enumerate() {
+        write!(json, "{}\"{name}\":{}", if i == 0 { "" } else { "," }, micros(*at)).ok();
+    }
+    json.push_str("},\"metrics\":{");
+    for (i, (name, total)) in rune::marks::metrics().iter().enumerate() {
+        write!(json, "{}\"{name}\":{total}", if i == 0 { "" } else { "," }).ok();
+    }
+    json.push_str("},\"notes\":{");
+    for (i, (key, value)) in rune::marks::notes().iter().enumerate() {
+        write!(json, "{}\"{key}\":\"{value}\"", if i == 0 { "" } else { "," }).ok();
+    }
+    json.push_str("}}");
+    writeln!(out, "launch-floor {json}").ok();
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(out.as_bytes()).ok();
     stdout.flush().ok();
     if let Some(path) = rune::env::var_os("LAUNCH_FLOOR_TRACE")
         && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
     {
-        file.write_all(format!("{json}\n").as_bytes()).ok();
+        json.push('\n');
+        file.write_all(json.as_bytes()).ok();
     }
 }
 
 /// A seed as text: the viewport, scale and zoom on the first line, then a line per key with
 /// its rect (`-` for a key with no element). Rust prints a float so that it parses back exactly.
 fn encode(seed: &rune::LayoutSeed) -> String {
-    let mut out = format!("{} {} {} {}\n", seed.viewport[0], seed.viewport[1], seed.scale, seed.zoom);
+    let mut out = String::with_capacity(48 + seed.rects.len() * 40);
+    writeln!(out, "{} {} {} {}", seed.viewport[0], seed.viewport[1], seed.scale, seed.zoom).ok();
     for (key, rect) in &seed.rects {
         match rect {
-            Some([x, y, w, h]) => out.push_str(&format!("{x} {y} {w} {h}\t{key}\n")),
-            None => out.push_str(&format!("-\t{key}\n")),
+            Some([x, y, w, h]) => {
+                writeln!(out, "{x} {y} {w} {h}\t{key}").ok();
+            }
+            None => {
+                writeln!(out, "-\t{key}").ok();
+            }
         }
     }
     out
 }
 
 fn decode(text: &str) -> Option<rune::LayoutSeed> {
-    let floats = |s: &str| s.split(' ').map(|v| v.parse::<f32>().ok()).collect::<Option<Vec<f32>>>();
+    fn four_floats(s: &str) -> Option<[f32; 4]> {
+        let mut fields = s.split(' ');
+        let mut values = [0.0; 4];
+        for value in &mut values {
+            *value = fields.next()?.parse().ok()?;
+        }
+        fields.next().is_none().then_some(values)
+    }
+
     let mut lines = text.lines();
-    let &[w, h, scale, zoom] = floats(lines.next()?)?.as_slice() else { return None };
+    let [w, h, scale, zoom] = four_floats(lines.next()?)?;
     let rects = lines
         .map(|line| {
             let (rect, key) = line.split_once('\t')?;
             if rect == "-" { return Some((key.to_owned(), None)); }
-            let &[x, y, w, h] = floats(rect)?.as_slice() else { return None };
-            Some((key.to_owned(), Some([x, y, w, h])))
+            let bounds = four_floats(rect)?;
+            Some((key.to_owned(), Some(bounds)))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(rune::LayoutSeed { viewport: [w, h], scale, zoom, rects })

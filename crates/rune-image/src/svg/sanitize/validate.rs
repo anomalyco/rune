@@ -1,22 +1,19 @@
 #![forbid(unsafe_code)]
 //! Attribute and value validators for [`super::sanitize_svg`].
 
+use std::borrow::Cow;
+
 use super::path::validate_path_data;
 use super::values::{
-    Pres, fmt_num, fmt_num_list, parse_clock, parse_coord, parse_finite, parse_length,
-    parse_nonneg, parse_numbers, parse_root_dim, push_fmt_num, push_fmt_num_list, set_attr,
-    validate_dasharray, validate_dasharray_into, validate_points, validate_presentation,
+    Pres, bad_attr, fmt_num, limit_attr, parse_coord, parse_finite, parse_length, parse_nonneg,
+    parse_numbers, parse_root_dim, set_attr, validate_points, validate_presentation,
     validate_preserve_aspect_ratio, validate_safe_style, validate_transform,
 };
-use super::{AnimKind, SanitizeResult, ShapeKind, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
+use super::{SanitizeResult, ShapeKind, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
-fn bad_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
-    SvgDiagnostic::err_attr(SvgDiagnosticKind::InvalidValue, tag, attr, msg)
-}
+mod anim;
 
-fn limit_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
-    SvgDiagnostic::err_attr(SvgDiagnosticKind::LimitExceeded, tag, attr, msg)
-}
+pub(super) use anim::validate_anim;
 
 const FORBIDDEN_ATTRS: [&str; 17] = [
     "href",
@@ -57,11 +54,17 @@ const FORBIDDEN_REFS: [&str; 15] = [
 ];
 
 fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> SanitizeResult<()> {
-    let lower = name.to_ascii_lowercase();
-    let local = lower.rsplit_once(':').map_or(lower.as_str(), |(_, l)| l);
+    // Attribute names are almost always lowercase already: borrow them and fold only when needed.
+    let lower: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    };
+    let lower = lower.as_ref();
+    let local = lower.rsplit_once(':').map_or(lower, |(_, l)| l);
     if lower.starts_with("on")
         || local.starts_with("on")
-        || FORBIDDEN_ATTRS.contains(&lower.as_str())
+        || FORBIDDEN_ATTRS.contains(&lower)
         || FORBIDDEN_ATTRS.contains(&local)
     {
         return Err(SvgDiagnostic::err_attr(
@@ -73,11 +76,13 @@ fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> SanitizeResult<()> 
     }
     // Strip ASCII whitespace and control bytes before checking schemes/functions so obfuscations
     // such as `java\tscript:` or `u r l (` cannot bypass admission.
-    let compact: String = val
-        .bytes()
-        .filter(|&b| !b.is_ascii_whitespace() && !b.is_ascii_control())
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
+    // Sized for the value it filters, so an ASCII value lands in one allocation.
+    let mut compact = String::with_capacity(val.len());
+    compact.extend(
+        val.bytes()
+            .filter(|&b| !b.is_ascii_whitespace() && !b.is_ascii_control())
+            .map(|b| b.to_ascii_lowercase() as char),
+    );
     for bad in FORBIDDEN_REFS {
         if compact.contains(bad) {
             return Err(SvgDiagnostic::err_attr(
@@ -139,15 +144,23 @@ fn check_enum(tag: &str, attr: &str, val: &str, ok: &[&str]) -> SanitizeResult<(
     }
 }
 
-fn check_xml_space(tag: &str, val: &str) -> SanitizeResult<()> {
-    if matches!(val.trim(), "default" | "preserve") {
-        return Ok(());
+fn shape_num_attr(kind: ShapeKind, name: &str) -> Option<(&'static str, bool)> {
+    match (kind, name) {
+        (ShapeKind::Circle | ShapeKind::Ellipse, "cx") => Some(("cx", false)),
+        (ShapeKind::Circle | ShapeKind::Ellipse, "cy") => Some(("cy", false)),
+        (ShapeKind::Circle, "r") => Some(("r", true)),
+        (ShapeKind::Ellipse | ShapeKind::Rect, "rx") => Some(("rx", true)),
+        (ShapeKind::Ellipse | ShapeKind::Rect, "ry") => Some(("ry", true)),
+        (ShapeKind::Rect, "x") => Some(("x", false)),
+        (ShapeKind::Rect, "y") => Some(("y", false)),
+        (ShapeKind::Rect, "width") => Some(("width", true)),
+        (ShapeKind::Rect, "height") => Some(("height", true)),
+        (ShapeKind::Line, "x1") => Some(("x1", false)),
+        (ShapeKind::Line, "y1") => Some(("y1", false)),
+        (ShapeKind::Line, "x2") => Some(("x2", false)),
+        (ShapeKind::Line, "y2") => Some(("y2", false)),
+        _ => None,
     }
-    Err(bad_attr(
-        tag,
-        "xml:space",
-        format!("invalid xml:space {val:?} on <{tag}>"),
-    ))
 }
 
 pub(super) type RootMeta = (f32, f32, f32, Vec<(&'static str, String)>);
@@ -206,7 +219,7 @@ pub(super) fn validate_root(
                 parse_length("svg", name, val, -limits.max_view_dim, limits.max_view_dim)?;
             }
             "version" => check_enum("svg", "version", val, &["1.0", "1.1", "2.0"])?,
-            "xml:space" => check_xml_space("svg", val)?,
+            "xml:space" => check_enum("svg", "xml:space", val, &["default", "preserve"])?,
             "overflow" => check_enum(
                 "svg",
                 "overflow",
@@ -220,18 +233,17 @@ pub(super) fn validate_root(
                 val,
                 &["auto", "optimizeSpeed", "optimizeQuality"],
             )?,
-            "text-rendering" => {
-                if !matches!(
-                    val.trim(),
-                    "auto" | "optimizeSpeed" | "optimizeLegibility" | "geometricPrecision"
-                ) {
-                    return Err(bad_attr(
-                        "svg",
-                        "text-rendering",
-                        format!("invalid text-rendering {val:?} on <svg>"),
-                    ));
-                }
-            }
+            "text-rendering" => check_enum(
+                "svg",
+                "text-rendering",
+                val,
+                &[
+                    "auto",
+                    "optimizeSpeed",
+                    "optimizeLegibility",
+                    "geometricPrecision",
+                ],
+            )?,
             "style" => inline_style = Some(val.as_str()),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" | "focusable" | "tabindex" => {}
             _ if name.starts_with("data-") => {}
@@ -296,7 +308,7 @@ pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, String)]) -> Sanitize
             ));
         }
         if *name == "xml:space" {
-            check_xml_space(tag, val)?;
+            check_enum(tag, "xml:space", val, &["default", "preserve"])?;
         }
     }
     Ok(())
@@ -350,57 +362,19 @@ pub(super) fn validate_shape(
             continue;
         }
         check_forbidden_attr(tag, name, val)?;
+        if let Some((key, nonneg)) = shape_num_attr(kind, name) {
+            let n = if nonneg {
+                parse_nonneg(tag, key, val, limits)?
+            } else {
+                parse_coord(tag, key, val, limits)?
+            };
+            out.push((key, fmt_num(n)));
+            continue;
+        }
         match (kind, *name) {
             (ShapeKind::Path, "d") => {
                 out.push(("d", validate_path_data(val, limits)?));
                 has_d = true;
-            }
-            (ShapeKind::Circle, "cx") => {
-                out.push(("cx", fmt_num(parse_coord(tag, "cx", val, limits)?)))
-            }
-            (ShapeKind::Circle, "cy") => {
-                out.push(("cy", fmt_num(parse_coord(tag, "cy", val, limits)?)))
-            }
-            (ShapeKind::Circle, "r") => {
-                out.push(("r", fmt_num(parse_nonneg(tag, "r", val, limits)?)))
-            }
-            (ShapeKind::Ellipse, "cx") => {
-                out.push(("cx", fmt_num(parse_coord(tag, "cx", val, limits)?)))
-            }
-            (ShapeKind::Ellipse, "cy") => {
-                out.push(("cy", fmt_num(parse_coord(tag, "cy", val, limits)?)))
-            }
-            (ShapeKind::Ellipse, "rx") => {
-                out.push(("rx", fmt_num(parse_nonneg(tag, "rx", val, limits)?)))
-            }
-            (ShapeKind::Ellipse, "ry") => {
-                out.push(("ry", fmt_num(parse_nonneg(tag, "ry", val, limits)?)))
-            }
-            (ShapeKind::Rect, "x") => out.push(("x", fmt_num(parse_coord(tag, "x", val, limits)?))),
-            (ShapeKind::Rect, "y") => out.push(("y", fmt_num(parse_coord(tag, "y", val, limits)?))),
-            (ShapeKind::Rect, "width") => {
-                out.push(("width", fmt_num(parse_nonneg(tag, "width", val, limits)?)))
-            }
-            (ShapeKind::Rect, "height") => {
-                out.push(("height", fmt_num(parse_nonneg(tag, "height", val, limits)?)))
-            }
-            (ShapeKind::Rect, "rx") => {
-                out.push(("rx", fmt_num(parse_nonneg(tag, "rx", val, limits)?)))
-            }
-            (ShapeKind::Rect, "ry") => {
-                out.push(("ry", fmt_num(parse_nonneg(tag, "ry", val, limits)?)))
-            }
-            (ShapeKind::Line, "x1") => {
-                out.push(("x1", fmt_num(parse_coord(tag, "x1", val, limits)?)))
-            }
-            (ShapeKind::Line, "y1") => {
-                out.push(("y1", fmt_num(parse_coord(tag, "y1", val, limits)?)))
-            }
-            (ShapeKind::Line, "x2") => {
-                out.push(("x2", fmt_num(parse_coord(tag, "x2", val, limits)?)))
-            }
-            (ShapeKind::Line, "y2") => {
-                out.push(("y2", fmt_num(parse_coord(tag, "y2", val, limits)?)))
             }
             (ShapeKind::Polyline | ShapeKind::Polygon, "points") => {
                 out.push(("points", validate_points(tag, val, limits)?));
@@ -445,346 +419,4 @@ pub(super) fn validate_shape(
         ));
     }
     Ok((out, ctm))
-}
-
-pub(super) fn validate_anim(
-    kind: AnimKind,
-    attrs: &[(&str, String)],
-    limits: &SvgLimits,
-) -> SanitizeResult<Vec<(&'static str, String)>> {
-    let tag = kind.tag();
-    let is_dasharray = kind != AnimKind::AnimateTransform
-        && attrs
-            .iter()
-            .find(|(k, _)| *k == "attributeName")
-            .is_some_and(|(_, v)| v == "stroke-dasharray");
-    let mut out = Vec::new();
-    let mut has_attr = false;
-    let mut has_dur = false;
-    let mut has_values_or_to = false;
-
-    for (name, val) in attrs {
-        check_forbidden_attr(tag, name, val)?;
-        match *name {
-            "attributeName" => {
-                let ok = match kind {
-                    AnimKind::AnimateTransform => val == "transform",
-                    _ => matches!(
-                        val.as_str(),
-                        "r" | "cx"
-                            | "cy"
-                            | "rx"
-                            | "ry"
-                            | "x"
-                            | "y"
-                            | "width"
-                            | "height"
-                            | "x1"
-                            | "y1"
-                            | "x2"
-                            | "y2"
-                            | "opacity"
-                            | "fill-opacity"
-                            | "stroke-opacity"
-                            | "stroke-width"
-                            | "stroke-dashoffset"
-                            | "stroke-dasharray"
-                    ),
-                };
-                if !ok {
-                    return Err(SvgDiagnostic::err_attr(
-                        SvgDiagnosticKind::DisallowedAttribute,
-                        tag,
-                        "attributeName",
-                        format!("disallowed attributeName {val:?} on <{tag}>"),
-                    ));
-                }
-                has_attr = true;
-                out.push(("attributeName", val.clone()));
-            }
-            "type" if kind == AnimKind::AnimateTransform => {
-                if !matches!(
-                    val.as_str(),
-                    "translate" | "scale" | "rotate" | "skewX" | "skewY"
-                ) {
-                    return Err(bad_attr(
-                        tag,
-                        "type",
-                        format!("disallowed type {val:?} on <{tag}>"),
-                    ));
-                }
-                out.push(("type", val.clone()));
-            }
-            "dur" => {
-                if kind == AnimKind::Set && val.trim() == "indefinite" {
-                    has_dur = true;
-                    out.push(("dur", "indefinite".to_owned()));
-                } else {
-                    let secs = parse_clock(tag, "dur", val)?;
-                    if !(limits.min_dur_secs..=limits.max_clock_secs).contains(&secs) {
-                        return Err(limit_attr(
-                            tag,
-                            "dur",
-                            format!("dur {val:?} out of bounds on <{tag}>"),
-                        ));
-                    }
-                    has_dur = true;
-                    let mut dur = fmt_num(secs);
-                    dur.push('s');
-                    out.push(("dur", dur));
-                }
-            }
-            "begin" => {
-                let secs = parse_clock(tag, "begin", val)?;
-                if !(-limits.max_clock_secs..=limits.max_clock_secs).contains(&secs) {
-                    return Err(limit_attr(
-                        tag,
-                        "begin",
-                        format!("begin {val:?} out of bounds on <{tag}>"),
-                    ));
-                }
-                let mut begin = fmt_num(secs);
-                begin.push('s');
-                out.push(("begin", begin));
-            }
-            "repeatCount" => {
-                let t = val.trim();
-                if t == "indefinite" {
-                    out.push(("repeatCount", "indefinite".to_owned()));
-                } else {
-                    let n = parse_finite(tag, "repeatCount", t)?;
-                    if !(0.001..=limits.max_repeat_count).contains(&n) {
-                        return Err(limit_attr(
-                            tag,
-                            "repeatCount",
-                            format!("invalid repeatCount {val:?} on <{tag}>"),
-                        ));
-                    }
-                    out.push(("repeatCount", fmt_num(n)));
-                }
-            }
-            "calcMode" => {
-                if !matches!(val.as_str(), "linear" | "discrete" | "spline" | "paced") {
-                    return Err(bad_attr(
-                        tag,
-                        "calcMode",
-                        format!("invalid calcMode {val:?} on <{tag}>"),
-                    ));
-                }
-                out.push(("calcMode", val.clone()));
-            }
-            "fill" => {
-                if !matches!(val.as_str(), "freeze" | "remove") {
-                    return Err(bad_attr(
-                        tag,
-                        "fill",
-                        format!("invalid fill {val:?} on <{tag}>"),
-                    ));
-                }
-                out.push(("fill", val.clone()));
-            }
-            "additive" => {
-                if !matches!(val.as_str(), "replace" | "sum") {
-                    return Err(bad_attr(
-                        tag,
-                        "additive",
-                        format!("invalid additive {val:?} on <{tag}>"),
-                    ));
-                }
-                out.push(("additive", val.clone()));
-            }
-            "values" => {
-                let mut clean = String::with_capacity(val.len());
-                let mut count = 0usize;
-                for (raw_count, p) in val.split(';').enumerate() {
-                    if raw_count > limits.max_keyframes {
-                        return Err(limit_attr(
-                            tag,
-                            "values",
-                            format!("values count out of bounds on <{tag}>"),
-                        ));
-                    }
-                    let p = p.trim();
-                    if p.is_empty() {
-                        continue;
-                    }
-                    if count >= limits.max_keyframes {
-                        return Err(limit_attr(
-                            tag,
-                            "values",
-                            format!("values count out of bounds on <{tag}>"),
-                        ));
-                    }
-                    if count > 0 {
-                        clean.push(';');
-                    }
-                    if is_dasharray {
-                        validate_dasharray_into(tag, p, limits, &mut clean)?;
-                    } else {
-                        let nums = parse_numbers(tag, "values", p, 3)?;
-                        if nums.is_empty() || nums.iter().any(|&n| n.abs() > 36_000.0) {
-                            return Err(bad_attr(
-                                tag,
-                                "values",
-                                format!("invalid keyframe value {p:?} on <{tag}>"),
-                            ));
-                        }
-                        push_fmt_num_list(&mut clean, &nums);
-                    }
-                    count += 1;
-                }
-                if count == 0 {
-                    return Err(bad_attr(tag, "values", format!("empty values on <{tag}>")));
-                }
-                has_values_or_to = true;
-                out.push(("values", clean));
-            }
-            "from" | "to" | "by" => {
-                let key = match *name {
-                    "from" => "from",
-                    "to" => "to",
-                    _ => "by",
-                };
-                if is_dasharray {
-                    if key == "by" {
-                        return Err(bad_attr(
-                            tag,
-                            "by",
-                            format!("'by' is not supported for stroke-dasharray on <{tag}>"),
-                        ));
-                    }
-                    let clean = validate_dasharray(tag, val, limits)?;
-                    if key != "from" {
-                        has_values_or_to = true;
-                    }
-                    out.push((key, clean));
-                } else {
-                    let nums = parse_numbers(tag, key, val, 3)?;
-                    if nums.is_empty() || nums.iter().any(|&n| n.abs() > 36_000.0) {
-                        return Err(bad_attr(
-                            tag,
-                            key,
-                            format!("invalid {name} {val:?} on <{tag}>"),
-                        ));
-                    }
-                    if key != "from" {
-                        has_values_or_to = true;
-                    }
-                    out.push((key, fmt_num_list(&nums)));
-                }
-            }
-            "keyTimes" => {
-                let mut clean = String::with_capacity(val.len());
-                let mut count = 0usize;
-                for (raw_count, p) in val.split(';').enumerate() {
-                    if raw_count > limits.max_keyframes {
-                        return Err(limit_attr(
-                            tag,
-                            "keyTimes",
-                            format!("keyTimes count out of bounds on <{tag}>"),
-                        ));
-                    }
-                    let p = p.trim();
-                    if p.is_empty() {
-                        continue;
-                    }
-                    if count >= limits.max_keyframes {
-                        return Err(limit_attr(
-                            tag,
-                            "keyTimes",
-                            format!("keyTimes count out of bounds on <{tag}>"),
-                        ));
-                    }
-                    let n = parse_finite(tag, "keyTimes", p)?;
-                    if !(0.0..=1.0).contains(&n) {
-                        return Err(bad_attr(
-                            tag,
-                            "keyTimes",
-                            format!("keyTimes value {p:?} out of [0, 1] on <{tag}>"),
-                        ));
-                    }
-                    if count > 0 {
-                        clean.push(';');
-                    }
-                    push_fmt_num(&mut clean, n);
-                    count += 1;
-                }
-                if count == 0 {
-                    return Err(bad_attr(
-                        tag,
-                        "keyTimes",
-                        format!("keyTimes count out of bounds on <{tag}>"),
-                    ));
-                }
-                out.push(("keyTimes", clean));
-            }
-            "keySplines" => {
-                let mut clean = String::with_capacity(val.len());
-                let mut count = 0usize;
-                for (raw_count, p) in val.split(';').enumerate() {
-                    if raw_count > limits.max_keyframes {
-                        return Err(limit_attr(
-                            tag,
-                            "keySplines",
-                            format!("keySplines count out of bounds on <{tag}>"),
-                        ));
-                    }
-                    let p = p.trim();
-                    if p.is_empty() {
-                        continue;
-                    }
-                    if count >= limits.max_keyframes {
-                        return Err(limit_attr(
-                            tag,
-                            "keySplines",
-                            format!("keySplines count out of bounds on <{tag}>"),
-                        ));
-                    }
-                    let nums = parse_numbers(tag, "keySplines", p, 4)?;
-                    if nums.len() != 4
-                        || !(0.0..=1.0).contains(&nums[0])
-                        || !(0.0..=1.0).contains(&nums[2])
-                        || !(limits.min_spline_y..=limits.max_spline_y).contains(&nums[1])
-                        || !(limits.min_spline_y..=limits.max_spline_y).contains(&nums[3])
-                    {
-                        return Err(bad_attr(
-                            tag,
-                            "keySplines",
-                            format!("invalid keySplines segment {p:?} on <{tag}>"),
-                        ));
-                    }
-                    if count > 0 {
-                        clean.push(';');
-                    }
-                    push_fmt_num_list(&mut clean, &nums);
-                    count += 1;
-                }
-                if count == 0 {
-                    return Err(bad_attr(
-                        tag,
-                        "keySplines",
-                        format!("keySplines count out of bounds on <{tag}>"),
-                    ));
-                }
-                out.push(("keySplines", clean));
-            }
-            "id" | "attributeType" => {}
-            other => {
-                return Err(SvgDiagnostic::err_attr(
-                    SvgDiagnosticKind::DisallowedAttribute,
-                    tag,
-                    other,
-                    format!("disallowed attribute {other:?} on <{tag}>"),
-                ));
-            }
-        }
-    }
-    if !has_attr || !has_values_or_to || (kind != AnimKind::Set && !has_dur) {
-        return Err(SvgDiagnostic::err_element(
-            SvgDiagnosticKind::InvalidValue,
-            tag,
-            format!("incomplete <{tag}> element"),
-        ));
-    }
-    Ok(out)
 }

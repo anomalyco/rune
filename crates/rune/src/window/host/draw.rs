@@ -16,8 +16,6 @@ use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::DriverBridge;
-#[cfg(target_os = "windows")]
-use crate::window::WakeEvent;
 use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::state::{Cover, RestEvent, rest};
@@ -35,14 +33,19 @@ use crate::window::surface::{
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 
 mod frame;
+mod quiet;
 mod quiet_app;
 mod reacquire;
 mod settle;
+#[cfg(test)]
+use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
 use quiet_app::{
     allows_quiet_app_platform, latch_post_acquire_live_core, note_post_acquire_ready,
     quiet_frame_unchanged_with,
 };
+#[cfg(test)]
+use settle::{evaluate_window_keep_active, window_frame_rests};
 #[cfg_attr(
     not(any(test, target_os = "windows", target_os = "linux", target_os = "macos")),
     allow(unused_imports)
@@ -270,16 +273,24 @@ impl Host {
         self.draw(false)
     }
 
+    /// Draws a frame woken by `WakeEvent::DisplayTick`: when no new input or dirty work arrived,
+    /// routes through step-before-acquire so 0-movement ticks never acquire or present a drawable.
+    pub(in crate::window) fn redraw_display_tick(&mut self) { self.draw_with(false, true) }
+
     /// Draws a frame. `resizing` draws one for a size the user just dragged the window to, at
     /// once: AppKit shows the new size when the event returns, with or without it.
     pub(in crate::window) fn draw(&mut self, resizing: bool) {
-        #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing));
-        #[cfg(not(target_os = "macos"))]
-        self.draw_inner(resizing);
+        self.draw_with(resizing, false);
     }
 
-    fn draw_inner(&mut self, resizing: bool) {
+    fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing, from_display_tick));
+        #[cfg(not(target_os = "macos"))]
+        self.draw_inner(resizing, from_display_tick);
+    }
+
+    fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
         self.reset_frame_hold();
         if self.poll_gpu_loss() {
             return;
@@ -311,6 +322,7 @@ impl Host {
         let mut frame = WindowFrame {
             host: self,
             resizing,
+            from_display_tick,
             state: FrameState {
                 frame_scope,
                 ..FrameState::default()
@@ -350,6 +362,7 @@ struct FrameState {
     frame_decision: crate::window::surface::FrameDecision,
     pose_plan: Option<crate::present::PosePlan>,
     encoded_present_frame_id: Option<crate::present::FrameId>,
+    quiet_tick: bool,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
@@ -368,6 +381,7 @@ struct FrameState {
 struct WindowFrame<'a> {
     host: &'a mut Host,
     resizing: bool,
+    from_display_tick: bool,
     state: FrameState,
 }
 
@@ -753,6 +767,10 @@ mod tests;
 #[cfg(test)]
 #[path = "draw/material_gate_tests.rs"]
 mod material_gate_tests;
+
+#[cfg(test)]
+#[path = "draw/trackpad_pacing_tests.rs"]
+mod trackpad_pacing_tests;
 
 #[cfg(test)]
 #[path = "draw/quiet_compositor_tests.rs"]

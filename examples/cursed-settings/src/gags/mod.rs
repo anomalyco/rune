@@ -2,9 +2,9 @@
 //! rune-fx layers and rune-light lights. Every gag runs on an envelope that springs from where
 //! it is toward on or off, so turning one off mid-flight cools it instead of cutting it.
 
+mod envelope;
+mod geom;
 mod lighting;
-
-use std::f32::consts::{PI, TAU};
 
 use rune_fx::{
     BlurMode, DistortParams, ElectricParams, ElectricStyle, FireParams, FireStyle, Fx, FxLayer, GlowParams,
@@ -16,6 +16,9 @@ use rune_motion::{Animated, Spring, Vec2};
 use crate::ui::node;
 use crate::{Cursed, Page};
 
+use envelope::{Env, flush_pose, mix, smooth, step};
+use geom::{arc_shape, border_point, center, glow_of, rounded};
+
 /// How long the cache takes to go down the drain.
 pub const FLUSH_SECONDS: f32 = 1.3;
 /// The emptied card fading back in afterwards.
@@ -23,93 +26,6 @@ const FLUSH_REVEAL: f32 = 0.35;
 
 pub const SRC_NODE: u32 = 0;
 const STRIKE_WINDUP: f32 = 0.32;
-
-// ---------------------------------------------------------------- envelopes
-
-/// Step response of a spring with Rune's (duration, bounce) parameters.
-fn step(u: f32, dur: f32, bounce: f32) -> f32 {
-    if u <= 0.0 {
-        return 0.0;
-    }
-    let w = TAU / dur.max(1e-3);
-    if bounce <= 1e-3 {
-        1.0 - (1.0 + w * u) * (-w * u).exp()
-    } else {
-        let z = 1.0 - bounce.min(0.95);
-        let wd = w * (1.0 - z * z).sqrt();
-        1.0 - (-z * w * u).exp() * ((wd * u).cos() + z * w / wd * (wd * u).sin())
-    }
-}
-
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn mix(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-/// A switched envelope: 0 off, 1 on, sprung from wherever it was when the switch flipped.
-#[derive(Clone, Copy, Debug)]
-pub struct Env {
-    on: Option<bool>,
-    t0: f32,
-    from: f32,
-    up: (f32, f32),
-    down: f32,
-    delay: f32,
-    reduced: bool,
-}
-
-impl Env {
-    fn new(up: f32, bounce: f32, down: f32) -> Env {
-        Env { on: None, t0: -1e3, from: 0.0, up: (up, bounce), down, delay: 0.0, reduced: false }
-    }
-    fn delay(mut self, d: f32) -> Env {
-        self.delay = d;
-        self
-    }
-    /// The first sight is the resting state, not a transition.
-    fn set(&mut self, on: bool, t: f32, reduced: bool) -> bool {
-        match self.on {
-            None => {
-                self.on = Some(on);
-                self.from = on as u8 as f32;
-                false
-            }
-            Some(o) if o != on => {
-                self.from = self.at(t);
-                self.on = Some(on);
-                self.t0 = t;
-                self.reduced = reduced;
-                true
-            }
-            _ => false,
-        }
-    }
-    fn is_on(&self) -> bool {
-        self.on == Some(true)
-    }
-    fn since(&self, t: f32) -> f32 {
-        t - self.t0
-    }
-    fn shape(&self) -> (f32, f32, f32) {
-        if self.reduced {
-            return (0.18, 0.0, 0.0);
-        }
-        if self.is_on() { (self.up.0, self.up.1, self.delay) } else { (self.down, 0.0, 0.0) }
-    }
-    fn at(&self, t: f32) -> f32 {
-        let target = if self.is_on() { 1.0 } else { 0.0 };
-        let (dur, bounce, delay) = self.shape();
-        self.from + (target - self.from) * step(t - self.t0 - delay, dur, bounce)
-    }
-    fn moving(&self, t: f32) -> bool {
-        let (dur, bounce, delay) = self.shape();
-        self.since(t) < delay + dur * (1.3 + 2.5 * bounce)
-    }
-}
 
 // ---------------------------------------------------------------- frame inputs and outputs
 
@@ -207,57 +123,6 @@ impl Default for Gags {
             shocks: OneShots::new(4),
         }
     }
-}
-
-fn center(r: Rect) -> [f32; 2] {
-    [r.x + r.w * 0.5, r.y + r.h * 0.5]
-}
-
-fn rounded(r: Rect, radius: f32) -> Shape {
-    Shape::rounded(r.x, r.y, r.w, r.h, radius)
-}
-
-fn lin3(c: Rgb) -> [f32; 3] {
-    c.0
-}
-
-/// Black-body-ish ramp for heating metal: dull red, orange, yellow-white.
-fn glow_of(h: f32) -> Rgb {
-    let a = lin3(rgb(0x7a1204));
-    let b = lin3(rgb(0xff4a12));
-    let c = lin3(rgb(0xffb347));
-    let k = h.clamp(0.0, 1.0);
-    let (p, q, u) = if k < 0.6 { (a, b, k / 0.6) } else { (b, c, (k - 0.6) / 0.4) };
-    Rgb([mix(p[0], q[0], u), mix(p[1], q[1], u), mix(p[2], q[2], u)])
-}
-
-/// Signed distance to a rounded rect and the nearest point on its border.
-fn border_point(r: Rect, radius: f32, p: [f32; 2]) -> (f32, [f32; 2]) {
-    let c = center(r);
-    let half = [r.w * 0.5 - radius, r.h * 0.5 - radius];
-    let q = [p[0] - c[0], p[1] - c[1]];
-    let cl = [q[0].clamp(-half[0], half[0]), q[1].clamp(-half[1], half[1])];
-    let d = [q[0] - cl[0], q[1] - cl[1]];
-    let len = d[0].hypot(d[1]);
-    if len > 1e-3 {
-        let n = [d[0] / len, d[1] / len];
-        (len - radius, [c[0] + cl[0] + n[0] * radius, c[1] + cl[1] + n[1] * radius])
-    } else {
-        // Inside the core: push out to the nearest side.
-        let dx = half[0] + radius - q[0].abs();
-        let dy = half[1] + radius - q[1].abs();
-        if dx < dy {
-            (-dx, [c[0] + q[0].signum() * (half[0] + radius), p[1]])
-        } else {
-            (-dy, [p[0], c[1] + q[1].signum() * (half[1] + radius)])
-        }
-    }
-}
-
-fn arc_shape(a: [f32; 2], b: [f32; 2]) -> Shape {
-    let x = a[0].min(b[0]);
-    let y = a[1].min(b[1]);
-    Shape::rounded(x, y, (a[0] - b[0]).abs().max(2.0), (a[1] - b[1]).abs().max(2.0), 0.0)
 }
 
 impl Gags {
@@ -690,40 +555,5 @@ impl Gags {
 
         let (lights, settings, lit) = self.lighting(i, storm, flash, flash_at, &mut anim);
         Out { lays, lights, settings, lit, flush, anim }
-    }
-}
-
-/// The drain: a wind-up, then an accelerating spiral that shrinks into the plughole; then the
-/// emptied card fades back in where it was.
-fn flush_pose(u: f32, rest: Rect, cc: [f32; 2], drain: [f32; 2], rm: bool) -> Pose {
-    let _ = rest;
-    if u <= 0.0 {
-        return Pose::default();
-    }
-    if u >= FLUSH_SECONDS {
-        let k = smooth(0.0, FLUSH_REVEAL, u - FLUSH_SECONDS);
-        return Pose { opacity: k, ..Default::default() };
-    }
-    if rm {
-        return Pose { opacity: 1.0 - smooth(0.0, FLUSH_SECONDS * 0.6, u), ..Default::default() };
-    }
-    let wind = 0.2;
-    if u < wind {
-        let w = (PI * u / wind).sin();
-        return Pose { rotation: -0.035 * w, scale: 1.0 + 0.02 * w, y: -3.0 * w, ..Default::default() };
-    }
-    let v = ((u - wind) / (FLUSH_SECONDS - wind)).clamp(0.0, 1.0);
-    let k = v.powf(2.2);
-    let r0 = (cc[1] - drain[1]).abs();
-    let ang = -PI * 0.5 + k * TAU * 1.1;
-    let r = r0 * (1.0 - k);
-    let x = drain[0] + r * ang.cos();
-    let y = drain[1] + r * ang.sin();
-    Pose {
-        x: x - cc[0],
-        y: y - cc[1],
-        rotation: k * TAU * 1.35,
-        scale: mix(1.0, 0.03, k.powf(0.75)),
-        opacity: 1.0 - smooth(0.8, 1.0, v),
     }
 }

@@ -326,12 +326,53 @@ fn collect_ripple_diffs(
     diffs
 }
 
+fn check_track_intervals(
+    intervals: &mut [(Frame, Frame, usize, &ClipId)],
+    primary_clip_id: &ClipId,
+) -> Option<TimelineRejectReason> {
+    intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    for pair in intervals.windows(2) {
+        let (_, prev_end, _, prev_id) = pair[0];
+        let (next_start, _, _, next_id) = pair[1];
+        if next_start < prev_end {
+            let (moving, blocking) = if *prev_id == *primary_clip_id { (prev_id, next_id) } else { (next_id, prev_id) };
+            return Some(TimelineRejectReason::OverlapConflict {
+                clip_id: (*moving).clone(),
+                blocking_clip_id: (*blocking).clone(),
+            });
+        }
+    }
+    None
+}
+
 fn validate_overlaps(
     tracks: &[TimelineTrack],
     clips: &[TimelineClip],
     primary: &ClipDiff,
     ripple_diffs: &[ClipDiff],
 ) -> Option<TimelineRejectReason> {
+    if ripple_diffs.is_empty() {
+        let track_id = &primary.after_track_id;
+        let Some(track) = tracks.iter().find(|t| &t.id == track_id) else {
+            return None;
+        };
+        if track.allow_overlap {
+            return None;
+        }
+        let mut intervals: Vec<(Frame, Frame, usize, &ClipId)> = Vec::new();
+        for (idx, c) in clips.iter().enumerate() {
+            let (tid, start, end) = if c.id == primary.clip_id {
+                (&primary.after_track_id, primary.after_start, primary.after_end())
+            } else {
+                (&c.track_id, c.start, c.end())
+            };
+            if tid == track_id {
+                intervals.push((start, end, idx, &c.id));
+            }
+        }
+        return check_track_intervals(&mut intervals, &primary.clip_id);
+    }
+
     let mut overrides: BTreeMap<&ClipId, (&TrackId, Frame, Frame)> = BTreeMap::new();
     overrides.insert(
         &primary.clip_id,
@@ -344,6 +385,7 @@ fn validate_overlaps(
         touched_tracks.insert(&d.after_track_id);
     }
 
+    let mut intervals: Vec<(Frame, Frame, usize, &ClipId)> = Vec::new();
     for track_id in touched_tracks {
         let Some(track) = tracks.iter().find(|t| &t.id == track_id) else {
             continue;
@@ -351,31 +393,18 @@ fn validate_overlaps(
         if track.allow_overlap {
             continue;
         }
-        let mut intervals: Vec<(Frame, Frame, &ClipId)> = Vec::new();
-        for c in clips {
+        intervals.clear();
+        for (idx, c) in clips.iter().enumerate() {
             let (tid, start, end) = overrides
                 .get(&c.id)
                 .copied()
                 .unwrap_or((&c.track_id, c.start, c.end()));
             if tid == track_id {
-                intervals.push((start, end, &c.id));
+                intervals.push((start, end, idx, &c.id));
             }
         }
-        intervals.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for pair in intervals.windows(2) {
-            let (_, prev_end, prev_id) = pair[0];
-            let (next_start, _, next_id) = pair[1];
-            if next_start < prev_end {
-                let (moving, blocking) = if *prev_id == primary.clip_id {
-                    (prev_id, next_id)
-                } else {
-                    (next_id, prev_id)
-                };
-                return Some(TimelineRejectReason::OverlapConflict {
-                    clip_id: (*moving).clone(),
-                    blocking_clip_id: (*blocking).clone(),
-                });
-            }
+        if let Some(conflict) = check_track_intervals(&mut intervals, &primary.clip_id) {
+            return Some(conflict);
         }
     }
     None
@@ -383,13 +412,28 @@ fn validate_overlaps(
 
 /// Applies validated [`ClipDiff`]s atomically to `clips` in a single pass.
 pub(crate) fn apply_diffs(clips: &mut [TimelineClip], diffs: &[ClipDiff]) {
-    let lookup: BTreeMap<&ClipId, &ClipDiff> = diffs.iter().map(|d| (&d.clip_id, d)).collect();
-    for clip in clips.iter_mut() {
-        if let Some(diff) = lookup.get(&clip.id) {
-            clip.track_id = diff.after_track_id.clone();
-            clip.start = diff.after_start;
-            clip.duration = diff.after_duration;
-            clip.source_in = diff.after_source_in;
+    match diffs {
+        [] => {}
+        [diff] => {
+            for clip in clips.iter_mut() {
+                if clip.id == diff.clip_id {
+                    clip.track_id.clone_from(&diff.after_track_id);
+                    clip.start = diff.after_start;
+                    clip.duration = diff.after_duration;
+                    clip.source_in = diff.after_source_in;
+                }
+            }
+        }
+        _ => {
+            let lookup: BTreeMap<&ClipId, &ClipDiff> = diffs.iter().map(|d| (&d.clip_id, d)).collect();
+            for clip in clips.iter_mut() {
+                if let Some(diff) = lookup.get(&clip.id) {
+                    clip.track_id.clone_from(&diff.after_track_id);
+                    clip.start = diff.after_start;
+                    clip.duration = diff.after_duration;
+                    clip.source_in = diff.after_source_in;
+                }
+            }
         }
     }
 }

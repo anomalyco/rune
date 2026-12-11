@@ -1,6 +1,8 @@
 //! [`SyntaxTheme`]: token colour and font-weight mapping for [`Syntax`](super::Syntax) kinds.
 
-use rune::{Color, Span, oklch};
+use std::rc::Rc;
+
+use rune::{Color, ColorSpan, Span, oklch};
 
 use super::{Highlight, Paint, Syntax};
 use crate::Kit;
@@ -84,6 +86,16 @@ impl SyntaxTheme {
         Some(self.weights[kind as usize]).filter(|&w| w > 0).map(f32::from)
     }
 
+    /// Whether any [`Syntax`] kind sets an explicit font weight override via
+    /// [`with_weight`](Self::with_weight).
+    ///
+    /// When `false` (all default themes), every emitted highlight span changes glyph ink only and
+    /// can be represented with compact 24-byte [`ColorSpan`]s instead of 92-byte [`Span`]s.
+    #[inline]
+    pub fn has_weights(&self) -> bool {
+        self.weights.iter().any(|&w| w > 0)
+    }
+
     pub fn paint(&self, p: Paint) -> Color {
         match p {
             Paint::Kind(k) => self.color(k),
@@ -131,5 +143,39 @@ impl SyntaxTheme {
             }
             out.push(sp);
         }
+    }
+
+    /// Compact 24-byte [`ColorSpan`]s for `highlights`, each range moved `offset` bytes on.
+    ///
+    /// Intended for unweighted themes (`!self.has_weights()`); any per-kind font weights are not
+    /// represented in [`ColorSpan`].
+    pub fn color_spans(&self, highlights: &[Highlight], offset: usize) -> Vec<ColorSpan> {
+        let mut out = Vec::with_capacity(highlights.len());
+        self.append_color_spans(highlights, offset, &mut out);
+        out
+    }
+
+    /// Appends compact 24-byte [`ColorSpan`]s for `highlights` (shifted by `offset` bytes) onto
+    /// `out`.
+    pub fn append_color_spans(&self, highlights: &[Highlight], offset: usize, out: &mut Vec<ColorSpan>) {
+        rune::text::record_spans_converted(highlights.len());
+        for (r, p) in highlights {
+            let Some(start) = r.start.checked_add(offset).and_then(|v| u32::try_from(v).ok()) else {
+                break;
+            };
+            let Some(end) = r.end.checked_add(offset).and_then(|v| u32::try_from(v).ok()) else {
+                break;
+            };
+            out.push(ColorSpan::new(start, end, self.paint(*p)));
+        }
+    }
+
+    /// Shared `Rc<[ColorSpan]>` for `highlights` when [`Self::has_weights`] is `false`, or `None`
+    /// when this theme configures per-kind font weights.
+    pub fn color_spans_shared(&self, highlights: &[Highlight], offset: usize) -> Option<Rc<[ColorSpan]>> {
+        if self.has_weights() {
+            return None;
+        }
+        Some(self.color_spans(highlights, offset).into())
     }
 }

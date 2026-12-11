@@ -19,10 +19,14 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use objc2::rc::autoreleasepool;
+use objc2_metal::MTLLibrary;
 use wgpu::naga::{self, back::msl};
 
-use super::Shared;
-use super::shader::{Compiled, Ir, Point, function, library, translate};
+use crate::builtin_lib::{self, BuiltinLibEvent, BuiltinLibPhase};
+
+use super::{Obj, Shared};
+use super::shader::{Compiled, Ir, Point, function, library_static, translate};
 
 include!("builtin_table.rs");
 
@@ -68,6 +72,56 @@ pub(super) fn key(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointResourc
     format!("k{}", short(&hasher.finalize()))
 }
 
+/// Returns the cached builtin `MTLLibrary`, loading `LIBRARY` zero-copy outside the mutex on
+/// `Cold` and dropping any stale or redundant handle outside the mutex inside an autoreleasepool.
+fn load_or_get(shared: &Shared) -> Option<Obj<dyn MTLLibrary>> {
+    let load_gen = {
+        let state = shared.builtin.lock();
+        match state.phase() {
+            BuiltinLibPhase::Loaded(lib) => return Some(lib.clone()),
+            BuiltinLibPhase::Failed => return None,
+            BuiltinLibPhase::Cold => state.generation(),
+        }
+    };
+    let loaded = library_static(shared, LIBRARY).ok();
+    let outcome = {
+        let mut state = shared.builtin.lock();
+        builtin_lib::step(&mut state, BuiltinLibEvent::LoadFinished { load_gen, loaded })
+    };
+    if let Some(extra) = outcome.drop_outside_lock {
+        autoreleasepool(|_| drop(extra));
+    }
+    outcome.library
+}
+
+/// Releases the cached precompiled `MTLLibrary` (`Loaded -> Cold`) and bumps the load generation
+/// so any in-flight load cannot reinstall a stale library. Drops the Metal object outside the
+/// mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
+pub(super) fn drop_library(shared: &Shared) -> bool {
+    let outcome = {
+        let mut state = shared.builtin.lock();
+        builtin_lib::step(&mut state, BuiltinLibEvent::Release)
+    };
+    if let Some(old) = outcome.drop_outside_lock {
+        autoreleasepool(|_| drop(old));
+        true
+    } else {
+        false
+    }
+}
+
+/// Permanently latches `Failed`, invalidates in-flight loads, and drops any cached `MTLLibrary`
+/// outside the mutex inside an autoreleasepool.
+pub(super) fn disable_library(shared: &Shared) {
+    let outcome = {
+        let mut state = shared.builtin.lock();
+        builtin_lib::step(&mut state, BuiltinLibEvent::Disable)
+    };
+    if let Some(old) = outcome.drop_outside_lock {
+        autoreleasepool(|_| drop(old));
+    }
+}
+
 /// The precompiled function for the pipeline `key` names, if the table has it.
 pub(super) fn find(shared: &Shared, key: &str) -> Option<Compiled> {
     if !enabled() || !shared.builtin_usable() { return None }
@@ -76,8 +130,8 @@ pub(super) fn find(shared: &Shared, key: &str) -> Option<Compiled> {
         return None;
     };
     let (_, name, sized, workgroup, workgroup_memory) = FUNCTIONS[at];
-    let library = shared.builtin.get_or_init(|| library(shared, LIBRARY).ok()).as_ref()?;
-    let function = function(library, name).ok()?;
+    let library = load_or_get(shared)?;
+    let function = function(&library, name).ok()?;
     let sized = sized.iter().map(|&(group, binding)| (naga::ResourceBinding { group, binding }, 0)).collect();
     Some(Compiled { function, sized, workgroup, workgroup_memory: workgroup_memory.to_vec(), from_builtin: true })
 }

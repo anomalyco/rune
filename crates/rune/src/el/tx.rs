@@ -140,6 +140,8 @@ pub struct Tx {
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
     pub(crate) key_modifier_state: crate::KeyModifierState,
+    /// Per-runtime [`KeyPlatform`](crate::KeyPlatform) override (`Tx::key_platform`).
+    pub(crate) key_platform: Option<crate::KeyPlatform>,
     pub(crate) blur: bool,
     /// `Tx::focus_visible`.
     pub(crate) focus_visible: bool,

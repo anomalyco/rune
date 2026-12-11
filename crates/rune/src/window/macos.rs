@@ -13,8 +13,19 @@ use crate::window::CpuFirst;
 
 /// Whether the macOS launch path should skip spawning `prewarm_gpu()` because the window will open
 /// on the CPU renderer.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::window) const fn should_skip_prewarm(mode: CpuFirst, policy: Policy, has_metal_device: bool) -> bool {
     mode.macos_opens_on_cpu(policy, false, has_metal_device)
+}
+
+/// Lazy variant of [`should_skip_prewarm`] that skips probing Metal under `CpuFirst::Only`,
+/// `CpuFirst::Off`, and `Policy::Pinned`.
+pub(in crate::window) fn should_skip_prewarm_lazy(
+    mode: CpuFirst,
+    policy: Policy,
+    has_metal_device: impl FnOnce() -> bool,
+) -> bool {
+    mode.macos_opens_on_cpu_lazy(policy, false, has_metal_device)
 }
 
 #[cfg(test)]
@@ -42,7 +53,7 @@ mod live {
     use winit::event_loop::ActiveEventLoop;
     use winit::window::Window;
 
-    use super::{MacCpuPacing, next_cpu_pacing, should_skip_prewarm};
+    use super::{MacCpuPacing, next_cpu_pacing, should_skip_prewarm_lazy};
     use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
     use crate::platform::cpu_frames::{Frames, Put};
     use crate::render::cpu_boot::CpuPainter;
@@ -106,19 +117,19 @@ mod live {
 
     /// Whether `host` should open its macOS window on `CpuPainter` instead of Metal.
     pub(in crate::window) fn opens_on_cpu(host: &Host) -> bool {
-        host.effective_cpu_first().macos_opens_on_cpu(
+        host.effective_cpu_first().macos_opens_on_cpu_lazy(
             crate::gpu::pick::env_policy(),
             host.gpu.is_some() || host.initial_gpu.is_some(),
-            crate::platform::macos::has_metal_device(),
+            crate::platform::macos::has_metal_device,
         )
     }
 
     /// Whether `run_configured` should skip `prewarm_gpu()` on macOS for this launch's `CpuFirst`.
     pub(in crate::window) fn skip_prewarm(mode: CpuFirst) -> bool {
-        should_skip_prewarm(
+        should_skip_prewarm_lazy(
             mode.effective(),
             crate::gpu::pick::env_policy(),
-            crate::platform::macos::has_metal_device(),
+            crate::platform::macos::has_metal_device,
         )
     }
 
@@ -184,6 +195,7 @@ mod live {
                 present_log: None,
                 shadow: None,
                 aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
+                background_color: Default::default(),
                 panel,
                 materials,
                 native_views,
@@ -210,6 +222,7 @@ mod live {
             };
             install_cpu_win(self, window, a11y, native, init);
             self.sync_window_backdrop(false);
+            self.sync_macos_window_background();
             self.sync_keep_awake();
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
@@ -262,9 +275,39 @@ mod live {
 
         fn advance_runtime(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) -> (bool, f64) {
             let _ = host.flush_edr_for_frame();
+            let native_materials = host.win.as_ref().is_some_and(|l| l.native.materials.native());
+            host.app.rt_mut().paint.set_native_materials(native_materials);
             let res = host.app.clock_advance(&mut host.clock, now, state.hidden);
             host.ensure_edr_observer();
             res
+        }
+
+        fn before_sync_platform(&mut self, host: &mut Host, info: &mut StepInfo) {
+            let (transparent, found) = {
+                let rt = host.app.rt();
+                (rt.transparent, !rt.system_materials().is_empty())
+            };
+            let (rebuild, now_native) = if let Some(l) = host.win.as_mut()
+                && let SurfaceMode::Cpu(cpu) = &l.native.mode
+            {
+                let layer = cpu.frames.macos_layer();
+                let rebuild = l.native.materials.update_cpu(transparent, found, &l.window, layer);
+                (rebuild, l.native.materials.native())
+            } else {
+                (false, false)
+            };
+            if host.app.rt().paint.native_materials() != now_native {
+                host.app.rt_mut().paint.set_native_materials(now_native);
+            }
+            if rebuild {
+                let more = host.app.frame(0.0);
+                info.runtime_animating |= more;
+                info.animating |= more;
+            }
+        }
+
+        fn after_sync_platform(&mut self, host: &mut Host, _info: &StepInfo) {
+            host.sync_macos_window_background();
         }
 
         fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
@@ -305,14 +348,18 @@ mod live {
 
         fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut Option<Vec<[u32; 4]>>) -> bool {
             let Some(rects) = prepared.as_deref() else { return false };
-            let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
+            let rt = host.app.rt();
+            let (mat_draws, mat_scale) = crate::system_material::present_draws(rt);
+            let (nv_draws, nv_scale) = crate::native_view::present_draws(rt);
             let Some(l) = host.win.as_mut() else { return false };
             let win_ref = &l.window;
             let native = &mut l.native;
             let Some(cpu) = native.mode.cpu() else { return false };
             let put = if state.owed { Put::All } else { Put::Rects(rects) };
             let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
-            let sent = native.native_views.present_cpu(win_ref, nv_draws, nv_scale, || cpu.frames.present(put));
+            let sent = native.native_views.present_cpu(win_ref, nv_draws, nv_scale, || {
+                native.materials.present(mat_draws, mat_scale, || cpu.frames.present(put))
+            });
             if sent
                 && state.owed
                 && host.options.transparent

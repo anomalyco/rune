@@ -49,7 +49,7 @@ impl FrameData {
             FrameData::Mips(decoded) => {
                 let mips = match &decoded.motion {
                     Some(motion) => motion.frame_checked(&decoded.mips, frame)?,
-                    None if frame == 0 => &decoded.mips[..],
+                    None if frame == 0 => &decoded.mips,
                     None => return None,
                 };
                 let mip = mips.get(level)?;

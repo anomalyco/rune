@@ -38,7 +38,7 @@ impl TraceChannels {
             i
         };
         let channel = &mut self.channels[i];
-        if channel.kind != kind { channel.kind = kind.to_owned(); channel.described = false; }
+        if channel.kind != kind { kind.clone_into(&mut channel.kind); channel.described = false; }
         channel.value = Some((f64::from(value) * 1e4).round() / 1e4);
     }
 
@@ -101,7 +101,13 @@ impl TraceChannels {
         }
         for (key, values) in [("cm", metas), ("c", values), ("cg", gone)] {
             if !values.is_empty() {
-                write!(line, r#",{key:?}:[{values}]"#).ok();
+                // `key` is a plain ASCII literal, so quoting it by hand matches `{key:?}`.
+                line.reserve(key.len() + values.len() + 6);
+                line.push_str(",\"");
+                line.push_str(key);
+                line.push_str("\":[");
+                line.push_str(&values);
+                line.push(']');
             }
         }
     }
@@ -209,7 +215,10 @@ pub struct MotionTrace {
     class: String,
     host: String,
     channels: TraceChannels,
-    events: Vec<String>,
+    /// Pending [`Self::event`] texts back to back in one buffer, ending at `event_ends`, so an
+    /// event costs no `String` of its own.
+    events: String,
+    event_ends: Vec<usize>,
 }
 
 impl MotionTrace {
@@ -239,7 +248,8 @@ impl MotionTrace {
             class: "rune".into(),
             host: "scene".into(),
             channels: TraceChannels::default(),
-            events: Vec::new(),
+            events: String::new(),
+            event_ends: Vec::new(),
         })
     }
 
@@ -293,7 +303,11 @@ impl MotionTrace {
     pub fn remove_channel(&mut self, name: &str) { self.channels.remove(name); }
 
     /// Recorded once, on the next frame. `format_args!` avoids eager string allocation.
-    pub fn event(&mut self, event: impl std::fmt::Display) { self.events.push(event.to_string()); }
+    pub fn event(&mut self, event: impl std::fmt::Display) {
+        write!(self.events, "{event}")
+            .expect("a Display implementation returned an error unexpectedly");
+        self.event_ends.push(self.events.len());
+    }
 
     fn id(&mut self, node: NodeId) -> u32 {
         if let Some(&id) = self.ids.get(&node.0) {
@@ -320,7 +334,7 @@ impl MotionTrace {
         let mut line = std::mem::take(&mut self.line);
         line.clear();
         write!(line, r#"{{"t":{},"n":{},"sc":{}"#, r3(t_ms), n, self.time_scale).ok();
-        if !events.is_empty() || !self.events.is_empty() {
+        if !events.is_empty() || !self.event_ends.is_empty() {
             line.push_str(r#","ev":["#);
             for (k, e) in events.iter().enumerate() {
                 if k > 0 {
@@ -340,12 +354,16 @@ impl MotionTrace {
                     }
                 }
             }
-            for (k, event) in self.events.drain(..).enumerate() {
+            let mut start = 0;
+            for (k, &end) in self.event_ends.iter().enumerate() {
                 if k > 0 || !events.is_empty() {
                     line.push(',');
                 }
-                write!(line, "{}", JsonStr(&event)).ok();
+                write!(line, "{}", JsonStr(&self.events[start..end])).ok();
+                start = end;
             }
+            self.events.clear();
+            self.event_ends.clear();
             line.push(']');
         }
         let mut metas = String::new();

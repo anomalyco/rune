@@ -25,6 +25,8 @@ const TRACE_H: f32 = 96.0;
 const PUCK: f32 = 32.0;
 /// How close to the puck's centre a press catches it, in points.
 const GRAB: f32 = 22.0;
+/// Recent pointer points kept for a throw's speed.
+const THROW_POINTS: usize = 6;
 
 fn snap(x: f32) -> f32 {
     let n = (STOPS - 1) as f32;
@@ -123,7 +125,9 @@ impl Demo {
     pub fn press(&mut self, at: f32, travel: f32, now: f64, reduced: bool) {
         let x = self.anim.sample(now);
         let on_puck = ((at - x) * travel).abs() < GRAB;
-        self.grab = Some(Grab { offset: at - x, pts: VecDeque::from([(now, at)]), live: on_puck });
+        let mut pts = VecDeque::with_capacity(THROW_POINTS + 1);
+        pts.push_back((now, at));
+        self.grab = Some(Grab { offset: at - x, pts, live: on_puck });
         if on_puck {
             // Caught: the finger holds it where it is, with no animation while it's held.
             self.anim.set(x);
@@ -136,7 +140,7 @@ impl Demo {
     pub fn drag(&mut self, at: f32, travel: f32, now: f64) {
         let Some(g) = self.grab.as_mut() else { return };
         g.pts.push_back((now, at));
-        if g.pts.len() > 6 {
+        if g.pts.len() > THROW_POINTS {
             g.pts.pop_front();
         }
         if !g.live {
@@ -157,9 +161,10 @@ impl Demo {
         if !g.live {
             return;
         }
-        let pts: Vec<_> = g.pts.iter().filter(|(t, _)| now - t < 0.1).collect();
-        let v = match (pts.first(), pts.last()) {
-            (Some(a), Some(b)) if pts.len() > 1 => (b.1 - a.1) / ((b.0 - a.0) as f32).max(0.008),
+        // Taking opposite ends requires two distinct recent points.
+        let mut recent = g.pts.iter().filter(|(t, _)| now - t < 0.1);
+        let v = match (recent.next(), recent.next_back()) {
+            (Some(a), Some(b)) => (b.1 - a.1) / ((b.0 - a.0) as f32).max(0.008),
             _ => 0.0,
         };
         let x = self.anim.sample(now);
@@ -211,12 +216,12 @@ fn travel(w: f32) -> f32 {
 /// `points` dashed `on` then `off` points along their length.
 fn dashed(mut shape: Shape, points: &[[f32; 2]], on: f32, off: f32, width: f32, color: Color) -> Shape {
     let mut phase = 0.0f32;
+    let period = on + off;
     for w in points.windows(2) {
         let (a, b) = (w[0], w[1]);
         let len = (b[0] - a[0]).hypot(b[1] - a[1]);
         let mut d = 0.0;
         while d < len {
-            let period = on + off;
             let into = phase % period;
             let left = if into < on { on - into } else { period - into };
             let step = left.min(len - d);

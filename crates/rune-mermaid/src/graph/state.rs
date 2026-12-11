@@ -15,6 +15,8 @@ use crate::{
     parse_title_rest, statements,
 };
 
+mod composite;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StateKind {
     Normal,
@@ -98,8 +100,8 @@ struct Parser {
 #[derive(Debug)]
 enum Mode {
     Reading,
-    /// A multi-line note being read: its state, side and lines so far.
-    InNote { target: String, side: Side, lines: Vec<String> },
+    /// A multi-line note being read: its state, side and text so far, each line after a `\n`.
+    InNote { target: String, side: Side, text: String },
 }
 
 /// One thing the parser steps through: a source line, or the end of the input.
@@ -152,22 +154,23 @@ impl Parser {
                 }
                 Ok(())
             }
-            (Mode::InNote { target, side, mut lines }, Event::Line(line)) => {
-                let text = line.text.trim();
-                if !text.eq_ignore_ascii_case("end note") {
-                    lines.push(text.to_owned());
-                    self.mode = Mode::InNote { target, side, lines };
+            (Mode::InNote { target, side, mut text }, Event::Line(line)) => {
+                let line = line.text.trim();
+                if !line.eq_ignore_ascii_case("end note") {
+                    text.push('\n');
+                    text.push_str(line);
+                    self.mode = Mode::InNote { target, side, text };
                     return Ok(());
                 }
-                if self.add_note(&target, side, &lines.join("\n")).is_none()
+                if self.add_note(&target, side, note_text(&text)).is_none()
                     && let Some(fail) = self.limit.clone()
                 {
                     return Err(fail);
                 }
                 Ok(())
             }
-            (Mode::InNote { target, side, lines }, Event::End) => {
-                if self.add_note(&target, side, &lines.join("\n")).is_none()
+            (Mode::InNote { target, side, text }, Event::End) => {
+                if self.add_note(&target, side, note_text(&text)).is_none()
                     && let Some(fail) = self.limit.clone()
                 {
                     return Err(fail);
@@ -230,11 +233,13 @@ impl Parser {
         let opens = rest.ends_with('{');
         let core = if opens { rest[..rest.len() - 1].trim() } else { rest };
         if let Some((id_part, stereo)) = core.split_once("<<") {
-            let stereo = stereo.strip_suffix(">>")?.trim().to_ascii_lowercase();
-            let kind = match stereo.as_str() {
-                "choice" => StateKind::Choice,
-                "fork" | "join" => StateKind::Bar,
-                _ => StateKind::Normal,
+            let stereo = stereo.strip_suffix(">>")?.trim();
+            let kind = if stereo.eq_ignore_ascii_case("choice") {
+                StateKind::Choice
+            } else if stereo.eq_ignore_ascii_case("fork") || stereo.eq_ignore_ascii_case("join") {
+                StateKind::Bar
+            } else {
+                StateKind::Normal
             };
             let id = id_part.trim();
             if !valid_state_id(id) {
@@ -305,7 +310,7 @@ impl Parser {
             return;
         }
         let pairs = from[1..].iter().map(|&f| (f, to[0])).chain(to[1..].iter().map(|&t| (from[0], t)));
-        for (from, to) in pairs.collect::<Vec<_>>() {
+        for (from, to) in pairs {
             if self.budget().is_none() {
                 return;
             }
@@ -321,18 +326,6 @@ impl Parser {
                 on_cluster: [None; 2],
             });
         }
-    }
-
-    /// Where an edge meets composite `cid`: it enters at the first state of each region and leaves
-    /// from the last, the first region's being the one drawn.
-    fn composite_ends(&self, cid: usize, leaving: bool) -> Vec<usize> {
-        let regions: Vec<usize> = (0..self.d.composites.len()).filter(|&r| self.d.composites[r].region && self.d.composites[r].parent == Some(cid)).collect();
-        let scopes = if regions.is_empty() { vec![cid] } else { regions };
-        let pick = |scope: usize| {
-            let mut members = (0..self.d.states.len()).filter(|&i| self.d.states[i].kind != StateKind::Note && self.within(self.d.states[i].cluster, scope));
-            if leaving { members.rfind(|&i| self.d.states[i].kind != StateKind::Start) } else { members.next() }
-        };
-        scopes.into_iter().filter_map(pick).collect()
     }
 
     fn description(&mut self, s: &str) -> Option<()> {
@@ -372,103 +365,15 @@ impl Parser {
         Some(vec![self.ensure_state(&id)?])
     }
 
-    /// A state named before its composite was declared (`[*] --> Busy`, then `state Busy {`) is
-    /// that composite: its edges move onto the composite as if named after it, and it goes.
-    fn resolve_composites(&mut self) {
-        let mut moves: HashMap<usize, (Vec<usize>, Vec<usize>)> = HashMap::new();
-        for (id, &cid) in &self.composite_ids {
-            let Some(&at) = self.ids.get(id) else { continue };
-            if self.within(self.d.states[at].cluster, cid) {
-                continue;
-            }
-            let (enter, leave) = (self.composite_ends(cid, false), self.composite_ends(cid, true));
-            if !enter.is_empty() && !leave.is_empty() {
-                moves.insert(at, (enter, leave));
-            }
-        }
-        if moves.is_empty() {
-            return;
-        }
-        for e in 0..self.d.edges.len() {
-            let (from, to) = (self.d.edges[e].from, self.d.edges[e].to);
-            let from = moves.get(&from).map_or_else(|| vec![from], |m| m.1.clone());
-            let to = moves.get(&to).map_or_else(|| vec![to], |m| m.0.clone());
-            (self.d.edges[e].from, self.d.edges[e].to) = (from[0], to[0]);
-            self.hold_regions(&from, &to);
-        }
-        let mut remap = Vec::with_capacity(self.d.states.len());
-        let mut kept = 0;
-        for i in 0..self.d.states.len() {
-            remap.push(kept);
-            kept += usize::from(!moves.contains_key(&i));
-        }
-        for e in &mut self.d.edges {
-            (e.from, e.to) = (remap[e.from], remap[e.to]);
-        }
-        let mut i = 0;
-        self.d.states.retain(|_| {
-            i += 1;
-            !moves.contains_key(&(i - 1))
-        });
-        self.ids.clear();
-    }
-
-    /// Whether `cluster` is composite `cid` or sits inside it.
-    fn within(&self, mut cluster: Option<usize>, cid: usize) -> bool {
-        for _ in 0..=MAX_DEPTH {
-            match cluster {
-                Some(c) if c == cid => return true,
-                Some(c) => cluster = self.d.composites[c].parent,
-                None => return false,
-            }
-        }
-        false
-    }
-
-    /// `--` inside a composite: what came before becomes its first region, and a new one opens.
-    fn divide(&mut self) -> Option<()> {
-        let &top = self.stack.last()?;
-        let parent = if self.d.composites[top].region {
-            self.stack.pop();
-            self.d.composites[top].parent?
-        } else {
-            let first = self.region(top)?;
-            for st in &mut self.d.states {
-                if st.cluster == Some(top) {
-                    st.cluster = Some(first);
-                }
-            }
-            for (i, c) in self.d.composites.iter_mut().enumerate() {
-                if i != first && c.parent == Some(top) {
-                    c.parent = Some(first);
-                }
-            }
-            top
-        };
-        let next = self.region(parent)?;
-        self.stack.push(next);
-        Some(())
-    }
-
-    fn region(&mut self, parent: usize) -> Option<usize> {
-        self.budget()?;
-        if self.stack.len() >= MAX_DEPTH {
-            self.limit = Some(ParseFail::DepthLimit(MAX_DEPTH));
-            return None;
-        }
-        self.d.composites.push(Composite { title: String::new(), parent: Some(parent), region: true });
-        Some(self.d.composites.len() - 1)
-    }
-
     /// `right of A : text` on one line, or `left of A` opening a note that `end note` closes.
     fn note(&mut self, rest: &str) -> Option<()> {
         let (place, text) = rest.split_once(':').map_or((rest, None), |(p, t)| (p.trim(), Some(t)));
-        let lower = place.to_ascii_lowercase();
-        let (side, target) = if let Some(t) = lower.strip_prefix("right of ") {
-            (Side::Right, &place[place.len() - t.len()..])
+        let (side, target) = if place.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("right of ")) {
+            (Side::Right, &place[9..])
+        } else if place.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("left of ")) {
+            (Side::Left, &place[8..])
         } else {
-            let t = lower.strip_prefix("left of ")?;
-            (Side::Left, &place[place.len() - t.len()..])
+            return None;
         };
         let target = target.trim();
         if !valid_state_id(target) {
@@ -477,7 +382,7 @@ impl Parser {
         match text {
             Some(t) => self.add_note(target, side, &clean_quoted(t)),
             None => {
-                self.mode = Mode::InNote { target: target.to_owned(), side, lines: Vec::new() };
+                self.mode = Mode::InNote { target: target.to_owned(), side, text: String::new() };
                 Some(())
             }
         }
@@ -546,6 +451,12 @@ fn valid_state_id(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+/// A multi-line note's text: every line is stored after a `\n`, so dropping the first one gives
+/// the lines joined by `\n` (an empty first line still keeps its own `\n`).
+fn note_text(text: &str) -> &str {
+    text.strip_prefix('\n').unwrap_or(text)
+}
+
 const SPACING: Spacing = Spacing { node: 34.0, rank: 42.0, cluster: 14.0 };
 
 pub(crate) fn draw(d: &StateDiagram, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
@@ -568,8 +479,19 @@ pub(crate) fn draw(d: &StateDiagram, paint: &DiagramStyle, hover: Option<(Hover,
                 DrawNode::Shape { shape: NodeShape::Note, size: node_size(NodeShape::Note, label.size), label, cluster: s.cluster, style: s.style }
             }
             StateKind::Normal => {
-                let full = if s.desc.is_empty() { s.label.clone() } else { format!("{}\n{}", s.label, s.desc.join("\n")) };
-                let label = measure_balanced(&full, paint.font);
+                let label = if s.desc.is_empty() {
+                    measure_balanced(&s.label, paint.font)
+                } else {
+                    // One exact-size buffer instead of a joined temporary copied again by `format!`.
+                    let len = s.label.len() + s.desc.iter().map(|d| d.len() + 1).sum::<usize>();
+                    let mut full = String::with_capacity(len);
+                    full.push_str(&s.label);
+                    for d in &s.desc {
+                        full.push('\n');
+                        full.push_str(d);
+                    }
+                    measure_balanced(&full, paint.font)
+                };
                 DrawNode::Shape { shape: NodeShape::Round, size: node_size(NodeShape::Round, label.size), label, cluster: s.cluster, style: s.style }
             }
         })

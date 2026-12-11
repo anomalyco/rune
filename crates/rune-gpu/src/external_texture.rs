@@ -19,6 +19,13 @@ const PLANE_SLOTS: u8 = 3;
 /// Number of Metal `[[buffer(n)]]` slots consumed per `BindingType::ExternalTexture` binding.
 const PARAM_BUFFER_SLOTS: u8 = 1;
 
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Exact `NagaExternalTextureParams` uniform layout consumed by Naga's MSL external texture
 /// lowering (`vendor/naga/src/front/type_gen.rs` and `wgpu_core::device::resource::ExternalTextureParams`).
 ///
@@ -170,9 +177,9 @@ pub(crate) fn require_feature(device_features: wgpu::Features, context: &str) ->
     if device_features.contains(wgpu::Features::EXTERNAL_TEXTURE) {
         Ok(())
     } else {
-        Err(format!(
+        Err(invalid(format_args!(
             "{context}: external textures require wgpu::Features::EXTERNAL_TEXTURE to be enabled on the device"
-        ))
+        )))
     }
 }
 
@@ -209,56 +216,56 @@ pub(crate) fn validate_create_external_texture(
     require_feature(device_features, label)?;
     let expected_planes = desc.num_planes();
     if planes.len() != expected_planes {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: external texture format {:?} expects {expected_planes} plane(s), got {}",
             desc.format,
             planes.len(),
-        ));
+        )));
     }
     for (i, plane) in planes.iter().enumerate() {
         if plane.sample_count != 1 {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{label}: external texture plane {i} cannot be multisampled (sample_count = {})",
                 plane.sample_count,
-            ));
+            )));
         }
         let Some(sample_type) = plane.format.sample_type(Some(plane.aspect), Some(device_features)) else {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{label}: external texture plane {i} format {:?} with aspect {:?} has no valid sample type",
                 plane.format,
                 plane.aspect,
-            ));
+            )));
         };
         if !matches!(sample_type, wgpu::TextureSampleType::Float { filterable: true }) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{label}: external texture plane {i} expects a filterable float sample type, got {:?} ({sample_type:?})",
                 plane.format,
-            ));
+            )));
         }
         if plane.dimension != wgpu::TextureViewDimension::D2 {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{label}: external texture plane {i} expects 2D view dimension, got {:?}",
                 plane.dimension,
-            ));
+            )));
         }
         let Some(expected_components) = expected_plane_components(desc.format, i) else {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{label}: external texture plane index {i} is out of range for {:?}",
                 desc.format,
-            ));
+            )));
         };
         let provided_components = plane.format.components();
         if provided_components != expected_components {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{label}: external texture format {:?} plane {i} expects {expected_components} component(s), got {:?} ({provided_components} component(s))",
                 desc.format,
                 plane.format,
-            ));
+            )));
         }
         if !plane.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{label}: external texture plane {i} is missing TextureUsages::TEXTURE_BINDING",
-            ));
+            )));
         }
     }
     Ok(())
@@ -272,16 +279,16 @@ pub(crate) fn validate_texture_view_binding(
     label: &str,
 ) -> Result<(), String> {
     if view.dimension != wgpu::TextureViewDimension::D2 {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} external texture expects 2D TextureView dimension, got {:?}",
             view.dimension,
-        ));
+        )));
     }
     if view.mip_level_count != 1 {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} external texture expects TextureView with 1 mip level, got {}",
             view.mip_level_count,
-        ));
+        )));
     }
     if !matches!(
         view.format,
@@ -289,21 +296,21 @@ pub(crate) fn validate_texture_view_binding(
             | wgpu::TextureFormat::Bgra8Unorm
             | wgpu::TextureFormat::Rgba16Float
     ) {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} external texture accepts Rgba8Unorm, Bgra8Unorm, or Rgba16Float TextureView, got {:?}",
             view.format,
-        ));
+        )));
     }
     if view.sample_count != 1 {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} external texture cannot bind multisampled TextureView (sample_count = {})",
             view.sample_count,
-        ));
+        )));
     }
     if !view.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {binding} TextureView is missing TextureUsages::TEXTURE_BINDING",
-        ));
+        )));
     }
     Ok(())
 }
@@ -317,12 +324,14 @@ pub(crate) fn validate_bind_group_layout_entry(
     if !matches!(entry.ty, wgpu::BindingType::ExternalTexture) {
         return Ok(());
     }
-    require_feature(device_features, &format!("{label} (binding {})", entry.binding))?;
+    if !device_features.contains(wgpu::Features::EXTERNAL_TEXTURE) {
+        require_feature(device_features, &format!("{label} (binding {})", entry.binding))?;
+    }
     if entry.count.is_some() {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{label}: binding {} binding arrays of external textures are not supported",
             entry.binding,
-        ));
+        )));
     }
     Ok(())
 }

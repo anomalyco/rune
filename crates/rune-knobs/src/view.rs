@@ -79,8 +79,10 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
     } else {
         k.hover.as_deref().and_then(|h| groups.iter().filter(|g| g.name == h).find_map(rect)).into_iter().collect()
     };
+    // The outlined rect is `Copy`, so it's found first and `rects` moves into the picker.
+    let outlined = k.hover.as_deref().and_then(|n| rects.iter().find(|(g, _)| *g == n).copied());
     if picking {
-        let at = rects.clone();
+        let at = rects;
         l = l.child(
             el().key("knobs-pick")
                 .absolute(0.0, 0.0)
@@ -106,7 +108,9 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     let k = lens(s);
-                    if let Some(h) = k.hover.clone() {
+                    // `pick` closes the menu, which clears `hover` anyway: move the name out
+                    // instead of cloning it.
+                    if let Some(h) = k.hover.take() {
                         k.pick(&h);
                         if let Some(i) = groups.iter().position(|g| g.name == h) {
                             tx.scroll_into_view(crate::side::section_key(i));
@@ -115,8 +119,7 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
                 }),
         );
     }
-    let outlined = k.hover.clone();
-    if let Some((name, r)) = outlined.and_then(|n| rects.iter().find(|(g, _)| *g == n).copied()) {
+    if let Some((name, r)) = outlined {
         let mut o = el().key("knobs-outline").absolute(r[0] - ox, r[1] - oy).w(r[2]).h(r[3]).radius(6.0).border(1.0, st.outline);
         if picking {
             o = o.child(row().key("knobs-tag").absolute(6.0, 6.0).h(20.0).px(7.0).center_y().radius(5.0).fill(st.bg).child(text(name).font(TAG).color(st.fg)));
@@ -239,11 +242,18 @@ fn with_head_items<S: 'static>(
         k.undo();
     }))
     .child(tool(st, "knobs-copy", &icons::COPY, "Copy values", true, lens, move |k, tx| {
-        let all: Vec<Group> = match k.current(groups) {
-            Some(g) => vec![g],
-            None => groups.to_vec(),
-        };
-        tx.copy(all.iter().map(|g| k.code(g)).collect::<Vec<_>>().join("\n"));
+        if let Some(g) = k.current(groups) {
+            tx.copy(k.code(&g));
+            return;
+        }
+        let mut out = String::new();
+        for (i, g) in groups.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&k.code(g));
+        }
+        tx.copy(out);
     }))
 }
 

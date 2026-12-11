@@ -161,6 +161,7 @@ impl Host {
         if !rt.surfaces.is_empty()
             || !rt.paint.element_shaders().is_empty()
             || !rt.paint.layer_masks().is_empty()
+            || !rt.paint.backdrop_filters().is_empty()
             || !rt.paint.materials().is_empty()
             || rt.has_pending_frame_captures()
         {

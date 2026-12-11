@@ -1,10 +1,15 @@
 use super::*;
 
 pub mod classify;
+pub mod compact_glyph;
 pub mod glyph_pack;
 pub mod ground;
 pub mod runs;
 
+pub use compact_glyph::{
+    COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphRun,
+    CompactGlyphStyle, MIN_COMPACT_GLYPH_RUN,
+};
 pub use glyph_pack::GlyphPackRecorder;
 pub use glyph_pack::{
     COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,
@@ -205,9 +210,37 @@ impl Renderer {
         let mut local_glyph_pack = self.uploads.glyph_pack.is_enabled().then(GlyphPackStats::new);
         let shadow_instances = local_glyph_pack.is_some().then(|| self.uploads.shadow_instances()).flatten();
         let eligible_window_pass = pinned_enabled && target.is_none() && self.vertex_entry == "vs";
+        let compact_gpu = self.compact_glyphs.active();
+        let compact_active = compact_gpu
+            .filter(|cg| {
+                target.is_none()
+                    && self.vertex_entry == "vs"
+                    && self.layer_blend(target) != Blend::PlusLighter
+                    && !cg.plan.is_empty()
+                    && cg.sync.is_synced()
+            })
+            .and_then(|cg| cg.pipeline_for(format, self.format).map(|pipe| (cg, pipe)));
+        let compact_runs = compact_active.map_or(&[][..], |(cg, _)| &cg.plan.runs[..]);
+        let wide_skipped_guard: &[std::ops::Range<u32>] = match (compact_active, compact_gpu) {
+            (None, Some(cg)) if target.is_none() && !cg.wide_skipped.is_empty() => {
+                debug_assert!(
+                    false,
+                    "compact glyph pipeline unavailable for root format {format:?} while wide_skipped is non-empty",
+                );
+                &cg.wide_skipped
+            }
+            _ => &[],
+        };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BoundVertex {
+            None,
+            Wide,
+            Compact,
+        }
         let mut bound: Option<&wgpu::RenderPipeline> = None;
         let mut bound_group: Option<BatchBind> = None;
-        let mut vertex_bound = false;
+        let mut bound_vertex = BoundVertex::None;
+        let mut bound_style_block: Option<u32> = None;
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
             let span = batch.start.max(range.start)..batch.end.min(range.end);
@@ -216,12 +249,8 @@ impl Renderer {
                 BatchBind::Glyph(page) => (page + 1) as u32,
             };
             let mut draw_vis = |vis: std::ops::Range<u32>| {
-                if !vertex_bound {
-                    pass.set_vertex_buffer(0, self.instances.slice(..));
-                    vertex_bound = true;
-                    if let Some(stats) = &mut local_glyph_pack {
-                        stats.vertex_buffer_binds += 1;
-                    }
+                if vis.is_empty() {
+                    return;
                 }
                 if bound_group != Some(*bind_kind) {
                     let bind = match (*bind_kind, target) {
@@ -247,44 +276,103 @@ impl Renderer {
                     }
                 }
                 let span_len = vis.end - vis.start;
-                // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
-                // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
-                // per run cost more than the smaller shader saves.
-                let is_split = emit_span_draws(&self.kinds, vis, pinned_ready, is_lcd_pass, force_split, |run, slot| {
-                    let pipeline = match (pinned_slice, slot) {
-                        (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
-                        (None, _) => frame_pipeline,
-                        (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(_), RunPipeline::General) => &self.pipeline,
-                        (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
-                    };
-                    if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
-                        pass.set_pipeline(pipeline);
-                        bound = Some(pipeline);
+                let mut is_split = false;
+                compact_glyph::for_each_draw_segment(vis, compact_runs, |seg| match seg {
+                    compact_glyph::DrawSegment::Wide(sub) => {
+                        compact_glyph::for_each_excluding(sub.start as usize..sub.end as usize, wide_skipped_guard, |safe| {
+                            let safe_sub = safe.start as u32..safe.end as u32;
+                            if bound_vertex != BoundVertex::Wide {
+                                pass.set_vertex_buffer(0, self.instances.slice(..));
+                                bound_vertex = BoundVertex::Wide;
+                                if let Some(stats) = &mut local_glyph_pack {
+                                    stats.vertex_buffer_binds += 1;
+                                }
+                            }
+                            // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
+                            // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
+                            // per run cost more than the smaller shader saves.
+                            let wide_split = emit_span_draws(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, |run, slot| {
+                            let pipeline = match (pinned_slice, slot) {
+                                (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
+                                (None, _) => frame_pipeline,
+                                (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(_), RunPipeline::General) => &self.pipeline,
+                                (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
+                            };
+                            if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
+                                pass.set_pipeline(pipeline);
+                                bound = Some(pipeline);
+                                bound_style_block = None;
+                                if let Some(stats) = &mut local_glyph_pack {
+                                    stats.pipeline_binds += 1;
+                                }
+                            }
+                            if let Some(stats) = &mut local_glyph_pack {
+                                if let Some(instances) = shadow_instances {
+                                    stats.record_emitted_draw(
+                                        instances,
+                                        run.clone(),
+                                        slot,
+                                        eligible_window_pass,
+                                        expected_page,
+                                    );
+                                } else {
+                                    stats.record_shadow_absent_draw(&self.kinds, run.clone());
+                                }
+                            }
+                                pass.draw(0..4, run);
+                            });
+                            is_split |= wide_split;
+                        });
+                    }
+                    compact_glyph::DrawSegment::Compact { wide, compact, style_block } => {
+                        let Some((cg, compact_pipe)) = compact_active else { return };
+                        is_split = true;
+                        if !bound.is_some_and(|b| std::ptr::eq(b, compact_pipe)) {
+                            pass.set_pipeline(compact_pipe);
+                            bound = Some(compact_pipe);
+                            bound_style_block = None;
+                            if let Some(stats) = &mut local_glyph_pack {
+                                stats.pipeline_binds += 1;
+                            }
+                        }
+                        if bound_vertex != BoundVertex::Compact {
+                            pass.set_vertex_buffer(0, cg.vertex_buffer.slice(..));
+                            bound_vertex = BoundVertex::Compact;
+                            if let Some(stats) = &mut local_glyph_pack {
+                                stats.vertex_buffer_binds += 1;
+                            }
+                        }
+                        if bound_style_block != Some(style_block) {
+                            pass.set_bind_group(1, &cg.style_bind_group, &[cg.dynamic_offset(style_block)]);
+                            bound_style_block = Some(style_block);
+                            if let Some(stats) = &mut local_glyph_pack {
+                                stats.bind_group_binds += 1;
+                            }
+                        }
                         if let Some(stats) = &mut local_glyph_pack {
-                            stats.pipeline_binds += 1;
+                            stats.compact_drawn_runs += 1;
+                            stats.compact_drawn_glyphs += compact.len() as u64;
+                            if let Some(instances) = shadow_instances {
+                                stats.record_emitted_draw(
+                                    instances,
+                                    wide,
+                                    RunPipeline::PinnedGlyphAtlas,
+                                    eligible_window_pass,
+                                    expected_page,
+                                );
+                            } else {
+                                stats.record_shadow_absent_draw(&self.kinds, wide);
+                            }
                         }
+                        pass.draw(0..4, compact);
                     }
-                    if let Some(stats) = &mut local_glyph_pack {
-                        if let Some(instances) = shadow_instances {
-                            stats.record_emitted_draw(
-                                instances,
-                                run.clone(),
-                                slot,
-                                eligible_window_pass,
-                                expected_page,
-                            );
-                        } else {
-                            stats.record_shadow_absent_draw(&self.kinds, run.clone());
-                        }
-                    }
-                    pass.draw(0..4, run);
                 });
                 if let Some(stats) = &mut local_glyph_pack
                     && span_len > 0

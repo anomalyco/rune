@@ -50,7 +50,7 @@ fn step_all<S: 'static>(
 
 #[test]
 fn size_invariants_hold() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx grew past 400 bytes: {}",

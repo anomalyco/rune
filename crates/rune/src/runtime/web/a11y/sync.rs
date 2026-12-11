@@ -41,7 +41,7 @@ impl RuntimeCore {
         if self.host.page.is_none() { return Vec::new(); }
         self.tree.nodes.iter()
             .filter(|n| n.scroll_axes == crate::el::ScrollAxes::X)
-            .filter_map(|n| self.scroll.scrolls.get(&n.id).map(|st| (n.path.to_string(), st.x.offset as f32, n.flow == crate::el::Flow::Rtl)))
+            .filter_map(|n| self.scroll.scrolls.get(&n.id).map(|st| (n.path.to_string(), st.x.offset as f32, n.flow() == crate::el::Flow::Rtl)))
             .collect()
     }
 
@@ -180,7 +180,7 @@ impl RuntimeCore {
         let root_lang = self.web_a11y_root_lang();
         mirror.root_dir = Some(root_dir);
         mirror.root_lang = root_lang;
-        mirror.focused_path = self.kbd.focus.path().unwrap_or_default().to_owned();
+        self.kbd.focus.path().unwrap_or_default().clone_into(&mut mirror.focused_path);
         mirror.built = true;
         let items = self.web_a11y_items();
         let lang_str = root_lang.map(|l| l.to_string());
@@ -212,7 +212,7 @@ impl RuntimeCore {
         mirror.zoom = zoom;
         mirror.scroll_digest = sd;
         mirror.positioned_digest = pd;
-        mirror.focused_path = focused.to_owned();
+        focused.clone_into(&mut mirror.focused_path);
         mirror.built = true;
         let values: Vec<Value> = self.web_a11y_items().iter().map(A11yItem::to_json).collect();
         let next = serde_json::to_string(&values).unwrap_or_else(|_| "[]".into());

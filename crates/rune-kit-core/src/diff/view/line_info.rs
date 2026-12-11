@@ -55,88 +55,49 @@ impl View {
         // Pierre's words, which OpenCode Desktop shows untranslated by default.
         let count = self.label(DiffLabel::UnmodifiedLines(hidden));
         let mut inner = row().key("inner").h(l.gap_h()).min_w(0.0);
+        let content = || row().key("content").h(l.gap_h()).px(l.adv).items_center();
+        let faint = |e: El| e.font(l.separator_text).color(l.faint);
+        let count_text = faint(text(count.clone()).key("count"));
         if hidden > 0 && (st.can_expand(f) || self.bind.has_fetch_text()) {
-            let steps: Vec<(Expand, &'static Icon, String)> = match (first, last) {
-                (true, _) => vec![(
-                    Expand::Up,
-                    &LINE_INFO_DOWN,
-                    self.label(DiffLabel::ShowMoreLinesAbove(hidden.min(EXPAND_STEP))),
-                )],
-                (_, true) => vec![(
-                    Expand::Down,
-                    &LINE_INFO_UP,
-                    self.label(DiffLabel::ShowMoreLinesBelow(hidden.min(EXPAND_STEP))),
-                )],
+            let n = hidden.min(EXPAND_STEP);
+            let step = |how: Expand, glyph: &'static Icon, label| (how, glyph, self.label(label));
+            let steps = match (first, last) {
+                (true, _) => vec![step(Expand::Up, &LINE_INFO_DOWN, DiffLabel::ShowMoreLinesAbove(n))],
+                (_, true) => vec![step(Expand::Down, &LINE_INFO_UP, DiffLabel::ShowMoreLinesBelow(n))],
                 _ if hidden <= EXPAND_STEP => {
-                    vec![(Expand::All, &LINE_INFO_ALL, self.label(DiffLabel::ShowHiddenLines(hidden)))]
+                    vec![step(Expand::All, &LINE_INFO_ALL, DiffLabel::ShowHiddenLines(hidden))]
                 }
                 _ => vec![
-                    (Expand::Down, &LINE_INFO_UP, self.label(DiffLabel::ShowMoreLinesBelow(EXPAND_STEP))),
-                    (Expand::Up, &LINE_INFO_DOWN, self.label(DiffLabel::ShowMoreLinesAbove(EXPAND_STEP))),
+                    step(Expand::Down, &LINE_INFO_UP, DiffLabel::ShowMoreLinesBelow(n)),
+                    step(Expand::Up, &LINE_INFO_DOWN, DiffLabel::ShowMoreLinesAbove(n)),
                 ],
             };
             let w = self.gutter_w(st, f) - LINE_INFO_GAP;
             let h = if steps.len() == 2 { (l.gap_h() - LINE_INFO_GAP) / 2.0 } else { l.gap_h() };
             let buttons = steps.into_iter().map(|(how, glyph, label)| {
-                let btn = row()
-                    .key(format!("{how:?}"))
-                    .w(w)
-                    .h(h)
-                    .fill(l.separator)
-                    .hover_group()
-                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                    .cursor(Cursor::Pointer)
-                    .role("button")
-                    .label(label)
-                    .child(
-                        icon(glyph, l.glyph(16.0))
-                            .color(l.faint)
-                            .group_color(l.text)
-                            .absolute((w - l.glyph(16.0)) / 2.0, (h - l.glyph(16.0)) / 2.0),
-                    );
+                let (g, hover) = (l.glyph(16.0), Anim::INSTANT);
+                let chevron = icon(glyph, g).color(l.faint).group_color(l.text).absolute((w - g) / 2.0, (h - g) / 2.0);
+                let btn = row().key(how.key()).w(w).h(h).fill(l.separator).hover_group().hover_motion(hover, hover);
+                let btn = btn.cursor(Cursor::Pointer).role("button").label(label).child(chevron);
                 self.bind.bind_expand(btn, f, gap, how, true)
             });
             inner = inner.child(
                 col().key("expand").w(w + LINE_INFO_GAP).h(l.gap_h()).gap(LINE_INFO_GAP).fill(l.bg).children(buttons),
             );
             // The words open the range from both ends; the pointer anywhere on the row underlines them.
+            let words = col().key("words").role("button").label(count.clone()).cursor(Cursor::Pointer);
+            let underlined = rich(count.clone(), vec![Span::new(0, count.len()).underline(l.faint)]);
             let words = self
                 .bind
-                .bind_expand_both(
-                    col().key("words").role("button").label(count.clone()).cursor(Cursor::Pointer),
-                    f,
-                    gap,
-                )
-                .child(text(count.clone()).key("count").font(l.separator_text).color(l.faint).group_opacity(1.0, 0.0))
-                .child(
-                    rich(count.clone(), vec![Span::new(0, count.len()).underline(l.faint)])
-                        .key("underlined")
-                        .font(l.separator_text)
-                        .color(l.faint)
-                        .group_opacity(0.0, 1.0)
-                        .absolute(0.0, 0.0),
-                );
-            inner = inner.child(
-                row()
-                    .key("content")
-                    .h(l.gap_h())
-                    .px(l.adv)
-                    .items_center()
-                    .hover_group()
-                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                    .cursor(Cursor::Pointer)
-                    .child(words),
-            );
+                .bind_expand_both(words, f, gap)
+                .child(count_text.group_opacity(1.0, 0.0))
+                .child(faint(underlined.key("underlined")).group_opacity(0.0, 1.0).absolute(0.0, 0.0));
+            let hover = Anim::INSTANT;
+            let words = content().hover_group().hover_motion(hover, hover).cursor(Cursor::Pointer).child(words);
+            inner = inner.child(words);
         } else {
             // With nothing to open, the count starts 1ch into the gutter.
-            inner = inner.child(
-                row()
-                    .key("content")
-                    .h(l.gap_h())
-                    .px(l.adv)
-                    .items_center()
-                    .child(text(count.clone()).key("count").font(l.separator_text).color(l.faint)),
-            );
+            inner = inner.child(content().child(count_text));
         }
         if let Some(w) = self.view_w(st, false) {
             inner = inner.max_w(w).sticky_left(0.0);

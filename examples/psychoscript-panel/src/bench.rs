@@ -32,7 +32,7 @@ impl Stat {
         if samples.is_empty() {
             return Stat::default();
         }
-        samples.sort_by(f64::total_cmp);
+        samples.sort_unstable_by(f64::total_cmp);
         let n = samples.len();
         let at = |q: f64| samples[((n - 1) as f64 * q).round() as usize];
         Stat {
@@ -188,11 +188,12 @@ mod cpu {
 }
 
 fn scroll() -> (Stat, Stat, u64) {
+    const FRAMES: usize = 360;
     let (mut rt, _) = runtime();
     let rows_before = rt.state.script.metrics().rows;
-    let (mut script, mut frame) = (Vec::new(), Vec::new());
+    let (mut script, mut frame) = (Vec::with_capacity(FRAMES), Vec::with_capacity(FRAMES));
     // 40 points a frame at 120 fps (4,800 pt/s): one or two new rows enter most frames.
-    for _ in 0..360 {
+    for _ in 0..FRAMES {
         let m = rt.state.script.metrics();
         let start = now();
         rt.wheel(360.0, 400.0, -40.0);
@@ -211,8 +212,8 @@ fn reload(n: usize) -> (Stat, Stat, Stat, bool) {
     let script = Script::new("panel", sources());
     script.call("select", [Data::Integer(7)]).ok();
     let base = sources();
-    let init = base.get("init.js").unwrap_or_default().to_owned();
-    let (mut total, mut compile, mut swap) = (Vec::new(), Vec::new(), Vec::new());
+    let init = base.get("init.js").unwrap_or_default();
+    let (mut total, mut compile, mut swap) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     let mut kept = true;
     for i in 0..n {
         let edited: Sources = base
@@ -249,7 +250,7 @@ impl Report {
             self.memo_hit.0.json(),
             self.memo_hit.1,
             self.rebuild20.0.json(),
-            self.rebuild20.1.map_or("null".to_owned(), |s| s.json()),
+            self.rebuild20.1.map_or_else(|| "null".to_owned(), |s| s.json()),
             self.scroll.0.json(),
             self.scroll.1.json(),
             self.scroll.2,

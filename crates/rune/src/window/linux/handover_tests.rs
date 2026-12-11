@@ -332,3 +332,51 @@ fn handing_lost_gpu_triggers_failure_while_healthy_handing_stays_quiet() {
     assert_eq!(check_attached_gpu(true, false), AttachedGpuCheck::LostRecover);
     assert_eq!(check_attached_gpu(true, true), AttachedGpuCheck::LostTerminal);
 }
+
+#[test]
+fn hardware_only_no_hardware_adapter_defers_cleanly_and_restarts_when_needs_gpu_races() {
+    // 1. Idle hardware-only probe finds only software adapters before request_device:
+    //    NoHardwareAdapter transitions directly to Deferred -> gpu_ready emits DeferSoftware
+    //    without requiring a warmed device in the slot.
+    let mut s = PickState::Pending { defer_software: true };
+    assert!(step_pick(&mut s, PickEvent::NoHardwareAdapter).is_empty());
+    assert_eq!(s, PickState::Deferred { needs_gpu_arrived: false });
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::DeferSoftware],
+    );
+
+    // 2. NeedsGpu arrives BEFORE NoHardwareAdapter finishes on the idle hardware-only worker:
+    //    no software device was created, so gpu_ready MUST restart with software allowed
+    //    (RestartForWarmFrame) instead of failing or switching to a missing device.
+    let mut s = PickState::Pending { defer_software: true };
+    assert!(step_pick(&mut s, PickEvent::NeedsGpu).is_empty());
+    assert_eq!(s, PickState::Pending { defer_software: false });
+    assert!(step_pick(&mut s, PickEvent::NoHardwareAdapter).is_empty());
+    assert_eq!(s, PickState::Deferred { needs_gpu_arrived: true });
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RestartForWarmFrame],
+    );
+
+    // 3. NoHardwareAdapter finishes BEFORE NeedsGpu arrives, before gpu_ready runs:
+    //    also emits RestartForWarmFrame so follow-up start_gpu(false) builds and warms software.
+    let mut s = PickState::Pending { defer_software: true };
+    assert!(step_pick(&mut s, PickEvent::NoHardwareAdapter).is_empty());
+    assert!(step_pick(&mut s, PickEvent::NeedsGpu).is_empty());
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RestartForWarmFrame],
+    );
+
+    // 4. Explicit restart (defer_software == false) permits software, runs warm_frame, and switches.
+    let mut s = PickState::Pending { defer_software: false };
+    assert_eq!(
+        step_pick(&mut s, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RunWarmFrame],
+    );
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::SwitchToGpu],
+    );
+}

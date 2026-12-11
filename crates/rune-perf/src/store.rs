@@ -255,7 +255,7 @@ struct BoundedWriter<W> {
 impl<W: Write> Write for BoundedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.len() > self.limit.saturating_sub(self.written) {
-            return Err(io::Error::other("performance record exceeds byte cap"));
+            return Err(over_limit("performance record exceeds byte cap"));
         }
         let n = self.inner.write(buf)?;
         self.written += n;
@@ -267,8 +267,16 @@ impl<W: Write> Write for BoundedWriter<W> {
     }
 }
 
+/// A record past its byte cap: out of line, as a bounded record never builds the error.
+#[cold]
+#[inline(never)]
+fn over_limit(message: &'static str) -> io::Error {
+    io::Error::other(message)
+}
+
 fn atomic_json(dir: &Path, name: &str, value: &Value, limit: usize) -> io::Result<()> {
-    let tmp = dir.join(format!(".{name}.tmp"));
+    // Exact-size `concat`: one allocation of the right length, no `format!` machinery.
+    let tmp = dir.join([".", name, ".tmp"].concat());
     let write_res = (|| -> io::Result<()> {
         let file = File::create(&tmp)?;
         let mut writer = BoundedWriter {
@@ -292,14 +300,15 @@ impl Log<'_> {
     fn append(&mut self, value: &Value) -> io::Result<()> {
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
-        if line.len() as u64 > self.limit { return Err(io::Error::other("performance record exceeds log limit")); }
-        let path = self.dir.join("perf.log");
+        if line.len() as u64 > self.limit { return Err(over_limit("performance record exceeds log limit")); }
+        // The path is built only to open or rotate the log, not for every line appended to it.
         if self.file.is_none() {
-            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            let file = OpenOptions::new().create(true).append(true).open(self.dir.join("perf.log"))?;
             self.size = file.metadata()?.len();
             self.file = Some(file);
         }
         if self.size + line.len() as u64 > self.limit {
+            let path = self.dir.join("perf.log");
             self.file = None;
             std::fs::rename(&path, self.dir.join("perf.log.1"))?;
             self.file = Some(OpenOptions::new().create(true).append(true).open(&path)?);

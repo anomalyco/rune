@@ -3,6 +3,7 @@
 //! its place. That happens the first time a text has a Chinese character; what is found is kept
 //! here, so later characters ask CoreText for no family or cascade list again.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 /// The locales whose cascade is kept. A ninth replaces the one kept longest.
@@ -16,7 +17,7 @@ pub(super) struct ChineseFallbacks<F> {
     /// candidate family chosen, or `None` when the system has no candidate Rune can draw.
     families: Vec<(&'static str, Option<Vec<PathBuf>>)>,
     /// By locale: the cascade list's fonts, at most `MAX_LOCALES` lists of `MAX_CASCADE`.
-    cascades: Vec<(Option<String>, Vec<F>)>,
+    cascades: VecDeque<(Option<String>, Vec<F>)>,
 }
 
 impl<F> Default for ChineseFallbacks<F> {
@@ -27,7 +28,7 @@ impl<F> Default for ChineseFallbacks<F> {
 
 impl<F> ChineseFallbacks<F> {
     pub(super) const fn new() -> Self {
-        ChineseFallbacks { families: Vec::new(), cascades: Vec::new() }
+        ChineseFallbacks { families: Vec::new(), cascades: VecDeque::new() }
     }
 }
 
@@ -81,9 +82,9 @@ impl<F: Clone> ChineseFallbacks<F> {
         }
         fonts.truncate(MAX_CASCADE);
         if self.cascades.len() == MAX_LOCALES {
-            self.cascades.remove(0);
+            self.cascades.pop_front();
         }
-        self.cascades.push((locale.map(str::to_owned), fonts.clone()));
+        self.cascades.push_back((locale.map(str::to_owned), fonts.clone()));
         fonts
     }
 

@@ -478,6 +478,6 @@ fn try_push_rect_gradient_and_premul_stops_match_vec_reference_bit_for_bit() {
         }
     }
 
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

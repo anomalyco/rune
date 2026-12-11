@@ -27,7 +27,7 @@ impl Scene {
         self.bump_mutation_gen();
         if let Some(i) = self.slot(id) {
             self.set_node_transition(i, spec.transition);
-            let exiting = self.nodes[i].presence.exiting();
+            let exiting = self.presence_exiting(i);
             if exiting && mount == Mount::Initial {
                 self.present_now(i);
                 // Also lands motion toward an unchanged frame and ends screen travel.
@@ -35,9 +35,13 @@ impl Scene {
                 return;
             }
             if exiting {
-                self.revive(i);
+                if self.exit_waiting(i) {
+                    self.present_now(i);
+                } else {
+                    self.revive(i);
+                }
             }
-            if self.nodes[i].frame != spec.frame && !self.nodes[i].has_path {
+            if self.nodes[i].frame != spec.frame && !self.nodes[i].has_path() {
                 self.set_frame(id, spec.frame, LayoutAnim::new(crate::tokens::REFLOW));
             }
             return;
@@ -85,29 +89,32 @@ impl Scene {
         let mut a = parent;
         while a != NONE {
             match self.nodes[a as usize].presence {
-                Presence::Present { .. } => a = self.nodes[a as usize].parent,
-                Presence::Entering { at0, at1 } => {
-                    let p = self.presence_now(a as usize);
-                    let p_fx = self.presence_opacity_now(a as usize, p);
-                    let early = p.min(p_fx) < 0.5;
-                    if plain {
-                        rides_parent = early;
+                PresenceSlot::LandedIdentity | PresenceSlot::LandedTransition => a = self.nodes[a as usize].parent,
+                PresenceSlot::Active(idx) => match *self.presences.get(idx) {
+                    Presence::Present { .. } => a = self.nodes[a as usize].parent,
+                    Presence::Entering { at0, at1 } => {
+                        let p = self.presence_now(a as usize);
+                        let p_fx = self.presence_opacity_now(a as usize, p);
+                        let early = p.min(p_fx) < 0.5;
+                        if plain {
+                            rides_parent = early;
+                            break;
+                        }
+                        if early
+                            && p_fx < 0.5
+                            && at0[0] < 1.0
+                            && at0[0] <= ins.opacity
+                            && sample_fx_split(&at0, &at1, p, p_fx, reduced)[0] < 0.5
+                        {
+                            ancestor_fading = true;
+                        }
+                        a = self.nodes[a as usize].parent;
+                    }
+                    Presence::Exiting { .. } => {
+                        rides_parent = true;
                         break;
                     }
-                    if early
-                        && p_fx < 0.5
-                        && at0[0] < 1.0
-                        && at0[0] <= ins.opacity
-                        && sample_fx_split(&at0, &at1, p, p_fx, reduced)[0] < 0.5
-                    {
-                        ancestor_fading = true;
-                    }
-                    a = self.nodes[a as usize].parent;
-                }
-                Presence::Exiting { .. } => {
-                    rides_parent = true;
-                    break;
-                }
+                },
             }
         }
         if !plain
@@ -140,6 +147,8 @@ impl Scene {
         let mut presence = Presence::LANDED;
         let acts = phase::step(&mut presence, &mut generation, PhaseEvent::Mount { ins, animate, entrance, fx_entrance });
         let transition = self.transitions.intern(id, spec.transition);
+        let visual = self.visuals.intern(id, spec.radius, spec.fill);
+        let presence = self.alloc_presence_slot(presence, transition, id);
         let node = Node {
             id,
             parent,
@@ -147,27 +156,18 @@ impl Scene {
             last_child: NONE,
             next_sibling: NONE,
             prev_sibling: NONE,
-            alive: true,
             frame: spec.frame,
             opacity: spec.opacity,
-            radius: spec.radius,
-            fill: spec.fill,
             transition,
+            visual,
             presence,
             generation,
-            anchor: ins.anchor,
-            reveal: ins.reveal,
-            has_path: false,
-            ride_trailing: false,
-            ride_vertical: 0.0,
-            tracks: [None; B],
-            dirty: false,
-            paint_dirty: false,
-            cascades: false,
-            retiring: false,
+            hot_slot: NONE,
+            track_mask: 0,
+            node_flags: FLAG_ALIVE,
             world: Rect::ZERO,
             origin: Vec2::ZERO,
-            last: None,
+            last: LastPose::NONE,
         };
         let i = match self.free.pop() {
             Some(i) => {
@@ -181,6 +181,12 @@ impl Scene {
                 (self.nodes.len() - 1) as u32
             }
         };
+        if !is_default_anchor(ins.anchor) {
+            self.set_node_anchor(i as usize, ins.anchor);
+        }
+        if ins.reveal.is_some() {
+            self.set_node_reveal(i as usize, ins.reveal);
+        }
         // Link as the last child (siblings keep insertion order).
         let tail = if parent == NONE { self.root_tail } else { self.nodes[parent as usize].last_child };
         self.nodes[i as usize].prev_sibling = tail;
@@ -201,7 +207,7 @@ impl Scene {
     /// an exiting node keeps the transition it is leaving with.
     pub fn set_transition(&mut self, id: NodeId, transition: Transition) {
         if let Some(i) = self.slot(id)
-            && !self.nodes[i].presence.exiting()
+            && !self.presence_exiting(i)
         {
             self.set_node_transition(i, transition);
         }
@@ -305,14 +311,6 @@ impl Scene {
             .map_or(spatial_p, |(x, _)| x[0])
     }
 
-    #[inline]
-    pub(super) fn presence_settled(&self, i: usize) -> bool {
-        let spatial = self.nodes[i].tracks[prop::PRESENCE.id.0 as usize]
-            .is_none_or(|t| self.store.is_settled(t));
-        let fx = self.presence_opacity_track(i).is_none_or(|t| self.store.is_settled(t));
-        spatial && fx
-    }
-
     pub(super) fn enter_anim(&self, i: usize) -> Anim {
         if !self.transition_motion.is_empty()
             && let Some(&(enter, _)) = self.transition_motion.get(&self.nodes[i].id.0)
@@ -336,25 +334,53 @@ impl Scene {
     /// The app removed a keyed node. It stays drawn, plays its removal effect on the exit curve,
     /// and is reported in `exited` only once its presence has settled at 0 (opacity 0).
     pub fn remove(&mut self, id: NodeId) {
+        self.remove_delayed(id, 0.0);
+    }
+
+    /// [`remove`](Self::remove), with a present node's exit held `delay` seconds of its own clock:
+    /// it stays whole at rest (offset, scale, blur, opacity and reveal at identity), then plays
+    /// its removal effect on the exit curve as if removed when the delay ended. Non-positive or
+    /// non-finite delays start at once. A node already exiting is left undisturbed, a node still
+    /// entering ignores the delay so it does not freeze mid-entrance, and re-inserting while it
+    /// waits cancels the exit cleanly.
+    pub fn remove_delayed(&mut self, id: NodeId, delay: f32) {
         let Some(i) = self.slot(id) else { return };
-        if self.nodes[i].presence.exiting() {
+        if self.presence_exiting(i) {
             return;
         }
         self.bump_mutation_gen();
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
         let rem = self.node_transition(i).removal.kit_rules(true);
+        let extra_delay = if self.presence_entering(i) || !delay.is_finite() {
+            0.0
+        } else {
+            delay.max(0.0)
+        };
         let mut exit = self.exit_anim(i);
+        let base_delay = if exit.delay.is_finite() { exit.delay.max(0.0) } else { 0.0 };
+        exit.delay = base_delay + extra_delay;
         exit.preserve_reduced_easing = false;
-        let fx_exit = self
-            .exit_opacity_anim(i)
-            .or_else(|| self.presence_opacity_track(i).map(|_| exit))
-            .map(|mut a| {
+        let fx_exit = match self.exit_opacity_anim(i) {
+            Some(mut a) => {
+                let base_fx_delay = if a.delay.is_finite() { a.delay.max(0.0) } else { 0.0 };
+                a.delay = base_fx_delay + extra_delay;
                 a.preserve_reduced_easing = false;
-                a
-            });
-        let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Exit { p, p_fx, rem, exit, fx_exit });
+                Some(a)
+            }
+            None => self.presence_opacity_track(i).map(|_| exit),
+        };
+        let acts = self.phase_step(i, PhaseEvent::Exit { p, p_fx, rem, exit, fx_exit });
         self.apply(i, acts);
+    }
+
+    /// True while an exiting node's delayed exit has not started moving yet.
+    fn exit_waiting(&self, i: usize) -> bool {
+        let Some(t) = self.node_track(i, prop::PRESENCE.id) else { return false };
+        if !self.store.is_waiting_to_start(t) {
+            return false;
+        }
+        self.presence_opacity_track(i).is_none_or(|fx| self.store.is_waiting_to_start(fx))
     }
 
     /// The app removed a keyed node with no exit: it and its subtree unmount now and are reported
@@ -368,7 +394,7 @@ impl Scene {
     /// An entering node is present at once, its entrance landed: one nobody saw run.
     pub fn enter_now(&mut self, id: NodeId) {
         if let Some(i) = self.slot(id)
-            && self.nodes[i].presence.entering()
+            && self.presence_entering(i)
         {
             self.present_now(i);
         }
@@ -378,7 +404,7 @@ impl Scene {
     /// present at once. One already under way keeps going.
     pub fn land_waiting(&mut self, id: NodeId) {
         if let Some(i) = self.slot(id)
-            && self.nodes[i].presence.entering()
+            && self.presence_entering(i)
         {
             let p = self.presence_now(i);
             if p < 1e-3 && self.presence_opacity_now(i, p) < 1e-3 {
@@ -391,7 +417,7 @@ impl Scene {
     /// change brings into view.
     pub fn reenter(&mut self, id: NodeId) {
         if let Some(i) = self.slot(id)
-            && self.nodes[i].presence.resting()
+            && self.presence_resting(i)
         {
             self.bump_mutation_gen();
             self.track_set(i, prop::PRESENCE, 0.0);
@@ -419,19 +445,19 @@ impl Scene {
                 }
                 a
             });
-        let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Revive { p, p_fx, ins, entrance, fx_entrance });
+        let acts = self.phase_step(i, PhaseEvent::Revive { p, p_fx, ins, entrance, fx_entrance });
         self.apply(i, acts);
     }
 
     /// An exiting node is present again at once: no presence effect, nothing left to settle.
     fn present_now(&mut self, i: usize) {
         let ins = self.node_transition(i).insertion.kit_rules(false);
-        let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Land { ins });
+        let acts = self.phase_step(i, PhaseEvent::Land { ins });
         self.apply(i, acts);
     }
 
     fn presence_now(&self, i: usize) -> f32 {
-        self.nodes[i].tracks[prop::PRESENCE.id.0 as usize].and_then(|t| self.sample(t)).map_or(1.0, |(x, _)| x[0])
+        self.node_track(i, prop::PRESENCE.id).and_then(|t| self.sample(t)).map_or(1.0, |(x, _)| x[0])
     }
 
     /// Carries out what a phase change asked for, in order.
@@ -460,11 +486,14 @@ impl Scene {
                 Act::Run { target, anim } => self.track_animate(i, prop::PRESENCE, target, anim),
                 Act::RunFx { target, anim } => self.track_animate(i, prop::PRESENCE_OPACITY, target, anim),
                 Act::Dirty => self.mark_dirty(i),
-                Act::Anchor(a) => self.nodes[i].anchor = a,
-                Act::Reveal(r) => self.nodes[i].reveal = r,
+                Act::Anchor(a) => {
+                    self.snapshot_anchor_before_change(i, a);
+                    self.set_node_anchor(i, a);
+                }
+                Act::Reveal(r) => self.set_node_reveal(i, r),
                 Act::Retire => {
-                    if !self.nodes[i].retiring {
-                        self.nodes[i].retiring = true;
+                    if !self.nodes[i].is_retiring() {
+                        self.nodes[i].set_retiring(true);
                         self.to_remove.push(i as u32);
                     }
                 }

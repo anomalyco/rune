@@ -4,7 +4,8 @@ use std::rc::Rc;
 
 use rune_motion::{Anim, Transition};
 
-use crate::cold::{Cold, Empty};
+use crate::cold::Empty;
+pub(crate) use crate::el::visuals::slot::{VisualBox, VisualColdSlot};
 use crate::color::Color;
 use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
@@ -216,6 +217,8 @@ pub struct VisualCold {
     pub(crate) shader: Option<Rc<crate::el::ElementShader>>,
     /// Backdrop blur standard deviation in points (`El::backdrop_blur`); 0 is off.
     pub(crate) backdrop_blur: f32,
+    /// Optional 5×4 sRGB vibrancy colour matrix applied to the blurred backdrop sample.
+    pub(crate) backdrop_color_matrix: Option<Box<crate::color_matrix::ColorMatrix>>,
     /// The hover track's enter and exit curves (default: snappy spring both ways).
     pub hover_motion: Option<Rc<(Anim, Anim)>>,
     /// True when `hover_motion` came from a theme/token default (`El::token_hover_motion`), so
@@ -267,6 +270,8 @@ pub struct VisualCold {
     pub(crate) child_exit_opacity_motion: Option<Box<Anim>>,
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
     pub(crate) enter_delay: f32,
+    /// `El::exit_delay`: seconds a removed element holds at rest before its exit starts.
+    pub(crate) exit_delay: f32,
     /// `El::motion_intent`: authored motion traits inherited by this subtree.
     pub(crate) motion_intent: crate::el::motion::MotionIntent,
     /// `El::motion(Spring::NONE)` written on this element itself, not inherited or from a
@@ -302,6 +307,11 @@ pub struct VisualCold {
     pub(crate) hover_scale: Option<f32>,
     /// `El::group_scale`: target scale multiplier while the nearest ancestor hover group is lit.
     pub(crate) group_scale: Option<f32>,
+    /// `El::hover_radius`: replacement uniform corner radius (in points) while hovered.
+    pub(crate) hover_radius: Option<f32>,
+    /// `El::group_radius`: replacement uniform corner radius (in points) while the nearest ancestor
+    /// hover group is lit.
+    pub(crate) group_radius: Option<f32>,
     /// `El::brightness_motion`: curve override for `El::brightness` changes.
     pub(crate) brightness_motion: Option<Box<Anim>>,
     /// Cold 5×4 sRGB colour-matrix filter for this element and its subtree (`El::color_matrix`,
@@ -398,6 +408,7 @@ impl Empty for VisualCold {
         effect: None,
         shader: None,
         backdrop_blur: 0.0,
+        backdrop_color_matrix: None,
         hover_motion: None,
         hover_motion_default: false,
         hover_within: None,
@@ -422,6 +433,7 @@ impl Empty for VisualCold {
         child_exit_motion: None,
         child_exit_opacity_motion: None,
         enter_delay: 0.0,
+        exit_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
         clip_to_content: false,
@@ -439,6 +451,8 @@ impl Empty for VisualCold {
         press_brightness: None,
         hover_scale: None,
         group_scale: None,
+        hover_radius: None,
+        group_radius: None,
         brightness_motion: None,
         color_matrix: None,
         blend_mode: crate::blend_mode::BlendMode::Normal,
@@ -465,37 +479,14 @@ impl Empty for VisualCold {
     };
 }
 
-/// Border, hover and press colours and per-corner radii: interactive boxes set them, most
-/// boxes don't, so they wait behind `Cold<VisualBox>`.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VisualBox {
-    pub(crate) border: Color,
-    pub(crate) hover: Color,
-    pub(crate) press: Color,
-    /// Per-corner radii `[tl, tr, br, bl]`, read when `Visual::radius` is NaN.
-    pub(crate) corners: [f32; 4],
-    pub(crate) border_width: f32,
-}
-
-impl Empty for VisualBox {
-    const EMPTY: &'static Self = &VisualBox {
-        border: Color::TRANSPARENT,
-        hover: Color::TRANSPARENT,
-        press: Color::TRANSPARENT,
-        corners: [0.0; 4],
-        border_width: 0.0,
-    };
-}
-
-/// The paint fields every box may set; the rest wait behind `box_paint` and `cold`.
+/// The paint fields every box may set (32 bytes inline on 64-bit); the rest wait behind `cold`.
 #[derive(Clone, Debug)]
 pub struct Visual {
     pub fill: Color,
-    /// The corner radius; NaN when the corners differ, which `box_paint.corners` then holds.
+    /// The corner radius; NaN when the corners differ, which `box_paint().corners` then holds.
     pub(crate) radius: f32,
     pub opacity: f32,
-    pub(crate) box_paint: Cold<VisualBox>,
-    pub(crate) cold: Cold<VisualCold>,
+    pub(crate) cold: VisualColdSlot,
 }
 
 impl Visual {
@@ -504,15 +495,20 @@ impl Visual {
         &mut self.cold
     }
 
+    #[inline(always)]
+    pub(crate) fn box_paint(&self) -> &VisualBox {
+        self.cold.box_paint()
+    }
+
     #[inline]
     pub(crate) fn box_paint_mut(&mut self) -> &mut VisualBox {
-        &mut self.box_paint
+        self.cold.box_paint_mut()
     }
 
     /// The corner radii `[tl, tr, br, bl]`.
     #[inline]
     pub(crate) fn radii(&self) -> [f32; 4] {
-        if self.radius.is_nan() { self.box_paint.corners } else { [self.radius; 4] }
+        if self.radius.is_nan() { self.box_paint().corners } else { [self.radius; 4] }
     }
 
     /// Sets the corner radii, inline when they're all the same.
@@ -528,52 +524,53 @@ impl Visual {
 
     #[inline]
     pub(crate) fn border(&self) -> Color {
-        self.box_paint.border
+        self.box_paint().border
     }
 
     #[inline]
     pub(crate) fn border_width(&self) -> f32 {
-        self.box_paint.border_width
+        self.box_paint().border_width
     }
 
     #[inline]
     pub(crate) fn hover(&self) -> Color {
-        self.box_paint.hover
+        self.box_paint().hover
     }
 
     #[inline]
     pub(crate) fn press(&self) -> Color {
-        self.box_paint.press
+        self.box_paint().press
     }
 
-    /// Sets the hover colour, allocating `box_paint` only for one that isn't the default.
+    /// Sets the hover colour, allocating `VisualExtra` only for a change from the current value.
     #[inline]
     pub(crate) fn set_hover(&mut self, c: Color) {
-        if c != Color::TRANSPARENT || !self.box_paint.is_empty() {
+        if c != self.box_paint().hover {
             self.box_paint_mut().hover = c;
         }
     }
 
-    /// Sets the press colour, allocating `box_paint` only for one that isn't the default.
+    /// Sets the press colour, allocating `VisualExtra` only for a change from the current value.
     #[inline]
     pub(crate) fn set_press(&mut self, c: Color) {
-        if c != Color::TRANSPARENT || !self.box_paint.is_empty() {
+        if c != self.box_paint().press {
             self.box_paint_mut().press = c;
         }
     }
 
-    /// Sets the border's colour alone, allocating `box_paint` only for a change.
+    /// Sets the border's colour alone, allocating `VisualExtra` only for a change.
     #[inline]
     pub(crate) fn set_border_color(&mut self, c: Color) {
-        if c != self.box_paint.border {
+        if c != self.box_paint().border {
             self.box_paint_mut().border = c;
         }
     }
 
-    /// Sets the border, allocating `box_paint` only for one that isn't the default.
+    /// Sets the border, allocating `VisualExtra` only for a change from the current value.
     #[inline]
     pub(crate) fn set_border(&mut self, width: f32, c: Color) {
-        if width != 0.0 || c != Color::TRANSPARENT || !self.box_paint.is_empty() {
+        let bp = self.box_paint();
+        if width != bp.border_width || c != bp.border {
             let b = self.box_paint_mut();
             b.border_width = width;
             b.border = c;
@@ -639,7 +636,7 @@ impl Deref for Visual {
 impl Default for Visual {
     #[inline]
     fn default() -> Self {
-        Visual { fill: Color::TRANSPARENT, radius: 0.0, opacity: 1.0, box_paint: Cold::NONE, cold: Cold::NONE }
+        Visual { fill: Color::TRANSPARENT, radius: 0.0, opacity: 1.0, cold: VisualColdSlot::NONE }
     }
 }
 
@@ -692,12 +689,18 @@ impl VisualFlags {
 }
 
 impl Visual {
-    /// Whether hover on this element paints a fill, border or brightness state of its own
-    /// (`El::hover`, `El::hover_fill`, `El::hover_border`, or `El::hover_brightness`).
+    /// Whether hover on this element paints a fill, border, corner radius or brightness state of
+    /// its own (`El::hover`, `El::hover_fill`, `El::hover_border`, `El::hover_radius`, or
+    /// `El::hover_brightness`).
     #[inline]
     pub(crate) fn tracks_hover_paint(&self) -> bool {
         self.hover().a > 0.0
-            || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some() || c.hover_brightness.is_some())
+            || self.cold.get().is_some_and(|c| {
+                c.hover_fill.is_some()
+                    || c.hover_border.is_some()
+                    || c.hover_radius.is_some()
+                    || c.hover_brightness.is_some()
+            })
     }
 
     /// Whether hover or an ancestor hover group scales this element (`El::hover_scale` or

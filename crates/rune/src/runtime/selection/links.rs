@@ -13,9 +13,9 @@ pub(in crate::runtime) struct LinkState {
 
 /// Where node `n`'s text starts inside its border box `rect` (points, x0 y0 x1 y1), its text
 /// drawn `k` times its size.
-pub(crate) fn origin(n: &Node, spec: &TextSpec, flow: TextFlow<'_>, rect: [f32; 4], s: f32, k: f32) -> [f32; 2] {
-    let x = text_x(spec, rect[0] + n.inset[0] * k, rect[2] - n.inset[2] * k, text_width(flow.full_width() * k) / s, flow.flow());
-    let y = text_y(spec, rect[1] + n.inset[1] * k, rect[3] - n.inset[3] * k, text_height(spec, flow, s) * k / s);
+pub(crate) fn origin(inset: [f32; 4], spec: &TextSpec, flow: TextFlow<'_>, rect: [f32; 4], s: f32, k: f32) -> [f32; 2] {
+    let x = text_x(spec, rect[0] + inset[0] * k, rect[2] - inset[2] * k, text_width(flow.full_width() * k) / s, flow.flow());
+    let y = text_y(spec, rect[1] + inset[1] * k, rect[3] - inset[3] * k, text_height(spec, flow, s) * k / s);
     [x, y]
 }
 
@@ -43,6 +43,8 @@ enum LinkHitCandidate<'a> {
     WholeLine(crate::text::Piece<'a>, usize, usize),
     /// A paragraph-break newline byte `piece.end` between paragraphs in `TextFlow::Paragraphs`.
     ParaNewline(usize),
+    /// A byte range `start..end` on a `TextFlow::Custom` line whose vertical band contains `y`.
+    CustomRange(usize, usize),
 }
 
 impl LinkHitCandidate<'_> {
@@ -52,6 +54,7 @@ impl LinkHitCandidate<'_> {
             Self::ShapedByte(piece, at) => piece.clip(a, b).is_some_and(|(sa, sb)| sa <= at && at < sb),
             Self::WholeLine(piece, ls, le) => piece.clip(a, b).is_some_and(|(sa, sb)| sa <= ls && le <= sb),
             Self::ParaNewline(nl) => a <= nl && nl < b,
+            Self::CustomRange(ls, le) => a < le && ls < b,
         }
     }
 }
@@ -68,6 +71,24 @@ fn link_hit_candidates<'a>(
     include_pill_chips: bool,
 ) -> Vec<LinkHitCandidate<'a>> {
     let ([ox, oy], [x, y]) = (origin, pt);
+    if let TextFlow::Custom(custom) = flow {
+        let cs = custom.scale;
+        let mut out = Vec::new();
+        for line in &custom.measured.lines {
+            let top = if line.top.is_finite() { line.top } else { 0.0 };
+            let height = if line.height.is_finite() { line.height.max(0.0) } else { 0.0 };
+            let y0 = oy + (top * cs) / px;
+            let y1 = oy + ((top + height) * cs) / px;
+            if !(y >= y0 && y < y1) {
+                continue;
+            }
+            let end = line.bytes.end.saturating_add(usize::from(line.end == crate::text::LineEnd::HardBreak));
+            if line.bytes.start < end {
+                out.push(LinkHitCandidate::CustomRange(line.bytes.start, end));
+            }
+        }
+        return out;
+    }
     let eps = (ox.abs().max(x.abs()) * 1e-5).max(1e-3);
     // `range_boxes` merges cluster intervals separated by <= 0.5 device px, so a point inside a
     // merged box is always within 0.5 device px of at least one constituent interval.
@@ -238,9 +259,10 @@ impl RuntimeCore {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
         let Some(spec) = &n.text() else { return Vec::new() };
+        let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
-            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
-            let mut out = Vec::new();
+            let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
+            let mut out = Vec::with_capacity(spans.size_hint().0);
             for (k, (start, end)) in spans.enumerate() {
                 pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
             }
@@ -249,10 +271,10 @@ impl RuntimeCore {
         let Some(laid) = &n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = origin(n, spec, flow, rect, s, z);
+        let [ox, oy] = origin(ins, spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let len = layout_len(n, spec);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(spans.size_hint().0);
         for (k, (start, end)) in spans.enumerate() {
             let (a, b) = drawn(n, start, end);
             #[cfg(test)]
@@ -271,9 +293,10 @@ impl RuntimeCore {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
         let Some(spec) = &n.text() else { return Vec::new() };
+        let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
-            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
-            let mut out = Vec::new();
+            let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
+            let mut out = Vec::with_capacity(spans.size_hint().0);
             for (k, start, end) in spans {
                 pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
             }
@@ -282,10 +305,10 @@ impl RuntimeCore {
         let Some(laid) = &n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = origin(n, spec, flow, rect, s, z);
+        let [ox, oy] = origin(ins, spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let len = layout_len(n, spec);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(spans.size_hint().0);
         for (k, start, end) in spans {
             let (a, b) = drawn(n, start, end);
             #[cfg(test)]
@@ -359,7 +382,7 @@ impl RuntimeCore {
         if !ux.is_finite() || !uy.is_finite() { return None; }
         if let Some(pt) = spec.positioned() {
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
             for (k, (start, end)) in spans.into_iter().enumerate() {
                 let mut matched = false;
                 pt.for_each_range_box(start as usize, end as usize, |r| {
@@ -376,7 +399,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let orig = origin(n, spec, flow, rect, s, z);
+        let orig = origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let hit = |k: usize, start: u32, end: u32| {
             let boxes = if include_pill_chips {
@@ -497,7 +520,7 @@ impl RuntimeCore {
             } else if focused == Some(k) {
                 let p = l.focused.unwrap_or(l.hover);
                 if p.is_empty() {
-                    let ink = spec.spans.iter().filter(|sp| sp.start <= l.start && sp.end > l.start).find_map(|sp| sp.color);
+                    let ink = spec.spans.color_at(l.start as usize);
                     LinkPaint::new().underline(ink.unwrap_or(spec.color))
                 } else { p }
             } else { continue };
@@ -661,6 +684,7 @@ impl RuntimeCore {
     /// Reports each link as its own element after its text, which hands it its focus.
     pub(in crate::runtime) fn link_elements(&self, elements: &mut Vec<ElementInfo>) {
         for i in 0..self.tree.nodes.len() {
+            if self.tree.node_is_secure(i) { continue; }
             let n = &self.tree.nodes[i];
             let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) else { continue };
             let Some(at) = elements.iter().position(|e| e.path == n.path) else { continue };
@@ -685,6 +709,7 @@ impl RuntimeCore {
                 elements.push(ElementInfo {
                     backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
+                    effective_fill: None,
                     border_color: None,
                     description: None,
                     inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None,

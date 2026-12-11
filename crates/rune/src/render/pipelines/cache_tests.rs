@@ -696,3 +696,77 @@ fn vulkan_disk_cache_releases_on_rest_respects_borrows_and_pins_external_clones(
         "external PipelineCache clone must keep store handle pinned across give_back"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn drop_effect_shader_modules_releases_modules_keeps_pipelines_and_recreates_on_miss() {
+    use crate::render::BlendMode;
+    use crate::render::layers::affine::AffinePipelines;
+    use crate::render::layers::mask::MaskPipelines;
+    use crate::render::layers::motion_blur::MotionBlurPipelines;
+    use crate::render::layers::scroll_fade_blur::ScrollFadeBlurPipelines;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let device = &gpu.device;
+    let mut r = Renderer::new(device, OFFSCREEN_FORMAT);
+
+    let mut affine = AffinePipelines::new(device, &r.bind_layout);
+    affine.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert!(affine.has_shader_module());
+    r.layers.affine = Some(affine);
+
+    let mut mask = MaskPipelines::new(device, &r.bind_layout);
+    mask.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert!(mask.has_shader_module());
+    r.layers.mask = Some(mask);
+
+    let mut mb = MotionBlurPipelines::new(device, &r.bind_layout);
+    mb.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert!(mb.has_shader_module());
+    r.layers.motion_blur = Some(mb);
+
+    let mut sfb = ScrollFadeBlurPipelines::new(device, &r.bind_layout);
+    sfb.ensure_pass1(device, OFFSCREEN_FORMAT);
+    sfb.ensure_pass2(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert_eq!(sfb.has_shader_modules(), (true, true));
+    r.layers.scroll_fade_blur.pipelines = Some(sfb);
+
+    // Dropping shader modules releases all four effect ShaderModules while keeping pipelines warm.
+    r.drop_shader_modules();
+    assert!(!r.layers.affine.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.affine.as_ref().unwrap().get(OFFSCREEN_FORMAT, BlendMode::Normal).is_some());
+    assert!(!r.layers.mask.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.mask.as_ref().unwrap().get(OFFSCREEN_FORMAT, BlendMode::Normal).is_some());
+    assert!(!r.layers.motion_blur.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.motion_blur.as_ref().unwrap().get(OFFSCREEN_FORMAT, BlendMode::Normal).is_some());
+    assert_eq!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().has_shader_modules(), (false, false));
+    assert!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().get_pass1(OFFSCREEN_FORMAT).is_some());
+    assert!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().get_pass2(OFFSCREEN_FORMAT, BlendMode::Normal).is_some());
+
+    // Cache hits must not recreate any dropped ShaderModule.
+    r.layers.affine.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    r.layers.mask.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    r.layers.motion_blur.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    r.layers.scroll_fade_blur.pipelines.as_mut().unwrap().ensure_pass1(device, OFFSCREEN_FORMAT);
+    r.layers.scroll_fade_blur.pipelines.as_mut().unwrap().ensure_pass2(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert!(!r.layers.affine.as_ref().unwrap().has_shader_module());
+    assert!(!r.layers.mask.as_ref().unwrap().has_shader_module());
+    assert!(!r.layers.motion_blur.as_ref().unwrap().has_shader_module());
+    assert_eq!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().has_shader_modules(), (false, false));
+
+    // Pipeline cache misses lazily recreate each effect's ShaderModule and cache the new pipeline.
+    r.layers.affine.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal);
+    r.layers.mask.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal);
+    r.layers.motion_blur.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal);
+    r.layers.scroll_fade_blur.pipelines.as_mut().unwrap().ensure_pass1(device, OFFSCREEN_FORMAT_LINEAR);
+    r.layers.scroll_fade_blur.pipelines.as_mut().unwrap().ensure_pass2(device, OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal);
+    assert!(r.layers.affine.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.affine.as_ref().unwrap().get(OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal).is_some());
+    assert!(r.layers.mask.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.mask.as_ref().unwrap().get(OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal).is_some());
+    assert!(r.layers.motion_blur.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.motion_blur.as_ref().unwrap().get(OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal).is_some());
+    assert_eq!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().has_shader_modules(), (true, true));
+    assert!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().get_pass1(OFFSCREEN_FORMAT_LINEAR).is_some());
+    assert!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().get_pass2(OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal).is_some());
+}

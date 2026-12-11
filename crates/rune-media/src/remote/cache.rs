@@ -69,29 +69,35 @@ impl Default for ChunkCacheConfig {
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn invalid_config(args: std::fmt::Arguments<'_>) -> RemoteError {
+    RemoteError::InvalidConfig(std::fmt::format(args))
+}
+
 impl ChunkCacheConfig {
     /// Validates all chunk and budget bounds.
     pub fn validate(&self) -> Result<(), RemoteError> {
         if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&self.chunk_size) {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "chunk_size {} must be within [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}]",
                 self.chunk_size
             )));
         }
         if !(self.chunk_size..=HARD_MAX_MEMORY_BYTES).contains(&self.max_memory_bytes) {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "max_memory_bytes {} must be within [{}, {HARD_MAX_MEMORY_BYTES}]",
                 self.max_memory_bytes, self.chunk_size
             )));
         }
         if !(1..=HARD_MAX_CHUNKS).contains(&self.max_chunks) {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "max_chunks {} must be within [1, {HARD_MAX_CHUNKS}]",
                 self.max_chunks
             )));
         }
         if self.disk_cache_dir.is_some() && self.max_disk_bytes < self.chunk_size as u64 {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "max_disk_bytes {} must be at least chunk_size {}",
                 self.max_disk_bytes, self.chunk_size
             )));
@@ -386,16 +392,15 @@ impl ChunkCache {
 
     /// Retrieves `chunk_index`, promoting from disk spill if necessary and updating LRU recency.
     pub fn get(&mut self, chunk_index: u64) -> Option<Arc<[u8]>> {
-        if self.chunks.contains_key(&chunk_index) {
-            let new_tick = self.next_tick();
-            if let Some(entry) = self.chunks.get_mut(&chunk_index) {
-                let old_tick = entry.last_tick;
-                entry.last_tick = new_tick;
-                let _removed_tick = self.lru.remove(&old_tick);
-                self.lru.insert(new_tick, chunk_index);
-                self.stats.memory_hits = self.stats.memory_hits.saturating_add(1);
-                return Some(Arc::clone(&entry.data));
-            }
+        if let Some(entry) = self.chunks.get_mut(&chunk_index) {
+            self.tick = self.tick.wrapping_add(1);
+            let new_tick = self.tick;
+            let old_tick = entry.last_tick;
+            entry.last_tick = new_tick;
+            let _removed_tick = self.lru.remove(&old_tick);
+            self.lru.insert(new_tick, chunk_index);
+            self.stats.memory_hits = self.stats.memory_hits.saturating_add(1);
+            return Some(Arc::clone(&entry.data));
         }
 
         let disk_tick = self.next_tick();

@@ -590,6 +590,7 @@ fn passive_hold_with_missing_local_painted_rev_does_not_inherit_other_window_rev
     RuntimeCore::with_passive_shape_mode_in(&mut rt_b, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         assert!(!r.frame(1.0 / 60.0));
     });
+    let epoch_b = rt_b.core().tree.nodes.iter().find(|n| n.id == id_b).expect("rebuilt Window B passive node").epoch;
     assert_eq!(
         rt_b.core().shape_painted_rev(id_b, epoch_b),
         None,

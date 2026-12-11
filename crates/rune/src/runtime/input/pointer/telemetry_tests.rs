@@ -288,7 +288,7 @@ fn pen_tap_cancel_touch_metrics_and_keyboard_reset() {
     assert_eq!(sec.metrics(), None);
     assert!(!sec.touch());
 
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
 }
 

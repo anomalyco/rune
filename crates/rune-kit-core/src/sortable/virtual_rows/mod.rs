@@ -419,7 +419,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
 
     let vis_measure = measure.clone();
     let user_visible_rows = opts.on_visible_rows;
-    let mut body = col().key(format!("{list_key}-body")).w_full().gap(gap).growth(GrowthSpec::default()).virtual_rows(
+    let mut body = col().key([list_key.as_str(), "-body"].concat()).w_full().gap(gap).growth(GrowthSpec::default()).virtual_rows(
         count,
         est_h,
         move |s: &S, i| Cow::Owned(item_key(&key_list, &key_id_fn(s, i))),

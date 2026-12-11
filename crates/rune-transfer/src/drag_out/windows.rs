@@ -278,12 +278,15 @@ unsafe fn data_object(item: &DragItem) -> Option<IDataObject> {
 
 /// A `CF_HDROP` medium: `DROPFILES` and the paths, each NUL-terminated, then one more NUL.
 fn drop_files(item: &DragItem) -> Option<HGLOBAL> {
-    let mut units: Vec<u16> = item.paths().iter().flat_map(|f| native(f).encode_utf16().chain([0]).collect::<Vec<_>>()).collect();
-    units.push(0);
     // DROPFILES: pFiles, pt, fNC, fWide.
     let header: [u32; 5] = [20, 0, 0, 0, 1];
     let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
-    bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+    // Encode each path's UTF-16 units straight into the medium, with no per-path or whole-list
+    // `u16` buffer in between.
+    for f in item.paths() {
+        bytes.extend(native(f).encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
     hglobal(&bytes)
 }
 

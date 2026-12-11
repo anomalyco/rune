@@ -7,17 +7,26 @@ use std::sync::{Arc, OnceLock};
 use super::{
     BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, CacheKeyInput, EnvOverride,
     FinishSpawnAction, FinishStep, PrunePolicy, ReleaseDecision, SaveCoordinator, SyncOutcome,
-    cache_file_path_in_dir, compute_cache_key, env_allows_cache, parse_env_override,
-    read_cache_file, should_open_disk_cache, step_cache_handle, sync_cache_payload,
+    cache_file_path_in_dir, compute_cache_key, parse_env_override, read_cache_file,
+    should_open_disk_cache, step_cache_handle, sync_cache_payload,
 };
 
+fn pipeline_cache_env_override() -> EnvOverride {
+    static OVERRIDE: OnceLock<EnvOverride> = OnceLock::new();
+    *OVERRIDE
+        .get_or_init(|| parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref()))
+}
+
 #[cfg(target_os = "linux")]
-fn nvidia_gl_cache_env() -> Option<String> {
-    rune_core::env::var("__GL_SHADER_DISK_CACHE")
+fn nvidia_gl_cache_env() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<Box<str>>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| rune_core::env::var("__GL_SHADER_DISK_CACHE").map(String::into_boxed_str))
+        .as_deref()
 }
 
 #[cfg(target_os = "android")]
-fn nvidia_gl_cache_env() -> Option<String> {
+fn nvidia_gl_cache_env() -> Option<&'static str> {
     None
 }
 
@@ -28,27 +37,31 @@ fn current_app_identity() -> Option<&'static str> {
 
 #[cfg(target_os = "linux")]
 fn current_app_identity() -> Option<&'static str> {
-    static APP_ID: OnceLock<Option<String>> = OnceLock::new();
+    static APP_ID: OnceLock<Option<Box<str>>> = OnceLock::new();
     APP_ID
         .get_or_init(|| {
             let exe = std::env::current_exe().ok()?;
             let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
-            super::app_identity_from_exe_path(&resolved)
+            super::app_identity_from_exe_path(&resolved).map(String::into_boxed_str)
         })
         .as_deref()
 }
 
 #[cfg(target_os = "android")]
 pub fn platform_cache_dir() -> Option<PathBuf> {
-    super::android_vulkan_cache_dir()
-        .map(|dir| dir.join(super::ANDROID_CACHE_SUBDIR))
+    super::android_vulkan_cache_dir().map(|dir| dir.join(super::ANDROID_CACHE_SUBDIR))
 }
 
 #[cfg(target_os = "linux")]
 pub fn platform_cache_dir() -> Option<PathBuf> {
-    let xdg = rune_core::env::var("XDG_CACHE_HOME");
-    let home = rune_core::env::var("HOME");
-    super::resolve_linux_cache_dir(xdg.as_deref(), home.as_deref())
+    static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE_DIR
+        .get_or_init(|| {
+            let xdg = rune_core::env::var("XDG_CACHE_HOME");
+            let home = rune_core::env::var("HOME");
+            super::resolve_linux_cache_dir(xdg.as_deref(), home.as_deref())
+        })
+        .clone()
 }
 
 #[cfg(target_os = "android")]
@@ -58,20 +71,22 @@ const fn platform_prune_policy() -> PrunePolicy {
 
 #[cfg(target_os = "linux")]
 const fn platform_prune_policy() -> PrunePolicy {
-    PrunePolicy::Shared { max_bins: super::LINUX_MAX_CACHE_FILES }
+    PrunePolicy::Shared {
+        max_bins: super::LINUX_MAX_CACHE_FILES,
+    }
 }
 
 fn current_shader_fingerprint() -> &'static str {
-    static FINGERPRINT: OnceLock<String> = OnceLock::new();
+    static FINGERPRINT: OnceLock<Box<str>> = OnceLock::new();
     FINGERPRINT
         .get_or_init(|| {
             let mut h = blake3::Hasher::new();
             h.update(env!("CARGO_PKG_VERSION").as_bytes());
             h.update(&[0]);
             h.update(crate::vulkan_shader_fingerprint().as_bytes());
-            h.finalize().to_hex().to_string()
+            Box::from(h.finalize().to_hex().as_str())
         })
-        .as_str()
+        .as_ref()
 }
 
 #[allow(unsafe_code)]
@@ -80,7 +95,11 @@ fn vulkan_device_props(adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
     // `VkPhysicalDeviceProperties` value (API version, driver version, pipeline cache UUID).
     if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
         let props = hal.physical_device_capabilities().properties();
-        return (props.api_version, props.driver_version, props.pipeline_cache_uuid);
+        return (
+            props.api_version,
+            props.driver_version,
+            props.pipeline_cache_uuid,
+        );
     }
     (0, 0, [0u8; 16])
 }
@@ -123,7 +142,11 @@ pub enum InstallReopenedResult {
         discard: Option<wgpu::PipelineCache>,
     },
     /// A newer disk save completed while reopening; drop `discard` outside the lock and re-read.
-    RetryStale { discard: wgpu::PipelineCache, key: [u8; 32], reopen_gen: u64 },
+    RetryStale {
+        discard: wgpu::PipelineCache,
+        key: [u8; 32],
+        reopen_gen: u64,
+    },
 }
 
 /// Action returned by [`DeviceDiskCache::request_release`] for the caller to run outside `store`.
@@ -167,8 +190,7 @@ impl DeviceDiskCache {
     /// `set_pipeline_cache(false)`, or on Linux proprietary NVIDIA where the driver's own shader
     /// disk cache already persists compiled binaries without pinning ~12.4 MiB per warm start.
     pub fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<Self> {
-        let env_override =
-            parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref());
+        let env_override = pipeline_cache_env_override();
         let api_enabled = super::pipeline_cache_enabled();
         if matches!(env_override, EnvOverride::ForceOff)
             || (matches!(env_override, EnvOverride::Default) && !api_enabled)
@@ -189,7 +211,7 @@ impl DeviceDiskCache {
             info.vendor,
             &info.driver,
             &info.driver_info,
-            gl_cache.as_deref(),
+            gl_cache,
         ) {
             return None;
         }
@@ -226,7 +248,10 @@ impl DeviceDiskCache {
             Some((bytes, hash)) => (Some(bytes), Some(hash)),
             None => (None, None),
         };
-        (create_wgpu_pipeline_cache(device, initial_data.as_deref()), initial_hash)
+        (
+            create_wgpu_pipeline_cache(device, initial_data.as_deref()),
+            initial_hash,
+        )
     }
 
     /// Attempts to acquire the live `wgpu::PipelineCache` handle; returns `Err((key, reopen_gen))`
@@ -261,7 +286,10 @@ impl DeviceDiskCache {
         let stale = current_reopen_gen != observed_reopen_gen;
         match step_cache_handle(
             &mut self.handle,
-            CacheHandleEvent::InstallReopened { handle: fresh, stale },
+            CacheHandleEvent::InstallReopened {
+                handle: fresh,
+                stale,
+            },
         ) {
             CacheHandleEffect::Use { handle, discard } => {
                 if discard.is_none() {
@@ -332,9 +360,13 @@ impl DeviceDiskCache {
             ReleaseDecision::ReleaseNow => {
                 match step_cache_handle(
                     &mut self.handle,
-                    CacheHandleEvent::Release { can_release_now: true },
+                    CacheHandleEvent::Release {
+                        can_release_now: true,
+                    },
                 ) {
-                    CacheHandleEffect::DropOutsideLock(pc) => DiskReleaseAction::DropOutsideLock(pc),
+                    CacheHandleEffect::DropOutsideLock(pc) => {
+                        DiskReleaseAction::DropOutsideLock(pc)
+                    }
                     _ => DiskReleaseAction::None,
                 }
             }
@@ -371,7 +403,7 @@ impl DeviceDiskCache {
         snapshot: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static,
         on_release: impl Fn(u64) + Send + Sync + 'static,
     ) {
-        let cache_dir = env_allows_cache(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref())
+        let cache_dir = (!matches!(pipeline_cache_env_override(), EnvOverride::ForceOff))
             .then(platform_cache_dir)
             .flatten();
         let Some(dir) = cache_dir else {
@@ -388,7 +420,10 @@ impl DeviceDiskCache {
         let mut pending_release = release_ticket;
         loop {
             let (first_gen, prev_worker) = match coordinator.try_begin_spawn_for(pending_release) {
-                BeginSpawn::Spawn { gen_id, prev_worker } => (gen_id, prev_worker),
+                BeginSpawn::Spawn {
+                    gen_id,
+                    prev_worker,
+                } => (gen_id, prev_worker),
                 BeginSpawn::AlreadyCleanRelease(ticket) => {
                     on_release(ticket);
                     return;
@@ -408,11 +443,14 @@ impl DeviceDiskCache {
             let thread_dir = dir.clone();
             let thread_snap = Arc::clone(&snapshot);
             let thread_rel = Arc::clone(&on_release);
-            let spawn =
-                std::thread::Builder::new().name("rune-vk-cache-save".into()).spawn(move || {
+            let spawn = std::thread::Builder::new()
+                .name("rune-vk-cache-save".into())
+                .spawn(move || {
                     let coordinator = thread_coord;
-                    let mut guard =
-                        FlushGuard { coordinator: Arc::clone(&coordinator), armed: true };
+                    let mut guard = FlushGuard {
+                        coordinator: Arc::clone(&coordinator),
+                        armed: true,
+                    };
                     let mut current = Some(first_gen);
                     while let Some(gen_id) = current {
                         if coordinator.is_shutdown() {

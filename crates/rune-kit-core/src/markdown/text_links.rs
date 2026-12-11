@@ -11,7 +11,7 @@ mod cache;
 mod inline;
 mod transform;
 
-pub(super) use cache::trim_unused;
+pub(super) use cache::{rest_cache, trim_unused};
 #[cfg(test)]
 use inline::link_inline;
 pub(super) use transform::apply;

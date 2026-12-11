@@ -226,7 +226,7 @@ pub(super) fn build_loaded_for_drawable_ids(
         let mut to_decode: Vec<(String, Arc<[u8]>)> = Vec::new();
 
         for asset in anim.image_assets() {
-            if !drawable_ids.iter().any(|id| *id == asset.id) {
+            if !drawable_ids.contains(&asset.id.as_str()) {
                 continue;
             }
             let Some(raw) = &asset.bytes else {
@@ -251,11 +251,13 @@ pub(super) fn build_loaded_for_drawable_ids(
         }
     }
 
-    let estimated_bytes = anim.estimated_bytes().saturating_add(total_decoded_bytes);
+    let anim_bytes = anim.estimated_bytes();
+    let estimated_bytes = anim_bytes.saturating_add(total_decoded_bytes);
     Ok(Arc::new(LoadedLottie {
         animation: Arc::new(anim),
         images: decoded_images,
         estimated_bytes,
+        anim_bytes,
     }))
 }
 
@@ -265,17 +267,19 @@ fn finish_state(
     waker: &Waker,
     outcome: Result<Arc<LoadedLottie>, LottieError>,
 ) {
-    let Some(state) = weak.upgrade() else {
-        return;
-    };
-    let retain_bytes = outcome.as_ref().ok().map(|l| l.estimated_bytes);
-    if state.result.set(outcome).is_err() {
-        return;
-    }
-    if let (Some(bytes), Some(cache)) = (retain_bytes, cache_weak.upgrade()) {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain_in_lru(state.id, Arc::clone(&state), bytes);
-        drop(guard);
+    {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let retain = outcome.as_ref().ok().map(|l| (l.estimated_bytes, l.anim_bytes));
+        if state.result.set(outcome).is_err() {
+            return;
+        }
+        if let (Some((bytes, gauge_bytes)), Some(cache)) = (retain, cache_weak.upgrade()) {
+            let id = state.id;
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain_in_lru_with_gauge(id, state, bytes, gauge_bytes);
+        }
     }
     waker();
 }

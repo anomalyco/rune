@@ -3,7 +3,7 @@
 
 use rune::{Color, Cursor, El, Icon, IntoPressHandler, Span, TextStyle, el, icon, row, text};
 
-use crate::{Acts, ControlSize, Kit, State, nonblank};
+use crate::{Acts, ControlSize, Kit, State, TextRole, nonblank, overlays::combobox::builder_setters};
 
 /// Visual tone of a standalone [`Link`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -94,34 +94,24 @@ impl Link {
         }
     }
 
-    /// Sets the link's ink tone ([`LinkVariant::Accent`] by default).
-    pub fn variant(mut self, v: LinkVariant) -> Self {
-        self.variant = v;
-        self
-    }
-
-    /// Controls when the underline is drawn ([`LinkUnderline::Hover`] by default).
-    pub fn underline(mut self, u: LinkUnderline) -> Self {
-        self.underline = u;
-        self
-    }
-
-    /// Sets the link's text and icon scale ([`ControlSize::Regular`] by default).
-    pub fn control_size(mut self, s: ControlSize) -> Self {
-        self.size = s;
-        self
-    }
-
-    /// Overrides the label's typography (`k.ty.ui` at [`ControlSize::Regular`] by default).
-    pub fn font(mut self, style: TextStyle) -> Self {
-        self.font = Some(style);
-        self
-    }
-
-    /// Overrides both text and icon ink with `c`.
-    pub fn color(mut self, c: Color) -> Self {
-        self.color = Some(c);
-        self
+    builder_setters! {
+        /// Sets the link's ink tone ([`LinkVariant::Accent`] by default).
+        [set] variant(v: LinkVariant) => variant;
+        /// Controls when the underline is drawn ([`LinkUnderline::Hover`] by default).
+        [set] underline(u: LinkUnderline) => underline;
+        /// Sets the link's text and icon scale ([`ControlSize::Regular`] by default).
+        [set] control_size(s: ControlSize) => size;
+        /// Overrides the label's typography (`k.ty.ui` at [`ControlSize::Regular`] by default).
+        [some] font(style: TextStyle) => font;
+        /// Overrides both text and icon ink with `c`.
+        [some] color(c: Color) => color;
+        /// Sets a destination URL via [`El::href`]: pressing opens the URL unless [`Self::on_press`]
+        /// overrides the press handler, and the web mirror exposes `<a href>`.
+        [some_into] href(url: impl Into<String>) => href;
+        /// Tooltip text shown after the hover delay (`El::help`), and the accessible description.
+        [some_into] help(text: impl Into<String>) => help;
+        /// Truncates the label with an ellipsis when constrained horizontally.
+        [flag] truncate() => truncate;
     }
 
     /// Places a leading vector icon before the label, tinted with the link's icon ink.
@@ -148,25 +138,6 @@ impl Link {
         self
     }
 
-    /// Sets a destination URL via [`El::href`]: pressing opens the URL unless [`Self::on_press`]
-    /// overrides the press handler, and the web mirror exposes `<a href>`.
-    pub fn href(mut self, url: impl Into<String>) -> Self {
-        self.href = Some(url.into());
-        self
-    }
-
-    /// Tooltip text shown after the hover delay (`El::help`), and the accessible description.
-    pub fn help(mut self, text: impl Into<String>) -> Self {
-        self.help = Some(text.into());
-        self
-    }
-
-    /// Truncates the label with an ellipsis when constrained horizontally.
-    pub fn truncate(mut self) -> Self {
-        self.truncate = true;
-        self
-    }
-
     crate::controls::state_setters!();
 
     /// Attaches a press handler accepting any [`IntoPressHandler`] (dropped when disabled).
@@ -186,15 +157,14 @@ impl Link {
             ControlSize::ExtraLarge => (k.ty.body_medium, 16.0, 6.0),
         };
         let font = self.font.unwrap_or(default_font);
-        let (rest_ink, rest_icon, hover_ink, hover_icon) = if let Some(custom) = self.color {
-            (custom, custom, None, None)
-        } else {
-            match self.variant {
-                LinkVariant::Accent => (k.role_color(crate::TextRole::Link), k.roles.link.unwrap_or(k.c.icon_accent), None, None),
-                LinkVariant::Neutral => (k.c.text_base, k.c.icon_base, None, None),
-                LinkVariant::Muted => (k.c.text_muted, k.c.icon_muted, Some(k.c.text_base), Some(k.c.icon_base)),
-                LinkVariant::Danger => (k.c.danger.fg, k.c.danger.icon, None, None),
+        let (rest_ink, rest_icon, hover_ink, hover_icon) = match (self.color, self.variant) {
+            (Some(custom), _) => (custom, custom, None, None),
+            (_, LinkVariant::Accent) => {
+                (k.role_color(TextRole::Link), k.roles.link.unwrap_or(k.c.icon_accent), None, None)
             }
+            (_, LinkVariant::Neutral) => (k.c.text_base, k.c.icon_base, None, None),
+            (_, LinkVariant::Muted) => (k.c.text_muted, k.c.icon_muted, Some(k.c.text_base), Some(k.c.icon_base)),
+            (_, LinkVariant::Danger) => (k.c.danger.fg, k.c.danger.icon, None, None),
         };
 
         let enabled = self.state != State::Disabled;
@@ -211,7 +181,8 @@ impl Link {
         if let Some(h) = self.help.and_then(nonblank) {
             e = e.help(h.clone()).description(h);
         }
-        e = k.focus_ring_state(e.focusable(enabled), 2.0, 2.0, self.state == State::Focus && enabled);
+        let fr = k.focus_ring_metrics();
+        e = k.focus_ring_state(e.focusable(enabled), fr.width, fr.offset, self.state == State::Focus && enabled);
         if enabled {
             e = e.press_on_return().cursor(Cursor::Pointer);
             e = k.apply_interaction_motion(e);

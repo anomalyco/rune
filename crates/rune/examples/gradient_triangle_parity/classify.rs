@@ -547,7 +547,7 @@ pub fn classify_ear(
 
     // Sort vertices by t for closed-form tip-triangle area and edge-length checks.
     let mut ordered = [(a, ta), (b, tb), (c, tc)];
-    ordered.sort_by(|u, v| u.1.total_cmp(&v.1));
+    ordered.sort_unstable_by(|u, v| u.1.total_cmp(&v.1));
     let (p_lo, t0) = ordered[0];
     let (p_mid, t1) = ordered[1];
     let (p_hi, t2) = ordered[2];

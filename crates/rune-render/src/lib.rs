@@ -10,6 +10,7 @@ pub(crate) use rune_text::{ATLAS_SIZE, Atlas};
 
 #[doc(hidden)]
 pub mod backdrop_blur;
+mod blend;
 #[doc(hidden)]
 pub mod breaker;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,6 +30,8 @@ pub mod element_shader;
 pub mod fill;
 #[doc(hidden)]
 pub mod first_use;
+#[cfg(feature = "frame-profile")]
+mod frame_profile;
 #[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
@@ -79,21 +82,31 @@ pub mod windfoil_metallib;
 mod webgl_shader_tests;
 
 use draw::RunKind;
+#[cfg(feature = "frame-profile")]
+pub(crate) use frame_profile::{
+    PINNED_DRAWN, glyph_pack_env_enabled, pinned_forced, record_glyph_pack_report,
+};
 use pass::{ActivePass, Backdrop};
 
 pub use Renderer as RendererCore;
-pub use backdrop_blur::MAX_BACKDROP_BLURS;
+pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, MAX_BACKDROP_BLURS};
+pub use blend::{blend_mode_state, blend_state};
 pub use damaged::KeptDraw;
 pub use damaged::MAX_RECTS;
 #[cfg(not(target_arch = "wasm32"))]
 pub use damaged::restore_via_copy as damage_restore_via_copy;
 pub use damaged::supports_clear;
 pub use draw::{
-    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,
-    GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket, GlyphPackRejectReasons,
-    GlyphPackStats, LogicalGlyphStats, WIDE_INSTANCE_BYTES, classify_logical_instances,
+    COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
+    COMPACT_STYLE_BLOCK_BYTES, COMPACT_STYLE_ENTRY_BYTES, CompactGlyphInstance, CompactGlyphRun,
+    CompactGlyphStyle, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
+    GlyphPackRejectReasons, GlyphPackStats, LogicalGlyphStats, MIN_COMPACT_GLYPH_RUN,
+    WIDE_INSTANCE_BYTES, classify_logical_instances,
 };
 pub use effect_warm::PrewarmEffects;
+#[cfg(feature = "frame-profile")]
+#[doc(hidden)]
+pub use frame_profile::report_pinned;
 pub use element_shader::{
     ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderDraw, LAYER_SHADER_PARAM, MAX_SHADER_UNIFORM_BYTES,
     MAX_SHADER_UNIFORM_FLOATS, ShaderSpec,
@@ -193,106 +206,10 @@ pub const DXBC_PINNED_KINDS: &[u32] = &variant::DXBC_PINNED_KINDS;
 #[doc(hidden)]
 pub fn pinned_wgsl_blake3(kind: u32) -> Option<String> {
     variant::pinned_wgsl(kind).map(|wgsl| {
-        blake3::hash(wgsl.replace("\r\n", "\n").as_bytes())
-            .to_hex()
-            .to_string()
+        // `wgsl` is owned: copy it only when it has a `\r` to normalize, else hash it as it is.
+        let lf = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n") } else { wgsl };
+        blake3::hash(lf.as_bytes()).to_hex().to_string()
     })
-}
-
-const PREMUL_ALPHA_OVER: wgpu::BlendComponent = wgpu::BlendComponent {
-    src_factor: wgpu::BlendFactor::One,
-    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-    operation: wgpu::BlendOperation::Add,
-};
-
-/// Fixed-function [`wgpu::BlendState`] preset for a premultiplied [`BlendMode`].
-pub fn blend_mode_state(mode: BlendMode) -> wgpu::BlendState {
-    match mode {
-        BlendMode::Normal => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        BlendMode::PlusLighter => {
-            let add = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            };
-            wgpu::BlendState {
-                color: add,
-                alpha: add,
-            }
-        }
-        BlendMode::Multiply => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: PREMUL_ALPHA_OVER,
-        },
-        BlendMode::Screen => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: PREMUL_ALPHA_OVER,
-        },
-        BlendMode::Darken => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Min,
-            },
-            alpha: PREMUL_ALPHA_OVER,
-        },
-        BlendMode::Lighten => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Max,
-            },
-            alpha: PREMUL_ALPHA_OVER,
-        },
-        BlendMode::DstOver => {
-            let c = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            };
-            wgpu::BlendState { color: c, alpha: c }
-        }
-        BlendMode::SrcAtop => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::DstAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        },
-        BlendMode::DstOut => {
-            let c = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            };
-            wgpu::BlendState { color: c, alpha: c }
-        }
-        BlendMode::Xor => {
-            let c = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            };
-            wgpu::BlendState { color: c, alpha: c }
-        }
-    }
-}
-
-pub fn blend_state(blend: Blend) -> wgpu::BlendState {
-    blend_mode_state(BlendMode::from(blend))
 }
 
 /// WGSL for clipping like Rune does: `sd_rounded`, `sd_slanted`, `ramp` and
@@ -344,7 +261,7 @@ pub enum EffectPhase<'a, 'p> {
 pub type EffectBackdropHook<'h> = dyn FnMut(EffectPhase<'_, '_>, &EffectSite<'_>) + 'h;
 
 #[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchBind {
     Image(usize),
     Glyph(usize),
@@ -386,6 +303,9 @@ macro_rules! def_renderer {
             $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
+            $vis compact_glyphs: draw::compact_glyph::CompactGlyphState,
+            #[cfg(any(test, feature = "test-hooks"))]
+            $vis compact_glyphs_enabled: bool,
             $vis count: u32,
             $vis ground: Option<draw::ground::GroundFill>,
             $vis layers: layers::Layers,
@@ -437,6 +357,23 @@ impl Renderer {
         self.prefer_backdrop_blit = prefer;
     }
 
+    /// Test-only: enables or disables routing eligible gray-glyph runs through the `24 B` compact
+    /// GPU stream (default `true`), for 0-LSB pixel-parity comparison against the `128 B` wide path.
+    /// Forgets both the wide instance upload baseline and any compact gray-glyph GPU state so
+    /// the next `prepare` repopulates both buffers cleanly from scratch.
+    pub(crate) fn forget_instances(&mut self) {
+        self.uploads.forget_instances();
+        self.forget_compact_glyphs();
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_compact_glyphs_enabled(&mut self, enabled: bool) {
+        if self.compact_glyphs_enabled != enabled {
+            self.compact_glyphs_enabled = enabled;
+            self.forget_instances();
+        }
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn set_host_hooks(&mut self, hooks: Option<Arc<dyn host::HostDeviceHooks>>) {
@@ -452,7 +389,7 @@ impl Renderer {
     }
 
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
-        Self::try_new(device, format).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new(device, format).unwrap_or_else(|error| renderer_init_failed(&error))
     }
 
     pub fn try_new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
@@ -522,7 +459,7 @@ impl Renderer {
 
     #[doc(hidden)]
     pub fn new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
-        Self::try_new_classic(device, format).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new_classic(device, format).unwrap_or_else(|error| renderer_init_failed(&error))
     }
 
     #[doc(hidden)]
@@ -534,6 +471,14 @@ impl Renderer {
     }
 }
 
+/// Out-of-line panic for [`Renderer::new`] and [`Renderer::new_classic`], so the formatting
+/// machinery stays off both constructors.
+#[cold]
+#[inline(never)]
+fn renderer_init_failed(error: &str) -> ! {
+    panic!("{error}")
+}
+
 pub fn corner_extent(radius: f32) -> f32 {
     if radius < 0.0 {
         -radius * CONTINUOUS_K
@@ -543,61 +488,3 @@ pub fn corner_extent(radius: f32) -> f32 {
 }
 
 pub const CONTINUOUS_K: f32 = instance::shader_consts::CONTINUOUS_K;
-
-#[cfg(feature = "frame-profile")]
-pub(crate) fn pinned_forced() -> Option<bool> {
-    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *FORCED.get_or_init(|| match rune_core::env::var("RUNE_PINNED").as_deref() {
-        Some("all") => Some(true),
-        Some("off") => Some(false),
-        _ => None,
-    })
-}
-
-#[cfg(feature = "frame-profile")]
-static PINNED_DRAWN: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-#[cfg(feature = "frame-profile")]
-pub(crate) fn glyph_pack_env_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RUNE_GLYPH_PACK_STATS").is_some())
-}
-
-#[cfg(feature = "frame-profile")]
-static GLYPH_PACK_REPORT: std::sync::Mutex<GlyphPackStats> =
-    std::sync::Mutex::new(GlyphPackStats::new());
-
-#[cfg(feature = "frame-profile")]
-pub(crate) fn record_glyph_pack_report(stats: &GlyphPackStats) {
-    if glyph_pack_env_enabled()
-        && let Ok(mut guard) = GLYPH_PACK_REPORT.lock()
-    {
-        guard.merge(stats);
-    }
-}
-
-#[cfg(feature = "frame-profile")]
-#[doc(hidden)]
-pub fn report_pinned() {
-    static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pinned_env = std::env::var_os("RUNE_PINNED").is_some();
-    let pack_env = glyph_pack_env_enabled();
-    if (!pinned_env && !pack_env) || frame % 60 != 0 {
-        return;
-    }
-    if pinned_env {
-        let [whole, split] =
-            [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-        eprintln!(
-            "rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})"
-        );
-    }
-    if pack_env && let Ok(mut guard) = GLYPH_PACK_REPORT.lock() {
-        let snap = std::mem::take(&mut *guard);
-        if snap.emitted_draws > 0 || snap.actual_upload_spans > 0 {
-            eprintln!("rune-glyph-pack (frame {frame}): {}", snap.format_summary());
-        }
-    }
-}

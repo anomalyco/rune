@@ -3,6 +3,7 @@
 //! [`Markdown`]. Plain Markdown, GFM tables, and `mermaid` blocks pass straight
 //! through to [`Markdown`].
 
+use std::borrow::Cow;
 use std::ops::RangeInclusive;
 
 use rune::{Color, El, Family, Spring, TextStyle, Transition, col, el, row, spacer, text};
@@ -106,9 +107,13 @@ pub(crate) fn cut(src: &str) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut md: Vec<&str> = Vec::new();
     let flush_md = |md: &mut Vec<&str>, out: &mut Vec<Piece>| {
-        let joined = md.join("\n");
+        let mut joined = md.join("\n");
         if !joined.trim().is_empty() {
-            out.push(Piece::Markdown(joined.trim_matches('\n').to_owned()));
+            // Trim the newlines in place instead of copying the trimmed slice into a new String.
+            joined.truncate(joined.trim_end_matches('\n').len());
+            let lead = joined.len() - joined.trim_start_matches('\n').len();
+            joined.drain(..lead);
+            out.push(Piece::Markdown(joined));
         }
         md.clear();
     };
@@ -127,16 +132,17 @@ pub(crate) fn cut(src: &str) -> Vec<Piece> {
                 let raw_label = rest[..close].trim();
                 let label =
                     (!raw_label.eq_ignore_ascii_case("note") && !raw_label.is_empty()).then(|| raw_label.to_owned());
-                let mut body_lines = Vec::new();
+                // Borrowed from `src`: `join` below makes the one owned body.
+                let mut body_lines: Vec<&str> = Vec::new();
                 let inline_tail = rest[close + 1..].trim();
                 if !inline_tail.is_empty() {
-                    body_lines.push(inline_tail.to_owned());
+                    body_lines.push(inline_tail);
                 }
                 i += 1;
                 while i < lines.len() {
                     let next = lines[i].trim_start();
                     if let Some(stripped) = next.strip_prefix('>') {
-                        body_lines.push(stripped.strip_prefix(' ').unwrap_or(stripped).to_owned());
+                        body_lines.push(stripped.strip_prefix(' ').unwrap_or(stripped));
                         i += 1;
                     } else {
                         break;
@@ -150,29 +156,34 @@ pub(crate) fn cut(src: &str) -> Vec<Piece> {
 
         if indent < 4 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
             let ch = trimmed.chars().next().unwrap();
+            let fence_byte = ch as u8;
             let ticks = trimmed.len() - trimmed.trim_start_matches(ch).len();
             let info_raw = trimmed[ticks..].trim();
-            let tag = info_raw.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            let tag = info_raw.split_whitespace().next().unwrap_or("");
             let end = (i + 1..lines.len()).find(|&j| {
                 let u = lines[j].trim_start();
-                u.starts_with(&ch.to_string().repeat(ticks)) && u.trim_start_matches(ch).trim().is_empty()
+                let leading = u.bytes().take_while(|&b| b == fence_byte).count();
+                leading >= ticks && u[leading..].trim().is_empty()
             });
             if let Some(end) = end {
                 let body = &lines[i + 1..end];
-                let special = match tag.as_str() {
-                    "facts" | "kv" | "stats" | "stat" => Some(Piece::Facts(parse_pairs(body))),
-                    "compare" | "before-after" => Some(Piece::Compare(parse_pairs(body))),
-                    "steps" | "status" => Some(Piece::Steps(parse_steps(body))),
-                    "size" => Some(Piece::Size(parse_size(body))),
-                    _ if info_raw.contains("title=") || info_raw.contains('{') => {
-                        let (title, marks) = parse_code_meta(info_raw);
-                        Some(Piece::CodeFence {
-                            title,
-                            marks,
-                            lines: body.iter().map(|s| (*s).to_owned()).collect(),
-                        })
-                    }
-                    _ => None,
+                let special = if eq_any_ascii_ci(tag, &["facts", "kv", "stats", "stat"]) {
+                    Some(Piece::Facts(parse_pairs(body)))
+                } else if eq_any_ascii_ci(tag, &["compare", "before-after"]) {
+                    Some(Piece::Compare(parse_pairs(body)))
+                } else if eq_any_ascii_ci(tag, &["steps", "status"]) {
+                    Some(Piece::Steps(parse_steps(body)))
+                } else if tag.eq_ignore_ascii_case("size") {
+                    Some(Piece::Size(parse_size(body)))
+                } else if info_raw.contains("title=") || info_raw.contains('{') {
+                    let (title, marks) = parse_code_meta(info_raw);
+                    Some(Piece::CodeFence {
+                        title,
+                        marks,
+                        lines: body.iter().map(|s| (*s).to_owned()).collect(),
+                    })
+                } else {
+                    None
                 };
                 if let Some(piece) = special {
                     flush_md(&mut md, &mut out);
@@ -252,14 +263,21 @@ fn parse_size(lines: &[&str]) -> SizeBar {
         let mut dels = 0_i64;
         for tok in tokens {
             if let Some(a) = tok.strip_prefix('+') {
-                adds = a.replace(',', "").parse().unwrap_or(0);
+                adds = parse_grouped(a);
             } else if let Some(d) = tok.strip_prefix('−').or_else(|| tok.strip_prefix('-')) {
-                dels = d.replace(',', "").parse().unwrap_or(0);
+                dels = parse_grouped(d);
             }
         }
         parts.push((name.to_owned(), adds, dels));
     }
     SizeBar { parts, files }
+}
+
+/// `s` as an integer with any `,` digit-group separators dropped (0 when it doesn't parse);
+/// only a grouped number pays for the copy without commas.
+fn parse_grouped(s: &str) -> i64 {
+    let digits: Cow<'_, str> = if s.contains(',') { Cow::Owned(s.replace(',', "")) } else { Cow::Borrowed(s) };
+    digits.parse().unwrap_or(0)
 }
 
 fn parse_code_meta(info: &str) -> (Option<String>, Vec<RangeInclusive<usize>>) {
@@ -286,16 +304,23 @@ fn parse_code_meta(info: &str) -> (Option<String>, Vec<RangeInclusive<usize>>) {
     (title, marks)
 }
 
+fn eq_any_ascii_ci(s: &str, options: &[&str]) -> bool {
+    options.iter().any(|opt| s.eq_ignore_ascii_case(opt))
+}
+
+fn is_done_status(status: &str) -> bool {
+    eq_any_ascii_ci(status, &["built", "done", "shipped", "merged"])
+}
+
 fn status_color(status: &str, k: &Kit) -> Color {
-    let lower = status.to_ascii_lowercase();
     let c = &k.c;
-    if matches!(lower.as_str(), "built" | "done" | "shipped" | "merged" | "verified" | "green" | "good") {
+    if eq_any_ascii_ci(status, &["built", "done", "shipped", "merged", "verified", "green", "good"]) {
         c.success.fg
-    } else if matches!(lower.as_str(), "risk" | "blocked" | "failed" | "red" | "bad" | "error") {
+    } else if eq_any_ascii_ci(status, &["risk", "blocked", "failed", "red", "bad", "error"]) {
         c.danger.fg
-    } else if matches!(lower.as_str(), "proposal" | "proposed" | "warn" | "warning" | "hold") {
+    } else if eq_any_ascii_ci(status, &["proposal", "proposed", "warn", "warning", "hold"]) {
         c.warning.fg
-    } else if matches!(lower.as_str(), "working" | "on a branch" | "in flight") {
+    } else if eq_any_ascii_ci(status, &["working", "on a branch", "in flight"]) {
         c.info.fg
     } else {
         c.text_muted
@@ -398,10 +423,7 @@ fn draw_compare(key: &str, sides: &[(String, String)], k: &Kit) -> El {
 
 fn draw_steps(key: &str, steps: &[StepRow], k: &Kit) -> El {
     let c = &k.c;
-    let built = steps
-        .iter()
-        .filter(|s| matches!(s.status.to_ascii_lowercase().as_str(), "built" | "done" | "shipped" | "merged"))
-        .count();
+    let built = steps.iter().filter(|s| is_done_status(&s.status)).count();
     let summary = format!("{built} of {} built", steps.len());
     let mut wrap = col()
         .key(key)
@@ -416,7 +438,7 @@ fn draw_steps(key: &str, steps: &[StepRow], k: &Kit) -> El {
         .child(text(summary).font(k.text(CAPS)).color(c.text_muted).a11y_hidden());
     for (idx, step) in steps.iter().enumerate() {
         let tone = status_color(&step.status, k);
-        let done = matches!(step.status.to_ascii_lowercase().as_str(), "built" | "done" | "shipped" | "merged");
+        let done = is_done_status(&step.status);
         let dot = if done {
             el().w(k.text_size(9.0)).h(k.text_size(9.0)).radius(k.text_size(4.5)).fill(tone)
         } else {
@@ -449,11 +471,16 @@ fn draw_size(key: &str, size: &SizeBar, k: &Kit) -> El {
     let c = &k.c;
     let totals: Vec<i64> = size.parts.iter().map(|(_, a, d)| (*a + *d).max(1)).collect();
     let grand: i64 = totals.iter().sum::<i64>().max(1);
-    let kind_color = |name: &str| match name.to_ascii_lowercase().as_str() {
-        "app" | "core" | "render" => c.info.fg,
-        "tests" | "test" => c.success.fg,
-        "docs" | "doc" => c.warning.fg,
-        _ => c.text_muted,
+    let kind_color = |name: &str| {
+        if eq_any_ascii_ci(name, &["app", "core", "render"]) {
+            c.info.fg
+        } else if eq_any_ascii_ci(name, &["tests", "test"]) {
+            c.success.fg
+        } else if eq_any_ascii_ci(name, &["docs", "doc"]) {
+            c.warning.fg
+        } else {
+            c.text_muted
+        }
     };
 
     let mut blocks = row().key("blocks").w_full().gap(3.0);

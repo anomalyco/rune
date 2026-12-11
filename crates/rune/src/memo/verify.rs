@@ -209,24 +209,26 @@ pub(super) fn should_verify_hit() -> Option<bool> {
 pub(super) fn verify_memo_hit(
     reused: &El,
     built: &Built,
-    key: String,
+    key: &str,
     strict: bool,
     build: &mut dyn FnMut() -> El,
 ) {
     let fresh = {
         let _verify = Verification::enter();
-        build().key(key.clone())
+        build().key(key)
     };
     let memo_id = built
         .identity
         .as_ref()
-        .map_or(key.as_str(), |(id, _)| id.as_ref());
+        .map_or(key, |(id, _)| id.as_ref());
     if let Some(d) = diff::diff_el(reused, &fresh) {
         record_stale_reuse(memo_id, &d, strict);
     }
 }
 
 #[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
 fn record_stale_reuse(memo_id: &str, diff: &diff::MemoDiff, strict: bool) {
     let head = format!("rune: stale memo {memo_id:?} reused at {} ({}", diff.path, diff.kind);
     let detail = match &diff.detail {

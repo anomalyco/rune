@@ -172,9 +172,9 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
 
 pub(crate) fn deliver_file_pick_from_jni(env: *mut JNIEnv, id: u64, answer: PickAnswer) {
     HOST.with(|slot| {
-        if let Some(host) = slot.borrow_mut().as_mut() {
-            host.stack.deliver_file_pick(id, answer, &host.bridge);
-        }
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else { return };
+        host.stack.deliver_file_pick(id, answer, &host.bridge);
     });
     let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }
@@ -185,9 +185,9 @@ pub(crate) fn deliver_user_presence_from_jni(
     result: crate::UserPresenceResult,
 ) {
     HOST.with(|slot| {
-        if let Some(host) = slot.borrow_mut().as_mut() {
-            host.stack.deliver_user_presence(id, result);
-        }
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else { return };
+        host.stack.deliver_user_presence(id, result);
     });
     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }
@@ -429,22 +429,22 @@ unsafe extern "system" fn native_resume(env: *mut JNIEnv, this: jobject) {
 
 unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
-        HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                drop(host.stack.take_haptics());
-            }
+        let haptics = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            borrow.as_mut().map(|host| host.stack.take_haptics())
         });
+        drop(haptics);
         dispatch(env, this, Event::Paused, ptr::null_mut());
     })
 }
 
 unsafe extern "system" fn native_stop(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
-        HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                drop(host.stack.take_haptics());
-            }
+        let haptics = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            borrow.as_mut().map(|host| host.stack.take_haptics())
         });
+        drop(haptics);
         dispatch(env, this, Event::Stopped, ptr::null_mut());
     })
 }
@@ -508,16 +508,16 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
         HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                let _ = host.stack.pump();
-                #[cfg(feature = "accessibility")]
-                let _ = host.stack.a11y_receive(&mut host.a11y);
-                if !host.state.resumed { let _ = host.stack.take_haptics(); }
-                let now = host.now_secs();
-                let (apply, _) = step_selection(host, selection::Event::Tick { now });
-                if let Some(p) = apply {
-                    pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
-                }
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else { return };
+            let _ = host.stack.pump();
+            #[cfg(feature = "accessibility")]
+            let _ = host.stack.a11y_receive(&mut host.a11y);
+            if !host.state.resumed { let _ = host.stack.take_haptics(); }
+            let now = host.now_secs();
+            let (apply, _) = step_selection(host, selection::Event::Tick { now });
+            if let Some(p) = apply {
+                pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
             }
         });
         if let Some((bridge, scale, p)) = pending_ui {

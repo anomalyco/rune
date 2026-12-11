@@ -3,8 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::types::{
-    ConnectionError, ConnectionRequest, GraphEdge, GraphNode, GraphNodeId, PortDirection,
-    PortEndpoint,
+    ConnectionError, ConnectionRequest, GraphEdge, GraphNode, GraphNodeId, PortDirection, PortEndpoint, PortSpec,
 };
 
 /// Options controlling [`validate_connection`].
@@ -35,14 +34,12 @@ pub fn would_create_cycle(edges: &[GraphEdge], from: &GraphNodeId, to: &GraphNod
         if !visited.insert(curr) {
             continue;
         }
-        for edge in edges {
-            if &edge.from.node == curr {
-                if &edge.to.node == from {
-                    return true;
-                }
-                if !visited.contains(&edge.to.node) {
-                    stack.push(&edge.to.node);
-                }
+        for edge in edges.iter().filter(|e| &e.from.node == curr) {
+            if &edge.to.node == from {
+                return true;
+            }
+            if !visited.contains(&edge.to.node) {
+                stack.push(&edge.to.node);
             }
         }
     }
@@ -69,20 +66,15 @@ pub fn has_cycle(nodes: &[GraphNode], edges: &[GraphEdge]) -> bool {
         *in_degree.entry(&edge.to.node).or_insert(0) += 1;
         outgoing.entry(&edge.from.node).or_default().push(&edge.to.node);
     }
-    let mut ready: Vec<&GraphNodeId> = in_degree
-        .iter()
-        .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
-        .collect();
+    let mut ready: Vec<&GraphNodeId> = in_degree.iter().filter_map(|(&id, &deg)| (deg == 0).then_some(id)).collect();
     let mut visited = 0usize;
     while let Some(id) = ready.pop() {
         visited += 1;
-        if let Some(targets) = outgoing.get(id) {
-            for &target in targets {
-                if let Some(deg) = in_degree.get_mut(target) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        ready.push(target);
-                    }
+        for &target in outgoing.get(id).into_iter().flatten() {
+            if let Some(deg) = in_degree.get_mut(target) {
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
+                    ready.push(target);
                 }
             }
         }
@@ -103,60 +95,41 @@ pub fn validate_connection(
     b: &PortEndpoint,
     rules: ConnectionRules,
 ) -> Result<ConnectionRequest, ConnectionError> {
-    let node_a = nodes
-        .iter()
-        .find(|n| n.id == a.node)
-        .ok_or_else(|| ConnectionError::MissingNode(a.node.clone()))?;
-    let port_a = node_a
-        .find_port(&a.port)
-        .ok_or_else(|| ConnectionError::MissingPort(a.clone()))?;
-
-    let node_b = nodes
-        .iter()
-        .find(|n| n.id == b.node)
-        .ok_or_else(|| ConnectionError::MissingNode(b.node.clone()))?;
-    let port_b = node_b
-        .find_port(&b.port)
-        .ok_or_else(|| ConnectionError::MissingPort(b.clone()))?;
-
+    let port_a = port_of(nodes, a)?;
+    let port_b = port_of(nodes, b)?;
     if a.node == b.node {
         return Err(ConnectionError::SelfLoop);
     }
-
     if port_a.direction == port_b.direction {
         return Err(ConnectionError::SameDirection(port_a.direction));
     }
-
     let (from_ep, from_port, to_ep, to_port) = match port_a.direction {
-        PortDirection::Output => (a.clone(), port_a, b.clone(), port_b),
-        PortDirection::Input => (b.clone(), port_b, a.clone(), port_a),
+        PortDirection::Output => (a, port_a, b, port_b),
+        PortDirection::Input => (b, port_b, a, port_a),
     };
-
     if let (Some(ft), Some(tt)) = (&from_port.data_type, &to_port.data_type)
         && ft != tt
     {
         return Err(ConnectionError::TypeMismatch { from: ft.clone(), to: tt.clone() });
     }
-
-    if !rules.allow_parallel_edges && edges.iter().any(|e| e.from == from_ep && e.to == to_ep) {
+    if !rules.allow_parallel_edges && edges.iter().any(|e| &e.from == from_ep && &e.to == to_ep) {
         return Err(ConnectionError::DuplicateEdge);
     }
-
-    if let Some(limit) = from_port.max_connections
-        && connection_count(edges, &from_ep) >= limit
-    {
-        return Err(ConnectionError::PortFull { endpoint: from_ep, limit });
+    for (endpoint, port) in [(from_ep, from_port), (to_ep, to_port)] {
+        if let Some(limit) = port.max_connections
+            && connection_count(edges, endpoint) >= limit
+        {
+            return Err(ConnectionError::PortFull { endpoint: endpoint.clone(), limit });
+        }
     }
-
-    if let Some(limit) = to_port.max_connections
-        && connection_count(edges, &to_ep) >= limit
-    {
-        return Err(ConnectionError::PortFull { endpoint: to_ep, limit });
-    }
-
     if !rules.allow_cycles && would_create_cycle(edges, &from_ep.node, &to_ep.node) {
         return Err(ConnectionError::WouldCreateCycle);
     }
+    Ok(ConnectionRequest { from: from_ep.clone(), to: to_ep.clone() })
+}
 
-    Ok(ConnectionRequest { from: from_ep, to: to_ep })
+/// The port `ep` names, or an error naming whichever of its node and port `nodes` lacks.
+fn port_of<'a>(nodes: &'a [GraphNode], ep: &PortEndpoint) -> Result<&'a PortSpec, ConnectionError> {
+    let node = nodes.iter().find(|n| n.id == ep.node).ok_or_else(|| ConnectionError::MissingNode(ep.node.clone()))?;
+    node.find_port(&ep.port).ok_or_else(|| ConnectionError::MissingPort(ep.clone()))
 }

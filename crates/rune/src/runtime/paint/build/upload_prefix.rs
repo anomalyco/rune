@@ -3,10 +3,13 @@
 //! At the end of [`RuntimeCore::build`], inspects the finalized `PaintKeep` tables to certify the
 //! longest leading `[0..prefix_len)` slice of `RuntimeCore::instances` whose instances are
 //! guaranteed bit-for-bit identical at identical `[0..prefix_len)` offsets to the unmutated prior
-//! UI stream swapped into `PaintKeep::instances`. Any scroll shift (`copy_shifted`), clip/opacity
-//! change, layer/effect/backdrop-blur marker, portal/raised reordering, active retained capture,
-//! resampled `DotCycle`, or post-build splice/loop mutation stops or invalidates the proof so
-//! `Uploads` fails closed to full `diff_with_shadow`.
+//! UI stream swapped into `PaintKeep::instances`. Unshifted `keep_copy` subtrees containing
+//! balanced `Kind::Layer..Kind::LayerEnd` scopes and Pass-0 prefixes ahead of `.raise()` / lifted
+//! nodes or custom layer draws (`element_shaders`, `layer_masks`, `layer_motion_blurs`,
+//! `layer_scroll_fade_blurs`, `backdrop_filters`) are admitted; any scroll shift (`copy_shifted`),
+//! clip/opacity change, `Kind::Effect` / `Kind::BackdropBlur`, lifted/reordered node, custom layer
+//! draw, active retained capture, resampled `DotCycle`, or post-build splice/loop mutation stops
+//! or invalidates the proof so `Uploads` fails closed to full `diff_with_shadow`.
 
 #![forbid(unsafe_code)]
 
@@ -140,7 +143,8 @@ impl RuntimeCore {
             return;
         }
         let next_stream_gen = self.paint.fast.upload_prefix.alloc_stream_gen();
-        let (prefix_len, proof_compared_instances) = self.compute_certified_upload_prefix();
+        let (prefix_len, proof_compared_instances, prefix_has_layers) =
+            self.compute_certified_upload_prefix();
         let s = self.env.scale;
         let paint_vp_bits = [
             (self.viewport.0 * s).to_bits(),
@@ -170,6 +174,7 @@ impl RuntimeCore {
             base_len,
             next_stream_gen,
             prefix_len,
+            prefix_has_layers,
             scale_bits: s.to_bits(),
             paint_vp_bits,
             text_emit_key,
@@ -198,23 +203,18 @@ impl RuntimeCore {
             .filter(|p| p.next_stream_gen == tracker.active_stream_gen)
     }
 
-    fn compute_certified_upload_prefix(&self) -> (usize, u64) {
+    fn compute_certified_upload_prefix(&self) -> (usize, u64, bool) {
         let tracker = &self.paint.fast.upload_prefix;
         if tracker.prev_stream_gen == 0 {
-            return (0, 0);
+            return (0, 0, false);
         }
         let k = &self.paint.keep;
+        let tree_order = self.paint.fast.last_build_tree_order;
         if !k.on
             || !k.recording
             || k.off_once
-            || k.has_lifted
-            || k.in_lifted
             || k.instances.len() != tracker.prev_len
             || self.paint.is_snapshot()
-            || self.paint.fast.last_build_tree_order
-            || self.tree.has_raise
-            || self.tree.has_above
-            || self.paint.has_lifted_anchors()
             || !self.motion.flying.is_empty()
             || !self.motion.flights().is_empty()
             || self.paint.paint_rank.is_some()
@@ -223,39 +223,74 @@ impl RuntimeCore {
             || self.paint.eligible_retained_capture_count() > 0
             || !self.surfaces.is_empty()
             || self.paint.fast.had_any_surface
-            || !self.paint.element_shaders.is_empty()
-            || !self.paint.layer_masks.is_empty()
-            || !self.paint.layer_motion_blurs.is_empty()
-            || !self.paint.layer_scroll_fade_blurs.is_empty()
             || self.paint.has_compositor_markers
             || k.has_marks
             || crate::app_drag::peek_global().is_some()
         {
-            return (0, 0);
+            return (0, 0, false);
         }
         #[cfg(debug_assertions)]
         if k.check_mismatches != tracker.check_mismatches_before
             || k.verify_mismatches != tracker.verify_mismatches_before
         {
-            return (0, 0);
+            return (0, 0, false);
         }
 
         let n = self.tree.nodes.len();
+        let paint_order = self.paint.layer_paint_order();
         if n == 0
             || k.recs.len() != n
             || k.shift.len() != n
             || k.old.len() != n
             || k.clean.len() != n
+            || (k.has_lifted && k.lifted_excl.len() != n)
+            || (tree_order && paint_order.len() != n)
         {
-            return (0, 0);
+            return (0, 0, false);
         }
 
         let max_inst = self.instances.len().min(k.instances.len());
+        let mut custom_limit = max_inst;
+        for d in &self.paint.element_shaders {
+            custom_limit = custom_limit.min(d.layer_instance as usize);
+        }
+        for d in &self.paint.layer_masks {
+            custom_limit = custom_limit.min(d.layer_instance as usize);
+        }
+        for d in &self.paint.layer_motion_blurs {
+            custom_limit = custom_limit.min(d.layer_instance as usize);
+        }
+        for d in &self.paint.layer_scroll_fade_blurs {
+            custom_limit = custom_limit.min(d.layer_instance as usize);
+        }
+        for d in &self.paint.backdrop_filters {
+            custom_limit = custom_limit.min(d.instance as usize);
+        }
+
+        let has_non_lifted_reorder =
+            self.tree.has_sticky || self.tree.has_paint_order || !self.tree.exit_slots.is_empty();
+        let is_lifted_root = |idx: usize| -> bool {
+            self.tree.nodes[idx].vis_flags.raise()
+                || (tree_order && self.paint.is_lifted_anchor(idx))
+        };
         let mut frontier = 0usize;
         let mut proof_compared = 0u64;
+        let mut prefix_has_layers = false;
         let mut i = 0usize;
 
         while i < n {
+            if frontier >= custom_limit {
+                break;
+            }
+            if self.tree.has_above && self.tree.nodes[i].above.is_some() {
+                break;
+            }
+            if k.has_lifted && is_lifted_root(i) {
+                break;
+            }
+            if tree_order && paint_order[i] != i {
+                break;
+            }
             let o_raw = k.old[i];
             if o_raw == NONE {
                 break;
@@ -282,17 +317,39 @@ impl RuntimeCore {
                 break;
             }
 
-            if self.subtree_is_unshifted_keep_copy(
-                i, o, o_raw, end, was_end, &now, &was, &now_shift, &was_shift, max_inst,
-            ) {
+            let keep_copy_ok = self.subtree_is_unshifted_keep_copy(
+                i,
+                o,
+                o_raw,
+                end,
+                was_end,
+                &now,
+                &was,
+                &now_shift,
+                &was_shift,
+                custom_limit,
+            ) && (!tree_order
+                || !has_non_lifted_reorder
+                || paint_order[i..end].iter().copied().eq(i..end));
+            if keep_copy_ok {
+                debug_assert!(!tree_order || paint_order[i..end].iter().copied().eq(i..end));
+                if (now_shift.flags & shift::HAS_LAYER) != 0 {
+                    prefix_has_layers = true;
+                }
                 frontier = now.inst[1] as usize;
                 i = end;
                 continue;
             }
 
-            // Open ancestor container on the spine to a dirty descendant: step into its first
-            // child only if its own pre-child box instances and exported `Inh` match bit-for-bit.
+            // Open ancestor container on the spine to a dirty/lifted descendant: step into its
+            // first child only if its own pre-child box instances and exported `Inh` match
+            // bit-for-bit and the first child is not itself lifted/reordered.
             if end <= i + 1 || was_end <= o + 1 {
+                break;
+            }
+            if (k.has_lifted && is_lifted_root(i + 1))
+                || (tree_order && paint_order[i + 1] != i + 1)
+            {
                 break;
             }
             if k.old[i + 1] != (o + 1) as u32 {
@@ -306,7 +363,10 @@ impl RuntimeCore {
             }
             let child_inst0 = k.recs[i + 1].inst[0] as usize;
             let was_child_inst0 = k.prev[o + 1].inst[0] as usize;
-            if child_inst0 != was_child_inst0 || child_inst0 < frontier || child_inst0 > max_inst {
+            if child_inst0 != was_child_inst0
+                || child_inst0 < frontier
+                || child_inst0 > custom_limit
+            {
                 break;
             }
             let own_len = child_inst0 - frontier;
@@ -334,9 +394,38 @@ impl RuntimeCore {
                 crate::render::upload::same(&self.instances[..frontier], &k.instances[..frontier]),
                 "RuntimeCore certified upload prefix [0..{frontier}) differed from PaintKeep::instances"
             );
+            let mut depth = 0u32;
+            let mut saw_layer = false;
+            for inst in &self.instances[..frontier] {
+                match inst.kind() {
+                    Some(crate::render::Kind::Layer) => {
+                        depth += 1;
+                        saw_layer = true;
+                    }
+                    Some(crate::render::Kind::LayerEnd) => {
+                        depth = depth.checked_sub(1).expect(
+                            "RuntimeCore certified upload prefix contained unbalanced Kind::LayerEnd",
+                        );
+                    }
+                    Some(crate::render::Kind::Effect | crate::render::Kind::BackdropBlur) => {
+                        panic!(
+                            "RuntimeCore certified upload prefix [0..{frontier}) contained Effect/BackdropBlur"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            debug_assert_eq!(
+                depth, 0,
+                "RuntimeCore certified upload prefix [0..{frontier}) ended at non-zero layer depth {depth}"
+            );
+            debug_assert!(
+                !saw_layer || prefix_has_layers,
+                "RuntimeCore certified upload prefix [0..{frontier}) had Kind::Layer without prefix_has_layers"
+            );
         }
 
-        (frontier, proof_compared)
+        (frontier, proof_compared, prefix_has_layers)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -356,6 +445,7 @@ impl RuntimeCore {
         let k = &self.paint.keep;
         if end - i != was_end - o
             || !k.clean[i]
+            || (k.has_lifted && k.lifted_excl[i])
             || !now.keep
             || !was.keep
             || now.id != was.id
@@ -365,8 +455,7 @@ impl RuntimeCore {
             || now.inst != was.inst
             || now.inst[1] < now.inst[0]
             || (now.inst[1] as usize) > max_inst
-            || (now_shift.flags & shift::HAS_LAYER) != 0
-            || (was_shift.flags & shift::HAS_LAYER) != 0
+            || (now_shift.flags & shift::HAS_LAYER) != (was_shift.flags & shift::HAS_LAYER)
             || now_shift.inh_base != was_shift.inh_base
             || !f32_slice_bits_eq(&now_shift.origin, &was_shift.origin)
         {
@@ -382,8 +471,10 @@ impl RuntimeCore {
         #[cfg(not(debug_assertions))]
         let _ = o_raw;
 
-        let now_imgs = now.images[0] as usize..now.images[1] as usize;
-        let was_imgs = was.images[0] as usize..was.images[1] as usize;
+        let now_ir = now.images(&k.rec_extras);
+        let was_ir = was.images(&k.prev_rec_extras);
+        let now_imgs = now_ir[0] as usize..now_ir[1] as usize;
+        let was_imgs = was_ir[0] as usize..was_ir[1] as usize;
         if k.images.get(now_imgs) != k.prev_images.get(was_imgs) {
             return false;
         }
@@ -400,3 +491,7 @@ impl RuntimeCore {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "upload_prefix_tests.rs"]
+mod upload_prefix_tests;

@@ -45,34 +45,37 @@ fn unwrap_type(mut ty: &syn::Type) -> &syn::Type {
 fn primitive_ident(ty: &syn::Type) -> Option<&syn::Ident> {
     let syn::Type::Path(p) = unwrap_type(ty) else { return None; };
     if p.qself.is_some() { return None; }
-    let segs: Vec<_> = p.path.segments.iter().collect();
-    match segs.as_slice() {
-        [only] if only.arguments.is_empty() => Some(&only.ident),
-        [root, prim, only]
-            if (root.ident == "core" || root.ident == "std")
+    // Indexed in place: no `Vec` of segment references per type looked at.
+    let segs = &p.path.segments;
+    match segs.len() {
+        1 if segs[0].arguments.is_empty() => Some(&segs[0].ident),
+        3 => {
+            let (root, prim, only) = (&segs[0], &segs[1], &segs[2]);
+            ((root.ident == "core" || root.ident == "std")
                 && root.arguments.is_empty()
                 && prim.ident == "primitive"
                 && prim.arguments.is_empty()
-                && only.arguments.is_empty() => Some(&only.ident),
+                && only.arguments.is_empty())
+                .then_some(&only.ident)
+        }
         _ => None,
     }
 }
 
+const CONST_GENERIC_SCALARS: &[&str] = &[
+    "i8", "i16", "i32", "i64", "i128", "isize",
+    "u8", "u16", "u32", "u64", "u128", "usize",
+    "bool", "char",
+];
+
 /// Types that can serve as Rust const-generic parameters, array lengths, or enum discriminants.
+/// Compares the ident against borrowed names, as `inert` does: no `String` per check.
 fn is_const_generic_scalar(ty: &syn::Type) -> bool {
-    primitive_ident(ty).is_some_and(|id| {
-        matches!(
-            id.to_string().as_str(),
-            "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
-                | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
-                | "bool" | "char"
-        )
-    })
+    primitive_ident(ty).is_some_and(|id| CONST_GENERIC_SCALARS.iter().any(|s| id == s))
 }
 
 fn is_primitive_type(ty: &syn::Type) -> bool {
-    is_const_generic_scalar(ty)
-        || primitive_ident(ty).is_some_and(|id| matches!(id.to_string().as_str(), "f32" | "f64"))
+    is_const_generic_scalar(ty) || primitive_ident(ty).is_some_and(|id| id == "f32" || id == "f64")
 }
 
 fn is_static_or_elided_ref(r: &syn::TypeReference) -> bool {
@@ -239,7 +242,8 @@ fn scrub_constructor_literals(expr: &mut syn::Expr) {
 
 fn collect_token_stream_idents(tokens: impl ToTokens, out: &mut HashSet<String>) {
     let ts = tokens.to_token_stream();
-    let _ = (|input: syn::parse::ParseStream<'_>| -> syn::Result<()> {
+    // A parse that stops early keeps the idents found so far: its error is not needed.
+    (|input: syn::parse::ParseStream<'_>| -> syn::Result<()> {
         fn walk(input: syn::parse::ParseStream<'_>, out: &mut HashSet<String>) -> syn::Result<()> {
             while !input.is_empty() {
                 if input.peek(syn::token::Paren) {
@@ -251,14 +255,15 @@ fn collect_token_stream_idents(tokens: impl ToTokens, out: &mut HashSet<String>)
                 } else if let Ok(ident) = input.parse::<syn::Ident>() {
                     out.insert(ident.to_string());
                 } else {
-                    let _ = input.step(|cur| cur.token_tree().map(|(_, rest)| ((), rest)).ok_or_else(|| cur.error("eof")));
+                    input.step(|cur| cur.token_tree().map(|(_, rest)| ((), rest)).ok_or_else(|| cur.error("eof"))).ok();
                 }
             }
             Ok(())
         }
         walk(input, out)
     })
-    .parse2(ts);
+    .parse2(ts)
+    .ok();
 }
 
 fn collect_non_doc_attr_idents(attrs: &[syn::Attribute], out: &mut HashSet<String>) {
@@ -324,7 +329,12 @@ fn propagate_pinned(pinned: &mut HashSet<String>, consts: &[(String, bool, HashS
         for (name, eligible, init_idents) in consts {
             if !eligible || pinned.contains(name) {
                 for id in init_idents {
-                    if pinned.insert(id.clone()) { changed = true; }
+                    // Probe by borrow first: an ident already pinned (most, after the first round)
+                    // is not cloned only to be thrown away.
+                    if !pinned.contains(id) {
+                        pinned.insert(id.clone());
+                        changed = true;
+                    }
                 }
             }
         }
@@ -517,7 +527,14 @@ fn contract_with_pinned(src: &str, crate_pinned: Option<&HashSet<String>>) -> Re
     let mut ast = syn::parse_file(src)?;
     let has_crate_context = crate_pinned.is_some();
     let mut analysis = analyze_file(&ast, has_crate_context);
-    if let Some(extra) = crate_pinned { analysis.pinned.extend(extra.iter().cloned()); }
+    if let Some(extra) = crate_pinned {
+        // Probe by borrow first: an ident this file already pins is not cloned only to be dropped.
+        for id in extra {
+            if !analysis.pinned.contains(id) {
+                analysis.pinned.insert(id.clone());
+            }
+        }
+    }
     propagate_pinned(&mut analysis.pinned, &analysis.consts);
     let mut scrub = Scrub {
         contracts: Contracts::default(),
@@ -542,7 +559,9 @@ fn contract_in_crate<'a>(src: &str, other_sources: impl IntoIterator<Item = &'a 
 }
 
 fn collect_sibling_rs_files(root: &Path, edited: Option<&Path>, out: &mut Vec<String>) -> bool {
-    fn walk(dir: &Path, edited: Option<&Path>, out: &mut Vec<String>) -> bool {
+    // The edited file's canonical path, resolved once rather than twice per sibling file.
+    let edited = edited.map(|skip| (skip, skip.canonicalize().ok()));
+    fn walk(dir: &Path, edited: Option<&(&Path, Option<PathBuf>)>, out: &mut Vec<String>) -> bool {
         let Ok(entries) = std::fs::read_dir(dir) else { return false; };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -551,8 +570,9 @@ fn collect_sibling_rs_files(root: &Path, edited: Option<&Path>, out: &mut Vec<St
             if path.is_dir() {
                 if !walk(&path, edited, out) { return false; }
             } else if path.extension().is_some_and(|ext| ext == "rs") {
-                if let Some(skip) = edited {
-                    let same = path == skip || (path.canonicalize().ok().is_some() && path.canonicalize().ok() == skip.canonicalize().ok());
+                if let Some((skip, skip_canonical)) = edited {
+                    let same = path == *skip
+                        || skip_canonical.as_ref().is_some_and(|s| path.canonicalize().is_ok_and(|p| p == *s));
                     if same { continue; }
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { return false; };
@@ -561,7 +581,14 @@ fn collect_sibling_rs_files(root: &Path, edited: Option<&Path>, out: &mut Vec<St
         }
         true
     }
-    walk(root, edited, out)
+    walk(root, edited.as_ref(), out)
+}
+
+/// `unexpected argument: {arg}`: out of line, as a well-formed invocation never formats it.
+#[cold]
+#[inline(never)]
+fn unexpected_argument(arg: &str) -> ! {
+    panic!("unexpected argument: {arg}")
 }
 
 fn main() {
@@ -573,7 +600,7 @@ fn main() {
         match args[i].as_str() {
             "--crate-dir" => { i += 1; crate_dir = Some(PathBuf::from(args.get(i).expect("--crate-dir requires a path"))); }
             "--edited" => { i += 1; edited_path = Some(PathBuf::from(args.get(i).expect("--edited requires a path"))); }
-            other => panic!("unexpected argument: {other}"),
+            other => unexpected_argument(other),
         }
         i += 1;
     }

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use crate::CliError;
-use crate::args::{Command, parse_bool_flag, split_flag, value_or_next};
+use crate::args::{Command, parse_bool_flag, split_flag, usage_fmt, value_or_next};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreviewArgs {
@@ -93,115 +93,55 @@ pub fn parse_preview(args: &[String]) -> Result<Command, CliError> {
     let mut opts = PreviewArgs::default();
     let mut i = 0;
     while i < args.len() {
-        let raw = args[i].as_str();
-        let (flag, inline) = split_flag(raw);
+        let (flag, inline) = split_flag(args[i].as_str());
+        let i = &mut i;
         match flag {
             "-h" | "--help" => return Ok(Command::Help(Some("preview".to_string()))),
-            "--story" => {
-                opts.story = Some(value_or_next(args, &mut i, "--story", inline)?.to_string());
-            }
-            "--title" => {
-                opts.title = Some(value_or_next(args, &mut i, "--title", inline)?.to_string());
-            }
-            "--scene" => {
-                opts.scene = Some(value_or_next(args, &mut i, "--scene", inline)?.to_string());
-            }
-            "--variant" => {
-                opts.variant = Some(value_or_next(args, &mut i, "--variant", inline)?.to_string());
-            }
-            "--head" => {
-                opts.head = Some(PathBuf::from(value_or_next(
-                    args, &mut i, "--head", inline,
-                )?));
-            }
-            "--baseline" => {
-                opts.baseline = Some(PathBuf::from(value_or_next(
-                    args,
-                    &mut i,
-                    "--baseline",
-                    inline,
-                )?));
-            }
+            "--story" => opts.story = text(args, i, flag, inline)?,
+            "--title" => opts.title = text(args, i, flag, inline)?,
+            "--scene" => opts.scene = text(args, i, flag, inline)?,
+            "--variant" => opts.variant = text(args, i, flag, inline)?,
+            "--head" => opts.head = path(args, i, flag, inline)?,
+            "--baseline" => opts.baseline = path(args, i, flag, inline)?,
             "--width" => {
-                let raw_widths = value_or_next(args, &mut i, "--width", inline)?;
-                let mut parsed_any = false;
+                let before = opts.widths.len();
+                let raw_widths = value_or_next(args, i, flag, inline)?;
                 for part in raw_widths
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let w = part.parse::<u32>().map_err(|_| {
-                        CliError::usage(format!(
-                            "invalid --width '{part}': expected positive integer"
-                        ))
-                    })?;
-                    if w == 0 {
-                        return Err(CliError::usage(
-                            "invalid --width '0': expected positive integer",
-                        ));
-                    }
-                    opts.widths.push(w);
-                    parsed_any = true;
+                    opts.widths.push(positive(flag, part)?);
                 }
-                if !parsed_any {
+                if opts.widths.len() == before {
                     return Err(CliError::usage(
                         "--width requires at least one positive integer",
                     ));
                 }
             }
             "--height" => {
-                let v = value_or_next(args, &mut i, "--height", inline)?;
-                let h = v.parse::<u32>().map_err(|_| {
-                    CliError::usage(format!("invalid --height '{v}': expected positive integer"))
-                })?;
-                if h == 0 {
-                    return Err(CliError::usage(
-                        "invalid --height '0': expected positive integer",
-                    ));
-                }
-                opts.height = Some(h);
+                opts.height = Some(positive(flag, value_or_next(args, i, flag, inline)?)?)
             }
             "--scale" => {
-                let v = value_or_next(args, &mut i, "--scale", inline)?;
-                let s = v.parse::<f32>().map_err(|_| {
-                    CliError::usage(format!(
-                        "invalid --scale '{v}': expected finite number in (0, 16]"
-                    ))
-                })?;
-                if !(s.is_finite() && s > 0.0 && s <= 16.0) {
-                    return Err(CliError::usage(format!(
-                        "invalid --scale '{v}': expected finite number in (0, 16]"
-                    )));
-                }
-                opts.scale = Some(v.to_string());
+                let v = value_or_next(args, i, flag, inline)?;
+                let ok = v
+                    .parse::<f32>()
+                    .is_ok_and(|s| s.is_finite() && s > 0.0 && s <= 16.0);
+                opts.scale = checked(flag, v, "finite number in (0, 16]", ok)?;
             }
             "--theme" => {
-                let v = value_or_next(args, &mut i, "--theme", inline)?;
-                if !matches!(v, "dark" | "light") {
-                    return Err(CliError::usage(format!(
-                        "invalid --theme '{v}': expected 'dark' or 'light'"
-                    )));
-                }
-                opts.theme = Some(v.to_string());
+                let v = value_or_next(args, i, flag, inline)?;
+                opts.theme = checked(flag, v, "'dark' or 'light'", matches!(v, "dark" | "light"))?;
             }
-            "--out" => {
-                opts.out = Some(PathBuf::from(value_or_next(args, &mut i, "--out", inline)?));
-            }
-            "--interactive" => {
-                opts.interactive = Some(PathBuf::from(value_or_next(
-                    args,
-                    &mut i,
-                    "--interactive",
-                    inline,
-                )?));
-            }
+            "--out" => opts.out = path(args, i, flag, inline)?,
+            "--interactive" => opts.interactive = path(args, i, flag, inline)?,
             "--requires-jspi" => {
                 if let Some(v) = inline {
                     opts.requires_jspi = parse_bool_flag("--requires-jspi", v)?;
-                } else if let Some(next) = args.get(i + 1).map(String::as_str)
+                } else if let Some(next) = args.get(*i + 1).map(String::as_str)
                     && matches!(next, "true" | "false")
                 {
-                    i += 1;
+                    *i += 1;
                     opts.requires_jspi = next == "true";
                 } else {
                     opts.requires_jspi = true;
@@ -209,100 +149,48 @@ pub fn parse_preview(args: &[String]) -> Result<Command, CliError> {
             }
             "--no-webgpu" => opts.no_webgpu = true,
             "--webgl2" => opts.webgl2 = true,
-            "--font-pack" => {
-                opts.font_pack =
-                    Some(value_or_next(args, &mut i, "--font-pack", inline)?.to_string());
-            }
-            "--fixture" => {
-                opts.fixture = Some(value_or_next(args, &mut i, "--fixture", inline)?.to_string());
-            }
+            "--font-pack" => opts.font_pack = text(args, i, flag, inline)?,
+            "--fixture" => opts.fixture = text(args, i, flag, inline)?,
             "--seed" => {
-                let v = value_or_next(args, &mut i, "--seed", inline)?;
+                let v = value_or_next(args, i, flag, inline)?;
                 opts.seed = v.parse::<u64>().map_err(|_| {
-                    CliError::usage(format!("invalid --seed '{v}': expected unsigned integer"))
-                })?;
-            }
-            "--clock" => {
-                opts.clock = Some(value_or_next(args, &mut i, "--clock", inline)?.to_string());
-            }
-            "--script" => {
-                opts.script = Some(PathBuf::from(value_or_next(
-                    args, &mut i, "--script", inline,
-                )?));
-            }
-            "--base-rev" => {
-                opts.base_rev =
-                    Some(value_or_next(args, &mut i, "--base-rev", inline)?.to_string());
-            }
-            "--head-rev" => {
-                opts.head_rev =
-                    Some(value_or_next(args, &mut i, "--head-rev", inline)?.to_string());
-            }
-            "--base-ref" => {
-                opts.base_ref =
-                    Some(value_or_next(args, &mut i, "--base-ref", inline)?.to_string());
-            }
-            "--head-ref" => {
-                opts.head_ref =
-                    Some(value_or_next(args, &mut i, "--head-ref", inline)?.to_string());
-            }
-            "--no-git" => opts.no_git = true,
-            "--handoff-displacement" => {
-                let v = value_or_next(args, &mut i, "--handoff-displacement", inline)?;
-                let d = v.parse::<f64>().map_err(|_| {
-                    CliError::usage(format!(
-                        "invalid --handoff-displacement '{v}': expected finite number >= 0"
+                    usage_fmt(format_args!(
+                        "invalid --seed '{v}': expected unsigned integer"
                     ))
                 })?;
-                if !(d.is_finite() && d >= 0.0) {
-                    return Err(CliError::usage(format!(
-                        "invalid --handoff-displacement '{v}': expected finite number >= 0"
-                    )));
-                }
-                opts.handoff_displacement = Some(v.to_string());
             }
-            "--app-bin" => {
-                opts.app_bin = Some(PathBuf::from(value_or_next(
-                    args,
-                    &mut i,
-                    "--app-bin",
-                    inline,
-                )?));
+            "--clock" => opts.clock = text(args, i, flag, inline)?,
+            "--script" => opts.script = path(args, i, flag, inline)?,
+            "--base-rev" => opts.base_rev = text(args, i, flag, inline)?,
+            "--head-rev" => opts.head_rev = text(args, i, flag, inline)?,
+            "--base-ref" => opts.base_ref = text(args, i, flag, inline)?,
+            "--head-ref" => opts.head_ref = text(args, i, flag, inline)?,
+            "--no-git" => opts.no_git = true,
+            "--handoff-displacement" => {
+                let v = value_or_next(args, i, flag, inline)?;
+                let ok = v.parse::<f64>().is_ok_and(|d| d.is_finite() && d >= 0.0);
+                opts.handoff_displacement = checked(flag, v, "finite number >= 0", ok)?;
             }
-            "--manifest-path" => {
-                opts.manifest_path = Some(PathBuf::from(value_or_next(
-                    args,
-                    &mut i,
-                    "--manifest-path",
-                    inline,
-                )?));
-            }
-            "-p" | "--package" => {
-                opts.package = Some(value_or_next(args, &mut i, "--package", inline)?.to_string());
-            }
-            "--bin" => {
-                opts.bin = Some(value_or_next(args, &mut i, "--bin", inline)?.to_string());
-            }
+            "--app-bin" => opts.app_bin = path(args, i, flag, inline)?,
+            "--manifest-path" => opts.manifest_path = path(args, i, flag, inline)?,
+            "-p" | "--package" => opts.package = text(args, i, "--package", inline)?,
+            "--bin" => opts.bin = text(args, i, flag, inline)?,
             "-F" | "--features" => {
-                let v = value_or_next(args, &mut i, "--features", inline)?;
+                let v = value_or_next(args, i, "--features", inline)?;
                 for feat in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     opts.features.push(feat.to_string());
                 }
             }
-            "--verify" => {
-                opts.verify = Some(PathBuf::from(value_or_next(
-                    args, &mut i, "--verify", inline,
-                )?));
-            }
+            "--verify" => opts.verify = path(args, i, flag, inline)?,
             "--force" => opts.force = true,
             "--json" => opts.json = true,
             other => {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "unknown argument for `rune preview`: {other}"
                 )));
             }
         }
-        i += 1;
+        *i += 1;
     }
 
     if opts.verify.is_some() {
@@ -327,5 +215,46 @@ pub fn parse_preview(args: &[String]) -> Result<Command, CliError> {
         None => Err(CliError::usage(
             "`rune preview` requires --story <name> (or --verify <bundle-dir>)",
         )),
+    }
+}
+
+fn text(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    Ok(Some(value_or_next(args, i, flag, inline)?.to_string()))
+}
+
+fn path(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<Option<PathBuf>, CliError> {
+    Ok(Some(PathBuf::from(value_or_next(args, i, flag, inline)?)))
+}
+
+fn positive(flag: &str, v: &str) -> Result<u32, CliError> {
+    match v.parse::<u32>() {
+        Ok(0) => Err(usage_fmt(format_args!(
+            "invalid {flag} '0': expected positive integer"
+        ))),
+        Ok(n) => Ok(n),
+        Err(_) => Err(usage_fmt(format_args!(
+            "invalid {flag} '{v}': expected positive integer"
+        ))),
+    }
+}
+
+/// `Some(v)` when `ok`, else the usage error `invalid <flag> '<v>': expected <expect>`.
+fn checked(flag: &str, v: &str, expect: &str, ok: bool) -> Result<Option<String>, CliError> {
+    if ok {
+        Ok(Some(v.to_string()))
+    } else {
+        Err(usage_fmt(format_args!(
+            "invalid {flag} '{v}': expected {expect}"
+        )))
     }
 }

@@ -24,9 +24,7 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     let key_val = args.get(0);
     if !key_val.is_str() && key_val.as_f64().is_none() {
         let what = props::with_value(ctx, key_val, props::name);
-        return Err(ctx.error(&format!(
-            "view.Memo key must be a string or number, got {what}"
-        )));
+        return Err(memo_key_err(ctx, what));
     }
     let version = version_hash(ctx, args.get(1)).map_err(|m| ctx.error(&m))?;
     let build_fn = args.get(2);
@@ -48,11 +46,8 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
         return Err(ctx.error("view.Memo can only be called while rendering"));
     };
 
-    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag).map_err(|what| {
-        ctx.error(&format!(
-            "view.Memo key must be a string or number, got {what}"
-        ))
-    })?;
+    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag)
+        .map_err(|what| memo_key_err(ctx, what))?;
     let mut failed: Option<String> = None;
     let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
         // `key_val` is `args.get(0)` (rooted on the JS call stack) and read before invoking JS.
@@ -67,7 +62,7 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     let handle = top(|f| f.put(el))
         .ok_or_else(|| ctx.error("view.Memo can only be called while rendering"))?
         .map_err(|m| ctx.error(&m))?;
-    Ok(wrap_handle(ctx, handle))
+    Ok(wrap_handle(handle))
 }
 
 /// `view.Handler(fn)`: identity helper for symmetry with hosts that wrap handlers.
@@ -113,33 +108,31 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     const MAX_ITEMS: usize = 100_000;
     let len = ctx.array_len(items).unwrap_or(0);
     if len > MAX_ITEMS {
-        return Err(ctx.error(&format!("ui.each: too many items ({len}; max {MAX_ITEMS})")));
+        return Err(each_too_many_err(ctx, len, MAX_ITEMS));
     }
     if len == 0 {
-        return Ok(ctx.new_array_from(&[]));
+        return Ok(ctx.new_array(0));
     }
     let key_field = ctx.as_str(key_by);
     let ver_field = ctx.as_str(ver_by);
     let each_prefix = format!("{prefix}{surface}:each:{each_seq}:");
     let mut id_buf = String::with_capacity(each_prefix.len() + 32);
-    let mut handles: Vec<u64> = Vec::with_capacity(len.min(1024));
+    // `wrap_handle` produces a NaN-boxed `Val::Token` (zero JS heap objects or GC work), so
+    // handles stay safely in `out` while user JS runs, then move into one pre-sized JS array.
+    let mut out: Vec<Val> = Vec::with_capacity(len.min(1024));
     let mut total_budget = MAX_LIST_VERSION_ITEMS;
 
     for i in 0..len {
+        let mark = ctx.slot_mark();
         let item = ctx.try_array_get(items, i)?;
         let key_val =
             eval_picker(ctx, item, i, key_by, key_field.as_deref()).map_err(|m| ctx.error(&m))?;
-        write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag).map_err(
-            |what| {
-                ctx.error(&format!(
-                    "ui.each: item {i}'s key must be a string or a number, got {what}"
-                ))
-            },
-        )?;
+        write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag)
+            .map_err(|what| each_key_err(ctx, i, what))?;
         let ver_val =
             eval_picker(ctx, item, i, ver_by, ver_field.as_deref()).map_err(|m| ctx.error(&m))?;
         let version = version_hash_budget(ctx, ver_val, &mut total_budget)
-            .map_err(|e| ctx.error(&format!("ui.each: item {i}: {e}")))?;
+            .map_err(|e| each_item_err(ctx, i, &e))?;
 
         let mut failed: Option<String> = None;
         let el = rune::memo::memo_with_hash(id_buf.as_str(), mix(version, salt), || {
@@ -160,10 +153,41 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         let handle = top(|f| f.put(el))
             .ok_or_else(|| ctx.error("ui.each can only be called while rendering"))?
             .map_err(|m| ctx.error(&m))?;
-        handles.push(handle);
+        out.push(wrap_handle(handle));
+        ctx.truncate_slots(mark);
     }
-    let out: Vec<Val> = handles.into_iter().map(|h| wrap_handle(ctx, h)).collect();
     Ok(ctx.new_array_from(&out))
+}
+
+/// Formats a rejected `ui.each` or memo value out of line: only a bad view pays for it.
+#[cold]
+#[inline(never)]
+fn view_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
+#[cold]
+#[inline(never)]
+fn memo_key_err(ctx: &mut HostCtx<'_>, what: &str) -> Val {
+    ctx.error(&format!("view.Memo key must be a string or number, got {what}"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_too_many_err(ctx: &mut HostCtx<'_>, len: usize, max: usize) -> Val {
+    ctx.error(&format!("ui.each: too many items ({len}; max {max})"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_item_err(ctx: &mut HostCtx<'_>, i: usize, why: &str) -> Val {
+    ctx.error(&format!("ui.each: item {i}: {why}"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_key_err(ctx: &mut HostCtx<'_>, i: usize, what: &str) -> Val {
+    ctx.error(&format!("ui.each: item {i}'s key must be a string or a number, got {what}"))
 }
 
 fn eval_picker(
@@ -175,10 +199,10 @@ fn eval_picker(
 ) -> Result<Val, String> {
     if let Some(name) = field_name {
         if !ctx.is_object(item) {
-            return Err(format!(
+            return Err(view_err(format_args!(
                 "ui.each: item {i} is a {}, not an object with fields",
                 ctx.type_name(item)
-            ));
+            )));
         }
         return Ok(ctx.obj_get_str(item, name).unwrap_or(Val::UNDEFINED));
     }
@@ -274,14 +298,14 @@ impl VersionBudget<'_> {
     #[inline]
     fn spend(&mut self, cost: usize) -> Result<(), String> {
         if cost > self.item {
-            return Err(format!(
+            return Err(view_err(format_args!(
                 "a memo version exceeds max per-key budget ({MAX_VERSION_ITEMS})"
-            ));
+            )));
         }
         if cost > *self.total {
-            return Err(format!(
+            return Err(view_err(format_args!(
                 "memo versions exceed max aggregate budget ({MAX_LIST_VERSION_ITEMS})"
-            ));
+            )));
         }
         self.item -= cost;
         *self.total -= cost;
@@ -347,9 +371,9 @@ fn hash_version(
 ) -> Result<(), String> {
     if ctx.is_array(v) {
         if depth >= MAX_VERSION_DEPTH {
-            return Err(format!(
+            return Err(view_err(format_args!(
                 "a memo version array exceeds max nesting depth ({MAX_VERSION_DEPTH})"
-            ));
+            )));
         }
         let len = ctx.array_len(v).unwrap_or(0);
         if len == 0 {
@@ -394,10 +418,10 @@ fn hash_version(
             h.write_bytes(s.as_bytes());
             Ok(())
         }
-        other => Err(format!(
+        other => Err(view_err(format_args!(
             "a memo version must be null, undefined, a boolean, a number, a string, or an array of them, got {}",
             props::name(other)
-        )),
+        ))),
     })
 }
 

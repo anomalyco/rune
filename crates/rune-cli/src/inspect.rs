@@ -11,6 +11,7 @@ mod parse;
 mod tests;
 pub(crate) mod unix_socket;
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use crate::CliError;
+use crate::args::{error_fmt, usage_fmt};
 use crate::capture::read_file_bounded;
 use crate::inspect_mcp::{forward_input_rpc, send_inspect_rpc};
 
@@ -63,27 +65,29 @@ fn read_stream_bounded<R: Read>(reader: R, label: &str) -> Result<String, CliErr
     reader
         .take(limit)
         .read_to_end(&mut buf)
-        .map_err(|e| CliError::new(format!("failed to read {label}: {e}")))?;
+        .map_err(|e| error_fmt(format_args!("failed to read {label}: {e}")))?;
     if buf.len() > MAX_JSON_PAYLOAD_BYTES {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "{label} exceeds safety limit of {MAX_JSON_PAYLOAD_BYTES} bytes"
         )));
     }
     String::from_utf8(buf)
-        .map_err(|_| CliError::usage(format!("{label} is not valid UTF-8")))
+        .map_err(|_| usage_fmt(format_args!("{label} is not valid UTF-8")))
 }
 
 fn load_json_source<R: Read>(source: &InspectJsonSource, stdin: R) -> Result<Value, CliError> {
-    let raw = match source {
-        InspectJsonSource::Inline(text) => text.clone(),
+    // Inline payloads are parsed in place; only file and stdin sources own a fresh buffer.
+    let raw: Cow<'_, str> = match source {
+        InspectJsonSource::Inline(text) => Cow::Borrowed(text),
         InspectJsonSource::File(path) => {
             let bytes = read_file_bounded(path, MAX_JSON_PAYLOAD_BYTES)?;
-            String::from_utf8(bytes)
-                .map_err(|_| CliError::usage(format!("{} is not valid UTF-8", path.display())))?
+            Cow::Owned(String::from_utf8(bytes).map_err(|_| {
+                usage_fmt(format_args!("{} is not valid UTF-8", path.display()))
+            })?)
         }
-        InspectJsonSource::Stdin => read_stream_bounded(stdin, "stdin")?,
+        InspectJsonSource::Stdin => Cow::Owned(read_stream_bounded(stdin, "stdin")?),
     };
-    serde_json::from_str(&raw).map_err(|e| CliError::usage(format!("invalid JSON payload: {e}")))
+    serde_json::from_str(&raw).map_err(|e| usage_fmt(format_args!("invalid JSON payload: {e}")))
 }
 
 fn resolve_output_path(path: &Path, required_ext: Option<&str>) -> Result<PathBuf, CliError> {
@@ -99,7 +103,7 @@ fn resolve_output_path(path: &Path, required_ext: Option<&str>) -> Result<PathBu
             .and_then(OsStr::to_str)
             .is_some_and(|e| e.eq_ignore_ascii_case(ext));
         if !has_ext {
-            return Err(CliError::usage(format!(
+            return Err(usage_fmt(format_args!(
                 "output path must end with the .{ext} extension"
             )));
         }
@@ -108,7 +112,7 @@ fn resolve_output_path(path: &Path, required_ext: Option<&str>) -> Result<PathBu
         Ok(path.to_path_buf())
     } else {
         let cwd = std::env::current_dir()
-            .map_err(|e| CliError::new(format!("failed to resolve current directory: {e}")))?;
+            .map_err(|e| error_fmt(format_args!("failed to resolve current directory: {e}")))?;
         Ok(cwd.join(path))
     }
 }
@@ -306,6 +310,8 @@ pub(crate) fn build_rpc_call_with_reader<R: Read>(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn format_rpc_error(method: &str, err: &Value) -> CliError {
     let code = &err["code"];
     let message = err["message"].as_str().unwrap_or("unknown error");
@@ -360,7 +366,13 @@ pub fn format_json_output(value: &Value, compact: bool) -> Result<String, CliErr
     } else {
         serde_json::to_string_pretty(value)
     }
-    .map_err(|e| CliError::new(format!("failed to serialize JSON reply: {e}")))
+    .map_err(serialize_reply_err)
+}
+
+#[cold]
+#[inline(never)]
+fn serialize_reply_err(e: serde_json::Error) -> CliError {
+    CliError::new(format!("failed to serialize JSON reply: {e}"))
 }
 
 fn write_json_output<W: Write>(
@@ -373,11 +385,11 @@ fn write_json_output<W: Write>(
     } else {
         serde_json::to_writer_pretty(&mut writer, value)
     };
-    res.map_err(|e| CliError::new(format!("failed to serialize JSON reply: {e}")))?;
+    res.map_err(serialize_reply_err)?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
-        .map_err(|e| CliError::new(format!("failed to write JSON reply: {e}")))
+        .map_err(|e| error_fmt(format_args!("failed to write JSON reply: {e}")))
 }
 
 /// Executes a non-`mcp` [`InspectCommand`] with client/server `hello` compatibility checking.

@@ -253,3 +253,64 @@ fn apply_reuses_shared_old_finder_across_two_out_of_step_commits() {
     assert!(after2 - after1 <= 1, "at most one Finder map build on second commit, got {}", after2 - after1);
     assert!(rt.commit.apply_scratch.pruned.is_empty(), "pruned scratch cleared after apply");
 }
+
+#[test]
+fn exit_delay_preserves_sizes_cold_alloc_memo_hold_layout_and_exit_slots() {
+    use crate::{col, el};
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<Visual>(), 32, "Visual must remain 32 bytes");
+    }
+    assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
+
+    for bad in [0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let item = el().exit_delay(bad);
+        assert!(item.vis.cold.is_empty(), "exit_delay({bad:?}) must not allocate VisualCold");
+        assert_eq!(item.vis.exit_delay, 0.0);
+    }
+    let cleared = el().exit_delay(0.2).exit_delay(0.0);
+    assert_eq!(cleared.vis.exit_delay, 0.0);
+
+    let d0 = el().exit_delay(0.0);
+    let d1a = el().exit_delay(0.1);
+    let d1b = el().exit_delay(0.1);
+    let d2 = el().exit_delay(0.2);
+    assert!(memo_reuse::same_visual(&d1a.vis, &d1b.vis));
+    assert!(!memo_reuse::same_visual(&d0.vis, &d1a.vis));
+    assert!(!memo_reuse::same_visual(&d1a.vis, &d2.vis));
+
+    // Under Transition::hold_layout, a delayed exit pops (keeps full height while waiting whole)
+    // and preserves its sibling stacking slot (`exit_slots`) ahead of later siblings.
+    struct HoldState {
+        rows: Vec<&'static str>,
+    }
+    fn hold_view(s: &HoldState, _: &mut Cx<HoldState>) -> El {
+        col().w_full().children(s.rows.iter().map(|&k| {
+            el().key(k)
+                .w_full()
+                .h(44.0)
+                .fill(Color::WHITE)
+                .transition(Transition::opacity().hold_layout())
+                .exit_delay(0.2)
+        }))
+    }
+    let mut rt = Runtime::new(
+        HoldState { rows: vec!["a", "b", "c"] },
+        hold_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, _| s.rows.retain(|&k| k != "b"));
+    rt.frame(1.0 / 60.0);
+
+    let b = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b")).expect("b waiting to exit");
+    let c = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c")).expect("c present");
+    assert!(!b.collapsing(), "delayed exit under hold_layout must pop instead of squashing");
+    assert_eq!(rt.tree.exit_slots.get(&b.id), Some(&c.id), "exit_slots preserves b before c");
+    let (b_rect, b_op) = rt.presented("b").expect("b presented while waiting");
+    assert!((b_rect[3] - 44.0).abs() < 0.01, "b keeps full 44 pt height while waiting: {b_rect:?}");
+    assert_eq!(b_op, 1.0);
+}

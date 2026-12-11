@@ -248,8 +248,9 @@ pub fn heap() -> Option<Heap> {
     if INSTALLED.load(Relaxed) == 0 {
         return None;
     }
-    let mut tags: Vec<(&'static str, i64)> = (0..TAGS)
-        .filter_map(|i| {
+    let mut tags: Vec<(&'static str, i64)> = Vec::with_capacity(TAGS);
+    tags.extend(
+        (0..TAGS).filter_map(|i| {
             let name = match i {
                 0 => "untagged",
                 _ => {
@@ -262,9 +263,9 @@ pub fn heap() -> Option<Heap> {
                 }
             };
             Some((name, TAG_NET[i].load(Relaxed)))
-        })
-        .collect();
-    tags.sort_by_key(|(_, bytes)| -bytes);
+        }),
+    );
+    tags.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     Some(Heap {
         live: LIVE.load(Relaxed),
         peak: PEAK.load(Relaxed),

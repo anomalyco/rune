@@ -19,17 +19,9 @@ pub(crate) fn parse(s: &str, exit: bool) -> Result<Presence, String> {
     let mut spring = None;
     let parts: Vec<&str> = s.split_ascii_whitespace().collect();
     match parts.as_slice() {
-        [] => {
-            return Err(format!(
-                "{prop} must name at least one part, such as \"fade\""
-            ));
-        }
+        [] => return Err(no_parts_error(prop)),
         ["none"] => return Ok(Presence::None),
-        many if many.contains(&"none") => {
-            return Err(format!(
-                "{prop}: none can't be combined with other parts, got {s:?}"
-            ));
-        }
+        many if many.contains(&"none") => return Err(none_combined_error(prop, s)),
         _ => {}
     }
     for part in parts {
@@ -43,8 +35,8 @@ pub(crate) fn parse(s: &str, exit: bool) -> Result<Presence, String> {
                     .parse::<f32>()
                     .ok()
                     .filter(|n| n.is_finite())
-                    .ok_or_else(|| format!("{prop}: {name} takes a number, got {a:?}")),
-                _ => Err(format!("{prop}: {name} takes one amount, got {part:?}")),
+                    .ok_or_else(|| amount_error(prop, name, "a number", a)),
+                _ => Err(amount_error(prop, name, "one amount", part)),
             }
         };
         let toward = |x: f32, y: f32, d: f32| {
@@ -56,7 +48,7 @@ pub(crate) fn parse(s: &str, exit: bool) -> Result<Presence, String> {
             "scale" => {
                 let n = amount(0.95)?;
                 if n <= 0.0 {
-                    return Err(format!("{prop}: scale must be above 0, got {n}"));
+                    return Err(scale_error(prop, n));
                 }
                 Effect::scale(n)
             }
@@ -81,11 +73,7 @@ pub(crate) fn parse(s: &str, exit: bool) -> Result<Presence, String> {
                 spring = Some(parse_spring(prop, part, &args)?);
                 continue;
             }
-            other => {
-                return Err(format!(
-                    "{prop}: unknown part {other:?} (fade, scale, blur, slide-up, slide-down, slide-left, slide-right, spring, or none alone)"
-                ));
-            }
+            other => return Err(unknown_part_error(prop, other)),
         };
         effect = effect.combined(part_effect);
     }
@@ -101,10 +89,48 @@ fn parse_spring(prop: &str, part: &str, args: &[&str]) -> Result<Spring, String>
     };
     match (secs, bounce) {
         (Some(d), Some(b)) if d > 0.0 && d < 1e4 && b > -1.0 && b < 1.0 => Ok(Spring::new(d, b)),
-        _ => Err(format!(
-            "{prop}: {part:?} must be spring:<secs>[:<bounce>], with secs above 0 and bounce between -1 and 1"
-        )),
+        _ => Err(spring_error(prop, part)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn no_parts_error(prop: &str) -> String {
+    format!("{prop} must name at least one part, such as \"fade\"")
+}
+
+#[cold]
+#[inline(never)]
+fn none_combined_error(prop: &str, s: &str) -> String {
+    format!("{prop}: none can't be combined with other parts, got {s:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn amount_error(prop: &str, name: &str, want: &str, got: &str) -> String {
+    format!("{prop}: {name} takes {want}, got {got:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn scale_error(prop: &str, n: f32) -> String {
+    format!("{prop}: scale must be above 0, got {n}")
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_part_error(prop: &str, other: &str) -> String {
+    format!(
+        "{prop}: unknown part {other:?} (fade, scale, blur, slide-up, slide-down, slide-left, slide-right, spring, or none alone)"
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn spring_error(prop: &str, part: &str) -> String {
+    format!(
+        "{prop}: {part:?} must be spring:<secs>[:<bounce>], with secs above 0 and bounce between -1 and 1"
+    )
 }
 
 /// Applies `enter` and `exit` transitions onto `e`. Under reduced motion only `none` holds.

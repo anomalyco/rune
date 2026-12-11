@@ -217,6 +217,62 @@ pub(crate) fn new_ui_settings() -> windows::core::Result<windows::UI::ViewManage
     windows::UI::ViewManagement::UISettings::new()
 }
 
+/// Process-wide shared `Windows.UI.ViewManagement.UISettings` proxy kept alive for the lifetime
+/// of the process so accent, scroll-bar, and text-scale subscriptions share one COM proxy.
+/// Populated only on `Ok(settings)` so a transient activation failure can retry later.
+#[cfg(target_os = "windows")]
+static SHARED_UI_SETTINGS: OnceLock<windows::UI::ViewManagement::UISettings> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+static UI_SETTINGS_WATCH_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns the shared `Windows.UI.ViewManagement.UISettings` proxy, anchoring WinRT and
+/// activating it once on first successful call (retrying cleanly after transient failures).
+#[cfg(target_os = "windows")]
+pub(crate) fn shared_ui_settings() -> Option<&'static windows::UI::ViewManagement::UISettings> {
+    if let Some(settings) = SHARED_UI_SETTINGS.get() {
+        return Some(settings);
+    }
+    let settings = new_ui_settings().ok()?;
+    SHARED_UI_SETTINGS.set(settings).ok();
+    SHARED_UI_SETTINGS.get()
+}
+
+/// Returns the shared `UISettings` proxy only if already initialized, avoiding synchronous WinRT
+/// activation on the UI thread during cold launch.
+#[cfg(target_os = "windows")]
+pub(crate) fn shared_ui_settings_if_ready() -> Option<&'static windows::UI::ViewManagement::UISettings> {
+    SHARED_UI_SETTINGS.get()
+}
+
+/// Starts the single process-wide background WinRT `UISettings` subscription on the shared task
+/// pool, attaching `ColorValuesChanged`, `AutoHideScrollBarsChanged`, and
+/// `TextScaleFactorChanged` to [`shared_ui_settings`].
+#[cfg(target_os = "windows")]
+pub(crate) fn ensure_ui_settings_watch() {
+    use std::sync::atomic::Ordering;
+
+    if UI_SETTINGS_WATCH_STARTED.load(Ordering::Acquire)
+        || UI_SETTINGS_WATCH_STARTED.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    if rune_core::task::spawn("rune-ui-settings", || {
+        let Some(settings) = shared_ui_settings() else {
+            UI_SETTINGS_WATCH_STARTED.store(false, Ordering::Release);
+            return;
+        };
+        crate::platform::accent::attach_ui_settings(settings);
+        crate::platform::scroll_bars::attach_windows_ui_settings(settings);
+        crate::platform::text_scale::attach_windows_ui_settings(settings);
+    })
+    .is_err()
+    {
+        UI_SETTINGS_WATCH_STARTED.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 #[path = "winrt_tests.rs"]
 mod tests;

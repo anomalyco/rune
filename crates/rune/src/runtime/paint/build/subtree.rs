@@ -10,6 +10,13 @@ pub(crate) const MAX_CAPTURE_DIM: u32 = 16_384;
 /// Maximum raw RGBA byte budget (256 MiB, e.g. 8K) of a single isolated subtree capture.
 pub(crate) const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Formats the missing-key error out of line: only a bad capture key pays for it.
+#[cold]
+#[inline(never)]
+fn no_mounted_element(key: &str) -> String {
+    format!("no mounted element with key {key:?}")
+}
+
 /// Marks every node in `nodes` belonging to the subtree rooted at `root_idx` (including `root_idx`
 /// itself) in O(N) time, regardless of whether exiting children sit after their parent.
 fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
@@ -71,8 +78,7 @@ pub(super) fn collect_subtree_order(
     if let Some(pos) = order.iter().position(|&i| i == root_idx)
         && pos != 0
     {
-        order.remove(pos);
-        order.insert(0, root_idx);
+        order[..=pos].rotate_right(1);
     }
     order
 }
@@ -94,27 +100,39 @@ fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
     (pinh, pcold)
 }
 
-pub(super) type SavedNodeScratch = (usize, Inh, [f32; 4], f32, bool);
+pub(super) struct SavedNodeScratch {
+    nodes: Vec<(usize, Inh, [f32; 4], f32, bool)>,
+    drawn_scale_was_empty: bool,
+}
 
 pub(super) fn save_node_scratch(
     paint: &mut paint_state::PaintState,
     order: &[usize],
     clear_drawn: bool,
-) -> Vec<SavedNodeScratch> {
-    let mut saved = Vec::with_capacity(order.len());
+) -> SavedNodeScratch {
+    let drawn_scale_was_empty = paint.drawn_scale.is_empty();
+    let mut nodes = Vec::with_capacity(order.len());
     for &idx in order {
-        saved.push((idx, paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale[idx], paint.seen[idx]));
+        nodes.push((idx, paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale_at(idx), paint.seen[idx]));
         if clear_drawn {
             paint.drawn[idx] = [0.0; 4];
         }
     }
-    saved
+    SavedNodeScratch { nodes, drawn_scale_was_empty }
 }
 
-pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &[SavedNodeScratch]) {
-    for &(idx, inh, drawn, drawn_scale, seen) in saved {
-        (paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale[idx], paint.seen[idx]) =
-            (inh, drawn, drawn_scale, seen);
+pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &SavedNodeScratch) {
+    let n_nodes = paint.drawn.len();
+    for &(idx, inh, drawn, drawn_scale, seen) in &saved.nodes {
+        paint.inh_scratch[idx] = inh;
+        paint.drawn[idx] = drawn;
+        if !saved.drawn_scale_was_empty {
+            paint.set_drawn_scale(idx, drawn_scale, n_nodes);
+        }
+        paint.seen.set(idx, seen);
+    }
+    if saved.drawn_scale_was_empty {
+        paint.drawn_scale.clear();
     }
 }
 
@@ -125,6 +143,7 @@ pub(super) struct IsolatedWalkOutput {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
+    pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
 }
 
 impl IsolatedWalkOutput {
@@ -174,11 +193,11 @@ impl RuntimeCore {
         key: &str,
     ) -> Result<(usize, Vec<usize>, Inh, InhCold), String> {
         let Some(root_idx) = self.live_named(None, key) else {
-            return Err(format!("no mounted element with key {key:?}"));
+            return Err(no_mounted_element(key));
         };
         let order = collect_subtree_order(&self.tree.nodes, &self.paint.layer_paint_order, root_idx);
         if order.is_empty() {
-            return Err(format!("no mounted element with key {key:?}"));
+            return Err(no_mounted_element(key));
         }
         let (root_pinh, root_pcold) = isolated_root_inh(self, root_idx);
         Ok((root_idx, order, root_pinh, root_pcold))
@@ -201,6 +220,7 @@ impl RuntimeCore {
                 rt.paint.layer_masks.len(),
                 rt.paint.layer_motion_blurs.len(),
                 rt.paint.layer_scroll_fade_blurs.len(),
+                rt.paint.backdrop_filters.len(),
             );
             let mut carry = rt.carry_paint(false);
             let (origin_px, size) = carry.paint_isolated_nodes(order, mode, scope)?;
@@ -211,6 +231,7 @@ impl RuntimeCore {
                 layer_masks: carry.paint.layer_masks.split_off(bases.1),
                 layer_motion_blurs: carry.paint.layer_motion_blurs.split_off(bases.2),
                 layer_scroll_fade_blurs: carry.paint.layer_scroll_fade_blurs.split_off(bases.3),
+                backdrop_filters: carry.paint.backdrop_filters.split_off(bases.4),
             })
         })
     }
@@ -256,6 +277,7 @@ impl RuntimeCore {
             layer_masks: out.layer_masks,
             layer_motion_blurs: out.layer_motion_blurs,
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+            backdrop_filters: out.backdrop_filters,
         })
     }
 }

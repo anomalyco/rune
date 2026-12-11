@@ -234,6 +234,7 @@ impl paint_state::PaintState {
         let vp = [0.0, 0.0, viewport.0 * s, viewport.1 * s];
         let fade_exact = crate::render::pack_fade(fade, fade_origin, clip);
         let fade_text = crate::render::pack_fade(fade, clip, clip);
+        let has_rewind_target = nodes[i..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
         let c = &mut self.keep.cycles;
         let glyph_start = c.slide_glyphs.len();
         let shown_start = c.slide_shown.len();
@@ -249,6 +250,7 @@ impl paint_state::PaintState {
             shown: shown_start..shown_start,
             glyphs: glyph_start..glyph_start,
             checked: None,
+            has_rewind_target,
             kind: SlideKind::Marquee { painted_snap, applied_snap: painted_snap, fade_exact, fade_text },
         });
     }
@@ -309,7 +311,7 @@ impl paint_state::PaintState {
                 return Err("a marquee over unsupported layer or surface");
             }
             if m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || self.is_lifted_anchor(j)
-                || m.vis.clip.is_some() || m.scroll.is_some() || self.row_h[j] >= 0.0 || self.row_mask[j] >= 0.0
+                || m.vis.clip.is_some() || m.scroll.is_some() || self.row_h_at(j) >= 0.0 || self.row_mask_at(j) >= 0.0
                 || (j != i && (m.looping.is_some() || motion.has_loop(m.id)))
                 || m.cold.get().is_some_and(|nc| !nc.live.is_empty() || nc.help_open)
                 || m.elided.is_some() || motion.reveal_fading(m.id)
@@ -335,6 +337,9 @@ impl paint_state::PaintState {
             let Some(p) = scene.presented(m.id) else { return Err("a marquee missing presented state") };
             if p.blur != 0.0 || !p.mask.is_none() || p.transform.rotate != 0.0 || presented_rotate_y(scene, m) != 0.0
                 || m.static_scale != 1.0 || m.scale_track()
+                || crate::runtime::paint::build::pose::size_frac(scene, m)[0].is_some()
+                || m.vis.resolve_screen_units(pcold.screen_units).screen_text
+                || (!m.hidden() && scene.exact_x_f64(m.id).is_none())
                 || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
                 || (j == i && p.opacity != 1.0)
                 || (j != i && scene.get(m.id, prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO))

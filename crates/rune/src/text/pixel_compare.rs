@@ -228,10 +228,17 @@ pub fn system_mono_path() -> Option<PathBuf> {
 fn text_system() -> Result<TextSystem, String> {
     let mut fonts: Vec<&'static [u8]> = Vec::new();
     for path in font_paths() {
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = std::fs::read(&path).map_err(|e| path_error(&path, &e))?;
         fonts.push(Box::leak(bytes.into_boxed_slice()));
     }
     Ok(TextSystem::new(&fonts, ("Inter", "Inter")))
+}
+
+/// `"<path>: <detail>"`, outlined off the loaders' success paths.
+#[cold]
+#[inline(never)]
+fn path_error(path: &Path, detail: &dyn std::fmt::Display) -> String {
+    format!("{}: {detail}", path.display())
 }
 
 fn style(case: &Case) -> TextStyle {
@@ -323,7 +330,7 @@ pub fn layout_digest(set: Set, scale: f32) -> Result<String, String> {
             h.update(&y.to_le_bytes());
         }
     }
-    Ok(h.finalize().to_hex()[..16].to_string())
+    Ok(h.finalize().to_hex()[..16].to_owned())
 }
 
 /// `layout.txt`'s contents for the current layout of `set`.
@@ -353,7 +360,7 @@ impl Image {
     }
 
     pub fn read_png(path: &Path) -> Result<Image, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = std::fs::File::open(path).map_err(|e| path_error(path, &e))?;
         let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
@@ -374,7 +381,7 @@ impl Image {
 
     /// The green channel as a greyscale PNG, compressed hard: how the reference sheets are kept.
     pub fn write_green_png(&self, path: &Path) -> Result<(), String> {
-        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = std::fs::File::create(path).map_err(|e| path_error(path, &e))?;
         let mut enc = png::Encoder::new(std::io::BufWriter::new(file), self.width, self.height);
         enc.set_color(png::ColorType::Grayscale);
         enc.set_depth(png::BitDepth::Eight);
@@ -540,7 +547,7 @@ impl Options {
     }
     pub fn smoothing(&self) -> FontSmoothing { self.smoothing.unwrap_or_default() }
     pub fn srgb_blend(&self) -> bool { self.srgb_blend.unwrap_or(true) }
-    pub fn reference(&self) -> Reference { self.reference.unwrap_or(Reference::for_mode(self.smoothing())) }
+    pub fn reference(&self) -> Reference { self.reference.unwrap_or_else(|| Reference::for_mode(self.smoothing())) }
 }
 
 /// Every case of every pair at every scale. Errs when the set can't be compared here

@@ -2,7 +2,7 @@
 //! their selectable texts, and the source every unbuilt row is built from. They change together
 //! in [`Pins::sync`], so a commit and a selection change can't leave them disagreeing.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::el::{El, SelectionCopy, TextSpec};
 
@@ -65,7 +65,7 @@ pub(crate) struct PinnedSelection {
     /// The rows the view built, by index, while the pins' source is [`Source::Stored`]. Cleared
     /// in place at every commit, so its capacity carries over as dev's did, and kept beside the
     /// pins so a source change doesn't drop it.
-    pub stored: HashMap<usize, El>,
+    pub stored: FxHashMap<usize, El>,
     pub scope: Scope,
     /// Opt-in flag from `El::virtual_selection_skip_eager`: skip building unmounted rows when
     /// preparing `Tx::text_selection` and `El::on_selection_change` snapshots.

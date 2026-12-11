@@ -16,6 +16,7 @@ use crate::tok::TextStyle;
 mod a11y;
 mod anchor;
 mod backdrop;
+pub use backdrop::BackdropBlur;
 mod child_exit;
 pub(crate) mod data;
 mod direction;
@@ -55,10 +56,14 @@ mod shader;
 mod sticky;
 mod text;
 
-pub fn text(content: impl Into<String>) -> El {
+#[inline]
+pub fn text(content: impl IntoTextStr) -> El {
+    text_inner(content.into_text_str())
+}
+pub(crate) fn text_inner(content: TextStr) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content.into())));
+    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content)));
     e
 }
 mod text_spec;
@@ -78,7 +83,7 @@ pub(crate) use crate::clipboard::tx::{
 pub use crate::cursor::{Cursor, CursorImage};
 pub use crate::states::{StateAccess, StateRef};
 pub use direction::Direction;
-pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_visual, step as step_direction};
+pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
@@ -105,7 +110,7 @@ pub(crate) use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
-pub use text::{InputPress, edit_access_opt, secret_edit_access, secret_edit_access_opt, secret_input};
+pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_static};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf};
@@ -115,7 +120,7 @@ pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
 pub use rare::{ImePurpose, OptionAsAlt};
-pub(crate) use rare::{ElCold, ElFlags, ElKey, RoleTag, VirtualFlat};
+pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
 pub use scroll::{DragAutoScroll, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
 pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
@@ -123,8 +128,8 @@ pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderSpec, ShaderUniforms};
 pub(crate) use sticky::{Sticky, StickyEdge};
-pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, step_text_dir, wipe_links, wipe_string};
-pub use text_spec::{LineFill, RevealUnit, TextShadow, TextSpec, TextStroke};
+pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
+pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, GpuResourcesRead, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
@@ -132,7 +137,7 @@ pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::ScrollAnchor;
-pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualFlags};
+pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualColdSlot, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
 pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
@@ -451,8 +456,8 @@ pub(crate) type ScrollOffsetFn = Rc<dyn Fn(crate::ScrollPos)>;
 pub(crate) type WindowFocusFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
 pub(crate) type LanguagesFn = Rc<dyn Fn(crate::states::States<'_>, Vec<String>, &mut Tx)>;
 
-/// An element: layout, paint, children and handlers. Hot fields sit inline in three cache lines;
-/// the rest wait behind `cold`, allocated on the first write.
+/// An element: layout, paint, children and handlers. Hot fields sit inline in 160 bytes on
+/// 64-bit; cold metadata and cached [`memo`](crate::memo) subtrees share `cold`.
 #[derive(Clone)]
 pub struct El {
     pub(crate) style: CompactStyle,
@@ -461,11 +466,8 @@ pub struct El {
     pub(crate) key: ElKey,
     pub(crate) text: Option<crate::cold::SharedBox<TextSpec>>,
     pub(crate) handlers: crate::cold::Cold<Handlers>,
-    /// The cached [`memo`](crate::memo) subtree this placeholder came from. Its children come
-    /// before `children`; once the placeholder is expanded or given extra children,
-    /// `ElFlags::MEMO_EXTENDED` says it is no longer that subtree itself.
-    pub(crate) memo: Option<Rc<crate::memo::Built>>,
-    pub(crate) cold: crate::cold::Cold<ElCold>,
+    /// Combined cold element metadata and cached [`memo`](crate::memo) subtree placeholder.
+    pub(crate) cold: ElColdSlot,
     pub(crate) scale: f32,
     pub(crate) flags: ElFlags,
     pub(crate) role: RoleTag,
@@ -473,11 +475,11 @@ pub struct El {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<El>() == 192);
+const _: () = assert!(std::mem::size_of::<El>() == 160);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Option<El>>() == 192);
+const _: () = assert!(std::mem::size_of::<Option<El>>() == 160);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Visual>() == 40);
+const _: () = assert!(std::mem::size_of::<Visual>() == 32);
 
 #[inline]
 fn base(dir: FlexDirection) -> El {
@@ -491,8 +493,7 @@ fn base(dir: FlexDirection) -> El {
         key: ElKey::NONE,
         text: None,
         handlers: crate::cold::Cold::NONE,
-        memo: None,
-        cold: crate::cold::Cold::NONE,
+        cold: ElColdSlot::NONE,
         scale: 1.0,
         flags: ElFlags::default(),
         role: RoleTag::GROUP,
@@ -541,18 +542,15 @@ pub fn rule(width: f32, c: Color) -> El {
 
 /// Text with styled byte ranges; wraps at its width.
 #[inline]
-pub fn rich(content: impl Into<String>, spans: Vec<Span>) -> El {
-    rich_inner(content.into(), spans)
+pub fn rich(content: impl IntoTextStr, spans: Vec<Span>) -> El {
+    rich_inner(content.into_text_str(), spans)
 }
 
-fn rich_inner(content: String, spans: Vec<Span>) -> El {
-    let mut e = text(content);
+fn rich_inner(content: TextStr, spans: Vec<Span>) -> El {
+    let mut e = text_inner(content);
     if let Some(t) = &mut e.text {
-        t.spans = if spans.len() <= 1 || spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start) {
-            spans
-        } else {
-            crate::text::flatten_spans(&spans)
-        };
+        let flat = if spans_already_flat(&spans) { spans } else { crate::text::flatten_spans(&spans) };
+        t.spans = SharedSpans::from_vec(flat);
         t.wrap = true;
     }
     e
@@ -732,15 +730,15 @@ impl El {
     /// both call sites once per key.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
+    pub fn key(mut self, key: impl crate::memo::IntoMemoKey) -> Self {
         self.set_key(key);
         self
     }
     /// [`El::key`] in place.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
-    pub fn set_key(&mut self, key: impl Into<String>) -> &mut Self {
-        self.key.set(key.into());
+    pub fn set_key(&mut self, key: impl crate::memo::IntoMemoKey) -> &mut Self {
+        self.key.set_rc(key.into_rc_str());
         self
     }
     /// The explicit key set by [`El::key`] or [`El::set_key`], or `None` if none was set.
@@ -759,7 +757,7 @@ impl El {
     /// [`El::child`] in place.
     #[inline]
     pub fn push_child(&mut self, child: El) -> &mut Self {
-        self.flags.set(ElFlags::MEMO_EXTENDED, self.memo.is_some());
+        self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         if child.flags.has(ElFlags::HAS_VIRTUAL) {
             self.flags.set(ElFlags::HAS_VIRTUAL, true);
         }
@@ -774,7 +772,7 @@ impl El {
     /// [`El::children`] in place.
     #[inline]
     pub fn extend_children(&mut self, children: impl IntoIterator<Item = El>) -> &mut Self {
-        self.flags.set(ElFlags::MEMO_EXTENDED, self.memo.is_some());
+        self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         let start = self.children.len();
         self.children.extend(children);
         if self.children[start..].iter().any(|c| c.flags.has(ElFlags::HAS_VIRTUAL)) {

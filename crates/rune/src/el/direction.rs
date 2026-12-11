@@ -7,8 +7,10 @@
 //! edges and linear gradients swap left and right with it, as CSS's logical `start` and `end`
 //! resolve: in this model `left` means start (`El::unmirrored` keeps an element physical).
 //! An `El::anchored` overlay's `Left` and `Right` sides and a `Top` or `Bottom` overlay's
-//! `Start` and `End` alignment swap too. Shadows, `El::offset` and other visual transforms
-//! stay physical, as CSS's do. Text lays out with a right-to-left paragraph
+//! `Start` and `End` alignment swap too, and horizontal shadow offsets (`Shadow.x`, including
+//! `El::stuck_shadow`) negate unless `El::unmirrored` keeps them physical. `El::offset` and
+//! other visual transforms stay physical, as CSS's do. Text lays out with a right-to-left
+//! paragraph
 //! direction (bidi base level), so its `Start` alignment is its right edge.
 //!
 //! Each element's direction resolves as one step down the tree ([`step`]), from its parent's
@@ -192,9 +194,21 @@ fn first_strong(el: &El) -> Option<Direction> {
     el.all_children().filter(|c| c.flags.dir().is_none()).find_map(first_strong)
 }
 
+/// Negates the horizontal offset (`x`) of each shadow in `shadows` for right-to-left layout,
+/// preserving `0.0` so zero-offset shadows never pick up `-0.0`.
+#[inline]
+pub(crate) fn mirror_shadows(shadows: &mut [Shadow]) {
+    for sh in shadows {
+        if sh.x != 0.0 {
+            sh.x = -sh.x;
+        }
+    }
+}
+
 /// Mirrors what a right-to-left element draws on its own left and right: corner radii, border
-/// sides, soft clip edges and an angled linear gradient's run.
-pub(crate) fn mirror_visual(vis: &mut Visual) {
+/// sides, soft clip edges, an angled linear gradient's run, and (unless `El::unmirrored` keeps
+/// it physical) horizontal box-shadow offsets.
+pub(crate) fn mirror_visual(vis: &mut Visual, pin: Pin) {
     // Uniform corners (most boxes) and no extras: nothing to mirror, nothing touched.
     if vis.radius.is_nan() {
         let [tl, tr, br, bl] = vis.radii();
@@ -202,7 +216,8 @@ pub(crate) fn mirror_visual(vis: &mut Visual) {
     }
     let Some(cold) = vis.cold.get() else { return };
     let turns = cold.mirror_rtl && (cold.rotate != 0.0 || cold.icon_turn != 0.0);
-    let flips = turns || cold.border_sides.is_some() || cold.clip.is_some() || cold.clip_corners.is_some()
+    let shadows = pin == Pin::Flowing && cold.shadows.iter().any(|sh| sh.x != 0.0);
+    let flips = turns || shadows || cold.border_sides.is_some() || cold.clip.is_some() || cold.clip_corners.is_some()
         || cold.mask.is_some()
         || cold.radial.as_ref().is_some_and(|r| matches!(r.geometry, GradientGeometry::Linear { .. }));
     if !flips {
@@ -213,6 +228,9 @@ pub(crate) fn mirror_visual(vis: &mut Visual) {
         // A mirrored drawing turns the other way.
         cold.rotate = -cold.rotate;
         cold.icon_turn = -cold.icon_turn;
+    }
+    if shadows {
+        mirror_shadows(&mut cold.shadows);
     }
     if let Some(r) = &mut cold.radial
         && let GradientGeometry::Linear { angle } = &mut r.geometry

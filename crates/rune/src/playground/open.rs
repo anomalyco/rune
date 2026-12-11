@@ -1,7 +1,30 @@
 //! Finding a story by its path, name or slug, and opening the playground on it: one lookup for
 //! `--playground NAME --variant V`, [`Tx::open_playground_at`] and `Runtime::open_playground`.
 
+use std::fmt;
+
 use super::*;
+
+struct StoryPaths<'a>(&'a LiveCore);
+
+impl fmt::Display for StoryPaths<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, &i) in self.0.order.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(self.0.path(i))?;
+        }
+        Ok(())
+    }
+}
+
+/// Formats the unknown-story error out of line: only a bad name pays for it.
+#[cold]
+#[inline(never)]
+fn no_story(core: &LiveCore, name: &str) -> String {
+    format!("no story {name:?} in the playground; it has: {}", StoryPaths(core))
+}
 
 /// A story's path as a link takes it: lowercased, with each run of characters that aren't
 /// letters or digits (the `/` between group and name, spaces, punctuation) made one `-`, and
@@ -13,7 +36,11 @@ pub fn slug(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for c in path.chars() {
         if c.is_alphanumeric() {
-            out.extend(c.to_lowercase());
+            if c.is_ascii() {
+                out.push(c.to_ascii_lowercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
         } else if !out.is_empty() && !out.ends_with('-') {
             out.push('-');
         }
@@ -50,8 +77,7 @@ impl LiveCore {
     /// Resolves `story` and optional `variant` (defaulting to variant `0`) without mutating state.
     pub(super) fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(usize, usize), String> {
         let Some(idx) = self.find(story) else {
-            let names: Vec<_> = self.order.iter().map(|&i| self.path(i)).collect();
-            return Err(format!("no story {story:?} in the playground; it has: {}", names.join(", ")));
+            return Err(no_story(self, story));
         };
         let variant_idx = match variant {
             Some(v) => self.resolve_variant(idx, v)?,
@@ -63,8 +89,7 @@ impl LiveCore {
     /// Checks that story `name` (else the one selected) is there, and picks `variant` of it.
     pub(super) fn open_at(&mut self, name: Option<&str>, variant: Option<&str>) -> Result<(), String> {
         if let Some(name) = name && self.find(name).is_none() {
-            let names: Vec<_> = self.order.iter().map(|&i| self.path(i)).collect();
-            return Err(format!("no story {name:?} in the playground; it has: {}", names.join(", ")));
+            return Err(no_story(self, name));
         }
         match variant {
             Some(variant) => self.pick(name, variant),

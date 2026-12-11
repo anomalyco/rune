@@ -141,7 +141,7 @@ impl RuntimeCore {
             let hand = (!handed).then(|| n.wheel_scrolls.as_deref()).flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or(n.parent());
+            at = hand.or_else(|| n.parent());
         }
         None
     }
@@ -182,9 +182,11 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.wheel_input_begins();
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if let Some(id) = self.scroll_at_axis_from(x, y, false, start) { self.cancel_and_halt_glide_reveal_for(id); }
             if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
             return;
         };
+        self.cancel_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         let track_hand = self.tracks_hand_scroll_hover();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
@@ -205,7 +207,7 @@ impl RuntimeCore {
             .scrolls
             .get(&id)
             .map_or(rune_motion::Vec2::ZERO, |s| rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32));
-        if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
+        if moved { self.scroll_cancels_press(id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
         if self.paint.has_active_retained_layers() {
             let _ = self.route_wheel_to_retained_pose(id, new_offset, rune_motion::Vec2::new(0.0, -dy), moved);
@@ -232,6 +234,14 @@ impl RuntimeCore {
             self.disarm_stop_if_past(i);
         }
     }
+
+    /// Whether a platform-phased trackpad scroll or its OS momentum phase is actively in flight.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn wheel_gesture_active(&self) -> bool {
+        self.scroll.wheel_active_phased(self.now_clock())
+    }
+
 
     /// A hand wheel, notch, trackpad pan or fling drops scroll holds and closes help while keeping
     /// the hover hold so passing elements wait to enter.
@@ -300,10 +310,12 @@ impl RuntimeCore {
             return;
         }
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if let Some(id) = self.scroll_at_axis_from(x, y, false, start) { self.cancel_and_halt_glide_reveal_for(id); }
             if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
             self.wheel_input_begins();
             return;
         };
+        self.cancel_and_halt_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         // The ease's time follows the distance in device pixels, as Chromium measures it.
         let scale = f64::from(self.env.scale * self.zoom());
@@ -338,7 +350,7 @@ impl RuntimeCore {
         self.wheel_input_begins();
         if moved {
             log_event!(self, "wheel-notch {dy:.1}");
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            self.scroll_cancels_press(id);
         }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
         if self.paint.has_active_retained_layers() {
@@ -351,6 +363,7 @@ impl RuntimeCore {
     pub fn fling(&mut self, x: f32, y: f32, velocity: f32) {
         self.wheel_input_begins();
         let Some(id) = self.scroll_at(x, y) else { return };
+        self.cancel_glide_reveal_for(id);
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
         } else {
@@ -366,7 +379,7 @@ impl RuntimeCore {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.hand_moved(now); }
         }
         log_event!(self, "fling {velocity:.0}");
-        if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
+        if velocity != 0.0 { self.scroll_cancels_press(id); }
     }
 
     pub fn has_pending_input(&self) -> bool {

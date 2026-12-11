@@ -155,7 +155,7 @@ fn wgsl_uniform_storage_and_flags_match_rust() {
     );
 
     let glass_src = crate::glass::section("glass");
-    let (glass_mod, glass_layout) = parse("glass.wgsl", &glass_src);
+    let (glass_mod, glass_layout) = parse("glass.wgsl", glass_src);
     check_struct(
         "glass.wgsl",
         &glass_mod,
@@ -196,7 +196,7 @@ fn wgsl_uniform_storage_and_flags_match_rust() {
     );
 
     let pyr_src = crate::glass::section("pyramid");
-    let (pyr_mod, _) = parse("glass.wgsl (pyramid)", &pyr_src);
+    let (pyr_mod, _) = parse("glass.wgsl (pyramid)", pyr_src);
     assert!(
         pyr_mod.entry_points.iter().any(|e| e.name == "vs_down"),
         "glass.wgsl (pyramid) must define vertex entry point vs_down"

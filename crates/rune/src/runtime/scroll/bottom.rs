@@ -203,6 +203,7 @@ impl RuntimeCore {
         for (key, animated) in requests {
             let Some(i) = self.scroll_viewport(&key) else { continue };
             let (id, sticky, view_h) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom), f64::from(self.tree.nodes[i].local.h));
+            self.cancel_glide_reveal_for(id);
             let active_stop = self.tree.nodes[i].stick_bottom_stop.as_ref().map(|(k, _)| std::rc::Rc::clone(k));
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let prev_disarmed = targets
@@ -305,7 +306,7 @@ impl RuntimeCore {
         let vp_path = &n.path;
         let content_bottom = self.scroll_children(i)
             .map(|k| {
-                let pad = self.motion.stacks.get(&self.tree.nodes[k].id).map_or(0.0, |s| (s.pad_bottom - self.tree.nodes[k].inset[3]).max(0.0));
+                let pad = self.motion.stacks.get(&self.tree.nodes[k].id).map_or(0.0, |s| (s.pad_bottom - self.tree.tables.node_inset(&self.tree.nodes[k])[3]).max(0.0));
                 f64::from(self.tree.nodes[k].target[3] - pad) + self.virtual_omitted_under(k, vp_path)
             })
             .reduce(f64::max)?;
@@ -400,7 +401,7 @@ impl RuntimeCore {
         };
         let grown = std::mem::take(&mut stack.grown);
         let growing = stack.growing;
-        let pad = (stack.pad_bottom - self.tree.nodes[c].inset[3]).max(0.0);
+        let pad = (stack.pad_bottom - self.tree.tables.node_inset(&self.tree.nodes[c])[3]).max(0.0);
         let short = self.tree.nodes[i].target[3] - (self.tree.nodes[c].target[3] - pad);
         let top_c = self.scene.presented(self.tree.nodes[c].id).map_or(view[1], |p| p.rect.edges()[1]);
         let limit = top_c + (self.tree.nodes[c].target[3] - self.tree.nodes[c].target[1] - pad);
@@ -475,7 +476,7 @@ impl RuntimeCore {
         for &i in &lists.at_bottom {
             let n = &self.tree.nodes[i];
             let Some(h) = n.handlers.get().filter(|h| h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some()) else { continue };
-            if n.hidden || self.subtree_exiting(i) { continue; }
+            if n.hidden() || self.subtree_exiting(i) { continue; }
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
             if h.on_at_bottom.is_some() {
                 let at = st.offset >= st.max - AT_BOTTOM;

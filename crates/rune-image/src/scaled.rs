@@ -20,6 +20,14 @@ use crate::mips::scaled_dimensions;
 use crate::ColorGamut;
 use crate::{ImageError, ImageLimits};
 
+/// The pixel-budget refusal every scaled decode path shares, outlined off the row loops.
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cold]
+#[inline(never)]
+fn over_budget() -> ImageError {
+    ImageError("image exceeds pixel budget".into())
+}
+
 /// Outcome of a codec-specific bounded scaled decode attempt.
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub(crate) enum ScaledDecodeOutcome {
@@ -73,7 +81,7 @@ impl RowDownsampler {
             .ok_or_else(|| ImageError("scaled output buffer size overflow".into()))?;
         let mut out = Vec::new();
         out.try_reserve_exact(out_bytes)
-            .map_err(|_| ImageError("image exceeds pixel budget".into()))?;
+            .map_err(|_| over_budget())?;
         let nw = dst_w as usize;
         Ok(Self {
             src_w,
@@ -246,11 +254,11 @@ pub(crate) fn decode_png_scaled(
         Err(e) => return ScaledDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
     };
     if !budget.source_fits_dimensions(dw, dh) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     let (target_w, target_h) = scaled_dimensions(dw, dh, max_px);
     if !budget.fits(target_w, target_h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     if interlaced || (target_w, target_h) == (dw, dh) {
         return ScaledDecodeOutcome::Fallback;
@@ -265,10 +273,10 @@ pub(crate) fn decode_png_scaled(
         return ScaledDecodeOutcome::Fallback;
     }
     let Some(row_bytes) = reader.output_line_size(dw) else {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     };
     if (row_bytes as u64) > budget.max_source_alloc() {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
 
     let opaque = matches!(color_type, png::ColorType::Rgb | png::ColorType::Grayscale);
@@ -293,7 +301,7 @@ pub(crate) fn decode_png_scaled(
     };
     let mut row_buf = Vec::new();
     if row_buf.try_reserve_exact(row_bytes).is_err() {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     row_buf.resize(row_bytes, 0);
 
@@ -304,15 +312,15 @@ pub(crate) fn decode_png_scaled(
         png::ColorType::Indexed => return ScaledDecodeOutcome::Fallback,
     };
     let Some(scratch_len) = scratch_len else {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     };
     if (scratch_len as u64) > budget.max_source_alloc() {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     let mut scratch = Vec::new();
     if scratch_len > 0 {
         if scratch.try_reserve_exact(scratch_len).is_err() {
-            return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+            return ScaledDecodeOutcome::Decoded(Err(over_budget()));
         }
         scratch.resize(scratch_len, 0);
     }
@@ -389,7 +397,7 @@ pub(crate) fn decode_png_scaled(
         Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
     };
     if !budget.fits(w, h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }
@@ -416,11 +424,11 @@ pub(crate) fn decode_jpeg_scaled(
     };
     let (src_w, src_h) = (u32::from(info.width), u32::from(info.height));
     if !budget.source_fits_dimensions(src_w, src_h) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     let (target_w, target_h) = scaled_dimensions(src_w, src_h, max_px);
     if !budget.fits(target_w, target_h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     if info.coding_process == jpeg_decoder::CodingProcess::Lossless
         || !matches!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8)
@@ -447,10 +455,10 @@ pub(crate) fn decode_jpeg_scaled(
     // full-frame DCT coefficient buffers for progressive JPEGs.
     let bpp = info.pixel_format.pixel_bytes() as u64;
     let Some(dct_bytes) = u64::from(dw).checked_mul(u64::from(dh)).and_then(|n| n.checked_mul(bpp)) else {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     };
     if dct_bytes > budget.max_source_alloc() {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     if info.coding_process == jpeg_decoder::CodingProcess::DctProgressive {
         let coeff_bytes = u64::from(src_w)
@@ -458,7 +466,7 @@ pub(crate) fn decode_jpeg_scaled(
             .and_then(|n| n.checked_mul(bpp))
             .and_then(|n| n.checked_mul(2));
         if coeff_bytes.is_none_or(|b| b > budget.max_source_alloc()) {
-            return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+            return ScaledDecodeOutcome::Decoded(Err(over_budget()));
         }
     }
 
@@ -490,10 +498,10 @@ pub(crate) fn decode_jpeg_scaled(
         jpeg_decoder::PixelFormat::L8 => {
             let mut rgb = Vec::new();
             let Some(rgb_len) = (dw as usize).checked_mul(dh as usize).and_then(|n| n.checked_mul(3)) else {
-                return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+                return ScaledDecodeOutcome::Decoded(Err(over_budget()));
             };
             if rgb.try_reserve_exact(rgb_len).is_err() {
-                return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+                return ScaledDecodeOutcome::Decoded(Err(over_budget()));
             }
             for &g in &raw {
                 rgb.extend_from_slice(&[g, g, g]);
@@ -520,7 +528,7 @@ pub(crate) fn decode_jpeg_scaled(
         Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
     };
     if !budget.fits(w, h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }
@@ -539,7 +547,7 @@ pub(crate) fn web_resize_target(
     max_px: u32,
     limits: ImageLimits,
 ) -> Result<Option<(u32, u32)>, ImageError> {
-    let Some((w, h)) = upright_header_dimensions(bytes) else {
+    let Some([w, h]) = crate::probe::web_upright_dimensions(bytes) else {
         return Ok(None);
     };
     let (nw, nh) = scaled_dimensions(w, h, max_px);
@@ -547,128 +555,4 @@ pub(crate) fn web_resize_target(
         return Err(ImageError(format!("{nw}×{nh} exceeds maximum decoded size")));
     }
     Ok(((nw, nh) != (w, h)).then_some((nw, nh)))
-}
-
-/// Returns upright `(width, height)` for formats whose dimensions and EXIF orientation are cheaply
-/// readable from the file header without decoding pixels.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
-fn upright_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let head = bytes.get(..24)?;
-        if &head[12..16] != b"IHDR" {
-            return None;
-        }
-        let w = u32::from_be_bytes(head[16..20].try_into().ok()?);
-        let h = u32::from_be_bytes(head[20..24].try_into().ok()?);
-        // Check pre-IDAT chunks for an `eXIf` orientation tag; if a post-IDAT `eXIf` exists we
-        // can't know without scanning the whole file, so fall back cleanly if `eXIf` is absent?
-        // Actually scanning chunk headers (skipping payloads by length) is O(chunks) and instant.
-        let mut swapped = false;
-        let mut pos = 8usize;
-        while pos + 12 <= bytes.len() {
-            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
-            let kind = &bytes[pos + 4..pos + 8];
-            let end = pos.checked_add(12)?.checked_add(len)?;
-            if end > bytes.len() {
-                break;
-            }
-            if kind == b"eXIf" {
-                swapped = exif_swaps_axes(&bytes[pos + 8..pos + 8 + len]).unwrap_or(false);
-                break;
-            }
-            if kind == b"IEND" {
-                break;
-            }
-            pos = end;
-        }
-        return Some(if swapped { (h, w) } else { (w, h) });
-    }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        let mut i = 2usize;
-        let mut dims: Option<(u32, u32)> = None;
-        let mut swapped = false;
-        while i < bytes.len() {
-            if bytes[i] != 0xff {
-                break;
-            }
-            while i < bytes.len() && bytes[i] == 0xff {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let marker = bytes[i];
-            i += 1;
-            match marker {
-                0x01 | 0xd0..=0xd8 => continue,
-                0xd9 | 0xda => break,
-                _ => {}
-            }
-            let seg_len = u16::from_be_bytes(*bytes.get(i..i + 2)?.first_chunk::<2>()?) as usize;
-            if seg_len < 2 {
-                break;
-            }
-            let seg_end = i.checked_add(seg_len)?;
-            let payload = bytes.get(i + 2..seg_end)?;
-            if marker == 0xe1 && payload.starts_with(b"Exif\0\0") {
-                if let Some(s) = exif_swaps_axes(&payload[6..]) {
-                    swapped = s;
-                }
-            } else if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
-                && payload.len() >= 5
-            {
-                let h = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
-                let w = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
-                dims = Some((w, h));
-            }
-            i = seg_end;
-        }
-        let (w, h) = dims?;
-        return Some(if swapped { (h, w) } else { (w, h) });
-    }
-    if bytes.starts_with(b"BM") && bytes.len() >= 26 {
-        let dib_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
-        if dib_size >= 40 {
-            let w = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
-            let h = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
-            if w > 0 && h != 0 && h != i32::MIN {
-                return Some((w as u32, h.unsigned_abs()));
-            }
-        }
-    }
-    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) && bytes.len() >= 10 {
-        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
-        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-        return Some((w, h));
-    }
-    None
-}
-
-/// Parses TIFF IFD0 tag `0x0112` (EXIF Orientation) and returns whether axes swap (orientations
-/// 5–8: 90°/270° rotations).
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
-fn exif_swaps_axes(tiff: &[u8]) -> Option<bool> {
-    let le = match tiff.get(..4)? {
-        b"II*\0" => true,
-        b"MM\0*" => false,
-        _ => return None,
-    };
-    let read_u16 = |off: usize| -> Option<u16> {
-        let b: [u8; 2] = tiff.get(off..off.checked_add(2)?)?.try_into().ok()?;
-        Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
-    };
-    let read_u32 = |off: usize| -> Option<u32> {
-        let b: [u8; 4] = tiff.get(off..off.checked_add(4)?)?.try_into().ok()?;
-        Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
-    };
-    let ifd = usize::try_from(read_u32(4)?).ok()?;
-    let count = usize::from(read_u16(ifd)?);
-    for idx in 0..count.min(256) {
-        let entry = ifd.checked_add(2)?.checked_add(idx.checked_mul(12)?)?;
-        if read_u16(entry)? == 0x0112 {
-            let orient = read_u16(entry.checked_add(8)?)?;
-            return Some(matches!(orient, 5..=8));
-        }
-    }
-    Some(false)
 }

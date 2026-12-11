@@ -44,8 +44,19 @@ pub const DEFAULT_MIN_CLIP_DURATION: Frame = 1;
 macro_rules! id_newtype {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
+
+        impl Clone for $name {
+            fn clone(&self) -> Self {
+                Self(self.0.clone())
+            }
+
+            /// Reuses `self`'s string buffer, which a derived `Clone` would drop.
+            fn clone_from(&mut self, source: &Self) {
+                self.0.clone_from(&source.0);
+            }
+        }
 
         impl $name {
             /// Creates a new identifier.
@@ -127,10 +138,15 @@ pub struct TimelineTrack {
 
 impl TimelineTrack {
     /// Creates an unlocked, non-overlapping track at [`DEFAULT_TRACK_HEIGHT`].
+    #[inline]
     pub fn new(id: impl Into<TrackId>, name: impl Into<String>) -> Self {
+        Self::new_inner(id.into(), name.into())
+    }
+
+    fn new_inner(id: TrackId, name: String) -> Self {
         Self {
-            id: id.into(),
-            name: name.into(),
+            id,
+            name,
             height: DEFAULT_TRACK_HEIGHT,
             locked: false,
             muted: false,
@@ -204,17 +220,21 @@ pub struct TimelineClip {
 
 impl TimelineClip {
     /// Creates a new clip at `start` with `duration` whole frames on `track_id`.
+    #[inline]
     pub fn new(
         id: impl Into<ClipId>,
         track_id: impl Into<TrackId>,
         start: Frame,
         duration: Frame,
     ) -> Self {
-        let id = id.into();
+        Self::new_inner(id.into(), track_id.into(), start, duration)
+    }
+
+    fn new_inner(id: ClipId, track_id: TrackId, start: Frame, duration: Frame) -> Self {
         let label = id.as_str().to_owned();
         Self {
             id,
-            track_id: track_id.into(),
+            track_id,
             label,
             start: start.max(0),
             duration: duration.max(DEFAULT_MIN_CLIP_DURATION),
@@ -574,7 +594,7 @@ impl TimelineDragPreview {
     pub fn all_diffs(&self) -> Vec<ClipDiff> {
         let mut out = Vec::with_capacity(1 + self.ripple_diffs.len());
         out.push(self.primary_diff.clone());
-        out.extend(self.ripple_diffs.iter().cloned());
+        out.extend_from_slice(&self.ripple_diffs);
         out
     }
 

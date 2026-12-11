@@ -10,22 +10,33 @@ use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_headless::CalendarNavAction;
 
 pub use self::field::DateField;
-pub use rune_headless::{
-    CalendarDay, CalendarMonth, DateFieldState, DatePickerEffect, DatePickerEvent, DatePickerPhase,
-    DatePickerState, DatePopoverPhase, MonthGrid,
-};
 use crate::{DateValue, Kit, State, Weekday, glyphs};
+pub use rune_headless::{
+    CalendarDay, CalendarMonth, DateFieldState, DatePickerEffect, DatePickerEvent, DatePickerPhase, DatePickerState,
+    DatePopoverPhase, MonthGrid,
+};
 
 const CELL_W: f32 = 32.0;
 const CELL_H: f32 = 28.0;
 const CELL_GAP: f32 = 2.0;
 const DAY_LABELS: [&str; 32] = [
-    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
-    "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20",
+    "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
 ];
 
 fn grid_w(k: &Kit) -> f32 {
     k.text_size(CELL_W) * 7.0 + CELL_GAP * 6.0
+}
+
+/// Forwards each builder to the headless calendar it wraps (`self.inner`).
+macro_rules! inner_builders {
+    ($($(#[$doc:meta])* fn $name:ident $(<$g:ident: $b:lifetime>)? ($arg:ident: $ty:ty);)*) => {$(
+        $(#[$doc])*
+        pub fn $name $(<$g: $b>)? (mut self, $arg: $ty) -> Self {
+            self.inner = self.inner.$name($arg);
+            self
+        }
+    )*};
 }
 
 /// Standalone month-grid calendar widget (`role="grid"` with `role="gridcell"` day cells).
@@ -64,54 +75,25 @@ impl DatePicker {
         DatePicker { inner, visual_state: State::Rest }
     }
 
-    /// Sets an explicit key prefix for this calendar and its controls (`"{key}-prev-year"`,
-    /// `"{key}-prev-month"`, `"{key}-heading"`, `"{key}-next-month"`, `"{key}-next-year"`,
-    /// `"{key}-grid"`, and `"{key}-day-YYYY-MM-DD"`).
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.inner = self.inner.key(key);
-        self
-    }
-
-    /// Accessible name for the calendar grid (defaults to `"Calendar, <Month YYYY>"`).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.inner = self.inner.label(label);
-        self
-    }
-
-    /// Highlights `date` as today and marks its cell with `aria-current="date"`.
-    pub fn today(mut self, date: DateValue) -> Self {
-        self.inner = self.inner.today(date);
-        self
-    }
-
-    /// Sets the inclusive minimum selectable date.
-    pub fn min(mut self, min: DateValue) -> Self {
-        self.inner = self.inner.min(min);
-        self
-    }
-
-    /// Sets the inclusive maximum selectable date.
-    pub fn max(mut self, max: DateValue) -> Self {
-        self.inner = self.inner.max(max);
-        self
-    }
-
-    /// Sets both inclusive minimum and maximum selectable dates.
-    pub fn range(mut self, range: RangeInclusive<DateValue>) -> Self {
-        self.inner = self.inner.range(range);
-        self
-    }
-
-    /// Sets the first column weekday (default [`Weekday::Sunday`]).
-    pub fn first_day_of_week(mut self, day: Weekday) -> Self {
-        self.inner = self.inner.first_day_of_week(day);
-        self
-    }
-
-    /// Marks dates matching `f` as disabled (non-selectable, dimmed, `aria-disabled="true"`).
-    pub fn is_disabled(mut self, f: impl Fn(DateValue) -> bool + 'static) -> Self {
-        self.inner = self.inner.is_disabled(f);
-        self
+    inner_builders! {
+        /// Sets an explicit key prefix for this calendar and its controls (`"{key}-prev-year"`,
+        /// `"{key}-prev-month"`, `"{key}-heading"`, `"{key}-next-month"`, `"{key}-next-year"`,
+        /// `"{key}-grid"`, and `"{key}-day-YYYY-MM-DD"`).
+        fn key(key: impl Into<String>);
+        /// Accessible name for the calendar grid (defaults to `"Calendar, <Month YYYY>"`).
+        fn label(label: impl Into<String>);
+        /// Highlights `date` as today and marks its cell with `aria-current="date"`.
+        fn today(date: DateValue);
+        /// Sets the inclusive minimum selectable date.
+        fn min(min: DateValue);
+        /// Sets the inclusive maximum selectable date.
+        fn max(max: DateValue);
+        /// Sets both inclusive minimum and maximum selectable dates.
+        fn range(range: RangeInclusive<DateValue>);
+        /// Sets the first column weekday (default [`Weekday::Sunday`]).
+        fn first_day_of_week(day: Weekday);
+        /// Marks dates matching `f` as disabled (non-selectable, dimmed, `aria-disabled="true"`).
+        fn is_disabled(f: impl Fn(DateValue) -> bool + 'static);
     }
 
     crate::controls::state_setters!(
@@ -121,34 +103,15 @@ impl DatePicker {
         /// Disables the entire calendar, dimming it and stripping all interaction handlers.
     );
 
-    /// Binds this calendar to its [`DatePickerState`] in the application state.
-    pub fn on_edit<S: 'static>(
-        mut self,
-        f: impl for<'a> Fn(&'a mut S) -> &'a mut DatePickerState + 'static,
-    ) -> Self {
-        self.inner = self.inner.on_edit(f);
-        self
-    }
-
-    /// Called when the user selects an enabled date via click, `Enter`, or `Space`.
-    pub fn on_select<S: 'static>(mut self, f: impl Fn(&mut S, DateValue) + 'static) -> Self {
-        self.inner = self.inner.on_select(f);
-        self
-    }
-
-    /// [`Self::on_select`] with access to [`Tx`].
-    pub fn on_select_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, DateValue, &mut Tx) + 'static,
-    ) -> Self {
-        self.inner = self.inner.on_select_tx(f);
-        self
-    }
-
-    /// Called when the user presses `Escape` while a calendar cell has focus.
-    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.inner = self.inner.on_escape(f);
-        self
+    inner_builders! {
+        /// Binds this calendar to its [`DatePickerState`] in the application state.
+        fn on_edit<S: 'static>(f: impl for<'a> Fn(&'a mut S) -> &'a mut DatePickerState + 'static);
+        /// Called when the user selects an enabled date via click, `Enter`, or `Space`.
+        fn on_select<S: 'static>(f: impl Fn(&mut S, DateValue) + 'static);
+        /// [`Self::on_select`] with access to [`Tx`].
+        fn on_select_tx<S: 'static>(f: impl Fn(&mut S, DateValue, &mut Tx) + 'static);
+        /// Called when the user presses `Escape` while a calendar cell has focus.
+        fn on_escape<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static);
     }
 
     /// Builds the calendar element using semantic tokens from `k`.
@@ -203,18 +166,16 @@ impl DatePicker {
             .render_weekday({
                 let (cw, wh) = (k.text_size(CELL_W), k.text_size(22.0));
                 move |wd| {
-                    row().size(cw, wh).center().child(
-                        text(wd.weekday.short_name())
-                            .font(wd_font)
-                            .color(wd_color)
-                            .unselectable()
-                            .a11y_hidden(),
-                    )
+                    row()
+                        .size(cw, wh)
+                        .center()
+                        .child(text(wd.weekday.short_name()).font(wd_font).color(wd_color).unselectable().a11y_hidden())
                 }
             })
             .render_day(move |d| {
                 let c = &kit_day.c;
-                let mut cell = row().size(kit_day.text_size(CELL_W), kit_day.text_size(CELL_H)).center().radius(kit_day.radius.sm);
+                let mut cell =
+                    row().size(kit_day.text_size(CELL_W), kit_day.text_size(CELL_H)).center().radius(kit_day.radius.sm);
                 let (fg, font) = if d.selected && !d.day_disabled {
                     cell = cell.fill(c.bg_contrast);
                     if !d.widget_disabled {

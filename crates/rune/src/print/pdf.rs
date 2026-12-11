@@ -5,6 +5,7 @@
 //! preserved and centered inside the printable area defined by [`PrintOptions`].
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 
 use super::{PrintError, PrintOptions, PrintPage};
 
@@ -56,7 +57,8 @@ pub(crate) fn encode_pages(
 
     // 2: Pages
     offsets[2] = out.len();
-    let mut kids = String::new();
+    // Each kid is "N 0 R" plus a separating space.
+    let mut kids = String::with_capacity(page_count * 8);
     for i in 0..page_count {
         let page_obj = 4 + i * 3;
         if i > 0 {
@@ -64,15 +66,14 @@ pub(crate) fn encode_pages(
         }
         write!(kids, "{page_obj} 0 R").ok();
     }
-    let pages_dict =
-        format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n");
-    out.extend_from_slice(pages_dict.as_bytes());
+    // Objects are written straight into `out` (`io::Write` on a `Vec<u8>` never fails), not
+    // formatted into a `String` and copied.
+    write!(out, "2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n").ok();
 
     // 3: Info dictionary
     offsets[3] = out.len();
     let encoded_title = encode_pdf_text_string(options.job_name_str());
-    let info_dict = format!("3 0 obj\n<< /Title {encoded_title} /Producer (Rune) >>\nendobj\n");
-    out.extend_from_slice(info_dict.as_bytes());
+    write!(out, "3 0 obj\n<< /Title {encoded_title} /Producer (Rune) >>\nendobj\n").ok();
 
     // Per-page objects
     let w_str = fmt_pt(page_w);
@@ -85,14 +86,15 @@ pub(crate) fn encode_pages(
 
         // Page dictionary
         offsets[page_id] = out.len();
-        let page_dict = format!(
+        write!(
+            out,
             "{page_id} 0 obj\n\
              << /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_str} {h_str}] \
              /Resources << /XObject << /Im0 {image_id} 0 R >> >> \
              /Contents {content_id} 0 R >>\n\
              endobj\n"
-        );
-        out.extend_from_slice(page_dict.as_bytes());
+        )
+        .ok();
 
         // Content stream: aspect-preserving centered fit inside printable rect.
         let (draw_x, draw_y, draw_w, draw_h) = fit_rect_in_bounds(
@@ -111,11 +113,12 @@ pub(crate) fn encode_pages(
             fmt_pt(draw_y),
         );
         offsets[content_id] = out.len();
-        let content_obj = format!(
+        write!(
+            out,
             "{content_id} 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
             content.len()
-        );
-        out.extend_from_slice(content_obj.as_bytes());
+        )
+        .ok();
 
         // Image XObject stream
         let rgb = rgba_to_rgb_on_white(page.rgba());
@@ -128,7 +131,8 @@ pub(crate) fn encode_pages(
         let filter = if use_rle { " /Filter /RunLengthDecode" } else { "" };
 
         offsets[image_id] = out.len();
-        let img_header = format!(
+        write!(
+            out,
             "{image_id} 0 obj\n\
              << /Type /XObject /Subtype /Image /Width {} /Height {} \
              /ColorSpace /DeviceRGB /BitsPerComponent 8{filter} /Length {} >>\n\
@@ -136,27 +140,28 @@ pub(crate) fn encode_pages(
             page.width(),
             page.height(),
             stream_bytes.len(),
-        );
-        out.extend_from_slice(img_header.as_bytes());
+        )
+        .ok();
+        out.reserve(stream_bytes.len() + b"\nendstream\nendobj\n".len());
         out.extend_from_slice(stream_bytes);
         out.extend_from_slice(b"\nendstream\nendobj\n");
     }
 
     // Cross-reference table (PDF 1.4 §3.4.3: each entry is exactly 20 bytes).
     let xref_offset = out.len();
-    let xref_header = format!("xref\n0 {}\n0000000000 65535 f\r\n", total_objects + 1);
-    out.extend_from_slice(xref_header.as_bytes());
+    write!(out, "xref\n0 {}\n0000000000 65535 f\r\n", total_objects + 1).ok();
+    out.reserve(offsets.len().saturating_sub(1) * 20);
     for &offset in &offsets[1..] {
-        let entry = format!("{offset:010} 00000 n\r\n");
-        out.extend_from_slice(entry.as_bytes());
+        write!(out, "{offset:010} 00000 n\r\n").ok();
     }
 
     // Trailer
-    let trailer = format!(
+    write!(
+        out,
         "trailer\n<< /Size {} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
         total_objects + 1
-    );
-    out.extend_from_slice(trailer.as_bytes());
+    )
+    .ok();
 
     Ok(out)
 }
@@ -302,9 +307,12 @@ pub(crate) fn encode_pdf_text_string(text: &str) -> String {
 fn fmt_pt(v: f32) -> String {
     let rounded = (v * 100.0).round() / 100.0;
     if (rounded - rounded.round()).abs() < 1e-4 {
-        format!("{}", rounded.round() as i64)
+        (rounded.round() as i64).to_string()
     } else {
-        let s = format!("{rounded:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        // Trims in place: the kept text is a prefix of the ASCII digits, so no second `String`.
+        let mut s = format!("{rounded:.2}");
+        let keep = s.trim_end_matches('0').trim_end_matches('.').len();
+        s.truncate(keep);
+        s
     }
 }

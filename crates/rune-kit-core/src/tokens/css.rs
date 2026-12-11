@@ -5,10 +5,14 @@ use rune::{Color, Shadow};
 /// Parses a computed `box-shadow` list (`#rrggbbaa 0px 1px 1.5px 0px [inset], ...`). Colours
 /// go through `color` (so a theme can re-solve translucency); fully transparent layers drop.
 pub fn box_shadows(src: &str, color: impl Fn(Color) -> Color) -> Vec<Shadow> {
-    let mut out = Vec::new();
-    for layer in split_layers(src) {
+    let layers = split_layers(src);
+    let mut out = Vec::with_capacity(layers.len());
+    for layer in layers {
         let mut c = None;
-        let mut nums = Vec::new();
+        // Only the first four lengths (x, y, blur, spread) are read, so a fixed array replaces a
+        // per-layer `Vec`; missing lengths stay 0.
+        let mut nums = [0.0_f32; 4];
+        let mut len = 0;
         let mut inset = false;
         for tok in layer.split_whitespace() {
             if tok == "inset" {
@@ -16,15 +20,18 @@ pub fn box_shadows(src: &str, color: impl Fn(Color) -> Color) -> Vec<Shadow> {
             } else if tok.starts_with('#') {
                 c = rune::theme::hex(tok);
             } else if let Ok(v) = tok.trim_end_matches("px").parse::<f32>() {
-                nums.push(v);
+                if let Some(slot) = nums.get_mut(len) {
+                    *slot = v;
+                }
+                len += 1;
             }
         }
         let Some(c) = c else { continue };
         if c.a <= 0.0 {
             continue;
         }
-        let n = |i: usize| nums.get(i).copied().unwrap_or(0.0);
-        out.push(Shadow { x: n(0), y: n(1), blur: n(2), spread: n(3), color: color(c), inset });
+        let [x, y, blur, spread] = nums;
+        out.push(Shadow { x, y, blur, spread, color: color(c), inset });
     }
     out
 }

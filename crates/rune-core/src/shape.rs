@@ -33,7 +33,7 @@ pub use stroke::{
     StrokeStyle,
 };
 #[doc(hidden)]
-pub use stroke::expand_stroke;
+pub use stroke::{expand_stroke, expand_stroke_into};
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
@@ -135,14 +135,19 @@ impl Shape {
 
     /// A polyline; `closed` joins the last point back to the first.
     pub fn stroke_with(
-        mut self,
+        self,
         points: impl Into<Vec<[f32; 2]>>,
         closed: bool,
         width: f32,
         cap: LineCap,
         color: Color,
     ) -> Shape {
-        let points = points.into();
+        self.push_stroke(points.into(), closed, width, cap, color)
+    }
+
+    /// Non-generic body of [`Self::stroke_with`], so each `points` container type only
+    /// instantiates the thin shell above.
+    fn push_stroke(mut self, points: Vec<[f32; 2]>, closed: bool, width: f32, cap: LineCap, color: Color) -> Shape {
         if points.len() >= 2 && width > 0.0 {
             self.ops.push(Op::Stroke { points, closed, width, cap, color });
         }
@@ -154,8 +159,7 @@ impl Shape {
         self.stroke_with(vec![a, b], false, width, cap, color)
     }
 
-    fn push_fill(mut self, points: impl Into<Vec<[f32; 2]>>, color: Color, anti_alias: bool) -> Shape {
-        let points = points.into();
+    fn push_fill(mut self, points: Vec<[f32; 2]>, color: Color, anti_alias: bool) -> Shape {
         if points.len() >= 3 {
             self.ops.push(Op::Fill { points, color, anti_alias });
         }
@@ -184,13 +188,13 @@ impl Shape {
 
     /// The inside of the simple polygon through `points` (either winding; not self-intersecting).
     pub fn fill(self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
-        self.push_fill(points, color, true)
+        self.push_fill(points.into(), color, true)
     }
 
     /// Like [`Self::fill`], with hard pixel-center edge coverage (no antialiasing, like SVG
     /// `shape-rendering="crispEdges"`).
     pub fn fill_crisp(self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
-        self.push_fill(points, color, false)
+        self.push_fill(points.into(), color, false)
     }
 
     /// Paints ready-made triangles: every three points in `points` form one triangle, painted with
@@ -210,9 +214,13 @@ impl Shape {
     /// );
     /// assert!(!square.is_empty());
     /// ```
-    pub fn triangles(mut self, points: impl Into<Vec<[f32; 2]>>, colors: impl Into<Vec<Color>>) -> Shape {
-        let mut points = points.into();
-        let mut colors = colors.into();
+    pub fn triangles(self, points: impl Into<Vec<[f32; 2]>>, colors: impl Into<Vec<Color>>) -> Shape {
+        self.push_triangles(points.into(), colors.into())
+    }
+
+    /// Non-generic body of [`Self::triangles`], so each pair of container types only instantiates
+    /// the thin shell above.
+    fn push_triangles(mut self, mut points: Vec<[f32; 2]>, mut colors: Vec<Color>) -> Shape {
         let count = points.len() / 3;
         if count > 0 && !colors.is_empty() {
             points.truncate(count * 3);
@@ -444,7 +452,9 @@ impl Shape {
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
                     } else if hi > lo {
-                        let mut ring = points.clone();
+                        // Sized for the closing point up front, so pushing it never reallocates.
+                        let mut ring = Vec::with_capacity(points.len() + usize::from(*closed));
+                        ring.extend_from_slice(points);
                         if *closed {
                             ring.push(points[0]);
                         }
@@ -536,7 +546,8 @@ pub(crate) fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
 }
 
 pub(crate) fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// Segments for a curve whose control polygon is `length` long.

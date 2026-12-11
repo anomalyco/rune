@@ -1,6 +1,22 @@
 //! The open playground's keys.
 
+use std::fmt;
+
 use super::*;
+
+struct TriggerList<'a>(&'a [(char, &'static str)]);
+
+impl fmt::Display for TriggerList<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (k, label)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{k:?} ({label})")?;
+        }
+        Ok(())
+    }
+}
 
 impl LiveCore {
     /// What `ev` does in the open playground, with the keyboard in `region`. The stage's keys
@@ -11,7 +27,14 @@ impl LiveCore {
         let other = m.alt || (cfg!(target_os = "macos") && m.ctrl) || (cfg!(not(target_os = "macos")) && m.logo);
         if !self.is_open() || other || region == Region::Stage { return Nav::Pass; }
         let letter = match &ev.key {
-            Key::Text(t) if !m.cmd => t.chars().next().filter(|_| t.chars().count() == 1).map(|c| c.to_ascii_lowercase()),
+            // Exactly one char: two `next` calls, not a count of the whole text.
+            Key::Text(t) if !m.cmd => {
+                let mut chars = t.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Some(c.to_ascii_lowercase()),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         let in_side = region == Region::Side;
@@ -53,7 +76,7 @@ impl LiveCore {
         }
         let rows = self.rows();
         let is_story = |r: &Row| matches!(r, Row::Story(..));
-        let Some(&last) = rows.iter().rev().find(|r| is_story(r)) else { return Nav::Pass };
+        let Some(&last) = rows.iter().rfind(|r| is_story(r)) else { return Nav::Pass };
         let at = rows.iter().position(|r| match (*r, self.header) {
             (Row::Header(g, ..), Some(h)) => g == h,
             (Row::Story(i, _), None) => i == self.selected,
@@ -121,8 +144,7 @@ impl LiveCore {
     pub(super) fn require_trigger(&self, key: char) -> Request {
         assert!(self.open, "the playground isn't open: call Runtime::open_playground first");
         self.trigger_request(key).unwrap_or_else(|| {
-            let keys: Vec<String> = self.triggers().iter().map(|(k, label)| format!("{k:?} ({label})")).collect();
-            panic!("{:?} has no trigger on {key:?}; it has: {}", self.path(self.selected), keys.join(", "));
+            panic!("{:?} has no trigger on {key:?}; it has: {}", self.path(self.selected), TriggerList(self.triggers()));
         })
     }
 }

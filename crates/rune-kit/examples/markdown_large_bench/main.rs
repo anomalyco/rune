@@ -110,7 +110,7 @@ fn run_case(case: &'static str, md: String) -> Row {
         rt.frame(1.0 / 60.0);
         scroll_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
-    scroll_ms.sort_by(|a, b| a.total_cmp(b));
+    scroll_ms.sort_unstable_by(f64::total_cmp);
     let scroll_median_ms = percentile(&scroll_ms, 0.50);
     let scroll_p95_ms = percentile(&scroll_ms, 0.95);
     let scroll_max_ms = scroll_ms.last().copied().unwrap_or(0.0);

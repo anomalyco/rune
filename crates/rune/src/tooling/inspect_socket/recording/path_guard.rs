@@ -38,7 +38,7 @@ pub(crate) fn ffmpeg_local_output_arg(path: &Path) -> String {
             || has_url_scheme_prefix(&raw)
             || (!cfg!(windows) && first.contains(':'));
         if needs_prefix {
-            return format!("./{raw}");
+            return ["./", raw.as_str()].concat();
         }
     }
     raw
@@ -46,40 +46,27 @@ pub(crate) fn ffmpeg_local_output_arg(path: &Path) -> String {
 
 fn is_reserved_device_name(stem: &str) -> bool {
     let base = stem.split('.').next().unwrap_or(stem);
-    matches!(
-        base.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    if base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = base.as_bytes();
+    bytes.len() == 4
+        && matches!(bytes[3], b'1'..=b'9')
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
 }
 
 fn format_allowed_extensions(allowed_exts: &[&str]) -> String {
     match allowed_exts {
         [] => String::new(),
-        [only] => format!(".{only}"),
-        [a, b] => format!(".{a} or .{b}"),
+        [only] => [".", *only].concat(),
+        [a, b] => [".", *a, " or .", *b].concat(),
         many => {
-            let mut out = String::new();
+            // Each entry adds ".ext" and at most ", or ".
+            let mut out = String::with_capacity(many.iter().map(|ext| ext.len() + 6).sum());
             for (idx, ext) in many.iter().enumerate() {
                 if idx > 0 {
                     out.push_str(if idx + 1 == many.len() { ", or " } else { ", " });
@@ -92,6 +79,13 @@ fn format_allowed_extensions(allowed_exts: &[&str]) -> String {
     }
 }
 
+/// `{method} "path" {what}: {raw:?}`, the rejection shared by [`validate_output_path`]'s checks.
+#[cold]
+#[inline(never)]
+fn path_err(method: &str, what: &str, raw: &str) -> String {
+    format!("{method} \"path\" {what}: {raw:?}")
+}
+
 /// Validates an `--inspect-socket` output file path (`record.start`, `snap`, `capture.save`)
 /// against empty strings, NUL/control characters, `..` traversal, UNC/device/verbatim prefixes,
 /// drive-relative paths, URL/protocol prefixes, reserved device names, and disallowed extensions.
@@ -101,15 +95,13 @@ pub(crate) fn validate_output_path(
     allowed_exts: &[&str],
 ) -> Result<(PathBuf, String), String> {
     if raw.is_empty() {
-        return Err(format!("{method} \"path\" must be non-empty"));
+        return Err([method, " \"path\" must be non-empty"].concat());
     }
     if raw.contains('\0') {
-        return Err(format!("{method} \"path\" must not contain NUL bytes"));
+        return Err([method, " \"path\" must not contain NUL bytes"].concat());
     }
     if raw.chars().any(char::is_control) {
-        return Err(format!(
-            "{method} \"path\" must not contain control characters"
-        ));
+        return Err([method, " \"path\" must not contain control characters"].concat());
     }
     if raw.starts_with(r"\\?\")
         || raw.starts_with(r"\\.\")
@@ -117,14 +109,10 @@ pub(crate) fn validate_output_path(
         || raw.starts_with("//./")
         || raw.starts_with(r"\\")
     {
-        return Err(format!(
-            "{method} \"path\" must not use a device or UNC path: {raw:?}"
-        ));
+        return Err(path_err(method, "must not use a device or UNC path", raw));
     }
     if raw.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(format!(
-            "{method} \"path\" must not contain parent-directory (..) traversal: {raw:?}"
-        ));
+        return Err(path_err(method, "must not contain parent-directory (..) traversal", raw));
     }
     let path = Path::new(raw);
     let mut has_prefix = false;
@@ -132,15 +120,11 @@ pub(crate) fn validate_output_path(
     for comp in path.components() {
         match comp {
             Component::ParentDir => {
-                return Err(format!(
-                    "{method} \"path\" must not contain parent-directory (..) traversal: {raw:?}"
-                ));
+                return Err(path_err(method, "must not contain parent-directory (..) traversal", raw));
             }
             Component::Prefix(prefix) => {
                 if !matches!(prefix.kind(), Prefix::Disk(_)) {
-                    return Err(format!(
-                        "{method} \"path\" must not use a device or UNC prefix: {raw:?}"
-                    ));
+                    return Err(path_err(method, "must not use a device or UNC prefix", raw));
                 }
                 has_prefix = true;
             }
@@ -148,40 +132,30 @@ pub(crate) fn validate_output_path(
             #[cfg(windows)]
             Component::Normal(seg) => {
                 if seg.to_string_lossy().contains(':') {
-                    return Err(format!(
-                        "{method} \"path\" must not contain alternate data stream colons: {raw:?}"
-                    ));
+                    return Err(path_err(method, "must not contain alternate data stream colons", raw));
                 }
             }
             _ => {}
         }
     }
     if has_prefix && !has_root {
-        return Err(format!(
-            "{method} \"path\" must not be a drive-relative path: {raw:?}"
-        ));
+        return Err(path_err(method, "must not be a drive-relative path", raw));
     }
     if !has_prefix && has_url_scheme_prefix(raw) {
-        return Err(format!(
-            "{method} \"path\" must be a local file path, not a URL or protocol prefix: {raw:?}"
-        ));
+        return Err(path_err(method, "must be a local file path, not a URL or protocol prefix", raw));
     }
     if raw.ends_with('/') || raw.ends_with('\\') {
-        return Err(format!(
-            "{method} \"path\" must name a file, not a directory: {raw:?}"
-        ));
+        return Err(path_err(method, "must name a file, not a directory", raw));
     }
     let Some(stem) = path
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
     else {
-        return Err(format!(
-            "{method} \"path\" must have a non-empty file name: {raw:?}"
-        ));
+        return Err(path_err(method, "must have a non-empty file name", raw));
     };
     if stem == "." || stem == ".." || is_reserved_device_name(stem) {
-        return Err(format!("{method} \"path\" has invalid file name: {raw:?}"));
+        return Err(path_err(method, "has invalid file name", raw));
     }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return Err(format!(
@@ -189,14 +163,14 @@ pub(crate) fn validate_output_path(
             format_allowed_extensions(allowed_exts)
         ));
     };
-    let lower = ext.to_ascii_lowercase();
-    if !allowed_exts.iter().any(|allowed| *allowed == lower) {
+    let Some(&canonical) = allowed_exts.iter().find(|allowed| ext.eq_ignore_ascii_case(allowed))
+    else {
         return Err(format!(
             "{method} \"path\" extension .{ext} is unsupported; use {}",
             format_allowed_extensions(allowed_exts)
         ));
-    }
-    Ok((path.to_path_buf(), lower))
+    };
+    Ok((path.to_path_buf(), canonical.to_owned()))
 }
 
 /// Validates a live recording output path against traversal, control characters, URL prefixes,

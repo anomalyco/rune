@@ -82,6 +82,9 @@ pub(crate) struct Handlers {
     pub on_any_press: Option<AnyPressFn>,
     pub on_hover: Option<PressFn>,
     pub on_hover_change: Option<WindowFocusFn>,
+    /// `El::on_pressing_change`: passive press-ownership observer (`true` on press begin,
+    /// `false` on release, cancellation, loss of ownership, or unmount).
+    pub on_pressing_change: Option<WindowFocusFn>,
     /// `El::on_focus_change`: this element gained (`true`) or lost (`false`) focus.
     pub on_focus_change: Option<WindowFocusFn>,
     /// `El::on_focus_within_change`: focus entered (`true`) or left (`false`) this element or a descendant.
@@ -133,6 +136,8 @@ pub(crate) struct Handlers {
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_layout: Option<LayoutTxFn>,
+    /// `El::on_layout_any_exact`: report any laid-out rect change without the half-point deadband.
+    pub on_layout_exact: bool,
     pub on_screen_layout: Option<LayoutTxFn>,
     pub on_drawn_layout: Option<LayoutTxFn>,
     /// `El::on_visible`: the element came on screen (`true`) or left it.
@@ -297,6 +302,7 @@ impl Empty for Handlers {
         on_any_press: None,
         on_hover: None,
         on_hover_change: None,
+        on_pressing_change: None,
         on_focus_change: None,
         on_focus_within_change: None,
         hover_delay: [0.0; 2],
@@ -329,6 +335,7 @@ impl Empty for Handlers {
         on_far_from_bottom: None,
         on_visible_rows: None,
         on_layout: None,
+        on_layout_exact: false,
         on_screen_layout: None,
         on_drawn_layout: None,
         on_visible: None,

@@ -8,6 +8,7 @@ mod raw;
 mod retained;
 #[cfg(test)]
 mod tests;
+mod val;
 
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
@@ -17,9 +18,11 @@ use std::sync::{Mutex, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) use ctx::clear_obj_entries_pool;
 pub use ctx::HostCtx;
+pub(crate) use ctx::clear_obj_entries_pool;
 use raw::RawCtx;
+pub(crate) use retained::{cached_runtimes_retained_bytes_dedup, try_lock_unpoisoned};
+pub use val::{SlotKind, TokenBits, Val};
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -211,175 +214,6 @@ impl Key {
     }
 }
 
-/// Classification of a heap-backed [`Val::Slot`] captured at intern time (O(1) tag check).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SlotKind {
-    Str,
-    Object,
-    Array,
-    Function,
-    Bytes,
-    Other,
-}
-
-/// A live JS value valid within the active [`HostCtx`] call frame.
-///
-/// Heap-backed values carry `(frame_gen, slot_index, SlotKind)` so stale values can never alias
-/// another call frame's slots.
-#[derive(Clone, Copy, Debug)]
-pub enum Val {
-    Undefined,
-    Null,
-    Bool(bool),
-    Num(f64),
-    Slot(u32, u32, SlotKind),
-}
-
-impl Val {
-    pub const UNDEFINED: Val = Val::Undefined;
-    pub const NULL: Val = Val::Null;
-
-    #[inline]
-    pub const fn bool(b: bool) -> Self {
-        Val::Bool(b)
-    }
-
-    #[inline]
-    pub const fn num(n: f64) -> Self {
-        Val::Num(n)
-    }
-
-    #[inline]
-    pub const fn is_undefined(self) -> bool {
-        matches!(self, Val::Undefined)
-    }
-
-    #[inline]
-    pub const fn is_null(self) -> bool {
-        matches!(self, Val::Null)
-    }
-
-    #[inline]
-    pub const fn is_nullish(self) -> bool {
-        matches!(self, Val::Undefined | Val::Null)
-    }
-
-    #[inline]
-    pub const fn is_str(self) -> bool {
-        matches!(self, Val::Slot(_, _, SlotKind::Str))
-    }
-
-    #[inline]
-    pub const fn is_obj_ref(self) -> bool {
-        matches!(
-            self,
-            Val::Slot(
-                _,
-                _,
-                SlotKind::Object | SlotKind::Array | SlotKind::Function | SlotKind::Bytes
-            )
-        )
-    }
-
-    #[inline]
-    pub const fn as_bool(self) -> Option<bool> {
-        match self {
-            Val::Bool(b) => Some(b),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub const fn as_f64(self) -> Option<f64> {
-        match self {
-            Val::Num(n) => Some(n),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn as_i64(self) -> Option<i64> {
-        let n = self.as_f64()?;
-        if n.is_finite()
-            && n.fract() == 0.0
-            && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&n)
-        {
-            Some(n as i64)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub fn as_u32(self) -> Option<u32> {
-        let n = self.as_f64()?;
-        if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= u32::MAX as f64 {
-            Some(n as u32)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub fn as_i32(self) -> Option<i32> {
-        let n = self.as_f64()?;
-        if n.is_finite() && n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-            Some(n as i32)
-        } else {
-            None
-        }
-    }
-}
-
-impl From<bool> for Val {
-    #[inline]
-    fn from(b: bool) -> Self {
-        Val::Bool(b)
-    }
-}
-
-impl From<f64> for Val {
-    #[inline]
-    fn from(n: f64) -> Self {
-        Val::Num(n)
-    }
-}
-
-impl From<i32> for Val {
-    #[inline]
-    fn from(n: i32) -> Self {
-        Val::Num(n as f64)
-    }
-}
-
-impl From<u32> for Val {
-    #[inline]
-    fn from(n: u32) -> Self {
-        Val::Num(n as f64)
-    }
-}
-
-impl From<i64> for Val {
-    #[inline]
-    fn from(n: i64) -> Self {
-        Val::Num(n as f64)
-    }
-}
-
-impl From<u64> for Val {
-    #[inline]
-    fn from(n: u64) -> Self {
-        Val::Num(n as f64)
-    }
-}
-
-impl From<usize> for Val {
-    #[inline]
-    fn from(n: usize) -> Self {
-        Val::Num(n as f64)
-    }
-}
-
 /// A GC-rooted handle to any JS value pinned in a [`Session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValHandle {
@@ -544,9 +378,12 @@ impl From<psychoscript::Limits> for LimitsKey {
     }
 }
 
+static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<LimitsKey, psychoscript::Runtime>>> =
+    OnceLock::new();
+static EMPTY_PROGRAM_COMPILED: OnceLock<Option<psychoscript::Compiled>> = OnceLock::new();
+
 fn cached_runtime(limits: psychoscript::Limits) -> psychoscript::Runtime {
-    static CACHE: OnceLock<Mutex<FxHashMap<LimitsKey, psychoscript::Runtime>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    let cache = RUNTIME_CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
     let key = LimitsKey::from(limits);
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rt) = map.get(&key) {
@@ -562,8 +399,7 @@ fn cached_runtime(limits: psychoscript::Limits) -> psychoscript::Runtime {
 
 fn empty_program_code() -> psychoscript::Code<'static> {
     const BOOT: &str = "return undefined;";
-    static COMPILED: OnceLock<Option<psychoscript::Compiled>> = OnceLock::new();
-    match COMPILED
+    match EMPTY_PROGRAM_COMPILED
         .get_or_init(|| psychoscript::Runtime::make().compile(BOOT).ok())
         .as_ref()
     {

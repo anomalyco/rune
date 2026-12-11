@@ -525,6 +525,7 @@ impl RuntimeCore {
             };
             (id, held)
         };
+        if !horizontal { self.cancel_glide_reveal_for(id); }
 
         let before_offset = self
             .scroll

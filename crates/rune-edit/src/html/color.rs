@@ -3,33 +3,36 @@
 /// Normalize a `#rgb` or `#rrggbb` hex colour (trimmed, ASCII case-insensitive) to lowercase
 /// `#rrggbb`. Returns `None` for any other input.
 pub(crate) fn normalize_hex(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    let hex = s.strip_prefix('#')?;
+    normalize_hex_digits(raw.trim().strip_prefix('#')?)
+}
+
+fn normalize_hex_digits(hex: &str) -> Option<String> {
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    match hex.len() {
-        3 => {
-            let b = hex.as_bytes();
-            let mut out = String::with_capacity(7);
-            out.push('#');
-            for &ch in b {
-                let lo = ch.to_ascii_lowercase() as char;
-                out.push(lo);
-                out.push(lo);
-            }
-            Some(out)
-        }
-        6 => {
-            let mut out = String::with_capacity(7);
-            out.push('#');
-            for &ch in hex.as_bytes() {
-                out.push(ch.to_ascii_lowercase() as char);
-            }
-            Some(out)
-        }
-        _ => None,
+    let repeat = match hex.len() {
+        3 => 2,
+        6 => 1,
+        _ => return None,
+    };
+    let mut out = String::with_capacity(7);
+    out.push('#');
+    for &ch in hex.as_bytes() {
+        out.extend(std::iter::repeat_n(ch.to_ascii_lowercase() as char, repeat));
     }
+    Some(out)
+}
+
+#[inline]
+fn format_hex_rgb(r: u8, g: u8, b: u8) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(7);
+    out.push('#');
+    for byte in [r, g, b] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Parse a CSS `color` value into normalized lowercase `#rrggbb`.
@@ -48,54 +51,29 @@ pub(crate) fn parse_css_color(raw: &str) -> Option<String> {
         if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        return match hex.len() {
-            3 | 6 => normalize_hex(s),
-            4 => {
-                let b = hex.as_bytes();
-                if b[3] == b'0' {
-                    return None;
-                }
-                let mut out = String::with_capacity(7);
-                out.push('#');
-                for &ch in &b[..3] {
-                    let lo = ch.to_ascii_lowercase() as char;
-                    out.push(lo);
-                    out.push(lo);
-                }
-                Some(out)
-            }
-            8 => {
-                let b = hex.as_bytes();
-                if b[6] == b'0' && b[7] == b'0' {
-                    return None;
-                }
-                let mut out = String::with_capacity(7);
-                out.push('#');
-                for &ch in &b[..6] {
-                    out.push(ch.to_ascii_lowercase() as char);
-                }
-                Some(out)
-            }
-            _ => None,
+        // `#rgba` / `#rrggbbaa` drop their alpha digits; a fully transparent alpha is rejected.
+        let rgb = match (hex.len(), hex.as_bytes()) {
+            (4, [.., b'0']) | (8, [.., b'0', b'0']) => return None,
+            (4 | 8, _) => &hex[..hex.len() / 4 * 3],
+            _ => hex,
         };
+        return normalize_hex_digits(rgb);
     }
 
     if let Some(open) = s.find('(') {
-        if !s.ends_with(')') {
-            return None;
-        }
         let func = s[..open].trim();
-        let inner = s[open + 1..s.len() - 1].trim();
-        if inner.is_empty() || inner.contains('(') || inner.contains(')') {
+        let inner = s[open + 1..].strip_suffix(')')?.trim();
+        if inner.is_empty() || inner.contains(['(', ')']) {
             return None;
         }
-        if func.eq_ignore_ascii_case("rgb") || func.eq_ignore_ascii_case("rgba") {
-            return parse_rgb_fn(inner);
-        }
-        if func.eq_ignore_ascii_case("hsl") || func.eq_ignore_ascii_case("hsla") {
-            return parse_hsl_fn(inner);
-        }
-        return None;
+        let is = |name: &str| func.eq_ignore_ascii_case(name);
+        return if is("rgb") || is("rgba") {
+            parse_rgb_fn(inner)
+        } else if is("hsl") || is("hsla") {
+            parse_hsl_fn(inner)
+        } else {
+            None
+        };
     }
 
     lookup_named_color(s).map(str::to_owned)
@@ -105,13 +83,7 @@ pub(crate) fn parse_css_color(raw: &str) -> Option<String> {
 /// Accepts CSS colours plus bare 3- or 6-digit hex strings without a leading `#`.
 pub(crate) fn parse_font_color(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if let Some(c) = parse_css_color(s) {
-        return Some(c);
-    }
-    if matches!(s.len(), 3 | 6) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return normalize_hex(&format!("#{s}"));
-    }
-    None
+    parse_css_color(s).or_else(|| normalize_hex_digits(s))
 }
 
 fn strip_important(s: &str) -> &str {
@@ -123,137 +95,111 @@ fn strip_important(s: &str) -> &str {
     }
 }
 
-/// Split a CSS functional colour argument list into `([c0, c1, c2], optional_alpha)`,
-/// supporting both legacy comma-separated (`a, b, c[, alpha]`) and CSS Color 4 space-separated
-/// (`a b c [/ alpha]`) forms without mixing them.
-fn split_color_args(inner: &str) -> Option<([&str; 3], Option<&str>)> {
-    if inner.contains(',') {
+/// Split a CSS functional colour argument list into its three channel tokens, supporting both
+/// legacy comma-separated (`a, b, c[, alpha]`) and CSS Color 4 space-separated
+/// (`a b c [/ alpha]`) forms without mixing them. Returns `None` for a fully transparent alpha.
+fn split_color_args(inner: &str) -> Option<[&str; 3]> {
+    let (args, alpha) = if inner.contains(',') {
         if inner.contains('/') {
             return None;
         }
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.iter().any(|p| p.is_empty()) {
-            return None;
-        }
-        match parts.as_slice() {
-            [a, b, c] => Some(([a, b, c], None)),
-            [a, b, c, alpha] => Some(([a, b, c], Some(alpha))),
-            _ => None,
-        }
+        let mut parts = inner.split(',').map(str::trim);
+        let mut next = || parts.next().filter(|p| !p.is_empty());
+        let args = [next()?, next()?, next()?];
+        let alpha = match parts.next() {
+            None => None,
+            Some(p) if !p.is_empty() && parts.next().is_none() => Some(p),
+            _ => return None,
+        };
+        (args, alpha)
     } else {
-        let (rgb_part, alpha_part) = match inner.split_once('/') {
-            Some((left, right)) => {
-                if right.contains('/') {
-                    return None;
-                }
-                let a = right.trim();
-                if a.is_empty() {
-                    return None;
-                }
-                (left.trim(), Some(a))
-            }
+        let (rgb_part, alpha) = match inner.split_once('/') {
+            Some((_, right)) if right.contains('/') || right.trim().is_empty() => return None,
+            Some((left, right)) => (left.trim(), Some(right.trim())),
             None => (inner, None),
         };
-        let parts: Vec<&str> = rgb_part.split_whitespace().collect();
-        match parts.as_slice() {
-            [a, b, c] => Some(([a, b, c], alpha_part)),
-            _ => None,
+        let mut parts = rgb_part.split_whitespace();
+        let args = [parts.next()?, parts.next()?, parts.next()?];
+        if parts.next().is_some() {
+            return None;
         }
+        (args, alpha)
+    };
+    if let Some(a) = alpha
+        && parse_alpha(a)? <= 0.0
+    {
+        return None;
     }
+    Some(args)
+}
+
+/// Parses a finite CSS number, returning it with whether it carried a `%` suffix.
+fn parse_number(tok: &str) -> Option<(f32, bool)> {
+    let (num, pct) = tok.strip_suffix('%').map_or((tok, false), |n| (n, true));
+    let n: f32 = num.parse().ok()?;
+    n.is_finite().then_some((n, pct))
 }
 
 fn parse_alpha(tok: &str) -> Option<f32> {
-    let v = if let Some(pct) = tok.strip_suffix('%') {
-        let n: f32 = pct.parse().ok()?;
-        if !n.is_finite() {
-            return None;
-        }
-        (n / 100.0).clamp(0.0, 1.0)
-    } else {
-        let n: f32 = tok.parse().ok()?;
-        if !n.is_finite() {
-            return None;
-        }
-        n.clamp(0.0, 1.0)
-    };
-    Some(v)
+    let (n, pct) = parse_number(tok)?;
+    let v = if pct { n / 100.0 } else { n };
+    Some(v.clamp(0.0, 1.0))
 }
 
 fn parse_rgb_channel(tok: &str) -> Option<u8> {
-    let v = if let Some(pct) = tok.strip_suffix('%') {
-        let n: f32 = pct.parse().ok()?;
-        if !n.is_finite() {
-            return None;
-        }
-        (n * 2.55).clamp(0.0, 255.0).round() as u8
-    } else {
-        let n: f32 = tok.parse().ok()?;
-        if !n.is_finite() {
-            return None;
-        }
-        n.clamp(0.0, 255.0).round() as u8
-    };
-    Some(v)
+    let (n, pct) = parse_number(tok)?;
+    let v = if pct { n * 2.55 } else { n };
+    Some(v.clamp(0.0, 255.0).round() as u8)
 }
 
 fn parse_rgb_fn(inner: &str) -> Option<String> {
-    let ([rs, gs, bs], alpha) = split_color_args(inner)?;
-    if let Some(a) = alpha
-        && parse_alpha(a)? <= 0.0
-    {
-        return None;
+    // Parse in order so a bad channel skips the remaining float parses, as `parse_hsl_fn` does.
+    let [r, g, b] = split_color_args(inner)?;
+    Some(format_hex_rgb(parse_rgb_channel(r)?, parse_rgb_channel(g)?, parse_rgb_channel(b)?))
+}
+
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    if s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix) {
+        Some(&s[..start])
+    } else {
+        None
     }
-    let r = parse_rgb_channel(rs)?;
-    let g = parse_rgb_channel(gs)?;
-    let b = parse_rgb_channel(bs)?;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
 }
 
 fn parse_hue_deg(tok: &str) -> Option<f32> {
-    let lower = tok.to_ascii_lowercase();
-    let deg = if let Some(v) = lower.strip_suffix("deg") {
-        v.parse::<f32>().ok()?
-    } else if let Some(v) = lower.strip_suffix("grad") {
-        v.parse::<f32>().ok()? * 0.9
-    } else if let Some(v) = lower.strip_suffix("rad") {
-        v.parse::<f32>().ok()?.to_degrees()
-    } else if let Some(v) = lower.strip_suffix("turn") {
-        v.parse::<f32>().ok()? * 360.0
-    } else {
-        lower.parse::<f32>().ok()?
-    };
-    if !deg.is_finite() {
-        return None;
-    }
-    Some(deg.rem_euclid(360.0))
+    type ToDeg = fn(f32) -> f32;
+    const UNITS: [(&str, ToDeg); 4] = [
+        ("deg", |v| v),
+        ("grad", |v| v * 0.9),
+        ("rad", f32::to_degrees),
+        ("turn", |v| v * 360.0),
+    ];
+    let (num, to_deg) = UNITS
+        .iter()
+        .find_map(|&(unit, f)| Some((strip_suffix_ascii_ci(tok, unit)?, f)))
+        .unwrap_or((tok, UNITS[0].1));
+    let deg = to_deg(num.parse::<f32>().ok()?);
+    deg.is_finite().then(|| deg.rem_euclid(360.0))
 }
 
 fn parse_percent_unit(tok: &str) -> Option<f32> {
-    let n: f32 = tok.strip_suffix('%')?.parse().ok()?;
-    if !n.is_finite() {
-        return None;
-    }
-    Some((n / 100.0).clamp(0.0, 1.0))
+    tok.ends_with('%').then(|| parse_alpha(tok)).flatten()
 }
 
 fn parse_hsl_fn(inner: &str) -> Option<String> {
-    let ([hs, ss, ls], alpha) = split_color_args(inner)?;
-    if let Some(a) = alpha
-        && parse_alpha(a)? <= 0.0
-    {
-        return None;
-    }
+    let [hs, ss, ls] = split_color_args(inner)?;
     let h = parse_hue_deg(hs)?;
     let s = parse_percent_unit(ss)?;
     let l = parse_percent_unit(ls)?;
-    // CSS Color Module Level 4 hslToRgb.
+    // CSS Color Module Level 4 hslToRgb. `h / 30` and `a` do not depend on `n`: compute them once.
+    let (h30, a) = (h / 30.0, s * l.min(1.0 - l));
     let f = |n: f32| -> u8 {
-        let k = (n + h / 30.0) % 12.0;
-        let a = s * l.min(1.0 - l);
+        let k = (n + h30) % 12.0;
         let c = l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
         (c * 255.0).clamp(0.0, 255.0).round() as u8
     };
-    Some(format!("#{:02x}{:02x}{:02x}", f(0.0), f(8.0), f(4.0)))
+    Some(format_hex_rgb(f(0.0), f(8.0), f(4.0)))
 }
 
 fn lookup_named_color(name: &str) -> Option<&'static str> {

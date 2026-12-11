@@ -145,7 +145,7 @@ fn main() {
     };
 
     // 1. Kit's tokens (enter and exit) and SwiftUI's presets.
-    let mut panels = Vec::new();
+    let mut panels = Vec::with_capacity(motion::ALL.len() * 2);
     for (name, pair) in motion::ALL {
         panels.push(spring_panel(name, pair.enter, 1.2));
         panels.push(spring_panel(&format!("{name} exit"), pair.exit, 1.2));
@@ -328,7 +328,7 @@ fn main() {
         s.set_frame(p, Rect::new(200.0, 100.0, 400.0, 400.0), motion::GLIDE);
         let la = LayoutAnim::new(motion::DRIFT);
         s.set_frame(c, Rect::new(100.0, 200.0, 50.0, 50.0), if screen { la.screen() } else { la });
-        let mut pts = Vec::new();
+        let mut pts = Vec::with_capacity(361);
         for i in 0..=360 {
             let out = s.frame_at(i as f64 / 120.0);
             if let Some(q) = out.changed.iter().find(|q| q.node == c) {

@@ -13,6 +13,12 @@ use std::sync::{Arc, Mutex};
 use super::descriptor::{DescriptorCommit, DescriptorCtx, SlotMeta};
 use crate::{Globals, Instance};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod maintenance;
+mod storage;
+
+use storage::{AllocatedSlab, expand_dirty};
+
 /// Byte size of one isolated layer's `vec4<f32>` projection uniform (`[x, y, w, h]`).
 pub const PROJ_BYTES: u64 = 16;
 
@@ -100,150 +106,6 @@ impl Drop for SlabSlot {
         let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         st.free.push(Reverse(self.index));
     }
-}
-
-#[inline]
-fn valid_range(meta: &[SlotMeta]) -> Option<(u32, u32)> {
-    let lo = meta.iter().position(SlotMeta::has_bytes)?;
-    let hi = meta.iter().rposition(SlotMeta::has_bytes)?;
-    Some((lo as u32, hi as u32))
-}
-
-#[inline]
-fn expand_dirty(dirty: &mut Option<(u32, u32)>, slot: u32) {
-    *dirty = Some(match *dirty {
-        Some((lo, hi)) => (lo.min(slot), hi.max(slot)),
-        None => (slot, slot),
-    });
-}
-
-struct AllocatedSlab {
-    projection: wgpu::Buffer,
-    quad: wgpu::Buffer,
-    proj_stride: u64,
-    capacity: u32,
-    proj_values: Vec<[f32; 4]>,
-    proj_meta: Vec<SlotMeta>,
-    proj_dirty: Option<(u32, u32)>,
-    proj_upload: Vec<u8>,
-    quad_values: Vec<Instance>,
-    quad_meta: Vec<SlotMeta>,
-    quad_dirty: Option<(u32, u32)>,
-}
-
-impl AllocatedSlab {
-    #[cold]
-    #[inline(never)]
-    fn create(device: &wgpu::Device, proj_stride: u64, capacity: u32) -> Self {
-        let (projection, quad) = create_slab_buffers(device, proj_stride, capacity);
-        let cap = capacity as usize;
-        Self {
-            projection,
-            quad,
-            proj_stride,
-            capacity,
-            proj_values: vec![[0.0; 4]; cap],
-            proj_meta: (0..cap).map(|_| SlotMeta::new()).collect(),
-            proj_dirty: None,
-            proj_upload: Vec::new(),
-            quad_values: vec![bytemuck::Zeroable::zeroed(); cap],
-            quad_meta: (0..cap).map(|_| SlotMeta::new()).collect(),
-            quad_dirty: None,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self, device: &wgpu::Device, new_cap: u32) {
-        let (projection, quad) = create_slab_buffers(device, self.proj_stride, new_cap);
-        self.projection = projection;
-        self.quad = quad;
-        self.capacity = new_cap;
-        let cap = new_cap as usize;
-        self.proj_values.resize(cap, [0.0; 4]);
-        for m in &mut self.proj_meta {
-            m.on_new_buffer();
-        }
-        self.proj_meta.resize_with(cap, SlotMeta::new);
-        self.quad_values.resize(cap, bytemuck::Zeroable::zeroed());
-        for m in &mut self.quad_meta {
-            m.on_new_buffer();
-        }
-        self.quad_meta.resize_with(cap, SlotMeta::new);
-        self.mark_all_valid_dirty();
-    }
-
-    fn mark_all_valid_dirty(&mut self) {
-        if let Some((lo, hi)) = valid_range(&self.proj_meta) {
-            expand_dirty(&mut self.proj_dirty, lo);
-            expand_dirty(&mut self.proj_dirty, hi);
-        }
-        if let Some((lo, hi)) = valid_range(&self.quad_meta) {
-            expand_dirty(&mut self.quad_dirty, lo);
-            expand_dirty(&mut self.quad_dirty, hi);
-        }
-    }
-
-    #[inline]
-    fn reset_slot(&mut self, slot: u32) {
-        let idx = slot as usize;
-        if idx < self.proj_meta.len() {
-            self.proj_meta[idx].reset();
-            self.quad_meta[idx].reset();
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn write_projection_device_lost_cold(
-        &mut self,
-        idx: usize,
-        slot: u32,
-        rect: [f32; 4],
-        commit: &mut DescriptorCommit,
-    ) {
-        self.proj_values[idx] = rect;
-        self.proj_meta[idx].mark_unconfirmed_bytes();
-        expand_dirty(&mut self.proj_dirty, slot);
-        commit.note(true);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn write_quad_device_lost_cold(
-        &mut self,
-        idx: usize,
-        slot: u32,
-        quad: &Instance,
-        commit: &mut DescriptorCommit,
-    ) {
-        self.quad_values[idx] = *quad;
-        self.quad_meta[idx].mark_unconfirmed_bytes();
-        expand_dirty(&mut self.quad_dirty, slot);
-        commit.note(true);
-    }
-}
-
-fn create_slab_buffers(
-    device: &wgpu::Device,
-    proj_stride: u64,
-    capacity: u32,
-) -> (wgpu::Buffer, wgpu::Buffer) {
-    let proj_size = u64::from(capacity).saturating_mul(proj_stride);
-    let quad_size = u64::from(capacity).saturating_mul(QUAD_STRIDE);
-    let projection = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("layer projection slab"),
-        size: proj_size,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let quad = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("layer quad slab"),
-        size: quad_size,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    (projection, quad)
 }
 
 /// Explicit backing-storage state for [`LayerSlabs`], making half-allocated states unrepresentable.
@@ -442,6 +304,16 @@ impl LayerSlabs {
         matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(|m| m.is_confirmed_for(ctx)))
     }
 
+    #[inline]
+    pub fn quad_is_confirmed(&self, slot: u32, ctx: DescriptorCtx) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.quad_meta.get(slot as usize).is_some_and(|m| m.is_confirmed_for(ctx)))
+    }
+
+    #[inline]
+    pub fn projection_is_submitted(&self, slot: u32, ctx: DescriptorCtx) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(|m| m.is_submitted_for(ctx)))
+    }
+
     /// Resets cached identity for a recycled physical target/slot while retaining `SlotSync`.
     #[inline]
     pub fn reset_slot(&mut self, slot: u32) {
@@ -583,14 +455,6 @@ impl LayerSlabs {
         match &self.storage {
             SlabStorage::Empty => (0, 0),
             SlabStorage::Allocated(alloc) => (alloc.projection.size(), alloc.quad.size()),
-        }
-    }
-
-    /// Releases temporary CPU upload scratch while live targets remain resident.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn shrink_scratch(&mut self) {
-        if let SlabStorage::Allocated(alloc) = &mut self.storage {
-            alloc.proj_upload = Vec::new();
         }
     }
 

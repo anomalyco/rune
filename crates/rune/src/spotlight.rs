@@ -444,16 +444,29 @@ pub(crate) fn effective_domain<'a>(
 }
 
 pub(crate) fn normalize_text(raw: &str) -> String {
-    if raw.contains('\0') {
-        raw.replace('\0', "").trim().to_owned()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.as_bytes().contains(&0) {
+        trimmed.replace('\0', "").trim().to_owned()
     } else {
-        raw.trim().to_owned()
+        trimmed.to_owned()
     }
 }
 
 fn normalize_optional(raw: &str) -> Option<String> {
-    let cleaned = normalize_text(raw);
-    (!cleaned.is_empty()).then_some(cleaned)
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.as_bytes().contains(&0) {
+        let cleaned = trimmed.replace('\0', "");
+        let cleaned = cleaned.trim();
+        (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 fn is_valid_png_header(bytes: &[u8]) -> bool {
@@ -486,23 +499,35 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut out = Vec::new();
+    let ids = ids.into_iter();
+    let mut out = Vec::with_capacity(ids.size_hint().0);
     for raw in ids {
-        let id = normalize_text(raw.as_ref());
-        if id.is_empty() {
-            return Err(SpotlightError::Invalid("spotlight item id must not be empty".into()));
-        }
-        out.push(id);
+        out.push(validate_id(raw.as_ref())?);
     }
     Ok(out)
+}
+
+/// Non-generic per-item body of `validate_ids`.
+fn validate_id(raw: &str) -> Result<String, SpotlightError> {
+    let id = normalize_text(raw);
+    if id.is_empty() {
+        return Err(invalid("spotlight item id must not be empty"));
+    }
+    Ok(id)
 }
 
 fn validate_domain(domain: &str) -> Result<String, SpotlightError> {
     let domain = normalize_text(domain);
     if domain.is_empty() {
-        return Err(SpotlightError::Invalid("spotlight domain must not be empty".into()));
+        return Err(invalid("spotlight domain must not be empty"));
     }
     Ok(domain)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid(message: &'static str) -> SpotlightError {
+    SpotlightError::Invalid(message.to_owned())
 }
 
 #[cfg(test)]

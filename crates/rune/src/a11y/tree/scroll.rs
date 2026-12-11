@@ -156,7 +156,8 @@ pub(super) fn scrolled(
         let built = text::build_lines_box(view, i, &w);
         let Some(tree) = host.a11y_mut() else { break };
         let old_kids: Vec<AkId> = tree.sent.get(&box_id.0).map(|o| o.children().to_vec()).unwrap_or_default();
-        let new_kids: Vec<AkId> = built.first().map(|(_, b)| b.children().to_vec()).unwrap_or_default();
+        // Borrows the new children in place (no `to_vec`); `built` is moved only after this loop.
+        let new_kids: &[AkId] = built.first().map_or(&[][..], |(_, b)| b.children());
         for old_kid in old_kids {
             if !new_kids.contains(&old_kid) {
                 tree.sent.remove(&old_kid.0);
@@ -246,7 +247,9 @@ fn sync_sticky_text(
     let mut built_ids: Vec<u64> = built.iter().skip(1).map(|(sid, _)| sid.0).collect();
     built_ids.sort_unstable();
 
-    let mut new_kids = built[0].1.children().to_vec();
+    let first_kids = built[0].1.children();
+    let mut new_kids = Vec::with_capacity(first_kids.len() + elem_kids.len());
+    new_kids.extend_from_slice(first_kids);
     new_kids.extend(elem_kids);
     let new_sel = built[0].1.text_selection().copied();
     let (parent_changed, bounds_changed, kids_changed, sel_changed) = {

@@ -221,10 +221,10 @@ impl ShapeBuilder {
     }
 
     /// Carries `last_painted_rev` from `old` when a view rebuild swaps in a fresh builder bound
-    /// to the same revision handle (`Rc<Cell<u64>>`, `LiveRev`, or `LiveShape`), so a quiet no-op
-    /// rebuild does not drop the held revision.
+    /// to the same revision handle (`Rc<Cell<u64>>`, `LiveRev`, or `LiveShape`), returning whether
+    /// both builders share that revision source.
     #[inline]
-    pub(crate) fn carry_last_painted_from(&self, old: &Self) {
+    pub(crate) fn carry_last_painted_from(&self, old: &Self) -> bool {
         let same = match (&self.source, &old.source) {
             (ShapeSource::PassiveRev { rev: a, .. }, ShapeSource::PassiveRev { rev: b, .. }) => Rc::ptr_eq(a, b),
             (ShapeSource::LiveRev { rev: a, .. }, ShapeSource::LiveRev { rev: b, .. }) => {
@@ -236,6 +236,12 @@ impl ShapeBuilder {
         if self.last_painted_rev.get().is_none() && same {
             self.last_painted_rev.set(old.last_painted_rev.get());
         }
+        same
+    }
+
+    #[inline]
+    pub(crate) fn sync_carried_painted_rev(&self, local_rev: Option<u64>) {
+        self.last_painted_rev.set(local_rev);
     }
 
     /// Resolves the cached shape for `(size, scale, rev)`. Intentionally does **not** update
@@ -318,5 +324,53 @@ impl ShapeBuilder {
             *self.cached.borrow_mut() = Some(((geom_key, actual_rev), rc));
         }
         out
+    }
+
+    /// Resolves `(size, scale, mode)` into a staged candidate without mutating `cached`,
+    /// `resolved_rev`, or `last_painted_rev` so a declined speculative splice leaves `Hold` cache
+    /// entries completely untouched.
+    pub(crate) fn resolve_staged(
+        &self,
+        size: [f32; 2],
+        scale: f32,
+        mode: PassiveShapeMode,
+    ) -> (u64, Option<Rc<Shape>>) {
+        let is_live_shape = matches!(self.source, ShapeSource::LiveShape(_));
+        let geom_key = if is_live_shape { [0; 3] } else { [size[0].to_bits(), size[1].to_bits(), scale.to_bits()] };
+        let rev = self.effective_rev(mode);
+        let key = (geom_key, rev);
+        if let Some((k, sh)) = self.cached.borrow().as_ref()
+            && *k == key
+        {
+            return (rev, (!sh.is_empty()).then(|| Rc::clone(sh)));
+        }
+        let (actual_rev, built) = match &self.source {
+            ShapeSource::Static(build)
+            | ShapeSource::PassiveRev { build, .. }
+            | ShapeSource::LiveRev { build, .. } => (rev, build(size, scale, Shape::new())),
+            ShapeSource::LiveShape(live) => {
+                let mut s = Shape::new();
+                let r = live.read_into(&mut s);
+                (r, s)
+            }
+        };
+        let out = (!built.is_empty()).then(|| Rc::new(built));
+        (actual_rev, out)
+    }
+
+    /// Publishes an accepted staged candidate from [`Self::resolve_staged`] into `cached` and
+    /// advances `last_painted_rev` to `rev`.
+    pub(crate) fn commit_staged(
+        &self,
+        size: [f32; 2],
+        scale: f32,
+        rev: u64,
+        shape: Option<Rc<Shape>>,
+    ) {
+        let is_live_shape = matches!(self.source, ShapeSource::LiveShape(_));
+        let geom_key = if is_live_shape { [0; 3] } else { [size[0].to_bits(), size[1].to_bits(), scale.to_bits()] };
+        let rc = shape.unwrap_or_else(|| Rc::new(Shape::new()));
+        *self.cached.borrow_mut() = Some(((geom_key, rev), rc));
+        self.mark_live_painted_at(rev);
     }
 }

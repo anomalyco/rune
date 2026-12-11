@@ -3,6 +3,8 @@
 //! The schedule plays the actions against its own [`Model`] as it picks them, so every action is
 //! one a person could take at that moment (a chip that's showing, a scene that isn't already on).
 
+use std::fmt::Write as _;
+
 use crate::config::Config;
 use crate::model::{Action, CHIPS, DOCK, FADERS, Model, SCENES};
 use crate::rng::Rng;
@@ -79,15 +81,19 @@ pub fn schedule(config: &Config) -> Vec<Event> {
 /// The schedule as a Rune headless script: one tap per action at its key, and an `end` mark a
 /// second after the last so the springs settle on camera.
 pub fn script_json(config: &Config) -> String {
-    let mut out = String::from("{\"events\": [\n");
-    for e in schedule(config) {
-        out.push_str(&format!(
-            "  {{\"t\": {:.4}, \"type\": \"tap\", \"key\": \"{}\", \"hold\": {TAP_LEAD}}},\n",
+    let events = schedule(config);
+    let mut out = String::with_capacity(64 + events.len() * 80);
+    out.push_str("{\"events\": [\n");
+    for e in events {
+        writeln!(
+            out,
+            "  {{\"t\": {:.4}, \"type\": \"tap\", \"key\": \"{}\", \"hold\": {TAP_LEAD}}},",
             e.t - TAP_LEAD,
             e.action.key()
-        ));
+        )
+        .ok();
     }
-    out.push_str(&format!("  {{\"t\": {:.4}, \"type\": \"mark\", \"name\": \"end\"}}\n]}}\n", config.duration + 1.0));
+    writeln!(out, "  {{\"t\": {:.4}, \"type\": \"mark\", \"name\": \"end\"}}\n]}}", config.duration + 1.0).ok();
     out
 }
 

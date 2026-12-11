@@ -8,6 +8,7 @@
 
 #![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Mutex;
@@ -52,10 +53,14 @@ use windows::Win32::System::LibraryLoader::{
 #[cfg(target_os = "windows")]
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR};
 
+fn is_valid_system_dll_name(name: &str) -> bool {
+    !name.is_empty() && !name.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'/' | b':' | 0))
+}
+
 /// Validates a bare Windows System32 DLL filename (non-empty, no path separators, drive prefixes,
 /// or embedded NULs) and returns its ASCII-lowercased cache key.
 pub(crate) fn system_dll_cache_key(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains(['\\', '/', ':', '\0']) {
+    if !is_valid_system_dll_name(name) {
         return None;
     }
     Some(name.to_ascii_lowercase())
@@ -82,14 +87,27 @@ impl SystemDllCache {
         load: impl FnOnce(&str) -> Option<usize>,
         free: impl FnOnce(usize),
     ) -> Option<usize> {
-        let key = system_dll_cache_key(name)?;
-        if let Some(&handle) = self.modules.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if !is_valid_system_dll_name(name) {
+            return None;
+        }
+        let key: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        let cached = self
+            .modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key.as_ref())
+            .copied();
+        if let Some(handle) = cached {
             return Some(handle);
         }
         let loaded = load(name).filter(|&h| h != 0)?;
         let (winner, duplicate) = {
             let mut map = self.modules.lock().unwrap_or_else(|e| e.into_inner());
-            match map.entry(key) {
+            match map.entry(key.into_owned()) {
                 Entry::Vacant(slot) => {
                     slot.insert(loaded);
                     (loaded, None)
@@ -249,17 +267,17 @@ pub fn create_d3d11_device_for_luid(
         let mut raw_factory = ptr::null_mut();
         create_factory(&IDXGIFactory4::IID, &mut raw_factory)
             .ok()
-            .map_err(|e| format!("DXGI: {}", e.message()))?;
+            .map_err(|e| win_err("DXGI", &e))?;
         if raw_factory.is_null() {
             return Err("DXGI: CreateDXGIFactory1 returned null".into());
         }
         let factory = IDXGIFactory4::from_raw(raw_factory);
         let factory2 = factory
             .cast::<IDXGIFactory2>()
-            .map_err(|e| format!("IDXGIFactory2: {}", e.message()))?;
+            .map_err(|e| win_err("IDXGIFactory2", &e))?;
         let adapter: IDXGIAdapter = factory
             .EnumAdapterByLuid(luid)
-            .map_err(|e| format!("Rune's GPU: {}", e.message()))?;
+            .map_err(|e| win_err("Rune's GPU", &e))?;
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let (mut raw_device, mut raw_context) = (ptr::null_mut(), ptr::null_mut());
         let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT.0;
@@ -279,7 +297,7 @@ pub fn create_d3d11_device_for_luid(
             &mut raw_context,
         )
         .ok()
-        .map_err(|e| format!("no D3D11 device: {}", e.message()))?;
+        .map_err(|e| win_err("no D3D11 device", &e))?;
         if raw_device.is_null() || raw_context.is_null() {
             if !raw_device.is_null() {
                 drop(ID3D11Device::from_raw(raw_device));
@@ -320,14 +338,14 @@ pub fn create_shared_fence(
     unsafe {
         let fence12: ID3D12Fence = d3d12
             .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
-            .map_err(|e| format!("fence: {}", e.message()))?;
+            .map_err(|e| win_err("fence", &e))?;
         let handle = d3d12
             .CreateSharedHandle(&fence12, None, GENERIC_ALL.0, None)
-            .map_err(|e| format!("share fence: {}", e.message()))?;
+            .map_err(|e| win_err("share fence", &e))?;
         let mut fence11: Option<ID3D11Fence> = None;
         let opened = d3d11.OpenSharedFence(handle, &mut fence11);
         CloseHandle(handle).ok();
-        opened.map_err(|e| format!("open fence: {}", e.message()))?;
+        opened.map_err(|e| win_err("open fence", &e))?;
         Ok(SharedFence { d3d12: fence12, d3d11: fence11.ok_or("open fence")? })
     }
 }
@@ -378,16 +396,23 @@ pub fn create_shared_render_target(
                 None,
                 &mut raw12,
             )
-            .map_err(|e| format!("shared render target: {}", e.message()))?;
+            .map_err(|e| win_err("shared render target", &e))?;
         let resource12 = raw12.ok_or("shared render target")?;
         let handle = d3d12
             .CreateSharedHandle(&resource12, None, GENERIC_ALL.0, None)
-            .map_err(|e| format!("share render target: {}", e.message()))?;
+            .map_err(|e| win_err("share render target", &e))?;
         let opened: windows::core::Result<ID3D11Texture2D> = d3d11.OpenSharedResource1(handle);
         CloseHandle(handle).ok();
-        let texture11 = opened.map_err(|e| format!("open shared render target: {}", e.message()))?;
+        let texture11 = opened.map_err(|e| win_err("open shared render target", &e))?;
         Ok(SharedRenderTarget { d3d12: resource12, d3d11: texture11, size, format })
     }
+}
+
+#[cfg(target_os = "windows")]
+#[cold]
+#[inline(never)]
+fn win_err(what: &str, e: &windows::core::Error) -> String {
+    format!("{what}: {}", e.message())
 }
 
 #[cfg(test)]

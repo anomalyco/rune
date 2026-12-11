@@ -46,14 +46,10 @@ pub(super) fn normalize_archive_path(raw: &str) -> Result<Option<String>, Lottie
         )));
     }
     if raw.starts_with('/') {
-        return Err(LottieError::ArchivePathTraversal(format!(
-            "absolute archive entry path is forbidden: {raw}"
-        )));
+        return Err(path_traversal("absolute archive entry path is forbidden: ", raw));
     }
     if raw.contains(':') {
-        return Err(LottieError::ArchivePathTraversal(format!(
-            "drive or scheme prefix is forbidden in archive path: {raw}"
-        )));
+        return Err(path_traversal("drive or scheme prefix is forbidden in archive path: ", raw));
     }
 
     let is_dir = raw.ends_with('/');
@@ -66,9 +62,7 @@ pub(super) fn normalize_archive_path(raw: &str) -> Result<Option<String>, Lottie
 
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(LottieError::ArchivePathTraversal(format!(
-                "unsafe path segment in archive entry: {raw}"
-            )));
+            return Err(path_traversal("unsafe path segment in archive entry: ", raw));
         }
     }
 
@@ -88,10 +82,23 @@ pub(super) fn validate_relative_path(raw: &str) -> Result<String, LottieError> {
     let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
     match normalize_archive_path(stripped)? {
         Some(clean) => Ok(clean),
-        None => Err(LottieError::ArchivePathTraversal(format!(
-            "expected file path, found directory: {raw}"
-        ))),
+        None => Err(path_traversal("expected file path, found directory: ", raw)),
     }
+}
+
+/// Builds an `ArchivePathTraversal` error as `prefix` followed by `raw`, sized exactly and
+/// kept out of line so the validators' accept paths stay small.
+#[cold]
+#[inline(never)]
+fn path_traversal(prefix: &str, raw: &str) -> LottieError {
+    LottieError::ArchivePathTraversal([prefix, raw].concat())
+}
+
+/// Builds an `InvalidArchive` error naming the entry `path` between `prefix` and `suffix`.
+#[cold]
+#[inline(never)]
+fn invalid_entry(prefix: &str, path: &str, suffix: &str) -> LottieError {
+    LottieError::InvalidArchive([prefix, path, suffix].concat())
 }
 
 #[inline]
@@ -294,9 +301,7 @@ pub(super) fn read_zip_archive(
 
         if let Some(clean_path) = normalized {
             if !seen_paths.insert(clean_path.clone()) {
-                return Err(LottieError::InvalidArchive(format!(
-                    "duplicate zip archive entry: {clean_path}"
-                )));
+                return Err(invalid_entry("duplicate zip archive entry: ", &clean_path, ""));
             }
             pending.push(PendingEntry {
                 clean_path,
@@ -374,9 +379,7 @@ pub(super) fn read_zip_archive(
                 let hard_cap = entry_cap.min(ratio_cap);
                 let out = inflate_raw_bounded(data_slice, hard_cap, comp_size, limits)?;
                 if out.len() != uncomp_size {
-                    return Err(LottieError::InvalidArchive(format!(
-                        "zip entry {clean_path} decompressed size mismatch"
-                    )));
+                    return Err(invalid_entry("zip entry ", &clean_path, " decompressed size mismatch"));
                 }
                 out
             }
@@ -385,9 +388,7 @@ pub(super) fn read_zip_archive(
 
         check_ratio(comp_size, inflated.len(), limits.max_compression_ratio)?;
         if crc32(&inflated) != expected_crc {
-            return Err(LottieError::InvalidArchive(format!(
-                "CRC-32 mismatch for zip entry: {clean_path}"
-            )));
+            return Err(invalid_entry("CRC-32 mismatch for zip entry: ", &clean_path, ""));
         }
 
         total_decompressed = total_decompressed

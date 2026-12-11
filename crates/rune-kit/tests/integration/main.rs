@@ -86,6 +86,7 @@ mod text_input_focus_change;
 mod text_input_hooks;
 mod text_input_press;
 mod text_input_read_only;
+mod theme_parity;
 mod titlebar_center;
 mod toast;
 mod tooltip;

@@ -252,7 +252,7 @@ fn feed_frame(
 
 #[test]
 fn hidden_monitor_allocates_zero_fast_path_state_and_omits_fast_paths_identically() {
-    assert!(std::mem::size_of::<ExportFrame>() <= 240);
+    assert!(std::mem::size_of::<ExportFrame>() <= 144);
     assert_eq!(std::mem::size_of::<FrameCacheCounts>(), 16);
 
     let base = rune::time::now();
@@ -436,11 +436,12 @@ fn baseline_on_first_sample_ordinary_and_cpu_intervals_and_older_consumer_compat
     );
 
     // Hiding and calling release_export_ring reclaims the boxed observer.
+    let before_release = cpu_mon.retained_bytes();
     cpu_mon.set_visible(false);
     cpu_mon.release_export_ring();
     assert_eq!(
-        cpu_mon.retained_bytes(),
-        std::mem::size_of::<LatencyHistogram>()
+        before_release - cpu_mon.retained_bytes(),
+        std::mem::size_of::<crate::fast_paths::FastPathObserver>()
     );
 }
 

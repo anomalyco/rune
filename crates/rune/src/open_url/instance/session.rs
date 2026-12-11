@@ -128,7 +128,8 @@ pub(super) fn step(seq: &mut Seq, state: &mut State, timeout: Duration, event: E
             let attempt = seq.next();
             let deadline = now + timeout;
             let want = next_want(&Frame::Detecting, 0);
-            *state = State::Reading { attempt, deadline, message: Vec::new(), frame: Frame::Detecting };
+            // The first read asks for `want` bytes: size the buffer for it up front.
+            *state = State::Reading { attempt, deadline, message: Vec::with_capacity(want), frame: Frame::Detecting };
             Effects::one(Effect::Read { attempt, want, deadline })
         }
         (State::Connecting, Event::ConnectFailed) => {
@@ -150,8 +151,9 @@ pub(super) fn step(seq: &mut Seq, state: &mut State, timeout: Duration, event: E
             }
             message.extend_from_slice(bytes);
             if matches!(frame, Frame::Detecting) {
-                let v3_prefix = MAGIC_V3.starts_with(&message[..message.len().min(MAGIC_LEN)]);
-                let v2_prefix = MAGIC_V2.starts_with(&message[..message.len().min(MAGIC_LEN)]);
+                let head = &message[..message.len().min(MAGIC_LEN)];
+                let v3_prefix = MAGIC_V3.starts_with(head);
+                let v2_prefix = MAGIC_V2.starts_with(head);
                 let v1_prefix = MAGIC_V1.starts_with(&message[..message.len().min(MAGIC_V1.len())]);
                 if !v3_prefix && !v2_prefix && !v1_prefix {
                     return disconnect_and_connect(state);

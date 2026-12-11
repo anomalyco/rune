@@ -23,7 +23,7 @@ fn best(v: Vec<f64>) -> f64 {
 
 /// Builds a store, then times `FRAMES` ticks at 120 Hz. Returns ns per track per tick.
 fn bench_store(label: &str, tracks: usize, setup: impl Fn(&mut AnimationStore, NodeId, usize)) -> f64 {
-    let mut runs = Vec::new();
+    let mut runs = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
         let mut st = AnimationStore::with_capacity(tracks, 4);
         for i in 0..tracks {
@@ -88,7 +88,7 @@ fn main() {
 
     // Scene: every node's frame animating, presented values out.
     for &n in &[1_000usize, 10_000] {
-        let mut runs = Vec::new();
+        let mut runs = Vec::with_capacity(RUNS);
         for _ in 0..RUNS {
             let mut s = Scene::new();
             for i in 0..n {

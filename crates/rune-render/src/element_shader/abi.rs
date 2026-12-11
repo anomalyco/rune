@@ -110,7 +110,9 @@ fn hash_shader_spec(source: &str, entry_point: &str) -> u64 {
     hasher.update(b"\0");
     hasher.update(source.as_bytes());
     let digest = hasher.finalize();
-    u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
+    // `as_bytes()` is `&[u8; 32]`, so this pattern is irrefutable: no slice length check or panic path.
+    let &[b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest.as_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
 }
 
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker that carries a custom

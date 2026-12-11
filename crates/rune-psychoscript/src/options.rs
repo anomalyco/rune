@@ -8,7 +8,11 @@ use crate::bridge::{HostCtx, Val};
 use rune::{Shadow, TextStyle, Tx};
 
 use crate::error::JsResult;
+use crate::ui::host::HostNode;
+use crate::ui::{Palette, default_palette};
+use crate::vm::Host;
 use crate::workers::CompletionLimits;
+
 /// Severity of a log entry recorded by a [`Script`](crate::Script).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
@@ -41,9 +45,6 @@ pub struct Reload {
     pub compile: Duration,
     pub swap: Duration,
 }
-use crate::ui::host::HostNode;
-use crate::ui::{Palette, default_palette};
-use crate::vm::Host;
 
 pub(crate) type LogFn = dyn Fn(LogLevel, &str);
 pub(crate) type SetupFn = dyn Fn(&mut Host<'_>) -> JsResult<()>;
@@ -75,10 +76,8 @@ impl RoutedEvent {
     /// Dispatches this callback into its VM using `tx`, returning `true` if the script and
     /// originating VM were still live.
     pub fn run(self, tx: Option<&mut Tx>) -> bool {
-        let Some(script) = self.script.upgrade() else {
-            return false;
-        };
-        script.dispatch_callback(&self.cb, &self.event, tx)
+        let script = self.script.upgrade();
+        script.is_some_and(|script| script.dispatch_callback(&self.cb, &self.event, tx))
     }
 }
 
@@ -132,58 +131,52 @@ impl Default for ScriptOptions {
     }
 }
 
+/// Builder setters that store `$value` (built from `$arg`) into `self.$field`.
+macro_rules! setters {
+    ($($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty) => $field:ident = $value:expr;)*) => {$(
+        $(#[$doc])* pub fn $name(mut self, $arg: $ty) -> Self { self.$field = $value; self }
+    )*};
+}
+
 impl ScriptOptions {
     pub fn new() -> Self {
         ScriptOptions::default()
     }
 
-    pub fn palette(mut self, palette: Palette) -> Self {
-        self.palette = palette;
-        self
-    }
-
-    pub fn shadows(mut self, shadows: Shadows) -> Self {
-        self.shadows = Some(shadows);
-        self
-    }
-
-    /// Binds host modules, globals, signals, and async Promise functions into each new VM.
-    pub fn setup(mut self, setup: impl Fn(&mut Host<'_>) -> JsResult<()> + 'static) -> Self {
-        self.setup = Some(Rc::new(setup));
-        self
-    }
-
-    /// Runs once a new VM's entry module returns, receiving `(ctx, module_val, vm_id)`.
-    pub fn start(
-        mut self,
-        start: impl Fn(&mut HostCtx<'_>, Val, u64) -> JsResult<()> + 'static,
-    ) -> Self {
-        self.start = Some(Rc::new(start));
-        self
-    }
-
-    /// Wraps UI entries (`onPress`, `onHover`, `onVisibleRows`, error-card Reload).
-    pub fn around(
-        mut self,
-        around: impl Fn(&mut dyn Any, Option<&mut Tx>, &mut dyn FnMut(Option<&mut Tx>)) + 'static,
-    ) -> Self {
-        self.around = Some(Rc::new(around));
-        self
-    }
-
-    /// Wraps read-only UI entries (`virtualList` `renderRow` and `rowKey`).
-    pub fn around_read(mut self, around: impl Fn(&dyn Any, &mut dyn FnMut()) + 'static) -> Self {
-        self.around_read = Some(Rc::new(around));
-        self
-    }
-
-    /// Routes tagged UI callbacks created inside [`Script::with_event_tag`](crate::Script::with_event_tag).
-    pub fn event_router(
-        mut self,
-        router: impl Fn(u64, RoutedEvent, Option<&mut Tx>) -> bool + 'static,
-    ) -> Self {
-        self.event_router = Some(Rc::new(router));
-        self
+    setters! {
+        palette(palette: Palette) => palette = palette;
+        shadows(shadows: Shadows) => shadows = Some(shadows);
+        /// Binds host modules, globals, signals, and async Promise functions into each new VM.
+        setup(setup: impl Fn(&mut Host<'_>) -> JsResult<()> + 'static) => setup = Some(Rc::new(setup));
+        /// Runs once a new VM's entry module returns, receiving `(ctx, module_val, vm_id)`.
+        start(start: impl Fn(&mut HostCtx<'_>, Val, u64) -> JsResult<()> + 'static)
+            => start = Some(Rc::new(start));
+        /// Wraps UI entries (`onPress`, `onHover`, `onVisibleRows`, error-card Reload).
+        around(around: impl Fn(&mut dyn Any, Option<&mut Tx>, &mut dyn FnMut(Option<&mut Tx>)) + 'static)
+            => around = Some(Rc::new(around));
+        /// Wraps read-only UI entries (`virtualList` `renderRow` and `rowKey`).
+        around_read(around: impl Fn(&dyn Any, &mut dyn FnMut()) + 'static) => around_read = Some(Rc::new(around));
+        /// Routes tagged UI callbacks created inside [`Script::with_event_tag`](crate::Script::with_event_tag).
+        event_router(router: impl Fn(u64, RoutedEvent, Option<&mut Tx>) -> bool + 'static)
+            => event_router = Some(Rc::new(router));
+        /// Per-entry CPU-time watchdog slice budget (default 250 ms).
+        time_limit(limit: Duration) => time_limit = limit;
+        /// Reachable heap memory limit in bytes (default 64 MiB).
+        memory_limit(bytes: usize) => memory_limit = bytes;
+        /// Admission limits for queued binary async completions (default 64 entries / 256 MiB).
+        completion_limits(limits: CompletionLimits) => completion_limits = limits;
+        /// Receives `console.{log,warn,error}` and script error lines as they occur.
+        on_log(f: impl Fn(LogLevel, &str) + 'static) => on_log = Some(Rc::new(f));
+        /// Whether unknown `ui.*` props throw a runtime error (`true`) or log a one-time warning (`false`).
+        ///
+        /// Defaults to `true` in debug builds and `false` in release builds.
+        strict_props(strict: bool) => strict_props = strict;
+        /// Whether to register `@rune/ui`, built-in and host UI nodes, `view`, and JSX helpers in
+        /// each VM (default `true`).
+        ///
+        /// Pass `false` for headless/non-UI VMs (such as background app halves) to skip registering
+        /// UI node functions and JSX runtime bindings at boot.
+        with_ui(enabled: bool) => ui = enabled;
     }
 
     /// Registers a custom `ui.<name>` host node.
@@ -196,48 +189,6 @@ impl ScriptOptions {
     pub fn text(mut self, base: TextStyle, weights: [f32; 4]) -> Self {
         self.text = base;
         self.weights = weights;
-        self
-    }
-
-    /// Per-entry CPU-time watchdog slice budget (default 250 ms).
-    pub fn time_limit(mut self, limit: Duration) -> Self {
-        self.time_limit = limit;
-        self
-    }
-
-    /// Reachable heap memory limit in bytes (default 64 MiB).
-    pub fn memory_limit(mut self, bytes: usize) -> Self {
-        self.memory_limit = bytes;
-        self
-    }
-
-    /// Admission limits for queued binary async completions (default 64 entries / 256 MiB).
-    pub fn completion_limits(mut self, limits: CompletionLimits) -> Self {
-        self.completion_limits = limits;
-        self
-    }
-
-    /// Receives `console.{log,warn,error}` and script error lines as they occur.
-    pub fn on_log(mut self, f: impl Fn(LogLevel, &str) + 'static) -> Self {
-        self.on_log = Some(Rc::new(f));
-        self
-    }
-
-    /// Whether unknown `ui.*` props throw a runtime error (`true`) or log a one-time warning (`false`).
-    ///
-    /// Defaults to `true` in debug builds and `false` in release builds.
-    pub fn strict_props(mut self, strict: bool) -> Self {
-        self.strict_props = strict;
-        self
-    }
-
-    /// Whether to register `@rune/ui`, built-in and host UI nodes, `view`, and JSX helpers in
-    /// each VM (default `true`).
-    ///
-    /// Pass `false` for headless/non-UI VMs (such as background app halves) to skip registering
-    /// UI node functions and JSX runtime bindings at boot.
-    pub fn with_ui(mut self, enabled: bool) -> Self {
-        self.ui = enabled;
         self
     }
 }

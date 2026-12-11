@@ -1,8 +1,9 @@
 //! Wayland registry state, protocol dispatchers, and queue drain helpers for `SharedGlobals`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use rustc_hash::FxHashMap;
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
@@ -84,9 +85,9 @@ pub(in crate::platform::layer_shell) struct OutputGlobal(pub(in crate::platform:
 
 #[derive(Default)]
 pub(super) struct GlobalsState {
-    pub(super) outputs: HashMap<u32, WlOutput>,
+    pub(super) outputs: FxHashMap<u32, WlOutput>,
     /// Current `wl_output.mode` refresh rate in millihertz per bound `wl_output` global name.
-    pub(super) output_refresh_mhz: HashMap<u32, u32>,
+    pub(super) output_refresh_mhz: FxHashMap<u32, u32>,
     pub(super) released_outputs: Arc<ReleasedOutputs>,
     /// Set once a surface created with no explicit output asks to follow `wl_surface.enter` /
     /// `wl_surface.leave`, so hot-plugged `wl_output` globals are bound automatically.

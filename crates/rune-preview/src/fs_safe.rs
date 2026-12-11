@@ -31,14 +31,73 @@ impl ByteBudget {
     }
 
     pub fn consume(&mut self, bytes: u64) -> Result<(), String> {
-        self.remaining = self.remaining.checked_sub(bytes).ok_or_else(|| {
-            format!(
-                "total bundle read exceeded byte budget of {} bytes",
-                self.limit
-            )
-        })?;
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| budget_total_err_cold(self.limit))?;
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn budget_total_err_cold(limit: u64) -> String {
+    format!("total bundle read exceeded byte budget of {limit} bytes")
+}
+
+/// `failed to {verb} {path}: {err}` for rare I/O failures, outlined off the happy path.
+#[cold]
+#[inline(never)]
+fn io_err_cold(verb: &str, path: &Path, err: &io::Error) -> String {
+    format!("failed to {verb} {}: {err}", path.display())
+}
+
+#[cold]
+#[inline(never)]
+fn open_write_err_cold(path: &Path, err: &io::Error) -> String {
+    format!("failed to open {} for writing: {err}", path.display())
+}
+
+#[cold]
+#[inline(never)]
+fn not_real_dir_err_cold(path: &Path) -> String {
+    format!(
+        "{} must be a real directory (symlinks and junctions are rejected)",
+        path.display()
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn not_regular_file_err_cold(path: &Path) -> String {
+    format!(
+        "{} must be a regular file (symlinks are rejected)",
+        path.display()
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn refuse_overwrite_err_cold(path: &Path) -> String {
+    format!(
+        "refusing to overwrite symlink or non-file {}",
+        path.display()
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn not_utf8_err_cold(path: &Path, err: &std::string::FromUtf8Error) -> String {
+    format!("{} is not valid UTF-8: {err}", path.display())
+}
+
+#[cold]
+#[inline(never)]
+fn budget_left_err_cold(path: &Path, rem: u64, limit: u64) -> String {
+    format!(
+        "{} exceeds remaining bundle byte budget ({rem} of {limit} bytes left)",
+        path.display()
+    )
 }
 
 /// Returns `true` for symbolic links (and NTFS reparse points / directory junctions on Windows).
@@ -60,13 +119,10 @@ pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 
 /// Verifies `path` exists as a real non-symlink directory.
 pub fn check_no_symlink_dir(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to stat directory {}: {e}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| io_err_cold("stat directory", path, &e))?;
     if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-        return Err(format!(
-            "{} must be a real directory (symlinks and junctions are rejected)",
-            path.display()
-        ));
+        return Err(not_real_dir_err_cold(path));
     }
     Ok(())
 }
@@ -83,20 +139,19 @@ pub fn check_no_symlink_within(root: &Path, rel_posix: &str) -> Result<PathBuf, 
     while let Some(seg) = segments.next() {
         cur.push(seg);
         let is_leaf = segments.peek().is_none();
-        let meta = fs::symlink_metadata(&cur)
-            .map_err(|e| format!("failed to stat {}: {e}", cur.display()))?;
+        let meta = fs::symlink_metadata(&cur).map_err(|e| io_err_cold("stat", &cur, &e))?;
         if is_symlink_or_reparse(&meta) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{} must not be a symlink or junction",
                 cur.display()
-            ));
+            )));
         }
         if is_leaf {
             if !meta.file_type().is_file() {
-                return Err(format!("{} must be a regular file", cur.display()));
+                return Err(invalid(format_args!("{} must be a regular file", cur.display())));
             }
         } else if !meta.file_type().is_dir() {
-            return Err(format!("{} must be a directory", cur.display()));
+            return Err(invalid(format_args!("{} must be a directory", cur.display())));
         }
     }
     Ok(cur)
@@ -108,19 +163,15 @@ pub fn ensure_dir_no_symlink(root: &Path, rel_dir_posix: &str) -> Result<PathBuf
     match fs::symlink_metadata(root) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                return Err(format!(
-                    "{} must be a real directory (symlinks and junctions are rejected)",
-                    root.display()
-                ));
+                return Err(not_real_dir_err_cold(root));
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(root)
-                .map_err(|e| format!("failed to create {}: {e}", root.display()))?;
+            fs::create_dir_all(root).map_err(|e| io_err_cold("create", root, &e))?;
             check_no_symlink_dir(root)?;
         }
         Err(err) => {
-            return Err(format!("failed to stat {}: {err}", root.display()));
+            return Err(io_err_cold("stat", root, &err));
         }
     }
 
@@ -130,10 +181,10 @@ pub fn ensure_dir_no_symlink(root: &Path, rel_dir_posix: &str) -> Result<PathBuf
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                    return Err(format!(
+                    return Err(invalid(format_args!(
                         "refusing to traverse non-directory or symlink {}",
                         cur.display()
-                    ));
+                    )));
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
@@ -142,11 +193,11 @@ pub fn ensure_dir_no_symlink(root: &Path, rel_dir_posix: &str) -> Result<PathBuf
                     check_no_symlink_dir(&cur)?;
                 }
                 Err(create_err) => {
-                    return Err(format!("failed to create {}: {create_err}", cur.display()));
+                    return Err(io_err_cold("create", &cur, &create_err));
                 }
             },
             Err(err) => {
-                return Err(format!("failed to stat {}: {err}", cur.display()));
+                return Err(io_err_cold("stat", &cur, &err));
             }
         }
     }
@@ -213,23 +264,23 @@ fn read_open_file_with_meta(
     limit: u64,
 ) -> Result<Vec<u8>, String> {
     if meta.len() > limit {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{} size {} bytes exceeds limit {limit}",
             path.display(),
             meta.len()
-        ));
+        )));
     }
     let prealloc = usize::try_from(meta.len().min(1024 * 1024)).unwrap_or(0);
     let mut buf = Vec::with_capacity(prealloc);
     file.take(limit.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        .map_err(|e| io_err_cold("read", path, &e))?;
     let actual = u64::try_from(buf.len()).unwrap_or(u64::MAX);
     if actual > limit {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{} exceeded read limit of {limit} bytes",
             path.display()
-        ));
+        )));
     }
     Ok(buf)
 }
@@ -239,10 +290,7 @@ fn read_open_file_with_meta(
 pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let file = open_read_no_follow(path).map_err(|e| {
         if is_symlink_open_error(&e) || is_non_regular_open_error(&e) {
-            return format!(
-                "{} must be a regular file (symlinks are rejected)",
-                path.display()
-            );
+            return not_regular_file_err_cold(path);
         }
         #[cfg(windows)]
         if e.kind() == io::ErrorKind::PermissionDenied
@@ -250,21 +298,15 @@ pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
                 .ok()
                 .is_some_and(|m| is_symlink_or_reparse(&m) || !m.file_type().is_file())
         {
-            return format!(
-                "{} must be a regular file (symlinks are rejected)",
-                path.display()
-            );
+            return not_regular_file_err_cold(path);
         }
-        format!("failed to open {}: {e}", path.display())
+        io_err_cold("open", path, &e)
     })?;
     let meta = file
         .metadata()
-        .map_err(|e| format!("failed to stat open {}: {e}", path.display()))?;
+        .map_err(|e| io_err_cold("stat open", path, &e))?;
     if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-        return Err(format!(
-            "{} must be a regular file (symlinks are rejected)",
-            path.display()
-        ));
+        return Err(not_regular_file_err_cold(path));
     }
     read_open_file_with_meta(path, file, &meta, limit)
 }
@@ -279,11 +321,7 @@ pub fn read_file_with_budget(
     let cap = single_limit.min(rem);
     let bytes = read_file_bounded(path, cap).map_err(|err| {
         if rem < single_limit && err.contains("limit") {
-            format!(
-                "{} exceeds remaining bundle byte budget ({rem} of {} bytes left)",
-                path.display(),
-                budget.limit()
-            )
+            budget_left_err_cold(path, rem, budget.limit())
         } else {
             err
         }
@@ -319,13 +357,13 @@ pub fn try_read_file_with_budget(
             {
                 return Ok(None);
             }
-            return Err(format!("failed to open {}: {e}", path.display()));
+            return Err(io_err_cold("open", path, &e));
         }
-        Err(e) => return Err(format!("failed to open {}: {e}", path.display())),
+        Err(e) => return Err(io_err_cold("open", path, &e)),
     };
     let meta = file
         .metadata()
-        .map_err(|e| format!("failed to stat open {}: {e}", path.display()))?;
+        .map_err(|e| io_err_cold("stat open", path, &e))?;
     if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         return Ok(None);
     }
@@ -333,11 +371,7 @@ pub fn try_read_file_with_budget(
     let cap = single_limit.min(rem);
     let bytes = read_open_file_with_meta(path, file, &meta, cap).map_err(|err| {
         if rem < single_limit && err.contains("limit") {
-            format!(
-                "{} exceeds remaining bundle byte budget ({rem} of {} bytes left)",
-                path.display(),
-                budget.limit()
-            )
+            budget_left_err_cold(path, rem, budget.limit())
         } else {
             err
         }
@@ -350,7 +384,7 @@ pub fn try_read_file_with_budget(
 /// Reads a UTF-8 regular non-symlink file capped at `limit` bytes.
 pub fn read_string_bounded(path: &Path, limit: u64) -> Result<String, String> {
     let bytes = read_file_bounded(path, limit)?;
-    String::from_utf8(bytes).map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+    String::from_utf8(bytes).map_err(|e| not_utf8_err_cold(path, &e))
 }
 
 /// Reads a UTF-8 regular non-symlink file capped by both `single_limit` and `budget`.
@@ -360,7 +394,7 @@ pub fn read_string_with_budget(
     budget: &mut ByteBudget,
 ) -> Result<String, String> {
     let bytes = read_file_with_budget(path, single_limit, budget)?;
-    String::from_utf8(bytes).map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+    String::from_utf8(bytes).map_err(|e| not_utf8_err_cold(path, &e))
 }
 
 /// Attempts to read `path` as a UTF-8 regular non-symlink file capped by `single_limit` and
@@ -375,7 +409,7 @@ pub fn try_read_string_with_budget(
     };
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+        .map_err(|e| not_utf8_err_cold(path, &e))
 }
 
 /// Writes `bytes` to `path`, refusing to overwrite an existing symlink, junction, or non-file.
@@ -397,15 +431,10 @@ pub fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             open_existing_regular_for_write(path)?
         }
-        Err(err) => {
-            return Err(format!(
-                "failed to open {} for writing: {err}",
-                path.display()
-            ));
-        }
+        Err(err) => return Err(open_write_err_cold(path, &err)),
     };
     file.write_all(bytes)
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+        .map_err(|e| io_err_cold("write", path, &e))
 }
 
 #[cfg(unix)]
@@ -419,25 +448,19 @@ fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
             || is_non_regular_open_error(&e)
             || e.kind() == io::ErrorKind::IsADirectory
         {
-            format!(
-                "refusing to overwrite symlink or non-file {}",
-                path.display()
-            )
+            refuse_overwrite_err_cold(path)
         } else {
-            format!("failed to open {} for writing: {e}", path.display())
+            open_write_err_cold(path, &e)
         }
     })?;
     let meta = file
         .metadata()
-        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+        .map_err(|e| io_err_cold("stat", path, &e))?;
     if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing to overwrite symlink or non-file {}",
-            path.display()
-        ));
+        return Err(refuse_overwrite_err_cold(path));
     }
     file.set_len(0)
-        .map_err(|e| format!("failed to truncate {}: {e}", path.display()))?;
+        .map_err(|e| io_err_cold("truncate", path, &e))?;
     Ok(file)
 }
 
@@ -446,21 +469,23 @@ fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-                return Err(format!(
-                    "refusing to overwrite symlink or non-file {}",
-                    path.display()
-                ));
+                return Err(refuse_overwrite_err_cold(path));
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(format!("failed to stat {}: {err}", path.display()));
-        }
+        Err(err) => return Err(io_err_cold("stat", path, &err)),
     }
     OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(path)
-        .map_err(|e| format!("failed to open {} for writing: {e}", path.display()))
+        .map_err(|e| open_write_err_cold(path, &e))
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

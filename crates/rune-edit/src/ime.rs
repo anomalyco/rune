@@ -95,6 +95,16 @@ impl ImeText {
     }
 }
 
+/// Cold heap payload for an active IME composition so idle [`TextEdit`](crate::TextEdit)
+/// fields pay only an 8-byte null-niche pointer instead of 72 bytes inline.
+#[derive(Clone, PartialEq, Hash)]
+pub(super) struct ComposingState {
+    text: String,
+    cursor: Option<(usize, usize)>,
+    clauses: Vec<Clause>,
+    display_map: crate::display_map::PreeditMapCache,
+}
+
 /// Whether a field's input method is composing: the marked text it draws at the caret, not
 /// yet part of the field's text, the byte range of its cursor or selection in it, and its
 /// clauses.
@@ -102,8 +112,11 @@ impl ImeText {
 pub(super) enum Composition {
     #[default]
     Idle,
-    Composing { text: String, cursor: Option<(usize, usize)>, clauses: Vec<Clause> },
+    Composing(Box<ComposingState>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Composition>() == 8);
 
 /// What steps a [`Composition`]: the input method, or the field ending it on its own.
 pub(super) enum Event<'a> {
@@ -130,7 +143,29 @@ impl Composition {
     pub(super) fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
         match self {
             Composition::Idle => None,
-            Composition::Composing { text, cursor, .. } => Some((text.as_str(), *cursor)),
+            Composition::Composing(state) => Some((state.text.as_str(), state.cursor)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn preedit_map_cache(&self) -> Option<&crate::display_map::PreeditMapCache> {
+        match self {
+            Composition::Idle => None,
+            Composition::Composing(state) => Some(&state.display_map),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn forget_display_map(&mut self) {
+        if let Composition::Composing(state) = self {
+            state.display_map.forget();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn forget_display_map_if_stale(&mut self, model_len: usize, sel: (usize, usize)) {
+        if let Composition::Composing(state) = self {
+            state.display_map.forget_if_stale(model_len, sel);
         }
     }
 
@@ -140,10 +175,17 @@ impl Composition {
     pub(super) fn clauses(&self) -> Vec<Clause> {
         match self {
             Composition::Idle => Vec::new(),
-            Composition::Composing { clauses, .. } if !clauses.is_empty() => clauses.clone(),
-            Composition::Composing { text, .. } => match self.target() {
-                Some((a, b)) => [Clause::new(0..a), Clause::new(a..b).target(), Clause::new(b..text.len())].into_iter().filter(|c| !c.range.is_empty()).collect(),
-                None => vec![Clause::new(0..text.len())],
+            Composition::Composing(state) if !state.clauses.is_empty() => state.clauses.clone(),
+            Composition::Composing(state) => match self.target() {
+                Some((a, b)) => [
+                    Clause::new(0..a),
+                    Clause::new(a..b).target(),
+                    Clause::new(b..state.text.len()),
+                ]
+                .into_iter()
+                .filter(|c| !c.range.is_empty())
+                .collect(),
+                None => vec![Clause::new(0..state.text.len())],
             },
         }
     }
@@ -151,12 +193,12 @@ impl Composition {
     /// The clause being converted, a byte range of the preedit: the input method's target
     /// clause, else a cursor range that isn't empty.
     pub(super) fn target(&self) -> Option<(usize, usize)> {
-        let Composition::Composing { text, cursor, clauses } = self else { return None };
-        if let Some(c) = clauses.iter().find(|c| c.target && c.range.end <= text.len()) {
+        let Composition::Composing(state) = self else { return None };
+        if let Some(c) = state.clauses.iter().find(|c| c.target && c.range.end <= state.text.len()) {
             return Some((c.range.start, c.range.end));
         }
-        match cursor {
-            Some((a, b)) if a < b && *b <= text.len() => Some((*a, *b)),
+        match state.cursor {
+            Some((a, b)) if a < b && b <= state.text.len() => Some((a, b)),
             _ => None,
         }
     }
@@ -170,9 +212,19 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
             wipe(&mut old);
             if !text.is_empty() {
                 // Clauses that don't fit the text or a char boundary are the platform's mistake: dropped.
-                let fits = |c: &Clause| c.range.start < c.range.end && c.range.end <= text.len() && text.is_char_boundary(c.range.start) && text.is_char_boundary(c.range.end);
+                let fits = |c: &Clause| {
+                    c.range.start < c.range.end
+                        && c.range.end <= text.len()
+                        && text.is_char_boundary(c.range.start)
+                        && text.is_char_boundary(c.range.end)
+                };
                 let clauses = if clauses.iter().all(fits) { clauses.clone() } else { Vec::new() };
-                *composition = Composition::Composing { text: text.clone(), cursor: *cursor, clauses };
+                *composition = Composition::Composing(Box::new(ComposingState {
+                    text: text.clone(),
+                    cursor: *cursor,
+                    clauses,
+                    display_map: crate::display_map::PreeditMapCache::default(),
+                }));
             }
             Effects::none()
         }
@@ -180,9 +232,11 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
             wipe(&mut old);
             Effects::one(Effect::Commit(text.clone()))
         }
-        (Composition::Idle, Event::Ime(Ime::Select(range))) => Effects::one(Effect::Select(range.clone())),
+        (Composition::Idle, Event::Ime(Ime::Select(range))) => {
+            Effects::one(Effect::Select(range.clone()))
+        }
         // Mid-composition the input method converts what it already has.
-        (old @ Composition::Composing { .. }, Event::Ime(Ime::Select(_))) => {
+        (old @ Composition::Composing(_), Event::Ime(Ime::Select(_))) => {
             *composition = old;
             Effects::none()
         }
@@ -190,7 +244,7 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
             *composition = old;
             Effects::none()
         }
-        (Composition::Composing { text, .. }, Event::Finish) => Effects::one(Effect::Commit(text)),
+        (Composition::Composing(state), Event::Finish) => Effects::one(Effect::Commit(state.text)),
         (Composition::Idle, Event::Finish) => Effects::none(),
         (mut old, Event::Cancel) => {
             wipe(&mut old);
@@ -200,7 +254,9 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
 }
 
 fn wipe(composition: &mut Composition) {
-    if let Composition::Composing { text, .. } = composition { text.zeroize(); }
+    if let Composition::Composing(state) = composition {
+        state.text.zeroize();
+    }
 }
 
 /// Default UTF-8 byte budget for a multi-line platform IME window (4 KiB).
@@ -240,21 +296,41 @@ fn snap_window_end(t: &str, raw: usize, b: usize, start: usize, max_bytes: usize
 impl crate::TextEdit {
     /// Iterate the `\n`-delimited paragraphs of `self.text` with their byte range and [`crate::Block`].
     pub fn paragraphs(&self) -> Vec<crate::ParagraphInfo> {
-        let mut out = Vec::new();
+        let line_count = 1 + crate::count_newlines(self.text.as_bytes());
+        let mut out = Vec::with_capacity(line_count);
+        let soft = self.soft_breaks.as_slice();
+        let mut sb = 0usize;
+        let mut is_soft = |line: usize| {
+            let key = line as u32;
+            while sb < soft.len() && soft[sb] < key {
+                sb += 1;
+            }
+            soft.get(sb) == Some(&key)
+        };
         let mut line_start = 0;
         let mut idx = 0;
         for (i, b) in self.text.bytes().enumerate() {
             if b == b'\n' {
                 let block = self.blocks.get(idx);
-                let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
-                out.push(crate::ParagraphInfo { index: idx, range: line_start..i, block, soft_break });
+                let soft_break = is_soft(idx);
+                out.push(crate::ParagraphInfo {
+                    index: idx,
+                    range: line_start..i,
+                    block,
+                    soft_break,
+                });
                 line_start = i + 1;
                 idx += 1;
             }
         }
         let block = self.blocks.get(idx);
-        let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
-        out.push(crate::ParagraphInfo { index: idx, range: line_start..self.text.len(), block, soft_break });
+        let soft_break = is_soft(idx);
+        out.push(crate::ParagraphInfo {
+            index: idx,
+            range: line_start..self.text.len(),
+            block,
+            soft_break,
+        });
         out
     }
 
@@ -365,168 +441,5 @@ impl crate::TextEdit {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{IME_WINDOW_BYTES, Ime, splits_crlf};
-    use crate::TextEdit;
-
-    #[test]
-    fn empty_secure_and_composing_states() {
-        let mut edit = TextEdit::new("");
-        let w = edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
-        assert_eq!(w.text, "");
-        assert_eq!(w.start, 0);
-        assert_eq!(w.selection, 0..0);
-
-        edit.set_secure(true);
-        edit.replace_text("secret\nline");
-        assert_eq!(edit.ime_text_window(None, IME_WINDOW_BYTES), None);
-
-        edit.set_secure(false);
-        edit.replace_text("dagk\nhell");
-        edit.set_caret(4);
-        let _ = edit.ime(&Ime::Preedit("x".into(), Some((1, 1)), Vec::new()));
-        assert_eq!(edit.ime_text_window(None, IME_WINDOW_BYTES), None);
-    }
-
-    #[test]
-    fn small_multiline_fits_whole_while_ime_text_stays_single_paragraph() {
-        let mut edit = TextEdit::new("dagk\nhell");
-        edit.set_caret(4);
-        let w = edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
-        assert_eq!(w.text, "dagk\nhell");
-        assert_eq!(w.start, 0);
-        assert_eq!(w.selection, 4..4);
-
-        // Existing single-paragraph contract for desktop/iOS reconversion is untouched.
-        let p = edit.ime_text().unwrap();
-        assert_eq!(p.text, "dagk");
-        assert_eq!(p.start, 0);
-        assert_eq!(p.selection, 4..4);
-    }
-
-    #[test]
-    fn origin_holds_inside_budget_and_re_centers_without_ping_pong() {
-        let doc = "line123456\n".repeat(1200); // 13,200 bytes
-        let mut edit = TextEdit::new(&doc);
-        edit.set_caret(0);
-
-        let w0 = edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
-        assert_eq!(w0.start, 0);
-        assert_eq!(w0.text.len(), IME_WINDOW_BYTES);
-
-        // Caret moving across hundreds of lines up to (4096 - 512) keeps origin at 0.
-        let edge = IME_WINDOW_BYTES - (IME_WINDOW_BYTES / 8);
-        for pos in [11, 110, 1100, 2200, edge] {
-            edit.set_caret(pos);
-            let w = edit.ime_text_window(Some(w0.start), IME_WINDOW_BYTES).unwrap();
-            assert_eq!(w.start, 0, "origin should hold at pos={pos}");
-            assert_eq!(w.selection, pos..pos);
-        }
-
-        // Stepping one byte past the margin re-centers with generous slack on both sides.
-        edit.set_caret(edge + 1);
-        let w1 = edit.ime_text_window(Some(w0.start), IME_WINDOW_BYTES).unwrap();
-        assert!(w1.start > 0);
-        assert!(w1.text.len() <= IME_WINDOW_BYTES);
-        assert_eq!(w1.start + w1.selection.start, edge + 1);
-
-        // Stepping back immediately must NOT ping-pong back to 0.
-        edit.set_caret(edge);
-        let w2 = edit.ime_text_window(Some(w1.start), IME_WINDOW_BYTES).unwrap();
-        assert_eq!(w2.start, w1.start);
-        assert_eq!(w2.start + w2.selection.start, edge);
-    }
-
-    #[test]
-    fn eof_typing_above_budget_keeps_origin_steady() {
-        let mut edit = TextEdit::new(&"a".repeat(5000));
-        edit.set_caret(5000);
-        let first = edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
-        let origin = first.start;
-        assert!(origin > 0);
-        assert_eq!(first.start + first.text.len(), 5000);
-
-        // Appending 1,500 bytes at EOF must keep the exact same origin (no per-keystroke shift).
-        for _ in 0..1500 {
-            edit.insert("x");
-            let w = edit.ime_text_window(Some(origin), IME_WINDOW_BYTES).unwrap();
-            assert_eq!(w.start, origin);
-            assert!(w.text.len() <= IME_WINDOW_BYTES);
-            assert_eq!(w.start + w.selection.end, edit.text.len());
-        }
-    }
-
-    #[test]
-    fn huge_doc_and_multibyte_emoji_and_crlf_stay_bounded_and_valid() {
-        // 64+ KiB document of 4-byte emoji + CRLF pairs so raw slices frequently land mid-scalar
-        // or between '\r' and '\n'.
-        let unit = "😀aé日\r\n"; // 4 + 1 + 2 + 3 + 2 = 12 bytes
-        let doc = unit.repeat(6000); // 72,000 bytes
-        let mut edit = TextEdit::new(&doc);
-
-        let mut prev = None;
-        for step in (0..doc.len()).step_by(337) {
-            let pos = doc.floor_char_boundary(step);
-            edit.set_caret(pos);
-            let w = edit.ime_text_window(prev, IME_WINDOW_BYTES).unwrap();
-            assert!(w.text.len() <= IME_WINDOW_BYTES);
-            assert!(doc.is_char_boundary(w.start));
-            assert!(doc.is_char_boundary(w.start + w.text.len()));
-            assert!(!splits_crlf(&doc, w.start));
-            assert!(!splits_crlf(&doc, w.start + w.text.len()));
-            assert_eq!(&doc[w.start..w.start + w.text.len()], w.text);
-            assert_eq!(w.start + w.selection.start, pos);
-            assert_eq!(w.selection.start, w.selection.end);
-            // Valid Rust &str never starts/ends with an unpaired UTF-16 surrogate.
-            assert!(char::decode_utf16(w.text.encode_utf16()).all(|r| r.is_ok()));
-            prev = Some(w.start);
-        }
-
-        // Single-line text larger than budget is strictly bounded too.
-        let single = "😀".repeat(2000); // 8,000 bytes
-        let mut s_edit = TextEdit::new(&single);
-        s_edit.set_caret(4000);
-        let sw = s_edit.ime_text_window(None, IME_WINDOW_BYTES).unwrap();
-        assert!(sw.text.len() <= IME_WINDOW_BYTES);
-        assert_eq!(sw.start + sw.selection.start, 4000);
-
-        // Oversized selection (e.g. Select All on 72 KiB) returns None instead of cloning.
-        edit.set_selection(0, doc.len());
-        assert_eq!(edit.ime_text_window(prev, IME_WINDOW_BYTES), None);
-
-        // Invalid mid-char prev_start after external mutation safely re-centers.
-        let emoji_doc = "😀".repeat(2000);
-        let mut e2 = TextEdit::new(&emoji_doc);
-        e2.set_caret(4000);
-        let w = e2.ime_text_window(Some(2001), IME_WINDOW_BYTES).unwrap();
-        assert!(emoji_doc.is_char_boundary(w.start));
-        assert_eq!(w.start + w.selection.start, 4000);
-    }
-
-    #[test]
-    fn exact_budget_crlf_boundary_and_shrink_no_ping_pong() {
-        // Caret right between '\r' and '\n' with full-budget selection stays within max_bytes.
-        let mut edit = TextEdit::new("ab\r\ncd");
-        edit.anchor = 3; // between '\r' and '\n'
-        edit.focus = 5;
-        let w = edit.ime_text_window(None, 2).unwrap();
-        assert_eq!(w.text.len(), 2);
-        assert_eq!(w.start, 3);
-        assert_eq!(w.selection, 0..2);
-
-        // Crossing 4096 -> 4097 re-centers; deleting back to 4096 holds the new origin.
-        let mut grow = TextEdit::new(&"z".repeat(IME_WINDOW_BYTES));
-        grow.set_caret(IME_WINDOW_BYTES);
-        let at_cap = grow.ime_text_window(Some(0), IME_WINDOW_BYTES).unwrap();
-        assert_eq!(at_cap.start, 0);
-
-        grow.insert("z");
-        let over = grow.ime_text_window(Some(0), IME_WINDOW_BYTES).unwrap();
-        assert!(over.start > 0);
-
-        grow.set_selection(IME_WINDOW_BYTES, IME_WINDOW_BYTES + 1);
-        grow.insert("");
-        let back = grow.ime_text_window(Some(over.start), IME_WINDOW_BYTES).unwrap();
-        assert_eq!(back.start, over.start);
-    }
-}
+#[path = "ime_tests.rs"]
+mod tests;

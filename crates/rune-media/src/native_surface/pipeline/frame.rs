@@ -248,18 +248,22 @@ impl SurfaceRenderer {
                         p.binds.clear();
                     }
                     let next_bind = if same_stream && imported.reusable {
-                        match p.binds.iter().position(|(t, flt, _)| *flt == filter && *t == imported.textures) {
-                            Some(i) => p.binds.remove(i).2,
-                            None => bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures),
-                        }
+                        p.binds
+                            .iter()
+                            .position(|(t, flt, _)| *flt == filter && *t == imported.textures)
+                            .and_then(|i| p.binds.remove(i))
+                            .map(|entry| entry.2)
+                            .unwrap_or_else(|| {
+                                bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures)
+                            })
                     } else {
                         bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures)
                     };
                     let old = std::mem::replace(&mut p.bind, next_bind);
                     if same_stream && p.imported.reusable {
-                        p.binds.push((p.imported.textures.clone(), prev_filter, old));
+                        p.binds.push_back((p.imported.textures.clone(), prev_filter, old));
                         if p.binds.len() > KEPT_BINDS {
-                            p.binds.remove(0);
+                            p.binds.pop_front();
                         }
                     }
                 }
@@ -285,7 +289,7 @@ impl SurfaceRenderer {
                     imported,
                     surface: d.surface.clone(),
                     filter,
-                    binds: Vec::new(),
+                    binds: std::collections::VecDeque::new(),
                     punch: false,
                     isolated: std::sync::atomic::AtomicBool::new(false),
                 };

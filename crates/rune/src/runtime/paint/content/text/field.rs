@@ -113,7 +113,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime::paint) fn field_misspelled_ranges(
         &mut self, i: usize, read_only: bool, departing: bool, shown_bytes: Option<(usize, usize)>,
-    ) -> Option<(std::rc::Rc<Vec<(usize, usize)>>, Option<usize>, usize, usize)> {
+    ) -> Option<(std::rc::Rc<[(usize, usize)]>, Option<usize>, usize, usize)> {
         let (shown_a, shown_b) = shown_bytes?;
         let n = &self.tree.nodes[i];
         let inp = n.input.as_ref()?;
@@ -128,11 +128,14 @@ impl RuntimeCore {
             (shown_a.min(e.text.len()), shown_b.min(e.text.len()))
         };
         let slice = e.text.get(from..to);
-        let found = if cfg!(any(target_os = "windows", all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))
+        let found: std::rc::Rc<[(usize, usize)]> = if cfg!(any(target_os = "windows", all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))
             && (from > 0 || to < e.text.len())
             && let Some(sub) = slice
         {
-            std::rc::Rc::new(crate::spell::misspelled(sub, Some(self.frame.live.waker())).iter().map(|&(a, b)| (a + from, b + from)).collect::<Vec<_>>())
+            crate::spell::misspelled(sub, Some(self.frame.live.waker()))
+                .iter()
+                .map(|&(a, b)| (a + from, b + from))
+                .collect()
         } else {
             crate::spell::misspelled(&e.text, Some(self.frame.live.waker()))
         };
@@ -202,14 +205,14 @@ impl RuntimeCore {
             // same line alignment as entered text.
             let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
             let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
-            let own = spec.by_paragraph_for(spec.display_str(Some(inp)), true);
+            let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
             let options = crate::runtime::commit::text_layout::placeholder_options(spec, inp, wraps);
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
             let pl_flow = crate::el::Flow::of_layout(&pl);
             let pl_w = pl.full_width() * tk;
             let (pl_x, pl_clip) = Self::placeholder_x_and_clip(
-                spec.align, own, n.flow, pl_flow, wrap.is_some(), pl_indent, pl_w, ins, x0, x1, off[0], inp.single_line, clip,
+                spec.align, own, n.flow(), pl_flow, wrap.is_some(), pl_indent, pl_w, ins, x0, x1, off[0], inp.single_line, clip,
             );
             let pl_h = crate::text::spec_height_with_mode(&pl, pl_style, s, spec.exact_lines, spec.cold.line_height_mode) * tk;
             let pl_vgap = crate::runtime::commit::text_layout::placeholder_vgap(spec, s) * tk;
@@ -355,11 +358,12 @@ impl RuntimeCore {
     }
 
     pub(super) fn paint_text_carets(&mut self, leaf: &TextLeaf) {
-        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, caret, .. } = leaf;
+        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, .. } = leaf;
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
         };
         let cc = premul(c, o * blink_alpha, srgb);
+        let emitted_start = self.instances.len();
         let push = |instances: &mut Vec<Instance>, rect: [f32; 4]| {
             if Self::caret_rect_in_clip(rect, clip) {
                 let radius = helpers::caret_radius_px(rect, tk, s, style);
@@ -373,6 +377,83 @@ impl RuntimeCore {
             push(&mut self.instances, self.paint.extra_carets_scratch[idx]);
         }
         self.paint.extra_carets_scratch.clear();
+        let emitted_end = self.instances.len();
+        if loop_vis
+            && emitted_end > emitted_start
+            && let Some((target, started, period)) = self.edit.caret_blink.pulsing_state()
+        {
+            self.maybe_record_caret_pulse_slot(
+                i,
+                emitted_start..emitted_end,
+                target,
+                started,
+                period,
+                c,
+                o,
+                srgb,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_record_caret_pulse_slot(
+        &mut self,
+        i: usize,
+        inst_range: std::ops::Range<usize>,
+        target: crate::runtime::selection::blink::CaretFingerprint,
+        started: f64,
+        period: f64,
+        ink: Color,
+        opacity: f32,
+        srgb: bool,
+    ) {
+        if self.paint.is_snapshot()
+            || self.paint.is_capturing_retained()
+            || self.paint.keep.cycles.open.is_some()
+            || self.paint.keep.cycles.has_open_cycle()
+            || !opacity.is_finite()
+            || opacity <= 0.0
+        {
+            return;
+        }
+        let n = &self.tree.nodes[i];
+        if n.id != target.node {
+            return;
+        }
+        let in_cache = (self.tree.has_cache
+            && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true))
+            || n.vis_flags.cache()
+            || n.parent().is_some_and(|p| self.paint.inh_scratch[p].in_cache());
+        if in_cache
+            || n.looping.is_some()
+            || !n.live.is_empty()
+            || self.scene.store().is_animating(n.id, rune_motion::prop::OPACITY)
+        {
+            return;
+        }
+        if let Some(inp) = &n.input
+            && (inp.edit.is_composing() || inp.edit.anchor != inp.edit.focus)
+        {
+            return;
+        }
+        if self.paint.keep.cycles.caret_pulse.is_some() {
+            self.paint.keep.cycles.caret_pulse = None;
+            return;
+        }
+        let rects = inst_range.map(|at| (at, self.instances[at].rect)).collect();
+        self.paint.keep.cycles.caret_pulse = Some(crate::runtime::paint::keep::cycle::CaretPulseSlot {
+            node: i,
+            node_id: n.id,
+            target,
+            started,
+            period,
+            ink,
+            opacity,
+            srgb,
+            fold_scale: 1.0,
+            rects,
+            invalidated_keep: false,
+        });
     }
 }
 

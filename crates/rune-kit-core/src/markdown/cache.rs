@@ -98,6 +98,32 @@ pub(super) fn rc_into_inner<T: Clone>(rc: Rc<T>) -> T {
     Rc::try_unwrap(rc).unwrap_or_else(|r| (*r).clone())
 }
 
+#[inline]
+fn trim_rc_vec_slack<T>(rc: &mut Rc<Vec<T>>) {
+    if let Some(v) = Rc::get_mut(rc)
+        && v.capacity() > v.len() + v.len() / 4
+    {
+        v.shrink_to_fit();
+    }
+}
+
+impl Parsed {
+    /// Releases excess capacity (> 25% slack) on uniquely owned top-level vectors while idle
+    /// without cloning shared `Rc`s or invalidating cached content.
+    pub(super) fn trim_slack(&mut self) {
+        trim_rc_vec_slack(&mut self.doc.0);
+        trim_rc_vec_slack(&mut self.doc.1);
+        trim_rc_vec_slack(&mut self.doc.2);
+        trim_rc_vec_slack(&mut self.doc.3);
+        trim_rc_vec_slack(&mut self.doc.4);
+        trim_rc_vec_slack(&mut self.cuts);
+        trim_rc_vec_slack(&mut self.meta);
+        if let Some(chunks) = Rc::get_mut(&mut self.chunks) {
+            chunks.trim_slack();
+        }
+    }
+}
+
 pub(super) struct Cache {
     pub(super) docs: Budget<CacheKey, Parsed>,
     /// Hot verified-append streaming entries keyed by `(source_id, dialect, transform_id)`.
@@ -152,8 +178,10 @@ impl Cache {
 
     fn remember(&mut self, entry: RecentEntry) {
         self.recent.retain(|e| e.key != entry.key);
+        while self.recent.len() >= RECENT {
+            self.recent.pop_back();
+        }
         self.recent.push_front(entry);
-        self.recent.truncate(RECENT);
     }
 
     fn drop_unused(&mut self, key: &CacheKey) -> bool {
@@ -163,30 +191,36 @@ impl Cache {
         true
     }
 
+    fn trim_recent(&mut self) {
+        let docs = &self.docs;
+        self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
+        if self.recent.is_empty() {
+            if self.recent.capacity() > 0 {
+                self.recent.shrink_to_fit();
+            }
+        } else if self.recent.capacity() > RECENT {
+            self.recent.shrink_to(RECENT);
+        }
+        self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
+    }
+
     fn rest(&mut self) {
         self.docs.rest();
         self.verified.rest();
-        let docs = &self.docs;
-        self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
-        if self.recent.is_empty() && self.recent.capacity() > 0 {
-            self.recent.shrink_to_fit();
-        }
-        self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
+        self.trim_recent();
     }
 
     fn trim_unused(&mut self) {
         self.docs.trim_unused();
         self.verified.trim_unused();
-        let docs = &self.docs;
-        self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
-        if self.recent.is_empty() && self.recent.capacity() > 0 {
-            self.recent.shrink_to_fit();
-        }
-        self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
+        self.trim_recent();
     }
 }
 
 fn rest_caches() {
+    // Drop `text_links`'s `Weak` document handles first so `Rc::get_mut` succeeds inside
+    // `Parsed::trim_slack()` when `VerifiedCache::rest()` runs below.
+    super::text_links::rest_cache();
     CACHE.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.rest(); } }).ok();
     STREAMS.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.rest(); } }).ok();
 }
@@ -579,5 +613,41 @@ mod tests {
             assert!(c.peek(live_b_doc, Dialect::default()).is_some(), "live Window B doc must stay warm on trim_unused");
             assert!(c.peek(fresh_doc, Dialect::default()).is_some(), "fresh doc must stay warm on trim_unused");
         });
+    }
+
+    #[test]
+    fn cache_recent_ring_trims_oversized_capacity_on_trim_and_rest() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        rt.invalidate();
+        rt.frame(0.01);
+
+        let mut cache = Cache::new(64 * 1024);
+        let dialect = Dialect::default();
+        for i in 0..8 {
+            let s = format!("recent ring probe {i}");
+            let parsed = parse_full(&s, super::parser::parse_doc_with_refs, false, dialect, None);
+            let mut h = cache.hash_builder.build_hasher();
+            write_src_bytes(&mut h, s.as_bytes());
+            let hash = finish_key_hash(h.clone(), dialect, None);
+            let key = CacheKey::new(copy_src_rc(&s), dialect, None, hash);
+            let b = bytes::parsed_heap_bytes(&key, &parsed);
+            cache.docs.insert(key.clone(), parsed, b);
+            cache.remember(RecentEntry { key, src_hasher: h });
+        }
+        assert_eq!(cache.recent.len(), RECENT);
+
+        cache.recent.reserve(64);
+        let cap_before = cache.recent.capacity();
+        cache.trim_unused();
+        assert_eq!(cache.recent.len(), RECENT, "live entries must stay in recent ring");
+        assert!(cache.recent.capacity() < cap_before, "trim_unused must shrink oversized recent ring");
+
+        // Advance commit past live entries and rest: empty ring shrinks to 0 capacity.
+        rt.invalidate();
+        rt.frame(0.01);
+        cache.rest();
+        assert!(cache.recent.is_empty());
+        assert_eq!(cache.recent.capacity(), 0);
+        assert_eq!(cache.max_len, 0);
     }
 }

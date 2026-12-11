@@ -1,0 +1,404 @@
+//! The incremental accessibility walk over [`WalkCache`]: matches last turn's nodes, propagates
+//! clean subtrees bottom-up, and walks top-down reusing every subtree that didn't change.
+
+use accesskit::Role;
+
+use super::super::super::key_index::{NodeIx, Relations};
+use super::super::super::node::A11yModalMask;
+use super::super::walk::{self, WalkCtx, WalkOut, merge_set_size};
+use super::super::{ROOT, Walk, element_id, link_id, mix};
+#[cfg(test)]
+use super::A11yWalkStats;
+use super::buf::{CachedNode, Span, propagate_proxy_focus, propagate_set_size};
+use super::hash::{
+    InhState, input_focus_hash, live_geom_hash, node_geom_hash, node_has_relation, step_child_inh,
+};
+use super::{
+    A11yWalkOutcome, F_CARET_BROWSE, F_DYNAMIC, F_EMITTED, F_HAD_TAIL_CHILD, F_HAS_RELATION, F_VIRTUAL_LIST,
+    F_VIRTUAL_ROW, NONE, WalkCache,
+};
+use crate::runtime::semantic::SemanticView;
+
+/// Incremental accessibility walk backed by `cache`. Skips rehashing `spoken_text` / `label`
+/// for every node whose `epoch` is preserved, and reuses cached `Slot` / child / scroller /
+/// sticky / modal-live ranges for clean subtrees under matching inherited context.
+pub(in crate::a11y::tree) fn walk_cached(
+    view: SemanticView<'_>,
+    modal_mask: Option<&A11yModalMask>,
+    rels: &Relations<'_>,
+    cache: &mut WalkCache,
+    full: bool,
+    caret_sel_hash: u64,
+) -> A11yWalkOutcome {
+    let nodes = view.nodes();
+    let n_nodes = nodes.len();
+    let (scale_bits, web_focus, modal_active) = (
+        view.scale().to_bits(),
+        view.web_focus(),
+        modal_mask.is_some(),
+    );
+    let (has_sticky, has_virtuals, nodes_gen) =
+        (view.has_sticky(), view.has_virtuals(), view.nodes_gen());
+
+    let can_use_prev = !full
+        && !cache.prev.nodes.is_empty()
+        && cache.scale_bits == scale_bits
+        && cache.web_focus == web_focus;
+    let commits = view.commits();
+    let live_text_gen = view.live_text_gen();
+    let tree_changed = commits != cache.prev_commits || nodes_gen != cache.prev_nodes_gen;
+    let relations_dirty = tree_changed
+        || live_text_gen != cache.prev_live_text_gen
+        || modal_active != cache.prev_modal_active
+        || cache.prev_has_exiting;
+    let caret_dirty = tree_changed
+        || live_text_gen != cache.prev_live_text_gen
+        || caret_sel_hash != cache.prev_caret_sel_hash;
+
+    // Step 1: Match `old[i]`, compute contiguous subtree `end[i]`, scalar `geom_hash[i]`, and node flags.
+    cache.reset_scan_scratch(n_nodes);
+    let (mut cursor, mut has_any_exiting, mut has_non_contiguous) = (0usize, false, false);
+    for (i, n) in nodes.iter().enumerate() {
+        let parent = n.parent();
+        while let Some(&r) = cache.open.last()
+            && parent.is_none_or(|p| r > p)
+        {
+            cache.end[r] = i as u32;
+            cache.open.pop();
+        }
+        let contiguous =
+            parent.map_or_else(|| cache.open.is_empty(), |p| cache.open.last() == Some(&p));
+        if !contiguous || has_non_contiguous {
+            has_non_contiguous = true;
+            cache.tail_anc[i] = true;
+            let mut cur = parent;
+            while let Some(a) = cur {
+                if cache.tail_anc[a] {
+                    break;
+                }
+                cache.tail_anc[a] = true;
+                cur = nodes[a].parent();
+            }
+        }
+        cache.open.push(i);
+        let is_input = n.input.is_some();
+        let has_help_cut_target = n.has_help_cut_target();
+        if is_input {
+            cache.input_watch.push((i, input_focus_hash(view, n)));
+        }
+        if has_help_cut_target {
+            cache.help_cut_watch.push((
+                i as u32,
+                view.node_help_text(i)
+                    .and_then(|s| NodeIx::from_usize(s.len())),
+            ));
+        }
+        if n.has_live_geometry() {
+            cache.live_geom_watch.push((i, NONE, NONE, 0));
+        }
+        let is_exiting = view.is_exiting(n.id);
+        has_any_exiting |= is_exiting;
+
+        let mut flags = 0u16;
+        if is_input || n.has_live_range() || has_help_cut_target {
+            flags |= F_DYNAMIC;
+        }
+        if node_has_relation(n) {
+            flags |= F_HAS_RELATION;
+        }
+        if !is_input && view.is_caret_browsing_node(n) {
+            flags |= F_CARET_BROWSE;
+        }
+        if has_virtuals {
+            if view.contains_virtual(&n.path) {
+                flags |= F_VIRTUAL_LIST;
+            }
+            if parent.is_some_and(|p| (cache.node_flags[p] & F_VIRTUAL_LIST) != 0) {
+                flags |= F_VIRTUAL_ROW;
+            }
+        }
+        let geom = node_geom_hash(view, i, n, modal_mask, has_sticky, is_exiting);
+        cache.geom_hashes.push(geom);
+        cache.node_flags.push(flags);
+
+        if !can_use_prev {
+            continue;
+        }
+        let o = if cache.prev.nodes.get(cursor).is_some_and(|r| r.id == n.id) {
+            Some(cursor)
+        } else {
+            if cache.by_id.is_empty() {
+                cache.by_id.extend(
+                    cache
+                        .prev
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .map(|(oi, r)| (r.id, oi as u32)),
+                );
+            }
+            cache.by_id.get(&n.id).map(|&oi| oi as usize)
+        };
+        let Some(o) = o else { continue };
+        cache.old[i] = o as u32;
+        cursor = o + 1;
+        let r = &cache.prev.nodes[o];
+        let same_epoch = r.epoch == n.epoch();
+        let had_tail = (r.flags & F_HAD_TAIL_CHILD) != 0;
+        if same_epoch && !is_input {
+            cache.own_clean[i] = true;
+            if !had_tail && !cache.tail_anc[i] {
+                cache.content_clean[i] = true;
+            }
+        }
+        let combined = flags | r.flags;
+        if same_epoch
+            && r.geom_hash == geom
+            && (combined & F_DYNAMIC) == 0
+            && !(relations_dirty && (combined & F_HAS_RELATION) != 0)
+            && !(caret_dirty && (combined & F_CARET_BROWSE) != 0)
+            && !(tree_changed && (combined & (F_VIRTUAL_LIST | F_VIRTUAL_ROW)) != 0)
+            && !had_tail
+            && !cache.tail_anc[i]
+        {
+            cache.walk_clean[i] = true;
+        }
+    }
+    cache.open.clear();
+
+    // Step 2: Bottom-up subtree isomorphism & cleanliness propagation.
+    if can_use_prev {
+        for i in (0..n_nodes).rev() {
+            let o = cache.old[i];
+            if cache.tail_anc[i]
+                || o == NONE
+                || (cache.prev.nodes[o as usize].end - o) != (cache.end[i] - i as u32)
+            {
+                cache.content_clean[i] = false;
+                cache.walk_clean[i] = false;
+            }
+            if let Some(p) = nodes[i].parent() {
+                let up = (i - p) as u32;
+                let op = cache.old[p];
+                let same_pos = o != NONE
+                    && op != NONE
+                    && op.checked_add(up) == Some(o)
+                    && cache.prev.nodes[o as usize].up == up;
+                if !same_pos || !cache.content_clean[i] {
+                    cache.content_clean[p] = false;
+                }
+                if !same_pos || !cache.walk_clean[i] {
+                    cache.walk_clean[p] = false;
+                }
+            }
+        }
+    }
+
+    // Step 3: Incremental `content_prints` (hashes only `!own_clean[i]`).
+    #[cfg(test)]
+    let mut stats = A11yWalkStats::default();
+    cache.compute_content_prints(
+        nodes,
+        has_non_contiguous,
+        #[cfg(test)]
+        &mut stats,
+    );
+
+    // Step 4: Top-down walk, jumping over clean subtrees whose inherited context matches.
+    let root_walk = Walk {
+        clip_y: [0.0, view.viewport().1],
+        ..Walk::default()
+    };
+    let mut root_inh = InhState::default();
+    root_inh.walk = root_walk;
+    root_inh.hash = root_inh.compute_hash(Role::Window, true, false);
+
+    cache.next.clear_for_walk(n_nodes, root_walk);
+    cache.long_fields.clear();
+    cache.kid_prints.clear();
+    cache.kid_prints.push(0);
+    cache.slot_is_new.clear();
+    cache.slot_is_new.push(true);
+    cache.child_inh.resize(n_nodes, InhState::default());
+    cache.spoken.clear();
+    cache.open.clear();
+
+    let focused = view.focused_index();
+    let link_focus = view.link_focus();
+    let (mut focus, mut proxy_focus, mut i) = (ROOT, None, 0usize);
+    while i < n_nodes {
+        while let Some(&r) = cache.open.last()
+            && (cache.end[r] as usize) <= i
+        {
+            cache.next.close_node(r);
+            cache.open.pop();
+        }
+        let n = &nodes[i];
+        let entering = n.parent().map_or(root_inh, |p| cache.child_inh[p]);
+        let o = cache.old[i];
+
+        if cache.walk_clean[i]
+            && !entering.parent_is_leaf_control()
+            && o != NONE
+            && cache.prev.nodes[o as usize].inh_hash == entering.hash
+        {
+            let (o, end, cur_slot) = (o as usize, cache.end[i] as usize, entering.walk.slot);
+            let len = end - i;
+            let root_up = n.parent().map_or(0, |p| (i - p) as u32);
+            let r = cache.copy_subtree(i, o, len, cur_slot, root_up);
+            if let Some((sz, level)) = r.top_set_size {
+                let incoming = (sz.get(), level);
+                merge_set_size(&mut cache.next.slots[cur_slot].set_size, incoming);
+                propagate_set_size(&cache.open, &mut cache.next.nodes, cur_slot, incoming);
+            }
+            if let Some(pf) = r.first_proxy_focus {
+                proxy_focus.get_or_insert(pf);
+                propagate_proxy_focus(&cache.open, &mut cache.next.nodes, pf);
+            }
+            if let Some(f) = focused
+                && (i..end).contains(&f)
+                && (cache.prev.nodes[o + (f - i)].flags & F_EMITTED) != 0
+            {
+                let fn_node = &nodes[f];
+                let id = element_id(fn_node.id);
+                focus = link_focus
+                    .filter(|&k| fn_node.text().is_some_and(|t| k < t.cold.links.len()))
+                    .map_or(id, |k| link_id(fn_node.id, k));
+            }
+            #[cfg(test)]
+            {
+                stats.subtrees_skipped += 1;
+                stats.nodes_skipped += len;
+            }
+            i = end;
+            continue;
+        }
+
+        let (own_c, sub_c) = if !has_non_contiguous && cache.content_clean[i] {
+            let prev_r = &cache.prev.nodes[o as usize];
+            (prev_r.own_content, prev_r.sub_content)
+        } else {
+            (cache.own_content[i], cache.content[i])
+        };
+        let (slots_s, kids_s, scrollers_s, sticky_s, modal_s) = (
+            Span::start(cache.next.slots.len()),
+            Span::start(cache.next.kids.len()),
+            Span::start(cache.next.scrollers.len()),
+            Span::start(cache.next.sticky.len()),
+            Span::start(cache.next.modal_live.len()),
+        );
+        let outer_slot = entering.walk.slot;
+        let mut w = entering.walk;
+        let res = {
+            let mut out = WalkOut {
+                slots: &mut cache.next.slots,
+                kids: &mut cache.next.kids,
+                scrollers: &mut cache.next.scrollers,
+                sticky_nodes: &mut cache.next.sticky,
+                long_fields: &mut cache.long_fields,
+                modal_hidden_live: &mut cache.next.modal_live,
+                spoken: &mut cache.spoken,
+                focus: &mut focus,
+                proxy_focus: &mut proxy_focus,
+            };
+            let ctx = WalkCtx {
+                modal_mask,
+                rels,
+                focused,
+                has_sticky,
+            };
+            walk::visit_node(view, i, &mut w, sub_c, &ctx, &mut out)
+        };
+        let mut rec_flags = cache.node_flags[i];
+        if res.emitted {
+            rec_flags |= F_EMITTED;
+            cache.kid_prints[outer_slot] = mix(cache.kid_prints[outer_slot], element_id(n.id).0);
+            cache.kid_prints.push(0);
+            cache.slot_is_new.push(true);
+        }
+        if cache.tail_anc[i] {
+            rec_flags |= F_HAD_TAIL_CHILD;
+        }
+        cache.next.nodes[i] = CachedNode {
+            id: n.id,
+            epoch: n.epoch(),
+            up: n.parent().map_or(0, |p| (i - p) as u32),
+            end: cache.end[i],
+            own_content: own_c,
+            sub_content: sub_c,
+            geom_hash: cache.geom_hashes[i],
+            inh_hash: entering.hash,
+            flags: rec_flags,
+            slots: slots_s,
+            kids: kids_s,
+            scrollers: scrollers_s,
+            sticky: sticky_s,
+            modal_live: modal_s,
+            outer_slot: outer_slot as u32,
+            top_set_size: None,
+            first_proxy_focus: None,
+        };
+        cache.open.push(i);
+        if let Some((target, size, level)) = res.set_size_for_parent {
+            propagate_set_size(&cache.open, &mut cache.next.nodes, target, (size, level));
+        }
+        if let Some(pf) = res.proxy_focus {
+            propagate_proxy_focus(&cache.open, &mut cache.next.nodes, pf);
+        }
+        if (cache.end[i] as usize) > i + 1 || cache.tail_anc[i] {
+            cache.child_inh[i] = step_child_inh(view, i, &entering, w, &cache.next.slots);
+        }
+        #[cfg(test)]
+        {
+            stats.nodes_visited += 1;
+        }
+        i += 1;
+    }
+    while let Some(r) = cache.open.pop() {
+        cache.next.close_node(r);
+    }
+
+    // Step 5: Finalize root and newly visited slots (copied slots keep their final pre-mute print).
+    cache.next.slots[0].print = walk::root_print(view);
+    for (k, s) in cache.next.slots.iter_mut().enumerate() {
+        if cache.slot_is_new[k] {
+            s.print = mix(
+                mix(s.print, cache.kid_prints[k]),
+                s.set_size.map_or(0, |(sz, _)| sz as u64 + 1),
+            );
+        }
+    }
+
+    std::mem::swap(&mut cache.prev, &mut cache.next);
+    cache.focus = proxy_focus.unwrap_or(focus).0;
+    cache.proxy_focus = proxy_focus;
+    cache.scale_bits = scale_bits;
+    cache.web_focus = web_focus;
+    cache.prev_commits = commits;
+    cache.prev_live_text_gen = live_text_gen;
+    cache.prev_nodes_gen = nodes_gen;
+    cache.prev_caret_sel_hash = caret_sel_hash;
+    cache.prev_modal_active = modal_active;
+    cache.prev_has_exiting = has_any_exiting;
+    cache.prev_focused = focused.and_then(NodeIx::from_usize);
+    for &mut (i, ref mut s0, ref mut s1, ref mut hash) in &mut cache.live_geom_watch {
+        let slots = &cache.prev.slots[cache.prev.nodes[i].slots.range()];
+        let first = slots.iter().filter_map(|s| s.element).find(|&e| e != i);
+        let last = first.and_then(|f| {
+            slots
+                .iter()
+                .rev()
+                .filter_map(|s| s.element)
+                .find(|&e| e != i && e != f)
+        });
+        *s0 = first.map_or(NONE, |e| e as u32);
+        *s1 = last.map_or(NONE, |e| e as u32);
+        *hash = live_geom_hash(view, i, *s0, *s1);
+    }
+
+    A11yWalkOutcome {
+        relations_dirty: full || relations_dirty,
+        #[cfg(test)]
+        stats,
+    }
+}

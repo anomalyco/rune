@@ -395,7 +395,7 @@ fn turn_scope_with_key_wraps_blur_and_focus_without_nesting() {
 
 #[test]
 fn standalone_runtime_and_size_invariants_hold() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert!(Tx::default().cold().is_none());
 

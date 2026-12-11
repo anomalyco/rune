@@ -7,4 +7,6 @@ mod fill_resume_tests;
 #[cfg(test)]
 mod live_tail_tests;
 pub(super) mod row_reorder;
+#[cfg(test)]
+mod visible_jump_tests;
 pub(super) mod window;

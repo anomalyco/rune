@@ -775,3 +775,83 @@ fn create_frame_encoder_caches_backend_and_retires_finished_work() {
     assert!(gpu.is_lost());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
+    use crate::render::{
+        BackdropFilterDraw, ElementShaderDraw, LayerMaskDraw, LayerMotionBlurDraw,
+        LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, ScrollFadeBlurEdge, ScrollFadeExemptRange,
+    };
+    use rune_render::ShaderSpec;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    let shader = ElementShaderDraw::new(
+        1,
+        ShaderSpec::new("@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4(1.0); }"),
+        [64.0, 64.0],
+        [0.0, 0.0, 64.0, 64.0],
+        1.0,
+        0.25,
+        [[0.0; 4]; 16],
+        0,
+    );
+    let mask = LayerMaskDraw::new(2, [0.0, 0.0, 64.0, 64.0], 0.0, &[(0.0, 0.0), (1.0, 1.0)]);
+    let mb = LayerMotionBlurDraw::new(
+        3,
+        [0.0, 0.0, 64.0, 64.0],
+        [32.0, 32.0],
+        [8.0, 0.0],
+        [0.0; 4],
+        16.0,
+        true,
+    )
+    .expect("active motion blur");
+    let mut sfb = LayerScrollFadeBlurDraw::new(
+        4,
+        [0.0, 0.0, 128.0, 128.0],
+        [
+            ScrollFadeBlurEdge::default(),
+            ScrollFadeBlurEdge { strip_width_px: 20.0, sigma_edge_px: 3.0 },
+            ScrollFadeBlurEdge::default(),
+            ScrollFadeBlurEdge::default(),
+        ],
+    )
+    .expect("active scroll fade blur");
+    sfb.exempt_ranges.push(ScrollFadeExemptRange { start: 5, end: 8, edge_mask: 0b0010 });
+    sfb.refresh_hash();
+    let bf = BackdropFilterDraw::new(9, crate::ColorMatrix::brightness(1.2));
+
+    renderer.core.sync_effect_slices(
+        std::slice::from_ref(&shader),
+        std::slice::from_ref(&mask),
+        std::slice::from_ref(&mb),
+        std::slice::from_ref(&sfb),
+        std::slice::from_ref(&bf),
+    );
+    let exempt_ptr_before = renderer.core.layers.pending_scroll_fade_blurs[0].exempt_ranges.as_ptr();
+
+    // Identical second sync (as between `prepare_gpu_resources_with` and `draw_default_ui`) skips cloning.
+    renderer.core.sync_effect_slices(
+        std::slice::from_ref(&shader),
+        std::slice::from_ref(&mask),
+        std::slice::from_ref(&mb),
+        std::slice::from_ref(&sfb),
+        std::slice::from_ref(&bf),
+    );
+    assert_eq!(
+        renderer.core.layers.pending_scroll_fade_blurs[0].exempt_ranges.as_ptr(),
+        exempt_ptr_before,
+        "identical sync_effect_slices must not re-clone LayerScrollFadeBlurDraw::exempt_ranges",
+    );
+
+    // Mutating any slice propagates immediately.
+    let mask2 = LayerMaskDraw::new(2, [0.0, 0.0, 64.0, 64.0], 1.0, &[(0.0, 0.0), (1.0, 1.0)]);
+    renderer.core.sync_effect_slices(&[], &[mask2.clone()], &[], &[], &[]);
+    assert!(renderer.core.layers.pending_shaders.is_empty());
+    assert_eq!(renderer.core.layers.pending_masks, vec![mask2]);
+    assert!(renderer.core.layers.pending_motion_blurs.is_empty());
+    assert!(renderer.core.layers.pending_scroll_fade_blurs.is_empty());
+    assert!(renderer.core.layers.pending_backdrop_filters.is_empty());
+}

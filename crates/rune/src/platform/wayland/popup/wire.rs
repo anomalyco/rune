@@ -5,7 +5,6 @@
 //! Kept `pub(crate)` so raw `Copy` window handles never escape to public callers.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -13,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use rustc_hash::FxHashMap;
 use winit::platform::wayland::WindowExtWayland;
 use winit::window::Window;
 
@@ -29,7 +29,7 @@ use controller::DisplayPopups;
 #[cfg(test)]
 pub(crate) use types::MAX_PENDING_EVENTS_PER_HOST;
 use types::SurfaceMode;
-pub(crate) use types::{OpenWireResult, WireGrabRequest, WirePopupEvent, WirePopupKey};
+pub(crate) use types::{OpenWireResult, WireGrabRequest, WireKeyEvent, WirePopupEvent, WirePopupKey};
 
 use super::positioner::{ParentGeometry, requires_viewport_scale};
 use super::surface;
@@ -42,10 +42,10 @@ use crate::runtime::RuntimeCore;
 
 /// Maps each live `wl_display` pointer registered by Rune's event loop (or a wire test) to the
 /// exact thread allowed to wrap and touch it.
-static DISPLAY_OWNERS: OnceLock<Mutex<HashMap<usize, ThreadId>>> = OnceLock::new();
+static DISPLAY_OWNERS: OnceLock<Mutex<FxHashMap<usize, ThreadId>>> = OnceLock::new();
 
-fn display_owners() -> &'static Mutex<HashMap<usize, ThreadId>> {
-    DISPLAY_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn display_owners() -> &'static Mutex<FxHashMap<usize, ThreadId>> {
+    DISPLAY_OWNERS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 /// Registers the current thread as the sole UI thread allowed to access `display_ptr`.
@@ -74,11 +74,11 @@ fn verify_display_thread(
 thread_local! {
     /// One cached `xdg_wm_base` + `wl_compositor` popup controller per `wl_display` pointer on
     /// the UI thread, torn down in [`shutdown`] strictly before winit closes the display.
-    static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> =
-        RefCell::new(HashMap::new());
+    static CONTROLLERS: RefCell<FxHashMap<usize, DisplaySlot>> =
+        RefCell::new(FxHashMap::default());
     /// Wakers registered before a display's controller has been lazily created.
-    static PENDING_WAKERS: RefCell<HashMap<(usize, u64), Rc<dyn Fn()>>> =
-        RefCell::new(HashMap::new());
+    static PENDING_WAKERS: RefCell<FxHashMap<(usize, u64), Rc<dyn Fn()>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 enum DisplaySlot {

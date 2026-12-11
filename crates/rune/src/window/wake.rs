@@ -44,8 +44,8 @@ pub(crate) enum WakeEvent {
     Opacity(usize, crate::window::opacity::OpacityRequest),
     BindOpacity(usize, Box<crate::live::Bound>),
     /// Windows/macOS: the window's or an overlay's swap chain / Metal frame slot can take the
-    /// frame it waits for (`slot`, monotonic retry `ticket` on macOS or `0` on Windows).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// frame it waits for (`slot`, monotonic non-zero `ticket`).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     FrameSlot(usize, u64),
     /// The app was reopened (macOS: its Dock icon clicked; Windows: launched again while it
     /// runs, see `single_instance`); for `Windows`, not one host.
@@ -106,6 +106,11 @@ pub(crate) enum WakeEvent {
     /// `El::system_material` native vs fallback state.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     MaterialPolicyChanged,
+    /// Windows: `WM_WTSSESSION_CHANGE` signalled a console/RDP attach or desktop unlock;
+    /// revalidate live GPU/DirectComposition surfaces without unconditionally recreating healthy
+    /// devices.
+    #[cfg(target_os = "windows")]
+    SessionRevalidate,
     /// Desktop dev restart handoff: run `App::dev_state` save hooks on the UI thread and write
     /// the snapshot off-thread, acknowledging on the optional channel once flushed.
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]

@@ -32,12 +32,19 @@ pub(super) struct KeyIndex {
 struct NodesId {
     commit: u64,
     len: usize,
-    at: *const Node,
+    at: std::ptr::NonNull<Node>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Option<NodesId>>() == 24);
 
 impl NodesId {
     fn of(nodes: &[Node], commit: u64) -> Self {
-        NodesId { commit, len: nodes.len(), at: nodes.as_ptr() }
+        NodesId {
+            commit,
+            len: nodes.len(),
+            at: std::ptr::NonNull::from(nodes).cast::<Node>(),
+        }
     }
 }
 

@@ -123,10 +123,15 @@ pub struct SortableItem {
 impl SortableItem {
     /// Creates a sortable item with a stable `id`, accessible `label` (used for screen-reader
     /// announcements and `El::label`), and arbitrary `content` element.
+    #[inline]
     pub fn new(id: impl Into<String>, label: impl Into<String>, content: El) -> Self {
+        Self::new_inner(id.into(), label.into(), content)
+    }
+
+    fn new_inner(id: String, label: String, content: El) -> Self {
         Self {
-            id: id.into(),
-            label: label.into(),
+            id,
+            label,
             description: None,
             content,
             selected: false,
@@ -313,10 +318,15 @@ pub struct SortableGroup {
 
 impl SortableGroup {
     /// Creates a new group with a stable `id` and display/accessible `label`.
+    #[inline]
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new_inner(id.into(), label.into())
+    }
+
+    fn new_inner(id: String, label: String) -> Self {
         Self {
-            id: id.into(),
-            label: label.into(),
+            id,
+            label,
             description: None,
             header: None,
             collapsed: false,
@@ -527,7 +537,7 @@ pub(crate) fn build_ghost_el(
 pub(crate) fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
     el().key(format!("{list_key}-drop-bar"))
         .h(2.0)
-        .radius(1.0)
+        .radius(k.radius_xs().min(1.0))
         .fill(k.c.border_focus)
         .transition(Transition::none())
         .motion_intent(MotionIntent::CUT)

@@ -6,8 +6,9 @@
 //! When disabled (default in ordinary builds), the hot draw/upload paths execute a single relaxed
 //! atomic load and perform zero per-glyph work or heap allocations.
 
-use std::sync::Mutex;
+use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use super::classify::{GlyphInstanceClass, GlyphStyleKey, classify_glyph_instance};
 use super::{RunKind, RunPipeline};
@@ -205,6 +206,18 @@ pub struct GlyphPackStats {
     pub staging_direct_writes: u64,
     /// Staging non-direct writes observed across tracked instance uploads.
     pub staging_staged_writes: u64,
+
+    // -- Actual Phase 2 compact gray-glyph draws & uploads --
+    /// Emitted compact `24 B` gray-glyph draw calls executed via `vs_glyph_compact`.
+    pub compact_drawn_runs: u64,
+    /// Total gray-glyph instances drawn through the `24 B` compact GPU stream.
+    pub compact_drawn_glyphs: u64,
+    /// Actual `24 B` compact glyph records written to the compact GPU vertex buffer.
+    pub compact_upload_glyphs: u64,
+    /// Actual bytes written to the compact GPU glyph vertex buffer (`compact_upload_glyphs * 24`).
+    pub compact_upload_bytes: u64,
+    /// Actual bytes written to the compact GPU style uniform buffer (`styles * 64`).
+    pub compact_style_upload_bytes: u64,
 }
 
 #[inline]
@@ -258,6 +271,11 @@ impl GlyphPackStats {
             gpu_instances_cap_bytes: 0,
             staging_direct_writes: 0,
             staging_staged_writes: 0,
+            compact_drawn_runs: 0,
+            compact_drawn_glyphs: 0,
+            compact_upload_glyphs: 0,
+            compact_upload_bytes: 0,
+            compact_style_upload_bytes: 0,
         }
     }
 
@@ -501,6 +519,11 @@ impl GlyphPackStats {
             actual_upload_bytes,
             staging_direct_writes,
             staging_staged_writes,
+            compact_drawn_runs,
+            compact_drawn_glyphs,
+            compact_upload_glyphs,
+            compact_upload_bytes,
+            compact_style_upload_bytes,
         );
         self.cpu_instances_cap_bytes = self.cpu_instances_cap_bytes.max(o.cpu_instances_cap_bytes);
         self.gpu_instances_cap_bytes = self.gpu_instances_cap_bytes.max(o.gpu_instances_cap_bytes);
@@ -508,22 +531,23 @@ impl GlyphPackStats {
 
     /// Formats a single-line telemetry summary suitable for `frame-profile` logs.
     pub fn format_summary(&self) -> String {
-        let pct = self
-            .eligible_glyph_pct()
-            .map_or_else(|| "n/a".to_owned(), |p| format!("{p:.1}%"));
+        struct FmtPct(Option<f64>);
+        impl fmt::Display for FmtPct {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self.0 {
+                    Some(p) => write!(f, "{p:.1}%"),
+                    None => f.write_str("n/a"),
+                }
+            }
+        }
+        struct FmtBucket(GlyphPackReasonBucket);
+        impl fmt::Display for FmtBucket {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}/{}", self.0.draws, self.0.glyphs)
+            }
+        }
+        let pct = FmtPct(self.eligible_glyph_pct());
         let r = &self.reject_reasons;
-        let b = |x: GlyphPackReasonBucket| format!("{}/{}", x.draws, x.glyphs);
-        let reasons = format!(
-            "lcd={} rot={} emoji={} fade={} mixed={} style_ovf={} pass={} other={}",
-            b(r.subpixel_lcd),
-            b(r.rotated_transformed),
-            b(r.color_emoji),
-            b(r.gradient_clip_fade),
-            b(r.mixed_with_non_glyph),
-            b(r.style_table_overflow),
-            b(r.non_plain_pass),
-            b(r.invalid_or_other_glyph),
-        );
         let (d, i, g, ge) = (
             self.emitted_draws,
             self.emitted_instances,
@@ -560,13 +584,32 @@ impl GlyphPackStats {
             self.cpu_instances_cap_bytes,
             self.gpu_instances_cap_bytes,
         );
-        format!(
+        let (cr, cg, cub, csb) = (
+            self.compact_drawn_runs,
+            self.compact_drawn_glyphs,
+            self.compact_upload_bytes,
+            self.compact_style_upload_bytes,
+        );
+        let mut out = String::with_capacity(320);
+        write!(
+            out,
             "draws={d} inst={i} glyphs={g} gray_elig={ge} whole_runs={wr}/{wg} ({pct}) \
-             non_elig={nd}/{ng} [{reasons}] unmeasured={ud}/{ug} \
-             bytes={cb}B->{hb}B+{sb}B(style) save={gs}B(gross)/{ns}B(net) \
+             non_elig={nd}/{ng} [lcd={} rot={} emoji={} fade={} mixed={} style_ovf={} pass={} other={}] \
+             unmeasured={ud}/{ug} bytes={cb}B->{hb}B+{sb}B(style) save={gs}B(gross)/{ns}B(net) \
+             compact={cr}/{cg}/up:{cub}B+{csb}B \
              spans=split:{sp}/unsplit:{un} binds=pipe:{pb}/bg:{bg}/vb:{vb} \
-             upload={us}spans/{ub}B cap=cpu:{cc}B/gpu:{gc}B"
+             upload={us}spans/{ub}B cap=cpu:{cc}B/gpu:{gc}B",
+            FmtBucket(r.subpixel_lcd),
+            FmtBucket(r.rotated_transformed),
+            FmtBucket(r.color_emoji),
+            FmtBucket(r.gradient_clip_fade),
+            FmtBucket(r.mixed_with_non_glyph),
+            FmtBucket(r.style_table_overflow),
+            FmtBucket(r.non_plain_pass),
+            FmtBucket(r.invalid_or_other_glyph),
         )
+        .ok();
+        out
     }
 }
 
@@ -601,9 +644,8 @@ impl GlyphPackRecorder {
     }
 
     pub fn merge(&self, local: &GlyphPackStats) {
-        if let Ok(mut guard) = self.stats.lock() {
-            guard.merge(local);
-        }
+        let mut guard = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.merge(local);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -616,6 +658,8 @@ impl GlyphPackRecorder {
         uploaded_instances: u64,
         cpu_cap_bytes: u64,
         gpu_cap_bytes: u64,
+        compact_upload_glyphs: u64,
+        compact_style_upload_bytes: u64,
     ) {
         let direct = after.direct.saturating_sub(before.direct);
         let staged = after
@@ -631,25 +675,25 @@ impl GlyphPackRecorder {
         local.gpu_instances_cap_bytes = gpu_cap_bytes;
         local.staging_direct_writes = direct;
         local.staging_staged_writes = staged;
+        local.compact_upload_glyphs = compact_upload_glyphs;
+        local.compact_upload_bytes = compact_upload_glyphs * COMPACT_GLYPH_BYTES;
+        local.compact_style_upload_bytes = compact_style_upload_bytes;
         self.merge(&local);
         #[cfg(feature = "frame-profile")]
         crate::record_glyph_pack_report(&local);
     }
 
     pub fn snapshot(&self) -> GlyphPackStats {
-        self.stats.lock().map(|g| *g).unwrap_or_default()
+        *self.stats.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn take(&self) -> GlyphPackStats {
-        self.stats
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default()
+        let mut guard = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
     }
 
     pub fn reset(&self) {
-        if let Ok(mut guard) = self.stats.lock() {
-            *guard = GlyphPackStats::new();
-        }
+        let mut guard = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = GlyphPackStats::new();
     }
 }

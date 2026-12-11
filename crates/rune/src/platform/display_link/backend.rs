@@ -19,7 +19,7 @@ use super::timing::{cv_period_ns, nominal_period_ns, target_time};
 use crate::platform::display_link_machine::ThermalState;
 use crate::platform::promotion::{
     CaDisplayLink, FrameRateRange, PromotionHint, ca_period_ns, current_media_time,
-    media_target_time, media_tick_age, resolve_ca_target_secs,
+    media_target_time, media_tick_age, promotion_hint_range, resolve_ca_target_secs,
 };
 use crate::time::Instant;
 
@@ -53,10 +53,15 @@ impl NativeBackend {
         }
     }
 
-    pub(super) fn sync_promotion(&mut self, running: bool, desired: Option<FrameRateRange>) {
+    pub(super) fn sync_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
         match self {
-            Self::Ca(ca) if running => ca.set_desired_range(desired),
-            Self::Cv { promotion, .. } => promotion.sync(desired),
+            Self::Ca(ca) if active => ca.set_desired_range(desired),
+            Self::Cv { promotion, .. } => {
+                // `PromotionHint` is a sidecar `CADisplayLink` used only to vote > 60 Hz ProMotion
+                // beside `CVDisplayLink`; sub-60 Hz ranges only pace callbacks on `CaDisplayLink`
+                // and must not allocate a sidecar link on 60 Hz displays.
+                promotion.sync(promotion_hint_range(desired));
+            }
             Self::Ca(_) => {}
         }
     }
@@ -189,6 +194,9 @@ unsafe extern "C-unwind" fn tick(
 ) -> CVReturn {
     // SAFETY: CoreVideo borrows the boxed context until DisplayLink::drop stops the link.
     let callback = unsafe { &*context.cast::<Callback>() };
+    if callback.is_stopped() {
+        return 0;
+    }
     // SAFETY: CoreVideo provides a valid timestamp for this callback invocation.
     let output = unsafe { output.as_ref() };
     if let Some(ns) = cv_period_ns(output.videoRefreshPeriod, output.videoTimeScale) {
@@ -217,6 +225,9 @@ pub(super) fn on_ca_tick(
     target_timestamp: f64,
     duration: f64,
 ) {
+    if callback.is_stopped() {
+        return;
+    }
     if let Some(ns) = ca_period_ns(timestamp, target_timestamp, duration) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
@@ -266,7 +277,7 @@ pub(super) fn resolve_tick(
     raw_target: u64,
     raw_fired: u64,
     host_frequency: f64,
-    is_fresh: impl FnOnce(Duration) -> bool,
+    is_fresh: impl FnOnce(Duration, Duration) -> bool,
 ) -> (Option<Instant>, bool) {
     if raw_target == 0 {
         return (None, false);
@@ -275,15 +286,10 @@ pub(super) fn resolve_tick(
         Some(NativeBackend::Ca(_)) => {
             let media_now = current_media_time();
             let age = media_tick_age(media_now, f64::from_bits(raw_fired));
-            if is_fresh(age) {
-                (
-                    Some(media_target_time(
-                        now,
-                        media_now,
-                        f64::from_bits(raw_target),
-                    )),
-                    false,
-                )
+            let target = media_target_time(now, media_now, f64::from_bits(raw_target));
+            let lead = target.saturating_duration_since(now);
+            if is_fresh(age, lead) {
+                (Some(target), false)
             } else {
                 (None, true)
             }
@@ -295,11 +301,10 @@ pub(super) fn resolve_tick(
             } else {
                 Duration::ZERO
             };
-            if is_fresh(age) {
-                (
-                    Some(target_time(now, host_now, raw_target, host_frequency)),
-                    false,
-                )
+            let target = target_time(now, host_now, raw_target, host_frequency);
+            let lead = target.saturating_duration_since(now);
+            if is_fresh(age, lead) {
+                (Some(target), false)
             } else {
                 (None, true)
             }

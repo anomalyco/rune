@@ -5,6 +5,9 @@ mod encoders;
 mod pace;
 mod retire;
 
+#[cfg(test)]
+mod tests;
+
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -23,13 +26,52 @@ pub(super) use self::pace::{FrameEntry, IN_FLIGHT, PaceWake};
 
 /// Emptied keep lists kept for the next encoders, so a steady frame allocates none.
 const SPARE_KEEPS: usize = 8;
+/// Hard spike threshold: capacities above this shrink immediately when `used <= capacity / 4`.
+const KEEP_SHRINK_THRESHOLD: usize = 2048;
+/// Soft spike threshold: capacities above this shrink after `KEEP_SMALL_STREAK` consecutive
+/// small-use recycles (`used <= capacity / 4`), avoiding per-frame grow/shrink thrash on
+/// sustained medium frames.
+const KEEP_SOFT_THRESHOLD: usize = 512;
+const KEEP_SMALL_STREAK: u8 = 4;
+const KEEP_SHRINK_TARGET: usize = 128;
+
+fn trim_reused_vec<T>(vec: &mut Vec<T>, used: usize, small_streak: &mut u8) {
+    let cap = vec.capacity();
+    if cap > KEEP_SHRINK_THRESHOLD && used <= cap / 4 {
+        vec.shrink_to(KEEP_SHRINK_TARGET);
+        *small_streak = 0;
+    } else if cap > KEEP_SOFT_THRESHOLD && used <= cap / 4 {
+        *small_streak = small_streak.saturating_add(1);
+        if *small_streak >= KEEP_SMALL_STREAK {
+            vec.shrink_to(KEEP_SHRINK_TARGET);
+            *small_streak = 0;
+        }
+    } else {
+        *small_streak = 0;
+    }
+}
+
+/// Width of the inline recent-pointer coalescing rings in [`Keep`] (must be a power of two).
+const KEEP_RECENT: usize = 8;
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
 /// usage guards decremented when the buffer retires or is dropped.
+///
+/// Two 8-way recent-pointer rings (`recent_obj`, `recent_tex`) coalesce repeated retentions of
+/// the same resource within one command buffer into a single `Arc` clone and a single
+/// `texture_uses` atomic increment/decrement pair. Retained items stay alive until [`Keep::clear`]
+/// (or transfer via [`Keep::append`]), so an address in the ring cannot be freed or reused while
+/// present.
 #[derive(Debug, Default)]
 pub(super) struct Keep {
     objects: Vec<Arc<dyn Any + Send + Sync>>,
     texture_uses: Vec<Arc<AtomicUsize>>,
+    recent_obj: [usize; KEEP_RECENT],
+    recent_tex: [usize; KEEP_RECENT],
+    recent_obj_next: u8,
+    recent_tex_next: u8,
+    objects_small_streak: u8,
+    texture_uses_small_streak: u8,
 }
 
 impl Keep {
@@ -37,20 +79,74 @@ impl Keep {
         Keep {
             objects: Vec::with_capacity(capacity),
             texture_uses: Vec::new(),
+            recent_obj: [0; KEEP_RECENT],
+            recent_tex: [0; KEEP_RECENT],
+            recent_obj_next: 0,
+            recent_tex_next: 0,
+            objects_small_streak: 0,
+            texture_uses_small_streak: 0,
         }
     }
 
+    #[inline]
+    fn record_obj(&mut self, addr: usize) {
+        const { assert!(KEEP_RECENT.is_power_of_two()) };
+        let idx = usize::from(self.recent_obj_next);
+        self.recent_obj[idx] = addr;
+        self.recent_obj_next = ((idx + 1) & (KEEP_RECENT - 1)) as u8;
+    }
+
+    #[inline]
+    fn record_tex(&mut self, addr: usize) {
+        const { assert!(KEEP_RECENT.is_power_of_two()) };
+        let idx = usize::from(self.recent_tex_next);
+        self.recent_tex[idx] = addr;
+        self.recent_tex_next = ((idx + 1) & (KEEP_RECENT - 1)) as u8;
+    }
+
+    #[inline]
+    fn clear_recent(&mut self) {
+        self.recent_obj = [0; KEEP_RECENT];
+        self.recent_tex = [0; KEEP_RECENT];
+        self.recent_obj_next = 0;
+        self.recent_tex_next = 0;
+    }
+
     pub(super) fn push(&mut self, item: Arc<dyn Any + Send + Sync>) {
+        let addr = Arc::as_ptr(&item).cast::<()>().addr();
+        if self.recent_obj.contains(&addr) {
+            return;
+        }
+        self.record_obj(addr);
         self.objects.push(item);
     }
 
+    /// Retains `item` without cloning its `Arc` when its pointer is already in the recent ring.
+    #[inline]
+    pub(super) fn retain<T: Any + Send + Sync>(&mut self, item: &Arc<T>) {
+        let addr = Arc::as_ptr(item).addr();
+        if self.recent_obj.contains(&addr) {
+            return;
+        }
+        self.record_obj(addr);
+        self.objects
+            .push(Arc::clone(item) as Arc<dyn Any + Send + Sync>);
+    }
+
     pub(super) fn extend(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) {
-        self.objects.extend(items);
+        for item in items {
+            self.push(item);
+        }
     }
 
     pub(super) fn use_texture(&mut self, uses: &Arc<AtomicUsize>) {
+        let addr = Arc::as_ptr(uses).addr();
+        if self.recent_tex.contains(&addr) {
+            return;
+        }
+        self.record_tex(addr);
         uses.fetch_add(1, Ordering::AcqRel);
-        self.texture_uses.push(uses.clone());
+        self.texture_uses.push(Arc::clone(uses));
     }
 
     pub(super) fn texture_use_count(&self, uses: &Arc<AtomicUsize>) -> usize {
@@ -67,13 +163,26 @@ impl Keep {
     pub(super) fn append(&mut self, other: &mut Self) {
         self.objects.append(&mut other.objects);
         self.texture_uses.append(&mut other.texture_uses);
+        other.clear_recent();
     }
 
     pub(super) fn clear(&mut self) {
+        self.clear_recent();
         for uses in self.texture_uses.drain(..) {
             uses.fetch_sub(1, Ordering::AcqRel);
         }
         self.objects.clear();
+    }
+
+    /// Empties the keep list and trims spike-bloated backing storage before returning it to
+    /// `State::spare` (immediately above 2048 when `used <= cap / 4`, or after 4 consecutive
+    /// small-use recycles above 512 so sustained medium frames do not thrash).
+    pub(super) fn clear_for_reuse(&mut self) {
+        let objects_used = self.objects.len();
+        let textures_used = self.texture_uses.len();
+        self.clear();
+        trim_reused_vec(&mut self.objects, objects_used, &mut self.objects_small_streak);
+        trim_reused_vec(&mut self.texture_uses, textures_used, &mut self.texture_uses_small_streak);
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -83,6 +192,16 @@ impl Keep {
     #[cfg(test)]
     pub(super) fn as_ptr(&self) -> *const Arc<dyn Any + Send + Sync> {
         self.objects.as_ptr()
+    }
+
+    #[cfg(test)]
+    pub(super) fn objects_len(&self) -> usize {
+        self.objects.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn texture_uses_len(&self) -> usize {
+        self.texture_uses.len()
     }
 }
 
@@ -148,7 +267,7 @@ pub(crate) struct State {
     running: usize,
     pub(super) frames: VecDeque<FrameEntry>,
     pub(super) spare: Vec<Keep>,
-    pace_waiter: Option<Arc<PaceWaiter>>,
+    pace_thread: crate::pace_state::PaceThreadState<Arc<PaceWaiter>>,
 }
 
 impl State {
@@ -244,9 +363,10 @@ impl Shared {
         self.lock().take_keep(32)
     }
 
-    /// Empties `keep`, releasing what it held, and saves it for a later encoder.
+    /// Empties `keep`, releasing what it held, trims spike-bloated capacities, and saves it for
+    /// a later encoder.
     pub(super) fn recycle(&self, mut keep: Keep) {
-        keep.clear();
+        keep.clear_for_reuse();
         if keep.capacity() == 0 {
             return;
         }
@@ -275,7 +395,7 @@ impl Drop for Shared {
         let waiter = {
             let mut st = self.lock();
             self.flush_pre_submit(&mut st);
-            st.pace_waiter.take()
+            crate::pace_state::step(&mut st.pace_thread, crate::pace_state::PaceThreadEvent::Close)
         };
         if let Some(waiter) = waiter {
             waiter.close();

@@ -38,7 +38,7 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let left = n.target[0] + n.inset[0];
+    let left = n.target[0] + rt.core().tree.tables.node_inset(n)[0];
     if byte == 0 {
         return left + 0.5;
     }
@@ -672,7 +672,7 @@ fn live_text_live_text_reflow_and_memo_freeze_and_unfreeze_cleanly() {
 }
 #[test]
 fn container_subtree_opt_in_child_opt_out_and_text_input_untouched() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 
     struct SubtreeState {

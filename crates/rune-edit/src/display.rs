@@ -54,7 +54,8 @@ impl TextEdit {
         } else if s >= b {
             vec![((s - del_len + ins_len) as u32, (e - del_len + ins_len) as u32)]
         } else {
-            let mut out = Vec::new();
+            // At most the part before the preedit and the part after it.
+            let mut out = Vec::with_capacity(2);
             if s < a {
                 out.push((s as u32, a as u32));
             }
@@ -232,6 +233,23 @@ impl TextEdit {
         (spans, strikes, links, display_blocks)
     }
 
+    /// Map a model byte range `start..end` (in `self.text`) onto `self.display().0` byte ranges
+    /// using a pre-fetched `map` from [`Self::display_map_cow`], emitting each merged segment
+    /// without rebuilding the map or allocating a temporary `Vec`.
+    #[doc(hidden)]
+    pub fn for_each_display_range_in(
+        &self,
+        map: &DisplayMap,
+        start: usize,
+        end: usize,
+        emit: impl FnMut(u32, u32),
+    ) {
+        if self.is_masked() {
+            return;
+        }
+        Self::for_each_display_range(&self.text, map, start, end, emit);
+    }
+
     fn for_each_display_range(
         text: &str,
         map: &DisplayMap,
@@ -250,9 +268,7 @@ impl TextEdit {
         if map.is_identity() {
             emit(s as u32, e as u32);
         } else {
-            for (ds, de) in map.map_range(s, e) {
-                emit(ds, de);
-            }
+            map.for_each_mapped_range(s, e, emit);
         }
     }
 
@@ -387,7 +403,7 @@ impl TextEdit {
         }
         let (disp_text, _) = self.display();
         let map = self.display_map_cow();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.soft_breaks.len());
         let mut line_idx = 0u32;
         let mut cursor = LineCursor::new(&self.text);
         for (i, b) in disp_text.bytes().enumerate() {

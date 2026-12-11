@@ -9,11 +9,16 @@ const LINE_CAP: usize = 256;
 const READ_BUF: usize = 4096;
 
 #[cfg(target_os = "linux")]
-pub(crate) fn usage() -> Usage {
-    let mut out = match std::fs::File::open("/proc/self/status") {
+pub(crate) fn memory_usage() -> Usage {
+    match std::fs::File::open("/proc/self/status") {
         Ok(file) => parse_proc_status_reader(file),
         Err(_) => Usage::default(),
-    };
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn usage() -> Usage {
+    let mut out = memory_usage();
     out.cpu_time = read_cpu_time();
     out
 }
@@ -74,7 +79,12 @@ pub(crate) fn duration_from_timevals(
 /// Uses fixed stack buffers only: lines longer than `LINE_CAP` bytes are skipped cleanly,
 /// non-UTF-8 bytes in unrelated lines (such as `Name:`) are ignored, and an unterminated
 /// trailing line or I/O failure is rejected.
+#[inline]
 pub(crate) fn parse_proc_status_reader(mut reader: impl Read) -> Usage {
+    parse_proc_status_reader_inner(&mut reader)
+}
+
+fn parse_proc_status_reader_inner(reader: &mut dyn Read) -> Usage {
     let mut out = Usage::default();
     let mut read_buf = [0u8; READ_BUF];
     let mut line = [0u8; LINE_CAP];
@@ -123,7 +133,7 @@ fn parse_status_line(mut line: &[u8], out: &mut Usage) {
 }
 
 fn parse_kb_bytes(rest: &[u8]) -> Option<u64> {
-    let trimmed = trim_ascii_whitespace(rest);
+    let trimmed = rest.trim_ascii();
     let digit_end = trimmed.iter().take_while(|b| b.is_ascii_digit()).count();
     if digit_end == 0 {
         return None;
@@ -133,7 +143,7 @@ fn parse_kb_bytes(rest: &[u8]) -> Option<u64> {
     if !rest_after_digits.first().is_some_and(u8::is_ascii_whitespace) {
         return None;
     }
-    if trim_ascii_whitespace(rest_after_digits) != b"kB" {
+    if rest_after_digits.trim_ascii() != b"kB" {
         return None;
     }
     let mut kib = 0u64;
@@ -141,22 +151,4 @@ fn parse_kb_bytes(rest: &[u8]) -> Option<u64> {
         kib = kib.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
     }
     kib.checked_mul(1024)
-}
-
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
 }

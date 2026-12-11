@@ -1,6 +1,6 @@
 //! Display change events (`DisplayEvent`) and cross-platform watcher backing `App::on_displays`.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::windows::Display;
 
@@ -34,7 +34,8 @@ enum DisplayKey<'a> {
 }
 
 fn build_keys(displays: &[Display]) -> Vec<DisplayKey<'_>> {
-    let mut seen_fallback: HashMap<Option<&str>, usize> = HashMap::new();
+    // Lazily allocated: only displays with neither a native nor a synthetic id insert.
+    let mut seen_fallback: FxHashMap<Option<&str>, usize> = FxHashMap::default();
     displays
         .iter()
         .map(|d| {
@@ -49,6 +50,38 @@ fn build_keys(displays: &[Display]) -> Vec<DisplayKey<'_>> {
             }
         })
         .collect()
+}
+
+/// Display counts at or below this look keys up by a linear scan: no hashing and no map
+/// allocation on every Wayland/X11 `poll` for the usual one to four displays.
+const LINEAR_KEYS_MAX: usize = 16;
+
+/// Key → index lookup over one snapshot's keys, last index winning for a repeated key (as
+/// collecting into a map would).
+enum KeyIndex<'k, 'a> {
+    Linear(&'k [DisplayKey<'a>]),
+    Hashed(FxHashMap<&'k DisplayKey<'a>, usize>),
+}
+
+impl<'k, 'a> KeyIndex<'k, 'a> {
+    fn new(keys: &'k [DisplayKey<'a>]) -> Self {
+        if keys.len() <= LINEAR_KEYS_MAX {
+            return Self::Linear(keys);
+        }
+        // Keys come from the OS's display list (trusted), so Fx hashing is HashDoS-safe here.
+        let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+        for (i, k) in keys.iter().enumerate() {
+            map.insert(k, i);
+        }
+        Self::Hashed(map)
+    }
+
+    fn get(&self, key: &DisplayKey<'a>) -> Option<usize> {
+        match self {
+            Self::Linear(keys) => keys.iter().rposition(|k| k == key),
+            Self::Hashed(map) => map.get(key).copied(),
+        }
+    }
 }
 
 fn display_changed(a: &Display, b: &Display) -> bool {
@@ -67,27 +100,19 @@ pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<Di
     let prev_keys = build_keys(previous);
     let curr_keys = build_keys(current);
 
-    let prev_index: HashMap<&DisplayKey<'_>, usize> = prev_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k, i))
-        .collect();
-    let curr_index: HashMap<&DisplayKey<'_>, usize> = curr_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k, i))
-        .collect();
+    let prev_index = KeyIndex::new(&prev_keys);
+    let curr_index = KeyIndex::new(&curr_keys);
 
     let mut events = Vec::new();
     // 1. Removals first, so shells can tear down overlays for gone displays first.
     for (i, prev) in previous.iter().enumerate() {
-        if !curr_index.contains_key(&prev_keys[i]) {
+        if curr_index.get(&prev_keys[i]).is_none() {
             events.push(DisplayEvent::Removed(prev.clone()));
         }
     }
     // 2. Changes for displays that stayed connected with updated properties.
     for (i, curr) in current.iter().enumerate() {
-        if let Some(&pi) = prev_index.get(&curr_keys[i])
+        if let Some(pi) = prev_index.get(&curr_keys[i])
             && display_changed(&previous[pi], curr)
         {
             events.push(DisplayEvent::Changed(curr.clone()));
@@ -95,7 +120,7 @@ pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<Di
     }
     // 3. Additions last.
     for (i, curr) in current.iter().enumerate() {
-        if !prev_index.contains_key(&curr_keys[i]) {
+        if prev_index.get(&curr_keys[i]).is_none() {
             events.push(DisplayEvent::Added(curr.clone()));
         }
     }
@@ -131,7 +156,16 @@ pub(crate) struct DisplayWatch {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DisplayWatch {
-    /// Registers `hooks` and starts the platform display watch on the first registration.
+    /// Whether `add_hooks` must start the platform display watcher given `hooks_empty` and
+    /// `is_windows`. On Windows, `WM_DISPLAYCHANGE` also drives lightweight DirectComposition
+    /// surface revalidation after RDP/display topology transitions, so the hidden Win32 listener
+    /// stays wired even when the app registered no user `App::on_displays` callbacks.
+    pub(crate) const fn should_start_platform(hooks_empty: bool, is_windows: bool) -> bool {
+        is_windows || !hooks_empty
+    }
+
+    /// Registers `hooks` and starts the platform display watch on the first registration
+    /// (and unconditionally on Windows so `WM_DISPLAYCHANGE` always revalidates surfaces).
     pub(crate) fn add_hooks(
         &mut self,
         hooks: Vec<crate::app::OnDisplays>,
@@ -139,15 +173,18 @@ impl DisplayWatch {
         initial: Option<&[Display]>,
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
     ) {
-        if hooks.is_empty() {
-            return;
-        }
+        let had_hooks = !self.hooks.is_empty();
         self.hooks.extend(hooks);
-        if self.started {
+        if !Self::should_start_platform(self.hooks.is_empty(), cfg!(target_os = "windows")) {
             return;
         }
-        self.started = true;
-        self.start_platform(event_loop, initial, proxy);
+        if !self.started {
+            self.started = true;
+            self.start_platform(event_loop, initial, proxy);
+        } else if !had_hooks && !self.hooks.is_empty() {
+            let first_read = super::read(event_loop);
+            self.seed_from_first_read(initial, first_read);
+        }
     }
 
     fn start_platform(
@@ -184,8 +221,10 @@ impl DisplayWatch {
             if let Some(watch) = win32::Win32DisplayWatch::new(wake) {
                 self.platform = PlatformWatch::Win32(watch);
             }
-            let first_read = super::read(event_loop);
-            self.seed_from_first_read(initial, first_read);
+            if !self.hooks.is_empty() {
+                let first_read = super::read(event_loop);
+                self.seed_from_first_read(initial, first_read);
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -344,6 +383,32 @@ impl DisplayWatch {
             last: initial,
             started: true,
             platform: PlatformWatch::None,
+        }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_start_win32_without_hooks(wake: crate::runtime::Waker) -> Option<Self> {
+        let watch = win32::Win32DisplayWatch::new(wake)?;
+        Some(Self {
+            hooks: Vec::new(),
+            last: Vec::new(),
+            started: true,
+            platform: PlatformWatch::Win32(watch),
+        })
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_win32_hwnd(&self) -> Option<windows_sys::Win32::Foundation::HWND> {
+        match &self.platform {
+            PlatformWatch::Win32(watch) => Some(watch.hwnd()),
+            PlatformWatch::None => None,
+        }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_clear_win32_queued(&self) {
+        if let PlatformWatch::Win32(watch) = &self.platform {
+            watch.clear_queued();
         }
     }
 }

@@ -34,8 +34,10 @@ pub fn pop_scope_answer(scopes: crate::host::WebScopes, wake: &WakeSlot) -> Answ
     let to = answer.clone();
     let wake = wake.clone();
     scopes.pop(move |error| {
-        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-        if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let prev = to.lock().unwrap_or_else(|e| e.into_inner()).replace(error);
+        drop(prev);
+        let wake = wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(wake) = wake {
             wake();
         }
     });
@@ -89,10 +91,7 @@ pub fn classify_scope_error(
     validation: Option<wgpu::Error>,
 ) -> Option<ShaderError> {
     if let Some(error) = memory {
-        return Some(ShaderError {
-            kind: ShaderErrorKind::OutOfMemory,
-            message: format!("the GPU ran out of memory building Rune's shader: {error}"),
-        });
+        return Some(scope_error(ShaderErrorKind::OutOfMemory, "ran out of memory building", &error));
     }
     if let Some(error) = internal.or(validation) {
         let kind = match error {
@@ -101,12 +100,17 @@ pub fn classify_scope_error(
                 ShaderErrorKind::Rejected
             }
         };
-        return Some(ShaderError {
-            kind,
-            message: format!("the GPU rejected Rune's shader: {error}"),
-        });
+        return Some(scope_error(kind, "rejected", &error));
     }
     None
+}
+
+/// The [`ShaderError`] for a captured scope `error` ("the GPU {what} Rune's shader: {error}"):
+/// the cold, outlined formatter of [`classify_scope_error`], which only failed builds reach.
+#[cold]
+#[inline(never)]
+fn scope_error(kind: ShaderErrorKind, what: &str, error: &wgpu::Error) -> ShaderError {
+    ShaderError { kind, message: format!("the GPU {what} Rune's shader: {error}") }
 }
 
 /// Runs `build` inside synchronous error scopes (validation, out-of-memory, internal) on native

@@ -77,15 +77,14 @@ impl SurfaceOutput {
                 if on.is_empty() {
                     last_left.is_some_and(|id| !is_live(id))
                 } else {
-                    let mut i = 0;
-                    while i < on.len() {
-                        if !is_live(on[i]) {
-                            let removed = on.remove(i);
-                            *last_left = Some(removed);
-                        } else {
-                            i += 1;
+                    // One compacting pass; the last pruned output stays `last_left`, as before.
+                    on.retain(|&id| {
+                        let live = is_live(id);
+                        if !live {
+                            *last_left = Some(id);
                         }
-                    }
+                        live
+                    });
                     on.is_empty()
                 }
             }

@@ -16,8 +16,8 @@ impl types::TreeState {
         let fresh = self.is_built() && drawn.len() == self.nodes.len();
         let nodes = &self.nodes;
         for (path, v) in virtuals.iter_mut() {
-            if let Some(list) = self.index_of_path(path) && nodes[list].hidden { continue; }
-            if let Some(view) = self.index_of_path(&v.scroll_path) && nodes[view].hidden { continue; }
+            if let Some(list) = self.index_of_path(path) && nodes[list].hidden() { continue; }
+            if let Some(view) = self.index_of_path(&v.scroll_path) && nodes[view].hidden() { continue; }
             v.drawn.clear();
             let (true, Some(list), Some(view)) = (fresh, self.index_of_path(path), self.index_of_path(&v.scroll_path)) else { continue };
             let (start, end) = if v.horizontal {
@@ -62,7 +62,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path();
         self.commit.virtual_items.iter().any(|(path, c)| {
             let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-            !self.tree.nodes[i].hidden && !self.subtree_exiting(i) && c.wants_window(path, focused)
+            !self.tree.nodes[i].hidden() && !self.subtree_exiting(i) && c.wants_window(path, focused)
         })
     }
 
@@ -74,7 +74,7 @@ impl RuntimeCore {
 
     fn viewport_uncovered(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.tree.nodes[i].hidden || self.subtree_exiting(i) { return false; }
+        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
         v.viewport_uncovered(offset, pinned)
     }
@@ -82,15 +82,30 @@ impl RuntimeCore {
     /// Scans live, non-exiting virtual lists with `on_visible_rows` whose visible range changed
     /// since last reported, updating `reported_visible` and dropping stale queued reports. When
     /// `quiet`, updates `reported_visible` without returning actions to run or queue.
-    fn take_visible_row_reports(&mut self, quiet: bool) -> Vec<(String, std::ops::Range<usize>)> {
-        if self.commit.virtuals.is_empty() { return Vec::new(); }
+    ///
+    /// Lists whose viewport still reaches unmounted/estimated rows (`viewport_uncovered`) drop
+    /// any pending queued report (clearing `reported_visible` only if an undelivered report was
+    /// cancelled) and defer until their window mounts and measures; returns whether any eager
+    /// (non-indexed) list was deferred and needs a follow-up frame to mount its viewport.
+    fn take_visible_row_reports(&mut self, quiet: bool) -> (Vec<(String, std::ops::Range<usize>)>, bool) {
+        if self.commit.virtuals.is_empty() { return (Vec::new(), false); }
         let mut reports = Vec::new();
+        let mut uncovered_eager = false;
         let lists = self.node_lists();
         for &i in &lists.on_visible_rows {
-            if self.tree.nodes[i].hidden || self.subtree_exiting(i) { continue; }
+            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { continue; }
             let path = &self.tree.nodes[i].path;
             let Some(v) = self.commit.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
+            if v.viewport_uncovered(offset, pinned) {
+                let before = self.frame.queue.len();
+                self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if q.as_str() == path.as_str()));
+                if self.frame.queue.len() != before {
+                    v.reported_visible = None;
+                }
+                uncovered_eager |= !v.indexed;
+                continue;
+            }
             let range = v.visible_range(offset, pinned);
             if v.reported_visible.as_ref() != Some(&range) {
                 v.reported_visible = Some(range.clone());
@@ -101,17 +116,17 @@ impl RuntimeCore {
                 }
             }
         }
-        reports
+        (reports, uncovered_eager)
     }
 
     pub(in crate::runtime) fn report_visible_rows(&mut self) -> bool {
         let quiet = !self.layout_feedback_open() && !self.scrolling();
-        let reports = self.take_visible_row_reports(quiet);
+        let (reports, uncovered_eager) = self.take_visible_row_reports(quiet);
         let queued = !reports.is_empty();
         for (path, range) in reports {
             self.frame.queue.push(Action::VisibleRows(path, range));
         }
-        queued
+        queued || (!quiet && uncovered_eager)
     }
 
     /// Queues scroll reveals for virtual lists whose `reveal_selected` row changed on a commit.
@@ -140,7 +155,7 @@ impl RuntimeCore {
         if self.scrolling() { self.commit.step_feedback(layout_read::FeedbackEvent::Reopened); }
         let mut scratch_tx = Tx::default();
         for _ in 0..layout_read::PASSES {
-            let reports = self.take_visible_row_reports(false);
+            let (reports, _) = self.take_visible_row_reports(false);
             if reports.is_empty() { break; }
             let mut changed = false;
             for (path, range) in reports {
@@ -175,7 +190,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.tree.nodes[i].hidden || self.subtree_exiting(i) { return false; }
+        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
         v.needs_window(offset, pinned)
     }

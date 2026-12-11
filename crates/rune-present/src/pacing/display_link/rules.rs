@@ -83,37 +83,53 @@ pub fn permits(
     permits_paced(last, last_target, target, now, period, period)
 }
 
-/// Whether a CoreVideo tick that fired `tick_age` ago is still fresh enough to drive a frame
-/// right now. While `LinkState::Coasting`, CoreVideo updates `target` on every vsync without
-/// waking the main thread; because `output.hostTime` sits 1.4-2 refreshes ahead of `now`, an
-/// input arriving 8-15 ms after a coasting tick still satisfies `now < target`. Drawing on
-/// that stale tick submits out of phase with vsync, causing back-to-back double frames and
-/// skipped next refreshes. Rejecting stale coasting ticks older than `hw_period / 4` (or active
-/// ticks older than `hw_period / 2`) lets the already-resumed `Active` link lock cleanly onto
-/// the upcoming vsync.
+/// Minimum lead time before `output.hostTime` (`target`) required to build and submit a frame
+/// for that refresh without missing scanout.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub fn tick_is_fresh(tick_age: Duration, hw_period: Duration, was_coasting: bool) -> bool {
-    let limit = if was_coasting {
-        hw_period / 4
-    } else {
-        hw_period / 2
-    };
-    tick_age <= limit
+pub fn min_tick_lead(hw_period: Duration) -> Duration {
+    hw_period / 4
 }
 
-/// Like [`tick_is_fresh`], using the active `hw_period / 2` freshness window during active
-/// precise trackpad scrolling (`PixelDelta` direct/momentum deltas) so `Coasting -> Active`
-/// transitions between continuous scroll reports do not stall on the tighter `hw_period / 4`
-/// idle coasting cutoff (2.08 ms at 120 Hz, 4.17 ms at 60 Hz) while still rejecting genuinely
-/// stale late-refresh ticks and preserving zero-CPU idle coasting once scrolling ends.
+/// Whether a CoreVideo tick that fired `tick_age` ago targeting a scanout `target_lead` in the
+/// future is still fresh enough to drive a frame right now.
+///
+/// Rejects ancient/stalled ticks (`tick_age >= hw_period`), ticks without sufficient lead time
+/// before scanout (`target_lead <= min_tick_lead(hw_period)`), and coasting ticks so close to
+/// the upcoming hardware refresh (`tick_age > hw_period * 3 / 4`) that submitting now would
+/// collide with `min_present_gap` on the next tick. Valid mid-interval ticks whose `target` still
+/// has ample lead time are accepted rather than discarded at `hw_period / 4`.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub fn tick_is_fresh(
+    tick_age: Duration,
+    target_lead: Duration,
+    hw_period: Duration,
+    was_coasting: bool,
+) -> bool {
+    if hw_period.is_zero() {
+        return false;
+    }
+    let min_lead = min_tick_lead(hw_period);
+    let max_age = if was_coasting {
+        hw_period * 3 / 4
+    } else {
+        hw_period.saturating_sub(Duration::from_micros(500).min(min_lead))
+    };
+    tick_age <= max_age && target_lead > min_lead
+}
+
+/// Like [`tick_is_fresh`], using the active freshness window during active precise trackpad
+/// scrolling (`PixelDelta` direct/momentum deltas) so `Coasting -> Active` transitions on
+/// unphased smooth-scroll streams do not stall on the idle coasting cutoff while still rejecting
+/// genuinely stale or low-lead ticks and preserving zero-CPU idle coasting once scrolling ends.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub fn tick_is_fresh_for_scroll(
     tick_age: Duration,
+    target_lead: Duration,
     hw_period: Duration,
     was_coasting: bool,
     precise_scroll: bool,
 ) -> bool {
-    tick_is_fresh(tick_age, hw_period, was_coasting && !precise_scroll)
+    tick_is_fresh(tick_age, target_lead, hw_period, was_coasting && !precise_scroll)
 }
 
 pub(super) fn permits_paced_with_reason(

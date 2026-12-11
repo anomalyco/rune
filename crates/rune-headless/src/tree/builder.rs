@@ -4,9 +4,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{
-    El, GrowthSpec, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col, el,
-};
+use rune::{El, GrowthSpec, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col, el};
 
 use crate::{Lens, StrHandler, pin_lens};
 
@@ -44,6 +42,7 @@ pub struct TreeDropTarget {
 /// `Into` (for branches only), or `After`.
 ///
 /// `edge_fraction` is clamped to `0.0..=0.5`. Leaf nodes always split evenly at the midpoint.
+#[inline]
 pub fn resolve_tree_drop(
     target_id: impl Into<String>,
     target_depth: u32,
@@ -53,35 +52,30 @@ pub fn resolve_tree_drop(
     row_height: f32,
     edge_fraction: f32,
 ) -> TreeDropTarget {
-    let id = target_id.into();
-    let h = if row_height.is_finite() { row_height.max(0.0) } else { 0.0 };
-    if h <= 0.0 || !pointer_y.is_finite() || !row_top.is_finite() {
-        return TreeDropTarget {
-            target_id: id,
-            position: TreeDropPosition::Before,
-            target_depth,
-        };
+    let position = drop_position(is_branch, pointer_y, row_top, row_height, edge_fraction);
+    TreeDropTarget {
+        target_id: target_id.into(),
+        position,
+        target_depth,
     }
-    let ratio = ((pointer_y - row_top) / h).clamp(0.0, 1.0);
-    let position = if is_branch {
-        let edge = if edge_fraction.is_finite() {
-            edge_fraction.clamp(0.0, 0.5)
-        } else {
-            DEFAULT_TREE_DROP_EDGE_FRACTION
-        };
-        if ratio < edge {
-            TreeDropPosition::Before
-        } else if ratio > 1.0 - edge {
-            TreeDropPosition::After
-        } else {
-            TreeDropPosition::Into
-        }
-    } else if ratio < 0.5 {
-        TreeDropPosition::Before
-    } else {
-        TreeDropPosition::After
+}
+
+fn drop_position(branch: bool, y: f32, top: f32, height: f32, edge: f32) -> TreeDropPosition {
+    // A leaf splits at the midpoint and never resolves to `Into`.
+    let edge = match (branch, edge.is_finite()) {
+        (false, _) => 0.5,
+        (true, true) => edge.clamp(0.0, 0.5),
+        (true, false) => DEFAULT_TREE_DROP_EDGE_FRACTION,
     };
-    TreeDropTarget { target_id: id, position, target_depth }
+    let valid = height > 0.0 && height.is_finite() && y.is_finite() && top.is_finite();
+    let ratio = ((y - top) / height).clamp(0.0, 1.0);
+    if !valid || ratio < edge {
+        TreeDropPosition::Before
+    } else if !branch || ratio > 1.0 - edge {
+        TreeDropPosition::After
+    } else {
+        TreeDropPosition::Into
+    }
 }
 
 /// Returns `true` when dropping `dragged_id` onto/beside `target_id` is valid (both exist, are
@@ -107,19 +101,20 @@ pub fn resolve_tree_reparent(
     }
     match target.position {
         TreeDropPosition::Into => {
-            if !state.is_branch(&target.target_id) {
-                return None;
-            }
-            let count = state.children(Some(&target.target_id)).count();
-            Some((Some(target.target_id.clone()), count))
+            let id = &target.target_id;
+            state
+                .is_branch(id)
+                .then(|| (Some(id.clone()), state.children(Some(id)).count()))
         }
         TreeDropPosition::Before | TreeDropPosition::After => {
             let parent = state.parent(&target.target_id).map(str::to_owned);
             let idx = state
                 .children(parent.as_deref())
                 .position(|c| c == target.target_id)?;
-            let at = if target.position == TreeDropPosition::After { idx + 1 } else { idx };
-            Some((parent, at))
+            Some((
+                parent,
+                idx + usize::from(target.position == TreeDropPosition::After),
+            ))
         }
     }
 }
@@ -150,7 +145,7 @@ pub struct TreeRowRenderState<'a> {
 
 /// Computes the element key used by [`Tree`] for node `id` inside tree `tree_key`.
 pub fn tree_item_key(tree_key: &str, id: &str) -> String {
-    format!("{tree_key}-item-{id}")
+    [tree_key, "-item-", id].concat()
 }
 
 /// Zero-chrome, type-erased virtualized WAI-ARIA `tree` builder backed by [`TreeState`] and
@@ -203,7 +198,11 @@ impl Tree {
 
     /// Sets the estimated row height in points passed to [`El::virtual_rows_erased`].
     pub fn estimated_row_height(mut self, height: f32) -> Self {
-        self.estimated_row_height = if height.is_finite() { height.max(1.0) } else { 24.0 };
+        self.estimated_row_height = if height.is_finite() {
+            height.max(1.0)
+        } else {
+            24.0
+        };
         self
     }
 
@@ -251,8 +250,9 @@ impl Tree {
         get_mut: impl Fn(&mut S) -> &mut TreeState + 'static,
     ) -> Self {
         let r: TreeStateRef = Rc::new(move |s: StateRef<'_>| get(s.downcast::<S>()));
-        let w: Lens<TreeState> =
-            Rc::new(pin_lens(move |s: StateAccess<'_>| get_mut(s.downcast::<S>())));
+        let w: Lens<TreeState> = Rc::new(pin_lens(move |s: StateAccess<'_>| {
+            get_mut(s.downcast::<S>())
+        }));
         self.state_lens(r, w)
     }
 
@@ -307,7 +307,9 @@ impl Tree {
 
     /// Registers a typed callback invoked when a branch expands or collapses.
     pub fn on_toggle<S: 'static>(self, f: impl Fn(&mut S, &str, bool, &mut Tx) + 'static) -> Self {
-        self.on_toggle_handler(Rc::new(move |s, id, open, tx| f(s.downcast::<S>(), id, open, tx)))
+        self.on_toggle_handler(Rc::new(move |s, id, open, tx| {
+            f(s.downcast::<S>(), id, open, tx)
+        }))
     }
 
     /// Type-erased counterpart to [`Self::on_toggle`].
@@ -320,26 +322,18 @@ impl Tree {
     pub fn build(self, snapshot: &TreeState) -> El {
         let count = snapshot.visible_len();
         let active_key = snapshot.cursor().map(|id| tree_item_key(&self.key, id));
+        let node_label = self.node_label.as_deref();
         let labels: Rc<[String]> = (0..snapshot.len())
-            .map(|i| {
-                let id = snapshot.id_of(i);
-                match &self.node_label {
-                    Some(f) => f(i, id),
-                    None => id.to_owned(),
-                }
-            })
+            .map(|i| (i, snapshot.id_of(i)))
+            .map(|(i, id)| node_label.map_or_else(|| id.to_owned(), |f| f(i, id)))
             .collect();
 
         let mut root = self.container.unwrap_or_else(col);
         if root.key_ref().is_none() && !self.key.is_empty() {
             root = root.key(self.key.clone());
         }
-        root = aria_tree(
-            root,
-            self.label.as_deref(),
-            snapshot.is_multi(),
-            active_key.as_deref(),
-        );
+        let label = self.label.as_deref();
+        root = aria_tree(root, label, snapshot.is_multi(), active_key.as_deref());
 
         if let Some(state_mut) = self.state_mut.clone() {
             let labels_k = labels.clone();
@@ -347,21 +341,15 @@ impl Tree {
             let on_activate = self.on_activate.clone();
             let on_toggle = self.on_toggle.clone();
             root = root.on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
-                let (prev_cursor, prev_expanded, key_res, next_cursor, next_expanded) = {
-                    let st = state_mut(s.reborrow());
-                    let prev_c = st.cursor().map(str::to_owned);
-                    let prev_e = prev_c.as_deref().map(|id| st.is_expanded(id));
-                    let res = st.handle_key(
-                        ev,
-                        &|i| labels_k.get(i).map(String::as_str).unwrap_or(""),
-                        tx,
-                    );
-                    let next_c = st.cursor().map(str::to_owned);
-                    let next_e = prev_c.as_deref().map(|id| st.is_expanded(id));
-                    (prev_c, prev_e, res, next_c, next_e)
-                };
+                let st = state_mut(s.reborrow());
+                let prev_cursor = st.cursor().map(str::to_owned);
+                let prev_expanded = prev_cursor.as_deref().map(|id| st.is_expanded(id));
+                let key_res =
+                    st.handle_key(ev, &|i| labels_k.get(i).map_or("", String::as_str), tx);
+                let next_cursor = st.cursor().map(str::to_owned);
+                let next_expanded = prev_cursor.as_deref().map(|id| st.is_expanded(id));
                 match key_res {
-                    TreeKey::Ignored => false,
+                    TreeKey::Ignored => return false,
                     TreeKey::Handled => {
                         if let (Some(id), Some(before), Some(after)) =
                             (prev_cursor.as_deref(), prev_expanded, next_expanded)
@@ -376,144 +364,111 @@ impl Tree {
                         {
                             cb(s.reborrow(), id, tx);
                         }
-                        true
                     }
                     TreeKey::Open(id) => {
                         if let Some(cb) = &on_activate {
                             cb(s, &id, tx);
                         }
-                        true
                     }
                 }
+                true
             }));
         }
 
-        let tree_key = self.key;
-        let toggle_on_click = self.toggle_on_click;
-        let state_mut = self.state_mut;
-        let render_row = self.render_row;
-        let on_select = self.on_select;
-        let on_toggle = self.on_toggle;
-
+        let rows = TreeRows {
+            tree_key: self.key,
+            labels,
+            toggle_on_click: self.toggle_on_click,
+            state_mut: self.state_mut,
+            render_row: self.render_row,
+            on_select: self.on_select,
+            on_toggle: self.on_toggle,
+        };
         if self.virtualized
             && let Some(state_ref) = self.state_ref
         {
             let get_k = state_ref.clone();
-            let tk_k = tree_key.clone();
-            let tk_b = tree_key.clone();
-            let labels_b = labels;
+            let tk_k = rows.tree_key.clone();
             let list = col()
-                .key(format!("{tree_key}-rows"))
+                .key([tk_k.as_str(), "-rows"].concat())
                 .w_full()
                 .growth(self.growth)
                 .virtual_rows_erased(
                     count,
                     self.estimated_row_height,
-                    move |s, vis_idx| {
-                        let st = get_k(s);
-                        match st.visible_id(vis_idx) {
-                            Some(id) => Cow::Owned(tree_item_key(&tk_k, id)),
-                            None => Cow::Owned(format!("{tk_k}-row-{vis_idx}")),
-                        }
+                    move |s, vis_idx| match get_k(s).visible_id(vis_idx) {
+                        Some(id) => Cow::Owned(tree_item_key(&tk_k, id)),
+                        None => Cow::Owned(format!("{tk_k}-row-{vis_idx}")),
                     },
-                    move |s, vis_idx| {
-                        let st = state_ref(s);
-                        let Some((node_idx, row)) = st.row(vis_idx) else {
-                            return el();
-                        };
-                        let (pos, set_size) = st.sibling_position(vis_idx).unwrap_or((1, 1));
-                        let item_key = tree_item_key(&tk_b, row.id);
-                        let lbl = labels_b
-                            .get(node_idx)
-                            .map(String::as_str)
-                            .unwrap_or(row.id);
-                        let is_branch = row.expanded.is_some();
-                        let aria = TreeItemAria::from_row(&row).label(lbl).position(pos, set_size);
-                        let id_owned = row.id.to_owned();
-                        let mut item_el = match &render_row {
-                            Some(r) => r(
-                                s,
-                                TreeRowRenderState {
-                                    visible_index: vis_idx,
-                                    node_index: node_idx,
-                                    row,
-                                    pos_in_set: pos,
-                                    set_size,
-                                    item_key: item_key.clone(),
-                                },
-                            ),
-                            None => el(),
-                        };
-                        if item_el.key_ref().is_none() {
-                            item_el = item_el.key(item_key);
-                        }
-                        if let Some(lens) = &state_mut {
-                            let lens = lens.clone();
-                            let on_select = on_select.clone();
-                            let on_toggle = on_toggle.clone();
-                            let focus_tree = tk_b.clone();
-                            item_el = item_el.on_press(TxHandler::from_erased(
-                                move |mut sa, tx| {
-                                    let toggled = lens(sa.reborrow()).click_row(
-                                        &id_owned,
-                                        toggle_on_click && is_branch,
-                                        tx.mods(),
-                                    );
-                                    tx.focus(focus_tree.clone(), false);
-                                    if let Some(open) = toggled
-                                        && let Some(cb) = &on_toggle
-                                    {
-                                        cb(sa.reborrow(), &id_owned, open, tx);
-                                    }
-                                    if let Some(cb) = &on_select {
-                                        cb(sa, &id_owned, tx);
-                                    }
-                                },
-                            ));
-                        }
-                        aria.apply(item_el)
-                    },
+                    move |s, vis_idx| rows.item(state_ref(s), Some(s), vis_idx).unwrap_or_else(el),
                 )
                 .virtual_rows_version(self.version);
-            root.scroll(ScrollSpec { stick_bottom: false }).child(list)
+            root.scroll(ScrollSpec::default()).child(list)
         } else {
-            let mut rows = Vec::with_capacity(count);
-            for vis_idx in 0..count {
-                let Some((node_idx, row)) = snapshot.row(vis_idx) else {
-                    continue;
-                };
-                let (pos, set_size) = snapshot.sibling_position(vis_idx).unwrap_or((1, 1));
-                let item_key = tree_item_key(&tree_key, row.id);
-                let lbl = labels.get(node_idx).map(String::as_str).unwrap_or(row.id);
-                let is_branch = row.expanded.is_some();
-                let aria = TreeItemAria::from_row(&row).label(lbl).position(pos, set_size);
-                let id_owned = row.id.to_owned();
-                let mut item_el = el().key(item_key);
-                if let Some(lens) = &state_mut {
-                    let lens = lens.clone();
-                    let on_select = on_select.clone();
-                    let on_toggle = on_toggle.clone();
-                    let focus_tree = tree_key.clone();
-                    item_el = item_el.on_press(TxHandler::from_erased(move |mut sa, tx| {
-                        let toggled = lens(sa.reborrow()).click_row(
-                            &id_owned,
-                            toggle_on_click && is_branch,
-                            tx.mods(),
-                        );
-                        tx.focus(focus_tree.clone(), false);
-                        if let Some(open) = toggled
-                            && let Some(cb) = &on_toggle
-                        {
-                            cb(sa.reborrow(), &id_owned, open, tx);
-                        }
-                        if let Some(cb) = &on_select {
-                            cb(sa, &id_owned, tx);
-                        }
-                    }));
-                }
-                rows.push(aria.apply(item_el));
-            }
-            root.children(rows)
+            let mut items = Vec::with_capacity(count);
+            items.extend((0..count).filter_map(|vis_idx| rows.item(snapshot, None, vis_idx)));
+            root.children(items)
         }
+    }
+}
+
+/// Per-row wiring shared by the virtualized and eager [`Tree`] row paths.
+struct TreeRows {
+    tree_key: String,
+    labels: Rc<[String]>,
+    toggle_on_click: bool,
+    state_mut: Option<Lens<TreeState>>,
+    render_row: Option<TreeRowRender>,
+    on_select: Option<StrHandler>,
+    on_toggle: Option<TreeToggleHandler>,
+}
+
+impl TreeRows {
+    /// Builds visible row `vis_idx`; only the virtualized path passes `s` and runs `render_row`.
+    fn item(&self, st: &TreeState, s: Option<StateRef<'_>>, vis_idx: usize) -> Option<El> {
+        let (node_idx, row) = st.row(vis_idx)?;
+        let (pos, set_size) = st.sibling_position(vis_idx).unwrap_or((1, 1));
+        let item_key = tree_item_key(&self.tree_key, row.id);
+        let lbl = self.labels.get(node_idx).map_or(row.id, String::as_str);
+        let toggle = self.toggle_on_click && row.expanded.is_some();
+        let aria = TreeItemAria::from_row(&row)
+            .label(lbl)
+            .position(pos, set_size);
+        let mut item = match (s, &self.render_row) {
+            (Some(s), Some(render)) => render(
+                s,
+                TreeRowRenderState {
+                    visible_index: vis_idx,
+                    node_index: node_idx,
+                    row,
+                    pos_in_set: pos,
+                    set_size,
+                    item_key: item_key.clone(),
+                },
+            ),
+            _ => el(),
+        };
+        if item.key_ref().is_none() {
+            item = item.key(item_key);
+        }
+        if let Some(lens) = &self.state_mut {
+            let (lens, on_select, on_toggle) =
+                (lens.clone(), self.on_select.clone(), self.on_toggle.clone());
+            let focus_tree = self.tree_key.clone();
+            let id = row.id.to_owned();
+            item = item.on_press(TxHandler::from_erased(move |mut sa, tx| {
+                let toggled = lens(sa.reborrow()).click_row(&id, toggle, tx.mods());
+                tx.focus(focus_tree.clone(), false);
+                if let Some(open) = toggled
+                    && let Some(cb) = &on_toggle
+                {
+                    cb(sa.reborrow(), &id, open, tx);
+                }
+                if let Some(cb) = &on_select {
+                    cb(sa, &id, tx);
+                }
+            }));
+        }
+        Some(aria.apply(item))
     }
 }

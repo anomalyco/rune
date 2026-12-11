@@ -41,8 +41,8 @@ fn assert_prefix_matches_whole(prefix: &str, dialect: Dialect, streaming: bool) 
         assert_eq!(meta[i].digest, fresh.digest, "PreBlock digest mismatch at block {i}, prefix={prefix:?}");
         assert_eq!(meta[i].flags, fresh.flags, "PreBlock flags mismatch at block {i}");
         assert_eq!(meta[i].dir, fresh.dir, "PreBlock dir mismatch at block {i}");
-        assert_eq!(meta[i].links, fresh.links, "PreBlock links mismatch at block {i}");
-        if let (Some(gt), Some(ft)) = (&meta[i].table, &fresh.table) {
+        assert_eq!(meta[i].links(), fresh.links(), "PreBlock links mismatch at block {i}");
+        if let (Some(gt), Some(ft)) = (meta[i].table(), fresh.table()) {
             assert_eq!(gt.head.digest, ft.head.digest, "PreTable head digest mismatch");
             assert_eq!(gt.rows.len(), ft.rows.len(), "PreTable row count mismatch");
             for (r, (gr, fr)) in gt.rows.iter().zip(&ft.rows).enumerate() {

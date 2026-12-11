@@ -39,11 +39,14 @@ impl VirtualSelectionAffinity {
 /// when a mounted row resolves or when a row is copied.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VirtualSelectionEndpoint {
-    list_path: String,
-    row_key: String,
-    child_path: String,
+    list_path: Box<str>,
+    row_key: Box<str>,
+    child_path: Box<str>,
     byte_offset: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VirtualSelectionEndpoint>() <= 56);
 
 impl VirtualSelectionEndpoint {
     /// Constructs an element-addressed endpoint for a virtualized list.
@@ -54,9 +57,9 @@ impl VirtualSelectionEndpoint {
         byte_offset: usize,
     ) -> Self {
         Self {
-            list_path: list_path.into(),
-            row_key: row_key.into(),
-            child_path: child_path.into(),
+            list_path: list_path.into().into_boxed_str(),
+            row_key: row_key.into().into_boxed_str(),
+            child_path: child_path.into().into_boxed_str(),
             byte_offset,
         }
     }
@@ -68,9 +71,9 @@ impl VirtualSelectionEndpoint {
         endpoint: &VirtualDocumentEndpoint,
     ) -> Self {
         Self {
-            list_path: list_path.into(),
-            row_key: endpoint.row_key().to_owned(),
-            child_path: endpoint.child_path().to_owned(),
+            list_path: list_path.into().into_boxed_str(),
+            row_key: endpoint.row_key().into(),
+            child_path: endpoint.child_path().into(),
             byte_offset: endpoint.byte_offset(),
         }
     }
@@ -110,8 +113,8 @@ impl VirtualSelectionEndpoint {
     pub fn to_document_endpoint(&self, row_index: usize) -> VirtualDocumentEndpoint {
         VirtualDocumentEndpoint::new(
             row_index,
-            self.row_key.clone(),
-            self.child_path.clone(),
+            self.row_key.as_ref(),
+            self.child_path.as_ref(),
             self.byte_offset,
         )
     }
@@ -129,10 +132,10 @@ impl VirtualSelectionEndpoint {
     /// Converts to an internal `VirtualEnd` stamped with `row_index`.
     pub(crate) fn to_virtual_end(&self, row_index: usize) -> super::virtual_selection::VirtualEnd {
         super::virtual_selection::VirtualEnd {
-            list_path: self.list_path.clone(),
-            row_key: self.row_key.clone(),
+            list_path: self.list_path.as_ref().to_owned(),
+            row_key: self.row_key.as_ref().to_owned(),
             row_index,
-            rel_path: self.child_path.clone(),
+            rel_path: self.child_path.as_ref().to_owned(),
             offset: self.byte_offset,
         }
     }
@@ -143,9 +146,9 @@ impl VirtualSelectionEndpoint {
         byte_offset: usize,
     ) -> Self {
         Self {
-            list_path: end.list_path.clone(),
-            row_key: end.row_key.clone(),
-            child_path: end.rel_path.clone(),
+            list_path: end.list_path.as_str().into(),
+            row_key: end.row_key.as_str().into(),
+            child_path: end.rel_path.as_str().into(),
             byte_offset,
         }
     }

@@ -144,3 +144,177 @@ fn a_dropped_group_opacity_leaves_nothing_once_it_lands() {
     rt.frame(1.0 / 120.0);
     assert_eq!(left(&rt), (None, false, false), "an instant motion drops it at once");
 }
+
+#[test]
+fn group_motion_instant_hover_reveal_snaps_right_after_toolbar_mounts() {
+    struct ToolbarState {
+        show_toolbar: bool,
+        replace_placeholder: bool,
+        reduced: bool,
+    }
+
+    fn toolbar_view(s: &ToolbarState, cx: &mut Cx<ToolbarState>) -> El {
+        cx.reduced_motion(s.reduced);
+        let mut r = crate::row()
+            .key("row")
+            .size(200.0, 40.0)
+            .fill(Color::BLACK)
+            .hover_group()
+            .child(el().key("body").size(80.0, 20.0).fill(Color::WHITE));
+        if s.show_toolbar {
+            r = r.child(
+                crate::row()
+                    .key("toolbar")
+                    .size(60.0, 24.0)
+                    .group_opacity(0.0, 1.0)
+                    .group_motion(Anim::INSTANT, Anim::INSTANT)
+                    .opacity_motion(Anim::INSTANT)
+                    .child(
+                        el().key("btn")
+                            .size(20.0, 20.0)
+                            .fill(Color::WHITE)
+                            .transition(rune_motion::Transition::opacity()),
+                    ),
+            );
+        } else if s.replace_placeholder {
+            r = r.child(
+                crate::row()
+                    .key("streaming")
+                    .size(60.0, 24.0)
+                    .child(el().key("dot").size(20.0, 20.0).fill(Color::WHITE)),
+            );
+        }
+        col().size(200.0, 100.0).child(r)
+    }
+
+    let op = |rt: &Runtime<ToolbarState>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .opacity
+    };
+
+    for reduced in [false, true] {
+        // 1. Toolbar mounts unhovered, then pointer enters immediately on the next frame.
+        let mut rt = Runtime::new(
+            ToolbarState { show_toolbar: false, replace_placeholder: false, reduced },
+            toolbar_view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| s.show_toolbar = true);
+        rt.frame(0.0);
+        assert_eq!(op(&rt, "toolbar"), 0.0, "reduced={reduced}: hidden before hover");
+        assert_eq!(op(&rt, "btn"), 0.0, "reduced={reduced}: child hidden before hover");
+        assert!(!rt.animating, "reduced={reduced}: hidden-at-rest toolbar must not animate unseen entrance");
+
+        rt.pointer_move(40.0, 20.0);
+        rt.frame(0.0);
+        assert_eq!(op(&rt, "toolbar"), 1.0, "reduced={reduced}: toolbar snaps to 1.0 on hover frame");
+        assert_eq!(op(&rt, "btn"), 1.0, "reduced={reduced}: child snaps to 1.0 on hover frame");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(op(&rt, "toolbar"), 1.0, "reduced={reduced}: toolbar stays 1.0 on next frame");
+        assert_eq!(op(&rt, "btn"), 1.0, "reduced={reduced}: child stays 1.0 on next frame");
+
+        // 2. Toolbar mounts and pointer enters on the same frame (frame(0.0), then frame(1/60)).
+        let mut rt = Runtime::new(
+            ToolbarState { show_toolbar: false, replace_placeholder: false, reduced },
+            toolbar_view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| s.show_toolbar = true);
+        rt.pointer_move(40.0, 20.0);
+        rt.frame(0.0);
+        assert_eq!(op(&rt, "toolbar"), 1.0, "reduced={reduced}: same-frame mount+hover snaps toolbar");
+        assert_eq!(op(&rt, "btn"), 1.0, "reduced={reduced}: same-frame mount+hover snaps child");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(op(&rt, "toolbar"), 1.0, "reduced={reduced}: same-frame mount+hover stays 1.0");
+        assert_eq!(op(&rt, "btn"), 1.0, "reduced={reduced}: same-frame mount+hover child stays 1.0");
+
+        // 3. Row is already hovered when toolbar replaces a same-size placeholder subtree.
+        let mut rt = Runtime::new(
+            ToolbarState { show_toolbar: false, replace_placeholder: true, reduced },
+            toolbar_view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.pointer_move(40.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.show_toolbar = true);
+        rt.frame(0.0);
+        assert_eq!(op(&rt, "toolbar"), 1.0, "reduced={reduced}: already-hovered mount snaps toolbar");
+        assert_eq!(op(&rt, "btn"), 1.0, "reduced={reduced}: already-hovered mount snaps child");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(op(&rt, "toolbar"), 1.0, "reduced={reduced}: already-hovered toolbar stays 1.0");
+        assert_eq!(op(&rt, "btn"), 1.0, "reduced={reduced}: already-hovered child stays 1.0");
+    }
+}
+
+#[test]
+fn non_instant_group_motion_after_mount_fades_on_its_own_curve() {
+    fn view(show_toolbar: &bool, _: &mut Cx<bool>) -> El {
+        let fade = rune_motion::Curve::linear(0.2);
+        let mut r = crate::row()
+            .key("row")
+            .size(200.0, 40.0)
+            .fill(Color::BLACK)
+            .hover_group()
+            .child(el().key("body").size(80.0, 20.0).fill(Color::WHITE));
+        if *show_toolbar {
+            r = r.child(
+                crate::row()
+                    .key("toolbar")
+                    .size(60.0, 24.0)
+                    .group_opacity(0.0, 1.0)
+                    .group_motion(fade, fade)
+                    .child(
+                        el().key("btn")
+                            .size(20.0, 20.0)
+                            .fill(Color::WHITE)
+                            .transition(rune_motion::Transition::opacity()),
+                    ),
+            );
+        }
+        col().size(200.0, 100.0).child(r)
+    }
+
+    let op = |rt: &Runtime<bool>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .opacity
+    };
+
+    let mut rt = Runtime::new(false, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| *s = true);
+    rt.frame(0.0);
+    assert_eq!(op(&rt, "toolbar"), 0.0);
+    assert_eq!(op(&rt, "btn"), 0.0);
+    assert!(!rt.animating);
+
+    rt.pointer_move(40.0, 20.0);
+    rt.frame(0.0);
+    assert!(op(&rt, "toolbar") < 1e-4, "starts at 0 on linear group_motion");
+    rt.frame(0.1);
+    assert!(
+        (op(&rt, "toolbar") - 0.5).abs() < 0.02,
+        "midpoint follows group_motion curve cleanly: {}",
+        op(&rt, "toolbar")
+    );
+    assert!(
+        (op(&rt, "btn") - 0.5).abs() < 0.02,
+        "child follows toolbar group_motion without presence drag: {}",
+        op(&rt, "btn")
+    );
+    rt.frame(0.15);
+    assert!((op(&rt, "toolbar") - 1.0).abs() < 1e-3);
+    assert!((op(&rt, "btn") - 1.0).abs() < 1e-3);
+    assert!(!rt.animating);
+}

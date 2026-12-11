@@ -160,19 +160,26 @@ impl KitTheme {
     pub fn kit(&self, env: &KitEnv) -> Rc<Kit> {
         let mut built = self.0.built.borrow_mut();
         if let Some(i) = built.iter().position(|(e, _)| e == env) {
-            let hit = built.remove(i);
-            let kit = hit.1.clone();
-            built.insert(0, hit);
-            return kit;
+            if i > 0 {
+                built[..=i].rotate_right(1);
+            }
+            return built[0].1.clone();
         }
         drop(built);
         let kit = rune::theme::with_blend(env.srgb_blend, || (self.0.build)(env));
         let mut built = self.0.built.borrow_mut();
         if let Some(i) = built.iter().position(|(e, _)| e == env) {
-            built.remove(i);
+            built[i] = (*env, kit.clone());
+            if i > 0 {
+                built[..=i].rotate_right(1);
+            }
+        } else {
+            if built.len() == BUILT {
+                built.pop();
+            }
+            built.push((*env, kit.clone()));
+            built.rotate_right(1);
         }
-        built.insert(0, (*env, kit.clone()));
-        built.truncate(BUILT);
         kit
     }
 }

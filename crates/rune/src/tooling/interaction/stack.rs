@@ -234,7 +234,13 @@ mod mac {
             // SAFETY: as above, the image's NUL-terminated path.
             let path = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
             let image = path.rsplit('/').next().unwrap_or("").trim_end_matches(".dylib");
-            if !image.is_empty() { name = format!("{name} ({image})"); }
+            if !image.is_empty() {
+                // Append in place: one exact reserve instead of a second formatted `String`.
+                name.reserve(image.len() + 3);
+                name.push_str(" (");
+                name.push_str(image);
+                name.push(')');
+            }
         }
         Frame { name: name.into(), app }
     }

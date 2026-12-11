@@ -15,7 +15,7 @@ fn text_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<String> {
         .nodes
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
-        .and_then(|n| n.text().map(|t| t.content.clone()))
+        .and_then(|n| n.text().map(|t| t.content.to_string()))
 }
 
 fn click_key<S: 'static>(rt: &mut Runtime<S>, key: &str) {

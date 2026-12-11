@@ -30,9 +30,35 @@ pub(super) fn parse_i32_array<const N: usize>(
         Ok(())
     })?;
     if n != N {
-        return Err(format!("{ctx} expected {N} integers, got {n}"));
+        return Err(int_count_mismatch(ctx, N, n));
     }
     Ok(out)
+}
+
+/// The arity error for [`parse_i32_array`], outlined so each `N` instantiation doesn't carry
+/// its own copy of the formatting code.
+#[cold]
+#[inline(never)]
+fn int_count_mismatch(ctx: &str, want: usize, got: usize) -> String {
+    format!("{ctx} expected {want} integers, got {got}")
+}
+
+#[cold]
+#[inline(never)]
+fn surface_count_error(kind: &str, name: &str) -> String {
+    format!("{kind} field \"surfaceCounts.{name}\"")
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_reason_err(code: &str) -> String {
+    format!("unknown truncation reason {code:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_event_kind_err(kind: &str) -> String {
+    format!("unknown observedEvent kind {kind:?}")
 }
 
 pub(super) fn parse_opt_u32(cur: &mut JsonCursor<'_>) -> Result<Option<u32>, String> {
@@ -377,7 +403,7 @@ pub(super) fn parse_truncation(cur: &mut JsonCursor<'_>) -> Result<CliTruncation
             c.parse_array_bounded("truncation.reasons", 16, |ac, _| {
                 let code = ac.parse_string()?;
                 if !is_valid_truncation_reason(&code) {
-                    return Err(format!("unknown truncation reason {code:?}"));
+                    return Err(unknown_reason_err(&code));
                 }
                 list.push(code);
                 Ok(())
@@ -413,7 +439,7 @@ pub(super) fn validate_surface_counts(cur: &mut JsonCursor<'_>) -> Result<(), St
     cur.parse_object("surfaceCounts", |c, key| {
         if let Some(pos) = NAMES.iter().position(|&k| k == key) {
             if seen[pos] {
-                return Err(format!("duplicate field \"surfaceCounts.{key}\""));
+                return Err(surface_count_error("duplicate", key));
             }
             let _v = c.parse_u64()?;
             seen[pos] = true;
@@ -424,7 +450,7 @@ pub(super) fn validate_surface_counts(cur: &mut JsonCursor<'_>) -> Result<(), St
     })?;
     for (&present, name) in seen.iter().zip(NAMES) {
         if !present {
-            return Err(format!("missing field \"surfaceCounts.{name}\""));
+            return Err(surface_count_error("missing", name));
         }
     }
     Ok(())
@@ -471,6 +497,6 @@ pub(super) fn validate_observed_event(cur: &mut JsonCursor<'_>) -> Result<(), St
             u32::try_from(a).map_err(|_| "bad scale_q".to_owned())?;
             Ok(())
         }
-        other => Err(format!("unknown observedEvent kind {other:?}")),
+        other => Err(unknown_event_kind_err(other)),
     }
 }

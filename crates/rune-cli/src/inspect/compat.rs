@@ -3,6 +3,8 @@
 //! Protocol and Rune revision/version compatibility diagnostics between `rune-cli` and a live
 //! `rune-inspect` server.
 
+use std::fmt::{self, Write as _};
+
 use serde_json::Value;
 
 use crate::CliError;
@@ -55,20 +57,14 @@ pub struct CompatDiagnostic {
 /// Returns `true` when two Rune git revisions refer to the same commit (case-insensitive exact
 /// match or 7..=40-char hex prefix match between a Cargo short checkout rev and a full SHA).
 pub fn revs_match(a: &str, b: &str) -> bool {
-    let a = a.trim();
-    let b = b.trim();
-    if a.is_empty() || b.is_empty() {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b) {
         return true;
     }
-    if a.eq_ignore_ascii_case(b) {
-        return true;
-    }
-    if is_valid_git_sha(a) && is_valid_git_sha(b) {
-        let al = a.to_ascii_lowercase();
-        let bl = b.to_ascii_lowercase();
-        return al.starts_with(&bl) || bl.starts_with(&al);
-    }
-    false
+    let n = a.len().min(b.len());
+    is_valid_git_sha(a)
+        && is_valid_git_sha(b)
+        && a.as_bytes()[..n].eq_ignore_ascii_case(&b.as_bytes()[..n])
 }
 
 /// Formats a Rune revision concisely for diagnostics (9-char hex prefix for full SHAs).
@@ -81,10 +77,34 @@ pub fn short_rev(rev: &str) -> &str {
     }
 }
 
-fn format_rev_label(rev: Option<&str>) -> String {
-    match rev.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => short_rev(r).to_owned(),
-        None => "unknown".to_owned(),
+fn format_rev_label(rev: Option<&str>) -> &str {
+    rev.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or("unknown", short_rev)
+}
+
+struct OptVersion(Option<u32>);
+
+impl fmt::Display for OptVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(v) => write!(f, "v{v}"),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
+struct CommaMethods<'a>(&'a [Value]);
+
+impl fmt::Display for CommaMethods<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, m) in self.0.iter().filter_map(Value::as_str).enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(m)?;
+        }
+        Ok(())
     }
 }
 
@@ -92,6 +112,18 @@ fn parse_u32_field(val: &Value, key: &str) -> Option<u32> {
     val.get(key)
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
+}
+
+/// The trimmed, non-empty string at `key`.
+fn nonempty_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn diag(severity: CompatSeverity, message: String) -> Option<CompatDiagnostic> {
+    Some(CompatDiagnostic { severity, message })
 }
 
 /// Compares a server's `hello` result against `client` (and optional `requested_method`) and
@@ -102,84 +134,61 @@ pub fn check_hello_compatibility(
     client: &ClientVersionInfo<'_>,
     requested_method: Option<&str>,
 ) -> Option<CompatDiagnostic> {
-    let server_proto = hello.get("protocol").and_then(Value::as_str);
-    if let Some(proto) = server_proto
+    use CompatSeverity::{Incompatible, Warning};
+
+    if let Some(proto) = hello.get("protocol").and_then(Value::as_str)
         && proto != INSPECT_PROTOCOL_NAME
     {
-        return Some(CompatDiagnostic {
-            severity: CompatSeverity::Incompatible,
-            message: format!(
-                "unexpected inspect protocol {proto:?} (client expects {INSPECT_PROTOCOL_NAME:?})"
-            ),
-        });
+        let msg = format!(
+            "unexpected inspect protocol {proto:?} (client expects {INSPECT_PROTOCOL_NAME:?})"
+        );
+        return diag(Incompatible, msg);
     }
 
-    let server_rev = hello
-        .get("runeRev")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let server_pkg_ver = hello
-        .get("runeVersion")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let server_rev = nonempty_str(hello, "runeRev");
+    let server_pkg_ver = nonempty_str(hello, "runeVersion");
     let client_rev = (!client.rune_rev.trim().is_empty()).then_some(client.rune_rev.trim());
+    let (s_rev_lbl, c_rev_lbl) = (format_rev_label(server_rev), format_rev_label(client_rev));
 
     let server_ver = parse_u32_field(hello, "version");
     let server_min = parse_u32_field(hello, "minVersion").or(server_ver);
 
     if let (Some(s_ver), Some(s_min)) = (server_ver, server_min) {
-        let s_rev_lbl = format_rev_label(server_rev);
-        let c_rev_lbl = format_rev_label(client_rev);
-
         if s_min > client.protocol_version {
-            return Some(CompatDiagnostic {
-                severity: CompatSeverity::Incompatible,
-                message: format!(
-                    "inspect protocol mismatch: server requires v{s_min}..=v{s_ver} (rev {s_rev_lbl}), \
-                     but rune-cli supports v{}..=v{} (rev {c_rev_lbl}); reinstall rune-cli from the server's Rune pin",
-                    client.protocol_min_version, client.protocol_version
-                ),
-            });
+            let msg = format!(
+                "inspect protocol mismatch: server requires v{s_min}..=v{s_ver} (rev {s_rev_lbl}), \
+                 but rune-cli supports v{}..=v{} (rev {c_rev_lbl}); reinstall rune-cli from the server's Rune pin",
+                client.protocol_min_version, client.protocol_version
+            );
+            return diag(Incompatible, msg);
         }
         if s_ver < client.protocol_min_version {
-            return Some(CompatDiagnostic {
-                severity: CompatSeverity::Incompatible,
-                message: format!(
-                    "inspect protocol mismatch: server speaks v{s_ver} (rev {s_rev_lbl}), \
-                     but rune-cli requires at least v{} (rev {c_rev_lbl}); update the app's Rune pin or use a matching rune-cli",
-                    client.protocol_min_version
-                ),
-            });
+            let msg = format!(
+                "inspect protocol mismatch: server speaks v{s_ver} (rev {s_rev_lbl}), \
+                 but rune-cli requires at least v{} (rev {c_rev_lbl}); update the app's Rune pin or use a matching rune-cli",
+                client.protocol_min_version
+            );
+            return diag(Incompatible, msg);
         }
     }
 
-    if let (Some(method), Some(methods_arr)) = (
-        requested_method,
-        hello.get("methods").and_then(Value::as_array),
-    ) {
-        let supported: Vec<&str> = methods_arr.iter().filter_map(Value::as_str).collect();
-        if !supported.is_empty() && !supported.contains(&method) {
-            let ver_lbl = server_ver.map_or_else(|| "unknown".into(), |v| format!("v{v}"));
-            let s_rev_lbl = format_rev_label(server_rev);
-            let c_rev_lbl = format_rev_label(client_rev);
-            return Some(CompatDiagnostic {
-                severity: CompatSeverity::Incompatible,
-                message: format!(
-                    "method {method:?} is not supported by this server (protocol {ver_lbl}, \
-                     server rev {s_rev_lbl}, client rev {c_rev_lbl}; supported: {})",
-                    supported.join(", ")
-                ),
-            });
+    if let Some(method) = requested_method
+        && let Some(methods_arr) = hello.get("methods").and_then(Value::as_array)
+    {
+        let mut names = methods_arr.iter().filter_map(Value::as_str);
+        if names.clone().next().is_some() && !names.any(|m| m == method) {
+            let (ver_lbl, supported) = (OptVersion(server_ver), CommaMethods(methods_arr));
+            let msg = format!(
+                "method {method:?} is not supported by this server (protocol {ver_lbl}, \
+                 server rev {s_rev_lbl}, client rev {c_rev_lbl}; supported: {supported})"
+            );
+            return diag(Incompatible, msg);
         }
     }
 
     if let (Some(s_ver), Some(s_min)) = (server_ver, server_min)
         && s_ver != client.protocol_version
     {
-        let s_rev_lbl = format_rev_label(server_rev);
-        let c_rev_lbl = format_rev_label(client_rev);
         let detail = if s_ver < client.protocol_version {
             format!(
                 "inspect protocol skew: server speaks v{s_ver} while rune-cli supports v{} \
@@ -193,10 +202,7 @@ pub fn check_hello_compatibility(
                 client.protocol_version
             )
         };
-        return Some(CompatDiagnostic {
-            severity: CompatSeverity::Warning,
-            message: detail,
-        });
+        return diag(Warning, detail);
     }
 
     if let (Some(s_rev), Some(c_rev)) = (server_rev, client_rev)
@@ -205,15 +211,12 @@ pub fn check_hello_compatibility(
         let ver_note = server_ver
             .map(|v| format!("protocol v{v} is compatible; "))
             .unwrap_or_default();
-        let s_short = short_rev(s_rev);
-        let c_short = short_rev(c_rev);
-        return Some(CompatDiagnostic {
-            severity: CompatSeverity::Warning,
-            message: format!(
-                "rune inspect revision mismatch: client rev {c_short} differs from server rev {s_short} \
-                 ({ver_note}reinstall rune-cli at {s_short} to align pins)"
-            ),
-        });
+        let (s_short, c_short) = (short_rev(s_rev), short_rev(c_rev));
+        let msg = format!(
+            "rune inspect revision mismatch: client rev {c_short} differs from server rev {s_short} \
+             ({ver_note}reinstall rune-cli at {s_short} to align pins)"
+        );
+        return diag(Warning, msg);
     }
 
     if let Some(s_pkg) = server_pkg_ver
@@ -223,13 +226,11 @@ pub fn check_hello_compatibility(
         let ver_note = server_ver
             .map(|v| format!(" (protocol v{v} is compatible)"))
             .unwrap_or_default();
-        return Some(CompatDiagnostic {
-            severity: CompatSeverity::Warning,
-            message: format!(
-                "rune inspect version mismatch: client v{} differs from server v{s_pkg}{ver_note}",
-                client.rune_version
-            ),
-        });
+        let msg = format!(
+            "rune inspect version mismatch: client v{} differs from server v{s_pkg}{ver_note}",
+            client.rune_version
+        );
+        return diag(Warning, msg);
     }
 
     None
@@ -260,12 +261,13 @@ pub fn format_rpc_error_with_compat(
             && h.get("runeRev").and_then(Value::as_str).is_none()
             && !client.rune_rev.trim().is_empty()
         {
-            let ver = parse_u32_field(h, "version")
-                .map_or_else(|| "unknown".into(), |v| format!("v{v}"));
-            text.push_str(&format!(
+            let ver = OptVersion(parse_u32_field(h, "version"));
+            write!(
+                text,
                 "; hint: server did not report runeRev (older Rune pin; protocol {ver}, client rev {})",
                 short_rev(client.rune_rev)
-            ));
+            )
+            .ok();
         }
     }
 

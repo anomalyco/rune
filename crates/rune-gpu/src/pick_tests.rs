@@ -646,3 +646,153 @@ fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
         .expect("software adapter LUID must exist in the instance's own IDXGIFactory4");
 }
 
+fn info(name: &str, backend: wgpu::Backend, device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
+    wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(device_type, backend) }
+}
+
+#[test]
+fn linux_adapter_ranking_prefers_hardware_vulkan_then_hardware_gl_then_software() {
+    use crate::fallback::pick_best_adapter;
+    use wgpu::Backend::{Gl, Vulkan};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+
+    // 1. Hardware Vulkan strictly beats hardware GL even when GL reports IntegratedGpu/Other
+    //    and appears first in enumeration.
+    let mixed = [
+        (info("Mesa Intel(R) HD Graphics 4000", Gl, IntegratedGpu), true),
+        (info("NVIDIA GeForce RTX 5070", Vulkan, DiscreteGpu), true),
+        (info("llvmpipe", Vulkan, Cpu), true),
+        (info("llvmpipe", Gl, Cpu), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &mixed), Some(1), "hardware Vulkan beats hardware GL on LowPower");
+    assert_eq!(pick_best_adapter(HighPerformance, &mixed), Some(1), "hardware Vulkan beats hardware GL on HighPerformance");
+    assert_eq!(pick_best_adapter(NoPref, &mixed), Some(1), "hardware Vulkan beats hardware GL on None");
+
+    // Virtual Vulkan (Venus) also strictly beats GL (virgl/Other).
+    let vm_vulkan = [
+        (info("virgl", Gl, Other), true),
+        (info("Virtio-GPU Venus", Vulkan, VirtualGpu), true),
+        (info("llvmpipe", Vulkan, Cpu), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &vm_vulkan), Some(1));
+
+    // 2. Vulkan unavailable (only lavapipe CPU on Vulkan, or no Vulkan at all):
+    //    hardware GL/GLES (Fermi GPU or VM virgl/SVGA3D) strictly beats software Vulkan & GL.
+    let fermi_with_lavapipe = [
+        (info("llvmpipe (LLVM 19.1.0, 256 bits)", Vulkan, Cpu), true),
+        (info("llvmpipe (LLVM 19.1.0, 256 bits)", Gl, Cpu), true),
+        (info("NVIDIA GeForce GT 520", Gl, Other), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &fermi_with_lavapipe), Some(2), "hardware GL beats lavapipe");
+    assert_eq!(pick_best_adapter(HighPerformance, &fermi_with_lavapipe), Some(2));
+
+    let vm_gl_only = [
+        (info("llvmpipe", Vulkan, Cpu), true),
+        (info("SVGA3D; build: RELEASE; LLVM;", Gl, Other), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &vm_gl_only), Some(1), "VM hardware GL beats lavapipe");
+
+    // Unusable hardware Vulkan adapter falls back to usable hardware GL over software Vulkan.
+    let unusable_vk = [
+        (info("Broken Vulkan", Vulkan, DiscreteGpu), false),
+        (info("llvmpipe", Vulkan, Cpu), true),
+        (info("virgl", Gl, Other), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &unusable_vk), Some(2));
+
+    // 3. Software-only host: software Vulkan (lavapipe) beats software GL (llvmpipe/softpipe/swrast).
+    let sw_only = [
+        (info("softpipe", Gl, Other), true),
+        (info("Gallium 0.4 on swrast", Gl, Other), true),
+        (info("llvmpipe", Gl, Cpu), true),
+        (info("llvmpipe", Vulkan, Cpu), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &sw_only), Some(3), "software Vulkan beats software GL");
+
+    // 4. GL-only software host (no Vulkan at all): picks software GL cleanly.
+    let gl_sw_only = [(info("llvmpipe", Gl, Cpu), true)];
+    assert_eq!(pick_best_adapter(LowPower, &gl_sw_only), Some(0));
+
+    // 5. PowerPreference chooses integrated vs discrete within hardware Vulkan.
+    let dual_vk = [
+        (info("NVIDIA RTX", Vulkan, DiscreteGpu), true),
+        (info("AMD iGPU", Vulkan, IntegratedGpu), true),
+    ];
+    assert_eq!(pick_best_adapter(LowPower, &dual_vk), Some(1));
+    assert_eq!(pick_best_adapter(HighPerformance, &dual_vk), Some(0));
+}
+
+#[test]
+fn by_name_prefers_vulkan_over_gl_for_matching_adapter() {
+    let adapters = [
+        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Gl, ""), true),
+        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Vulkan, "0000:01:00.0"), true),
+    ];
+    assert_eq!(by_name("nvidia", &adapters), Some(1));
+}
+
+#[test]
+fn hardware_only_pick_rejects_software_and_preserves_hardware_and_pinned_overrides() {
+    use super::{PickError, Reason, WARP_DEVICE_ID, WARP_VENDOR_ID, is_software_info, pick_with_requirement};
+    use wgpu::Backend::{Dx12, Gl, Vulkan};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, Other, VirtualGpu};
+
+    // Known software adapters classify as software; accelerated virtual GPUs stay hardware.
+    let lavapipe = info("llvmpipe (LLVM 19.1.0, 256 bits)", Vulkan, Cpu);
+    let misclassified_lava = wgpu::AdapterInfo { driver: "lavapipe".into(), ..info("Mesa CPU", Vulkan, Other) };
+    let warp_id = wgpu::AdapterInfo { vendor: WARP_VENDOR_ID, device: WARP_DEVICE_ID, ..info("Basic", Dx12, Other) };
+    let venus = info("Virtio-GPU Venus", Vulkan, VirtualGpu);
+    let svga = info("SVGA3D; build: RELEASE; LLVM;", Gl, Other);
+    let radeon = info("AMD Radeon RX 7900", Vulkan, DiscreteGpu);
+    assert!(is_software_info(&lavapipe) && is_software_info(&misclassified_lava) && is_software_info(&warp_id));
+    assert!(!is_software_info(&venus) && !is_software_info(&svga) && !is_software_info(&radeon));
+
+    let sw_label = |a: &wgpu::AdapterInfo| is_software_info(a).then(|| a.name.clone());
+
+    // hardware_only == true rejects software-only adapters with distinct NoHardwareAdapter.
+    let err = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, true,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Ok(lavapipe.clone()),
+        sw_label,
+    ).unwrap_err();
+    assert!(matches!(err, PickError::NoHardwareAdapter(_)), "got {err:?}");
+
+    // Distinct from missing/unavailable driver errors.
+    let err = pick_with_requirement::<wgpu::AdapterInfo, _, _, _, _>(
+        None, None, None, None, Vec::new, false, true, true,
+        || (Vec::new(), Vec::new()),
+        |_| Err("no GPU adapter: none".into()),
+        sw_label,
+    ).unwrap_err();
+    assert!(matches!(err, PickError::Unavailable(_)), "got {err:?}");
+
+    // Hardware adapter still succeeds under hardware_only == true.
+    let (picked, reason, _) = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, true,
+        || (vec![radeon.clone()], vec![(radeon.clone(), true)]),
+        |_| Ok(radeon.clone()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("AMD Radeon RX 7900", Reason::LowPower));
+
+    // Explicit WGPU_ADAPTER_NAME still permits software even when hardware_only == true.
+    let (picked, reason, _) = pick_with_requirement(
+        Some("llvmpipe"), None, None, None, Vec::new, false, true, true,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Err("must not call request".into()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), (lavapipe.name.as_str(), Reason::EnvName));
+
+    // hardware_only == false still permits software when requested.
+    let (picked, reason, _) = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, false,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Ok(lavapipe.clone()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), (lavapipe.name.as_str(), Reason::LowPower));
+}
+

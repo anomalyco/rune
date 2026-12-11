@@ -245,7 +245,7 @@ impl<'a> CodeView<'a> {
             handle.publish_snapshot(snapshot, wrap_settled);
         }
 
-        let spans = self.surface.take_merged_spans(
+        let spans = self.surface.take_merged_shared_spans(
             k,
             self.highlighter.as_ref(),
             self.highlight_key,
@@ -254,7 +254,11 @@ impl<'a> CodeView<'a> {
         );
         let min_inner = self.surface.min_inner(line_px, pad_y);
 
-        let mut code = if spans.is_empty() { text(self.source) } else { rich(self.source, spans) };
+        let mut code = match spans {
+            rune::SharedSpans::Empty => text(self.source),
+            rune::SharedSpans::Shared(rc) => El::rich_shared(self.source, rc),
+            other => rich(self.source, other.into_vec()),
+        };
         code = code.key("code").font(style).color(c.text_base).w_full().min_h(min_inner);
 
         if self.selectable {

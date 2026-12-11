@@ -2,16 +2,17 @@
 //! `restore_history_json`). Version 2 stores each step's text diff and metadata; version 1
 //! stored full document snapshots and is still accepted on restore.
 
+use serde_json::{Value, json};
+
 use super::*;
-use crate::history::{Change, History, Meta, Run, Snapshot, shared};
+use crate::history::{Change, History, Meta, Snapshot, shared};
 
 const HISTORY_FORMAT: u64 = 2;
 
-struct ParsedChange {
-    change: Change,
-    before_k_len: Option<usize>,
-    after_k_len: Option<usize>,
-}
+/// A stored step and the block-line counts of its before and after sides (`None` when unstated).
+type Step = (Change, [Option<usize>; 2]);
+/// A restored document and its undo and redo steps.
+type Parsed = (Zeroizing<String>, Vec<Step>, Vec<Step>);
 
 impl TextEdit {
     /// The undo and redo history as JSON, for an app to keep past a restart and give back with
@@ -20,74 +21,59 @@ impl TextEdit {
     /// text it replaced and the selection, marks and blocks either side). The newest undo step
     /// is always there, however large. `None` for a secure field, which records nothing, and for
     /// an empty history.
-    pub fn history_json(&self, max_steps: usize, max_bytes: usize) -> Option<serde_json::Value> {
-        if self.secure || (self.history.undo.is_empty() && self.history.redo.is_empty()) {
+    pub fn history_json(&self, max_steps: usize, max_bytes: usize) -> Option<Value> {
+        let h = &*self.history;
+        if self.secure || (h.undo.is_empty() && h.redo.is_empty()) {
             return None;
         }
-        let any_styled = self
-            .history
-            .undo
-            .iter()
-            .chain(self.history.redo.iter())
-            .any(|c| !c.before.blocks.is_empty() || !c.after.blocks.is_empty());
-        let doc_lines = if any_styled { 1 + count_newlines(self.text.as_bytes()) } else { 0 };
-        let (mut steps, mut bytes) = (0usize, 0usize);
-        let step_before_lines = |after_l: usize, c: &Change| {
-            if any_styled {
-                after_l
-                    .saturating_add(count_newlines(c.removed.as_bytes()))
-                    .saturating_sub(count_newlines(c.inserted.as_bytes()))
-            } else {
-                0
-            }
+        let mut all = h.undo.iter().chain(h.redo.iter());
+        let any_styled = all.any(|c| !c.before.blocks.is_empty() || !c.after.blocks.is_empty());
+        // Line count once `add` replaces `sub`, tracked only when some step has blocks.
+        let n = |s: &str| count_newlines(s.as_bytes());
+        let shift = |lines: usize, add: &str, sub: &str| match any_styled {
+            true => lines.saturating_add(n(add)).saturating_sub(n(sub)),
+            false => 0,
         };
-        // The newest undo step first: it's the way back from what was done last.
-        let mut undo_lines = doc_lines;
-        let newest = self.history.undo.back().map(|c| {
-            let after_l = undo_lines;
-            let before_l = step_before_lines(after_l, c);
-            undo_lines = before_l;
-            steps += 1;
-            bytes = bytes.saturating_add(change_json_bytes(c, before_l, after_l));
-            change_json(c, before_l, after_l)
-        });
+        let doc_lines = shift(1, self.text.as_str(), "");
+        let (mut steps, mut bytes) = (0usize, 0usize);
         let mut fits = |c: &Change, before_l: usize, after_l: usize| {
             steps += 1;
             bytes = bytes.saturating_add(change_json_bytes(c, before_l, after_l));
             steps <= max_steps && bytes <= max_bytes
         };
-        let mut redo_lines = doc_lines;
-        let mut redo = Vec::new();
-        for c in self.history.redo.iter().rev() {
-            let before_l = redo_lines;
-            let after_l = if any_styled {
-                redo_lines
-                    .saturating_add(count_newlines(c.inserted.as_bytes()))
-                    .saturating_sub(count_newlines(c.removed.as_bytes()))
-            } else {
-                0
-            };
-            if !fits(c, before_l, after_l) {
-                break;
-            }
-            redo_lines = after_l;
-            redo.push(change_json(c, before_l, after_l));
-        }
-        let older = self.history.undo.len().saturating_sub(1);
-        let mut undo = Vec::new();
-        for c in self.history.undo.iter().take(older).rev() {
-            let after_l = undo_lines;
-            let before_l = step_before_lines(after_l, c);
-            if !fits(c, before_l, after_l) {
-                break;
-            }
+        // The newest undo step first: it's the way back from what was done last.
+        let mut undo_lines = doc_lines;
+        let newest = h.undo.back().map(|c| {
+            let before_l = shift(undo_lines, c.removed.as_str(), c.inserted.as_str());
+            fits(c, before_l, undo_lines);
+            let step = change_json(c, before_l, undo_lines);
             undo_lines = before_l;
-            undo.push(change_json(c, before_l, after_l));
+            step
+        });
+        let mut redo_lines = doc_lines;
+        let mut redo = Vec::with_capacity(h.redo.len());
+        for c in h.redo.iter().rev() {
+            let after_l = shift(redo_lines, c.inserted.as_str(), c.removed.as_str());
+            if !fits(c, redo_lines, after_l) {
+                break;
+            }
+            redo.push(change_json(c, redo_lines, after_l));
+            redo_lines = after_l;
+        }
+        let older = h.undo.len().saturating_sub(1);
+        let mut undo = Vec::with_capacity(older + usize::from(newest.is_some()));
+        for c in h.undo.iter().take(older).rev() {
+            let before_l = shift(undo_lines, c.removed.as_str(), c.inserted.as_str());
+            if !fits(c, before_l, undo_lines) {
+                break;
+            }
+            undo.push(change_json(c, before_l, undo_lines));
+            undo_lines = before_l;
         }
         undo.reverse();
         undo.extend(newest);
         redo.reverse();
-        Some(serde_json::json!({ "v": HISTORY_FORMAT, "d": self.text.as_str(), "undo": undo, "redo": redo }))
+        Some(json!({ "v": HISTORY_FORMAT, "d": self.text.as_str(), "undo": undo, "redo": redo }))
     }
 
     /// Takes back a history [`TextEdit::history_json`] wrote, when it leads to this document.
@@ -96,22 +82,23 @@ impl TextEdit {
     /// the first undo goes back to where the stored history stood. Anything that doesn't fit (a
     /// step whose text or offsets aren't in its document) is left out and the field keeps no
     /// history. Reads version 1 too. Returns whether it was taken.
-    pub fn restore_history_json(&mut self, v: &serde_json::Value) -> bool {
+    pub fn restore_history_json(&mut self, v: &Value) -> bool {
         if self.secure || self.group.is_open() {
             return false;
         }
-        let Some((doc, undo_parsed, redo_parsed)) = (match v["v"].as_u64() {
-            Some(2) => read_v2(v),
-            Some(1) => read_v1(v),
-            _ => None,
-        }) else {
+        let read = match v["v"].as_u64() {
+            Some(2) => read_v2,
+            Some(1) => read_v1,
+            _ => return false,
+        };
+        let Some((mut doc, undo_parsed, redo_parsed)) = read(v) else {
             return false;
         };
         if !chain_holds(&doc, &undo_parsed, &redo_parsed) {
             return false;
         }
-        let mut undo: Vec<Change> = undo_parsed.into_iter().map(|p| p.change).collect();
-        let mut redo: Vec<Change> = redo_parsed.into_iter().map(|p| p.change).collect();
+        let mut undo: Vec<Change> = undo_parsed.into_iter().map(|p| p.0).collect();
+        let mut redo: Vec<Change> = redo_parsed.into_iter().map(|p| p.0).collect();
         self.sync_invariants();
         let now = self.snapshot_now();
         let same = |m: &Meta| {
@@ -120,23 +107,22 @@ impl TextEdit {
                 && m.blocks == now.blocks
                 && m.soft_breaks == now.soft_breaks
         };
-        let leads_here = undo
-            .last()
-            .map(|c| &c.after)
-            .or_else(|| redo.last().map(|c| &c.before))
-            .is_some_and(same);
-        if !leads_here {
-            let Some(last) = undo.last().map(|c| c.after.clone()) else {
+        let after = undo.last().map(|c| &c.after);
+        if !after.or(redo.last().map(|c| &c.before)).is_some_and(same) {
+            let Some(last) = after.cloned() else {
                 return false;
             };
             if *doc == now.text.as_str() {
                 return false;
             }
             redo.clear();
-            let stored = Snapshot::from_text_and_meta(Arc::new(Wiped(doc.to_string())), last);
+            // `doc` is not read again: move its buffer instead of copying the document. `Wiped`
+            // wipes it on drop as `Zeroizing` would have.
+            let stored = Snapshot::from_text_and_meta(Arc::new(Wiped(std::mem::take(&mut *doc))), last);
             undo.push(Change::between(&stored, &now));
         }
-        let mut h = History { undo: undo.into(), redo, bytes: 0, trim_after_bytes: 0, run: Run::Closed };
+        let mut h = History::default();
+        (h.undo, h.redo) = (undo.into(), redo);
         h.bytes = h.undo.iter().chain(h.redo.iter()).map(Change::bytes).sum();
         h.trim();
         self.history = Arc::new(h);
@@ -144,74 +130,69 @@ impl TextEdit {
     }
 }
 
+/// Maps every item of the JSON array `v`; `None` when `v` isn't an array or an item doesn't map.
+fn each<T>(v: &Value, f: impl FnMut(&Value) -> Option<T>) -> Option<Vec<T>> {
+    v.as_array()?.iter().map(f).collect()
+}
+
+/// A JSON number as a `usize` offset or length.
+fn index(v: &Value) -> Option<usize> {
+    v.as_u64().and_then(|n| usize::try_from(n).ok())
+}
+
 /// Version 2: the document as written, and each step's change.
-fn read_v2(v: &serde_json::Value) -> Option<(Zeroizing<String>, Vec<ParsedChange>, Vec<ParsedChange>)> {
+fn read_v2(v: &Value) -> Option<Parsed> {
     let doc = Zeroizing::new(v["d"].as_str()?.to_owned());
-    let read = |key: &str| -> Option<Vec<ParsedChange>> {
-        v[key].as_array()?.iter().map(change_from).collect()
-    };
+    let read = |key: &str| each(&v[key], change_from);
     Some((doc, read("undo")?, read("redo")?))
 }
 
 /// Version 1: each step the document before and after it; the document as written is the
 /// newest undo step's after (or the next redo step's before).
-fn read_v1(v: &serde_json::Value) -> Option<(Zeroizing<String>, Vec<ParsedChange>, Vec<ParsedChange>)> {
-    let read = |key: &str| -> Option<Vec<(Snapshot, Snapshot)>> {
-        v[key]
-            .as_array()?
-            .iter()
-            .map(|c| Some((snapshot_from(&c["b"])?, snapshot_from(&c["a"])?)))
-            .collect()
-    };
-    let (undo, redo) = (read("undo")?, read("redo")?);
-    let doc = undo.last().map(|c| &c.1).or_else(|| redo.last().map(|c| &c.0))?.text.as_str().to_owned();
-    let wrap = |(b, a): &(Snapshot, Snapshot)| ParsedChange {
-        change: Change::between(b, a),
-        before_k_len: None,
-        after_k_len: None,
-    };
-    Some((Zeroizing::new(doc), undo.iter().map(wrap).collect(), redo.iter().map(wrap).collect()))
+fn read_v1(v: &Value) -> Option<Parsed> {
+    let pair = |c: &Value| Some((snapshot_from(&c["b"])?, snapshot_from(&c["a"])?));
+    let (undo, redo) = (each(&v["undo"], pair)?, each(&v["redo"], pair)?);
+    let (after, before) = (undo.last().map(|c| &c.1), redo.last().map(|c| &c.0));
+    let doc = Zeroizing::new(after.or(before)?.text.as_str().to_owned());
+    let wrap = |(b, a): &(Snapshot, Snapshot)| (Change::between(b, a), [None; 2]);
+    let undo = undo.iter().map(wrap).collect();
+    Some((doc, undo, redo.iter().map(wrap).collect()))
 }
 
 /// Whether `undo` leads back from `doc` step by step, and `redo` forward, every offset on a
 /// character boundary of the document it's in.
-fn chain_holds(doc: &str, undo: &[ParsedChange], redo: &[ParsedChange]) -> bool {
-    let mut text = doc.to_owned();
-    for p in undo.iter().rev() {
-        let c = &p.change;
-        if !c.leads_to(&text, true) || !meta_holds(&c.after, p.after_k_len, &text) {
-            return false;
-        }
-        text.replace_range(c.at..c.at + c.inserted.len(), &c.removed);
-        if !meta_holds(&c.before, p.before_k_len, &text) {
-            return false;
-        }
-    }
-    text.clear();
-    text.push_str(doc);
-    for p in redo.iter().rev() {
-        let c = &p.change;
-        if !c.leads_to(&text, false) || !meta_holds(&c.before, p.before_k_len, &text) {
-            return false;
-        }
-        text.replace_range(c.at..c.at + c.removed.len(), &c.inserted);
-        if !meta_holds(&c.after, p.after_k_len, &text) {
-            return false;
-        }
-    }
+fn chain_holds(doc: &str, undo: &[Step], redo: &[Step]) -> bool {
+    let mut text = String::with_capacity(doc.len());
+    let walks = [(undo, true), (redo, false)];
+    let holds = walks.into_iter().all(|(steps, back)| {
+        text.clear();
+        text.push_str(doc);
+        // Index 0 is a step's before side and 1 its after side; undo walks from 1 to 0.
+        let (from, to) = (usize::from(back), usize::from(!back));
+        steps.iter().rev().all(|(c, k)| {
+            let metas = [&c.before, &c.after];
+            let texts = [c.removed.as_str(), c.inserted.as_str()];
+            if !c.leads_to(&text, back) || !meta_holds(metas[from], k[from], &text) {
+                return false;
+            }
+            text.replace_range(c.at..c.at + texts[from].len(), texts[to]);
+            meta_holds(metas[to], k[to], &text)
+        })
+    });
     text.zeroize();
-    true
+    holds
 }
 
 /// Whether `m`'s offsets are on character boundaries of `text`, its blocks one a line (or
 /// none) and its soft breaks inside it.
 fn meta_holds(m: &Meta, k_len: Option<usize>, text: &str) -> bool {
     let at = |n: usize| text.is_char_boundary(n);
+    let range = |r: &MarkRange| at(r.start) && at(r.end) && r.start < r.end;
     let lines = 1 + count_newlines(text.as_bytes());
     at(m.anchor)
         && at(m.focus)
         && m.secondary.iter().all(|&(a, f)| at(a) && at(f))
-        && m.marks.iter().all(|r| at(r.start) && at(r.end) && r.start < r.end)
+        && m.marks.iter().all(range)
         && k_len.is_none_or(|n| n == lines)
         && m.blocks.fits_lines(lines)
         && m.soft_breaks.iter().all(|&n| n > 0 && (n as usize) < lines)
@@ -222,169 +203,126 @@ fn meta_holds(m: &Meta, k_len: Option<usize>, text: &str) -> bool {
 /// into dense per-line `"k"` arrays (`"p",` is at least 4 bytes per line).
 fn change_json_bytes(c: &Change, before_lines: usize, after_lines: usize) -> usize {
     let meta_cost = |m: &Meta, lines: usize| {
-        let blocks = if m.blocks.is_empty() { 0 } else { lines.saturating_mul(4) };
-        m.secondary
-            .bytes()
-            .saturating_add(m.marks.bytes())
-            .saturating_add(m.soft_breaks.bytes())
-            .saturating_add(blocks)
+        let blocks = lines.saturating_mul(4) * usize::from(!m.blocks.is_empty());
+        let parts = [m.secondary.bytes(), m.marks.bytes(), m.soft_breaks.bytes()];
+        parts.into_iter().fold(blocks, usize::saturating_add)
     };
-    c.removed
-        .len()
-        .saturating_add(c.inserted.len())
-        .saturating_add(meta_cost(&c.before, before_lines))
-        .saturating_add(meta_cost(&c.after, after_lines))
+    let text = c.removed.len().saturating_add(c.inserted.len());
+    let before = text.saturating_add(meta_cost(&c.before, before_lines));
+    before.saturating_add(meta_cost(&c.after, after_lines))
 }
 
-fn change_json(c: &Change, before_lines: usize, after_lines: usize) -> serde_json::Value {
-    serde_json::json!({
-        "at": c.at,
-        "r": c.removed.as_str(),
-        "i": c.inserted.as_str(),
-        "bl": c.lens[0],
-        "al": c.lens[1],
-        "b": meta_json(&c.before, before_lines),
-        "a": meta_json(&c.after, after_lines),
+fn change_json(c: &Change, before_lines: usize, after_lines: usize) -> Value {
+    json!({
+        "at": c.at, "r": c.removed.as_str(), "i": c.inserted.as_str(), "bl": c.lens[0], "al": c.lens[1],
+        "b": meta_json(&c.before, before_lines), "a": meta_json(&c.after, after_lines),
     })
 }
 
-fn change_from(v: &serde_json::Value) -> Option<ParsedChange> {
-    let n = |k: &str| v[k].as_u64().and_then(|n| usize::try_from(n).ok());
+fn change_from(v: &Value) -> Option<Step> {
     let (before, before_k_len) = meta_from(&v["b"])?;
     let (after, after_k_len) = meta_from(&v["a"])?;
-    Some(ParsedChange {
-        change: Change {
-            at: n("at")?,
-            removed: shared(v["r"].as_str()?),
-            inserted: shared(v["i"].as_str()?),
-            lens: [n("bl")?, n("al")?],
-            before,
-            after,
-            shifts: Vec::new(),
-        },
-        before_k_len,
-        after_k_len,
-    })
+    let change = Change {
+        at: index(&v["at"])?,
+        removed: shared(v["r"].as_str()?),
+        inserted: shared(v["i"].as_str()?),
+        lens: [index(&v["bl"])?, index(&v["al"])?],
+        before,
+        after,
+        shifts: Vec::new(),
+    };
+    Some((change, [before_k_len, after_k_len]))
 }
 
-fn block_json(b: Block) -> serde_json::Value {
+fn block_json(b: Block) -> Value {
     match b {
-        Block::Paragraph => serde_json::json!("p"),
-        Block::Quote => serde_json::json!("q"),
-        Block::Code => serde_json::json!("c"),
-        Block::Rule => serde_json::json!("r"),
-        Block::Bullet(l) => serde_json::json!(["b", l]),
-        Block::Numbered(l) => serde_json::json!(["n", l]),
-        Block::Heading(l) => serde_json::json!(["h", l]),
+        Block::Paragraph => json!("p"),
+        Block::Quote => json!("q"),
+        Block::Code => json!("c"),
+        Block::Rule => json!("r"),
+        Block::Bullet(l) => json!(["b", l]),
+        Block::Numbered(l) => json!(["n", l]),
+        Block::Heading(l) => json!(["h", l]),
     }
 }
 
-fn meta_json(m: &Meta, lines: usize) -> serde_json::Value {
-    let marks: Vec<_> = m
-        .marks
-        .iter()
-        .map(|m| {
-            let kind = match &m.mark {
-                Mark::Bold => serde_json::json!("b"),
-                Mark::Italic => serde_json::json!("i"),
-                Mark::Underline => serde_json::json!("u"),
-                Mark::Strike => serde_json::json!("s"),
-                Mark::Code => serde_json::json!("c"),
-                Mark::Link(url) => serde_json::json!(["l", url]),
-                Mark::Pill(id) => serde_json::json!(["p", id]),
-                Mark::Color(hex) => serde_json::json!(["fg", hex]),
-            };
-            serde_json::json!([m.start, m.end, kind])
-        })
-        .collect();
-    let blocks: Vec<_> = if m.blocks.is_empty() {
-        Vec::new()
-    } else {
-        m.blocks.to_dense(lines).into_iter().map(block_json).collect()
+fn mark_json(r: &MarkRange) -> Value {
+    let kind = match &r.mark {
+        Mark::Bold => json!("b"),
+        Mark::Italic => json!("i"),
+        Mark::Underline => json!("u"),
+        Mark::Strike => json!("s"),
+        Mark::Code => json!("c"),
+        Mark::Link(url) => json!(["l", url]),
+        Mark::Pill(id) => json!(["p", id]),
+        Mark::Color(hex) => json!(["fg", hex]),
     };
-    let mut out = serde_json::json!({
-        "a": m.anchor,
-        "f": m.focus,
-        "m": marks,
-        "k": blocks,
-        "s": m.soft_breaks.as_slice(),
-    });
+    json!([r.start, r.end, kind])
+}
+
+fn meta_json(m: &Meta, lines: usize) -> Value {
+    let marks: Vec<_> = m.marks.iter().map(mark_json).collect();
+    let dense = (!m.blocks.is_empty()).then(|| m.blocks.to_dense(lines));
+    let blocks: Vec<_> = dense.into_iter().flatten().map(block_json).collect();
+    let s = m.soft_breaks.as_slice();
+    let mut out = json!({ "a": m.anchor, "f": m.focus, "m": marks, "k": blocks, "s": s });
     if !m.secondary.is_empty() {
-        out["sc"] = serde_json::json!(m.secondary.as_slice());
+        out["sc"] = json!(m.secondary.as_slice());
     }
     out
 }
 
 /// A stored document's selection, marks, blocks and soft breaks, as numbers: `meta_holds`
 /// checks them against the text they're for.
-fn meta_from(v: &serde_json::Value) -> Option<(Meta, Option<usize>)> {
-    let n = |n: &serde_json::Value| n.as_u64().and_then(|n| usize::try_from(n).ok());
-    let marks = v["m"]
-        .as_array()?
-        .iter()
-        .map(|m| {
-            let (start, end) = (n(&m[0])?, n(&m[1])?);
-            let mark = match (&m[2], m[2][0].as_str(), m[2][1].as_str()) {
-                (k, _, _) if k == "b" => Mark::Bold,
-                (k, _, _) if k == "i" => Mark::Italic,
-                (k, _, _) if k == "u" => Mark::Underline,
-                (k, _, _) if k == "s" => Mark::Strike,
-                (k, _, _) if k == "c" => Mark::Code,
-                (_, Some("l"), Some(url)) => Mark::Link(url.to_owned()),
-                (_, Some("p"), Some(id)) => Mark::Pill(id.to_owned()),
-                (_, Some("fg"), Some(hex)) => Mark::Color(crate::html::normalize_hex(hex)?),
-                _ => return None,
-            };
-            Some(MarkRange { start, end, mark })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let k_arr = v["k"].as_array()?;
-    let k_len = (!k_arr.is_empty()).then_some(k_arr.len());
-    let blocks_dense = k_arr
-        .iter()
-        .map(|b| match (b.as_str(), b[0].as_str(), b[1].as_u64()) {
+fn meta_from(v: &Value) -> Option<(Meta, Option<usize>)> {
+    let marks = each(&v["m"], |m| {
+        let (start, end) = (index(&m[0])?, index(&m[1])?);
+        let mark = match (&m[2], m[2][0].as_str(), m[2][1].as_str()) {
+            (k, _, _) if k == "b" => Mark::Bold,
+            (k, _, _) if k == "i" => Mark::Italic,
+            (k, _, _) if k == "u" => Mark::Underline,
+            (k, _, _) if k == "s" => Mark::Strike,
+            (k, _, _) if k == "c" => Mark::Code,
+            (_, Some("l"), Some(url)) => Mark::Link(url.to_owned()),
+            (_, Some("p"), Some(id)) => Mark::Pill(id.to_owned()),
+            (_, Some("fg"), Some(hex)) => Mark::Color(crate::html::normalize_hex(hex)?),
+            _ => return None,
+        };
+        Some(MarkRange { start, end, mark })
+    })?;
+    let k_len = v["k"].as_array().map(Vec::len).filter(|&n| n > 0);
+    let list = |l: u64| (l as u8).min(MAX_LIST_LEVEL);
+    let blocks_dense = each(&v["k"], |b| {
+        match (b.as_str(), b[0].as_str(), b[1].as_u64()) {
             (Some("p"), ..) => Some(Block::Paragraph),
             (Some("q"), ..) => Some(Block::Quote),
             (Some("c"), ..) => Some(Block::Code),
             (Some("r"), ..) => Some(Block::Rule),
-            (_, Some("b"), Some(l)) => Some(Block::Bullet((l as u8).min(MAX_LIST_LEVEL))),
-            (_, Some("n"), Some(l)) => Some(Block::Numbered((l as u8).min(MAX_LIST_LEVEL))),
+            (_, Some("b"), Some(l)) => Some(Block::Bullet(list(l))),
+            (_, Some("n"), Some(l)) => Some(Block::Numbered(list(l))),
             (_, Some("h"), Some(l)) => Some(Block::Heading((l as u8).clamp(1, MAX_HEADING_LEVEL))),
             _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let soft_breaks = v["s"]
-        .as_array()?
-        .iter()
-        .map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok()))
-        .collect::<Option<Vec<_>>>()?;
+        }
+    })?;
+    let soft_breaks = each(&v["s"], |n| n.as_u64().and_then(|n| u32::try_from(n).ok()))?;
     let secondary = match v.get("sc") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(sc) => sc
-            .as_array()?
-            .iter()
-            .map(|pair| Some((n(&pair[0])?, n(&pair[1])?)))
-            .collect::<Option<Vec<_>>>()?,
+        None | Some(Value::Null) => Vec::new(),
+        Some(sc) => each(sc, |pair| Some((index(&pair[0])?, index(&pair[1])?)))?,
     };
-    Some((
-        Meta {
-            anchor: n(&v["a"])?,
-            focus: n(&v["f"])?,
-            secondary: SharedSlice::from_vec(secondary),
-            marks: SharedSlice::from_vec(marks),
-            blocks: SparseBlocks::from_dense(&blocks_dense),
-            soft_breaks: SharedSlice::from_vec(soft_breaks),
-        },
-        k_len,
-    ))
+    let meta = Meta {
+        anchor: index(&v["a"])?,
+        focus: index(&v["f"])?,
+        secondary: SharedSlice::from_vec(secondary),
+        marks: SharedSlice::from_vec(marks),
+        blocks: SparseBlocks::from_dense(&blocks_dense),
+        soft_breaks: SharedSlice::from_vec(soft_breaks),
+    };
+    Some((meta, k_len))
 }
 
 /// A version-1 snapshot, when every offset in it is on a character boundary of its text.
-fn snapshot_from(v: &serde_json::Value) -> Option<Snapshot> {
+fn snapshot_from(v: &Value) -> Option<Snapshot> {
     let text = v["t"].as_str()?.to_owned();
     let (m, k_len) = meta_from(v)?;
-    if !meta_holds(&m, k_len, &text) {
-        return None;
-    }
-    Some(Snapshot::from_text_and_meta(Arc::new(Wiped(text)), m))
+    meta_holds(&m, k_len, &text).then(|| Snapshot::from_text_and_meta(Arc::new(Wiped(text)), m))
 }

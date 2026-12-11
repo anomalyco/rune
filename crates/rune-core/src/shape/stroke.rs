@@ -7,13 +7,16 @@
 //! [`super::triangulate_compound`]. Adjacent triangles share hard interior edges and never overlap,
 //! so translucent strokes composite without joint alpha double-blending across every backend.
 
+mod contours;
 mod dash;
+mod expand;
 mod joins;
+mod ribbon;
+mod simple;
 
-use std::f64::consts::PI;
-
-use dash::{DashPiece, DashSubpaths, dash_polyline, normalize_dash_array};
-use joins::{expand_dot, offset_pt, push_ccw_arc, push_inner_join, push_outer_join, triangulate_clustered};
+use contours::expand_piece_contours;
+use dash::normalize_dash_array;
+use expand::expand_stroke_into_impl;
 
 use crate::color::Color;
 
@@ -43,7 +46,6 @@ const DASH_EPS: f64 = 1e-12;
 
 /// Triangle buffer returned by [`expand_stroke`]: vertices and `(indices, aa_edge_mask)` pairs.
 type ExpandedTriangles = (Vec<[f32; 2]>, Vec<([usize; 3], u32)>);
-type PieceContours = (Vec<Vec<[f32; 2]>>, [f64; 4]);
 
 /// How consecutive segments of a stroked polyline meet at a corner, following SVG 2 / Canvas 2D
 /// `stroke-linejoin` conventions.
@@ -255,212 +257,44 @@ impl Shape {
 /// the polyline bounding span exceeds [`MAX_STROKE_SPAN`], or the dash pattern leaves zero ink.
 #[doc(hidden)]
 pub fn expand_stroke(points: &[[f32; 2]], closed: bool, width: f32, style: &StrokeStyle) -> ExpandedTriangles {
-    if points.len() < 2 || !width.is_finite() || width <= 0.0 || width > MAX_STROKE_WIDTH {
-        return (Vec::new(), Vec::new());
-    }
-    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &[x, y] in points {
-        if !x.is_finite() || !y.is_finite() || x.abs() > MAX_STROKE_COORD || y.abs() > MAX_STROKE_COORD {
-            return (Vec::new(), Vec::new());
-        }
-        let (fx, fy) = (f64::from(x), f64::from(y));
-        min_x = min_x.min(fx);
-        max_x = max_x.max(fx);
-        min_y = min_y.min(fy);
-        max_y = max_y.max(fy);
-    }
-    let span = (max_x - min_x).max(max_y - min_y);
-    if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
-        return (Vec::new(), Vec::new());
-    }
-    // Re-center in `f64` around the bounding-box midpoint so downstream `f32` triangulation keeps
-    // full mantissa precision even when strokes sit far from the origin.
-    let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
-    let local: Vec<[f64; 2]> = points.iter().map(|&[x, y]| [f64::from(x) - anchor[0], f64::from(y) - anchor[1]]).collect();
-
-    let hw = f64::from(width) * 0.5;
-    let miter_limit = f64::from(style.miter_limit.clamp(1.0, MAX_MITER_LIMIT));
-    let dashed = if style.dash_array.is_empty() {
-        DashSubpaths::Solid
-    } else {
-        dash_polyline(&local, closed, &style.dash_array, style.dash_offset, style.cap)
-    };
-    let pieces = match dashed {
-        DashSubpaths::Solid => vec![DashPiece { points: local, closed, dot_dir: [1.0, 0.0] }],
-        DashSubpaths::Empty => return (Vec::new(), Vec::new()),
-        DashSubpaths::Pieces(list) => list,
-    };
-
-    let mut piece_contours: Vec<PieceContours> = Vec::with_capacity(pieces.len());
-    for piece in &pieces {
-        let raw = expand_piece_contours(piece, hw, style.cap, style.join, miter_limit);
-        if raw.is_empty() {
-            continue;
-        }
-        let mut bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        let mut converted = Vec::with_capacity(raw.len());
-        let mut ok = true;
-        for loop_pts in raw {
-            if loop_pts.len() < 3 {
-                continue;
-            }
-            let mut out_loop = Vec::with_capacity(loop_pts.len());
-            for [lx, ly] in loop_pts {
-                let (fx, fy) = (lx as f32, ly as f32);
-                if !lx.is_finite() || !ly.is_finite() || !fx.is_finite() || !fy.is_finite() {
-                    ok = false;
-                    break;
-                }
-                bbox[0] = bbox[0].min(lx);
-                bbox[1] = bbox[1].min(ly);
-                bbox[2] = bbox[2].max(lx);
-                bbox[3] = bbox[3].max(ly);
-                out_loop.push([fx, fy]);
-            }
-            if !ok {
-                break;
-            }
-            if out_loop.len() >= 3 {
-                converted.push(out_loop);
-            }
-        }
-        if ok && !converted.is_empty() && bbox.iter().all(|v| v.is_finite()) {
-            piece_contours.push((converted, bbox));
-        }
-    }
-
-    if piece_contours.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    let (local_verts, tris) = triangulate_clustered(piece_contours);
-    let mut world_verts = Vec::with_capacity(local_verts.len());
-    for [vx, vy] in local_verts {
-        let (wx, wy) = ((f64::from(vx) + anchor[0]) as f32, (f64::from(vy) + anchor[1]) as f32);
-        if !wx.is_finite() || !wy.is_finite() {
-            return (Vec::new(), Vec::new());
-        }
-        world_verts.push([wx, wy]);
-    }
-    (world_verts, tris)
+    let mut verts = Vec::new();
+    let mut tris = Vec::new();
+    expand_stroke_into(points, closed, width, style, &mut verts, &mut tris);
+    (verts, tris)
 }
 
-/// Expands one dash piece into positive-winding CCW/CW homological ribbon contours.
-fn expand_piece_contours(
-    piece: &DashPiece,
-    hw: f64,
-    cap: LineCap,
-    join: LineJoin,
-    miter_limit: f64,
-) -> Vec<Vec<[f64; 2]>> {
-    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(piece.points.len());
-    for &p in &piece.points {
-        if clean.last().is_none_or(|&prev| dist2_sq(prev, p) > GEOM_EPS * GEOM_EPS) {
-            clean.push(p);
-        }
-    }
-    if piece.closed {
-        while clean.len() > 1 && dist2_sq(clean[0], clean[clean.len() - 1]) <= GEOM_EPS * GEOM_EPS {
-            clean.pop();
-        }
-    }
-    if clean.is_empty() {
-        return Vec::new();
-    }
-    if clean.len() == 1 {
-        return expand_dot(clean[0], piece.dot_dir, hw, cap);
-    }
+/// Expands a polyline stroke directly into caller-owned vertex and triangle buffers, reusing
+/// bounded thread-local scratch buffers and emitting non-overlapping ribbon triangles in
+/// `O(N)`-expected time whenever the stroke is locally clean and non-self-crossing.
+#[doc(hidden)]
+pub fn expand_stroke_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) {
+    let _ = expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
+}
 
-    let n_pts = clean.len();
-    let m = if piece.closed { n_pts } else { n_pts - 1 };
-    let (mut starts, mut dirs, mut left_n, mut right_n, mut lens) = (
-        Vec::with_capacity(m),
-        Vec::with_capacity(m),
-        Vec::with_capacity(m),
-        Vec::with_capacity(m),
-        Vec::with_capacity(m),
-    );
-    for i in 0..m {
-        let (a, b) = (clean[i], clean[(i + 1) % n_pts]);
-        let l = (b[0] - a[0]).hypot(b[1] - a[1]);
-        if l <= GEOM_EPS {
-            continue;
-        }
-        let d = [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
-        starts.push(a);
-        dirs.push(d);
-        left_n.push([-d[1], d[0]]);
-        right_n.push([d[1], -d[0]]);
-        lens.push(l);
-    }
-    let m = dirs.len();
-    if m == 0 {
-        return expand_dot(clean[0], piece.dot_dir, hw, cap);
-    }
+#[cfg(test)]
+pub(crate) fn expand_stroke_with_mode(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+) -> (Vec<[f32; 2]>, Vec<([usize; 3], u32)>, bool) {
+    let mut verts = Vec::new();
+    let mut tris = Vec::new();
+    let used_direct = expand_stroke_into_impl(points, closed, width, style, &mut verts, &mut tris);
+    (verts, tris, used_direct)
+}
 
-    let push_right = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
-        let cross = dirs[prev][0] * dirs[cur][1] - dirs[prev][1] * dirs[cur][0];
-        let dot = dirs[prev][0] * dirs[cur][0] + dirs[prev][1] * dirs[cur][1];
-        if cross > GEOM_EPS {
-            push_outer_join(out, p, right_n[prev], right_n[cur], dot, hw, join, miter_limit);
-        } else if cross < -GEOM_EPS {
-            push_inner_join(out, p, right_n[prev], right_n[cur], -cross, dot, lens[prev], lens[cur], hw);
-        } else if dot < 0.0 {
-            out.push(offset_pt(p, right_n[prev], hw));
-            if join == LineJoin::Round {
-                push_ccw_arc(out, p, right_n[prev], PI, hw);
-            }
-            out.push(offset_pt(p, right_n[cur], hw));
-        }
-    };
-    let push_left = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
-        let cross = dirs[prev][0] * dirs[cur][1] - dirs[prev][1] * dirs[cur][0];
-        let dot = dirs[prev][0] * dirs[cur][0] + dirs[prev][1] * dirs[cur][1];
-        if cross < -GEOM_EPS {
-            push_outer_join(out, p, left_n[cur], left_n[prev], dot, hw, join, miter_limit);
-        } else if cross > GEOM_EPS {
-            push_inner_join(out, p, left_n[cur], left_n[prev], cross, dot, lens[prev], lens[cur], hw);
-        } else if dot < 0.0 {
-            out.push(offset_pt(p, left_n[cur], hw));
-            out.push(p);
-            out.push(offset_pt(p, left_n[prev], hw));
-        }
-    };
-
-    if piece.closed {
-        let (mut right, mut left) = (Vec::with_capacity(m * 2), Vec::with_capacity(m * 2));
-        for (i, &start) in starts.iter().enumerate() {
-            push_right(&mut right, (i + m - 1) % m, i, start);
-        }
-        for i in (0..m).rev() {
-            push_left(&mut left, (i + m - 1) % m, i, starts[i]);
-        }
-        vec![right, left]
-    } else {
-        let mut poly = Vec::with_capacity(m * 4 + 8);
-        let (p0, pm, last) = (clean[0], clean[n_pts - 1], m - 1);
-        let ext = |n: [f64; 2], d: [f64; 2], s: f64| {
-            if cap == LineCap::Square { [n[0] + d[0] * s, n[1] + d[1] * s] } else { n }
-        };
-        poly.push(offset_pt(p0, ext(right_n[0], dirs[0], -1.0), hw));
-        for (i, &start) in starts.iter().enumerate().skip(1) {
-            push_right(&mut poly, i - 1, i, start);
-        }
-        poly.push(offset_pt(pm, ext(right_n[last], dirs[last], 1.0), hw));
-        if cap == LineCap::Round {
-            push_ccw_arc(&mut poly, pm, right_n[last], PI, hw);
-        }
-        poly.push(offset_pt(pm, ext(left_n[last], dirs[last], 1.0), hw));
-        for i in (1..m).rev() {
-            push_left(&mut poly, i - 1, i, starts[i]);
-        }
-        poly.push(offset_pt(p0, ext(left_n[0], dirs[0], -1.0), hw));
-        if cap == LineCap::Round {
-            push_ccw_arc(&mut poly, p0, left_n[0], PI, hw);
-        }
-        vec![poly]
-    }
+#[inline]
+fn tri_area2_f64(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
+    (f64::from(b[0]) - f64::from(a[0])) * (f64::from(c[1]) - f64::from(a[1]))
+        - (f64::from(b[1]) - f64::from(a[1])) * (f64::from(c[0]) - f64::from(a[0]))
 }
 
 #[inline]
@@ -478,3 +312,7 @@ fn dist2_sq(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[cfg(test)]
 #[path = "stroke_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stroke_fast_tests.rs"]
+mod fast_tests;

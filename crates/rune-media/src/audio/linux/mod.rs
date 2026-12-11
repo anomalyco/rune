@@ -99,16 +99,26 @@ pub(super) unsafe fn dlsym_opt<F: Copy>(handle: *mut c_void, symbol: &CStr) -> O
 /// Strips interior NUL bytes from `input` so it can be passed to C APIs safely, falling back to
 /// `fallback` when empty.
 pub(in crate::audio) fn sanitize_c_string(input: &str, fallback: &str) -> CString {
-    let cleaned: Vec<u8> = input.bytes().filter(|&b| b != 0).collect();
-    if !cleaned.is_empty()
-        && let Ok(cs) = CString::new(cleaned)
-    {
+    if !input.is_empty() {
+        if let Ok(cs) = CString::new(input) {
+            return cs;
+        }
+        let cleaned: Vec<u8> = input.bytes().filter(|&b| b != 0).collect();
+        if !cleaned.is_empty()
+            && let Ok(cs) = CString::new(cleaned)
+        {
+            return cs;
+        }
+    }
+    if let Ok(cs) = CString::new(fallback) {
         return cs;
     }
     let fb: Vec<u8> = fallback.bytes().filter(|&b| b != 0).collect();
     CString::new(fb).unwrap_or_default()
 }
 
+#[cold]
+#[inline(never)]
 fn last_dlerror() -> String {
     // SAFETY: `dlerror` returns either NULL or a thread-local NUL-terminated error string.
     let ptr = unsafe { libc::dlerror() };

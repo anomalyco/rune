@@ -5,13 +5,13 @@
 //! language strings, `PreBlock` metadata, chunk summaries, and the cached `Rc<str>` source key)
 //! instead of a coarse `2 * src.len()` multiple.
 
-use std::mem::size_of;
+use std::cell::RefCell;
+use std::mem::{size_of, size_of_val};
 use std::rc::Rc;
 
 use super::super::memo::PreBlock;
 use super::super::parser::{BlockMap, Cut, Source, SpanMap};
 use super::super::{Align, Block, Inline, Style, TaskState};
-use std::cell::RefCell;
 
 use super::Parsed;
 use super::key::CacheKey;
@@ -30,42 +30,26 @@ pub(super) fn inline_heap_bytes(inl: &Inline) -> usize {
 
 #[inline]
 pub(super) fn table_rows_slice_heap_bytes(rows: &[Vec<Inline>]) -> usize {
-    let mut total = 0usize;
-    for row in rows {
-        total += row.capacity() * size_of::<Inline>();
-        for c in row {
-            total += inline_heap_bytes(c);
-        }
-    }
-    total
+    rows.iter().map(|row| row.capacity() * size_of::<Inline>() + row.iter().map(inline_heap_bytes).sum::<usize>()).sum()
 }
 
 #[inline]
 fn table_heap_bytes(t: &super::super::Table) -> usize {
-    let mut total = t.align.capacity() * size_of::<Align>()
+    t.align.capacity() * size_of::<Align>()
         + t.head.capacity() * size_of::<Inline>()
-        + t.rows.capacity() * size_of::<Vec<Inline>>();
-    for c in &t.head {
-        total += inline_heap_bytes(c);
-    }
-    total + table_rows_slice_heap_bytes(&t.rows)
+        + t.rows.capacity() * size_of::<Vec<Inline>>()
+        + t.head.iter().map(inline_heap_bytes).sum::<usize>()
+        + table_rows_slice_heap_bytes(&t.rows)
 }
 
 /// Owned heap bytes beneath `root` (excluding `size_of::<Block>()` of `root` itself, which is
 /// counted by the enclosing `Vec<Block>` capacity). Leaf blocks return without allocating; nested
 /// containers walk iteratively (`O(1)` call stack).
 pub(super) fn block_heap_bytes(root: &Block) -> usize {
-    match root {
-        Block::Para(inl) | Block::Heading(_, inl) => return inline_heap_bytes(inl),
-        Block::Code(s) | Block::Diff(s) | Block::Mermaid(s) => return s.capacity(),
-        Block::Image { src, alt, title } => return src.capacity() + alt.capacity() + title.capacity(),
-        Block::Rule => return 0,
-        Block::Table(t) => return table_heap_bytes(t),
-        Block::Quote(_) | Block::List { .. } => {}
-    }
     let mut total = 0usize;
-    let mut stack = vec![root];
-    while let Some(b) = stack.pop() {
+    // Only containers push onto `stack`, so a leaf `root` never allocates.
+    let (mut next, mut stack) = (Some(root), Vec::new());
+    while let Some(b) = next.take().or_else(|| stack.pop()) {
         match b {
             Block::Para(inl) | Block::Heading(_, inl) => total += inline_heap_bytes(inl),
             Block::Code(s) | Block::Diff(s) | Block::Mermaid(s) => total += s.capacity(),
@@ -90,39 +74,28 @@ pub(super) fn block_heap_bytes(root: &Block) -> usize {
 
 #[inline]
 pub(super) fn table_map_rows_slice_heap_bytes(rows: &[Vec<SpanMap>]) -> usize {
-    let mut total = 0usize;
-    for row in rows {
-        total += row.capacity() * size_of::<SpanMap>();
-        for s in row {
-            total += s.heap_bytes();
-        }
-    }
-    total
+    rows.iter()
+        .map(|row| row.capacity() * size_of::<SpanMap>() + row.iter().map(SpanMap::heap_bytes).sum::<usize>())
+        .sum()
 }
 
+/// Owned heap bytes of a [`BlockMap::Table`]'s boxed head and rows (`0` for any other map).
 #[inline]
-fn table_map_heap_bytes(head: &[SpanMap], head_cap: usize, rows: &[Vec<SpanMap>], rows_cap: usize) -> usize {
-    let mut total = head_cap * size_of::<SpanMap>() + rows_cap * size_of::<Vec<SpanMap>>();
-    for s in head {
-        total += s.heap_bytes();
-    }
-    total + table_map_rows_slice_heap_bytes(rows)
+fn table_map_heap_bytes(map: &BlockMap) -> usize {
+    let BlockMap::Table(t) = map else { return 0 };
+    size_of_val(&**t)
+        + t.head.capacity() * size_of::<SpanMap>()
+        + t.rows.capacity() * size_of::<Vec<SpanMap>>()
+        + t.head.iter().map(SpanMap::heap_bytes).sum::<usize>()
+        + table_map_rows_slice_heap_bytes(&t.rows)
 }
 
 /// Owned heap bytes beneath `root` (excluding `size_of::<BlockMap>()` of `root` itself).
 /// Leaf maps return without allocating; nested containers walk iteratively (`O(1)` call stack).
 pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
-    match root {
-        BlockMap::Inline(s) | BlockMap::Code(s) | BlockMap::Diff { map: s, .. } | BlockMap::DeepTail { map: s, .. } => {
-            return s.heap_bytes();
-        }
-        BlockMap::Table { head, rows } => return table_map_heap_bytes(head, head.capacity(), rows, rows.capacity()),
-        BlockMap::None => return 0,
-        BlockMap::Quote(_) | BlockMap::List(_) => {}
-    }
     let mut total = 0usize;
-    let mut stack = vec![root];
-    while let Some(m) = stack.pop() {
+    let (mut next, mut stack) = (Some(root), Vec::new());
+    while let Some(m) = next.take().or_else(|| stack.pop()) {
         match m {
             BlockMap::Inline(s)
             | BlockMap::Code(s)
@@ -139,9 +112,7 @@ pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
                     stack.extend(item.iter());
                 }
             }
-            BlockMap::Table { head, rows } => {
-                total += table_map_heap_bytes(head, head.capacity(), rows, rows.capacity())
-            }
+            BlockMap::Table(_) => total += table_map_heap_bytes(m),
             BlockMap::None => {}
         }
     }

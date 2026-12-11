@@ -425,6 +425,7 @@ impl RuntimeCore {
             moved
         };
         if moved {
+            if !horizontal { self.cancel_glide_reveal_for(id); }
             self.note_continuous_scroll_snap(id, horizontal);
         }
     }

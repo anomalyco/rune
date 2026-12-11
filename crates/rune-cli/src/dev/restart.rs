@@ -1,27 +1,49 @@
 //! Cross-platform watch-and-restart loop using `cargo run`.
 
+use std::fmt;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::config::ResolvedDevConfig;
 use crate::dev::mirror::discover_layout;
 use crate::dev::proc::ChildGuard;
 use crate::dev::state::DevStateHandoff;
 use crate::watch::{FileCache, diff_snapshots, scan_sources};
 
+struct ChangedPreview<'a>(&'a [String]);
+
+impl fmt::Display for ChangedPreview<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = self.0.len().min(3);
+        for (i, item) in self.0[..shown].iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(item)?;
+        }
+        if self.0.len() > 3 {
+            write!(f, " (+{} more)", self.0.len() - 3)?;
+        }
+        Ok(())
+    }
+}
+
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Builds the `cargo run` argument list for watch-and-restart mode.
 pub fn build_cargo_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
-    let mut args = vec![
+    // 5 fixed arguments, then at most `--bin <name>`, `--features <list>` and `--` + app args.
+    let mut args = Vec::with_capacity(10 + cfg.app_args.len());
+    args.extend([
         "run".to_string(),
         "--manifest-path".to_string(),
-        cfg.meta.manifest_path.to_string_lossy().to_string(),
+        cfg.meta.manifest_path.to_string_lossy().into_owned(),
         "--package".to_string(),
         cfg.package.clone(),
-    ];
+    ]);
     if let Some(bin) = &cfg.bin {
         args.push("--bin".to_string());
         args.push(bin.clone());
@@ -32,7 +54,7 @@ pub fn build_cargo_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
     }
     if !cfg.app_args.is_empty() {
         args.push("--".to_string());
-        args.extend(cfg.app_args.iter().cloned());
+        args.extend_from_slice(&cfg.app_args);
     }
     args
 }
@@ -75,7 +97,7 @@ where
         let layout = discover_layout(&cfg.meta.manifest_path)?;
         let sources = layout.source_entries();
         let baseline = scan_sources(&mut cache, &sources).map_err(|err| {
-            CliError::new(format!("failed to scan project files: {err}"))
+            error_fmt(format_args!("failed to scan project files: {err}"))
         })?;
 
         let cargo_args = build_cargo_run_args(&cfg);
@@ -89,7 +111,7 @@ where
         }
 
         let mut child = ChildGuard::spawn(&mut cmd)
-            .map_err(|err| CliError::new(format!("failed to invoke cargo run: {err}")))?;
+            .map_err(|err| error_fmt(format_args!("failed to invoke cargo run: {err}")))?;
 
         let mut waiting_after_error = false;
 
@@ -97,7 +119,7 @@ where
             if !waiting_after_error
                 && let Some(status) = child
                     .try_wait()
-                    .map_err(|err| CliError::new(format!("failed waiting on cargo run: {err}")))?
+                    .map_err(|err| error_fmt(format_args!("failed waiting on cargo run: {err}")))?
             {
                 if status.success() {
                     return Ok(());
@@ -118,16 +140,7 @@ where
             let diff = diff_snapshots(&baseline, &current);
             if !diff.is_empty() {
                 let changed = diff.all_changed();
-                let preview = if changed.len() <= 3 {
-                    changed.join(", ")
-                } else {
-                    format!(
-                        "{} (+{} more)",
-                        changed[..3].join(", "),
-                        changed.len() - 3
-                    )
-                };
-                println!("rune dev: changed {preview}; rebuilding...");
+                println!("rune dev: changed {}; rebuilding...", ChangedPreview(&changed));
                 if let Some(h) = &handoff {
                     h.request_save();
                 }

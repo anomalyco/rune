@@ -11,7 +11,7 @@ fn assert_scenes_match(fast: &Scene, reference: &Scene, ids: &[NodeId], step: &s
         assert_eq!(fast.rest(id), reference.rest(id), "{step}: rest({id:?})");
     }
     assert!(
-        fast.nodes.iter().all(|n| !n.dirty && !n.paint_dirty && !n.cascades),
+        fast.nodes.iter().all(|n| !n.is_dirty() && !n.is_paint_dirty() && !n.cascades()),
         "{step}: fast left stale dirty/cascades flags"
     );
     assert!(fast.dirty_slots.is_empty() && !fast.dirty_all, "{step}: fast left dirty queue");

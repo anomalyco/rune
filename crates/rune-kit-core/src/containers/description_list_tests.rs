@@ -279,6 +279,6 @@ fn stacked_layout_dividers_control_sizes_and_rtl_behave_deterministically() {
     assert_eq!(by_path(&els, "/empty").role, "description-list");
 
     // Preserve core element and transaction size invariants.
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
 }

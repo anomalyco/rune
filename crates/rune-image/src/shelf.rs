@@ -8,7 +8,74 @@
 //!   trailing empty bands pop, shrinking `used_rows` so bottom rows can be reclaimed at rest or
 //!   under memory pressure without moving any live slot.
 
+use rune_core::machine::Effects;
+
 use crate::pixels::{IMAGE_ATLAS_SIZE, IMAGE_PAGE_START_ROWS};
+
+/// Explicit hysteresis state machine governing active shelf-page shrinking during `trim_unused`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShelfShrinkState {
+    #[default]
+    Active,
+    /// Observed one sparse `>= 2×` oversized active trim; a second consecutive sparse trim shrinks.
+    SparseOnce,
+}
+
+/// Input event for [`ShelfShrinkState::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShelfShrinkEvent {
+    /// Active trim tick observing the page's current `(used_rows, height)` and rounded `target_h`.
+    Trim { used_rows: u32, height: u32, target_h: u32 },
+    /// An allocation pushed `used_rows` above `height / 2` (or grew the page's height).
+    Dense,
+    /// The page was emptied, reset, or shrunk directly (`rest` / `shrink_to_fit_rows`).
+    Reset,
+}
+
+/// Effect emitted by [`ShelfShrinkState::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShelfShrinkEffect {
+    ShrinkToFit,
+}
+
+impl ShelfShrinkState {
+    pub(crate) fn step(&mut self, event: ShelfShrinkEvent) -> Effects<ShelfShrinkEffect> {
+        match (*self, event) {
+            (_, ShelfShrinkEvent::Dense | ShelfShrinkEvent::Reset) => {
+                *self = Self::Active;
+                Effects::none()
+            }
+            (_, ShelfShrinkEvent::Trim { used_rows, height, target_h })
+                if used_rows == 0 || height <= IMAGE_PAGE_START_ROWS || target_h >= height =>
+            {
+                *self = Self::Active;
+                Effects::none()
+            }
+            (_, ShelfShrinkEvent::Trim { height, target_h, .. })
+                if height >= target_h.saturating_mul(4) =>
+            {
+                *self = Self::Active;
+                Effects::one(ShelfShrinkEffect::ShrinkToFit)
+            }
+            (Self::Active, ShelfShrinkEvent::Trim { used_rows, height, .. })
+                if used_rows <= height / 2 =>
+            {
+                *self = Self::SparseOnce;
+                Effects::none()
+            }
+            (Self::SparseOnce, ShelfShrinkEvent::Trim { used_rows, height, .. })
+                if used_rows <= height / 2 =>
+            {
+                *self = Self::Active;
+                Effects::one(ShelfShrinkEffect::ShrinkToFit)
+            }
+            (_, ShelfShrinkEvent::Trim { .. }) => {
+                *self = Self::Active;
+                Effects::none()
+            }
+        }
+    }
+}
 
 struct Band {
     y: u32,
@@ -59,6 +126,16 @@ impl Shelves {
     pub(crate) fn release(&mut self) {
         self.bands = Vec::new();
         self.used_rows = 0;
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let bands = self.bands.capacity().saturating_mul(std::mem::size_of::<Band>());
+        let free: usize = self
+            .bands
+            .iter()
+            .map(|b| b.free.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>()))
+            .sum();
+        bands.saturating_add(free)
     }
 
     fn alloc_standalone(&mut self, page_w: u32, page_h: u32, w: u32, h: u32) -> Option<(u32, u32)> {
@@ -246,6 +323,16 @@ impl PendingData {
     pub(crate) fn is_patch(&self) -> bool {
         matches!(self, PendingData::Patch(_))
     }
+
+    /// Owned heap bytes not already shared with `Decoded` or caller `Pixels` buffers.
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        match self {
+            PendingData::Patch(bytes) => bytes.capacity(),
+            PendingData::Frame(_) => 0,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            PendingData::StreamFrame(_) => 0,
+        }
+    }
 }
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
@@ -309,6 +396,8 @@ pub struct ImagePage {
     pub(crate) shown: bool,
     /// Drawn from in this frame so far; only ever set until the frame ends.
     pub(crate) touched: bool,
+    /// Active-trim hysteresis state for `2×` shelf-page shrinking.
+    pub(crate) shrink_state: ShelfShrinkState,
     /// `ImageAtlas` slots on this page, kept exact by `Slots` on every insert and removal.
     pub(crate) live_slots: usize,
 }
@@ -342,6 +431,23 @@ impl ImagePage {
     /// CPU heap bytes currently retained in `self.data`.
     pub fn cpu_bytes(&self) -> usize {
         self.data.len()
+    }
+
+    /// Total CPU heap bytes owned by this page (`data`, shelf tables, pending queue, and dirty
+    /// rects; excludes `Arc`-shared `Decoded` pixel buffers).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let pending_vec = self.pending.capacity().saturating_mul(std::mem::size_of::<PendingWrite>());
+        let pending_patches: usize = self.pending.iter().map(|p| p.data.owned_heap_bytes()).sum();
+        let dirty_rects = self
+            .dirty_rects
+            .capacity()
+            .saturating_mul(std::mem::size_of::<([u32; 4], [u32; 4])>());
+        self.data
+            .capacity()
+            .saturating_add(self.shelves.heap_bytes())
+            .saturating_add(pending_vec)
+            .saturating_add(pending_patches)
+            .saturating_add(dirty_rects)
     }
 
     /// Logical RGBA8 bytes currently occupied by live shelf rows (`<= pixel_bytes()`).
@@ -389,6 +495,7 @@ impl ImagePage {
             dirty_overflow: false,
             shown: false,
             touched: false,
+            shrink_state: ShelfShrinkState::Active,
             live_slots: 0,
         }
     }
@@ -475,6 +582,18 @@ impl ImagePage {
         }
     }
 
+    /// Whether this page holds a queued incremental sub-rectangle patch (`update_rects`) that
+    /// depends on the existing GPU texture contents until drained.
+    pub(crate) fn has_pending_patch(&self) -> bool {
+        self.pending.iter().any(|p| p.data.is_patch())
+    }
+
+    pub(crate) fn reset_shelves(&mut self) {
+        self.shelves.reset();
+        self.pending.clear();
+        let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+    }
+
     pub(crate) fn empty(&mut self) {
         debug_assert_eq!(self.live_slots, 0, "emptied a page that still holds slots");
         self.shelves.release();
@@ -485,6 +604,7 @@ impl ImagePage {
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
         self.dirty_overflow = false;
+        let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         self.data = Vec::new();
     }
 
@@ -506,19 +626,31 @@ impl ImagePage {
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
+            let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         }
     }
 
-    /// Shrinks an active shelf page during sustained drawing when its allocated height is at least
-    /// 4x its rounded power-of-two target height (hysteresis prevents thrashing on oscillating load).
+    /// Shrinks an active shelf page during sustained drawing: immediately when `>= 4×` oversized
+    /// relative to its rounded power-of-two target height, or after 2 consecutive sparse active
+    /// trims when `>= 2×` oversized (`used_rows <= height / 2`, `height > IMAGE_PAGE_START_ROWS`).
     pub(crate) fn shrink_if_oversized(&mut self) -> bool {
-        if !self.active || !self.is_shelf() || self.shelves.used_rows() == 0 { return false; }
+        if !self.active || !self.is_shelf() { return false; }
+        let used_rows = self.shelves.used_rows();
         let target_h = self.target_rows();
-        if self.height >= target_h.saturating_mul(4) {
-            self.shrink_to_fit_rows();
-            return true;
+        let mut shrunk = false;
+        for effect in self.shrink_state.step(ShelfShrinkEvent::Trim {
+            used_rows,
+            height: self.height,
+            target_h,
+        }) {
+            match effect {
+                ShelfShrinkEffect::ShrinkToFit => {
+                    self.shrink_to_fit_rows();
+                    shrunk = true;
+                }
+            }
         }
-        false
+        shrunk
     }
 
     pub(crate) fn allocate_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32)> {
@@ -541,6 +673,9 @@ impl ImagePage {
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
+            let _ = self.shrink_state.step(ShelfShrinkEvent::Dense);
+        } else if self.shelves.used_rows() > self.height / 2 {
+            let _ = self.shrink_state.step(ShelfShrinkEvent::Dense);
         }
         Some(at)
     }

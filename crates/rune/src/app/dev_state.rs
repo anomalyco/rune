@@ -289,7 +289,7 @@ pub(crate) fn storage_key(title: &str, canvas_id: Option<&str>, pathname: &str) 
     }
     let digest = hasher.finalize();
     let hex = digest.to_hex();
-    format!("{STORAGE_KEY_PREFIX}{}", &hex[..32])
+    [STORAGE_KEY_PREFIX, &hex[..32]].concat()
 }
 
 #[cfg(any(debug_assertions, test))]

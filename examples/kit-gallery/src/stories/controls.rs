@@ -150,7 +150,7 @@ pub(super) fn button_all_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
     for (name, v) in variants {
         let mut r = row().gap(8.0).flex_wrap();
         for (state, st) in STATES {
-            r = r.child(Button::new(cap_first(state)).variant(v).state(st).build(k).key(format!("{name}-{state}")));
+            r = r.child(Button::new(cap_first(state)).variant(v).state(st).build(k).key([name, "-", state].concat()));
         }
         c = c.child(col().gap(8.0).child(caption(k, &title_case(name))).child(r));
     }
@@ -188,7 +188,7 @@ pub(super) fn icon_button_all_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
     for (name, v) in variants {
         let mut r = row().gap(8.0).flex_wrap();
         for (state, st) in STATES {
-            r = r.child(IconButton::new(&ic::PLUS).label("Add").variant(v).state(st).build(k).key(format!("{name}-{state}")));
+            r = r.child(IconButton::new(&ic::PLUS).label("Add").variant(v).state(st).build(k).key([name, "-", state].concat()));
         }
         c = c.child(col().gap(8.0).child(caption(k, &title_case(name))).child(r));
     }
@@ -519,33 +519,34 @@ pub(super) fn slider_sizes(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
 
 pub(super) fn slider_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
     let knobless = [
-        ("Knobless", State::Rest),
-        ("Knobless focus", State::Focus),
-        ("Knobless disabled", State::Disabled),
+        ("Knobless", "slider-state-knobless-knobless", State::Rest),
+        ("Knobless focus", "slider-state-knobless-knobless-focus", State::Focus),
+        ("Knobless disabled", "slider-state-knobless-knobless-disabled", State::Disabled),
     ];
     let mixed = [
-        ("Mixed", State::Rest),
-        ("Mixed focus", State::Focus),
-        ("Mixed disabled", State::Disabled),
+        ("Mixed", "slider-state-mixed-mixed", State::Rest),
+        ("Mixed focus", "slider-state-mixed-mixed-focus", State::Focus),
+        ("Mixed disabled", "slider-state-mixed-mixed-disabled", State::Disabled),
     ];
     col()
         .gap(12.0)
         .children(STATES.into_iter().map(|(name, st)| {
+            let label = cap_first(name);
             row().gap(12.0).center_y()
-                .child(caption(k, &cap_first(name)).w(104.0))
+                .child(caption(k, &label).w(104.0))
                 .child(
                     Slider::new(format!("slider-state-{name}"), 0.55)
-                        .label(cap_first(name))
+                        .label(label)
                         .hide_label()
                         .state(st)
                         .build(k),
                 )
         }))
-        .children(knobless.into_iter().map(|(name, st)| {
+        .children(knobless.into_iter().map(|(name, id, st)| {
             row().gap(12.0).center_y()
                 .child(caption(k, name).w(104.0))
                 .child(
-                    Slider::new(format!("slider-state-knobless-{}", name.to_lowercase().replace(' ', "-")), 0.55)
+                    Slider::new(id, 0.55)
                         .label(name)
                         .hide_label()
                         .knobless()
@@ -553,11 +554,11 @@ pub(super) fn slider_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
                         .build(k),
                 )
         }))
-        .children(mixed.into_iter().map(|(name, st)| {
+        .children(mixed.into_iter().map(|(name, id, st)| {
             row().gap(12.0).center_y()
                 .child(caption(k, name).w(104.0))
                 .child(
-                    Slider::new(format!("slider-state-mixed-{}", name.to_lowercase().replace(' ', "-")), 0.55)
+                    Slider::new(id, 0.55)
                         .label(name)
                         .hide_label()
                         .value_text("Mixed")

@@ -12,7 +12,7 @@ use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, build_shape};
 use crate::ui::dock::PerfLayout;
 use crate::ui::observer::PerfObserverHandle;
 use crate::ui::snapshot::{PanelSnapshot, VerdictKind};
-use crate::ui::theme::{self, PerfTheme};
+use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{PerfAction, PerfAttribution, PerfByteGauge, PerfSpanEntry};
 use crate::{Activity, Capture, Control, FastPathsReport};
 
@@ -119,10 +119,8 @@ pub(crate) fn hash_spans(spans: &[PerfSpanEntry<'_>]) -> u64 {
     let mut h = DefaultHasher::new();
     spans.len().hash(&mut h);
     for sp in spans {
-        sp.name.hash(&mut h);
-        sp.stage.hash(&mut h);
-        sp.duration_us.hash(&mut h);
-        sp.share_pct.map(f32_canon_bits).hash(&mut h);
+        let share = sp.share_pct.map(f32_canon_bits);
+        (&sp.name, &sp.stage, &sp.duration_us, share).hash(&mut h);
     }
     h.finish()
 }
@@ -131,9 +129,7 @@ pub(crate) fn hash_gauges(gauges: &[PerfByteGauge<'_>]) -> u64 {
     let mut h = DefaultHasher::new();
     gauges.len().hash(&mut h);
     for g in gauges {
-        g.name.hash(&mut h);
-        g.bytes.hash(&mut h);
-        g.detail.hash(&mut h);
+        (&g.name, &g.bytes, &g.detail).hash(&mut h);
     }
     h.finish()
 }
@@ -204,11 +200,7 @@ pub(crate) fn ghost_button<S: 'static>(
         .on_press(move |s: &mut S, tx: &mut Tx| cb(s, action, tx))
         .child(
             text(label)
-                .font(if active {
-                    theme::typo::META_MED
-                } else {
-                    theme::typo::META
-                })
+                .font(if active { typo::META_MED } else { typo::META })
                 .color(fg)
                 .opacity(if active { 0.98 } else { 0.82 })
                 .nowrap()
@@ -280,22 +272,12 @@ fn download_shape(size: f32, color: Color) -> Shape {
     let arm = size * 0.22;
     let base = size * 0.82;
     let edge = size * 0.2;
+    let far = size - edge;
+    let head = vec![[c - arm, tip - arm], [c, tip], [c + arm, tip - arm]];
     Shape::new()
         .line([c, top], [c, tip], 1.2, LineCap::Round, color)
-        .stroke_with(
-            vec![[c - arm, tip - arm], [c, tip], [c + arm, tip - arm]],
-            false,
-            1.2,
-            LineCap::Round,
-            color,
-        )
-        .line(
-            [edge, base],
-            [size - edge, base],
-            1.2,
-            LineCap::Round,
-            color,
-        )
+        .stroke_with(head, false, 1.2, LineCap::Round, color)
+        .line([edge, base], [far, base], 1.2, LineCap::Round, color)
 }
 
 fn pause_shape(size: f32, color: Color) -> Shape {
@@ -317,6 +299,17 @@ fn play_shape(size: f32, color: Color) -> Shape {
     Shape::new().fill(vec![[lx, top], [rx, mid], [lx, bot]], color)
 }
 
+/// `(a11y label, help, control)` for the freeze/resume capture toggle.
+fn freeze_strings(frozen: bool) -> (&'static str, &'static str, Control) {
+    const RESUME: &str = "Resume live capture";
+    const FREEZE_HELP: &str = "Freeze window capture and memory view";
+    if frozen {
+        (RESUME, RESUME, Control::Resume)
+    } else {
+        ("Freeze capture", FREEZE_HELP, Control::Freeze)
+    }
+}
+
 pub(crate) fn freeze_icon_button<S: 'static>(
     key: &str,
     ctx: &PanelViewCtx<'_, S>,
@@ -325,40 +318,17 @@ pub(crate) fn freeze_icon_button<S: 'static>(
     icon_size: f32,
 ) -> El {
     let frozen = capture == Capture::Frozen;
-    let color = if frozen {
-        ctx.theme.text_chrome
+    let (a11y, help, control) = freeze_strings(frozen);
+    let (color, shape): (Color, fn(f32, Color) -> Shape) = if frozen {
+        (ctx.theme.text_chrome, play_shape)
     } else {
-        ctx.theme.icon_weak
+        (ctx.theme.icon_weak, pause_shape)
     };
-    let glyph = el().size(icon_size, icon_size).shape(if frozen {
-        play_shape(icon_size, color)
-    } else {
-        pause_shape(icon_size, color)
-    });
-    icon_button(
-        key,
-        ctx,
-        if frozen {
-            "Resume live capture"
-        } else {
-            "Freeze capture"
-        },
-        if frozen {
-            "Resume live capture"
-        } else {
-            "Freeze window capture and memory view"
-        },
-        size,
-        4.0,
-        false,
-        glyph,
-        PerfAction::Control(if frozen {
-            Control::Resume
-        } else {
-            Control::Freeze
-        }),
-    )
-    .checked(frozen)
+    let glyph = el()
+        .size(icon_size, icon_size)
+        .shape(shape(icon_size, color));
+    let action = PerfAction::Control(control);
+    icon_button(key, ctx, a11y, help, size, 4.0, false, glyph, action).checked(frozen)
 }
 
 pub(crate) fn export_icon_button<S: 'static>(
@@ -402,7 +372,7 @@ pub(crate) fn pinned_card_controls<S: 'static>(
     icon_size: f32,
 ) -> El {
     let mut controls = row()
-        .key(format!("{edge_key}-controls"))
+        .key([edge_key, "-controls"].concat())
         .pin(pin.0, pin.1, pin.2, pin.3)
         .gap(2.0)
         .items_center()
@@ -421,7 +391,7 @@ pub(crate) fn pinned_card_controls<S: 'static>(
             (true, false) => FRAC_PI_2,
         };
         let mut chev_glyph = el()
-            .key(format!("{edge_key}-toggle-glyph"))
+            .key([edge_key, "-toggle-glyph"].concat())
             .size(icon_size, icon_size)
             .origin(0.5, 0.5)
             .rotate(angle)
@@ -431,7 +401,7 @@ pub(crate) fn pinned_card_controls<S: 'static>(
             chev_glyph = chev_glyph.mirror_in_rtl();
         }
         let toggle_btn = icon_button(
-            &format!("{edge_key}-toggle"),
+            &[edge_key, "-toggle"].concat(),
             ctx,
             if compact {
                 "Expand performance panel"
@@ -457,11 +427,11 @@ pub(crate) fn pinned_card_controls<S: 'static>(
         .size(12.0, 12.0)
         .shape(close_shape(12.0, ctx.theme.icon_weak));
     let close_help = match ctx.close_shortcut_hint {
-        Some(hint) => format!("Hide performance monitor ({hint})"),
+        Some(hint) => ["Hide performance monitor (", hint, ")"].concat(),
         None => "Hide performance monitor".to_owned(),
     };
     let close_btn = icon_button(
-        &format!("{edge_key}-close"),
+        &[edge_key, "-close"].concat(),
         ctx,
         "Close performance monitor",
         close_help,
@@ -484,12 +454,12 @@ pub(crate) fn capture_controls<S: 'static>(
     let theme = &ctx.theme;
     let armed = capture == Capture::ArmedTrigger;
     let frozen = capture == Capture::Frozen;
-    let mut bar = row()
-        .key("perf-controls")
-        .gap(if tight { 1.0 } else { 2.0 })
-        .items_center()
-        .shrink_by(0.0)
-        .child(ghost_button(
+    let (pause_a11y, pause_help, pause_control) = freeze_strings(frozen);
+    let plain = |key, label, a11y, help, action| {
+        ghost_button(key, ctx, label, a11y, help, None, None, action)
+    };
+    let buttons = [
+        ghost_button(
             "ctl-trig",
             ctx,
             if armed { "Armed" } else { "Trig" },
@@ -506,66 +476,46 @@ pub(crate) fn capture_controls<S: 'static>(
             Some(armed),
             armed.then_some(theme.amber),
             PerfAction::Control(if armed { Control::Resume } else { Control::Arm }),
-        ));
-    if !tight {
-        bar = bar.child(sep_dot("ctl-sep-1", theme));
-    }
-    bar = bar.child(ghost_button(
-        "ctl-pause",
-        ctx,
-        if frozen { "Resume" } else { "Pause" },
-        if frozen {
-            "Resume live capture"
-        } else {
-            "Freeze capture"
-        },
-        if frozen {
-            "Resume live capture"
-        } else {
-            "Freeze window capture and memory view"
-        },
-        Some(frozen),
-        None,
-        PerfAction::Control(if frozen {
-            Control::Resume
-        } else {
-            Control::Freeze
-        }),
-    ));
-    if !tight {
-        bar = bar.child(sep_dot("ctl-sep-2", theme));
-    }
-    bar = bar.child(ghost_button(
-        "ctl-reset",
-        ctx,
-        "Reset",
-        "Reset performance counters",
-        "Clear rolling latency window and stage averages",
-        None,
-        None,
-        PerfAction::Control(Control::Clear),
-    ));
-    if !tight {
-        bar = bar.child(sep_dot("ctl-sep-3", theme));
-    }
-    bar = bar.child(ghost_button(
-        "ctl-copy",
-        ctx,
-        "Copy",
-        "Copy performance summary",
-        "Copy plain-text performance summary",
-        None,
-        None,
-        PerfAction::CopySummary,
-    ));
-    if ctx.export_enabled {
-        bar = bar.child(export_icon_button(
-            "ctl-export",
+        ),
+        ghost_button(
+            "ctl-pause",
             ctx,
-            has_frames,
-            false,
-            18.0,
-        ));
+            if frozen { "Resume" } else { "Pause" },
+            pause_a11y,
+            pause_help,
+            Some(frozen),
+            None,
+            PerfAction::Control(pause_control),
+        ),
+        plain(
+            "ctl-reset",
+            "Reset",
+            "Reset performance counters",
+            "Clear rolling latency window and stage averages",
+            PerfAction::Control(Control::Clear),
+        ),
+        plain(
+            "ctl-copy",
+            "Copy",
+            "Copy performance summary",
+            "Copy plain-text performance summary",
+            PerfAction::CopySummary,
+        ),
+    ];
+    let mut bar = row()
+        .key("perf-controls")
+        .gap(if tight { 1.0 } else { 2.0 })
+        .items_center()
+        .shrink_by(0.0);
+    for (i, button) in buttons.into_iter().enumerate() {
+        if i > 0 && !tight {
+            bar = bar.child(sep_dot(&format!("ctl-sep-{i}"), theme));
+        }
+        bar = bar.child(button);
+    }
+    if ctx.export_enabled {
+        let export = export_icon_button("ctl-export", ctx, has_frames, false, 18.0);
+        bar = bar.child(export);
     }
     bar
 }
@@ -591,12 +541,12 @@ pub(crate) fn slot_action_link<S: 'static>(
         )
     };
     let mut r = row()
-        .key(format!("{key_prefix}-actions"))
+        .key([key_prefix, "-actions"].concat())
         .gap(4.0)
         .items_center()
         .shrink_by(0.0)
         .child(ghost_button(
-            &format!("{key_prefix}-flip"),
+            &[key_prefix, "-flip"].concat(),
             ctx,
             label,
             a11y,

@@ -228,8 +228,10 @@ pub(in crate::window) fn event_loop_display_areas(
         .primary_monitor()
         .map(|m| sanitize_scale(m.scale_factor()));
     let macos = cfg!(target_os = "macos");
-    let mut displays = Vec::new();
-    for monitor in event_loop.available_monitors() {
+    let monitors = event_loop.available_monitors();
+    // winit gathers the monitors into a list first, so the lower bound sizes this in one go.
+    let mut displays = Vec::with_capacity(monitors.size_hint().0);
+    for monitor in monitors {
         let backing_scale = sanitize_scale(monitor.scale_factor());
         let pos = monitor.position();
         let size = monitor.size();

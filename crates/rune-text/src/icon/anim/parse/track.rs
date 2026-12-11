@@ -143,7 +143,7 @@ pub(super) fn parse_track(tag: &str, attrs: &[(&str, &str)], target: u16, stack:
         if attr_name != "transform" {
             return None;
         }
-        let kind = match find_attr(attrs, "type").map(str::trim).unwrap_or("translate") {
+        let kind = match find_attr(attrs, "type").map_or("translate", str::trim) {
             "translate" => TransformKind::Translate,
             "scale" => TransformKind::Scale,
             "rotate" => TransformKind::Rotate,
@@ -233,7 +233,7 @@ pub(super) fn parse_track(tag: &str, attrs: &[(&str, &str)], target: u16, stack:
 
     let (values, extra_additive) = if attr == AttrKind::StrokeDasharray {
         let (dash_vals, extra) = parse_dash_track_values(attrs, is_set, additive_sum, stack, vb_diag)?;
-        (TrackValues::Dash(dash_vals), extra)
+        (TrackValues::Dash(dash_vals.into_boxed_slice()), extra)
     } else {
         let mut scalar_vals = Vec::new();
         let mut extra_additive = false;
@@ -303,7 +303,7 @@ pub(super) fn parse_track(tag: &str, attrs: &[(&str, &str)], target: u16, stack:
                 _ => return None,
             }
         }
-        (TrackValues::Scalar(scalar_vals), extra_additive)
+        (TrackValues::Scalar(scalar_vals.into_boxed_slice()), extra_additive)
     };
 
     let val_count = values.len();
@@ -324,11 +324,11 @@ pub(super) fn parse_track(tag: &str, attrs: &[(&str, &str)], target: u16, stack:
     };
 
     let (key_times, key_splines) = if is_set || val_count < 2 {
-        (Vec::new(), Vec::new())
+        (Box::default(), Box::default())
     } else if calc_mode == CalcMode::Paced {
         // SMIL 3.0: `calcMode="paced"` ignores `keyTimes`/`keySplines` and paces at constant
         // velocity by cumulative Euclidean distance between keyframes.
-        (paced_key_times(&values), Vec::new())
+        (paced_key_times(&values), Box::default())
     } else {
         let kt = match find_attr(attrs, "keyTimes") {
             Some(raw) => parse_key_times(raw, val_count, calc_mode)?,
@@ -337,10 +337,10 @@ pub(super) fn parse_track(tag: &str, attrs: &[(&str, &str)], target: u16, stack:
         let ks = if calc_mode == CalcMode::Spline {
             match find_attr(attrs, "keySplines") {
                 Some(raw) => parse_key_splines(raw, val_count - 1)?,
-                None => vec![[0.0, 0.0, 1.0, 1.0]; val_count - 1],
+                None => vec![[0.0, 0.0, 1.0, 1.0]; val_count - 1].into_boxed_slice(),
             }
         } else {
-            Vec::new()
+            Box::default()
         };
         (kt, ks)
     };

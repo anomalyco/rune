@@ -82,6 +82,22 @@ pub struct Watch {
     seen: u64,
 }
 
+impl Watch {
+    /// A field just focused: settled, as the selection change that focuses it checks it.
+    fn focused(path: String, text: u64, range: (usize, usize)) -> Watch {
+        Watch {
+            path,
+            text,
+            range,
+            seq: Seq::default(),
+            pause: Pause::Settled,
+            wake: None,
+            pending_wake: None,
+            seen: super::arrivals(),
+        }
+    }
+}
+
 /// Steps the focused field `path`'s machine by what changed since the last paint, and returns
 /// the byte whose word waits unmarked. A field just focused starts settled, as the selection
 /// change that focuses it checks it.
@@ -95,16 +111,14 @@ pub fn observe(watch: &mut Option<Watch>, path: &str, text: &str, range: (usize,
     };
     let w = match watch {
         Some(w) if w.path == path => w,
-        _ => watch.insert(Watch {
-            path: path.to_owned(),
-            text: hash,
-            range,
-            seq: Seq::default(),
-            pause: Pause::Settled,
-            wake: None,
-            pending_wake: None,
-            seen: super::arrivals(),
-        }),
+        Some(w) => {
+            // Focus moved to another field: reuse the old path's buffer rather than a new one.
+            let mut buf = std::mem::take(&mut w.path);
+            path.clone_into(&mut buf);
+            *w = Watch::focused(buf, hash, range);
+            w
+        }
+        None => watch.insert(Watch::focused(path.to_owned(), hash, range)),
     };
     let event = if w.text != hash {
         Some(Event::Typed { caret: range.1, now })

@@ -6,89 +6,12 @@ use std::thread::JoinHandle;
 
 use super::SyncOutcome;
 
-/// Explicit lifecycle state of a per-device `wgpu::PipelineCache` handle.
-///
-/// Generic over `T` (instantiated with `wgpu::PipelineCache` at runtime) so every transition is
-/// exhaustively unit-tested cross-platform without requiring a Vulkan adapter.
-#[derive(Debug, PartialEq, Eq)]
-pub enum CacheHandleState<T> {
-    /// Driver handle is live and ready for pipeline compilations or `get_data()` snapshots.
-    Open(T),
-    /// Driver handle was dropped after flushing to release driver memory (on `give_back()` or
-    /// `clear_for_park()`); the next pipeline compile reopens it lazily from `vk-*.bin`.
-    Released,
-}
+mod handle;
+mod spawn;
+mod state;
 
-/// Input events for [`step_cache_handle`].
-#[derive(Debug, PartialEq, Eq)]
-pub enum CacheHandleEvent<T> {
-    /// Caller wants the handle to compile a pipeline or clone externally.
-    Acquire,
-    /// Caller reopened a fresh handle outside locks after receiving [`CacheHandleEffect::Reopen`].
-    /// `stale` is `true` when a newer disk save completed while the caller was reopening.
-    InstallReopened { handle: T, stale: bool },
-    /// Idle rest (`give_back`) or park (`clear_for_park`) requested releasing the driver handle
-    /// (`can_release_now` is true only when persistence is idle, clean, and unpinned).
-    Release { can_release_now: bool },
-    /// Background save worker drained cleanly with a verified deferred-release ticket.
-    SaveDrained,
-}
-
-/// Effects returned by [`step_cache_handle`] for the caller to execute outside any mutex.
-#[derive(Debug, PartialEq, Eq)]
-pub enum CacheHandleEffect<T> {
-    /// Handle is open; caller uses `handle` and drops `discard` (if a race lost) outside the lock.
-    Use { handle: T, discard: Option<T> },
-    /// Handle is released; caller must load `vk-*.bin` and call `create_pipeline_cache` outside
-    /// locks, then feed [`CacheHandleEvent::InstallReopened`].
-    Reopen,
-    /// Reopened handle was loaded against an older `reopen_gen` than the latest disk save while
-    /// the slot stayed `Released`; drop `discard` outside the lock and re-read the newer blob.
-    RetryReopen { discard: T },
-    /// Handle transitioned `Open -> Released`; caller MUST drop `T` outside the mutex.
-    DropOutsideLock(T),
-    /// Handle stays `Open` while pending or in-flight persistence completes.
-    DeferReleaseUntilSaved,
-    /// Already `Released`; nothing to do.
-    Noop,
-}
-
-/// Pure transition function for [`CacheHandleState`].
-pub fn step_cache_handle<T: Clone>(
-    state: &mut CacheHandleState<T>,
-    event: CacheHandleEvent<T>,
-) -> CacheHandleEffect<T> {
-    match (state, event) {
-        (CacheHandleState::Open(handle), CacheHandleEvent::Acquire) => {
-            CacheHandleEffect::Use { handle: handle.clone(), discard: None }
-        }
-        (CacheHandleState::Released, CacheHandleEvent::Acquire) => CacheHandleEffect::Reopen,
-        (CacheHandleState::Released, CacheHandleEvent::InstallReopened { handle, stale: true }) => {
-            CacheHandleEffect::RetryReopen { discard: handle }
-        }
-        (slot @ CacheHandleState::Released, CacheHandleEvent::InstallReopened { handle: fresh, stale: false }) => {
-            let handle = fresh.clone();
-            *slot = CacheHandleState::Open(fresh);
-            CacheHandleEffect::Use { handle, discard: None }
-        }
-        (CacheHandleState::Open(existing), CacheHandleEvent::InstallReopened { handle: redundant, .. }) => {
-            CacheHandleEffect::Use { handle: existing.clone(), discard: Some(redundant) }
-        }
-        (slot @ CacheHandleState::Open(_), CacheHandleEvent::Release { can_release_now: true })
-        | (slot @ CacheHandleState::Open(_), CacheHandleEvent::SaveDrained) => {
-            match std::mem::replace(slot, CacheHandleState::Released) {
-                CacheHandleState::Open(handle) => CacheHandleEffect::DropOutsideLock(handle),
-                CacheHandleState::Released => unreachable!("matched Open above"),
-            }
-        }
-        (CacheHandleState::Open(_), CacheHandleEvent::Release { can_release_now: false }) => {
-            CacheHandleEffect::DeferReleaseUntilSaved
-        }
-        (CacheHandleState::Released, CacheHandleEvent::Release { .. } | CacheHandleEvent::SaveDrained) => {
-            CacheHandleEffect::Noop
-        }
-    }
-}
+pub use handle::{CacheHandleEffect, CacheHandleEvent, CacheHandleState, step_cache_handle};
+use state::{SavePhase, SaveState, SpawningWorker};
 
 /// Outcome of requesting a handle release on [`SaveCoordinator`] at rest/park time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,45 +63,6 @@ pub enum FinishSpawnAction {
     /// Fast worker finished cleanly, and a newer `mark_dirty()` arrived before `finish_spawn`;
     /// loop to spawn a follow-up flush (carrying any still-current deferred-release ticket).
     Respawn { release_ticket: Option<u64> },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpawningWorker {
-    Running,
-    FinishedOk,
-    AbortedOrFailed,
-}
-
-enum SavePhase {
-    /// No save worker is active; `last_worker` retains any just-finished handle so the next spawn
-    /// or `shutdown_and_join` can join it cleanly.
-    Idle { last_worker: Option<JoinHandle<()>> },
-    /// Caller claimed the single-flight slot and is joining any prior worker / spawning the next
-    /// worker thread. No `prev_worker` is stored here because the spawner joins it before
-    /// `finish_spawn` clears `Spawning`.
-    Spawning { release_when_idle: Option<u64>, worker: SpawningWorker },
-    /// Save worker is actively running (or `worker: None` in synchronous unit tests).
-    Running { worker: Option<JoinHandle<()>>, release_when_idle: Option<u64> },
-    /// Teardown requested (device evicted or dropping). No new flushes may start.
-    Shutdown { spawning: bool, worker: Option<JoinHandle<()>> },
-}
-
-struct SaveState {
-    dirty_gen: u64,
-    flushed_gen: u64,
-    /// Monotonic counter bumped on every borrow, external pin, dirty mark, or reopen so a
-    /// deferred release ticket cannot drop a handle that became active again.
-    activity_gen: u64,
-    /// Monotonic counter bumped whenever the on-disk cache file is written or deleted, so a
-    /// delayed concurrent reopen cannot install an older `vk-*.bin` over a newer save.
-    reopen_gen: u64,
-    /// Active internal `PipelineCacheGuard` borrows currently compiling render pipelines.
-    active_borrows: usize,
-    /// Set when `Gpu::pipeline_cache()` or `Frame::pipeline_cache()` hands out a long-lived
-    /// clone; prevents `give_back` from detaching the store's handle while external owners retain it.
-    pinned_external: bool,
-    last_hash: Option<[u8; 32]>,
-    phase: SavePhase,
 }
 
 /// Single-flight dirty-generation coordinator for asynchronous pipeline cache saves.
@@ -376,103 +260,6 @@ impl SaveCoordinator {
             }
             BeginSpawn::AlreadyCleanRelease(_) | BeginSpawn::Skip => None,
         }
-    }
-
-    /// Claims the single in-flight save slot and marks a thread spawn in progress. Any previously
-    /// finished worker handle is returned in [`BeginSpawn::Spawn::prev_worker`] for the caller to
-    /// join outside the mutex BEFORE calling [`Self::finish_spawn`].
-    pub fn try_begin_spawn_for(&self, release_ticket: Option<u64>) -> BeginSpawn {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let clean = s.dirty_gen == s.flushed_gen;
-        let gen_id = s.dirty_gen;
-        let effective_release =
-            release_ticket.filter(|&t| Self::is_unpinned(&s) && t == s.activity_gen);
-        match &mut s.phase {
-            SavePhase::Shutdown { .. } => BeginSpawn::Skip,
-            SavePhase::Spawning { release_when_idle: slot, worker } => {
-                if let Some(ticket) = effective_release {
-                    match *worker {
-                        SpawningWorker::FinishedOk if clean => {
-                            return BeginSpawn::AlreadyCleanRelease(ticket);
-                        }
-                        SpawningWorker::Running | SpawningWorker::FinishedOk => {
-                            *slot = Some(ticket);
-                        }
-                        SpawningWorker::AbortedOrFailed => {}
-                    }
-                }
-                BeginSpawn::Skip
-            }
-            SavePhase::Running { release_when_idle: slot, .. } => {
-                if let Some(ticket) = effective_release {
-                    *slot = Some(ticket);
-                }
-                BeginSpawn::Skip
-            }
-            SavePhase::Idle { last_worker } => {
-                if clean {
-                    return match effective_release {
-                        Some(ticket) => BeginSpawn::AlreadyCleanRelease(ticket),
-                        None => BeginSpawn::Skip,
-                    };
-                }
-                let prev_worker = last_worker.take();
-                s.phase = SavePhase::Spawning {
-                    release_when_idle: effective_release,
-                    worker: SpawningWorker::Running,
-                };
-                BeginSpawn::Spawn { gen_id, prev_worker }
-            }
-        }
-    }
-
-    /// Publishes the spawned save worker handle (or restores `Idle` on spawn failure) and signals
-    /// any follow-up release/respawn if a fast worker already finished before `finish_spawn`.
-    pub fn finish_spawn(&self, worker: Option<JoinHandle<()>>) -> FinishSpawnAction {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let clean = s.dirty_gen == s.flushed_gen;
-        let unpinned = Self::is_unpinned(&s);
-        let activity_gen = s.activity_gen;
-        let action = match std::mem::replace(&mut s.phase, SavePhase::Idle { last_worker: None }) {
-            SavePhase::Spawning { release_when_idle, worker: outcome } => match worker {
-                Some(h) => match outcome {
-                    SpawningWorker::Running => {
-                        s.phase = SavePhase::Running { worker: Some(h), release_when_idle };
-                        FinishSpawnAction::Done
-                    }
-                    SpawningWorker::FinishedOk => {
-                        s.phase = SavePhase::Idle { last_worker: Some(h) };
-                        let eligible =
-                            release_when_idle.filter(|&t| unpinned && t == activity_gen);
-                        if !clean {
-                            FinishSpawnAction::Respawn { release_ticket: eligible }
-                        } else if let Some(ticket) = eligible {
-                            FinishSpawnAction::Release(ticket)
-                        } else {
-                            FinishSpawnAction::Done
-                        }
-                    }
-                    SpawningWorker::AbortedOrFailed => {
-                        s.phase = SavePhase::Idle { last_worker: Some(h) };
-                        FinishSpawnAction::Done
-                    }
-                },
-                None => {
-                    s.phase = SavePhase::Idle { last_worker: None };
-                    FinishSpawnAction::Done
-                }
-            },
-            SavePhase::Shutdown { worker: existing, .. } => {
-                s.phase = SavePhase::Shutdown { spawning: false, worker: worker.or(existing) };
-                FinishSpawnAction::Done
-            }
-            other => {
-                s.phase = other;
-                FinishSpawnAction::Done
-            }
-        };
-        self.spawn_done.notify_all();
-        action
     }
 
     /// Returns `true` once shutdown has been requested (device evicted or dropping).

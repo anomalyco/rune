@@ -100,7 +100,8 @@ fn arc(size: f32, inset: f32) -> Vec<[f32; 2]> {
     (0..=96)
         .map(|i| {
             let a = a0 + sweep * i as f32 / 96.0;
-            [size / 2.0 + r * a.cos(), size / 2.0 + r * a.sin()]
+            let (sin, cos) = a.sin_cos();
+            [size / 2.0 + r * cos, size / 2.0 + r * sin]
         })
         .collect()
 }

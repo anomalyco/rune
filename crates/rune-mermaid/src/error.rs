@@ -111,6 +111,8 @@ pub(crate) enum ParseFail {
 }
 
 impl ParseFail {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn into_error(self, diagram: &str) -> MermaidError {
         let diagram = diagram.to_owned();
         match self {
@@ -148,13 +150,17 @@ impl Skipped {
     }
 }
 
+/// `s` cut to `max_chars` chars with an ellipsis: the cut is found in place and copied once,
+/// never collected char by char into a prefix that is then copied again.
 fn truncate_stmt(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
+    match s.char_indices().nth(max_chars) {
+        Some((cut, _)) => {
+            let mut out = String::with_capacity(cut + '…'.len_utf8());
+            out.push_str(&s[..cut]);
+            out.push('…');
+            out
+        }
+        None => s.to_owned(),
     }
 }
 

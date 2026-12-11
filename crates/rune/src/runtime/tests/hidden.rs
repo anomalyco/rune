@@ -28,8 +28,8 @@ fn has_ak_key<S>(rt: &Runtime<S>, key: &str) -> bool {
 fn size_invariants_hold_with_hidden() {
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain 192 bytes");
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,

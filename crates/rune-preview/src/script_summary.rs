@@ -14,13 +14,13 @@ use super::manifest::{ActionStep, MAX_ACTIONS, MAX_MANIFEST_BYTES, MAX_TEXT_FIEL
 /// `{"type": "key", "name": "..."}`.
 pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
     if raw.len() > MAX_MANIFEST_BYTES {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "script JSON size {} exceeds maximum {MAX_MANIFEST_BYTES}",
             raw.len()
-        ));
+        )));
     }
-    let parsed: Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid action script JSON: {e}"))?;
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|e| invalid(format_args!("invalid action script JSON: {e}")))?;
     let items = match &parsed {
         Value::Array(arr) => arr,
         Value::Object(map) => map
@@ -32,10 +32,10 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
         }
     };
     if items.len() > MAX_ACTIONS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "script contains {} events, exceeding maximum {MAX_ACTIONS}",
             items.len()
-        ));
+        )));
     }
 
     let mut steps = Vec::with_capacity(items.len());
@@ -50,20 +50,19 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
                 .ok_or_else(|| format!("script event [{index}] \"t\" must be a number"))?,
         };
         if !(t_secs.is_finite() && (0.0..=86_400.0).contains(&t_secs)) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "script event [{index}] \"t\" must be in 0..=86400 seconds; got {t_secs}"
-            ));
+            )));
         }
-        let kind = infer_action_kind(obj);
         let target = ["target", "key", "focus_key", "path", "selector", "window"]
             .into_iter()
             .find_map(|k| obj.get(k).and_then(Value::as_str))
             .map(bound_field);
-        let detail = summarize_action_detail(obj).map(|s| bound_field(&s));
+        let detail = summarize_action_detail(obj).map(bound_owned);
         steps.push(ActionStep {
             index,
             t_secs,
-            kind: bound_field(&kind),
+            kind: bound_field(infer_action_kind(obj)),
             target,
             detail,
         });
@@ -71,93 +70,57 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
     Ok(steps)
 }
 
-fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> String {
+/// Borrowed from the event or a static name; [`bound_field`] makes the one owned copy.
+fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> &str {
     for key in ["type", "kind", "action", "event"] {
         if let Some(val) = obj.get(key).and_then(Value::as_str)
             && !val.trim().is_empty()
         {
-            return val.trim().to_owned();
+            return val.trim();
         }
     }
-    for known in [
-        "mark",
-        "click",
-        "press",
-        "release",
-        "move",
-        "drag",
-        "scroll",
-        "wheel",
-        "text",
-        "paste",
-        "resize",
-        "prefer",
-        "wait",
-        "trigger",
-        "focus_key",
-        "shortcut",
-        "physical",
-        "modifier",
-        "hold",
-        "menu",
-        "power",
-        "open_url",
-    ] {
-        if obj.contains_key(known) {
-            return known.to_owned();
-        }
+    let known = "mark click press release move drag scroll wheel text paste resize prefer wait \
+                 trigger focus_key shortcut physical modifier hold menu power open_url";
+    if let Some(known) = known.split(' ').find(|k| obj.contains_key(*k)) {
+        return known;
     }
     if obj.contains_key("focus") {
-        return "focus".to_owned();
+        return "focus";
     }
     if obj.contains_key("key") || (obj.contains_key("x") && obj.contains_key("y")) {
-        return "tap".to_owned();
+        return "tap";
     }
     if obj.contains_key("window") {
-        return "window".to_owned();
+        return "window";
     }
-    "tap".to_owned()
+    "tap"
 }
 
 fn summarize_action_detail(obj: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(mark) = obj.get("mark").and_then(Value::as_str) {
-        return Some(format!("mark: {mark}"));
+        return Some(["mark: ", mark].concat());
     }
     if let Some(name) = obj.get("name").and_then(Value::as_str) {
-        return Some(format!("key: {name}"));
+        return Some(["key: ", name].concat());
     }
     if let Some(chord) = obj
         .get("shortcut")
         .or_else(|| obj.get("chord"))
         .and_then(Value::as_str)
     {
-        return Some(format!("shortcut: {chord}"));
+        return Some(["shortcut: ", chord].concat());
     }
     if let Some(text) = obj.get("text").and_then(Value::as_str) {
         return Some(format!("text: {text:?}"));
     }
-    if let (Some(x), Some(y)) = (
-        obj.get("x").and_then(Value::as_f64),
-        obj.get("y").and_then(Value::as_f64),
-    ) && x.is_finite()
-        && y.is_finite()
-    {
+    let finite = |key: &str| obj.get(key)?.as_f64().filter(|n| n.is_finite());
+    if let (Some(x), Some(y)) = (finite("x"), finite("y")) {
         return Some(format!("({x:.0}, {y:.0})"));
     }
-    if let (Some(dx), Some(dy)) = (
-        obj.get("dx").and_then(Value::as_f64),
-        obj.get("dy").and_then(Value::as_f64),
-    ) && dx.is_finite()
-        && dy.is_finite()
-    {
+    if let (Some(dx), Some(dy)) = (finite("dx"), finite("dy")) {
         return Some(format!("delta ({dx:.0}, {dy:.0})"));
     }
-    if let (Some(w), Some(h)) = (
-        obj.get("w").and_then(Value::as_f64),
-        obj.get("h").and_then(Value::as_f64),
-    ) && w.is_finite()
-        && h.is_finite()
-    {
+    if let (Some(w), Some(h)) = (finite("w"), finite("h")) {
         return Some(format!("{w:.0}x{h:.0}"));
     }
     if let Some(note) = obj.get("detail").and_then(Value::as_str) {
@@ -166,18 +129,44 @@ fn summarize_action_detail(obj: &serde_json::Map<String, Value>) -> Option<Strin
     None
 }
 
+/// `raw` without NUL bytes, cut to at most `MAX_TEXT_FIELD_BYTES` on a char boundary.
 fn bound_field(raw: &str) -> String {
-    let cleaned = raw.replace('\0', "");
-    if cleaned.len() <= MAX_TEXT_FIELD_BYTES {
-        return cleaned;
+    if fits(raw) {
+        return raw.to_owned();
     }
-    let mut end = 0;
-    for (idx, ch) in cleaned.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > MAX_TEXT_FIELD_BYTES {
-            break;
+    bound_slow(raw.replace('\0', ""))
+}
+
+/// [`bound_field`] for a string already owned: kept as is when it fits, with no copy.
+fn bound_owned(raw: String) -> String {
+    if fits(&raw) {
+        return raw;
+    }
+    bound_slow(raw.replace('\0', ""))
+}
+
+#[inline]
+fn fits(raw: &str) -> bool {
+    raw.len() <= MAX_TEXT_FIELD_BYTES && !raw.as_bytes().contains(&0)
+}
+
+/// Cut in place to the last char boundary at or before `MAX_TEXT_FIELD_BYTES`.
+#[cold]
+#[inline(never)]
+fn bound_slow(mut cleaned: String) -> String {
+    if cleaned.len() > MAX_TEXT_FIELD_BYTES {
+        let mut end = MAX_TEXT_FIELD_BYTES;
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
         }
-        end = next;
+        cleaned.truncate(end);
     }
-    cleaned[..end].to_owned()
+    cleaned
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

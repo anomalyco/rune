@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::El;
 use crate::cold::{Cold, SharedBox};
 use crate::el::{
-    ElCold, ElFlags, ElPortalCold, FocusSpec, Handlers, InputSpec, TextFlags, TextSpec, Visual,
-    VisualCold,
+    ElCold, ElColdSlot, ElFlags, ElPortalCold, FocusSpec, Handlers, InputSpec, TextFlags,
+    TextSpec, Visual, VisualCold, VisualColdSlot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +53,7 @@ fn opt_rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
 fn snippet(s: &str) -> String {
     const MAX: usize = 48;
     match s.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{:?}", format!("{}…", &s[..at])),
+        Some((at, _)) => format!("{:?}", [&s[..at], "…"].concat()),
         None => format!("{s:?}"),
     }
 }
@@ -64,7 +64,7 @@ fn diff(path: &str, kind: &'static str, detail: Option<String>) -> MemoDiff {
 
 pub(super) fn diff_el(reused: &El, fresh: &El) -> Option<MemoDiff> {
     let root_path = match reused.key.as_deref().or_else(|| fresh.key.as_deref()) {
-        Some(k) => format!("/{k}"),
+        Some(k) => ["/", k].concat(),
         None => "/#0".to_owned(),
     };
     diff_el_at(reused, fresh, &root_path)
@@ -99,7 +99,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
     if let Some(d) = diff_text(a, b, path) {
         return Some(d);
     }
-    if !Cold::ptr_eq(&a.cold, &b.cold)
+    if !ElColdSlot::cold_ptr_eq(&a.cold, &b.cold)
         && let Some(d) = diff_el_cold(a, b, path)
     {
         return Some(d);
@@ -118,7 +118,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
             (None, None) => return None,
             (Some(ea), Some(eb)) => {
                 let child_path = match ea.key.as_deref().or_else(|| eb.key.as_deref()) {
-                    Some(k) => format!("{path}/{k}"),
+                    Some(k) => [path, "/", k].concat(),
                     None => format!("{path}/#{idx}"),
                 };
                 if let Some(d) = diff_el_at(ea, eb, &child_path) {
@@ -150,11 +150,13 @@ fn diff_visual(a: &Visual, b: &Visual, path: &str) -> Option<MemoDiff> {
     if !f32_eq(a.opacity, b.opacity) {
         return Some(diff(path, "opacity", Some(format!("{:.3} -> {:.3}", a.opacity, b.opacity))));
     }
-    if !Cold::ptr_eq(&a.box_paint, &b.box_paint) && *a.box_paint != *b.box_paint {
-        return Some(diff(path, "box paint", None));
-    }
-    if !Cold::ptr_eq(&a.cold, &b.cold) && !same_visual_cold_semantic(&a.cold, &b.cold) {
-        return Some(diff(path, "visuals", None));
+    if !VisualColdSlot::extra_ptr_eq(&a.cold, &b.cold) {
+        if *a.box_paint() != *b.box_paint() {
+            return Some(diff(path, "box paint", None));
+        }
+        if !VisualColdSlot::cold_ptr_eq(&a.cold, &b.cold) && !same_visual_cold_semantic(&a.cold, &b.cold) {
+            return Some(diff(path, "visuals", None));
+        }
     }
     None
 }
@@ -163,10 +165,10 @@ fn same_visual_cold_semantic(a: &VisualCold, b: &VisualCold) -> bool {
     let VisualCold {
         surface, surface_place, border_bottom, border_sides, border_layout, border_dash, border_dash_phase, shadows, shadow_outside, blur_motion,
         clip, clip_axes, clip_radius, clip_corners, clip_in_scroll, clip_fade_while_moving, cutouts, icon, icon_inked, icon_one_color, icon_stroke_scale, icon_anim_rate, icon_playback, gradient, radial, outline, shape, shape_builder,
-        grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, hover_motion, hover_motion_default, hover_within, press_motion,
+        grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, backdrop_color_matrix, hover_motion, hover_motion_default, hover_within, press_motion,
         group_opacity, group_color, group_fill, group_border, hover_alone, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
-        origin, rotate_motion, rotate_y_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
-        hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, mirror_rtl, paint_order, screen_units,
+        origin, rotate_motion, rotate_y_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, exit_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
+        hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, mirror_rtl, paint_order, screen_units,
     } = b;
     (match (&a.surface, surface) {
         (None, None) => true,
@@ -207,7 +209,7 @@ fn same_visual_cold_semantic(a: &VisualCold, b: &VisualCold) -> bool {
         }
         && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint
         && a.web_image == *web_image && a.image_filter == *image_filter && a.image_menu.is_some() == image_menu.is_some()
-        && a.effect == *effect && (opt_rc_eq(&a.shader, shader) || a.shader == *shader) && f32_eq(a.backdrop_blur, *backdrop_blur)
+        && a.effect == *effect && (opt_rc_eq(&a.shader, shader) || a.shader == *shader) && f32_eq(a.backdrop_blur, *backdrop_blur) && opt_box_eq(&a.backdrop_color_matrix, backdrop_color_matrix)
         && match (&a.hover_motion, hover_motion) { (None, None) => true, (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y, _ => false }
         && a.hover_motion_default == *hover_motion_default
         && match (&a.hover_within, hover_within) { (None, None) => true, (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y, _ => false }
@@ -219,12 +221,13 @@ fn same_visual_cold_semantic(a: &VisualCold, b: &VisualCold) -> bool {
         && opt_box_eq(&a.offset_motion, offset_motion) && opt_box_eq(&a.scale_motion, scale_motion) && a.origin == *origin
         && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion)
         && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion)
-        && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && f32_eq(a.enter_delay, *enter_delay)
+        && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && f32_eq(a.enter_delay, *enter_delay) && f32_eq(a.exit_delay, *exit_delay)
         && a.motion_intent == *motion_intent && a.instant_motion == *instant_motion && a.clip_to_content == *clip_to_content
         && a.flight_crop == *flight_crop && a.flight_in_place == *flight_in_place && a.hold_landing == *hold_landing && a.row_face == *row_face
         && a.press_color == *press_color && a.hover_fill == *hover_fill && a.press_fill == *press_fill && a.hover_border == *hover_border && a.press_border == *press_border
         && f32_eq(a.brightness, *brightness) && opt_f32_eq(a.hover_brightness, *hover_brightness) && opt_f32_eq(a.press_brightness, *press_brightness)
         && opt_f32_eq(a.hover_scale, *hover_scale) && opt_f32_eq(a.group_scale, *group_scale)
+        && opt_f32_eq(a.hover_radius, *hover_radius) && opt_f32_eq(a.group_radius, *group_radius)
         && opt_box_eq(&a.brightness_motion, brightness_motion) && opt_box_eq(&a.color_matrix, color_matrix) && a.blend_mode == *blend_mode
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.hairline == *hairline && a.no_offset_snap == *no_offset_snap && a.growth_card == *growth_card
         && a.offset == *offset && f32_eq(a.paint_alpha, *paint_alpha) && f32_eq(a.layer_opacity, *layer_opacity) && f32_eq(a.blur, *blur)
@@ -503,7 +506,7 @@ fn same_el_cold_other(a: &ElCold, b: &ElCold) -> bool {
         help_cut_target: _, help_cut_rest: _, help_side: _, help_delay: _, help_anchor: _, help_open: _,
         material, native_view, aspect_fit, list_disc, a11y: _, selection_enabled,
         trailing_space_on_double_click, freeze_while_selected, wheel_scrolls, stick_bottom_stop,
-        scroll_snap, on_path, data: _, expanded_memo: _, memo_identity: _, virtual_flat: _,
+        scroll_snap, on_path, data: _, memo: _, expanded_memo: _, memo_identity: _, virtual_flat: _,
         scroll_source: _, virtual_source: _, virtual_append_source: _, virtual_items_source: _,
     } = b;
     opt_box_eq(&a.looping, looping) && a.loop_times == *loop_times && a.trace_name == *trace_name
@@ -541,19 +544,19 @@ fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
     let Handlers {
         on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck, on_spellcheck_languages,
         modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press, on_secondary_press,
-        on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change, on_focus_within_change,
+        on_middle_press, on_any_press, on_hover, on_hover_change, on_pressing_change, on_focus_change, on_focus_within_change,
         hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock, gestures, on_drag,
         drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis, edge_drags,
         long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag,
         app_drop, on_at_bottom, on_scroll_snap, on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows,
-        on_layout, on_screen_layout, on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect,
+        on_layout, on_layout_exact, on_screen_layout, on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect,
         reveal_caret, on_scroll_offset, selection_copy, selection_copy_html, virtual_document_copy,
         on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only, sites: _,
     } = b;
     if a.cursor != *cursor {
         return Some(diff(path, "cursor", Some(format!("{:?} -> {:?}", a.cursor, cursor))));
     }
-    let same_options = a.no_disabled_cursor == *no_disabled_cursor && opt_f32_eq(a.press_scale, *press_scale)
+    let same_options = a.on_layout_exact == *on_layout_exact && a.no_disabled_cursor == *no_disabled_cursor && opt_f32_eq(a.press_scale, *press_scale)
         && a.press_offset == *press_offset && a.local_only == *local_only && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds && a.wheel_passes_below == *wheel_passes_below
         && a.drag_threshold == *drag_threshold && opt_f32_eq(a.click_slop, *click_slop)
@@ -596,6 +599,7 @@ fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
         && a.on_secondary_press.is_some() == on_secondary_press.is_some() && a.on_middle_press.is_some() == on_middle_press.is_some()
         && a.on_any_press.is_some() == on_any_press.is_some() && a.on_hover.is_some() == on_hover.is_some()
         && a.on_hover_change.is_some() == on_hover_change.is_some()
+        && a.on_pressing_change.is_some() == on_pressing_change.is_some()
         && a.on_focus_change.is_some() == on_focus_change.is_some()
         && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
         && a.on_pointer_move.is_some() == on_pointer_move.is_some() && a.pointer_lock.is_some() == pointer_lock.is_some()

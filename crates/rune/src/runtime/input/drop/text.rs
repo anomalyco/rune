@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use super::{DragMeta, DragPayload, FileEvent, RuntimeCore, Target, clear_tx_drag, set_tx_drag};
+use super::{DragMeta, DragPayload, DropContent, FileDrop, FileEvent, RuntimeCore, Target, clear_tx_drag, set_tx_drag};
 use crate::Tx;
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::FileDragId;
@@ -67,16 +67,8 @@ impl RuntimeCore {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let (id, prev_override) = self.take_over_for_drop();
         let text: String = text.into();
-        self.frame.queue.push(Action::Files(FileEvent::DropText {
-            id,
-            text: Rc::from(text),
-            at,
-            meta: DragMeta { mods, allowed, selected: operation },
-            operation,
-            prev_override,
-        }));
+        self.queue_drop(DropContent::Text(Rc::from(text)), at, mods, allowed, operation);
     }
 
     /// Dual drop carrying both local `paths` and plain `text`. Files win whenever any element in
@@ -92,17 +84,29 @@ impl RuntimeCore {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let (id, prev_override) = self.take_over_for_drop();
         let text: String = text.into();
-        self.frame.queue.push(Action::Files(FileEvent::DropFilesAndText {
+        let content = DropContent::FilesAndText { paths: paths.into(), text: Rc::from(text) };
+        self.queue_drop(content, at, mods, allowed, operation);
+    }
+
+    /// Non-generic body of [`Self::drop_text_with`] and [`Self::drop_files_and_text_with`].
+    fn queue_drop(
+        &mut self,
+        content: DropContent,
+        at: Option<(f32, f32)>,
+        mods: crate::Mods,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
+    ) {
+        let (id, prev_override) = self.take_over_for_drop();
+        self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
             id,
-            paths: paths.into(),
-            text: Rc::from(text),
+            content,
             at,
             meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
-        }));
+        }))));
     }
 
     /// Whether the active hovering external drag is a pure plain-text drag.

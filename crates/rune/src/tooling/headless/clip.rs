@@ -41,7 +41,8 @@ pub(super) fn write(
 ) -> Result<(), String> {
     let Some(path) = &args.clip_out else { return Ok(()) };
     let mut cpu = state.cpu_ms.clone();
-    cpu.sort_by(f64::total_cmp);
+    // `total_cmp` ties are bit-identical, so the unstable sort yields the same order.
+    cpu.sort_unstable_by(f64::total_cmp);
     let q = |p: f64| if cpu.is_empty() { 0.0 } else { cpu[((cpu.len() - 1) as f64 * p).round() as usize] };
     let marks: Vec<Value> = script.iter().filter_map(|ev| match &ev.kind {
         Kind::Mark(name) => Some(json!({ "name": name, "timeSec": ev.t, "frame": (ev.t * args.fps).round() as usize })),
@@ -60,10 +61,10 @@ pub(super) fn write(
         value["settle"] = settle;
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| crate::tooling::path_error(parent, &e))?;
     }
     std::fs::write(path, serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| crate::tooling::path_error(path, &e))
 }
 
 /// An implicit end snapshot follows an early stop rather than disappearing at the old cap.
@@ -92,7 +93,7 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
         let rect = crate::tooling::crop::snap_rect(rt, state.args, state.scale, (state.wp, state.hp))?
             .unwrap_or([0, 0, state.wp, state.hp]);
         crate::render::write_png(path, rect[2], rect[3], &crate::tooling::crop::crop(&px, state.wp, rect))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(|e| crate::tooling::path_error(path, &e))?;
     }
     if let Some(path) = &state.args.tree {
         let mut tree = crate::tooling::tree_json_core(rt, k as f64 * state.dt);

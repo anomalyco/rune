@@ -2,7 +2,7 @@
 //! [`HttpRangeConfig`], and redirect-following helper.
 
 use super::RemoteError;
-use super::cache::ChunkCacheConfig;
+use super::cache::{ChunkCacheConfig, invalid_config};
 use super::prefetch::PrefetchConfig;
 use super::protocol::{ByteRange, find_header};
 use super::state::ReconnectPolicy;
@@ -70,7 +70,7 @@ impl FetchRequest {
     #[must_use]
     pub fn to_http_headers(&self) -> Vec<(String, String)> {
         let mut out = Vec::with_capacity(self.headers.len() + 2);
-        out.extend(self.headers.iter().cloned());
+        out.extend_from_slice(&self.headers);
         if let Some(range) = self.range {
             out.push(("Range".to_owned(), range.to_header_value()));
             if let Some(if_range) = &self.if_range {
@@ -367,7 +367,7 @@ impl HttpRangeConfig {
             ));
         }
         if self.max_single_fetch_bytes < self.cache.chunk_size {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "max_single_fetch_bytes {} must be at least chunk_size {}",
                 self.max_single_fetch_bytes, self.cache.chunk_size
             )));

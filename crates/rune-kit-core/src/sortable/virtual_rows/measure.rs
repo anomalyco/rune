@@ -117,9 +117,12 @@ impl VirtualMeasure {
             let mut rows = self.rows.borrow_mut();
             rows.retain(|&idx, _| idx < count);
         }
-        if let Some(range) = self.visible_range.borrow_mut().as_mut() {
-            range.start = range.start.min(count);
-            range.end = range.end.min(count);
+        {
+            let mut visible = self.visible_range.borrow_mut();
+            if let Some(range) = visible.as_mut() {
+                range.start = range.start.min(count);
+                range.end = range.end.min(count);
+            }
         }
         if !is_held {
             self.drag_content.borrow_mut().take();
@@ -181,12 +184,16 @@ impl VirtualMeasure {
         }
     }
 
+    /// The last non-empty visible range `El::on_visible_rows` reported, copied out so no
+    /// `RefCell` borrow spans the caller's branch.
+    fn reported_visible_range(&self) -> Option<Range<usize>> {
+        self.visible_range.borrow().clone().filter(|range| !range.is_empty())
+    }
+
     /// Returns whether `index` is currently inside the visible scroll viewport (or mounted when no
     /// visible range has been reported yet).
     pub(crate) fn is_row_visible(&self, index: usize) -> bool {
-        if let Some(range) = self.visible_range.borrow().as_ref()
-            && !range.is_empty()
-        {
+        if let Some(range) = self.reported_visible_range() {
             return range.contains(&index);
         }
         self.rows.borrow().contains_key(&index)
@@ -194,9 +201,7 @@ impl VirtualMeasure {
 
     /// Computes a single PageUp/PageDown step size in rows from the visible range or viewport height.
     pub(crate) fn page_step(&self, viewport_h: Option<f32>) -> usize {
-        if let Some(range) = self.visible_range.borrow().as_ref()
-            && !range.is_empty()
-        {
+        if let Some(range) = self.reported_visible_range() {
             return range.len().max(1);
         }
         if let Some(vh) = viewport_h

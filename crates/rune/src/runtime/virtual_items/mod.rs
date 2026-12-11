@@ -114,7 +114,7 @@ pub(crate) fn build_item_el(
     if crate::input::key_diagnostics::clean(&item) {
         return item;
     }
-    let duplicates = crate::input::key_diagnostics::repair_at(&mut item, &format!("{path}/{key}"));
+    let duplicates = crate::input::key_diagnostics::repair_at(&mut item, &[path, "/", key].concat());
     key_diagnostics.record_duplicates(duplicates);
     item
 }
@@ -206,7 +206,7 @@ impl ItemContainer {
                     .enumerate()
                     .map(|(idx, k)| (self.source.mount_priority(&k), idx, k))
                     .collect();
-                scored.sort_by(|a, b| priority_cmp(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+                scored.sort_unstable_by(|a, b| priority_cmp(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
                 entering = scored.into_iter().map(|(_, _, k)| k).collect();
             }
             (keys, set, entering)

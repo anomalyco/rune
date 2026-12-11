@@ -163,7 +163,7 @@ pub fn side_key<S: 'static>(
         {
             return false;
         }
-        let ret = tx.focused().map(str::to_owned).filter(|_| !tx.text_focused());
+        let ret = tx.focused().filter(|_| !tx.text_focused()).map(str::to_owned);
         let taken = k.panel_key_with_focus(groups, ev, ret.as_deref(), Some(tx));
         if taken {
             tx.instant();
@@ -207,11 +207,10 @@ impl Knobs {
             self.close_menu();
             return;
         }
-        let prev_return = match &self.menu {
-            menu::Menu::Groups { return_to, .. } => Some(return_to.clone()),
+        let prev_return = match std::mem::take(&mut self.menu) {
+            menu::Menu::Groups { return_to, .. } => Some(return_to),
             _ => None,
         };
-        self.menu = menu::Menu::Closed;
         let current = self.current(groups).map(|g| g.name);
         self.step_menu(menu::Event::ToggleGroups {
             groups,
@@ -245,8 +244,8 @@ impl Knobs {
         if !g.under.is_empty() {
             self.set_folded(g.under, false);
         }
-        if self.tab.is_some() {
-            self.tab = Some(g.page().to_owned());
+        if let Some(tab) = &mut self.tab {
+            g.page().clone_into(tab);
         }
         self.pick(g.name);
         let cur = self.get(&d).round() as usize;

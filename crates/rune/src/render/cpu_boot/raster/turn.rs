@@ -37,7 +37,7 @@ pub(super) fn prerender(scene: &Scene<'_>, bins: &Bins, tiles: &[u32], exec: &dy
         let (w, h) = ((t[2] - t[0]) as u32, (t[3] - t[1]) as u32);
         let d = [-t[0] as f32, -t[1] as f32];
         let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize].iter().map(|i| shifted(i, d)).collect();
-        let part = scene.part(&moved, (w, h));
+        let part = scene.part(&moved, (w, h), l.begin + 1);
         let part_bins = Bins::of(&part);
         let mut px = vec![0u8; w as usize * h as usize * 4];
         let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();

@@ -34,7 +34,7 @@ pub(crate) fn request_path(unique_name: &str, token: &str) -> Option<String> {
     if !sender.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return None;
     }
-    Some(format!("{PATH}/request/{sender}/{token}"))
+    Some([PATH, "/request/", sender.as_str(), "/", token].concat())
 }
 
 /// Whether the Settings portal watcher should keep its thread alive listening for

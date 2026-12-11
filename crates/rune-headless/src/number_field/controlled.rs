@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use super::NumberFieldState;
-use super::codec::{self, NumberFieldCodec};
+use super::codec::{NumberFieldCodec, project_f64};
 use super::draft::DraftState;
 use super::handles::NumberFieldLens;
 use super::spec::{NumberFieldSpec, normalize_zero};
@@ -16,10 +16,8 @@ pub(super) enum Controlled {
     Text(Option<String>),
 }
 
-/// Synchronizes `state` from `controlled` when the field is unfocused and not scrubbing.
-///
-/// Active editing drafts (while focused) and active or pending scrub gestures are never
-/// overwritten.
+/// Synchronizes `state` from `controlled` when the field is unfocused and not scrubbing, so
+/// active editing drafts (while focused) and active or pending scrub gestures are never overwritten.
 pub(super) fn sync_if_idle(
     state: &mut NumberFieldState,
     controlled: &Controlled,
@@ -29,61 +27,44 @@ pub(super) fn sync_if_idle(
     if state.is_focused() || state.is_scrubbing() {
         return;
     }
+    let finite = |val: &Option<f64>| val.filter(|v| v.is_finite()).map(normalize_zero);
     match (codec, controlled) {
         (None, Controlled::Value(val)) => {
-            let norm = val.filter(|v| v.is_finite()).map(normalize_zero);
+            let norm = finite(val);
             let text = norm.map(|v| spec.format(v)).unwrap_or_default();
-            let committed = norm.map(|_| text.as_str());
-            if state.value == norm
-                && state.edit.text == text
-                && state.committed_text.as_deref() == committed
-                && matches!(state.draft, DraftState::Synced)
-            {
-                return;
+            if !in_sync(state, &text, norm.map(|_| text.as_str()), norm) {
+                state.set_value_formatted(norm, text);
             }
-            state.set_value_formatted(norm, text);
         }
-        (None, Controlled::Text(opt_text)) => {
-            let canonical = opt_text.as_deref().filter(|t| !t.is_empty());
-            let display = canonical.unwrap_or("");
-            let parsed = canonical.and_then(|t| spec.effective_number_raw(t, None));
-            if state.edit.text == display
-                && state.committed_text.as_deref() == canonical
-                && state.value == parsed
-                && matches!(state.draft, DraftState::Synced)
-            {
-                return;
-            }
-            state.set_committed_text(canonical, parsed);
-        }
-        (Some(c), Controlled::Text(opt_text)) => {
-            let canonical = opt_text.as_deref().filter(|t| !t.is_empty());
-            let display = canonical.unwrap_or("");
-            let approx = codec::project_f64(c, canonical);
-            if state.edit.text == display
-                && state.committed_text.as_deref() == canonical
-                && state.value == approx
-                && matches!(state.draft, DraftState::Synced)
-            {
-                return;
-            }
-            state.set_committed_text(canonical, approx);
-        }
+        (None, Controlled::Text(text)) => commit_text(state, text.as_deref(), |t| {
+            t.and_then(|t| spec.effective_number_raw(t, None))
+        }),
+        (Some(c), Controlled::Text(t)) => commit_text(state, t.as_deref(), |t| project_f64(c, t)),
         (Some(c), Controlled::Value(val)) => {
-            let norm = val.filter(|v| v.is_finite()).map(normalize_zero);
-            let canonical = norm.map(|v| c.from_f64(v).unwrap_or_else(|| spec.format(v)));
-            let canonical_ref = canonical.as_deref().filter(|t| !t.is_empty());
-            let display = canonical_ref.unwrap_or("");
-            let approx = codec::project_f64(c, canonical_ref);
-            if state.edit.text == display
-                && state.committed_text.as_deref() == canonical_ref
-                && state.value == approx
-                && matches!(state.draft, DraftState::Synced)
-            {
-                return;
-            }
-            state.set_committed_text(canonical_ref, approx);
+            let canonical = finite(val).map(|v| c.from_f64(v).unwrap_or_else(|| spec.format(v)));
+            commit_text(state, canonical.as_deref(), |t| project_f64(c, t));
         }
+    }
+}
+
+/// Whether `s` shows `text`, has committed `committed` and holds `value`, with no pending draft.
+fn in_sync(s: &NumberFieldState, text: &str, committed: Option<&str>, value: Option<f64>) -> bool {
+    s.edit.text == text
+        && s.committed_text.as_deref() == committed
+        && s.value == value
+        && matches!(s.draft, DraftState::Synced)
+}
+
+/// Commits non-empty `text` (else none) with the value `parse` gives it unless `state` has both.
+fn commit_text(
+    state: &mut NumberFieldState,
+    text: Option<&str>,
+    parse: impl FnOnce(Option<&str>) -> Option<f64>,
+) {
+    let canonical = text.filter(|t| !t.is_empty());
+    let value = parse(canonical);
+    if !in_sync(state, canonical.unwrap_or(""), canonical, value) {
+        state.set_committed_text(canonical, value);
     }
 }
 

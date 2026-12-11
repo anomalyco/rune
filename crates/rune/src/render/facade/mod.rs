@@ -1,8 +1,17 @@
 //! Public and crate-internal method delegation on Rune's [`Renderer`] facade.
 
 mod damage_pose;
+mod residency;
 
 use super::*;
+
+/// [`Renderer::new`] and [`Renderer::new_classic`]'s shared failure, outlined so the panic
+/// formatting stays off their inlined paths.
+#[cold]
+#[inline(never)]
+fn renderer_init_panic(error: String) -> ! {
+    panic!("{error}")
+}
 
 struct AttachedHostHooks {
     callbacks: super::gpu_loss::GpuCallbacks,
@@ -123,7 +132,7 @@ impl Renderer {
     }
 
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
-        Self::try_new(device, format).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
 
     pub fn try_new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
@@ -152,7 +161,7 @@ impl Renderer {
 
     #[doc(hidden)]
     pub fn new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
-        Self::try_new_classic(device, format).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new_classic(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
 
     #[doc(hidden)]
@@ -205,6 +214,11 @@ impl Renderer {
     #[inline]
     pub(crate) fn set_layer_scroll_fade_blurs(&mut self, blurs: &[LayerScrollFadeBlurDraw]) {
         self.core.set_layer_scroll_fade_blurs(blurs);
+    }
+
+    #[inline]
+    pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
+        self.core.set_backdrop_filters(filters);
     }
 
     #[inline]
@@ -495,8 +509,8 @@ impl Renderer {
         all: bool,
         resident: &mut std::collections::HashMap<u64, u64>,
         images: &ImageAtlas,
-    ) {
-        self.core.give_back(all, resident, images);
+    ) -> bool {
+        self.core.give_back(all, resident, images)
     }
 
     #[cfg(target_os = "windows")]
@@ -540,5 +554,14 @@ impl Renderer {
     #[inline]
     pub(crate) fn has_oversized_uploads_in_flight(&self) -> bool {
         self.core.has_oversized_uploads_in_flight()
+    }
+
+    #[inline]
+    pub(crate) fn damage_skip_prefix(
+        &self,
+        proof: Option<UploadPrefixProof>,
+        instances: &[Instance],
+    ) -> usize {
+        self.core.damage_skip_prefix(proof, instances)
     }
 }

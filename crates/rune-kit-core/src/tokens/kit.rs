@@ -4,6 +4,8 @@
 
 use rune::{Anim, Color, Curve, Easing, El, Icon, Shadow, Spring, TextStyle};
 
+mod helpers;
+
 /// Colours for one status role (success, warning, danger, info).
 #[derive(Clone, Copy, Debug, Hash)]
 pub struct StateColors {
@@ -124,22 +126,25 @@ pub struct Elevation {
     pub md: Vec<Shadow>,
     /// The standard-appearance switch thumb.
     pub knob: Vec<Shadow>,
-    /// Text fields and field selects (`--v2-elevation-input`); empty for `button_neutral`'s.
-    pub(crate) input: Vec<Shadow>,
+    /// Text fields and field selects (`--v2-elevation-input`); `None` falls back to
+    /// `button_neutral`, while `Some(vec![])` draws no shadow.
+    pub(crate) input: Option<Vec<Shadow>>,
 }
 
 impl Elevation {
     /// Text fields' and field selects' own shadow, `--v2-elevation-input`: in OpenCode's dark
     /// theme lighter than a button's (no drop, a 16% light ring). Without it fields take
-    /// [`Self::button_neutral`].
+    /// [`Self::button_neutral`]; passing an empty list (`vec![]`) clears the field shadow
+    /// instead of falling back.
     pub fn with_input(mut self, layers: impl Into<Vec<Shadow>>) -> Self {
-        self.input = layers.into();
+        self.input = Some(layers.into());
         self
     }
 
-    /// The shadow text fields and field selects draw ([`Self::with_input`]).
+    /// The shadow text fields and field selects draw ([`Self::with_input`]), falling back to
+    /// [`Self::button_neutral`] when unset.
     pub fn input(&self) -> &[Shadow] {
-        if self.input.is_empty() { &self.button_neutral } else { &self.input }
+        self.input.as_deref().unwrap_or(&self.button_neutral)
     }
 }
 
@@ -200,13 +205,20 @@ impl Type {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Radius {
     pub xs: f32,
     pub sm: f32,
     pub md: f32,
     pub lg: f32,
     pub xl: f32,
+}
+
+impl Radius {
+    /// Sharp, square corners (`0.0` for every stop).
+    pub const fn square() -> Radius {
+        Radius { xs: 0.0, sm: 0.0, md: 0.0, lg: 0.0, xl: 0.0 }
+    }
 }
 
 /// Hashes the radii's bits, `-0.0` as `0.0` and every NaN alike, as `Color` does.
@@ -519,186 +531,6 @@ pub struct Kit {
     pub roles: TextRoles,
 }
 
-impl Kit {
-    /// Resolves `role` to its override in [`Kit::roles`] when set, or its default [`Palette`]
-    /// token in [`Kit::c`] otherwise.
-    pub fn role_color(&self, role: TextRole) -> Color {
-        self.roles.resolve(role, &self.c)
-    }
-
-    /// Gives `e` the kit's hover and press look: `c.hover` under the pointer, and `c.pressed`
-    /// in its place while held, as the kit's own rows and buttons show them. `e` still needs a
-    /// handler (or `.hit()`) to be hit.
-    pub fn interactive(&self, e: El) -> El {
-        self.interactive_with(e, self.c.hover, self.c.pressed)
-    }
-
-    /// [`Self::interactive`] with other overlays, e.g. `c.contrast_hover` and
-    /// `c.contrast_pressed` on a contrast fill. `pressed` replaces `hover` while held rather
-    /// than stacking on it.
-    pub fn interactive_with(&self, e: El, hover: Color, pressed: Color) -> El {
-        self.apply_interaction_motion(e.hover(hover).press(crate::press_over(hover, pressed)))
-    }
-
-    /// Applies [`Motion::hover`] as a token default unless `e` already carries an explicit
-    /// [`El::hover_motion`].
-    pub fn apply_hover_motion(&self, e: El) -> El {
-        match self.motion.hover {
-            Some((enter, exit)) => e.token_hover_motion(enter, exit),
-            None => e,
-        }
-    }
-
-    /// Applies [`Motion::press`] as a token default unless `e` already carries an explicit
-    /// [`El::press_motion`].
-    pub fn apply_press_motion(&self, e: El) -> El {
-        match self.motion.press {
-            Some((down, up)) => e.token_press_motion(down, up),
-            None => e,
-        }
-    }
-
-    /// Applies [`Motion::hover`] and [`Motion::press`] as token defaults where not already set on `e`.
-    pub fn apply_interaction_motion(&self, e: El) -> El {
-        self.apply_press_motion(self.apply_hover_motion(e))
-    }
-
-    /// Paints `base` or its forced `State::Hover`/`State::Pressed` composite (`crate::over`),
-    /// and wires live hover/press overlays when `state == State::Rest && interactive`.
-    pub fn surface_state(
-        &self,
-        e: El,
-        state: crate::State,
-        base: Color,
-        hover: Color,
-        pressed: Color,
-        interactive: bool,
-    ) -> El {
-        let fill = match state {
-            crate::State::Hover => crate::over(hover, base),
-            crate::State::Pressed => crate::over(pressed, base),
-            _ => base,
-        };
-        let e = e.fill(fill);
-        if state == crate::State::Rest && interactive {
-            self.interactive_with(e, hover, pressed)
-        } else {
-            e
-        }
-    }
-
-    /// Paints `base` (or `hover` composited over `base` when `forced_hover`) and attaches a live
-    /// `.hover(hover)` overlay when `live_hover` is true.
-    pub fn hover_surface(
-        &self,
-        e: El,
-        base: Color,
-        hover: Color,
-        forced_hover: bool,
-        live_hover: bool,
-    ) -> El {
-        let e = e.fill(if forced_hover { crate::over(hover, base) } else { base });
-        if live_hover { self.apply_hover_motion(e.hover(hover)) } else { e }
-    }
-
-    /// Transparent-base interactive state (inline triggers, segments): paints `c.hover` when
-    /// `forced_hover`, `c.pressed` when `state == State::Pressed`, or wires live hover/press
-    /// overlays when `live` is true.
-    pub fn overlay_state(&self, e: El, state: crate::State, forced_hover: bool, live: bool) -> El {
-        if forced_hover {
-            e.fill(self.c.hover)
-        } else if state == crate::State::Pressed {
-            e.fill(self.c.pressed)
-        } else if live {
-            self.interactive(e)
-        } else {
-            e
-        }
-    }
-
-    /// Attaches the kit's keyboard focus ring (`c.border_focus`) with exact `width` and `offset`.
-    pub fn focus_ring(&self, e: El, width: f32, offset: f32) -> El {
-        e.focus_ring(width, offset, self.c.border_focus)
-    }
-
-    /// Attaches the kit's keyboard focus ring and paints the matching forced outline when
-    /// `forced` is true (e.g. `State::Focus`).
-    pub fn focus_ring_state(&self, e: El, width: f32, offset: f32, forced: bool) -> El {
-        let e = self.focus_ring(e, width, offset);
-        if forced { e.outline(width, offset, self.c.border_focus) } else { e }
-    }
-
-    /// Dims a disabled control at the kit's standard 50% layer opacity when `disabled` is true.
-    pub fn disabled_dim(&self, e: El, disabled: bool) -> El {
-        self.disabled_dim_alpha(e, disabled, 0.5)
-    }
-
-    /// Dims a disabled control at `alpha` layer opacity when `disabled` is true.
-    pub fn disabled_dim_alpha(&self, e: El, disabled: bool, alpha: f32) -> El {
-        if disabled { e.layer_opacity(alpha) } else { e }
-    }
-
-    /// Paints elevation layers on `e` as box shadows, e.g. `k.elevate(e, &k.elevation.floating)`.
-    pub fn elevate(&self, e: El, layers: &[Shadow]) -> El {
-        crate::shadows(self, e, layers)
-    }
-
-    /// `c` at opacity `a`, as the browser blends it: unchanged in a window that blends in sRGB,
-    /// re-solved over `blend_over` in one that blends in linear light (`rune::theme::for_blend`).
-    pub fn alpha(&self, c: Color, a: f32) -> Color {
-        let ca = c.alpha(a);
-        self.blend_over.map_or(ca, |bg| rune::theme::for_blend(ca, bg))
-    }
-
-    /// The text selection highlight of the kit's fields. Pass it to `El::selection_color` on
-    /// `El::selectable` text so its selection looks the same.
-    pub fn selection(&self) -> Color {
-        self.alpha(self.c.text_accent, 0.3)
-    }
-
-    /// A straight-alpha colour as painted on `backdrop`: re-solved for that surface when the
-    /// window blends in linear light, unchanged when it blends in sRGB.
-    pub fn on(&self, c: Color, backdrop: Color) -> Color {
-        if self.blend_over.is_none() {
-            return c;
-        }
-        rune::theme::for_blend(c, backdrop)
-    }
-
-    /// `layers` as painted (back-to-front, reversing CSS `box-shadow` front-to-back order so the
-    /// first CSS shadow paints on top): rings recoloured by [`Kit::ring`] when the theme sets it.
-    pub fn shadow_layers<'a>(&'a self, layers: &'a [Shadow]) -> impl Iterator<Item = Shadow> + 'a {
-        let ring = self.ring.map(|f| f(&self.c));
-        layers.iter().rev().map(move |s| match ring {
-            Some(color) if s.blur == 0.0 => Shadow { color, ..*s },
-            _ => *s,
-        })
-    }
-
-    /// White at opacity `a` painted on `backdrop`.
-    pub fn light_on(&self, a: f32, backdrop: Color) -> Color {
-        self.on(self.c.white.alpha(a), backdrop)
-    }
-
-    /// White at opacity `a` (the `alpha-light-*` ramp).
-    pub fn light(&self, a: f32) -> Color {
-        self.alpha(self.c.white, a)
-    }
-
-    /// Black at opacity `a` (the `alpha-dark-*` ramp).
-    pub fn dark_a(&self, a: f32) -> Color {
-        self.alpha(self.c.black, a)
-    }
-
-    /// Wraps `viewport` (an [`El::scroll`](rune::El::scroll) element) with a vertical scroll bar
-    /// over its right edge that follows the system "Show scroll bars" preference and rides scroll
-    /// offsets through live values with zero view rebuilds per scroll frame.
-    #[track_caller]
-    pub fn scroll_bar(&self, viewport: El) -> El {
-        crate::scroll_bar::wrap(crate::ScrollBarStyle::from_kit(self), viewport, std::panic::Location::caller())
-    }
-}
-
 #[cfg(test)]
 #[path = "roles_tests.rs"]
 mod roles_tests;
@@ -760,5 +592,67 @@ mod tests {
         let opens = a.instances.iter().filter(|i| i.params[1] == KIND_LAYER).count();
         let closes = a.instances.iter().filter(|i| i.params[1] == KIND_LAYER_END).count();
         assert!(opens >= 1 && opens == closes, "disabled_dim balances compositing layers");
+    }
+
+    #[test]
+    fn elevation_input_distinguishes_unset_from_empty() {
+        let ring = Shadow { spread: 0.5, color: Color::WHITE.alpha(0.2), ..Shadow::default() };
+        let drop = Shadow { y: 1.0, blur: 2.0, color: Color::BLACK.alpha(0.3), ..Shadow::default() };
+
+        let mut e = Elevation::default();
+        e.button_neutral = vec![ring];
+        assert_eq!(e.input(), &[ring]);
+
+        let cleared = e.clone().with_input(Vec::new());
+        assert_eq!(cleared.input(), &[] as &[Shadow]);
+        assert_eq!(cleared.button_neutral, vec![ring]);
+
+        let custom = vec![ring, drop];
+        let overridden = e.with_input(custom.clone());
+        assert_eq!(overridden.input(), custom.as_slice());
+    }
+
+    #[test]
+    fn text_input_with_empty_input_elevation_emits_no_box_shadow() {
+        use rune::render::{KIND_INSET, KIND_SHADOW};
+        use rune::{Cx, Env, Runtime, TextEdit, col};
+
+        struct State {
+            kit: Kit,
+            edit: TextEdit,
+        }
+
+        fn view(s: &State, _: &mut Cx<State>) -> El {
+            col().padding(16.0).child(crate::TextInput::new(&s.edit).build(&s.kit).key("field"))
+        }
+
+        let default_kit = Kit::neutral(true);
+        assert!(!default_kit.elevation.button_neutral.is_empty());
+        let expected_default: Vec<Shadow> = default_kit.shadow_layers(default_kit.elevation.input()).collect();
+        assert!(!expected_default.is_empty());
+
+        let mut rt_default = Runtime::new(
+            State { kit: default_kit, edit: TextEdit::new("") },
+            view,
+            (320.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt_default.frame(0.0);
+        assert_eq!(rt_default.presented_pose("field").unwrap().shadows(), expected_default.as_slice());
+
+        let mut cleared_kit = Kit::neutral(true);
+        cleared_kit.elevation = cleared_kit.elevation.with_input(vec![]);
+        assert!(!cleared_kit.elevation.button_neutral.is_empty());
+        assert!(cleared_kit.elevation.input().is_empty());
+
+        let mut rt_cleared = Runtime::new(
+            State { kit: cleared_kit, edit: TextEdit::new("") },
+            view,
+            (320.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt_cleared.frame(0.0);
+        assert!(rt_cleared.presented_pose("field").unwrap().shadows().is_empty());
+        assert!(!rt_cleared.instances.iter().any(|i| i.params[1] == KIND_SHADOW || i.params[1] == KIND_INSET));
     }
 }

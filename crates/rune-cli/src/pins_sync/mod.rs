@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::args::SyncArgs;
+use crate::args::{SyncArgs, error_fmt, usage_fmt};
 use crate::config::{canonical_or_self, find_manifest, find_workspace_root, parse_toml};
 use crate::git_rev;
 use crate::pins::{RUNE_PIN_FILE, RunePin, is_full_git_sha, required_patches_from_manifest};
@@ -74,7 +74,7 @@ impl SyncPlan {
 /// Runs `rune pins sync`.
 pub fn run(opts: &SyncArgs) -> Result<(), CliError> {
     let cwd = std::env::current_dir()
-        .map_err(|err| CliError::new(format!("cannot read current directory: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("cannot read current directory: {err}")))?;
     let cargo = cargo_program();
     let plan = plan_sync_with_cargo(opts, &cwd, &cargo)?;
     apply_plan_with_cargo(&plan, opts.dry_run, opts.no_lock, &cargo)
@@ -114,7 +114,7 @@ pub fn plan_sync_with_cargo(
             required_patches_from_manifest(&text).map_err(CliError::new)?
         }
     };
-    let required = sorted_patches(&required);
+    let required = sorted_patches(required);
 
     let peer = match (&target.peer_dir, &opts.peer_rev) {
         (Some(dir), Some(peer_rev)) => {
@@ -163,7 +163,7 @@ pub fn plan_sync_with_cargo(
         }
     }
     if rune_deps == 0 {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "no {DEFAULT_REPO_URL} git dependency found in {} or its workspace members; \
              `rune pins sync` moves only git pins on anomalyco/rune (pin a mirror or path \
              dependency by hand)",
@@ -218,7 +218,7 @@ pub fn apply_plan_with_cargo(
 
     for manifest in &plan.manifests {
         fs::write(&manifest.path, &manifest.text).map_err(|err| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "failed to write {}: {err}",
                 manifest.path.display()
             ))
@@ -231,7 +231,7 @@ pub fn apply_plan_with_cargo(
 
     if pin_changes {
         fs::write(&plan.pin_path, &plan.pin_text).map_err(|err| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "failed to write {}: {err}",
                 plan.pin_path.display()
             ))
@@ -275,7 +275,7 @@ pub fn refresh_lockfile(cargo: &OsStr, workspace_root: &Path) -> Result<(), CliE
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .status()
-        .map_err(|err| CliError::new(format!("failed to invoke cargo metadata: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("failed to invoke cargo metadata: {err}")))?;
     if !status.success() {
         let code = status.code().unwrap_or(1);
         return Err(CliError::with_code(
@@ -292,7 +292,7 @@ pub fn refresh_lockfile(cargo: &OsStr, workspace_root: &Path) -> Result<(), CliE
 fn resolve_rune_manifest(path: &Path, cwd: &Path) -> Result<PathBuf, CliError> {
     let manifest = manifest_at(path, cwd);
     if !manifest.is_file() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "Rune manifest not found: {}",
             manifest.display()
         )));
@@ -317,23 +317,22 @@ fn manifest_at(path: &Path, cwd: &Path) -> PathBuf {
 fn normalize_rev(rev: &str) -> Result<String, CliError> {
     let rev = rev.trim();
     if !is_full_git_sha(rev) {
-        return Err(CliError::usage(format!(
+        return Err(usage_fmt(format_args!(
             "target rev '{rev}' must be a full 40-character commit SHA"
         )));
     }
     Ok(rev.to_ascii_lowercase())
 }
 
-fn sorted_patches(patches: &[String]) -> Vec<String> {
-    let mut sorted = patches.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    sorted
+fn sorted_patches(mut patches: Vec<String>) -> Vec<String> {
+    patches.sort_unstable();
+    patches.dedup();
+    patches
 }
 
 fn read_text(path: &Path) -> Result<String, CliError> {
     fs::read_to_string(path)
-        .map_err(|err| CliError::new(format!("failed to read {}: {err}", path.display())))
+        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", path.display())))
 }
 
 fn display_relative<'a>(root: &Path, path: &'a Path) -> Cow<'a, str> {

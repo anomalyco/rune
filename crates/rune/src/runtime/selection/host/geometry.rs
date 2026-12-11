@@ -118,7 +118,7 @@ fn line_x_bounds(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity) ->
             }
             let line = find_line_for_cursor(p.layout, p.shaped(byte), affinity)?;
             let m = line.metrics();
-            let x0 = m.inline_min_coord + m.offset;
+            let x0 = p.x + m.inline_min_coord + m.offset;
             Some((x0, x0 + m.advance.max(0.0)))
         }
     }
@@ -219,7 +219,7 @@ impl RuntimeCore {
                 continue;
             }
             let (raw_byte, affinity, direction) = if let Some(pt) = spec.positioned() {
-                let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+                let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
                 let Some([sx, sy]) = tf.to_source(ux, uy) else { continue };
                 let at = pt.hit(sx, sy).0.min(pt.len());
                 let clamped = spec.content_str().floor_char_boundary(at);
@@ -228,7 +228,7 @@ impl RuntimeCore {
                 let Some(laid) = n.text_layout() else { continue };
                 let flow = laid.view();
                 let s = self.env.scale;
-                let [ox, oy] = links::origin(n, spec, flow, rect, s, z);
+                let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
                 let px = s / z;
                 let hit = flow.hit((ux - ox) * px, (uy - oy) * px);
                 let mapped = n.elided.map_or(hit.index, |e| e.content(hit.index));
@@ -331,7 +331,7 @@ impl RuntimeCore {
         let zero_drawn = valid && self.paint.drawn.get(node).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0);
 
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
             let Some(c) = pt.caret(clamped_byte.min(pt.len())) else {
                 return VirtualSelectionQuery::Ready(VirtualEndpointGeometry {
                     caret_rect: [0.0; 4],
@@ -362,7 +362,7 @@ impl RuntimeCore {
         };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = links::origin(n, spec, flow, rect, s, z);
+        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         let drawn_byte = n.elided.map_or(clamped_byte, |e| e.range(clamped_byte, clamped_byte).0);
         let parley_aff = affinity.to_parley();
         let bb = flow.caret(drawn_byte, parley_aff, 0.0);
@@ -494,7 +494,7 @@ impl RuntimeCore {
                 if a >= b {
                     continue;
                 }
-                let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+                let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
                 let raw = pt.range_boxes(a, b);
                 let total = raw.len();
                 for (k, r) in raw.into_iter().enumerate() {
@@ -519,7 +519,7 @@ impl RuntimeCore {
             }
             let (da, db) = n.elided.map_or((a, b), |e| e.range(a, b));
             let s = self.env.scale;
-            let [ox, oy] = links::origin(n, spec, flow, rect, s, z);
+            let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
             let raw = flow.range_boxes(da, db, true);
             let total = raw.len();
             let dir = node_direction(flow, da);

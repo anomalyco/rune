@@ -1,0 +1,70 @@
+//! Read-only geometry adapter shared by eager [`SortableLayout`] and virtualized row snapshots.
+
+use super::super::layout::{
+    ResolvedDragTarget, SortableLayout, find_item_rect, resolve_drag_target, resolve_drag_target_with_drop_onto,
+};
+
+/// Read-only geometry adapter shared by eager [`SortableLayout`] and virtualized row snapshots.
+pub(crate) trait DragSource {
+    fn viewport_rect(&self) -> Option<[f32; 4]>;
+    fn scroll_offset(&self) -> f32;
+    fn max_scroll(&self) -> f32;
+    fn dragged_rect(&self, from_group: Option<&str>, from_index: usize, item_id: &str) -> Option<[f32; 4]>;
+    fn resolve_target(
+        &self,
+        from_group: Option<&str>,
+        from_index: usize,
+        item_id: &str,
+        dragged_ids: &[String],
+        pointer_y: f32,
+        check_drop_onto: bool,
+    ) -> ResolvedDragTarget;
+}
+
+pub(crate) struct LayoutDragSource<'a> {
+    pub layout: &'a SortableLayout,
+    pub drop_onto_flags: &'a [Vec<bool>],
+}
+
+impl DragSource for LayoutDragSource<'_> {
+    fn viewport_rect(&self) -> Option<[f32; 4]> {
+        self.layout.viewport_rect
+    }
+
+    fn scroll_offset(&self) -> f32 {
+        self.layout.scroll_offset
+    }
+
+    fn max_scroll(&self) -> f32 {
+        self.layout.max_scroll
+    }
+
+    fn dragged_rect(&self, from_group: Option<&str>, from_index: usize, item_id: &str) -> Option<[f32; 4]> {
+        find_item_rect(self.layout, from_group, from_index, item_id)
+    }
+
+    fn resolve_target(
+        &self,
+        from_group: Option<&str>,
+        from_index: usize,
+        item_id: &str,
+        dragged_ids: &[String],
+        pointer_y: f32,
+        check_drop_onto: bool,
+    ) -> ResolvedDragTarget {
+        if check_drop_onto {
+            resolve_drag_target_with_drop_onto(
+                self.layout,
+                from_group,
+                from_index,
+                item_id,
+                dragged_ids,
+                self.drop_onto_flags,
+                pointer_y,
+            )
+        } else {
+            let (target, noop) = resolve_drag_target(self.layout, from_group, from_index, dragged_ids, pointer_y);
+            ResolvedDragTarget::Gap { target, noop }
+        }
+    }
+}

@@ -133,6 +133,7 @@ pub fn scrim_tx<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S, &mut 
 
 /// [`scrim_tx`] accepting a pre-erased [`TxHandler`].
 pub fn scrim_handler(key: impl Into<String>, close: TxHandler) -> El {
+    let key: String = key.into();
     let secondary = close.clone();
     el().key(key).role("none").absolute(0.0, 0.0).w_full().h_full()
         .on_press(close)
@@ -147,17 +148,17 @@ pub type Modal = Box<dyn FnOnce(El) -> El>;
 
 /// Standard overlay trigger sub-element key: `{key}-trigger`.
 pub fn trigger_key(key: &str) -> String {
-    format!("{key}-trigger")
+    [key, "-trigger"].concat()
 }
 
 /// Standard overlay scrim sub-element key: `{key}-scrim`.
 pub fn scrim_key(key: &str) -> String {
-    format!("{key}-scrim")
+    [key, "-scrim"].concat()
 }
 
 /// Standard overlay content sub-element key: `{key}-content`.
 pub fn content_key(key: &str) -> String {
-    format!("{key}-content")
+    [key, "-content"].concat()
 }
 
 /// Wraps an optional trigger element in its keyed anchor row (`{key}-trigger`).

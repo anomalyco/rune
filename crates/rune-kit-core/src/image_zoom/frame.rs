@@ -7,10 +7,18 @@ use std::rc::Rc;
 use rune::{Color, El, Icon, Key, KeyEvent, Tx, col, el};
 
 use super::controls::{ControlsBind, ControlsConfig, KEY, PAD, band};
-use crate::{Button, IconButton, Kit};
+use crate::{Button, IconButton, Kit, overlays::combobox::builder_setters};
 
 type OnAction<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 type OnKey<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
+
+/// Runs `f` when set, returning whether it ran.
+fn call<S>(f: &Option<OnAction<S>>, s: &mut S, tx: &mut Tx) -> bool {
+    if let Some(f) = f {
+        f(s, tx);
+    }
+    f.is_some()
+}
 
 trait FrameBind: ControlsBind {
     fn root(&self, e: El) -> El;
@@ -37,31 +45,22 @@ impl<S> Default for FrameHandlers<S> {
 
 impl<S: 'static> ControlsBind for FrameHandlers<S> {
     fn zoom_out(&self, b: IconButton) -> IconButton {
-        match &self.zoom {
-            Some(z) => {
-                let f = z.zoom_out.clone();
-                b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx))
-            }
+        match self.zoom.as_ref().map(|z| z.zoom_out.clone()) {
+            Some(f) => b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx)),
             None => b,
         }
     }
 
     fn zoom_in(&self, b: IconButton) -> IconButton {
-        match &self.zoom {
-            Some(z) => {
-                let f = z.zoom_in.clone();
-                b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx))
-            }
+        match self.zoom.as_ref().map(|z| z.zoom_in.clone()) {
+            Some(f) => b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx)),
             None => b,
         }
     }
 
     fn fit(&self, b: Button) -> Button {
-        match &self.zoom {
-            Some(z) => {
-                let f = z.fit.clone();
-                b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx))
-            }
+        match self.zoom.as_ref().map(|z| z.fit.clone()) {
+            Some(f) => b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx)),
             None => b,
         }
     }
@@ -69,9 +68,7 @@ impl<S: 'static> ControlsBind for FrameHandlers<S> {
     fn close(&self, b: IconButton) -> IconButton {
         let close = self.close.clone();
         b.on_press(move |s: &mut S, tx: &mut Tx| {
-            if let Some(c) = &close {
-                c(s, tx);
-            }
+            call(&close, s, tx);
         })
     }
 }
@@ -81,9 +78,7 @@ impl<S: 'static> FrameBind for FrameHandlers<S> {
         let backdrop_close = self.close.clone();
         e.on_background_press(move |s: &mut S, tx: &mut Tx| {
             tx.focus(KEY, false);
-            if let Some(c) = &backdrop_close {
-                c(s, tx);
-            }
+            call(&backdrop_close, s, tx);
         })
     }
 
@@ -95,9 +90,7 @@ impl<S: 'static> FrameBind for FrameHandlers<S> {
             None => (None, None, None),
         };
         e.modal_tx(false, move |s: &mut S, tx: &mut Tx| {
-            if let Some(c) = &dismiss {
-                c(s, tx);
-            }
+            call(&dismiss, s, tx);
         })
         .on_wheel(|_: &mut S, _, _: &mut Tx| true)
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
@@ -107,36 +100,13 @@ impl<S: 'static> FrameBind for FrameHandlers<S> {
             let m = ev.mods;
             match &ev.key {
                 Key::Escape => {
-                    if let Some(c) = &key_close {
-                        c(s, tx);
-                    }
+                    call(&key_close, s, tx);
                     true
                 }
                 Key::Command(c) if !m.alt => match c {
-                    '=' | '+' => {
-                        if let Some(f) = &key_in {
-                            f(s, tx);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    '-' | '_' => {
-                        if let Some(f) = &key_out {
-                            f(s, tx);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    '0' => {
-                        if let Some(f) = &key_fit {
-                            f(s, tx);
-                            true
-                        } else {
-                            false
-                        }
-                    }
+                    '=' | '+' => call(&key_in, s, tx),
+                    '-' | '_' => call(&key_out, s, tx),
+                    '0' => call(&key_fit, s, tx),
                     _ => false,
                 },
                 _ => false,
@@ -227,45 +197,24 @@ impl<S: 'static> PreviewFrame<S> {
         self
     }
 
-    /// How the bottom controls pill and any [`Self::leading`] / [`Self::trailing`] elements come
-    /// and go.
-    pub fn controls_transition(mut self, t: rune::Transition) -> Self {
-        self.core.controls.controls = Some(t);
-        self
-    }
-
-    /// An element flanking the controls pill on its leading side at an 8-point gap while the pill
-    /// stays centred in the window. Shares [`Self::controls_transition`].
-    pub fn leading(mut self, el: El) -> Self {
-        self.core.controls.leading = Some(el);
-        self
-    }
-
-    /// An element flanking the controls pill on its trailing side at an 8-point gap while the pill
-    /// stays centred in the window. Shares [`Self::controls_transition`].
-    pub fn trailing(mut self, el: El) -> Self {
-        self.core.controls.trailing = Some(el);
-        self
-    }
-
-    /// Overrides the controls pill's fill colour (`Kit.c.layer_01` by default).
-    pub fn bar_fill(mut self, color: Color) -> Self {
-        self.core.controls.bar_fill = Some(color);
-        self
-    }
-
-    /// Called when the close button is pressed, Escape is pressed (and not consumed by
-    /// [`Self::on_key`]), or the backdrop outside the content and controls is clicked.
-    pub fn on_close(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.close = Some(Rc::new(f));
-        self
-    }
-
-    /// Handle a key before the frame's own (Escape and, when [`Self::zoom`] is set, ⌘ +, ⌘ − and
-    /// ⌘ 0). Return true to consume it.
-    pub fn on_key(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.handlers.key = Some(Rc::new(f));
-        self
+    builder_setters! {
+        /// How the bottom controls pill and any [`Self::leading`] / [`Self::trailing`] elements come
+        /// and go.
+        [some] controls_transition(t: rune::Transition) => core.controls.controls;
+        /// An element flanking the controls pill on its leading side at an 8-point gap while the pill
+        /// stays centred in the window. Shares [`Self::controls_transition`].
+        [some] leading(el: El) => core.controls.leading;
+        /// An element flanking the controls pill on its trailing side at an 8-point gap while the pill
+        /// stays centred in the window. Shares [`Self::controls_transition`].
+        [some] trailing(el: El) => core.controls.trailing;
+        /// Overrides the controls pill's fill colour (`Kit.c.layer_01` by default).
+        [some] bar_fill(color: Color) => core.controls.bar_fill;
+        /// Called when the close button is pressed, Escape is pressed (and not consumed by
+        /// [`Self::on_key`]), or the backdrop outside the content and controls is clicked.
+        [rc] on_close(f: impl Fn(&mut S, &mut Tx) + 'static) => handlers.close;
+        /// Handle a key before the frame's own (Escape and, when [`Self::zoom`] is set, ⌘ +, ⌘ − and
+        /// ⌘ 0). Return true to consume it.
+        [rc] on_key(f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) => handlers.key;
     }
 
     /// The − and + glyphs when [`Self::zoom`] is set (the close button takes the kit's).

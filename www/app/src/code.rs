@@ -70,19 +70,20 @@ impl Snippet {
             }
             End::To(to) => (first..lines.len()).find(|&i| lines[i].starts_with(to))?,
             End::Brace => {
-                let close = format!("{}}}", &lines[first][..indent(lines[first])]);
-                (first + 1..lines.len()).find(|&i| lines[i].trim_end() == close)?
+                let lead = &lines[first][..indent(lines[first])];
+                (first + 1..lines.len()).find(|&i| lines[i].trim_end().strip_prefix(lead) == Some("}"))?
             }
         };
         let taken = &lines[start..=end];
         let pad = taken.iter().filter(|l| !l.trim().is_empty()).map(|l| indent(l)).min().unwrap_or(0);
-        let mut out: Vec<String> = taken.iter().map(|l| l.get(pad..).unwrap_or("").to_owned()).collect();
+        let mut out: Vec<String> = Vec::with_capacity(taken.len() + 2);
+        out.extend(taken.iter().map(|l| l.get(pad..).unwrap_or("").to_owned()));
         // A block cut short keeps its shape: an elision inside, then its closing brace.
-        let joined = out.join("\n");
-        if joined.matches('{').count() > joined.matches('}').count() {
+        let (open, close) = out.iter().fold((0, 0), |(o, c), l| (o + l.matches('{').count(), c + l.matches('}').count()));
+        if open > close {
             let lead = " ".repeat(indent(lines[first]).saturating_sub(pad));
-            out.push(format!("{lead}    // …"));
-            out.push(format!("{lead}}}"));
+            out.push([lead.as_str(), "    // …"].concat());
+            out.push([lead.as_str(), "}"].concat());
         }
         Some(Cut { code: out.join("\n"), start: start + 1, end: end + 1 })
     }
@@ -118,14 +119,15 @@ pub fn block(key: &str, s: &Snippet) -> El {
     let Some(cut) = s.cut() else { return col().key(key) };
     let href = format!("{REPO}/blob/dev/{}#L{}-L{}", s.file, cut.start, cut.end);
     let file = format!("{}:{}–{}", s.file, cut.start, cut.end);
-    let lines_from = s.file.len();
+    let (lines_from, file_len) = (s.file.len(), file.len());
     let head = row().key("head").w_full().justify_between().gap(16.0).px(16.0).py(8.0)
         .child(row().key("source").href(href).shrink().hover_group()
-            .child(rich(file.clone(), vec![Span::new(0, lines_from).color(fg2()), Span::new(lines_from, file.len()).color(fg3())])
+            .child(rich(file, vec![Span::new(0, lines_from).color(fg2()), Span::new(lines_from, file_len).color(fg3())])
                 .font(MONO_12).color(fg2()).wrap_anywhere().shrink().group_color(fg())))
         .child(text("Rust").font(MONO_12).color(fg3()));
+    let spans = colored(&cut.code);
     let body = col().key("scroll").w_full().scroll_x()
-        .child(rich(cut.code.clone(), colored(&cut.code)).key("code").font(CODE).color(fg()).selectable(true).padding(16.0));
+        .child(rich(cut.code, spans).key("code").font(CODE).color(fg()).selectable(true).padding(16.0));
     col().key(key).role("figure").w_full().min_w(0.0).radius(R2).fill(surface1()).border(1.0, line()).clip_rounded(R2)
         .child(head)
         .child(hairline("rule"))

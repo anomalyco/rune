@@ -13,11 +13,11 @@
 //! moves it one frame on rather than charging it the overrun ([`FrameClock::presented`]).
 
 use crate::machine::Effects;
-use crate::time::Instant;
-use rune_motion::TrackId;
 #[cfg(test)]
 use crate::runtime::Runtime;
 use crate::runtime::{AppDriver, RuntimeCore};
+use crate::time::Instant;
+use rune_motion::TrackId;
 
 /// The most a frame steps motion it starts. Its first frame shows one 120 Hz frame of movement,
 /// instead of repeating its start pose or jumping ahead by a late frame's gap or the time
@@ -48,12 +48,16 @@ impl Step {
 /// The step for a frame `gap` seconds after the last. `running`: motion was still running
 /// after the previous frame. Running motion gets the whole gap, at most [`MAX_GAP`]; what
 /// starts on the frame gets at most [`RESUME_STEP`] of it. With nothing running the frame
-/// steps [`RESUME_STEP`], so motion it starts moves one frame, however long the idle.
+/// steps `gap` clamped to `0.0..=RESUME_STEP`, so motion it starts never jumps over a long
+/// idle and high-rate (>120 Hz) rest frames never advance animation time faster than wall
+/// clock.
 pub(crate) fn split(gap: f64, running: bool) -> Step {
-    if !running { return Step { catch_up: 0.0, dt: RESUME_STEP }; }
     let total = gap.clamp(0.0, MAX_GAP);
     let dt = total.min(RESUME_STEP);
-    Step { catch_up: total - dt, dt }
+    Step {
+        catch_up: if running { total - dt } else { 0.0 },
+        dt,
+    }
 }
 
 /// Steps `rt` by a frame `gap` seconds after the last, for hosts without presentation times
@@ -100,7 +104,10 @@ enum Effect<'a> {
 
 impl FrameClock {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { phase: Phase::Idle { last: now }, spare: Vec::new() }
+        Self {
+            phase: Phase::Idle { last: now },
+            spare: Vec::new(),
+        }
     }
 
     /// The target time of the last frame the clock stepped to.
@@ -111,6 +118,7 @@ impl FrameClock {
     }
 
     #[inline]
+    #[track_caller]
     fn step(&mut self, event: Event) -> Effects<Effect<'_>> {
         let last = self.last();
         match event {
@@ -127,19 +135,35 @@ impl FrameClock {
                 if let Phase::Stepped { last: target, .. } = &mut self.phase {
                     *target = last;
                 } else {
-                    self.phase = Phase::Stepped { last, starts: std::mem::take(&mut self.spare) };
+                    self.phase = Phase::Stepped {
+                        last,
+                        starts: std::mem::take(&mut self.spare),
+                    };
                 }
-                let Phase::Stepped { starts, .. } = &mut self.phase else { unreachable!() };
+                let Phase::Stepped { starts, .. } = &mut self.phase else {
+                    unreachable!()
+                };
                 starts.clear();
                 Effects::one(Effect::Frame(split(gap, running), starts))
             }
             Event::Present(done) => {
-                let Phase::Stepped { starts, .. } = &mut self.phase else { return Effects::none() };
+                let Phase::Stepped { starts, .. } = &mut self.phase else {
+                    return Effects::none();
+                };
                 self.spare = std::mem::take(starts);
                 self.phase = Phase::Presented { last };
-                if self.spare.is_empty() { return Effects::none(); }
-                let late = done.saturating_duration_since(last).as_secs_f64().min(MAX_GAP);
-                if late > 0.0 { Effects::one(Effect::Delay(late, &mut self.spare)) } else { Effects::none() }
+                if self.spare.is_empty() {
+                    return Effects::none();
+                }
+                let late = done
+                    .saturating_duration_since(last)
+                    .as_secs_f64()
+                    .min(MAX_GAP);
+                if late > 0.0 {
+                    Effects::one(Effect::Delay(late, &mut self.spare))
+                } else {
+                    Effects::none()
+                }
             }
         }
     }
@@ -151,8 +175,12 @@ impl FrameClock {
     }
 
     /// The step for a frame presented at `at`. See [`split`].
+    #[track_caller]
     fn begin(&mut self, at: Instant, running: bool) -> (Step, &mut Vec<TrackId>) {
-        let Effects::One(Effect::Frame(step, starts)) = self.step(Event::Advance { at, running }) else { unreachable!() };
+        let Effects::One(Effect::Frame(step, starts)) = self.step(Event::Advance { at, running })
+        else {
+            unreachable!()
+        };
         (step, starts)
     }
 
@@ -166,12 +194,23 @@ impl FrameClock {
     /// anything still animates and the seconds stepped.
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn advance<S: 'static>(&mut self, rt: &mut Runtime<S>, at: Instant, compositing: bool) -> (bool, f64) {
+    pub(crate) fn advance<S: 'static>(
+        &mut self,
+        rt: &mut Runtime<S>,
+        at: Instant,
+        compositing: bool,
+    ) -> (bool, f64) {
         let (core, mut app) = rt.split_mut();
         self.advance_core(core, &mut app, at, compositing)
     }
 
-    pub(crate) fn advance_core(&mut self, rt: &mut RuntimeCore, app: &mut dyn AppDriver, at: Instant, compositing: bool) -> (bool, f64) {
+    pub(crate) fn advance_core(
+        &mut self,
+        rt: &mut RuntimeCore,
+        app: &mut dyn AppDriver,
+        at: Instant,
+        compositing: bool,
+    ) -> (bool, f64) {
         let (step, starts) = self.begin(at, rt.animating || compositing);
         rt.frame.set_frame_target(at);
         let animating = rt.frame_split(app, step.catch_up, step.dt);
@@ -190,7 +229,9 @@ impl FrameClock {
 
     pub(crate) fn presented_core(&mut self, rt: &mut RuntimeCore, done: Instant) {
         if let Effects::One(Effect::Delay(late, starts)) = self.step(Event::Present(done)) {
-            rt.scene.store_mut().delay(starts, late * f64::from(rt.time_scale));
+            rt.scene
+                .store_mut()
+                .delay(starts, late * f64::from(rt.time_scale));
         }
     }
 }

@@ -175,7 +175,7 @@ pub(super) fn run<S: 'static>(
                 prev.frame + 1
             } else {
                 apply_shot_host_state(&mut win, shot, size, base.time_scale)
-                    .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+                    .map_err(|e| shot_start_err(shot.index, &e))?;
                 0
             };
 
@@ -204,14 +204,14 @@ pub(super) fn run<S: 'static>(
                     let px = render_and_maybe_readback(
                         &mut win, &gpu, &mut renderer, surf, &mut in_flight, has_comp, step, update_ms, shot.scale, is_capture,
                     )
-                    .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+                    .map_err(|e| shot_start_err(shot.index, &e))?;
                     if is_capture {
                         final_px = px;
                     }
                 }
             }
 
-            let mut px = final_px.ok_or_else(|| StartError::Headless(format!("shot #{}: missing readback frame", shot.index)))?;
+            let mut px = final_px.ok_or_else(|| shot_start_err(shot.index, &"missing readback frame"))?;
             if args.chrome_overlay
                 && let Some(lights) = win.app.rt().headless_chrome_current().traffic_light_rects_in(size.0, crate::labels::rtl())
             {
@@ -222,11 +222,11 @@ pub(super) fn run<S: 'static>(
         }
 
         let Some(frame) = cached.as_ref() else {
-            return Err(StartError::Headless(format!("shot #{}: missing cached frame", shot.index)));
+            return Err(shot_start_err(shot.index, &"missing cached frame"));
         };
 
         let rect = resolve_crop_rect(win.app.rt(), shot, (frame.wp, frame.hp))
-            .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+            .map_err(|e| shot_start_err(shot.index, &e))?;
         let out_path = normalize_out_path(&shot.out);
         match rect {
             Some(r) => {
@@ -314,6 +314,13 @@ fn report_summary(
     let elapsed = wall.elapsed().as_secs_f64();
     let plural = if shot_count == 1 { "" } else { "s" };
     eprintln!("rune: wrote {shot_count} plan shot{plural} in {elapsed:.2} s wall");
+}
+
+/// `shot #{index}: {e}` as a headless start error, outlined so the per-shot loop stays small.
+#[cold]
+#[inline(never)]
+fn shot_start_err(index: usize, e: &dyn std::fmt::Display) -> StartError {
+    StartError::Headless(format!("shot #{index}: {e}"))
 }
 
 fn validate_stories(win: &mut HostedWindow, shots: &[ResolvedShot]) -> Result<(), String> {

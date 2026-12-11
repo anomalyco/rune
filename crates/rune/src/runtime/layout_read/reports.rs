@@ -31,11 +31,79 @@ struct DrawnGate {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct VisibleInput {
-    pub(in crate::runtime) drawn: Option<[u32; 4]>,
-    pub(in crate::runtime) clip: [u32; 4],
-    pub(in crate::runtime) opaque: bool,
-    pub(in crate::runtime) root_drawn: Option<[u32; 4]>,
-    pub(in crate::runtime) inter_clip: Option<[u32; 4]>,
+    drawn: [u32; 4],
+    clip: [u32; 4],
+    root_drawn: [u32; 4],
+    inter_clip: [u32; 4],
+    flags: u8,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VisibleInput>() <= 68);
+
+impl VisibleInput {
+    const FLAG_OPAQUE: u8 = 1 << 0;
+    const FLAG_HAS_DRAWN: u8 = 1 << 1;
+    const FLAG_HAS_ROOT_DRAWN: u8 = 1 << 2;
+    const FLAG_HAS_INTER_CLIP: u8 = 1 << 3;
+
+    #[inline]
+    pub(in crate::runtime) const fn new(
+        drawn: Option<[u32; 4]>,
+        clip: [u32; 4],
+        opaque: bool,
+        root_drawn: Option<[u32; 4]>,
+        inter_clip: Option<[u32; 4]>,
+    ) -> Self {
+        let mut flags = if opaque { Self::FLAG_OPAQUE } else { 0 };
+        let drawn = match drawn {
+            Some(v) => {
+                flags |= Self::FLAG_HAS_DRAWN;
+                v
+            }
+            None => [0; 4],
+        };
+        let root_drawn = match root_drawn {
+            Some(v) => {
+                flags |= Self::FLAG_HAS_ROOT_DRAWN;
+                v
+            }
+            None => [0; 4],
+        };
+        let inter_clip = match inter_clip {
+            Some(v) => {
+                flags |= Self::FLAG_HAS_INTER_CLIP;
+                v
+            }
+            None => [0; 4],
+        };
+        Self { drawn, clip, root_drawn, inter_clip, flags }
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn drawn(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_DRAWN != 0 { Some(self.drawn) } else { None }
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn clip(&self) -> [u32; 4] {
+        self.clip
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn opaque(&self) -> bool {
+        self.flags & Self::FLAG_OPAQUE != 0
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn root_drawn(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_ROOT_DRAWN != 0 { Some(self.root_drawn) } else { None }
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn inter_clip(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_INTER_CLIP != 0 { Some(self.inter_clip) } else { None }
+    }
 }
 
 #[derive(Default)]
@@ -274,7 +342,12 @@ impl RuntimeCore {
             let r = [x * k + ox, y * k + oy, w * k, h * k];
             let old = last.get(&id).copied();
             let scale_changed = !screen && old.is_some_and(|(_, s)| s != scale);
-            if !quiet && (moved(old.map(|(r, _)| r), Some(r)) || scale_changed) {
+            let rect_changed = if !screen && n.handlers.on_layout_exact {
+                old.is_none_or(|(prev, _)| prev.into_iter().zip(r).any(|(a, b)| (a - b).abs() > 0.0))
+            } else {
+                moved(old.map(|(r, _)| r), Some(r))
+            };
+            if !quiet && (rect_changed || scale_changed) {
                 let path = self.tree.nodes[i].path.clone();
                 queued = true;
                 if screen {

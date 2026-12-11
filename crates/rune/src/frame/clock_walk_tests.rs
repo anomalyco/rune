@@ -34,10 +34,11 @@ impl Reference {
             Input::Advance(at, running, started) => {
                 let gap = at.saturating_duration_since(self.last).as_secs_f64();
                 self.hold(at);
-                let step = if !running { Step { catch_up: 0.0, dt: 1.0 / 120.0 } } else {
-                    let total = gap.clamp(0.0, 0.25);
-                    let dt = total.min(1.0 / 120.0);
-                    Step { catch_up: total - dt, dt }
+                let total = gap.clamp(0.0, 0.25);
+                let dt = total.min(1.0 / 120.0);
+                let step = Step {
+                    catch_up: if running { total - dt } else { 0.0 },
+                    dt,
                 };
                 self.starts.clear();
                 self.starts.extend_from_slice(started);

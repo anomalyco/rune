@@ -100,19 +100,22 @@ fn list(s: &str) -> Vec<String> {
     if inner.trim().is_empty() {
         return Vec::new();
     }
-    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
-    for ch in inner.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                cur.push(ch);
+    // Each item is the slice between unquoted commas (quotes kept), so it is trimmed and owned
+    // once instead of copied char by char and then copied again. `"` and `,` are ASCII, so
+    // their byte offsets are char boundaries.
+    let (mut out, mut start, mut quoted) = (Vec::new(), 0, false);
+    for (i, b) in inner.bytes().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                out.push(inner[start..i].trim().to_owned());
+                start = i + 1;
             }
-            ',' if !quoted => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(ch),
+            _ => {}
         }
     }
-    out.push(cur);
-    out.into_iter().map(|s| s.trim().to_owned()).collect()
+    out.push(inner[start..].trim().to_owned());
+    out
 }
 
 /// A round step near `raw`: 1, 2 or 5 times a power of ten.
@@ -181,7 +184,7 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
     }
     let value_title = measure(&x.y_title, note);
     let band_title = measure(&x.x_title, note);
-    let values: Vec<(f32, Measured)> = ticks.iter().map(|&t| (t, measure(&number(f64::from(t)), note))).collect();
+    let mut values: Vec<(f32, Measured)> = ticks.into_iter().map(|t| (t, measure(&number(f64::from(t)), note))).collect();
     let v01 = |v: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
     let base = v01(0.0);
 
@@ -215,8 +218,10 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
 
     // The value axis: grid lines and tick labels.
     if x.horizontal {
-        let ticks: Vec<(f32, Measured)> = values.iter().map(|(t, m)| (point(0.0, v01(*t))[0], m.clone())).collect();
-        axis_x(&mut c, &ticks, [x0, x1], [y0, y1], note, paint);
+        for (t, _) in &mut values {
+            *t = point(0.0, v01(*t))[0];
+        }
+        axis_x(&mut c, &values, [x0, x1], [y0, y1], note, paint);
         if !value_title.text.is_empty() {
             let h = values.iter().map(|v| v.1.size[1]).fold(0.0, f32::max);
             c.label(&value_title, [(x0 + x1) / 2.0, y1 + h + 14.0 + value_title.size[1] / 2.0], note, paint.muted, Align::Center);
@@ -261,10 +266,11 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
     }
     for (i, s) in x.series.iter().enumerate().filter(|(_, s)| s.kind == Kind::Line) {
         let color = solid(paint, hue(i));
-        let pts: Vec<[f32; 2]> = s.values.iter().enumerate().map(|(b, &v)| point((b as f32 + 0.5) * band, v01(v))).collect();
-        c.stroke(pts.clone(), false, 2.0, color);
-        for p in pts {
-            c.shape(ellipse(p, 3.0, 3.0), color, paint.surface, 1.0);
+        let spot = |b: usize, v: f32| point((b as f32 + 0.5) * band, v01(v));
+        // The line takes its points by value; the dots recompute theirs instead of cloning it.
+        c.stroke(s.values.iter().enumerate().map(|(b, &v)| spot(b, v)).collect(), false, 2.0, color);
+        for (b, &v) in s.values.iter().enumerate() {
+            c.shape(ellipse(spot(b, v), 3.0, 3.0), color, paint.surface, 1.0);
         }
     }
     c.finish_fit(paint)

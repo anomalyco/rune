@@ -69,16 +69,36 @@ impl std::error::Error for ScrubError {}
 
 pub(crate) fn validate_pcm_format(sample_rate: u32, channels: u16) -> Result<(), ScrubError> {
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
-        return Err(ScrubError::InvalidFormat(format!(
-            "sample rate {sample_rate} Hz outside {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE}"
-        )));
+        return Err(sample_rate_err(sample_rate));
     }
     if !(MIN_CHANNELS..=MAX_CHANNELS).contains(&channels) {
-        return Err(ScrubError::InvalidFormat(format!(
-            "channel count {channels} outside {MIN_CHANNELS}..={MAX_CHANNELS}"
-        )));
+        return Err(channel_count_err(channels));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn sample_rate_err(sample_rate: u32) -> ScrubError {
+    ScrubError::InvalidFormat(format!(
+        "sample rate {sample_rate} Hz outside {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn channel_count_err(channels: u16) -> ScrubError {
+    ScrubError::InvalidFormat(format!(
+        "channel count {channels} outside {MIN_CHANNELS}..={MAX_CHANNELS}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn misaligned_dst_err(len: usize, channels: usize) -> ScrubError {
+    ScrubError::InvalidFormat(format!(
+        "destination length {len} is not a multiple of {channels} channels"
+    ))
 }
 
 #[inline]
@@ -124,10 +144,7 @@ impl PcmWindowSource for AudioClip {
     fn read_window(&self, start_frame: u64, dst: &mut [f32]) -> Result<usize, ScrubError> {
         let ch = usize::from(self.channels());
         if ch == 0 || !dst.len().is_multiple_of(ch) {
-            return Err(ScrubError::InvalidFormat(format!(
-                "destination length {} is not a multiple of {ch} channels",
-                dst.len()
-            )));
+            return Err(misaligned_dst_err(dst.len(), ch));
         }
         let total = self.total_frames();
         if dst.is_empty() || start_frame >= total {
@@ -227,10 +244,7 @@ impl PcmWindowSource for CallbackPcmSource {
     fn read_window(&self, start_frame: u64, dst: &mut [f32]) -> Result<usize, ScrubError> {
         let ch = usize::from(self.channels);
         if !dst.len().is_multiple_of(ch) {
-            return Err(ScrubError::InvalidFormat(format!(
-                "destination length {} is not a multiple of {ch} channels",
-                dst.len()
-            )));
+            return Err(misaligned_dst_err(dst.len(), ch));
         }
         if dst.is_empty() || start_frame >= self.total_frames {
             return Ok(0);

@@ -293,7 +293,7 @@ struct Stats {
 }
 
 fn summarize(mut values: Vec<f64>) -> Stats {
-    values.sort_by(f64::total_cmp);
+    values.sort_unstable_by(f64::total_cmp);
     let n = values.len();
     let median = if n % 2 == 1 {
         values[n / 2]

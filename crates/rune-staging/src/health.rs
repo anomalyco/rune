@@ -33,7 +33,7 @@ impl std::fmt::Display for PollFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PollFailed::Lost => f.write_str("the GPU device was lost"),
-            PollFailed::Wait(error) => write!(f, "{error}"),
+            PollFailed::Wait(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -52,12 +52,18 @@ pub fn poll(device: &wgpu::Device, kind: wgpu::PollType) -> Result<wgpu::PollSta
         Ok(Ok(status)) => Ok(status),
         Ok(Err(_)) if removed(device) => Err(PollFailed::Lost),
         Ok(Err(error)) => Err(PollFailed::Wait(error)),
-        Err(panic) => {
-            let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("");
-            if message.starts_with("Error in Device::poll") {
-                return Err(PollFailed::Lost);
-            }
-            std::panic::resume_unwind(panic)
-        }
+        Err(panic) => lost_or_resume(panic),
     }
+}
+
+/// A panic caught in `Device::poll`: wgpu's lost-device panic is [`PollFailed::Lost`], any other
+/// goes on unwinding. Out of line, as a healthy poll never panics.
+#[cold]
+#[inline(never)]
+fn lost_or_resume(panic: Box<dyn std::any::Any + Send>) -> Result<wgpu::PollStatus, PollFailed> {
+    let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("");
+    if message.starts_with("Error in Device::poll") {
+        return Err(PollFailed::Lost);
+    }
+    std::panic::resume_unwind(panic)
 }

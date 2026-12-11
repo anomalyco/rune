@@ -721,7 +721,7 @@ fn alt_activation_opt_out_modal_shield_and_platform_default() {
 
 #[test]
 fn popup_menu_fallback_forwards_item_and_submenu_access_keys_and_el_stays_192_bytes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<rune::Tx>() <= 400);
 
     #[derive(Default)]

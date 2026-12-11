@@ -322,7 +322,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn run_file_dialog(&mut self, app: &mut dyn AppDriver, id: u64, result: DialogOutcome, one: &mut Tx) -> bool {
         let Some(i) = self.host.file_dialog_answers.iter().position(|(dialog, _)| *dialog == id) else { return false };
-        let (_, f) = self.host.file_dialog_answers.remove(i);
+        let (_, f) = self.host.file_dialog_answers.swap_remove(i);
         let tag = match &result {
             Ok(DialogAnswer::Unsupported) => "unsupported",
             Ok(ans) if ans.is_some() => "path",

@@ -161,7 +161,7 @@ impl TextGeometryLine {
             .get(self.range.start..at.min(content.len()))?
             .chars()
             .count();
-        let x = *self.carets.get(k).or(self.carets.last())?;
+        let x = *self.carets.get(k).or_else(|| self.carets.last())?;
         Some([x, self.rect[1], self.rect[3]])
     }
 

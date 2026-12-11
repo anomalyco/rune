@@ -35,8 +35,20 @@ impl Fold {
             return Vec::new();
         }
         if text.is_ascii() && query.is_ascii() && !self.turkic {
-            let (hay, needle) = (text.to_ascii_lowercase(), query.to_ascii_lowercase());
-            return hay.match_indices(&needle).map(|(at, _)| at..at + needle.len()).collect();
+            let (hay, needle) = (text.as_bytes(), query.as_bytes());
+            let mut matches = Vec::new();
+            if let Some(end) = hay.len().checked_sub(needle.len()) {
+                let mut i = 0;
+                while i <= end {
+                    if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                        matches.push(i..i + needle.len());
+                        i += needle.len();
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            return matches;
         }
         let folder = Folder { turkic: self.turkic, nfd: DecomposingNormalizerBorrowed::new_nfd() };
         let strip = !folder.accented(query);
@@ -56,7 +68,14 @@ impl Fold {
     /// Whether `text` holds `query` (trimmed); an empty query matches everything.
     pub fn contains(self, text: &str, query: &str) -> bool {
         let query = query.trim();
-        query.is_empty() || !self.find(text, query).is_empty()
+        if query.is_empty() {
+            return true;
+        }
+        if text.is_ascii() && query.is_ascii() && !self.turkic {
+            let needle = query.as_bytes();
+            return text.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+        }
+        !self.find(text, query).is_empty()
     }
 }
 
@@ -101,7 +120,7 @@ impl Folder {
             0x3000 => ' ',
             // Half-width katakana, and their voiced marks joined to the kana before them.
             0xFF61..=0xFF9F => {
-                if let Some(voiced) = voice(out.chars().last(), c) {
+                if let Some(voiced) = voice(out.chars().next_back(), c) {
                     out.pop();
                     out.push(voiced);
                     return;
@@ -136,9 +155,19 @@ impl Folder {
             let mut buf = [0; 4];
             let decomposed = self.nfd.normalize(c.encode_utf8(&mut buf));
             let mut chars = decomposed.chars();
-            match chars.next() {
-                Some(base) if chars.clone().all(is_mark) && decomposed.chars().count() > 1 => out.push(base),
-                _ => out.push(c),
+            if let Some(base) = chars.next() {
+                let mut has_mark = false;
+                let mut all_marks = true;
+                for m in chars {
+                    if !is_mark(m) {
+                        all_marks = false;
+                        break;
+                    }
+                    has_mark = true;
+                }
+                out.push(if has_mark && all_marks { base } else { c });
+            } else {
+                out.push(c);
             }
         }
     }
@@ -166,8 +195,13 @@ fn plain_letter(c: char) -> Option<&'static str> {
 
 /// Half-width katakana U+FF61-FF9F as their full-width forms.
 fn halfwidth_kana(c: char) -> char {
-    const KANA: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
-    KANA.chars().nth(c as usize - 0xFF61).unwrap_or(c)
+    const KANA: [char; 63] = [
+        '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー', 'ア', 'イ',
+        'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ', 'チ', 'ツ', 'テ', 'ト',
+        'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ',
+        'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '゛', '゜',
+    ];
+    (c as usize).checked_sub(0xFF61).and_then(|i| KANA.get(i).copied()).unwrap_or(c)
 }
 
 /// The voiced form of full-width kana `before` with half-width mark `mark` (ﾞ U+FF9E, ﾟ U+FF9F).

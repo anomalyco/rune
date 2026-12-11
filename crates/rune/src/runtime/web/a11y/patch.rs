@@ -123,11 +123,11 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     if let Some([sx, sy]) = it.scroll {
         obj.insert("sc".into(), json!([clean_zero(sx), clean_zero(sy)]));
     }
-    if aria.multiselectable { obj.insert("ms".into(), json!(true)); }
-    if aria.required { obj.insert("rq".into(), json!(true)); }
-    if aria.multiline { obj.insert("ml".into(), json!(true)); }
-    if aria.read_only { obj.insert("ro".into(), json!(true)); }
-    if aria.invalid { obj.insert("inv".into(), json!(true)); }
+    if aria.multiselectable() { obj.insert("ms".into(), json!(true)); }
+    if aria.required() { obj.insert("rq".into(), json!(true)); }
+    if aria.multiline() { obj.insert("ml".into(), json!(true)); }
+    if aria.read_only() { obj.insert("ro".into(), json!(true)); }
+    if aria.invalid() { obj.insert("inv".into(), json!(true)); }
     if let Some(rd) = aria.role_description.as_deref() { obj.insert("rd".into(), json!(rd)); }
     if let Some(ph) = aria.placeholder.as_deref() { obj.insert("ph".into(), json!(ph)); }
     if let Some(hp) = aria.has_popup { obj.insert("hp".into(), json!(hp)); }
@@ -208,23 +208,29 @@ impl PatchState {
         let mut new_sent: HashMap<String, SentItem> = HashMap::default();
         new_sent.reserve(items.len());
         let mut new_orders: HashMap<String, Vec<String>> = HashMap::default();
-        let mut key_parent: HashMap<String, String> = HashMap::default();
-        let mut upsert_order: Vec<String> = Vec::with_capacity(items.len());
+        // Borrowed from `keys`, which outlives both: no per-item key or parent copies.
+        let mut key_parent: HashMap<&str, &str> = HashMap::default();
+        let mut upsert_order: Vec<&str> = Vec::with_capacity(items.len());
 
         for (idx, item) in items.iter().enumerate() {
             let key = &keys[idx];
             let parent_key = item.parent.map_or("", |p| keys[p].as_str());
             let parent_origin = item.parent.map_or([0.0, 0.0], |p| [items[p].rect[0], items[p].rect[1]]);
             let sent_item = SentItem::from_item(item, parent_origin);
-            if let Some(old_parent) = key_parent.insert(key.clone(), parent_key.to_owned()) {
-                if let Some(siblings) = new_orders.get_mut(&old_parent) {
+            if let Some(old_parent) = key_parent.insert(key.as_str(), parent_key) {
+                if let Some(siblings) = new_orders.get_mut(old_parent) {
                     siblings.retain(|k| k != key);
                 }
             } else {
-                upsert_order.push(key.clone());
+                upsert_order.push(key.as_str());
             }
             new_sent.insert(key.clone(), sent_item);
-            new_orders.entry(parent_key.to_owned()).or_default().push(key.clone());
+            // Look the parent up by `&str`; only its first child copies the key into the map.
+            if let Some(siblings) = new_orders.get_mut(parent_key) {
+                siblings.push(key.clone());
+            } else {
+                new_orders.insert(parent_key.to_owned(), vec![key.clone()]);
+            }
         }
 
         let mut removed: Vec<String> = self.sent.keys()
@@ -234,7 +240,7 @@ impl PatchState {
         removed.sort_unstable();
 
         let mut upserts: Vec<Value> = Vec::new();
-        for key in &upsert_order {
+        for &key in &upsert_order {
             let next = &new_sent[key];
             if self.sent.get(key) != Some(next) {
                 upserts.push(next.to_patch_json());

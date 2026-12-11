@@ -16,7 +16,7 @@ const ERASE_BLEND: wgpu::BlendState = wgpu::BlendState {
 };
 
 /// Adds premultiplied `col * cov` onto a destination already scaled by `1 - cov`.
-const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
+pub(super) const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::One,
@@ -205,9 +205,10 @@ impl WarmedBackdropBlur {
         precompiled_flag: bool,
     ) {
         if self.composite.is_some() { return; }
-        let cached_base = device_cache.and_then(|c| c.get_backdrop_composite_base(self.uber_key, precompiled_flag));
-        if let Some(base) = &cached_base
-            && let Some(shaders) = base.composite.clone()
+        let mut cached_base = device_cache.and_then(|c| c.get_backdrop_composite_base(self.uber_key, precompiled_flag));
+        // `cached_base` is an owned copy: move its shaders out instead of cloning both modules.
+        if let Some(base) = &mut cached_base
+            && let Some(shaders) = base.composite.take()
         {
             self.composite = Some(shaders);
             #[cfg(target_os = "windows")]

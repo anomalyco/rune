@@ -48,6 +48,52 @@ const _: () = {
 impl RuntimeCore {
     pub(crate) fn pointer_move(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.move_pointer(app, x, y, true, true); }
 
+    /// Queues `Action::PointerMove` for every allowed ancestor of `top` (including `top`) whose
+    /// hit rect contains `(x, y)` and carries `El::on_pointer_move`, in ascending paint order.
+    pub(in crate::runtime) fn queue_pointer_move_hits(&mut self, x: f32, y: f32, top: usize) {
+        if self.tree.fresh_input_indices().is_some_and(|idx| !idx.has_pointer_move) {
+            return;
+        }
+        let mut single: Option<usize> = None;
+        let mut count = 0usize;
+        for i in focus::ancestor_indices(&self.tree.nodes, Some(top)) {
+            if self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_pointer_move.is_some())
+                && self.allowed(i)
+            {
+                single = Some(i);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        // When `top` is the sole eligible ancestor and has no per-link multi-hit rects, `top_hit`
+        // already confirmed its single hit entry contains `(x, y)`.
+        if count == 1
+            && single == Some(top)
+            && self.tree.nodes[top].text().is_none_or(|t| t.cold.links.is_empty())
+        {
+            let point = self.pointer_event(top, x, y);
+            self.frame.queue.push(Action::PointerMove(self.tree.nodes[top].path.to_string(), point));
+            return;
+        }
+        let mut matched = Vec::with_capacity(count);
+        self.for_each_hit_at(x, y, |id, rect| {
+            if self.hit_contains(id, rect, x, y)
+                && let Some(&i) = self.tree.node_index.get(&id)
+                && self.allowed(i)
+                && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_pointer_move.is_some())
+                && self.node_holds(i, top)
+            {
+                matched.push(i);
+            }
+        });
+        for i in matched {
+            let point = self.pointer_event(i, x, y);
+            self.frame.queue.push(Action::PointerMove(self.tree.nodes[i].path.to_string(), point));
+        }
+    }
+
     /// `drag_move` false keeps a held drag from getting a `Phase::Move`: a release at the
     /// point the drag last saw has nothing new to report, and its instant transaction would
     /// cut short whatever the press started (a tapped slider's knob mid-spring). `emit_move`
@@ -66,10 +112,16 @@ impl RuntimeCore {
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.autoscroll_moved(x, y);
         if self.in_viewport(x, y) { self.pointer.set_left(false); }
-        if emit_move && let Some(top) = self.top_hit(x, y) {
-            self.queue_pointer_move_hits(x, y, top);
-        }
-        self.refresh_hover(x, y);
+        let known_top = if emit_move {
+            let top = self.top_hit(x, y);
+            if let Some(t) = top {
+                self.queue_pointer_move_hits(x, y, t);
+            }
+            Some(top)
+        } else {
+            None
+        };
+        self.refresh_hover_with_top(x, y, known_top);
         if drag_move && !self.pointer.is_touch_input() && self.pointer.gesture_arena.has_mouse_contact() {
             let now = self.input_clock();
             if self.arena_pointer_move(
@@ -267,6 +319,13 @@ impl RuntimeCore {
             || self.pointer.app_drag.has_hover()
             || crate::app_drag::is_globally_active()
             || self.scroll.drag_edge.running()
+    }
+
+    /// Whether any mouse button is currently held down anywhere in this window.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn any_button_down(&self) -> bool {
+        self.pointer.any_button_down()
     }
 
     /// Whether any pointer hover, capture, drag-out, autoscroll, touch-hold or file drag is active.
@@ -562,7 +621,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        Some(if n.flow == crate::el::Flow::Rtl && n.vis.mirror_rtl {
+        Some(if n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl {
             match c {
                 crate::el::Cursor::ResizeNwse => crate::el::Cursor::ResizeNesw,
                 crate::el::Cursor::ResizeNesw => crate::el::Cursor::ResizeNwse,

@@ -36,8 +36,8 @@ static DISC_ICON: Icon = Icon {
 fn circle_pts(cx: f32, cy: f32, r: f32) -> Vec<[f32; 2]> {
     (0..64)
         .map(|k| {
-            let a = std::f32::consts::TAU * k as f32 / 64.0;
-            [cx + r * a.cos(), cy + r * a.sin()]
+            let (sin, cos) = (std::f32::consts::TAU * k as f32 / 64.0).sin_cos();
+            [cx + r * cos, cy + r * sin]
         })
         .collect()
 }
@@ -101,11 +101,10 @@ fn channel_moments(rgba: &[u8], dw: u32, dh: u32, ch: usize) -> ([f32; 2], f32) 
     ([(sx / sum) as f32, (sy / sum) as f32], sum as f32)
 }
 
-fn percentile(mut xs: Vec<f32>, p: f32) -> f32 {
+fn percentile_sorted(xs: &[f32], p: f32) -> f32 {
     if xs.is_empty() {
         return 0.0;
     }
-    xs.sort_by(f32::total_cmp);
     let idx = ((xs.len() - 1) as f32 * p).round() as usize;
     xs[idx]
 }
@@ -275,8 +274,8 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let Some(mut bench160) = Bench::new(160, 160, 2.0) else { return };
-    let mut still_scaled_errs = Vec::new();
-    let mut still_anchored_errs = Vec::new();
+    let mut still_scaled_errs = Vec::with_capacity(25);
+    let mut still_anchored_errs = Vec::with_capacity(25);
     let mut disc_icon_area = 0.0f32;
     let mut disc_shape_area = 0.0f32;
 
@@ -295,7 +294,8 @@ fn main() {
                 let rgba = bench160.draw(&mut rt, [0.0; 4]);
                 let (ci, _) = channel_moments(&rgba, bench160.dw, bench160.dh, 0);
                 let (cs, s_area) = channel_moments(&rgba, bench160.dw, bench160.dh, 1);
-                let dist = ((ci[0] - cs[0]).powi(2) + (ci[1] - cs[1]).powi(2)).sqrt();
+                let (dx, dy) = (ci[0] - cs[0], ci[1] - cs[1]);
+                let dist = (dx * dx + dy * dy).sqrt();
                 if anchored {
                     still_anchored_errs.push(dist);
                 } else {
@@ -319,7 +319,7 @@ fn main() {
     }
 
     let Some(mut bench120) = Bench::new(120, 120, 2.0) else { return };
-    let mut moving_errs = Vec::new();
+    let mut moving_errs = Vec::with_capacity(90);
     let mut rt_move = Runtime::new(
         MovingCase { at: [0.0, 0.0], zoom: 1.6 },
         moving_view,
@@ -334,7 +334,8 @@ fn main() {
         let rgba = bench120.draw(&mut rt_move, [0.0; 4]);
         let (ci, _) = channel_moments(&rgba, bench120.dw, bench120.dh, 0);
         let (cs, _) = channel_moments(&rgba, bench120.dw, bench120.dh, 1);
-        moving_errs.push(((ci[0] - cs[0]).powi(2) + (ci[1] - cs[1]).powi(2)).sqrt());
+        let (dx, dy) = (ci[0] - cs[0], ci[1] - cs[1]);
+        moving_errs.push((dx * dx + dy * dy).sqrt());
     }
 
     let mut rt_swap = Runtime::new(
@@ -344,11 +345,12 @@ fn main() {
         Env::new(true, 2.0),
     );
     rt_swap.frame(0.0);
-    let mut swap_centres = Vec::new();
-    let mut swap_areas = Vec::new();
+    let mut swap_centres = Vec::with_capacity(60);
+    let mut swap_areas = Vec::with_capacity(60);
     for f in 0..60 {
         let u = (f as f32 / 30.0).clamp(0.0, 1.0);
-        let r = 2.8 + (4.0 - 2.8) * (1.0 - (1.0 - u).powi(3));
+        let inv = 1.0 - u;
+        let r = 2.8 + (4.0 - 2.8) * (1.0 - inv * inv * inv);
         let swapped = f >= 36;
         rt_swap.update(|s, _| {
             s.disc_r = r;
@@ -360,9 +362,12 @@ fn main() {
         swap_centres.push(c);
         swap_areas.push(a);
     }
-    let swap_step_errs: Vec<f32> = swap_centres
+    let mut swap_step_errs: Vec<f32> = swap_centres
         .windows(2)
-        .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
+        .map(|w| {
+            let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+            (dx * dx + dy * dy).sqrt()
+        })
         .collect();
     let swap_jump = swap_step_errs[35];
 
@@ -382,7 +387,8 @@ fn main() {
         rt_clip.update(|s, _| {
             s.zoom = if f >= 4 { 1.6 } else { 1.0 };
             let u = ((f as f32 - 4.0) / 56.0).clamp(0.0, 1.0);
-            s.disc_r = 2.6 + (4.0 - 2.6) * (1.0 - (1.0 - u).powi(3));
+            let inv = 1.0 - u;
+            s.disc_r = 2.6 + (4.0 - 2.6) * (1.0 - inv * inv * inv);
             s.swapped = (100..150).contains(&f) || f >= 185;
             if f == 130 {
                 s.at = [7.35, 6.65];
@@ -393,32 +399,39 @@ fn main() {
         write_png(&dir.join(format!("frame_{f:03}.png")), bench_clip.dw, bench_clip.dh, &rgba).unwrap();
     }
 
+    still_scaled_errs.sort_unstable_by(f32::total_cmp);
+    still_anchored_errs.sort_unstable_by(f32::total_cmp);
+    moving_errs.sort_unstable_by(f32::total_cmp);
+    swap_step_errs.sort_unstable_by(f32::total_cmp);
     let report = serde_json::json!({
         "still_scaled": {
-            "max_px": percentile(still_scaled_errs.clone(), 1.0),
-            "p95_px": percentile(still_scaled_errs.clone(), 0.95),
-            "median_px": percentile(still_scaled_errs, 0.50),
+            "max_px": percentile_sorted(&still_scaled_errs, 1.0),
+            "p95_px": percentile_sorted(&still_scaled_errs, 0.95),
+            "median_px": percentile_sorted(&still_scaled_errs, 0.50),
         },
         "still_anchored": {
-            "max_px": percentile(still_anchored_errs.clone(), 1.0),
-            "p95_px": percentile(still_anchored_errs.clone(), 0.95),
-            "median_px": percentile(still_anchored_errs, 0.50),
+            "max_px": percentile_sorted(&still_anchored_errs, 1.0),
+            "p95_px": percentile_sorted(&still_anchored_errs, 0.95),
+            "median_px": percentile_sorted(&still_anchored_errs, 0.50),
         },
         "moving": {
-            "max_px": percentile(moving_errs.clone(), 1.0),
-            "p95_px": percentile(moving_errs.clone(), 0.95),
-            "median_px": percentile(moving_errs, 0.50),
+            "max_px": percentile_sorted(&moving_errs, 1.0),
+            "p95_px": percentile_sorted(&moving_errs, 0.95),
+            "median_px": percentile_sorted(&moving_errs, 0.50),
         },
         "swap": {
             "boundary_jump_px": swap_jump,
-            "max_step_px": percentile(swap_step_errs.clone(), 1.0),
-            "p95_step_px": percentile(swap_step_errs, 0.95),
+            "max_step_px": percentile_sorted(&swap_step_errs, 1.0),
+            "p95_step_px": percentile_sorted(&swap_step_errs, 0.95),
             "shape_area_px": swap_areas[35],
             "icon_area_px": swap_areas[36],
             "disc_shape_area_px": disc_shape_area,
             "disc_icon_area_px": disc_icon_area,
         }
     });
-    std::fs::write(dir.join("metrics.json"), serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    let file = std::fs::File::create(dir.join("metrics.json")).unwrap();
+    let mut w = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut w, &report).unwrap();
+    std::io::Write::flush(&mut w).unwrap();
     println!("one_snap_proof: 210 frames and metrics.json in {}", dir.display());
 }

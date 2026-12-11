@@ -16,6 +16,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustc_hash::FxHashMap;
+
 #[cfg(any(test, all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell")))]
 mod hunspell;
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
@@ -56,7 +58,7 @@ const MAX_SUGGESTIONS: usize = 5;
 
 /// A text's misspelled words, as byte ranges.
 #[doc(hidden)]
-pub type Ranges = Rc<Vec<(usize, usize)>>;
+pub type Ranges = Rc<[(usize, usize)]>;
 
 /// The dictionaries [`set_languages`] chose; empty follows the system languages.
 static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -64,8 +66,9 @@ static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// Each checked text's misspelled words, by the text's hash, for one generation.
-    static CHECKED: RefCell<(u64, HashMap<u64, Ranges>)> = RefCell::new((0, HashMap::new()));
+    /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
+    /// already `FxHasher` digests, so re-hashing them with SipHash buys nothing.
+    static CHECKED: RefCell<(u64, FxHashMap<u64, Ranges>)> = RefCell::new((0, FxHashMap::default()));
     /// Each checked word's misspelled parts, for one generation (`Words`): a key typed into a
     /// long draft checks the one word it changed, not the draft.
     static WORDS: RefCell<Words> = RefCell::new(Words::default());
@@ -217,7 +220,7 @@ fn resolve_languages(available: &[String], chosen: &[String], preferred: &[Strin
 /// Filters loaded dictionaries to only those in `active`, so deselected web dictionaries stop
 /// being consulted without needing to unload them.
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))), allow(dead_code))]
-pub(crate) fn active_dicts<'a, T>(loaded: &'a [(String, T)], active: &[String]) -> Vec<&'a T> {
+pub(crate) fn active_dicts<'a, T>(loaded: &'a [(Box<str>, T)], active: &[String]) -> Vec<&'a T> {
     loaded
         .iter()
         .filter(|(tag, _)| active.iter().any(|wanted| tags_match(tag, wanted)))
@@ -270,7 +273,7 @@ pub(crate) fn has_checkable_word(text: &str) -> bool {
 #[doc(hidden)]
 pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> Ranges {
     if !has_checkable_word(text) {
-        return Rc::default();
+        return Rc::from([]);
     }
     let key = {
         use std::hash::{Hash, Hasher};
@@ -283,12 +286,18 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
             *generation = self::generation();
             checked.clear();
         }
+        #[cfg(target_os = "macos")]
+        platform::drain_async(*generation, checked);
         if let Some(found) = checked.get(&key) {
             return found.clone();
         }
         // Typing checks a new text per key: keep the cache to the latest few hundred.
         if checked.len() > 256 {
             checked.clear();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(wake) = wake {
+            return platform::request_misspelled(key, *generation, text, wake);
         }
         // macOS finds each text's language from the text, so it checks the whole of it.
         // A page fetches its dictionaries the first time it checks: until they're in, nothing is
@@ -306,7 +315,7 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
             (platform::misspelled(text), true)
         };
         let whole = whole && ready;
-        let found = Rc::new(found);
+        let found: Ranges = Rc::from(found);
         // A text with words still on the checker thread is put together again when they're back.
         if whole {
             checked.insert(key, found.clone());
@@ -356,10 +365,19 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
             }
         }
         let mut whole = true;
+        // One `known` probe per word: gather its parts while checking every word has an answer.
+        let mut parts: Vec<(u32, u32)> = Vec::new();
         for &(_, line, k) in &open {
-            if words(line).all(|(_, s)| w.known.contains_key(s)) {
-                let parts: Box<[(u32, u32)]> = words(line).flat_map(|(o, s)| w.known.get(s).into_iter().flatten().map(move |&(a, b)| (o as u32 + a, o as u32 + b))).collect();
-                w.lines.insert(k, parts);
+            parts.clear();
+            let complete = words(line).all(|(o, s)| match w.known.get(s) {
+                Some(found) => {
+                    parts.extend(found.iter().map(|&(a, b)| (o as u32 + a, o as u32 + b)));
+                    true
+                }
+                None => false,
+            });
+            if complete {
+                w.lines.insert(k, Box::from(parts.as_slice()));
             } else {
                 whole = false;
             }
@@ -389,7 +407,14 @@ type Parts = Box<[(u32, u32)]>;
 /// `words`' misspelled parts, as byte ranges in each word, from one call to the checker: each
 /// call costs about the same whatever it's given.
 fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Parts)> {
-    let batch = words.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("\n");
+    // One exact-size batch, words joined by `\n`: no intermediate `Vec<&str>`, no regrowth.
+    let mut batch = String::with_capacity(words.iter().map(|w| w.as_ref().len() + 1).sum::<usize>().saturating_sub(1));
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            batch.push('\n');
+        }
+        batch.push_str(word.as_ref());
+    }
     let found = platform::misspelled(&batch);
     let mut start = 0;
     words.iter().map(|word| {
@@ -405,10 +430,12 @@ fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Parts)> {
 #[derive(Default)]
 struct Words {
     generation: u64,
-    /// Each checked word's misspelled parts, as byte ranges in the word.
+    /// Each checked word's misspelled parts, as byte ranges in the word. Keyed by text a user
+    /// typed or pasted, so it keeps SipHash.
     known: HashMap<Box<str>, Parts>,
-    /// Each line's misspelled words once all its words are checked, by the line's hash.
-    lines: HashMap<u64, Parts>,
+    /// Each line's misspelled words once all its words are checked, by the line's `FxHasher`
+    /// digest (bounded by `MAX_WORDS`).
+    lines: FxHashMap<u64, Parts>,
     /// Words on the checker thread.
     asked: std::collections::HashSet<Box<str>>,
 }
@@ -426,8 +453,13 @@ impl Words {
     }
 }
 
-/// How many times the checker thread has brought words back, for a window to draw them.
+/// How many times the checker thread (or native async spell checker) has brought results back.
 pub(crate) fn arrivals() -> u64 { worker::ARRIVED.load(Ordering::Acquire) }
+
+#[cfg(target_os = "macos")]
+pub(crate) fn note_async_arrival() {
+    worker::ARRIVED.fetch_add(1, Ordering::AcqRel);
+}
 
 /// The checker thread, where the platform's checker is slow to call.
 mod worker {

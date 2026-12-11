@@ -185,18 +185,28 @@ static RTL: AtomicBool = AtomicBool::new(false);
 
 /// Names Rune's own labels with `names`, for every window. `None` keeps a label's English.
 pub fn set_labels(names: impl Fn(Label<'_>) -> Option<String> + Send + Sync + 'static) {
-    if let Ok(mut namer) = NAMER.write() {
-        *namer = Some(Arc::new(names));
-    }
+    let next: Namer = Arc::new(names);
+    let old = {
+        let Ok(mut namer) = NAMER.write() else {
+            return;
+        };
+        namer.replace(next)
+    };
+    drop(old);
 }
 
 /// The language the app's labels are in, as a BCP 47 tag (`de`, `zh-Hant`). Rune names the
 /// spellcheck dictionaries in it when the app doesn't (`Label::Language`), as a browser's
 /// `Intl.DisplayNames(locale)` would, and sorts them as it sorts text (`localeCompare`).
 pub fn set_locale(tag: &str) {
-    if let Ok(mut locale) = LOCALE.write() {
-        *locale = Some(tag.to_owned());
-    }
+    let next = tag.to_owned();
+    let old = {
+        let Ok(mut locale) = LOCALE.write() else {
+            return;
+        };
+        locale.replace(next)
+    };
+    drop(old);
 }
 
 /// The way the app's language reads, which Rune's native menus take, as a browser's menus take
@@ -252,12 +262,12 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::BringAllToFront => "Bring All to Front".into(),
         Label::StartDictation => "Start Dictation…".into(),
         Label::EmojiAndSymbols => "Emoji & Symbols".into(),
-        Label::About(app) => format!("About {app}"),
+        Label::About(app) => ["About ", app].concat(),
         Label::Services => "Services".into(),
-        Label::Hide(app) => format!("Hide {app}"),
+        Label::Hide(app) => ["Hide ", app].concat(),
         Label::HideOthers => "Hide Others".into(),
         Label::ShowAll => "Show All".into(),
-        Label::Quit(app) => format!("Quit {app}"),
+        Label::Quit(app) => ["Quit ", app].concat(),
         Label::MoreNestedLines(1) => "1 more nested line".into(),
         Label::MoreNestedLines(n) => format!("{n} more nested lines"),
         Label::OpenLink => "Open Link".into(),
@@ -273,7 +283,7 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::Unread => "Unread".into(),
         Label::Failed => "Failed".into(),
         Label::Loading => "Loading".into(),
-        Label::Search(Some(name)) if !name.is_empty() => format!("Search {name}"),
+        Label::Search(Some(name)) if !name.is_empty() => ["Search ", name].concat(),
         Label::Search(_) => "Search".into(),
         Label::ZoomIn => "Zoom in".into(),
         Label::ZoomOut => "Zoom out".into(),
@@ -297,9 +307,14 @@ pub(crate) struct LabelsGuard {
 #[cfg(test)]
 impl Drop for LabelsGuard {
     fn drop(&mut self) {
-        if let Ok(mut namer) = NAMER.write() {
-            *namer = self.prev.take();
-        }
+        let prev = self.prev.take();
+        let old = {
+            let Ok(mut namer) = NAMER.write() else {
+                return;
+            };
+            std::mem::replace(&mut *namer, prev)
+        };
+        drop(old);
     }
 }
 

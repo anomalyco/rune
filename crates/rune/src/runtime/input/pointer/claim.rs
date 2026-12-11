@@ -282,6 +282,7 @@ impl RuntimeCore {
         held.claim = DragClaim::Settled;
         self.pointer.hover_dirty = true;
         self.pointer.end_press_repeat();
+        self.begin_pressing_observer();
         self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), activation);
         true
     }

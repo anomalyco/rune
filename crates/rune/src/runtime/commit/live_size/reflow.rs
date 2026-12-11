@@ -276,16 +276,22 @@ pub(super) fn mark_dirty_up_to(
 
 /// Updates `local`, `target`, and `inset` for descendants of a fixed-size `start` subroot when
 /// no anchored overlays or `span_y_of` nodes reside in or target `start..end`.
-pub(super) fn place_subtree(taffy: &LayoutEngine, nodes: &mut [Node], start: usize, end: usize) {
+pub(super) fn place_subtree(
+    taffy: &LayoutEngine,
+    nodes: &mut [Node],
+    tables: &mut types::NodeTables,
+    start: usize,
+    end: usize,
+) {
     for i in (start + 1)..end {
         let mut l = taffy.box_layout(nodes[i].taffy);
         if let Some(p) = nodes[i]
             .parent()
-            .filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
+            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
         {
             l.x = nodes[p].local.w - l.x - l.w;
         }
-        if nodes[i].flow == Flow::Rtl {
+        if nodes[i].flow() == Flow::Rtl {
             l.inset.swap(0, 2);
         }
         nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
@@ -295,7 +301,7 @@ pub(super) fn place_subtree(taffy: &LayoutEngine, nodes: &mut [Node], start: usi
         let x = px + l.x;
         let y = py + l.y;
         nodes[i].target = [x, y, x + l.w, y + l.h];
-        nodes[i].inset = l.inset;
+        tables.set_node_inset(&mut nodes[i], l.inset);
     }
 }
 
@@ -303,6 +309,7 @@ pub(super) fn place_subtree(taffy: &LayoutEngine, nodes: &mut [Node], start: usi
 /// matching `apply.rs`'s commit-time rules.
 pub(super) fn reflow_frame_anim(
     nodes: &[Node],
+    tables: &types::NodeTables,
     i: usize,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     scene: &Scene,
@@ -337,7 +344,7 @@ pub(super) fn reflow_frame_anim(
                 .get(n.path.as_str())
                 .is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows))
         || n.in_row() == RowLayout::Horizontal;
-    let anim_l: rune_motion::Anim = n.motion.into();
+    let anim_l: rune_motion::Anim = tables.node_motion(n).into();
     let frame_motion = n.frame_motion.as_deref().copied();
     if stack_row {
         if let Some(anim) = frame_motion {
@@ -418,6 +425,7 @@ pub(super) fn relayout_text_node(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
+    tables: &mut types::NodeTables,
     i: usize,
     old_local: MRect,
     old_inset: [f32; 4],
@@ -426,8 +434,9 @@ pub(super) fn relayout_text_node(
     scale: f32,
 ) -> bool {
     let Some(spec) = nodes[i].text_spec() else { return false };
+    let new_inset = tables.node_inset(&nodes[i]);
     let old_w = (old_local.w - old_inset[0] - old_inset[2]).max(0.0);
-    let new_w = (nodes[i].local.w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
+    let new_w = (nodes[i].local.w - new_inset[0] - new_inset[2]).max(0.0);
     let prev_text_epoch = nodes[i].text_epoch();
     let epoch_stale = prev_text_epoch != cur_epoch;
     let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
@@ -437,16 +446,16 @@ pub(super) fn relayout_text_node(
         && spec.cold.text_columns.is_active()
         && spec.cold.text_columns.column_policy() == crate::text::ColumnPolicy::Sequential
         && (old_local.h - old_inset[1] - old_inset[3]).max(0.0)
-            != (nodes[i].local.h - nodes[i].inset[1] - nodes[i].inset[3]).max(0.0);
+            != (nodes[i].local.h - new_inset[1] - new_inset[3]).max(0.0);
     let needs_inline = !spec.cold.inline_boxes.is_empty()
         || spec.cold.trailing_last_line.is_some()
         || !spec.cold.line_widgets.is_empty();
     let released_prior = released_text.as_deref_mut().and_then(|m| m.remove(&i));
-    let place_inline = |taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], released: Option<&mut text_layout::ReleasedTextMap>| {
+    let place_inline = |taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], tables: &mut types::NodeTables, released: Option<&mut text_layout::ReleasedTextMap>| {
         if let Some(released) = released {
-            inline::place_inline_children_recording(taffy, text, nodes, i, scale, released);
+            inline::place_inline_children_recording(taffy, text, nodes, tables, i, scale, released);
         } else {
-            inline::place_inline_children(taffy, text, nodes, i, scale);
+            inline::place_inline_children(taffy, text, nodes, tables, i, scale);
         }
     };
     if nodes[i].text_layout().is_some()
@@ -457,19 +466,19 @@ pub(super) fn relayout_text_node(
         // Inline children are detached from Taffy so `place()` resets them to `(0, 0)`:
         // always re-place them, even when the enclosing paragraph's size stayed fixed.
         if needs_inline {
-            place_inline(taffy, text, nodes, released_text);
+            place_inline(taffy, text, nodes, tables, released_text);
         }
         return true;
     }
     if spec.cold.live.is_some() {
         if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
-            relayout::lay_out_live_text_in_place(text, &mut nodes[i], scale);
+            relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, scale);
         } else {
-            relayout::lay_out_text(text, &mut nodes[i], new_w, scale);
+            relayout::lay_out_text(text, &mut nodes[i], tables, new_w, scale);
         }
         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
         if needs_inline {
-            place_inline(taffy, text, nodes, released_text);
+            place_inline(taffy, text, nodes, tables, released_text);
         }
         return false;
     }
@@ -485,7 +494,7 @@ pub(super) fn relayout_text_node(
     };
     // Drop unique non-paragraph layout before re-laying out so Parley can re-break in place.
     text_layout::release_non_paragraph_layout(&mut nodes[i]);
-    relayout::lay_out_text(text, &mut nodes[i], new_w, scale);
+    relayout::lay_out_text(text, &mut nodes[i], tables, new_w, scale);
     let new_lid = nodes[i]
         .text_layout()
         .and_then(TextLayout::single)
@@ -499,7 +508,7 @@ pub(super) fn relayout_text_node(
         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
     }
     if needs_inline {
-        place_inline(taffy, text, nodes, released_text);
+        place_inline(taffy, text, nodes, tables, released_text);
     }
     false
 }
@@ -545,7 +554,7 @@ impl RuntimeCore {
         reflows: &[LiveTextReflow],
     ) -> Option<super::LiveSizeResult> {
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
-        scratch.snapshot_subtree(&self.tree.nodes[subroot..sub_end], subroot, self.commit.commit_gen());
+        scratch.snapshot_subtree(&self.tree.nodes[subroot..sub_end], &self.tree.tables, subroot, self.commit.commit_gen());
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
         let scale = self.env.scale;
@@ -600,7 +609,7 @@ impl RuntimeCore {
                 .any(|n| n.text().is_some_and(|t| t.cold.trailing_last_line.is_some()))
         };
         let trailing_sizes = if has_trailing {
-            inline::measure_trailing_children(&mut taffy, &all_nodes[..present_len], &mut self.text, scale)
+            inline::measure_trailing_children(&mut taffy, &all_nodes[..present_len], &self.tree.tables, &mut self.text, scale)
         } else {
             Vec::new()
         };
@@ -613,6 +622,7 @@ impl RuntimeCore {
                 sub_room,
                 true,
                 &mut all_nodes[..present_len],
+                &self.tree.tables,
                 &mut self.text,
                 scale,
                 &trailing_sizes,
@@ -631,7 +641,7 @@ impl RuntimeCore {
             return None;
         }
         self.stats.layout_nodes = taffy.last_computed_nodes();
-        place_subtree(&taffy, &mut all_nodes[..present_len], subroot, sub_end);
+        place_subtree(&taffy, &mut all_nodes[..present_len], &mut self.tree.tables, subroot, sub_end);
         let mut released_opt = reuse_text.then_some(&mut scratch.released_text);
         if use_indices {
             for &i in &scratch.text_nodes {
@@ -640,6 +650,7 @@ impl RuntimeCore {
                     &mut taffy,
                     &mut self.text,
                     &mut all_nodes[..present_len],
+                    &mut self.tree.tables,
                     i,
                     old_local,
                     old_inset,
@@ -655,6 +666,7 @@ impl RuntimeCore {
                     &mut taffy,
                     &mut self.text,
                     &mut all_nodes[..present_len],
+                    &mut self.tree.tables,
                     i,
                     old_local,
                     old_inset,
@@ -667,7 +679,7 @@ impl RuntimeCore {
         if self.text.text_epoch() != text_epoch {
             for i in subroot..sub_end {
                 all_nodes[i].local = scratch.prev[i - subroot].0;
-                all_nodes[i].inset = scratch.prev[i - subroot].1;
+                self.tree.tables.set_node_inset(&mut all_nodes[i], scratch.prev[i - subroot].1);
             }
             self.tree.nodes = all_nodes;
             self.commit.layout = taffy;
@@ -688,6 +700,7 @@ impl RuntimeCore {
                 if animate_reflow {
                     let anim = reflow_frame_anim(
                         &all_nodes[..present_len],
+                        &self.tree.tables,
                         i,
                         &self.commit.virtuals,
                         &self.scene,
@@ -743,3 +756,7 @@ impl RuntimeCore {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "reflow_rebuild_tests.rs"]
+mod reflow_rebuild_tests;

@@ -5,7 +5,7 @@
 //! and is unit-tested on native hosts.
 
 use super::{Motion, eager_animation_budget, eager_frame_bytes, fits_eager_budget, scan};
-use crate::{Decoded, ImageError, ImageLimits, Mip, scaled_dimensions};
+use crate::{Decoded, ImageError, ImageLimits, MipChain, scaled_dimensions};
 
 /// Whether a browser-decoded load should attempt multi-frame animation decoding.
 ///
@@ -110,6 +110,14 @@ pub(crate) enum BrowserFrameStep {
     FallBackToStill,
 }
 
+/// The pixel-budget refusal [`BrowserAnimationBuilder::check_frame`] returns, outlined off it.
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn over_budget() -> ImageError {
+    ImageError("exceeds pixel budget".into())
+}
+
 /// Accumulates WebCodecs `ImageDecoder` frames using the same dimension, memory-budget, timing,
 /// and loop-count rules as native eager animation decoding.
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
@@ -121,8 +129,8 @@ pub(crate) struct BrowserAnimationBuilder {
     first_src_size: Option<(u32, u32)>,
     per_frame: u64,
     eager_budget: u64,
-    first_mips: Option<Vec<Mip>>,
-    rest: Vec<Vec<Mip>>,
+    first_mips: Option<MipChain>,
+    rest: Vec<MipChain>,
     ends: Vec<f64>,
     elapsed: f64,
     fell_back_to_still: bool,
@@ -159,17 +167,17 @@ impl BrowserAnimationBuilder {
                 let (out_w, out_h) = match self.max_raster_px {
                     Some(m) => {
                         if !self.limits.source_fits_alloc(src_w, src_h, 4) {
-                            return Err(ImageError("exceeds pixel budget".into()));
+                            return Err(over_budget());
                         }
                         let (ow, oh) = scaled_dimensions(src_w, src_h, m);
                         if !self.limits.fits(ow, oh, 4) {
-                            return Err(ImageError("exceeds pixel budget".into()));
+                            return Err(over_budget());
                         }
                         (ow, oh)
                     }
                     None => {
                         if !self.limits.fits(src_w, src_h, 4) {
-                            return Err(ImageError("exceeds pixel budget".into()));
+                            return Err(over_budget());
                         }
                         (src_w, src_h)
                     }
@@ -195,7 +203,7 @@ impl BrowserAnimationBuilder {
     /// Records a frame's mip chain and WebCodecs microsecond duration. After frame 0, returns
     /// [`BrowserFrameStep::FallBackToStill`] immediately if the declared frame count exceeds the
     /// eager memory budget so remaining frames are not decoded unnecessarily.
-    pub(crate) fn push_frame(&mut self, duration_us: f64, mips: Vec<Mip>) -> BrowserFrameStep {
+    pub(crate) fn push_frame(&mut self, duration_us: f64, mips: MipChain) -> BrowserFrameStep {
         let ms = if duration_us.is_finite() && duration_us > 0.0 {
             duration_us / 1000.0
         } else {

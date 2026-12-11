@@ -12,7 +12,8 @@ fn mip_chain_math_exact_single_multi_non_pow2_layers_and_edge_cases() {
     assert_eq!(mip_chain_bytes(2048, 256, 1, 1, 1), 512 * 1024); // R8 glyph atlas page 0 start
     assert_eq!(mip_chain_bytes(2048, 2048, 1, 1, 1), 4 * 1024 * 1024); // full R8 page
     assert_eq!(mip_chain_bytes(1024, 64, 1, 1, 4), 256 * 1024); // RGBA8 image shelf start
-    assert_eq!(mip_chain_bytes(1024, 16, 1, 1, 16), 256 * 1024); // Rgba32Uint outlines start
+    assert_eq!(mip_chain_bytes(1024, 4, 1, 1, 16), 64 * 1024); // Rgba32Uint outlines start (MIN_ROWS)
+    assert_eq!(mip_chain_bytes(1024, 16, 1, 1, 16), 256 * 1024); // 16-row Rgba32Uint outlines
     assert_eq!(mip_chain_bytes(1920, 1080, 1, 1, 4), 8_294_400); // 1080p SDR target
     assert_eq!(mip_chain_bytes(1920, 1080, 1, 1, 8), 16_588_800); // 1080p HDR Rgba16Float target
 
@@ -637,8 +638,8 @@ fn gpu_backed_atlas_and_outline_shadows_drop_cleanly_without_losing_gpu_usage() 
 #[test]
 fn frame_residency_publishing_is_off_by_default_until_enabled() {
     use super::residency::{
-        publish_frame_residency_if_enabled, remove_window_residency, residency_tracking_enabled,
-        set_residency_tracking, window_residency_snapshot,
+        ResidencyDetail, publish_frame_residency_if_enabled, remove_window_residency,
+        residency_tracking_enabled, set_residency_tracking, window_residency_snapshot,
     };
     use crate::{Env, Runtime, el, text};
 
@@ -675,7 +676,8 @@ fn frame_residency_publishing_is_off_by_default_until_enabled() {
             &renderer,
             wid,
             &rt.core().text.atlas,
-            &rt.core().images
+            &rt.core().images,
+            ResidencyDetail::LayerPools,
         )
         .is_none()
     );
@@ -688,10 +690,34 @@ fn frame_residency_publishing_is_off_by_default_until_enabled() {
         wid,
         &rt.core().text.atlas,
         &rt.core().images,
+        ResidencyDetail::Owners,
     )
     .expect("enabled tracking must publish snapshot");
+    assert_eq!(
+        published.layer_pools(),
+        None,
+        "owner-only publication carries no breakdown"
+    );
+    let published = published.residency();
     assert!(published.check_invariants());
     assert_eq!(window_residency_snapshot(wid), Some(published));
+
+    // A detailed frame publication: one walk, the ledger gets the same owners, pools reconcile.
+    let detailed = publish_frame_residency_if_enabled(
+        &renderer,
+        wid,
+        &rt.core().text.atlas,
+        &rt.core().images,
+        ResidencyDetail::LayerPools,
+    )
+    .expect("enabled tracking must publish snapshot");
+    assert_eq!(
+        detailed.residency(),
+        published,
+        "detail must not change the owner totals"
+    );
+    assert!(detailed.layer_pools().is_some() && detailed.reconciles());
+    assert_eq!(window_residency_snapshot(wid), Some(detailed.residency()));
 
     // Clean up global state.
     set_residency_tracking(false);

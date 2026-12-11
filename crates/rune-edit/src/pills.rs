@@ -24,11 +24,21 @@ impl TextEdit {
     /// the user typed, say), and put the caret after it: one undo step. The range grows to
     /// cover any pill it cuts into. Line breaks in `label` become spaces; an empty label or a
     /// secure field inserts nothing.
+    #[inline]
     pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
-        let label: String = label.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
         if self.secure || label.is_empty() {
             return;
         }
+        self.replace_with_pill_inner(range, id.into(), label);
+    }
+
+    fn replace_with_pill_inner(&mut self, range: Range<usize>, id: String, label: &str) {
+        // A replacement space is never longer than the char it replaces, so `label.len()` is
+        // an exact or upper-bound capacity.
+        let mut clean = String::with_capacity(label.len());
+        let flat = |c: char| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c };
+        clean.extend(label.chars().map(flat));
+        let label = clean;
         self.sync_invariants();
         // The pill replaces one range: extra carets would be left pointing into it.
         self.clear_extra_carets();
@@ -40,7 +50,7 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((a, b), &label, &[], None, false);
         // Code blocks keep no inline marks: there the label stays plain text.
-        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id.into()) });
+        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id) });
         self.normalize_marks();
         self.record_change_with_shifts(
             before,
@@ -104,7 +114,13 @@ impl TextEdit {
     /// let plain = edit.selected_with_pills(|id| Some(id.to_owned()));
     /// assert_eq!(plain, "See https://example.com/1 today");
     /// ```
+    #[inline]
     pub fn selected_with_pills(&self, mut pill_text: impl FnMut(&str) -> Option<String>) -> String {
+        self.selected_with_pills_dyn(&mut pill_text)
+    }
+
+    /// The body of [`Self::selected_with_pills`], compiled once instead of per closure type.
+    fn selected_with_pills_dyn(&self, pill_text: &mut dyn FnMut(&str) -> Option<String>) -> String {
         let (a, b) = self.range();
         if a == b || self.secure {
             return String::new();

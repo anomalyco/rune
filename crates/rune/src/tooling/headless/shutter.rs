@@ -30,6 +30,28 @@ pub struct Shutter {
     pub angle: f64,
 }
 
+// `Shutter::parse` error messages, outlined off the parse path; `spec_shape_err` serves both
+// malformed-shape branches.
+#[cold]
+#[inline(never)]
+fn spec_shape_err(spec: &str) -> String {
+    format!(
+        "--shutter expects N or N:ANGLE (samples in 1..={MAX_SHUTTER_SAMPLES}, angle in (0, 360]): {spec}"
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn samples_parse_err(spec: &str) -> String {
+    format!("--shutter expects an integer sample count in 1..={MAX_SHUTTER_SAMPLES}, got {spec:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn angle_parse_err(spec: &str) -> String {
+    format!("--shutter angle must be a number in (0, 360] degrees, got {spec:?}")
+}
+
 impl Default for Shutter {
     fn default() -> Self {
         Self { samples: 1, angle: DEFAULT_SHUTTER_ANGLE }
@@ -88,25 +110,15 @@ impl Shutter {
             None => (trimmed, None),
         };
         if samples_str.is_empty() {
-            return Err(format!(
-                "--shutter expects N or N:ANGLE (samples in 1..={MAX_SHUTTER_SAMPLES}, angle in (0, 360]): {spec}"
-            ));
+            return Err(spec_shape_err(spec));
         }
-        let samples = samples_str.parse::<u32>().map_err(|_| {
-            format!(
-                "--shutter expects an integer sample count in 1..={MAX_SHUTTER_SAMPLES}, got {spec:?}"
-            )
-        })?;
+        let samples = samples_str.parse::<u32>().map_err(|_| samples_parse_err(spec))?;
         let angle = match angle_str {
             None => DEFAULT_SHUTTER_ANGLE,
             Some(a) if a.is_empty() || a.contains(':') => {
-                return Err(format!(
-                    "--shutter expects N or N:ANGLE (samples in 1..={MAX_SHUTTER_SAMPLES}, angle in (0, 360]): {spec}"
-                ));
+                return Err(spec_shape_err(spec));
             }
-            Some(a) => a.parse::<f64>().map_err(|_| {
-                format!("--shutter angle must be a number in (0, 360] degrees, got {spec:?}")
-            })?,
+            Some(a) => a.parse::<f64>().map_err(|_| angle_parse_err(spec))?,
         };
         let shutter = Self { samples, angle };
         shutter.validate()?;

@@ -4,8 +4,8 @@ use std::ops::RangeInclusive;
 
 use super::codec::{CodecDraft, NumberFieldCodec};
 use super::spec::{
-    is_decimal_separator, is_single_separator, normalize_zero, sanitize_alternate_decimal_separator,
-    sanitize_decimal_separator, sanitize_opt_separator,
+    is_decimal_separator, is_single_separator, normalize_zero,
+    sanitize_alternate_decimal_separator, sanitize_decimal_separator, sanitize_opt_separator,
 };
 
 /// Maximum fractional decimal scale supported by [`FixedDecimalCodec`] (`10^18` fits in `i128`
@@ -30,78 +30,45 @@ fn parse_ascii_decimal(raw: &str, scale: u8, sep: char, alt: Option<char>) -> As
     if s.is_empty() {
         return AsciiDecimal::Empty;
     }
-    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = s.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, s)
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
-    if body.is_empty() {
+    // A lone separator with `scale == 0` falls through to the empty-digits `Invalid` below.
+    if body.is_empty() || (scale != 0 && is_single_separator(body, sep, alt)) {
         return AsciiDecimal::SignOrDot;
     }
-    if is_single_separator(body, sep, alt) {
-        return if scale == 0 { AsciiDecimal::Invalid } else { AsciiDecimal::SignOrDot };
-    }
-    let (int_part, frac_opt) = match body.split_once(|c| is_decimal_separator(c, sep, alt)) {
-        Some((i, f)) => {
-            if f.contains(|c| is_decimal_separator(c, sep, alt)) {
-                return AsciiDecimal::Invalid;
-            }
-            (i, Some(f))
-        }
+    let is_sep = |c: char| is_decimal_separator(c, sep, alt);
+    let (int_part, frac_opt) = match body.split_once(is_sep) {
+        Some((_, f)) if f.contains(is_sep) => return AsciiDecimal::Invalid,
+        Some((i, f)) => (i, Some(f)),
         None => (body, None),
     };
     let frac = frac_opt.unwrap_or("");
-    if int_part.is_empty() && frac.is_empty() {
-        return AsciiDecimal::Invalid;
-    }
-    if !int_part.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+    let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if (int_part.is_empty() && frac.is_empty()) || !all_digits(int_part) || !all_digits(frac) {
         return AsciiDecimal::Invalid;
     }
     let scale_usize = usize::from(scale);
-    let unit = 10_u128.pow(u32::from(scale));
-    let mut whole: u128 = 0;
-    let mut overflow = false;
-    for b in int_part.bytes() {
-        let d = u128::from(b - b'0');
-        match whole.checked_mul(10).and_then(|v| v.checked_add(d)) {
-            Some(v) => whole = v,
-            None => overflow = true,
-        }
-    }
-    let mut frac_val: u128 = 0;
-    for i in 0..scale_usize {
-        let d = frac.as_bytes().get(i).map_or(0, |&b| u128::from(b - b'0'));
-        frac_val = frac_val * 10 + d;
-    }
     let needs_rounding = frac.len() > scale_usize;
     let round_up = needs_rounding && frac.as_bytes()[scale_usize] >= b'5';
-    let mag = if overflow {
-        None
-    } else {
-        whole
-            .checked_mul(unit)
-            .and_then(|v| v.checked_add(frac_val))
-            .and_then(|v| if round_up { v.checked_add(1) } else { Some(v) })
+    // Every prefix of the scaled digits is at most the full value, so a checked digit fold
+    // overflows exactly when `whole * 10^scale + frac` does.
+    let padded = (0..scale_usize).map(|i| frac.as_bytes().get(i).copied().unwrap_or(b'0'));
+    let push_digit = |m: u128, b: u8| m.checked_mul(10)?.checked_add(u128::from(b - b'0'));
+    let mag = int_part
+        .bytes()
+        .chain(padded)
+        .try_fold(0_u128, push_digit)
+        .and_then(|m| m.checked_add(u128::from(round_up)));
+    let signed = match neg {
+        true => mag.and_then(|m| 0_i128.checked_sub_unsigned(m)),
+        false => mag.and_then(|m| i128::try_from(m).ok()),
     };
-    let Some(mag) = mag else {
-        return if neg { AsciiDecimal::OverflowNeg } else { AsciiDecimal::OverflowPos };
-    };
-    let max_pos = i128::MAX as u128;
-    let signed = if mag == 0 {
-        Some(0_i128)
-    } else if !neg {
-        (mag <= max_pos).then_some(mag as i128)
-    } else if mag == max_pos + 1 {
-        Some(i128::MIN)
-    } else if mag <= max_pos {
-        Some(-(mag as i128))
-    } else {
-        None
-    };
-    let Some(val) = signed else {
-        return if neg { AsciiDecimal::OverflowNeg } else { AsciiDecimal::OverflowPos };
+    let val = match signed {
+        Some(val) => val,
+        None if neg => return AsciiDecimal::OverflowNeg,
+        None => return AsciiDecimal::OverflowPos,
     };
     if frac_opt == Some("") {
         AsciiDecimal::TrailingDot(val)
@@ -132,7 +99,11 @@ impl FixedDecimalCodec {
     /// `18`), `step_scaled = 1` (`10^-scale`), `page_steps = 10`, `fixed_decimals = false`,
     /// `allow_empty = true`, and `decimal_separator = '.'`.
     pub const fn new(scale: u8) -> Self {
-        let scale = if scale > MAX_FIXED_SCALE { MAX_FIXED_SCALE } else { scale };
+        let scale = if scale > MAX_FIXED_SCALE {
+            MAX_FIXED_SCALE
+        } else {
+            scale
+        };
         Self {
             scale,
             min: None,
@@ -227,15 +198,19 @@ impl FixedDecimalCodec {
         self
     }
 
-    /// Parses exact decimal text (accepting the configured separator, any alternate separator, or
-    /// `'.'`) with at most [`Self::scale`] fractional digits into its scaled `i128` value.
-    pub fn parse_scaled(&self, text: &str) -> Option<i128> {
-        match parse_ascii_decimal(
+    fn parse(&self, text: &str) -> AsciiDecimal {
+        parse_ascii_decimal(
             text,
             self.scale,
             self.decimal_separator,
             self.alternate_decimal_separator,
-        ) {
+        )
+    }
+
+    /// Parses exact decimal text (accepting the configured separator, any alternate separator, or
+    /// `'.'`) with at most [`Self::scale`] fractional digits into its scaled `i128` value.
+    pub fn parse_scaled(&self, text: &str) -> Option<i128> {
+        match self.parse(text) {
             AsciiDecimal::Exact(v) => Some(v),
             _ => None,
         }
@@ -244,12 +219,7 @@ impl FixedDecimalCodec {
     /// Parses decimal text (accepting the configured separator, any alternate separator, or
     /// `'.'`), rounding excess fractional digits half-away-from-zero to [`Self::scale`].
     pub fn parse_scaled_rounded(&self, text: &str) -> Option<i128> {
-        match parse_ascii_decimal(
-            text,
-            self.scale,
-            self.decimal_separator,
-            self.alternate_decimal_separator,
-        ) {
+        match self.parse(text) {
             AsciiDecimal::Exact(v) | AsciiDecimal::Rounded(v) | AsciiDecimal::TrailingDot(v) => {
                 Some(v)
             }
@@ -267,13 +237,10 @@ impl FixedDecimalCodec {
         if self.scale == 0 {
             return raw.to_string();
         }
-        let neg = raw < 0;
-        let mag = raw.unsigned_abs();
-        let unit = 10_u128.pow(u32::from(self.scale));
-        let whole = mag / unit;
-        let frac = mag % unit;
-        let sign = if neg { "-" } else { "" };
-        let mut s = format!("{sign}{whole}{sep}{frac:0prec$}", prec = usize::from(self.scale));
+        let (mag, unit) = (raw.unsigned_abs(), 10_u128.pow(u32::from(self.scale)));
+        let (whole, frac, sign) = (mag / unit, mag % unit, if raw < 0 { "-" } else { "" });
+        let prec = usize::from(self.scale);
+        let mut s = format!("{sign}{whole}{sep}{frac:0prec$}");
         if !self.fixed_decimals {
             let trimmed = s.trim_end_matches('0').trim_end_matches(sep);
             s.truncate(trimmed.len());
@@ -281,22 +248,26 @@ impl FixedDecimalCodec {
         s
     }
 
-    const fn effective_min(&self) -> i128 {
-        match self.min {
-            Some(lo) => lo,
-            None => i128::MIN,
-        }
+    fn effective_min(&self) -> i128 {
+        self.min.unwrap_or(i128::MIN)
     }
 
-    const fn effective_max(&self) -> i128 {
-        match self.max {
-            Some(hi) => hi,
-            None => i128::MAX,
-        }
+    fn effective_max(&self) -> i128 {
+        self.max.unwrap_or(i128::MAX)
     }
 
-    const fn in_bounds(&self, v: i128) -> bool {
-        v >= self.effective_min() && v <= self.effective_max()
+    fn in_bounds(&self, v: i128) -> bool {
+        (self.effective_min()..=self.effective_max()).contains(&v)
+    }
+
+    fn parse_current(&self, current: Option<&str>) -> Option<i128> {
+        current.and_then(|t| self.parse_scaled_rounded(t))
+    }
+
+    /// Finite `f64` of a scaled value via its `'.'`-separated decimal text.
+    fn dot_f64(&self, raw: i128) -> Option<f64> {
+        let s = self.format_scaled_with_sep(raw, '.');
+        s.parse::<f64>().ok().filter(|v| v.is_finite())
     }
 
     fn clamp(&self, v: i128) -> i128 {
@@ -313,37 +284,17 @@ impl FixedDecimalCodec {
 
 impl NumberFieldCodec for FixedDecimalCodec {
     fn parse_draft(&self, text: &str) -> CodecDraft {
-        match parse_ascii_decimal(
-            text,
-            self.scale,
-            self.decimal_separator,
-            self.alternate_decimal_separator,
-        ) {
+        match self.parse(text) {
             AsciiDecimal::Empty => CodecDraft::Empty,
-            AsciiDecimal::SignOrDot => CodecDraft::Intermediate,
-            AsciiDecimal::TrailingDot(_) => {
-                if self.scale == 0 {
-                    CodecDraft::Invalid
-                } else {
-                    CodecDraft::Intermediate
-                }
-            }
+            AsciiDecimal::TrailingDot(_) if self.scale == 0 => CodecDraft::Invalid,
+            AsciiDecimal::SignOrDot | AsciiDecimal::TrailingDot(_) => CodecDraft::Intermediate,
             AsciiDecimal::Exact(v) if self.in_bounds(v) => CodecDraft::Valid(self.format_scaled(v)),
-            AsciiDecimal::Exact(_)
-            | AsciiDecimal::Rounded(_)
-            | AsciiDecimal::OverflowPos
-            | AsciiDecimal::OverflowNeg
-            | AsciiDecimal::Invalid => CodecDraft::Invalid,
+            _ => CodecDraft::Invalid,
         }
     }
 
     fn commit(&self, text: &str, previous: Option<&str>) -> Option<String> {
-        match parse_ascii_decimal(
-            text,
-            self.scale,
-            self.decimal_separator,
-            self.alternate_decimal_separator,
-        ) {
+        match self.parse(text) {
             AsciiDecimal::Empty if self.allow_empty => None,
             AsciiDecimal::Exact(v) | AsciiDecimal::Rounded(v) | AsciiDecimal::TrailingDot(v) => {
                 Some(self.format_scaled(self.clamp(v)))
@@ -357,10 +308,9 @@ impl NumberFieldCodec for FixedDecimalCodec {
     }
 
     fn step(&self, current: Option<&str>, steps: i64) -> Option<String> {
-        let base = current.and_then(|t| self.parse_scaled_rounded(t)).unwrap_or(0);
         let delta = i128::from(steps).saturating_mul(self.step);
-        let raw = base.saturating_add(delta);
-        Some(self.format_scaled(self.clamp(raw)))
+        let base = self.parse_current(current).unwrap_or(0);
+        Some(self.format_scaled(self.clamp(base.saturating_add(delta))))
     }
 
     fn allow_empty(&self) -> bool {
@@ -372,43 +322,35 @@ impl NumberFieldCodec for FixedDecimalCodec {
     }
 
     fn at_min(&self, current: Option<&str>) -> bool {
-        current.and_then(|t| self.parse_scaled_rounded(t)).is_some_and(|v| v <= self.effective_min())
+        matches!(self.parse_current(current), Some(v) if v <= self.effective_min())
     }
 
     fn at_max(&self, current: Option<&str>) -> bool {
-        current.and_then(|t| self.parse_scaled_rounded(t)).is_some_and(|v| v >= self.effective_max())
+        matches!(self.parse_current(current), Some(v) if v >= self.effective_max())
     }
 
     fn to_f64(&self, text: &str) -> Option<f64> {
         let raw = self.parse_scaled_rounded(text)?;
-        self.format_scaled_with_sep(raw, '.')
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(normalize_zero)
+        self.dot_f64(raw).map(normalize_zero)
     }
 
     fn range_f64(&self) -> Option<(f64, f64)> {
         let (Some(lo), Some(hi)) = (self.min, self.max) else {
             return None;
         };
-        let lo_f = self.format_scaled_with_sep(lo, '.').parse::<f64>().ok()?;
-        let hi_f = self.format_scaled_with_sep(hi, '.').parse::<f64>().ok()?;
-        (lo_f.is_finite() && hi_f.is_finite() && lo_f <= hi_f).then_some((lo_f, hi_f))
+        let (lo_f, hi_f) = (self.dot_f64(lo)?, self.dot_f64(hi)?);
+        (lo_f <= hi_f).then_some((lo_f, hi_f))
     }
 
     fn step_f64(&self) -> Option<f64> {
-        self.format_scaled_with_sep(self.step, '.')
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
+        self.dot_f64(self.step).filter(|v| *v > 0.0)
     }
 
     fn from_f64(&self, value: f64) -> Option<String> {
         if !value.is_finite() {
             return None;
         }
-        let s = format!("{value:.prec$}", prec = usize::from(self.scale));
-        self.commit(&s, None)
+        let prec = usize::from(self.scale);
+        self.commit(&format!("{value:.prec$}"), None)
     }
 }

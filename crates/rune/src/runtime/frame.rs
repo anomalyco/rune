@@ -21,18 +21,22 @@ pub(in crate::runtime) struct EndOfFrameRequests {
 }
 
 impl EndOfFrameRequests {
+    #[inline]
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
+        let Some(cold) = tx.cold.as_deref_mut() else { return Self::default() };
         Self {
-            open_urls: tx.take_cold(|cold| &mut cold.open_urls),
-            open_paths: tx.take_cold(|cold| &mut cold.open_paths),
-            haptics: tx.take_cold(|cold| &mut cold.haptics),
+            open_urls: std::mem::take(&mut cold.open_urls),
+            open_paths: std::mem::take(&mut cold.open_paths),
+            haptics: std::mem::take(&mut cold.haptics),
         }
     }
 
+    #[inline]
     pub(in crate::runtime) fn extend_from(&mut self, tx: &mut Tx) {
-        self.open_urls.extend(tx.take_cold(|cold| &mut cold.open_urls));
-        self.open_paths.extend(tx.take_cold(|cold| &mut cold.open_paths));
-        self.haptics.extend(tx.take_cold(|cold| &mut cold.haptics));
+        let Some(cold) = tx.cold.as_deref_mut() else { return };
+        self.open_urls.extend(std::mem::take(&mut cold.open_urls));
+        self.open_paths.extend(std::mem::take(&mut cold.open_paths));
+        self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
 
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
@@ -122,6 +126,9 @@ impl RuntimeCore {
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
         self.paint.layer_scroll_fade_blurs()
     }
+    pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
+        self.paint.backdrop_filters()
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
@@ -187,7 +194,7 @@ impl RuntimeCore {
             for q in std::mem::take(&mut self.frame.queue) {
                 if matches!(
                     q.action,
-                    Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
+                    Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
                         | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
@@ -268,6 +275,7 @@ impl RuntimeCore {
         let shaped0 = self.text.shaped;
         self.settled = false;
         self.motion.clear_landing_holds();
+        self.motion.landed.begin_frame();
         // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock
         // and animation time so the two compare one instant.
         let check_t = self.paint.take_cycle_check_t();
@@ -420,7 +428,7 @@ impl RuntimeCore {
         if !self.host.popup_fallback.is_active() && self.release_pointer_for_popup() {
             let mut popup_handler_ran = false;
             for queued in std::mem::take(&mut self.frame.queue) {
-                if !matches!(queued.action, Action::HoverChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
+                if !matches!(queued.action, Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
                 let res = self.run_action(app, queued.action, queued.press_activation, &mut tx);
@@ -486,7 +494,7 @@ impl RuntimeCore {
             #[cfg(debug_assertions)]
             if ran_other || besides || ran_layout || read_moved { self.frame.clear_live_check(); }
             let tracing = self.tracing();
-            self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
+            self.motion.capture_flights(&self.tree.nodes, &self.tree.tables, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
             self.capture_highlight_read_anchors(&mut tx);
             self.capture_keeps(&mut tx);
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
@@ -584,6 +592,8 @@ impl RuntimeCore {
         self.frame.queue.extend(changes);
         if self.needs_frame_interaction() {
             self.update_interaction(None);
+        } else {
+            self.land_carried_interaction();
         }
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }
@@ -730,7 +740,7 @@ impl RuntimeCore {
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
         let tracing = self.tracing();
-        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
+        self.motion.capture_flights(&self.tree.nodes, &self.tree.tables, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),

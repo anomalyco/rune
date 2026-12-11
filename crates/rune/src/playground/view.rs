@@ -1,5 +1,7 @@
 //! The playground's window: the bar, the sidebar of stories, the stage and the side column.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 impl<S: 'static> Live<S> {
@@ -172,9 +174,20 @@ impl LiveCore {
     }
 
     fn bar_view(&self, t: Theme) -> El {
-        let stories = match self.order.len() { 0 => String::new(), 1 => "1 story".into(), n => format!("{n} stories") };
-        let hint = self.shortcut.as_ref().map(keycaps);
-        let summary = [Some(stories).filter(|s| !s.is_empty()), hint].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let mut summary = String::with_capacity(32);
+        match self.order.len() {
+            0 => {}
+            1 => summary.push_str("1 story"),
+            n => {
+                write!(summary, "{n} stories").ok();
+            }
+        }
+        if let Some(shortcut) = &self.shortcut {
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            write_keycaps(shortcut, &mut summary);
+        }
         let open = row().key("playground-open").h(20.0).ml(4.0).px(6.0).gap(6.0).center_y().radius(radius::SM - 1.0)
             .hover(t.hover).press(t.press)
             .child(icon(&GRID, 12.0).color(t.text_secondary))
@@ -291,20 +304,21 @@ impl LiveCore {
 
     /// The keys of the column that has the keyboard, under the side column.
     fn hint(&self, variants: usize, controls: bool) -> String {
-        let variants = match variants.min(9) { 0 => None, 1 => Some("1\u{a0}variant".into()), n => Some(format!("1–{n}\u{a0}variants")) };
-        let parts: Vec<Option<String>> = match self.region() {
-            Region::List => vec![
-                Some("↑↓\u{a0}stories".into()),
-                Some("←→\u{a0}groups".into()),
-                Some("/\u{a0}filter".into()),
-                controls.then(|| "Tab\u{a0}controls".into()),
-                Some("Esc\u{a0}back".into()),
-            ],
-            Region::Side => vec![Some("↑↓\u{a0}controls".into()), variants, Some("Esc\u{a0}stories".into())],
-            Region::Stage => vec![Some("Keys go to the story".into()), Some("Esc\u{a0}stories".into())],
-        };
         // No-break spaces keep each part whole when the hint wraps.
-        parts.into_iter().flatten().collect::<Vec<_>>().join("\u{a0}· ")
+        match self.region() {
+            Region::List if controls => {
+                "↑↓\u{a0}stories\u{a0}· ←→\u{a0}groups\u{a0}· /\u{a0}filter\u{a0}· Tab\u{a0}controls\u{a0}· Esc\u{a0}back".to_owned()
+            }
+            Region::List => {
+                "↑↓\u{a0}stories\u{a0}· ←→\u{a0}groups\u{a0}· /\u{a0}filter\u{a0}· Esc\u{a0}back".to_owned()
+            }
+            Region::Side => match variants.min(9) {
+                0 => "↑↓\u{a0}controls\u{a0}· Esc\u{a0}stories".to_owned(),
+                1 => "↑↓\u{a0}controls\u{a0}· 1\u{a0}variant\u{a0}· Esc\u{a0}stories".to_owned(),
+                n => format!("↑↓\u{a0}controls\u{a0}· 1–{n}\u{a0}variants\u{a0}· Esc\u{a0}stories"),
+            },
+            Region::Stage => "Keys go to the story\u{a0}· Esc\u{a0}stories".to_owned(),
+        }
     }
 
     fn stage_frame(&self, content: Option<El>, area: (f32, f32), t: Theme, dark: bool) -> El {
@@ -357,10 +371,16 @@ fn cap(key: char) -> String {
     if key == ' ' { "Space".into() } else { key.to_ascii_uppercase().to_string() }
 }
 
-/// A shortcut as the bar shows it: "⇧⌘D", or "Ctrl+Shift+D" off macOS. Its menu item and the
-/// window both match the character, so this is the key on every layout.
-fn keycaps(shortcut: &Shortcut) -> String {
-    shortcut.menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" })
+/// Writes a shortcut as the bar shows it: "⇧⌘D", or "Ctrl+Shift+D" off macOS. Its menu item and
+/// the window both match the character, so this is the key on every layout.
+fn write_keycaps(shortcut: &Shortcut, out: &mut String) {
+    let sep = if cfg!(target_os = "macos") { "" } else { "+" };
+    for (i, cap) in shortcut.menu_keycaps().iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(cap);
+    }
 }
 
 /// A quiet square button showing `glyph`, named by `label` in its tooltip; `on` fills it as the

@@ -149,16 +149,16 @@ impl IdleMeter {
         m.poll_streak = if polled && same == Some(true) { m.poll_streak + 1 } else { 0 };
         if m.poll_streak == POLL_FRAMES {
             let window = site();
-            super::warn_once(format!("idle-poll{window}"), || format!(
+            super::warn_once(["idle-poll", window.as_str()].concat(), || format!(
                 "`poll`{} returned true but nothing changed ({POLL_FRAMES} frames in a row); return \
-                 true only when visible state changed", if window.is_empty() { String::new() } else { format!(" of window{window}") }
+                 true only when visible state changed", if window.is_empty() { String::new() } else { [" of window", window.as_str()].concat() }
             ));
         }
         let reading = Reading { clock, quiet, animating, same, timer: start.timer, live: start.live, polled };
         if let crate::machine::Effects::One((woke, secs)) = step(&mut m.idle, reading) {
             let window = site();
             let by = woke.label();
-            super::warn_once(format!("idle-draw{window}"), || format!(
+            super::warn_once(["idle-draw", window.as_str()].concat(), || format!(
                 "idle window{window} still drawing: check `wake_after` loops ({IDLE_FRAMES} frames in {secs:.1} s \
                  with no input, motion or visible change, woken by {by})"
             ));

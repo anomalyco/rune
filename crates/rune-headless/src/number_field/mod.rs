@@ -173,16 +173,21 @@ impl NumberFieldState {
     }
 
     /// Programmatically sets the value alongside explicit formatted display text.
+    #[inline]
     pub fn set_value_formatted(&mut self, value: Option<f64>, text: impl Into<String>) {
+        self.set_value_formatted_string(value, text.into());
+    }
+
+    /// Non-generic body of [`NumberFieldState::set_value_formatted`]: clones `text` only when
+    /// the editor also needs its own copy.
+    fn set_value_formatted_string(&mut self, value: Option<f64>, text: String) {
         self.value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = text.into();
-        self.committed_text = if self.value.is_some() || !text.is_empty() {
-            Some(text.clone())
-        } else {
-            None
-        };
+        let keep = self.value.is_some() || !text.is_empty();
         if self.edit.text != text {
+            self.committed_text = keep.then(|| text.clone());
             self.edit.replace_text(text);
+        } else {
+            self.committed_text = keep.then_some(text);
         }
         draft::step(&mut self.draft, DraftEvent::Settled);
     }

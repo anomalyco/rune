@@ -93,11 +93,12 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.backdrop_filters.len() != oc.backdrop_filter_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
         }
+        let mut has_rewind_target = nodes[oc.node].key.is_some() || nodes[oc.node].trace_name.is_some();
         let mut descendants = Vec::with_capacity(oc.end.saturating_sub(oc.node + 1));
         for (j, m) in nodes.iter().enumerate().take(oc.end).skip(oc.node + 1) {
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
@@ -128,6 +129,7 @@ impl paint_state::PaintState {
                     return;
                 }
             }
+            has_rewind_target |= m.key.is_some() || m.trace_name.is_some();
             descendants.push((j, op_scale, hit_scale));
         }
         let kind = if folded {
@@ -158,9 +160,16 @@ impl paint_state::PaintState {
         let root_inh = self.inh_scratch[oc.node];
         let hit_scale = if root_inh.hit_opacity == root_inh.opacity { oc.opacity_scale } else { root_inh.hit_opacity / oc.painted_v };
         if !hit_scale.is_finite() { return; }
+        let rewind_exact = !has_rewind_target
+            || (oc.opacity_scale == 1.0
+                && descendants.iter().all(|&(j, op_scale, _)| {
+                    !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
+                }));
+        self.keep.cycles.has_keyed_cycle |= has_rewind_target;
+        self.keep.cycles.has_inexact_rewind_cycle |= !rewind_exact;
         self.keep.cycles.slots.push(Slot {
             node: oc.node, curve: oc.curve, scale: oc.scale, opacity_scale: oc.opacity_scale,
-            hit_scale, paint_scale: None, kind, descendants,
+            hit_scale, paint_scale: None, kind, descendants, has_rewind_target, rewind_exact,
         });
     }
 }
@@ -196,7 +205,7 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(), surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(), shader_start: self.paint.element_shaders.len(),
             mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
-            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), rect: info.rect, disqualified: None,
+            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), rect: info.rect, disqualified: None,
         });
     }
 
@@ -244,9 +253,14 @@ impl RuntimeCore {
             let Some(saved) = SavedInst::from_scaled(idx, inst, info.o, scale_params_w, is_box_ring) else { return };
             items.push(saved);
         }
+        let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
+        let rewind_exact = !has_rewind_target || info.base_opacity == 1.0;
+        self.paint.keep.cycles.has_keyed_cycle |= has_rewind_target;
+        self.paint.keep.cycles.has_inexact_rewind_cycle |= !rewind_exact;
         self.paint.keep.cycles.slots.push(Slot {
             node: info.node, curve, scale, opacity_scale: info.base_opacity, hit_scale: info.base_opacity,
             paint_scale: Some(paint_scale), kind: SlotKind::Instances(items), descendants: Vec::new(),
+            has_rewind_target, rewind_exact,
         });
     }
 }

@@ -135,9 +135,19 @@ impl ChunkIndex {
         meta.get(block_from..).into_iter().flatten().find_map(|p| p.dir)
     }
 
-    /// Approximate heap bytes owned by the summary vectors.
+    /// Heap bytes owned by the summary vectors (including spare capacity).
     pub(in crate::markdown) fn heap_bytes(&self) -> usize {
-        (self.leaves.len() + self.groups.len()) * std::mem::size_of::<ChunkSummary>()
+        (self.leaves.capacity() + self.groups.capacity()) * std::mem::size_of::<ChunkSummary>()
+    }
+
+    /// Releases excess capacity (> 25% slack) from summary vectors while idle.
+    pub(in crate::markdown) fn trim_slack(&mut self) {
+        if self.leaves.capacity() > self.leaves.len() + self.leaves.len() / 4 {
+            self.leaves.shrink_to_fit();
+        }
+        if self.groups.capacity() > self.groups.len() + self.groups.len() / 4 {
+            self.groups.shrink_to_fit();
+        }
     }
 }
 
@@ -157,7 +167,7 @@ fn summarize_leaf(
     for (k, pb) in meta.iter().enumerate() {
         pb.digest.hash(&mut ch);
         flags |= pb.flags;
-        if !pb.links.is_empty() {
+        if !pb.links().is_empty() {
             meta_flags |= CHUNK_LINK;
         }
         if matches!(maps.get(k), Some(BlockMap::DeepTail { .. })) {
@@ -169,9 +179,9 @@ fn summarize_leaf(
             }
             last_dir = Some(d);
         }
-        src_n = src_n.saturating_add(pb.src_n);
-        diff_n = diff_n.saturating_add(pb.diff_n);
-        task_n = task_n.saturating_add(pb.task_n);
+        src_n = src_n.saturating_add(pb.src_n());
+        diff_n = diff_n.saturating_add(pb.diff_n());
+        task_n = task_n.saturating_add(pb.task_n());
     }
     if matches!(blocks.last(), Some(Block::Heading(..))) {
         meta_flags |= CHUNK_ENDS_HEADING;

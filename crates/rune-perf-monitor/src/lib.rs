@@ -33,6 +33,7 @@ pub use export::gauge_breakdown;
 pub use export_ring::EXPORT_FLAG_BREACH;
 pub use export_ring::EXPORT_FLAG_HAS_ALLOC;
 pub use export_ring::EXPORT_FLAG_HOST_VALID;
+pub use export_ring::EXPORT_FLAG_SATURATED;
 pub use export_ring::EXPORT_FLAG_STAGE_VALID;
 pub use export_ring::EXPORT_FLAG_TRIGGER_HIT;
 pub use export_ring::ExportFrame;
@@ -87,6 +88,8 @@ pub use stages::default_stage_group;
 mod export_tests;
 #[cfg(test)]
 mod fast_paths_tests;
+#[cfg(test)]
+mod layer_pools_tests;
 #[cfg(test)]
 mod span_tests;
 #[cfg(test)]

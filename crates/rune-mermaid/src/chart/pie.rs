@@ -61,8 +61,11 @@ pub(crate) fn number(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         return format!("{v:.0}");
     }
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    // Trimmed in place: one allocation, not a second copy of the trimmed prefix.
+    let mut s = format!("{v:.2}");
+    let keep = s.trim_end_matches('0').trim_end_matches('.').len();
+    s.truncate(keep);
+    s
 }
 
 const R: f32 = 100.0;
@@ -91,7 +94,7 @@ pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
 
     let mut c = Canvas::default();
     let mut a = -90.0f32;
-    let mut edges = Vec::new();
+    let mut edges = Vec::with_capacity(p.slices.len());
     for (i, s) in p.slices.iter().enumerate() {
         let sweep = (s.1 / total) as f32 * 360.0;
         let steps = ((sweep / 4.0).ceil() as usize).max(2);
@@ -105,8 +108,8 @@ pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
     }
     if p.slices.len() > 1 {
         for a in edges {
-            let r = a.to_radians();
-            c.stroke(vec![centre, [centre[0] + R * r.cos(), centre[1] + R * r.sin()]], false, 2.0, paint.surface);
+            let (sin, cos) = a.to_radians().sin_cos();
+            c.stroke(vec![centre, [centre[0] + R * cos, centre[1] + R * sin]], false, 2.0, paint.surface);
         }
     }
     let mut a = -90.0f32;
@@ -117,8 +120,12 @@ pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
         // Only where the slice is wide enough at that radius to hold it.
         let room_across = 2.0 * R * 0.66 * (sweep / 2.0).min(90.0).to_radians().sin();
         if p.slices.len() == 1 || m.size[0] + 6.0 <= room_across {
-            let mid = (a + sweep / 2.0).to_radians();
-            let at = if p.slices.len() == 1 { centre } else { [centre[0] + R * 0.66 * mid.cos(), centre[1] + R * 0.66 * mid.sin()] };
+            let at = if p.slices.len() == 1 {
+                centre
+            } else {
+                let (sin, cos) = (a + sweep / 2.0).to_radians().sin_cos();
+                [centre[0] + R * 0.66 * cos, centre[1] + R * 0.66 * sin]
+            };
             c.label(&m, at, pct_font, ink(solid(paint, hue(i))), Align::Center);
         }
         a += sweep;

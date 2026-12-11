@@ -93,8 +93,8 @@ pub(in crate::runtime) struct ModalGeomCache {
 pub(in crate::runtime) struct ActiveModal {
     pub(in crate::runtime) index: usize,
     pub(in crate::runtime) host: Option<usize>,
-    pub(in crate::runtime) own: Vec<bool>,
-    pub(in crate::runtime) host_nodes: Option<Vec<bool>>,
+    pub(in crate::runtime) own: Box<[bool]>,
+    pub(in crate::runtime) host_nodes: Option<Box<[bool]>>,
     /// Ascending indices `j != index` in `own` qualifying as surface members (`above`,
     /// `takes_hit`, or `focus.enabled`). `index` itself is tested directly first.
     pub(in crate::runtime) surface_nodes: Vec<usize>,
@@ -108,7 +108,7 @@ pub(in crate::runtime) struct ActiveModal {
 /// Layers are ordered outermost-first; the last entry is the topmost active modal.
 pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) layers: Vec<ActiveModal>,
-    pub(in crate::runtime) members: Vec<bool>,
+    pub(in crate::runtime) members: Box<[bool]>,
     pub(in crate::runtime) has_window_modal: bool,
     /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
     pub(in crate::runtime) nodes_gen: u64,
@@ -141,8 +141,8 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
     #[cfg(test)]
     note_ancestor_walk();
     let Some(n) = nodes.get(i) else { return false };
-    !n.inert && n.vis.opacity > 0.0
-        && ancestor_indices(nodes, n.parent()).all(|p| !nodes[p].inert && nodes[p].vis.opacity > 0.0)
+    !n.inert() && n.vis.opacity > 0.0
+        && ancestor_indices(nodes, n.parent()).all(|p| !nodes[p].inert() && nodes[p].vis.opacity > 0.0)
 }
 
 /// Whether any ancestor of node `i` in `nodes` is hard-disabled (`El::disabled`, which sets
@@ -243,10 +243,11 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if spec.is_input_plain_content() {
                 // Copy instead of moving so `input.edit`'s old buffer is wiped by `TextEdit::drop`
                 // below while keeping the shaped layout valid; `redacted = true` wipes this copy on drop.
-                spec.content.clone_from(&input.edit.text);
+                spec.content = crate::el::TextStr::owned_from_str(&input.edit.text);
                 spec.set_input_plain_content(false);
             }
             spec.redacted = true;
+            spec.content.materialize_owned();
             spec.clear_shape();
         }
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
@@ -263,11 +264,12 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
                 // Preserve the pre-sync bytes in `spec.content` so `text_layout` and `shape_key`
                 // remain aligned if the app mutated `edit.text` between commit and focus sync;
-                // keep `text`'s buffer for in-place reuse when `edit.text` fits in its capacity.
+                // copy out of `text` (inline for short strings) when `edit.text` fits in `text`'s
+                // capacity so `text` keeps its buffer for `clone_from` below, otherwise move `text`.
                 spec.content = if edit.text.len() <= text.capacity() {
-                    text.clone()
+                    crate::el::TextStr::from(text.as_str())
                 } else {
-                    std::mem::take(&mut text)
+                    crate::el::TextStr::from(std::mem::take(&mut text))
                 };
                 spec.set_input_plain_content(false);
             }
@@ -275,7 +277,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         } else if !input.edit.is_direct_display()
             && let Some(spec) = text_spec.filter(|t| t.is_input_plain_content())
         {
-            spec.content.clone_from(&text);
+            spec.content = crate::el::TextStr::from(text.as_str());
             spec.set_input_plain_content(false);
         }
         input.edit.text = text;
@@ -335,7 +337,7 @@ fn resolve_modal_host(
     let ok = |j: usize| {
         j != modal
             && !node_in_subtree(nodes, j, modal)
-            && !nodes[j].hidden
+            && !nodes[j].hidden()
             && !is_exiting(j)
             && !is_unmounted(j)
             && matches_scope_key(&nodes[j], key, has_slash)
@@ -465,7 +467,7 @@ fn build_own_mask(
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if own[i] || n.hidden || is_exiting(i) || is_unmounted(i) { continue; }
+            if own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) { continue; }
             let parent_inside = n.parent().is_some_and(|p| own[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
@@ -494,7 +496,7 @@ fn build_host_mask(
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if mask[i] || own[i] || n.hidden || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
+            if mask[i] || own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
             let parent_inside = n.parent().is_some_and(|p| mask[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
@@ -563,7 +565,7 @@ impl ModalScope {
     ) -> Option<Self> {
         let mut all: Vec<(usize, Option<usize>)> = Vec::new();
         for i in candidates {
-            if nodes[i].hidden || is_exiting(i) || is_unmounted(i) { continue; }
+            if nodes[i].hidden() || is_exiting(i) || is_unmounted(i) { continue; }
             let Some(m) = nodes[i].handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
             let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, &is_exiting, &is_unmounted));
             all.push((i, host));
@@ -580,24 +582,6 @@ impl ModalScope {
             paint_ranks.iter().find(|&&(k, _)| k == idx).map_or(idx, |&(_, pos)| pos)
         };
         let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
-        let mut layers = Vec::new();
-        let (mut members, has_window_modal) = if let Some(w) = window_modal {
-            let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
-            let surface_nodes = collect_surface_nodes(nodes, w, &own);
-            let members = own.clone();
-            layers.push(ActiveModal {
-                index: w,
-                host: None,
-                own,
-                host_nodes: None,
-                surface_nodes,
-                host_surface_nodes: Vec::new(),
-                geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
-            });
-            (members, true)
-        } else {
-            (vec![true; nodes.len()], false)
-        };
         // Per host container, the last (topmost) mounted modal wins; process hosts outermost-first
         // (ascending DFS pre-order index) so enclosing whole-window or outer-host modals take
         // precedence over nested or occluded hosts.
@@ -612,7 +596,25 @@ impl ModalScope {
                 by_host.push((h, m));
             }
         }
-        by_host.sort_by_key(|&(h, _)| h);
+        by_host.sort_unstable_by_key(|&(h, _)| h);
+        let mut layers = Vec::with_capacity(usize::from(window_modal.is_some()) + by_host.len());
+        let (mut members, has_window_modal) = if let Some(w) = window_modal {
+            let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
+            let surface_nodes = collect_surface_nodes(nodes, w, &own);
+            let members = own.clone();
+            layers.push(ActiveModal {
+                index: w,
+                host: None,
+                own: own.into_boxed_slice(),
+                host_nodes: None,
+                surface_nodes,
+                host_surface_nodes: Vec::new(),
+                geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
+            });
+            (members, true)
+        } else {
+            (vec![true; nodes.len()], false)
+        };
         for (h, m) in by_host {
             if !members[h] || !members[m] { continue; }
             let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
@@ -625,14 +627,14 @@ impl ModalScope {
             layers.push(ActiveModal {
                 index: m,
                 host: Some(h),
-                own,
-                host_nodes: Some(host_nodes),
+                own: own.into_boxed_slice(),
+                host_nodes: Some(host_nodes.into_boxed_slice()),
                 surface_nodes,
                 host_surface_nodes,
                 geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
             });
         }
-        Some(Self { layers, members, has_window_modal, nodes_gen })
+        Some(Self { layers, members: members.into_boxed_slice(), has_window_modal, nodes_gen })
     }
 }
 

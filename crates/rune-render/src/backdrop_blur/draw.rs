@@ -1,6 +1,15 @@
 use super::*;
 
 impl Renderer {
+    #[doc(hidden)]
+    pub fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
+        self.layers.pending_backdrop_filters.clear();
+        self.layers.pending_backdrop_filters.extend_from_slice(filters);
+        if !self.layers.pending_backdrop_filters.is_sorted_by_key(|f| f.instance) {
+            self.layers.pending_backdrop_filters.sort_unstable_by_key(|f| f.instance);
+        }
+    }
+
     pub fn has_backdrop_blur(&self) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
     }
@@ -101,10 +110,13 @@ impl Renderer {
         let max_tex_dim = device.limits().max_texture_dimension_2d;
         let (max_dim, max_area) = plan::pack_area_limit(vw, vh, max_tex_dim);
         let layers = &self.layers;
+        let bind_layout = &self.bind_layout;
+        let extra = &self.extra;
+        let main_format = self.format;
         let (corner, held) = self
             .backdrops
             .iter()
-            .find(|b| b.format == self.format && b.retention == pass::BackdropRetention::Active)
+            .find(|b| b.format == main_format && b.retention == pass::BackdropRetention::Active)
             .or_else(|| self.backdrops.iter().find(|b| b.retention == pass::BackdropRetention::Active))
             .or_else(|| self.backdrops.first())
             .map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
@@ -115,9 +127,11 @@ impl Renderer {
             staging.write_texture_rect(&blur.white, 0, 0, 1, 1, &[255, 255, 255, 255]);
             blur.white_uploaded = true;
         }
-        blur.ensure_composite(device, self.format);
-        for (format, _) in &self.extra { blur.ensure_composite(device, *format); }
-        if layers.targets.iter().any(Option::is_some) { blur.ensure_composite(device, layer_fmt); }
+        blur.ensure_composite(device, main_format);
+        for (format, _) in extra { blur.ensure_composite(device, *format); }
+        // `layers` is a shared borrow for the whole pass, so one scan serves both composite sets.
+        let any_layer_target = layers.targets.iter().any(Option::is_some);
+        if any_layer_target { blur.ensure_composite(device, layer_fmt); }
         let slots = blur.ensure_capacity(device, inputs.len(), &self.backdrops);
         inputs.truncate(slots);
         if inputs.is_empty() {
@@ -161,10 +175,14 @@ impl Renderer {
                 tile_origin: [0; 2],
                 tile_size: [STEP; 2],
                 batched: false,
+                filter_slot: None,
+                filter_preserves_alpha: true,
             },
         );
         blur.levels.clear();
         blur.levels.resize(inputs.len() * SLOTS * SLOT as usize, 0);
+        let pending_filters = &layers.pending_backdrop_filters;
+        let mut filtered: Vec<(usize, BackdropCompositeUniform)> = Vec::new();
         for (batch_idx, group) in groups.iter().enumerate() {
             let batched = group.members.len() > 1;
             for (&input_idx, &tile) in group.members.iter().zip(&group.tiles) {
@@ -184,11 +202,44 @@ impl Renderer {
                     tile_origin: tile.tile_origin,
                     tile_size: tile.tile_size,
                     batched,
+                    filter_slot: None,
+                    filter_preserves_alpha: true,
                 };
                 blur.records[input_idx] = rec;
-                write_record_uniforms(&mut blur.levels, &rec, inp.plan.share, pyramid_size, corner, held);
+                let place = write_record_uniforms(&mut blur.levels, &rec, inp.plan.share, pyramid_size, corner, held);
+                if !pending_filters.is_empty()
+                    && instances.get(inp.at as usize).is_some_and(|inst| inst.params[2] == BACKDROP_FILTER_PARAM)
+                    && let Ok(fi) = pending_filters.binary_search_by_key(&inp.at, |f| f.instance)
+                {
+                    let draw = pending_filters[fi];
+                    if draw.matrix.is_finite() && !draw.matrix.is_identity() {
+                        filtered.push((input_idx, BackdropCompositeUniform::from_matrix(place, draw.matrix)));
+                    }
+                }
             }
             blur.batches.push(Batch { end: blur.batch_members.len() as u32 });
+        }
+        if !filtered.is_empty() {
+            let filter_gpu = blur.filter.get_or_insert_with(|| filter::BackdropFilterGpu::new(device, bind_layout));
+            let cap = filter_gpu.ensure_capacity(device, filtered.len());
+            filtered.truncate(cap);
+            filter_gpu.ensure_composite(device, main_format);
+            for (format, _) in extra { filter_gpu.ensure_composite(device, *format); }
+            if any_layer_target { filter_gpu.ensure_composite(device, layer_fmt); }
+            if let Some(pyr) = &blur.pyramid {
+                filter_gpu.ensure_result(device, pyr.generation, &pyr.up[0], &blur.warmed.sampler);
+            }
+            filter_gpu.scratch.clear();
+            filter_gpu.scratch.resize(filtered.len() * SLOT as usize, 0);
+            for (slot_idx, (rec_idx, uniform)) in filtered.into_iter().enumerate() {
+                let rec = &mut blur.records[rec_idx];
+                rec.filter_slot = Some(slot_idx);
+                rec.filter_preserves_alpha = uniform.preserves_alpha();
+                let at = slot_idx * SLOT as usize;
+                filter_gpu.scratch[at..at + std::mem::size_of::<BackdropCompositeUniform>()]
+                    .copy_from_slice(bytemuck::bytes_of(&uniform));
+            }
+            staging.write_buffer(&filter_gpu.uniforms, 0, &filter_gpu.scratch);
         }
         blur.inputs = inputs;
         blur.surface_positions = surface_positions;
@@ -246,7 +297,24 @@ impl Renderer {
         pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
         pass.set_bind_group(0, bind, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
-        if target.is_none() && pass.is_opaque() {
+        if let Some(fslot) = record.filter_slot {
+            let Some(filter_gpu) = &blur.filter else { pass.set_scissor(scope, size); return };
+            let Some((_, fcomp)) = filter_gpu.composites.iter().find(|(f, _)| *f == format) else { pass.set_scissor(scope, size); return };
+            let Some(fresult) = &filter_gpu.result else { pass.set_scissor(scope, size); return };
+            let foffset = [(fslot as u64 * SLOT) as u32];
+            if target.is_none() && pass.is_opaque() && record.filter_preserves_alpha {
+                pass.set_pipeline(&fcomp.source_over);
+                pass.set_bind_group(1, fresult, &foffset);
+                pass.draw(0..4, at..at + 1);
+            } else {
+                pass.set_pipeline(&composite.erase);
+                pass.set_bind_group(1, &pyramid.mask, &offset);
+                pass.draw(0..4, at..at + 1);
+                pass.set_pipeline(&fcomp.add);
+                pass.set_bind_group(1, fresult, &foffset);
+                pass.draw(0..4, at..at + 1);
+            }
+        } else if target.is_none() && pass.is_opaque() {
             pass.set_pipeline(&composite.source_over);
             pass.set_bind_group(1, &pyramid.result, &offset);
             pass.draw(0..4, at..at + 1);

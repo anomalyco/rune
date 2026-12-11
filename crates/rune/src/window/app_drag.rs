@@ -73,10 +73,10 @@ impl FocusOrder {
     /// Moves `slot` to the front of the z-order stack (index `0`), deduplicating any prior entry.
     pub(in crate::window) fn promote(&mut self, slot: usize) {
         if let Some(pos) = self.slots.iter().position(|&s| s == slot) {
-            if pos == 0 {
-                return;
+            if pos > 0 {
+                self.slots[..=pos].rotate_right(1);
             }
-            self.slots.remove(pos);
+            return;
         }
         self.slots.insert(0, slot);
     }
@@ -150,7 +150,7 @@ fn pick_by_focus_order(
         }
     }
     // Safety net for any live window not yet recorded in `focus_order`: prefer later-created slots.
-    candidates.iter().rev().find(matches).map(|c| c.slot)
+    candidates.iter().rfind(matches).map(|c| c.slot)
 }
 
 /// Drag event kind routed by [`route_cross_window_app_drag`].

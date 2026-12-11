@@ -23,6 +23,6 @@ fn window_handle_tabbing_is_noop_when_unbound_or_closed() {
 
 #[test]
 fn macos_tabbing_preserves_el_and_tx_size_budgets() {
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

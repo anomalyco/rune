@@ -35,31 +35,48 @@ impl RuntimeCore {
         stall.end_named("an `update` closure");
         let queued_before = self.frame.queue.len();
         let dirty_before = self.commit.dirty;
-        let pending_picks_before = self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len());
-        let asked = ordered.then(|| one.cold().and_then(|cold| cold.minimize_order)).flatten();
-        self.run_pick_reads(app, &mut one);
+        let had_cold = one.cold.is_some();
+        let pending_picks_before = if had_cold {
+            self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len())
+        } else {
+            0
+        };
+        let asked = if ordered { one.cold().and_then(|cold| cold.minimize_order) } else { None };
+        if had_cold {
+            self.run_pick_reads(app, &mut one);
+        }
         let minimize = if asked.is_some() && one.cold().and_then(|cold| cold.minimize_order) == asked {
             one.take_cold(|cold| &mut cold.minimize_order)
         } else {
             None
         };
+        let cold_stale = one.cold().is_some_and(|cold| {
+            one.frame_work()
+                || cold.window_frame.is_some()
+                || cold.window_opacity.is_some()
+                || cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend())
+                || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused())
+                || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing())
+                || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease())
+                || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll())
+                || self.changes_families(&one)
+                || (cold.cancel_pointer && self.has_pointer_activity())
+                || (cold.handoff_drag_out.is_some() && self.owns_active_app_drag())
+                || cold.drag_window
+                || cold.cursor_override.is_some_and(|c| c != self.pointer.cursor_override)
+                || (self.host.titlebar.caption.is_some()
+                    && cold.color_scheme.is_some_and(|scheme| {
+                        let app = crate::window::app_color_scheme();
+                        let next = self.host.theme_override.unwrap_or_else(|| scheme.effective_for_window(app)).is_dark(self.env.system_dark);
+                        next != self.caption_dark_with_app(app)
+                    }))
+        });
         let mut stale = changed
             || (!dirty_before && self.commit.dirty)
-            || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before
-            || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some() || cold.window_opacity.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()) || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll()))
-            || self.changes_families(&one)
+            || (had_cold && self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before)
+            || cold_stale
             || (one.blur && self.kbd.focus.path().is_some())
-            || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
-            || (one.cold().is_some_and(|cold| cold.handoff_drag_out.is_some()) && self.owns_active_app_drag())
-            || one.cold().is_some_and(|cold| cold.drag_window)
-            || one.cold().and_then(|cold| cold.cursor_override).is_some_and(|c| c != self.pointer.cursor_override)
-            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode())
-            || (self.host.titlebar.caption.is_some()
-                && one.cold().and_then(|cold| cold.color_scheme).is_some_and(|scheme| {
-                    let app = crate::window::app_color_scheme();
-                    let next = self.host.theme_override.unwrap_or_else(|| scheme.effective_for_window(app)).is_dark(self.env.system_dark);
-                    next != self.caption_dark_with_app(app)
-                }));
+            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode());
         self.latch_after_picks(app, &mut one);
         let retained_pending = self.commit.retained.has_pending_live();
         stale |= (!dirty_before && self.commit.dirty) || self.frame.queue.len() > queued_before || retained_pending;
@@ -98,6 +115,7 @@ impl RuntimeCore {
     /// Latches a Tx's shell and clipboard requests for the shell, so `update`, a hidden poll
     /// and `on_close` reach the clipboard without a frame, and applies clipboard requests to a
     /// memory clipboard at once. A secret clear drops an earlier secret copy not yet written.
+    #[inline]
     pub(in crate::runtime) fn latch_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         self.run_pick_reads(app, tx);
         self.latch_after_picks(app, tx);
@@ -158,7 +176,26 @@ impl RuntimeCore {
     }
 
     /// [`Self::latch_requests`] once the pick callbacks have run.
+    #[inline]
     pub(in crate::runtime) fn latch_after_picks(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+        if tx.cold.is_none() {
+            if tx.blur {
+                self.latch_focus(tx);
+            }
+            if let Some(mode) = tx.pointer_mode_set.take() {
+                self.set_pointer_mode(mode);
+            }
+            if self.memory_clipboard().is_some() {
+                crate::clipboard::flush_memory(self);
+            }
+            return;
+        }
+        self.latch_after_picks_cold(app, tx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn latch_after_picks_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         if let Some(picked) = tx.take_cold(|cold| &mut cold.field_menu_resolution) {
             self.latch_field_menu_resolution(app, picked, tx);
         }
@@ -420,7 +457,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
-        let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, selection,
+        let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, key_platform: Some(self.kbd.key_platform), selection,
             input_time: crate::input::time::current(), clock: self.polled_at(), t: self.t, scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };

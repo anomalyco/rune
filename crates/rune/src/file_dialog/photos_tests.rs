@@ -69,7 +69,7 @@ fn photo_picker_options_defaults_builders_and_error_display() {
 
 #[test]
 fn size_of_el_and_tx_invariants() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx grew past 400 bytes: {}",

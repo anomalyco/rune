@@ -147,7 +147,14 @@ pub fn resolve_sortable_target(
     let target_group = best_group?;
     let mut group_items: Vec<&SortableItemBounds> =
         items.iter().filter(|it| &it.group == target_group).collect();
-    group_items.sort_by_key(|it| it.index);
+    // `group_items` borrows `items` in slice order, so the element address breaks duplicate
+    // `index` ties exactly as the stable sort did.
+    group_items.sort_unstable_by_key(|it| {
+        (
+            it.index,
+            std::ptr::from_ref::<SortableItemBounds>(*it).addr(),
+        )
+    });
 
     let mut remaining_seen = 0usize;
     for it in &group_items {

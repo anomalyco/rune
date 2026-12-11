@@ -2,6 +2,8 @@
 //! `window.appearance`, `window.foreground`, `record.start`, `record.stop`, `quit`) for
 //! `--inspect-socket`.
 
+use std::time::Duration;
+
 use serde_json::{Map, Value, json};
 
 use crate::runtime::RuntimeCore;
@@ -85,6 +87,57 @@ pub(crate) struct AppearancePatch {
     pub(crate) text_scale: Option<f32>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct FindMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) query: FindQuery,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct WaitMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) condition: WaitCondition,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct ClockMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) mode: Option<ClockMode>,
+    pub(crate) advance: Option<f64>,
+    pub(crate) await_frame: bool,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct WindowResizeMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) await_frame: bool,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct WindowAppearanceMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) patch: AppearancePatch,
+    pub(crate) await_frame: bool,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct RecordStartMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) config: RecordConfig,
+}
+
 impl AppearancePatch {
     pub(crate) fn is_empty(&self) -> bool {
         self.scheme.is_none()
@@ -95,12 +148,14 @@ impl AppearancePatch {
     }
 }
 
+/// `path` is `suffix` or ends in `/{suffix}`, checked without formatting a probe string.
 fn path_matches_suffix(path: &str, suffix: &str) -> bool {
-    path == suffix || path.ends_with(&format!("/{suffix}"))
+    path == suffix || path.strip_suffix(suffix).is_some_and(|head| head.ends_with('/'))
 }
 
+/// `path` is `ancestor` or starts with `{ancestor}/`, checked without formatting a probe string.
 fn path_within_ancestor(path: &str, ancestor: &str) -> bool {
-    path == ancestor || path.starts_with(&format!("{ancestor}/"))
+    path == ancestor || path.strip_prefix(ancestor).is_some_and(|tail| tail.starts_with('/'))
 }
 
 fn r2(v: f32) -> f64 {
@@ -278,7 +333,7 @@ pub(crate) fn parse_find(mut params: Map<String, Value>) -> Result<Method, Strin
                 .into(),
         );
     }
-    Ok(Method::Find { window, query })
+    Ok(Method::Find(Box::new(FindMethod { window, query })))
 }
 
 pub(crate) fn parse_window_resize(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -299,13 +354,13 @@ pub(crate) fn parse_window_resize(mut params: Map<String, Value>) -> Result<Meth
     };
     let width = parse_dim("width")?;
     let height = parse_dim("height")?;
-    Ok(Method::WindowResize {
+    Ok(Method::WindowResize(Box::new(WindowResizeMethod {
         window,
         width,
         height,
         await_frame,
         timeout,
-    })
+    })))
 }
 
 pub(crate) fn parse_window_appearance(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -368,12 +423,12 @@ pub(crate) fn parse_window_appearance(mut params: Map<String, Value>) -> Result<
                 .into(),
         );
     }
-    Ok(Method::WindowAppearance {
+    Ok(Method::WindowAppearance(Box::new(WindowAppearanceMethod {
         window,
         patch,
         await_frame,
         timeout,
-    })
+    })))
 }
 
 pub(crate) fn parse_window_foreground(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -435,7 +490,7 @@ pub(crate) fn parse_record_start(mut params: Map<String, Value>) -> Result<Metho
             })?,
     };
     let seekable = parse_optional_bool(&params, "seekable", false)?;
-    Ok(Method::RecordStart {
+    Ok(Method::RecordStart(Box::new(RecordStartMethod {
         window,
         config: RecordConfig {
             path,
@@ -446,7 +501,7 @@ pub(crate) fn parse_record_start(mut params: Map<String, Value>) -> Result<Metho
             max_bytes,
             seekable,
         },
-    })
+    })))
 }
 
 pub(crate) fn parse_record_stop(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -484,11 +539,11 @@ pub(crate) fn parse_wait(mut params: Map<String, Value>) -> Result<Method, Strin
     if condition.is_empty() {
         return Err("wait requires at least one condition: \"key\", \"text\", \"idle\": true, or \"frame\"".into());
     }
-    Ok(Method::Wait {
+    Ok(Method::Wait(Box::new(WaitMethod {
         window,
         condition,
         timeout,
-    })
+    })))
 }
 
 pub(crate) fn parse_clock(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -519,11 +574,11 @@ pub(crate) fn parse_clock(mut params: Map<String, Value>) -> Result<Method, Stri
     if mode == Some(ClockMode::Wall) && advance.is_some() {
         return Err("clock cannot combine \"mode\": \"wall\" with \"advance\"".into());
     }
-    Ok(Method::Clock {
+    Ok(Method::Clock(Box::new(ClockMethod {
         window,
         mode,
         advance,
         await_frame,
         timeout,
-    })
+    })))
 }

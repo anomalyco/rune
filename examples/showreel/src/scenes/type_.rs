@@ -10,6 +10,7 @@ use crate::State;
 const TITLE: &str = "Small type, sharp edges";
 const LINES: [&str; 2] = ["Good interfaces are mostly text. Labels, numbers,", "code and long reading all live or die by the edge"];
 const TYPED: (&str, &str, &str) = ("of ", "every glyph", ", and where it lands on the pixel.");
+const TYPED_FULL: &str = "of every glyph, and where it lands on the pixel.";
 const TYPE_FROM: f64 = 0.5;
 const TYPE_RATE: f64 = 16.0;
 const SELECT: f64 = 3.9;
@@ -17,7 +18,7 @@ const SELECT: f64 = 3.9;
 const BODY: f32 = 17.0;
 const INK: u32 = 0xc9cad1;
 
-fn body(s: impl Into<String>, color: u32) -> El {
+fn body(s: impl rune::IntoTextStr, color: u32) -> El {
     text(s).font(TextStyle::new(BODY, 400.0)).color(c(color))
 }
 
@@ -44,15 +45,14 @@ fn format_bar(k: f32) -> El {
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     let t_ = s.t;
-    let full = format!("{}{}{}", TYPED.0, TYPED.1, TYPED.2);
-    let n = (((t_ - TYPE_FROM) * TYPE_RATE).max(0.0) as usize).min(full.chars().count());
-    let typing = n < full.chars().count();
+    let total = TYPED_FULL.len();
+    let n = (((t_ - TYPE_FROM) * TYPE_RATE).max(0.0) as usize).min(total);
+    let typing = n < total;
     let sel = track(t_, 0.0, &[(SELECT, 1.0, sp(0.3, 0.0))]);
     let bar = track(t_, 0.0, &[(SELECT + 0.12, 1.0, sp(0.45, 0.32))]);
 
     let last = if t_ < SELECT {
-        let typed: String = full.chars().take(n).collect();
-        row().h(28.0).center_y().child(body(typed, INK)).child(caret(t_, typing))
+        row().h(28.0).center_y().child(body(&TYPED_FULL[..n], INK)).child(caret(t_, typing))
     } else {
         row().h(28.0).center_y()
             .child(body(TYPED.0, INK))

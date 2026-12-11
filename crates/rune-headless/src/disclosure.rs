@@ -111,9 +111,14 @@ pub struct Disclosure {
 
 impl Disclosure {
     /// Creates a headless disclosure keyed `key` in state `open`.
+    #[inline]
     pub fn new(key: impl Into<String>, open: bool) -> Self {
+        Self::new_inner(key.into(), open)
+    }
+
+    fn new_inner(key: String, open: bool) -> Self {
         Self {
-            key: key.into(),
+            key,
             trigger_key: None,
             content_key: None,
             open,
@@ -207,8 +212,8 @@ impl Disclosure {
 
     /// Builds the trigger and optional open content separately so the caller controls layout.
     pub fn build_parts(self) -> (El, Option<El>) {
-        let trigger_key = self.trigger_key.unwrap_or_else(|| format!("{}-trigger", self.key));
-        let content_key = self.content_key.unwrap_or_else(|| format!("{}-content", self.key));
+        let trigger_key = self.trigger_key.unwrap_or_else(|| [self.key.as_str(), "-trigger"].concat());
+        let content_key = self.content_key.unwrap_or_else(|| [self.key.as_str(), "-content"].concat());
         let enabled = !self.disabled;
 
         let mut trigger = self

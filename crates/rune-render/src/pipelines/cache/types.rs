@@ -33,27 +33,27 @@ impl DeviceId {
         #[cfg(target_os = "windows")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(target_vendor = "apple")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
-        #[cfg(any(target_os = "android", all(target_arch = "wasm32", feature = "webgl")))]
+        #[cfg(any(target_os = "android", target_os = "linux", all(target_arch = "wasm32", feature = "webgl")))]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Gles>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(feature = "test-gpu-noop")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Noop>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(target_arch = "wasm32")]
         if device.as_webgpu().is_some() {
@@ -277,4 +277,14 @@ pub struct ElementShaderBase {
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub sampler: wgpu::Sampler,
+}
+
+/// Immutable style bind-group layout, pipeline layout, and shader module for the 24 B compact
+/// gray-glyph pipeline (`glyph_compact.wgsl`), keyed per [`UberKey`] because group 0 shares
+/// the uber bind layout (5 entries on Classic, 6 on Windfoil).
+#[derive(Clone)]
+pub struct CompactGlyphBase {
+    pub style_bgl: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub module: Option<wgpu::ShaderModule>,
 }

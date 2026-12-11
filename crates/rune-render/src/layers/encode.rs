@@ -1,7 +1,40 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::plan::{Disposition, Planned};
 use super::*;
+
+mod tracker;
+pub use tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
+
+/// Returns the sorted indices of top-level `plan` entries whose `[begin, end]` scopes lie inside
+/// `range`, advancing `cursor` past each matched scope's `end + 1` via binary search.
+///
+/// Mirrors [`Renderer::draw_layer_range`]'s `partition_point` + early-break traversal for pure
+/// unit-test parity verification against linear scans.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn plan_indices_in_range(plan: &[Layer], range: Range<u32>) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut cursor = range.start;
+    let mut index = plan.partition_point(|l| l.begin < cursor);
+    while index < plan.len() {
+        let l = plan[index];
+        if l.begin >= range.end {
+            break;
+        }
+        if l.begin < cursor {
+            index += plan[index..].partition_point(|n| n.begin < cursor);
+            continue;
+        }
+        out.push(index);
+        cursor = l.end + 1;
+        if cursor >= range.end {
+            break;
+        }
+        index += 1;
+    }
+    out
+}
 
 impl Layers {
     /// Summarizes how the `Kind::Layer` starting at instance index `begin` writes into its
@@ -144,6 +177,7 @@ impl Renderer {
         self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
         let mut first = true;
+        let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
@@ -174,6 +208,9 @@ impl Renderer {
                         &tile.visible_runs,
                         [tile.rect[0], tile.rect[1]], [tile.rect[2] as u32, tile.rect[3] as u32], None,
                     );
+                    let seq = self.layers.encode_tracker.alloc_seq();
+                    tile.target.encode_sync.on_record(seq);
+                    recorded_targets.push((Arc::clone(&tile.target.encode_sync), seq));
                 }
                 continue;
             }
@@ -206,7 +243,12 @@ impl Renderer {
             if let Some(blur) = &target.blur {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }
-            target.encoded.store(true, std::sync::atomic::Ordering::Release);
+            let seq = self.layers.encode_tracker.alloc_seq();
+            target.encode_sync.on_record(seq);
+            recorded_targets.push((Arc::clone(&target.encode_sync), seq));
+        }
+        if !recorded_targets.is_empty() {
+            self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
         }
     }
 
@@ -224,9 +266,19 @@ impl Renderer {
     }
 
     pub fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
+        let plan = &self.layers.plan;
         let mut cursor = range.start;
-        for (index, l) in self.layers.plan.iter().enumerate() {
-            if l.begin < cursor || l.begin >= range.end { continue; }
+        let mut index = plan.partition_point(|l| l.begin < cursor);
+        let plan_start = index;
+        while index < plan.len() {
+            let l = plan[index];
+            if l.begin >= range.end {
+                break;
+            }
+            if l.begin < cursor {
+                index += plan[index..].partition_point(|n| n.begin < cursor);
+                continue;
+            }
             assert!(l.end < range.end, "draw_range must not split a layer scope");
             self.draw_plain(pass, format, cursor..l.begin, target, true, hook);
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
@@ -321,15 +373,21 @@ impl Renderer {
                 }
             }
             cursor = l.end + 1;
+            if cursor >= range.end {
+                break;
+            }
+            index += 1;
         }
-        let include_end = range.end == self.count || self.layers.plan.iter().any(|l| l.end == range.end);
+        let include_end = range.end == self.count
+            || (self.surfaces.is_some() && plan[..plan_start].iter().any(|l| l.end == range.end));
         self.draw_plain(pass, format, cursor..range.end, target, include_end, hook);
     }
 
     /// Ensures lazy fixed-function composite pipelines exist for every non-`Normal` [`BlendMode`]
     /// used by visible standard layers this frame, across all active target formats.
     pub fn ensure_blend_mode_pipelines(&mut self, device: &wgpu::Device) {
-        let mut modes: Vec<BlendMode> = Vec::new();
+        const _: () = assert!(BlendMode::COUNT <= 16);
+        let mut mode_bits = 0u16;
         for l in &self.layers.plan {
             if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
                 continue;
@@ -337,11 +395,9 @@ impl Renderer {
             if l.mask.is_some() || l.motion_blur.is_some() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
                 continue;
             }
-            if !modes.contains(&l.blend_mode) {
-                modes.push(l.blend_mode);
-            }
+            mode_bits |= 1u16 << l.blend_mode.as_u8();
         }
-        if modes.is_empty() {
+        if mode_bits == 0 {
             return;
         }
         let mut formats: Vec<wgpu::TextureFormat> =
@@ -355,7 +411,10 @@ impl Renderer {
                 formats.push(fmt);
             }
         }
-        for mode in modes {
+        for mode in BlendMode::ALL {
+            if (mode_bits & (1u16 << mode.as_u8())) == 0 {
+                continue;
+            }
             for &fmt in &formats {
                 self.ensure_blend_mode_pipeline(device, fmt, mode);
             }
@@ -364,14 +423,17 @@ impl Renderer {
 
     /// Ensures any already-compiled [`BlendMode`] composite pipelines also exist for `format`.
     pub fn ensure_blend_modes_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        let mut modes: Vec<BlendMode> = Vec::new();
+        let mut mode_bits = 0u16;
         for &(_, mode, _) in &self.layers.blend_pipelines {
-            if !modes.contains(&mode) {
-                modes.push(mode);
-            }
+            mode_bits |= 1u16 << mode.as_u8();
         }
-        for mode in modes {
-            self.ensure_blend_mode_pipeline(device, format, mode);
+        if mode_bits == 0 {
+            return;
+        }
+        for mode in BlendMode::ALL {
+            if (mode_bits & (1u16 << mode.as_u8())) != 0 {
+                self.ensure_blend_mode_pipeline(device, format, mode);
+            }
         }
     }
 

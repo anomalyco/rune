@@ -402,7 +402,7 @@ fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
     rt.frame(0.0);
     assert_eq!(seen.borrow().as_slice(), &[false, false, true, false]);
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 

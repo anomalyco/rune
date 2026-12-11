@@ -260,7 +260,8 @@ impl Wall {
         let e = epoch(t, SHUFFLE, 0.5);
         if self.order_epoch != Some((e, n)) {
             self.order_epoch = Some((e, n));
-            self.order = (0..n as u32).collect();
+            self.order.clear();
+            self.order.extend(0..n as u32);
             self.order.sort_unstable_by_key(|&id| mix(seed, id, 1, e));
         }
         let e = epoch(t, WIDE_EVERY, 0.0);
@@ -271,7 +272,8 @@ impl Wall {
             if k > 0 {
                 ids.select_nth_unstable_by_key(k - 1, |&id| mix(seed, id, 2, e));
             }
-            self.wide = vec![false; n];
+            self.wide.clear();
+            self.wide.resize(n, false);
             for &id in &ids[..k] {
                 self.wide[id as usize] = true;
             }

@@ -185,10 +185,15 @@ pub struct VectorStroke {
 
 impl VectorStroke {
     /// Creates a round-capped stroke with full `[0.0, 1.0]` trim span and `opacity = 1.0`.
+    #[inline]
     pub fn new(color: impl Into<Track<Color>>, width: impl Into<Track<f32>>) -> Self {
+        Self::new_owned(color.into(), width.into())
+    }
+
+    fn new_owned(color: Track<Color>, width: Track<f32>) -> Self {
         Self {
-            color: color.into(),
-            width: width.into(),
+            color,
+            width,
             cap: LineCap::Round,
             join: LineJoin::Round,
             miter_limit: DEFAULT_MITER_LIMIT,

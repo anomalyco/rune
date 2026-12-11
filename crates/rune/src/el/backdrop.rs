@@ -1,6 +1,97 @@
 //! Backdrops: system materials behind the window (`El::system_material`) and blur of the
-//! window's own content (`El::backdrop_blur`).
+//! window's own content (`El::backdrop_blur`, [`BackdropBlur`]).
 use crate::El;
+use crate::color_matrix::ColorMatrix;
+
+/// Composable backdrop blur and vibrancy filter chain for [`El::backdrop_blur`].
+///
+/// Combines a Gaussian blur radius (`sigma` in logical points) with an optional 5×4 straight-sRGB
+/// [`ColorMatrix`] filter chain evaluated on the blurred backdrop sample before the element's own
+/// fill tint, border, and children composite on top. Requires `sigma > 0.0`: a `sigma <= 0.0`
+/// blur is a no-op and discards any attached colour-matrix filters.
+///
+/// Implements `From<f32>` so plain `el().backdrop_blur(12.0)` stays unchanged and defaults to
+/// [`ColorMatrix::IDENTITY`] with zero extra GPU or CPU overhead:
+///
+/// ```no_run
+/// use rune::{BackdropBlur, Color, el};
+///
+/// let _glass = el()
+///     .size(280.0, 120.0)
+///     .radius(16.0)
+///     .backdrop_blur(BackdropBlur::new(20.0).saturate(1.8).contrast(1.1))
+///     .fill(Color::WHITE.alpha(0.18));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropBlur {
+    sigma: f32,
+    matrix: ColorMatrix,
+}
+
+impl Default for BackdropBlur {
+    #[inline]
+    fn default() -> Self {
+        Self { sigma: 0.0, matrix: ColorMatrix::IDENTITY }
+    }
+}
+
+impl From<f32> for BackdropBlur {
+    #[inline]
+    fn from(sigma: f32) -> Self {
+        Self::new(sigma)
+    }
+}
+
+impl BackdropBlur {
+    /// Creates a backdrop blur with Gaussian standard deviation `sigma` in logical points and
+    /// [`ColorMatrix::IDENTITY`] (no colour filtering). Non-finite or negative `sigma` clamps to `0.0`,
+    /// which disables the backdrop blur and discards any attached colour-matrix filters.
+    #[inline]
+    pub fn new(sigma: f32) -> Self {
+        let s = if sigma.is_finite() { sigma.max(0.0) } else { 0.0 };
+        Self { sigma: s, matrix: ColorMatrix::IDENTITY }
+    }
+
+    /// Returns the Gaussian blur standard deviation in logical points (`>= 0.0`).
+    #[inline]
+    pub fn sigma(self) -> f32 {
+        self.sigma
+    }
+
+    /// Returns the composed 5×4 straight-sRGB [`ColorMatrix`] applied to the blurred backdrop.
+    #[inline]
+    pub fn matrix(self) -> ColorMatrix {
+        self.matrix
+    }
+
+    /// Appends a 5×4 straight-sRGB [`ColorMatrix`] stage via [`ColorMatrix::then`].
+    /// Non-finite matrices are ignored.
+    #[inline]
+    pub fn color_matrix(mut self, matrix: ColorMatrix) -> Self {
+        if matrix.is_finite() {
+            self.matrix = self.matrix.then(matrix.canonicalize());
+        }
+        self
+    }
+
+    /// Appends a saturation stage (`0.0` = grayscale, `1.0` = identity, `1.8` = vibrant glass).
+    #[inline]
+    pub fn saturate(self, amount: f32) -> Self {
+        self.color_matrix(ColorMatrix::saturate(amount))
+    }
+
+    /// Appends a contrast stage (`0.0` = flat 50% gray, `1.0` = identity, `> 1.0` = punchier).
+    #[inline]
+    pub fn contrast(self, amount: f32) -> Self {
+        self.color_matrix(ColorMatrix::contrast(amount))
+    }
+
+    /// Appends a brightness stage (`0.0` = black, `1.0` = identity, `> 1.0` = brighter).
+    #[inline]
+    pub fn brightness(self, amount: f32) -> Self {
+        self.color_matrix(ColorMatrix::brightness(amount))
+    }
+}
 
 impl El {
     /// Back this node with a system backdrop material: the platform blurs what is behind the
@@ -129,7 +220,8 @@ impl El {
     /// (or continuous) corners and clip, then draws the element's fill over the blur as a tint,
     /// with its border and children on top: `el().backdrop_blur(8.0).fill(tint)` is a frosted
     /// bar. `sigma` is the Gaussian standard deviation in points, as in CSS
-    /// `backdrop-filter: blur()`; 0 turns it off. Blurs past about 78 points at 2x stop growing.
+    /// `backdrop-filter: blur()`; `sigma <= 0.0` turns it off and discards any attached
+    /// [`BackdropBlur`] colour-matrix filters. Blurs past about 78 points at 2x stop growing.
     ///
     /// Unlike [`El::system_material`](Self::system_material) (per-element behind-window blur on
     /// macOS, Linux Wayland, and opt-in Windows 11) and [`WindowBackdrop`](crate::WindowBackdrop)
@@ -146,10 +238,25 @@ impl El {
     /// Inspection tools read the presented sigma via
     /// [`ElementInfo::backdrop_blur`](crate::ElementInfo::backdrop_blur) (and `backdropBlur` in
     /// `--tree` JSON).
-    pub fn backdrop_blur(mut self, sigma: f32) -> Self {
-        let s = if sigma.is_finite() { sigma.max(0.0) } else { 0.0 };
-        if s != 0.0 || !self.vis.cold.is_empty() {
-            self.vis.cold_mut().backdrop_blur = s;
+    #[inline]
+    pub fn backdrop_blur(self, blur: impl Into<BackdropBlur>) -> Self {
+        self.backdrop_blur_value(blur.into())
+    }
+
+    /// Non-generic body of [`backdrop_blur`](Self::backdrop_blur): one copy for every caller's
+    /// argument type.
+    fn backdrop_blur_value(mut self, blur: BackdropBlur) -> Self {
+        let s = blur.sigma;
+        let matrix = (s > 0.0 && blur.matrix.is_finite() && !blur.matrix.is_identity())
+            .then(|| blur.matrix.canonicalize());
+        if s != 0.0 || matrix.is_some() || !self.vis.cold.is_empty() {
+            let cold = self.vis.cold_mut();
+            cold.backdrop_blur = s;
+            match (cold.backdrop_color_matrix.as_deref_mut(), matrix) {
+                (Some(slot), Some(m)) => *slot = m,
+                (None, Some(m)) => cold.backdrop_color_matrix = Some(Box::new(m)),
+                (_, None) => cold.backdrop_color_matrix = None,
+            }
         }
         self
     }

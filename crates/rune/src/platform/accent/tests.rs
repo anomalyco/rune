@@ -393,7 +393,7 @@ fn windows_colorref_decodes_bgr_and_sets_selection() {
 
 #[test]
 fn env_defaults_selection_color_memo_invalidation_and_core_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 
     let default_env = Env::default();

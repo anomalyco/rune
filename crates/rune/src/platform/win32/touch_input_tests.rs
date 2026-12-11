@@ -401,3 +401,33 @@ fn win32_pen_routes_through_hover_pointer_with_telemetry_and_no_scroll_pan() {
     assert_eq!(rt.state.drags[1].3.unwrap().twist, 45.0);
     assert!(rt.state.drags[1].3.unwrap().barrel);
 }
+
+#[test]
+fn setting_change_area_reads_null_empty_matching_and_bounded_long_strings() {
+    fn area(units: &[u16]) -> Option<String> {
+        let lparam = units.as_ptr().expose_provenance() as windows_sys::Win32::Foundation::LPARAM;
+        super::wm_setting_change_area(lparam)
+    }
+    fn nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    assert_eq!(
+        super::wm_setting_change_area(0),
+        None,
+        "NULL lParam has no area"
+    );
+    assert_eq!(area(&[0]).as_deref(), Some(""));
+    let slate = area(&nul("ConvertibleSlateMode"));
+    assert_eq!(slate.as_deref(), Some("ConvertibleSlateMode"));
+    assert!(is_tablet_setting_change_area(slate.as_deref()));
+    // Longer than 128 units: only the first 128 are read.
+    assert_eq!(area(&nul(&"x".repeat(200))), Some("x".repeat(128)));
+    // Exactly 128 units and no NUL: the scan stops at the bound, inside the buffer.
+    assert_eq!(area(&[u16::from(b'y'); 128]), Some("y".repeat(128)));
+    // Unpaired surrogates decode lossily.
+    assert_eq!(
+        area(&[0xD800, u16::from(b'a'), 0]).as_deref(),
+        Some("\u{FFFD}a")
+    );
+}

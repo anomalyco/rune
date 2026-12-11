@@ -30,7 +30,7 @@ fn display_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize)
     let spec = n.text_spec().expect("text spec");
     let flow = n.text_layout().expect("text layout").view();
     let s = core.env.scale;
-    let [ox, oy] = links::origin(n, spec, flow, core.drawn_box(i), s, z);
+    let [ox, oy] = links::origin(core.tree.tables.node_inset(n), spec, flow, core.drawn_box(i), s, z);
     let px = s / z.max(1e-4);
     let (bb, _) = flow
         .range_boxes(start, end, true)
@@ -51,7 +51,7 @@ fn mid(r: [f32; 4]) -> (f32, f32) {
 
 #[test]
 fn on_input_press_keeps_el_and_tx_size_budgets() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
     // Calling on_input_press on a non-input element is a harmless no-op.
     let _plain = el().on_input_press(|_: &mut (), _, _| true);
