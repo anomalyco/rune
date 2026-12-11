@@ -140,6 +140,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
         let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
+        let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
         let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
         let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
@@ -169,6 +170,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             open_document_fd,
             update_selection_ui,
             set_surface_translucent,
+            set_exclude_from_capture,
             target_refresh_hz,
         })
     }
@@ -266,16 +268,25 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
             drop(prev);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
-        let (pending_translucent, should_settle) = HOST.with(|slot| {
+        let (pending_exclude_from_capture, pending_translucent, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
-                return (None, false);
+                return (None, None, false);
             };
             host.stack.pump();
-            (host.take_surface_translucent_sync(env), host.has_initial)
+            (
+                host.take_exclude_from_capture_sync(env),
+                host.take_surface_translucent_sync(env),
+                host.has_initial,
+            )
         });
         if should_settle {
             crate::open_url::incoming::settle();
+        }
+        if let Some((obj, method, exclude)) = pending_exclude_from_capture {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`
+            // is not borrowed.
+            unsafe { bridge::call_void_bool(env, obj.obj(), method, exclude) };
         }
         if let Some((obj, method, translucent)) = pending_translucent {
             // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`

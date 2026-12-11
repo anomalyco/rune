@@ -306,6 +306,19 @@ impl PageStack {
         self.top_page().is_some_and(AndroidPage::transparent)
     }
 
+    /// Whether any currently visible page in the activity requests capture exclusion
+    /// (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
+    /// `WindowHandle::set_exclude_from_capture`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn exclude_from_capture(&self) -> bool {
+        self.visible_stack.iter().any(|&slot| {
+            self.slots
+                .get(slot)
+                .and_then(Option::as_deref)
+                .is_some_and(AndroidPage::exclude_from_capture)
+        })
+    }
+
     #[cfg(any(target_os = "android", test))]
     fn top_page(&self) -> Option<&dyn AndroidPage> {
         let slot = *self.visible_stack.last()?;

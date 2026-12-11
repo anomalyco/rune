@@ -187,6 +187,17 @@ impl PageStack {
         self.visible_stack.last().copied() == Some(slot)
     }
 
+    fn set_slot_exclude_from_capture(&mut self, slot: usize, exclude: bool) -> bool {
+        let Some(Some(page)) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        if page.exclude_from_capture() == exclude {
+            return false;
+        }
+        page.set_exclude_from_capture(exclude);
+        self.visible_stack.contains(&slot)
+    }
+
     fn drain_opened(&mut self) -> bool {
         let mut raw = crate::windows::take_opened();
         for page in self.slots.iter_mut().flatten() {
@@ -231,6 +242,9 @@ impl PageStack {
                 }
                 WakeEvent::ColorScheme(slot, scheme) => {
                     changed |= self.set_slot_color_scheme(slot, scheme);
+                }
+                WakeEvent::ExcludeFromCapture(slot, exclude) => {
+                    changed |= self.set_slot_exclude_from_capture(slot, exclude);
                 }
                 _ => {}
             }

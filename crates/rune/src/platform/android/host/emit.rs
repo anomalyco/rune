@@ -173,6 +173,7 @@ pub(super) fn dispatch_with_target(
     // can re-enter and tear the view down, deleting its global ref.
     let mut pending_ime: Option<(LocalRef, jmethodID, Option<EditorConfig>, Option<[i32; 4]>, bool)> = None;
     let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
+    let mut pending_exclude_from_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
@@ -523,6 +524,7 @@ pub(super) fn dispatch_with_target(
             }
         }
         if !shutdown && !host.state.detached {
+            pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
         }
         if shutdown {
@@ -530,6 +532,12 @@ pub(super) fn dispatch_with_target(
             *borrow = None;
         }
     });
+
+    if let Some((obj, method, exclude)) = pending_exclude_from_capture {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
+        // not borrowed (needed because updating `SurfaceView.setSecure` can synchronously re-enter).
+        unsafe { call_void_bool(env, obj.obj(), method, exclude) };
+    }
 
     if let Some((obj, method, translucent)) = pending_translucent {
         // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is

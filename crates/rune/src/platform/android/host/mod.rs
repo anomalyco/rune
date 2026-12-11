@@ -67,6 +67,7 @@ pub(super) struct ViewBridge {
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
+    pub(super) set_exclude_from_capture: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
 }
 
@@ -85,6 +86,7 @@ pub(super) struct Host {
     surface: Option<AndroidSurface>,
     perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
+    exclude_from_capture: bool,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -109,6 +111,7 @@ impl Host {
             surface: None,
             perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
+            exclude_from_capture: false,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -188,6 +191,30 @@ impl Host {
         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
         unsafe { bridge::clear_link_target(env) };
         self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Returns a pending `RuneView.setExcludeFromCapture(boolean)` call when the combined capture
+    /// exclusion state of visible pages differs from what was last pushed to `RuneView`. Call the
+    /// returned JNI method only after releasing the `HOST` borrow, because toggling
+    /// `SurfaceView.setSecure` on an attached surface can synchronously invoke surface callbacks
+    /// on the UI thread.
+    pub(super) fn take_exclude_from_capture_sync(
+        &mut self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, bool)> {
+        let want = self.stack.exclude_from_capture();
+        if want == self.exclude_from_capture {
+            return None;
+        }
+        self.exclude_from_capture = want;
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_exclude_from_capture.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        unsafe { bridge::LocalRef::promote(env, view.obj) }
+            .map(|obj| (obj, view.set_exclude_from_capture, want))
     }
 
     fn release_native_window(&mut self) {

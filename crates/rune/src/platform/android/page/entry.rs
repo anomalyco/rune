@@ -87,6 +87,7 @@ impl PageEntry {
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
+        let exclude_from_capture = app.exclude_from_capture.unwrap_or(false);
         let keep_running = app.keep_running || secondary;
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
@@ -120,6 +121,7 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            exclude_from_capture,
             color_scheme,
             handle,
             shared,
@@ -181,6 +183,7 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            exclude_from_capture: false,
             color_scheme,
             handle,
             shared: Arc::default(),
@@ -247,6 +250,7 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) keep_running: bool,
     pub(super) start_visible: bool,
     pub(super) transparent: bool,
+    pub(super) exclude_from_capture: bool,
     color_scheme: ColorScheme,
     pub(super) handle: WindowHandle,
     shared: Arc<Shared<S>>,
