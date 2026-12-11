@@ -30,11 +30,10 @@ fn oracle_paint_images(
         let Some(page_src) = images.pages.get(inst.params[0] as usize) else {
             continue;
         };
-        let page = Image {
-            width: page_src.width,
-            data: std::borrow::Cow::Borrowed(&page_src.data),
-            dirty: None,
-        };
+        let page = Image::untracked(
+            page_src.width,
+            std::borrow::Cow::Borrowed(page_src.data()),
+        );
         let clip = Clip::of(inst);
         let b = inst.pixel_bounds(w as i32, h as i32);
         for y in b[1]..b[3] {
@@ -256,11 +255,10 @@ fn tinted_images_straight_and_premul_match_oracle() {
         24,
         make_rgba_pattern(24, 24, |x, y| ((x * 11 + y * 7) % 256) as u8),
     );
-    let page = Image {
-        width: images.pages[p_mask.page].width,
-        data: std::borrow::Cow::Borrowed(&images.pages[p_mask.page].data),
-        dirty: None,
-    };
+    let page = Image::untracked(
+        images.pages[p_mask.page].width,
+        std::borrow::Cow::Borrowed(images.pages[p_mask.page].data()),
+    );
 
     // Even a WHITE tint ([1,1,1,1]) on a 1:1 image must NOT take direct RGBA->BGRA swizzle.
     let mut white_tint = image_inst([4.0, 4.0, 24.0, 24.0], p_mask, sc::IMAGE_FLAG_TINT, 1);
@@ -329,11 +327,10 @@ fn scaled_and_filtered_images_nearest_and_bilinear_match_oracle() {
     // UNIT_SPAN_EPS mismatch (uv[2] slightly below rect[2]) must stay off direct_1to1 and match oracle.
     let mut eps_mismatch = image_inst([10.0, 48.0, 16.0, 16.0], p_src, 0, 1);
     eps_mismatch.uv[2] = 15.999_9;
-    let page = Image {
-        width: images.pages[p_src.page].width,
-        data: std::borrow::Cow::Borrowed(&images.pages[p_src.page].data),
-        dirty: None,
-    };
+    let page = Image::untracked(
+        images.pages[p_src.page].width,
+        std::borrow::Cow::Borrowed(images.pages[p_src.page].data()),
+    );
     assert!(
         PreparedImage::new(&eps_mismatch, &page)
             .expect("valid eps mismatch")
@@ -363,11 +360,10 @@ fn wrapped_images_extend_repeat_mirror_nearest_and_bilinear_match_oracle() {
     let clear = [0.04, 0.06, 0.1, 1.0];
     let mut images = ImageAtlas::default();
     let p_tile = place_pixels(&mut images, 7, 5, make_rgba_pattern(7, 5, |_, _| 255));
-    let page = Image {
-        width: images.pages[p_tile.page].width,
-        data: std::borrow::Cow::Borrowed(&images.pages[p_tile.page].data),
-        dirty: None,
-    };
+    let page = Image::untracked(
+        images.pages[p_tile.page].width,
+        std::borrow::Cow::Borrowed(images.pages[p_tile.page].data()),
+    );
 
     let mut repeat_1to1 = image_inst([4.0, 4.0, 48.0, 40.0], p_tile, 0, sc::IMAGE_WRAP_REPEAT);
     repeat_1to1.border = [11.0, 9.0, 7.0, 5.0];
@@ -428,11 +424,10 @@ fn display_p3_opaque_and_translucent_match_oracle() {
         24,
         make_rgba_pattern(24, 24, |x, _| if x < 12 { 255 } else { 150 }),
     );
-    let page = Image {
-        width: images.pages[p_p3.page].width,
-        data: std::borrow::Cow::Borrowed(&images.pages[p_p3.page].data),
-        dirty: None,
-    };
+    let page = Image::untracked(
+        images.pages[p_p3.page].width,
+        std::borrow::Cow::Borrowed(images.pages[p_p3.page].data()),
+    );
 
     let p3_straight = image_inst([6.0, 6.0, 24.0, 24.0], p_p3, sc::IMAGE_FLAG_DISPLAY_P3, 1);
     assert!(

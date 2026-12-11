@@ -9,6 +9,7 @@ use std::time::Duration;
 use toml_edit::{DocumentMut, Item};
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::glob;
 use crate::watch::Snapshot;
 
@@ -173,7 +174,7 @@ fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
         Ok(file) => file,
         Err(err) if is_missing_or_dir(&err, path) => return Ok(false),
         Err(err) => {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "failed to read {}: {err}",
                 path.display()
             )));
@@ -190,7 +191,7 @@ fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
             .unwrap_or(0),
     );
     file.read_to_end(&mut bytes)
-        .map_err(|err| CliError::new(format!("failed to read {}: {err}", path.display())))?;
+        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", path.display())))?;
     // Close the read handle before replacing the file via rename on Windows.
     drop(file);
     atomic_write(path, &bytes)?;
