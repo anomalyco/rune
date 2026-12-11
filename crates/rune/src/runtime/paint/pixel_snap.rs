@@ -342,6 +342,7 @@ impl LayerSnap {
         self.to.to_bits() == other.to.to_bits()
             && self.near.to_bits() == other.near.to_bits()
             && self.rigid.map(f32::to_bits) == other.rigid.map(f32::to_bits)
+            && self.shift.map(f32::to_bits) == other.shift.map(f32::to_bits)
             && self.shift_y.to_bits() == other.shift_y.to_bits()
             && self.outs[0].1.to_bits() == other.outs[0].1.to_bits()
             && self.outs[1].1.to_bits() == other.outs[1].1.to_bits()
@@ -351,7 +352,7 @@ impl LayerSnap {
 
     #[inline]
     fn hash_bits(&self, h: &mut impl std::hash::Hasher) {
-        for v in [self.to, self.near, self.rigid[0], self.rigid[1], self.shift_y] {
+        for v in [self.to, self.near, self.rigid[0], self.rigid[1], self.shift[0], self.shift[1], self.shift_y] {
             h.write_u32(v.to_bits());
         }
         for (map, w) in self.outs {

@@ -34,11 +34,10 @@ impl RuntimeCore {
             return None;
         }
         let plan = if r.inh == inh {
-            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
-                let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-                if !(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]) || pcold.rigid_corr != [0.0; 2] {
-                    return None;
-                }
+            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
+                && (!(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]) || pcold.rigid_corr != [0.0; 2])
+            {
+                return None;
             }
             None
         } else {
