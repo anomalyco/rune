@@ -7,8 +7,9 @@
 //! GDI clip region (`HRGN`), and execute a single atomic clipped `BitBlt` over the union bounds.
 //!
 //! When the input is empty, reduces to one rectangle, exceeds `MAX_CLIP_RECTS` disjoint regions,
-//! or covers at least 60% of its union bounding box, presentation falls back cleanly to a plain
-//! single bounding-box `BitBlt`.
+//! or exceeds the clipped-area threshold (60% on small bounding boxes, raised to 85% whenever
+//! clipping skips at least 256 KiB / 65,536 clean pixels), presentation falls back cleanly to a
+//! plain single bounding-box `BitBlt`.
 
 /// Maximum number of pairwise-disjoint clip rectangles used for a single clipped GDI `BitBlt`.
 ///
@@ -16,11 +17,23 @@
 /// coalescing fall back to a plain single bounding-box `BitBlt`.
 pub(crate) const MAX_CLIP_RECTS: usize = 8;
 
-/// Clipped presentation activates only when the disjoint dirty area is strictly less than
-/// `CLIP_AREA_NUM / CLIP_AREA_DEN` (60%) of the union bounding-box area.
+/// Clipped presentation activates on small bounding boxes when the disjoint dirty area is strictly
+/// less than `CLIP_AREA_NUM / CLIP_AREA_DEN` (60%) of the union bounding-box area.
 pub(crate) const CLIP_AREA_NUM: u64 = 3;
 /// Denominator for [`CLIP_AREA_NUM`].
 pub(crate) const CLIP_AREA_DEN: u64 = 5;
+
+/// Raised clipped-area cutoff (`LARGE_SKIP_CLIP_AREA_NUM / LARGE_SKIP_CLIP_AREA_DEN` = 85%) used
+/// whenever clipping skips at least [`LARGE_SKIP_MIN_PIXELS`] (256 KiB of BGRA8 pixels), keeping
+/// L-shaped or multi-region scroll/sidebar updates clipped instead of reverting to a full-window
+/// `BitBlt`.
+pub(crate) const LARGE_SKIP_CLIP_AREA_NUM: u64 = 17;
+/// Denominator for [`LARGE_SKIP_CLIP_AREA_NUM`].
+pub(crate) const LARGE_SKIP_CLIP_AREA_DEN: u64 = 20;
+
+/// Minimum clean pixel area skipped by clipping (`65,536` px = `256 KiB` at 4 B/px) required to
+/// raise the clipped-area cutoff from 60% to 85%.
+pub(crate) const LARGE_SKIP_MIN_PIXELS: u64 = 65_536;
 
 /// Half-open pixel rectangle `[x0, x1) x [y0, y1)` clamped to client/DIB bounds and guaranteed
 /// non-empty (`x1 > x0 && y1 > y0`) and representable as Win32 `i32` coordinates.
@@ -82,8 +95,8 @@ pub(crate) enum BlitPlan {
     /// One unclipped `BitBlt` over `bounds`.
     Bounds(PixelRect),
     /// One clipped `BitBlt` over `bounds` constrained by the union of the `len` pairwise-disjoint
-    /// rectangles in `rects[..len]` (`2 <= len <= MAX_CLIP_RECTS`), strictly smaller than 60% of
-    /// `bounds`.
+    /// rectangles in `rects[..len]` (`2 <= len <= MAX_CLIP_RECTS`), below the area threshold (60%
+    /// on small bounds, or 85% when clipping skips at least 256 KiB / 65,536 clean pixels).
     Clipped {
         bounds: PixelRect,
         rects: [PixelRect; MAX_CLIP_RECTS],
@@ -144,8 +157,9 @@ const fn should_coalesce(a: PixelRect, b: PixelRect) -> bool {
 ///
 /// Uses stack storage only (zero heap allocations). Returns `BlitPlan::Clipped` only when
 /// `2..=MAX_CLIP_RECTS` pairwise-disjoint rectangles remain after clamping and coalescing and
-/// their total area is strictly less than 60% of the union bounding box; otherwise returns
-/// `BlitPlan::Empty` or `BlitPlan::Bounds`.
+/// their total area is strictly below the area cutoff (60%, or 85% when clipping skips at least
+/// `LARGE_SKIP_MIN_PIXELS` clean pixels); otherwise returns `BlitPlan::Empty` or
+/// `BlitPlan::Bounds`.
 pub(crate) fn plan_damage(rects: &[[u32; 4]], size: (u32, u32)) -> BlitPlan {
     let (width, height) = size;
     if rects.is_empty() || width == 0 || height == 0 {
@@ -202,9 +216,13 @@ pub(crate) fn plan_damage(rects: &[[u32; 4]], size: (u32, u32)) -> BlitPlan {
 
     let disjoint_area: u64 = disjoint[..len].iter().map(|r| r.area()).sum();
     let bbox_area = bounds.area();
-    if u128::from(disjoint_area) * u128::from(CLIP_AREA_DEN)
-        >= u128::from(bbox_area) * u128::from(CLIP_AREA_NUM)
-    {
+    let skipped_pixels = bbox_area.saturating_sub(disjoint_area);
+    let (num, den) = if skipped_pixels >= LARGE_SKIP_MIN_PIXELS {
+        (LARGE_SKIP_CLIP_AREA_NUM, LARGE_SKIP_CLIP_AREA_DEN)
+    } else {
+        (CLIP_AREA_NUM, CLIP_AREA_DEN)
+    };
+    if u128::from(disjoint_area) * u128::from(den) >= u128::from(bbox_area) * u128::from(num) {
         return BlitPlan::Bounds(bounds);
     }
 
