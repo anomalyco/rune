@@ -11,6 +11,8 @@ import android.os.Bundle
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 
@@ -114,18 +116,50 @@ open class RuneActivity : Activity() {
             dispatchViewIntent(intent)
         }
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            val cb = OnBackInvokedCallback {
+        registerBackCallback()
+    }
+
+    private fun registerBackCallback() {
+        if (Build.VERSION.SDK_INT < 33 || backCallback != null || isDestroyed || !::runeView.isInitialized) {
+            return
+        }
+        val cb: OnBackInvokedCallback = if (Build.VERSION.SDK_INT >= 34) {
+            Api34BackCallback.create(runeView, ::onUnhandledBack)
+        } else {
+            OnBackInvokedCallback {
                 if (!runeView.handleBack()) {
                     onUnhandledBack()
                 }
             }
-            backCallback = cb
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                cb,
-            )
         }
+        backCallback = cb
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(
+            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            cb,
+        )
+    }
+
+    private fun unregisterBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return
+        }
+        val cb = backCallback as? OnBackInvokedCallback ?: return
+        backCallback = null
+        try {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+        } catch (_: Throwable) {
+            // Ignore teardown races if the window dispatcher is already unavailable.
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        registerBackCallback()
+    }
+
+    override fun onDetachedFromWindow() {
+        unregisterBackCallback()
+        super.onDetachedFromWindow()
     }
 
     override fun onStart() {
@@ -300,12 +334,7 @@ open class RuneActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            (backCallback as? OnBackInvokedCallback)?.let { cb ->
-                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
-            }
-            backCallback = null
-        }
+        unregisterBackCallback()
         if (::displayFeatures.isInitialized) {
             displayFeatures.stop()
         }
@@ -335,6 +364,36 @@ open class RuneActivity : Activity() {
             }
         }
         super.onDestroy()
+    }
+
+    /** Isolated API 34+ helper so ART on API 26–33 never verifies `OnBackAnimationCallback`. */
+    private object Api34BackCallback {
+        fun create(
+            view: RuneView,
+            onUnhandled: () -> Unit,
+        ): OnBackInvokedCallback = object : OnBackAnimationCallback {
+            override fun onBackStarted(backEvent: BackEvent) {
+                view.handleBackStarted(backEvent.touchY, backEvent.swipeEdge)
+            }
+
+            override fun onBackProgressed(backEvent: BackEvent) {
+                view.handleBackProgressed(
+                    backEvent.progress,
+                    backEvent.touchY,
+                    backEvent.swipeEdge,
+                )
+            }
+
+            override fun onBackCancelled() {
+                view.handleBackCancelled()
+            }
+
+            override fun onBackInvoked() {
+                if (!view.handleBackCommitted()) {
+                    onUnhandled()
+                }
+            }
+        }
     }
 
     companion object {

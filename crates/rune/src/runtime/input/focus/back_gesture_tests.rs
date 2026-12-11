@@ -1,0 +1,317 @@
+//! Headless `Runtime` tests for predictive back gesture dispatch (`BackGestureEvent`,
+//! `BackSwipeEdge`, `El::on_back_gesture`, `App::on_back_gesture`, `Runtime::back_gesture`).
+
+use crate::{
+    App, AppSpec, BackGestureEvent, BackSwipeEdge, Cx, El, Env, Runtime, col, el,
+};
+
+#[test]
+fn predictive_back_started_progressed_cancelled_and_committed_lifecycles() {
+    #[derive(Default)]
+    struct Nav {
+        log: Vec<BackGestureEvent>,
+        progress: f32,
+        depth: usize,
+    }
+
+    let spec = AppSpec::new(
+        "Nav",
+        (360.0, 800.0),
+        || Nav { log: Vec::new(), progress: 0.0, depth: 2 },
+        |s: &Nav, _: &mut Cx<Nav>| {
+            col().key("root").w_full().h_full().child(
+                el().key("page")
+                    .w_full()
+                    .h_full()
+                    .pl(s.progress * 80.0)
+                    .on_back_gesture(|st: &mut Nav, ev, _| {
+                        st.log.push(ev);
+                        match ev {
+                            BackGestureEvent::Started { .. } => {
+                                st.progress = 0.0;
+                                true
+                            }
+                            BackGestureEvent::Progressed { progress, .. } => {
+                                st.progress = progress;
+                                true
+                            }
+                            BackGestureEvent::Cancelled => {
+                                st.progress = 0.0;
+                                true
+                            }
+                            BackGestureEvent::Committed => {
+                                st.progress = 0.0;
+                                if st.depth > 1 {
+                                    st.depth -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    }),
+            )
+        },
+    );
+
+    let mut rt = App::new(spec).headless_runtime((360.0, 800.0), Env::default());
+    rt.frame(0.0);
+
+    // 1. Started -> Progressed (0.2 -> 0.8) -> Cancelled leaves depth unchanged and resets progress.
+    assert!(rt.back_gesture(BackGestureEvent::Started {
+        touch_y: 220.0,
+        edge: BackSwipeEdge::Left,
+    }));
+    assert!(rt.back_gesture(BackGestureEvent::Progressed {
+        progress: 0.2,
+        touch_y: 224.0,
+        edge: BackSwipeEdge::Left,
+    }));
+    assert_eq!(rt.state.progress, 0.2);
+    assert!(rt.back_gesture(BackGestureEvent::Progressed {
+        progress: 0.8,
+        touch_y: 230.0,
+        edge: BackSwipeEdge::Left,
+    }));
+    assert_eq!(rt.state.progress, 0.8);
+    assert!(rt.back_gesture(BackGestureEvent::Cancelled));
+    assert_eq!(rt.state.progress, 0.0);
+    assert_eq!(rt.state.depth, 2);
+
+    // 2. Started -> Progressed -> Committed pops the in-app page and consumes the commit.
+    assert!(rt.back_gesture(BackGestureEvent::Started {
+        touch_y: 300.0,
+        edge: BackSwipeEdge::Right,
+    }));
+    assert!(rt.back_gesture(BackGestureEvent::Progressed {
+        progress: 0.6,
+        touch_y: 310.0,
+        edge: BackSwipeEdge::Right,
+    }));
+    assert_eq!(rt.state.progress, 0.6);
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.progress, 0.0);
+    assert_eq!(rt.state.depth, 1);
+
+    // 3. At root (depth == 1), Committed declines (returns false) so host fallback runs.
+    assert!(!rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.depth, 1);
+    assert_eq!(
+        rt.state.log,
+        vec![
+            BackGestureEvent::Started { touch_y: 220.0, edge: BackSwipeEdge::Left },
+            BackGestureEvent::Progressed { progress: 0.2, touch_y: 224.0, edge: BackSwipeEdge::Left },
+            BackGestureEvent::Progressed { progress: 0.8, touch_y: 230.0, edge: BackSwipeEdge::Left },
+            BackGestureEvent::Cancelled,
+            BackGestureEvent::Started { touch_y: 300.0, edge: BackSwipeEdge::Right },
+            BackGestureEvent::Progressed { progress: 0.6, touch_y: 310.0, edge: BackSwipeEdge::Right },
+            BackGestureEvent::Committed,
+            BackGestureEvent::Committed,
+        ],
+    );
+}
+
+#[test]
+fn predictive_back_clamps_out_of_range_progress_and_ignores_nan() {
+    let spec = AppSpec::new(
+        "Clamp",
+        (360.0, 800.0),
+        Vec::<BackGestureEvent>::new,
+        |_, _| el(),
+    );
+    let mut rt = App::new(spec)
+        .on_back_gesture(|log, ev, _| {
+            log.push(ev);
+            true
+        })
+        .headless_runtime((360.0, 800.0), Env::default());
+    rt.frame(0.0);
+
+    // NaN progress is ignored completely without invoking any handler.
+    assert!(!rt.back_gesture(BackGestureEvent::Progressed {
+        progress: f32::NAN,
+        touch_y: 100.0,
+        edge: BackSwipeEdge::Left,
+    }));
+    assert!(rt.state.is_empty());
+
+    // Negative and > 1.0 progress values clamp cleanly into 0.0..=1.0; non-finite touch_y -> 0.0.
+    assert!(rt.back_gesture(BackGestureEvent::Progressed {
+        progress: -0.35,
+        touch_y: f32::NAN,
+        edge: BackSwipeEdge::Left,
+    }));
+    assert!(rt.back_gesture(BackGestureEvent::Progressed {
+        progress: 1.45,
+        touch_y: f32::INFINITY,
+        edge: BackSwipeEdge::Right,
+    }));
+    assert!(rt.back_gesture(BackGestureEvent::Started {
+        touch_y: f32::NEG_INFINITY,
+        edge: BackSwipeEdge::Right,
+    }));
+
+    assert_eq!(
+        rt.state,
+        vec![
+            BackGestureEvent::Progressed { progress: 0.0, touch_y: 0.0, edge: BackSwipeEdge::Left },
+            BackGestureEvent::Progressed { progress: 1.0, touch_y: 0.0, edge: BackSwipeEdge::Right },
+            BackGestureEvent::Started { touch_y: 0.0, edge: BackSwipeEdge::Right },
+        ],
+    );
+}
+
+#[test]
+fn predictive_back_routes_topmost_element_first_respects_modal_disabled_and_falls_back_to_app() {
+    #[derive(Default)]
+    struct State {
+        log: Vec<&'static str>,
+        top_consumes: bool,
+        lower_consumes: bool,
+        app_consumes: bool,
+        show_modal: bool,
+        disable_top: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .on_back_gesture(|st: &mut State, _, _| {
+                st.log.push("lower");
+                st.lower_consumes
+            })
+            .child(
+                el().key("top")
+                    .size(100.0, 100.0)
+                    .disabled(s.disable_top)
+                    .on_back_gesture(|st: &mut State, _, _| {
+                        st.log.push("top");
+                        st.top_consumes
+                    }),
+            );
+        if s.show_modal {
+            root = root.child(
+                el().key("modal")
+                    .size(200.0, 200.0)
+                    .modal(true, |_: &mut State| {})
+                    .on_back_gesture(|st: &mut State, _, _| {
+                        st.log.push("modal");
+                        true
+                    }),
+            );
+        }
+        root
+    }
+
+    let spec = AppSpec::new(
+        "Order",
+        (360.0, 800.0),
+        || State {
+            log: Vec::new(),
+            top_consumes: true,
+            lower_consumes: true,
+            app_consumes: true,
+            show_modal: false,
+            disable_top: false,
+        },
+        view,
+    );
+    let mut rt = App::new(spec)
+        .on_back_gesture(|st, _, _| {
+            st.log.push("app");
+            st.app_consumes
+        })
+        .headless_runtime((360.0, 800.0), Env::default());
+    rt.frame(0.0);
+
+    // Topmost element consumes and stops lower + app.
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.log, ["top"]);
+
+    // Top declines -> lower consumes.
+    rt.state.log.clear();
+    rt.state.top_consumes = false;
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.log, ["top", "lower"]);
+
+    // Top and lower decline -> App::on_back_gesture consumes.
+    rt.state.log.clear();
+    rt.state.lower_consumes = false;
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.log, ["top", "lower", "app"]);
+
+    // All decline -> returns false.
+    rt.state.log.clear();
+    rt.state.app_consumes = false;
+    assert!(!rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.log, ["top", "lower", "app"]);
+
+    // Disabled top is skipped; modal blocks behind-modal handlers.
+    rt.update(|s, _| {
+        s.log.clear();
+        s.disable_top = true;
+        s.lower_consumes = true;
+    });
+    rt.frame(0.0);
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.log, ["lower"]);
+
+    rt.update(|s, _| {
+        s.log.clear();
+        s.show_modal = true;
+    });
+    rt.frame(0.0);
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.log, ["modal"]);
+}
+
+#[test]
+fn predictive_back_respects_live_only_reentrancy_and_keeps_el_node_sizes_packed() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 B on 64-bit");
+        assert_eq!(
+            std::mem::size_of::<crate::runtime::Node>(),
+            144,
+            "Node must remain 144 B on 64-bit",
+        );
+    }
+
+    // Plain button without on_back_gesture must keep HandlersRare unallocated.
+    let plain = el().on_press(|_: &mut ()| {});
+    assert!(plain.handlers.get().unwrap().rare.is_empty());
+
+    let mut rt = Runtime::new(
+        0usize,
+        |_, _| {
+            el().key("box").on_back_gesture(|count: &mut usize, _, tx| {
+                *count += 1;
+                tx.live_only();
+                true
+            })
+        },
+        (200.0, 200.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let gen_before = rt.core().commit_generation();
+
+    // Re-entrancy guard blocks nested dispatch.
+    rt.core_mut().kbd.in_back_gesture = true;
+    assert!(!rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state, 0);
+    rt.core_mut().kbd.in_back_gesture = false;
+
+    // live_only skips view rebuild while still updating state and returning true.
+    assert!(rt.back_gesture(BackGestureEvent::Progressed {
+        progress: 0.5,
+        touch_y: 80.0,
+        edge: BackSwipeEdge::Left,
+    }));
+    assert_eq!(rt.state, 1);
+    assert!(!rt.core().needs_commit());
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit_generation(), gen_before);
+}

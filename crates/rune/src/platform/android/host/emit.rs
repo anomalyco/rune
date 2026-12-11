@@ -382,6 +382,16 @@ pub(super) fn dispatch_with_target(
                         apply_view_schedule(env, &host.bridge, next);
                     }
                 }
+                Effect::DispatchBackGesture(gesture) => {
+                    let consumed = host.stack.handle_back_gesture(gesture) == BackOutcome::Consumed;
+                    if gesture.is_commit() {
+                        consumed_back = consumed;
+                    }
+                    let follow = machine::step(&mut host.state, Event::BackDone { consumed });
+                    for next in follow {
+                        apply_view_schedule(env, &host.bridge, next);
+                    }
+                }
                 Effect::FinishComposition => {
                     host.stack.finish_composition();
                     host.stack.clear_ime_window();

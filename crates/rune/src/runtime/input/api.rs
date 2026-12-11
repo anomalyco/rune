@@ -274,6 +274,27 @@ impl<S: 'static> Runtime<S> {
         /// assert!(rt.state);
         /// ```
         driver pub fn perform_magic_tap(&mut self) -> bool;
+        /// Dispatches a predictive back gesture event (`Started`, `Progressed`, `Cancelled`, or
+        /// `Committed`) through live, enabled, modal-allowed
+        /// [`El::on_back_gesture`](crate::El::on_back_gesture) handlers topmost-first, falling
+        /// back to [`App::on_back_gesture`](crate::App::on_back_gesture).
+        ///
+        /// Clamps `Progressed::progress` into `0.0..=1.0` and ignores `NaN` progress updates
+        /// (returning `false`). Returns `true` only when a handler consumed the event.
+        ///
+        /// ```
+        /// # use rune::{App, AppSpec, BackGestureEvent, BackSwipeEdge, Env, el};
+        /// let spec = AppSpec::new("Nav", (360.0, 800.0), || Vec::<BackGestureEvent>::new(), |_, _| el());
+        /// let mut rt = App::new(spec)
+        ///     .on_back_gesture(|log, ev, _| { log.push(ev); true })
+        ///     .headless_runtime((360.0, 800.0), Env::default());
+        /// rt.frame(0.0);
+        /// assert!(rt.back_gesture(BackGestureEvent::Started { touch_y: 200.0, edge: BackSwipeEdge::Left }));
+        /// assert!(rt.back_gesture(BackGestureEvent::Progressed { progress: 0.5, touch_y: 200.0, edge: BackSwipeEdge::Left }));
+        /// assert!(rt.back_gesture(BackGestureEvent::Cancelled));
+        /// assert_eq!(rt.state.len(), 3);
+        /// ```
+        driver pub fn back_gesture(&mut self, event: crate::BackGestureEvent) -> bool;
         #[cfg(any(all(target_os = "ios", feature = "accessibility"), test))]
         driver pub(crate) fn perform_magic_tap_node(&mut self, target: accesskit::NodeId) -> bool;
 

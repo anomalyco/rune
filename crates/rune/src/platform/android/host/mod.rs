@@ -31,6 +31,7 @@ use super::surface::AndroidSurface;
 
 use self::emit::post_wake_from_any_thread;
 
+mod back;
 mod emit;
 mod insets;
 mod jni;

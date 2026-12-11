@@ -46,6 +46,46 @@ impl El {
         self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
         self
     }
+    /// Receives predictive back gesture events (`Started`, `Progressed`, `Cancelled`, `Committed`)
+    /// on Android 14+ (`OnBackAnimationCallback`, with `Committed` fallback on older Android
+    /// versions) and in headless tests via [`Runtime::back_gesture`](crate::Runtime::back_gesture).
+    ///
+    /// Live, enabled, modal-allowed elements hear back gestures topmost-first (matching
+    /// [`El::on_escape`] stacking order), before [`App::on_back_gesture`](crate::App::on_back_gesture).
+    /// Return `true` to consume the event (stopping lower handlers and, on
+    /// [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed), preventing fallback to
+    /// `Key::Escape`, page pop, or system back); return `false` to decline.
+    ///
+    /// ```
+    /// # use rune::{BackGestureEvent, BackSwipeEdge, Env, Runtime, el};
+    /// let mut rt = Runtime::new(
+    ///     0.0f32,
+    ///     |_, _| el().key("page").on_back_gesture(|p: &mut f32, ev, _| {
+    ///         match ev {
+    ///             BackGestureEvent::Progressed { progress, .. } => { *p = progress; true }
+    ///             BackGestureEvent::Cancelled => { *p = 0.0; true }
+    ///             BackGestureEvent::Started { .. } | BackGestureEvent::Committed => true,
+    ///         }
+    ///     }),
+    ///     (200.0, 200.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// assert!(rt.back_gesture(BackGestureEvent::Progressed {
+    ///     progress: 0.4,
+    ///     touch_y: 100.0,
+    ///     edge: BackSwipeEdge::Left,
+    /// }));
+    /// assert_eq!(rt.state, 0.4);
+    /// ```
+    pub fn on_back_gesture<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.handlers.on_back_gesture =
+            Some(Rc::new(move |s, ev, tx| f(downcast::<S>(s), ev, tx)));
+        self
+    }
     /// Like [`El::on_escape`], but preserves any previously installed escape handler on this
     /// element instead of overwriting it.
     ///

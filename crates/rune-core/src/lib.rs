@@ -3,6 +3,7 @@
 //! background requests, launch marks, app directories, and preferences, with no GPU or windowing
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
+pub mod back_gesture;
 pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;
@@ -33,6 +34,7 @@ pub mod tok;
 pub mod tracked;
 pub mod vector;
 
+pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
 pub use color::Color;
 pub use color::oklch;

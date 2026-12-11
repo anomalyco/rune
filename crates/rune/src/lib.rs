@@ -305,7 +305,7 @@ pub use render::{
     warm_gpu_cache, warm_gpu_with,
 };
 pub use rune_core::{
-    Affine2, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode, DiagnosticGuard,
+    Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode, DiagnosticGuard,
     DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo, DotLottieArchive,
     DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl,
     LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep,
@@ -313,7 +313,7 @@ pub use rune_core::{
     Selector, SelectorInvalidator, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey,
     Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp,
     VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape,
-    VectorSink, VectorStep, VectorStroke, blend_mode, clear_diagnostic_hook, color, color_matrix,
+    VectorSink, VectorStep, VectorStroke, back_gesture, blend_mode, clear_diagnostic_hook, color, color_matrix,
     diagnostic, dirs, env, gradient, growth, is_dotlottie_bytes, latest, live, machine, marks,
     on_diagnostic, prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked,
     vector,

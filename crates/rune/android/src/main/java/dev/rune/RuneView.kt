@@ -1963,8 +1963,31 @@ open class RuneView @JvmOverloads constructor(
         if (!detached) nativeDisplayFeatures(packed, density)
     }
 
-    /** Returns true if Rune consumed Back (routed as Escape); false lets the Activity go back. */
+    /** Returns true if Rune consumed Back (routed via back gesture / Escape); false lets the Activity go back. */
     fun handleBack(): Boolean = !detached && nativeBack()
+
+    /** Forwards Android 14+ predictive back `onBackStarted` to Rune. */
+    fun handleBackStarted(touchYPx: Float, swipeEdge: Int) {
+        if (!detached) nativeBackStarted(touchYPx, swipeEdge)
+    }
+
+    /** Forwards Android 14+ predictive back `onBackProgressed` to Rune. */
+    fun handleBackProgressed(progress: Float, touchYPx: Float, swipeEdge: Int) {
+        if (!detached) nativeBackProgressed(progress, touchYPx, swipeEdge)
+    }
+
+    /** Forwards Android 14+ predictive back `onBackCancelled` to Rune. */
+    fun handleBackCancelled() {
+        if (!detached) nativeBackCancelled()
+    }
+
+    /**
+     * Forwards Android 14+ predictive back `onBackInvoked` (commit) to Rune.
+     *
+     * Returns `true` if Rune consumed the commit; `false` lets the Activity run its unhandled-back
+     * fallback.
+     */
+    fun handleBackCommitted(): Boolean = !detached && nativeBackCommitted()
 
     /**
      * Called by Rust (UI thread) to position or hide native selection handles, the drag magnifier,
@@ -2099,6 +2122,10 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativePause()
     private external fun nativeStop()
     private external fun nativeBack(): Boolean
+    private external fun nativeBackStarted(touchYPx: Float, swipeEdge: Int)
+    private external fun nativeBackProgressed(progress: Float, touchYPx: Float, swipeEdge: Int)
+    private external fun nativeBackCancelled()
+    private external fun nativeBackCommitted(): Boolean
     private external fun nativeTouch(
         action: Int,
         flags: Int,

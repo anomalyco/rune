@@ -408,6 +408,7 @@ fn same_handlers_rare(
         on_spellcheck_languages,
         modal,
         on_escape,
+        on_back_gesture,
         key_layer,
         key_layer_up,
         menu_bar_key,
@@ -469,6 +470,7 @@ fn same_handlers_rare(
     a.modal.is_none()
         && modal.is_none()
         && opt_rc_eq(&a.on_escape, on_escape)
+        && opt_rc_eq(&a.on_back_gesture, on_back_gesture)
         && opt_rc_eq(&a.key_layer, key_layer)
         && opt_rc_eq(&a.key_layer_up, key_layer_up)
         && opt_rc_eq(&a.menu_bar_key, menu_bar_key)

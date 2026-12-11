@@ -8,7 +8,7 @@ use std::ops::{Deref, DerefMut};
 
 use crate::cold::{Cold, Empty};
 use crate::el::{
-    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
+    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
     LayoutTxFn, MagicTapFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
     SelectionCopy, VirtualDocumentCopy, VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
 };
@@ -143,6 +143,8 @@ pub(crate) struct HandlersRare {
     pub modal: Option<ModalSpec>,
     /// `El::on_escape`: what closes this open surface (a popover) on Escape.
     pub on_escape: Option<PressFn>,
+    /// `El::on_back_gesture`: predictive back gesture handler (`Started`, `Progressed`, `Cancelled`, `Committed`).
+    pub on_back_gesture: Option<BackGestureFn>,
     /// `El::key_layer`: keyboard layer for an open popup while another element keeps focus.
     pub key_layer: Option<InputKeyFn>,
     /// `El::key_layer_up`: key-up counterpart to `El::key_layer`.
@@ -416,6 +418,7 @@ impl Empty for HandlersRare {
         on_spellcheck_languages: None,
         modal: None,
         on_escape: None,
+        on_back_gesture: None,
         key_layer: None,
         key_layer_up: None,
         menu_bar_key: None,

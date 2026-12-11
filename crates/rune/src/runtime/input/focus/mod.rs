@@ -5,6 +5,9 @@ use crate::edit::Key;
 
 pub(in crate::runtime) mod access_keys;
 mod keys;
+mod back_gesture;
+#[cfg(test)]
+mod back_gesture_tests;
 mod link_focus;
 mod magic_tap;
 #[cfg(test)]

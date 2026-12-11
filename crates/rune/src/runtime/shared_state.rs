@@ -522,6 +522,7 @@ pub(crate) fn shared_window_parts<S: 'static>(
     });
     core.host.has_on_frame_landed = hooks.on_frame_landed.is_some();
     hooks.on_ime = spec.on_ime;
+    hooks.on_back_gesture = spec.on_back_gesture;
     hooks.turn_scope = turn_scope;
 
     (core, hooks)
