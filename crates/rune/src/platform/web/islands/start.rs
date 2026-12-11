@@ -256,6 +256,10 @@ impl IslandManager {
                 wake.clone(),
                 live_wake,
             );
+            if let Some(href) = super::super::current_url() {
+                crate::platform::web_history::set_live_page_url(Some(&href));
+            }
+            app.rt_mut().enable_live_page_url();
             let frame_reports = crate::frame::encoded::FrameReports::with_observability(
                 on_frame_encoded,
                 observability.wants_stages(),
@@ -334,6 +338,7 @@ impl IslandManager {
                 }
                 font_window.request_redraw();
             });
+            let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());
             *slot.running.borrow_mut() = Some(Running {
                 draw: Draw::Gpu(side), app, shared: slot.shared.clone(),
                 clock: crate::frame::clock::FrameClock::new(now),
@@ -344,7 +349,7 @@ impl IslandManager {
                 lifecycle,
                 #[cfg(debug_assertions)]
                 _dev_state,
-                _font_watch, _menus: menus, shortcuts, input,
+                _font_watch, _location_watch, _menus: menus, shortcuts, input,
                 web_images: Default::default(), clipboard, frame_capture, in_canvas: Default::default(),
             });
             slot.window.request_redraw();

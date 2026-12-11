@@ -79,6 +79,8 @@ pub(crate) mod text_scale;
 pub(crate) mod wayland;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
+#[path = "platform/web_math/history.rs"]
+pub(crate) mod web_history;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod web_math;
 #[cfg(target_os = "windows")]

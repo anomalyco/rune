@@ -562,6 +562,106 @@ export function assignLink(href) {
     location.assign(href);
 }
 
+// Active location watchers updated whenever `pushUrl` / `replaceUrl` or `syncLocation` observes a
+// programmatic history mutation, so subsequent Back/Forward `popstate` + `hashchange` events
+// compare against the post-navigation URL and double-fires for one navigation deliver once.
+const locationWatchers = new Set();
+
+function syncLocationWatchers(href) {
+    for (const sync of locationWatchers) sync(href);
+}
+
+// Current page URL (`window.location.href`), or '' when unavailable.
+export function currentUrl() {
+    try {
+        const href = globalThis.window?.location?.href ?? globalThis.location?.href;
+        return typeof href === 'string' ? href : '';
+    } catch {
+        return '';
+    }
+}
+
+function resolveSameOriginHistoryUrl(url) {
+    const base = currentUrl() || globalThis.document?.baseURI;
+    if (!base) throw new Error('Page location is unavailable.');
+    const parsed = new URL(url, base);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Unsupported history URL scheme.');
+    }
+    const pageOrigin = globalThis.window?.location?.origin ?? globalThis.location?.origin;
+    if (pageOrigin && parsed.origin !== pageOrigin) {
+        throw new Error('History URL must match the page origin.');
+    }
+    return parsed.href;
+}
+
+function updateHistory(url, replace) {
+    const href = resolveSameOriginHistoryUrl(url);
+    const hist = globalThis.window?.history ?? globalThis.history;
+    const method = replace ? 'replaceState' : 'pushState';
+    if (!hist || typeof hist[method] !== 'function') {
+        throw new Error('Browser history API is unavailable.');
+    }
+    const beforeHref = currentUrl();
+    try {
+        if (replace) hist.replaceState(null, '', href);
+        else hist.pushState(null, '', href);
+    } catch (err) {
+        throw new Error(err?.message || String(err));
+    }
+    const afterHref = currentUrl();
+    const next = (afterHref && afterHref !== beforeHref) ? afterHref : href;
+    syncLocationWatchers(next);
+    return next;
+}
+
+// Pushes a same-origin URL via `history.pushState`, catching `SecurityError` cleanly and
+// returning the resolved absolute URL.
+export function pushUrl(url) {
+    return updateHistory(url, false);
+}
+
+// Replaces the current same-origin URL via `history.replaceState`, catching `SecurityError`
+// cleanly and returning the resolved absolute URL.
+export function replaceUrl(url) {
+    return updateHistory(url, true);
+}
+
+// Synchronizes active `watchLocation` deduplication state with the current `window.location.href`
+// (e.g. after `App::same_tab_router` mutated `history` directly) and returns it.
+export function syncLocation() {
+    const href = currentUrl();
+    if (href) syncLocationWatchers(href);
+    return href;
+}
+
+// Subscribes to `popstate` and `hashchange` on `window`, deduplicating consecutive identical URLs
+// (such as a browser firing both `popstate` and `hashchange` for one hash navigation). Returns a
+// dispose callback that removes both listeners.
+export function watchLocation(callback) {
+    let disposed = false;
+    let lastHref = currentUrl();
+    const sync = href => { lastHref = href; };
+    locationWatchers.add(sync);
+    const notify = () => {
+        if (disposed) return;
+        const href = currentUrl();
+        if (!href || href === lastHref) return;
+        lastHref = href;
+        callback(href);
+    };
+    const target = globalThis.window ?? globalThis;
+    target.addEventListener('popstate', notify);
+    target.addEventListener('hashchange', notify);
+    return () => {
+        if (disposed) return;
+        disposed = true;
+        locationWatchers.delete(sync);
+        target.removeEventListener('popstate', notify);
+        target.removeEventListener('hashchange', notify);
+    };
+}
+
 export function objectUrl(bytes, type) {
     // `bytes` may be a view over shared wasm memory (threaded builds), which
     // `Blob` rejects; copy into an unshared buffer first, matching `printPdf`.

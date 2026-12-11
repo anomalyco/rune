@@ -80,6 +80,15 @@ pub(crate) struct HostState {
     pub(crate) window_opacity: Option<crate::window::opacity::OpacityRequest>,
     /// Key of the window hosting this runtime (`Cx::window_key`, `Tx::window_key`).
     pub(in crate::runtime) window_key: Option<Rc<str>>,
+    /// Current browser page URL (`Cx::current_url`, `Runtime::current_url`), seeded on web
+    /// startup and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and
+    /// `Tx::replace_url`.
+    pub(in crate::runtime) current_url: Option<Rc<str>>,
+    /// Whether this live web runtime mirrors the shared thread-local live page URL cell so
+    /// reentrant `web::push_url` / `web::replace_url` calls update `Cx::current_url` immediately.
+    pub(in crate::runtime) syncs_live_page_url: bool,
+    /// Last `web_history::live_page_url_gen()` synced into `current_url`.
+    pub(in crate::runtime) live_url_gen: u64,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
     pub(crate) window_title: Title,
     /// Per-window native color scheme requested via `Tx::set_color_scheme`, taken by the host.
@@ -143,6 +152,8 @@ pub(crate) struct HostState {
     pub(crate) minimize: crate::window::Minimize,
     /// Links handlers asked to open that this runtime left unopened (`Runtime::take_url_requests`).
     url_requests: Vec<String>,
+    /// History updates (`Tx::push_url` / `Tx::replace_url`) recorded in headless runs (`Runtime::take_history_requests`).
+    history_requests: Vec<crate::open_url::HistoryRequest>,
     /// Local paths handlers asked to open or reveal that this runtime left unopened (`Runtime::take_path_requests`).
     path_requests: Vec<crate::open_path::PathRequest>,
     /// Schemes `AppHandle::register_url_scheme` asked to claim that this runtime left alone (`Runtime::take_url_scheme_requests`).
@@ -313,6 +324,9 @@ impl HostState {
             window_frame: None,
             window_opacity: None,
             window_key: None,
+            current_url: None,
+            syncs_live_page_url: false,
+            live_url_gen: 0,
             window_title: Default::default(),
             window_color_scheme: None,
             color_scheme: crate::ColorScheme::System,
@@ -340,6 +354,7 @@ impl HostState {
             hold_frame: None,
             minimize: Default::default(),
             url_requests: Vec::new(),
+            history_requests: Vec::new(),
             path_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             open_urls_natively: false,
@@ -430,6 +445,18 @@ impl HostState {
     #[inline]
     pub(crate) fn push_url_request(&mut self, url: String) {
         self.url_requests.push(url);
+    }
+
+    /// Takes browser history mutations (`Tx::push_url` / `Tx::replace_url`) recorded in headless
+    /// runs and tests.
+    #[inline]
+    pub(crate) fn take_history_requests(&mut self) -> Vec<crate::open_url::HistoryRequest> {
+        std::mem::take(&mut self.history_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_history_request(&mut self, req: crate::open_url::HistoryRequest) {
+        self.history_requests.push(req);
     }
 
     #[inline]

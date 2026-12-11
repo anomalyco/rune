@@ -1,0 +1,89 @@
+//! Browser history (`popstate` / `hashchange`) listener guard and URL synchronization for
+//! [`Running`].
+
+use std::{cell::RefCell, rc::Weak, sync::Arc};
+
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use winit::window::Window;
+
+use crate::platform::web_history::UrlSyncOutcome;
+
+use super::{Draw, Running, page, platform};
+
+/// Guard keeping `window` `popstate` and `hashchange` listeners and the host's programmatic URL
+/// sync hook active while a web app or sibling island is running, removing all of them on drop.
+pub(super) struct LocationWatch {
+    dispose: js_sys::Function,
+    _cb: Closure<dyn FnMut(String)>,
+    sync_id: u64,
+}
+
+impl LocationWatch {
+    pub(super) fn start(running: Weak<RefCell<Option<Running>>>, window: Arc<Window>) -> Self {
+        let (cb_running, cb_window) = (running.clone(), window.clone());
+        let cb = Closure::<dyn FnMut(String)>::new(move |href: String| {
+            crate::platform::web_history::set_live_page_url(Some(&href));
+            let Some(running) = cb_running.upgrade() else { return };
+            let Ok(mut running) = running.try_borrow_mut() else {
+                page::defer_url_sync(&href);
+                return;
+            };
+            if let Some(r) = &mut *running && r.on_location_change(&href) {
+                cb_window.request_redraw();
+            }
+        });
+        let dispose = platform::watch_location(cb.as_ref().unchecked_ref());
+        let sync_id = page::register_url_sync(move |href| {
+            let Some(rc) = running.upgrade() else {
+                return UrlSyncOutcome::Gone;
+            };
+            let Ok(mut guard) = rc.try_borrow_mut() else {
+                return UrlSyncOutcome::Deferred;
+            };
+            let Some(r) = &mut *guard else {
+                return UrlSyncOutcome::Deferred;
+            };
+            if r.sync_programmatic_url(href) {
+                window.request_redraw();
+            }
+            UrlSyncOutcome::Synced
+        });
+        Self { dispose, _cb: cb, sync_id }
+    }
+}
+
+impl Drop for LocationWatch {
+    fn drop(&mut self) {
+        page::unregister_url_sync(self.sync_id);
+        self.dispose.call0(&JsValue::UNDEFINED).ok();
+    }
+}
+
+impl Running {
+    /// Applies a browser `popstate` / `hashchange` URL change, returning whether to request a frame.
+    pub(super) fn on_location_change(&mut self, href: &str) -> bool {
+        if matches!(self.draw, Draw::TerminalFailed) {
+            return false;
+        }
+        if !self.app.apply_url_change(href) {
+            return false;
+        }
+        self.frame_touch.mark_full();
+        true
+    }
+
+    /// Synchronizes `Cx::current_url` after a programmatic `rune::web::push_url` /
+    /// `rune::web::replace_url`, returning whether to request a redraw.
+    pub(super) fn sync_programmatic_url(&mut self, href: &str) -> bool {
+        if matches!(self.draw, Draw::TerminalFailed) {
+            return false;
+        }
+        let changed = self.app.rt_mut().sync_programmatic_url(href);
+        let in_canvas_changed = self.in_canvas.manager.sync_programmatic_url(href);
+        if !changed && !in_canvas_changed && !self.app.rt().needs_commit() {
+            return false;
+        }
+        self.frame_touch.mark_full();
+        true
+    }
+}

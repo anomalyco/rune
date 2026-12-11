@@ -206,6 +206,10 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| super::web_math::platform_events::apply_visibility(rt, app, shared, event))
     }
 
+    pub(super) fn apply_url_change(&mut self, url: &str) -> bool {
+        self.driver(|rt, app| rt.notify_url_change(app, url))
+    }
+
     pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
         self.driver(|rt, app| rt.resolve_popup(app, picked))
     }

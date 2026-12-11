@@ -451,6 +451,13 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_url_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_requests() }
 
+    /// Takes the browser history updates queued by [`Tx::push_url`] and [`Tx::replace_url`]
+    /// that this runtime recorded in headless runs and tests.
+    #[inline(always)]
+    pub fn take_history_requests(&mut self) -> Vec<crate::HistoryRequest> {
+        self.core_mut().host.take_history_requests()
+    }
+
     /// Takes the schemes [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme)
     /// asked to claim that this runtime didn't claim with the system (lowercased, in order): all
     /// of them in headless runs and tests, none in a live window.

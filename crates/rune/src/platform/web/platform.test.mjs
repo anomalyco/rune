@@ -2229,3 +2229,128 @@ test('installPageLifecycle coordinates beforeunload across multiple mounted isla
     assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
     assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
 });
+
+function installHistoryEnv(initialHref, { pushError = null, replaceError = null } = {}) {
+    const win = new FakeEventTarget();
+    const state = {
+        href: initialHref,
+        calls: [],
+    };
+    const loc = {
+        get href() { return state.href; },
+        get origin() { return new URL(state.href).origin; },
+    };
+    const hist = {
+        pushState(data, title, url) {
+            state.calls.push({ op: 'push', data, title, url });
+            if (pushError) throw pushError;
+            state.href = new URL(url, state.href).href;
+        },
+        replaceState(data, title, url) {
+            state.calls.push({ op: 'replace', data, title, url });
+            if (replaceError) throw replaceError;
+            state.href = new URL(url, state.href).href;
+        },
+    };
+    win.location = loc;
+    win.history = hist;
+    const doc = { get baseURI() { return state.href; } };
+    Object.defineProperty(globalThis, 'window', { value: win, configurable: true });
+    Object.defineProperty(globalThis, 'location', { value: loc, configurable: true });
+    Object.defineProperty(globalThis, 'history', { value: hist, configurable: true });
+    Object.defineProperty(globalThis, 'document', { value: doc, configurable: true });
+    return { win, state };
+}
+
+test('currentUrl reads startup deep link and watchLocation delivers Back/Forward popstate with hashchange deduplication and teardown cleanup', () => {
+    const { win, state } = installHistoryEnv('https://app.example/items/42?tab=details#top');
+    assert.equal(platform.currentUrl(), 'https://app.example/items/42?tab=details#top');
+
+    const delivered = [];
+    const dispose = platform.watchLocation(href => delivered.push(href));
+
+    // Duplicate event for the initial URL does not fire.
+    win.dispatchEvent({ type: 'popstate' });
+    assert.deepEqual(delivered, []);
+
+    // Back navigation fires popstate and then hashchange for the same URL: delivered once.
+    state.href = 'https://app.example/items/42?tab=details#summary';
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.deepEqual(delivered, ['https://app.example/items/42?tab=details#summary']);
+
+    // Hash-only navigation firing hashchange alone still delivers.
+    state.href = 'https://app.example/items/42?tab=details#comments';
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.deepEqual(delivered, [
+        'https://app.example/items/42?tab=details#summary',
+        'https://app.example/items/42?tab=details#comments',
+    ]);
+
+    // Programmatic pushUrl / replaceUrl update history without firing watchLocation,
+    // and pressing Back afterward still delivers the previous URL.
+    const pushed = platform.pushUrl('/settings');
+    assert.equal(pushed, 'https://app.example/settings');
+    assert.equal(platform.currentUrl(), 'https://app.example/settings');
+    assert.equal(delivered.length, 2);
+
+    const replaced = platform.replaceUrl('?section=audio#vol');
+    assert.equal(replaced, 'https://app.example/settings?section=audio#vol');
+    assert.equal(platform.currentUrl(), 'https://app.example/settings?section=audio#vol');
+    assert.equal(delivered.length, 2);
+    assert.deepEqual(
+        state.calls.map(c => [c.op, c.url]),
+        [
+            ['push', 'https://app.example/settings'],
+            ['replace', 'https://app.example/settings?section=audio#vol'],
+        ],
+    );
+
+    // Back to previous URL after pushUrl/replaceUrl delivers once.
+    state.href = 'https://app.example/items/42?tab=details#comments';
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.equal(delivered.length, 3);
+    assert.equal(delivered[2], 'https://app.example/items/42?tab=details#comments');
+
+    // syncLocation keeps watcher in step when external/same_tab_router code calls history.pushState directly.
+    state.href = 'https://app.example/external';
+    assert.equal(platform.syncLocation(), 'https://app.example/external');
+    state.href = 'https://app.example/items/42?tab=details#comments';
+    win.dispatchEvent({ type: 'popstate' });
+    assert.equal(delivered.length, 4);
+
+    // Teardown removes both popstate and hashchange listeners and is idempotent.
+    dispose();
+    dispose();
+    assert.equal(win.listeners.get('popstate')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('hashchange')?.length ?? 0, 0);
+    state.href = 'https://app.example/after-dispose';
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.equal(delivered.length, 4);
+});
+
+test('pushUrl and replaceUrl reject cross-origin or non-HTTP URLs and catch browser SecurityError cleanly', () => {
+    const { state } = installHistoryEnv('https://app.example/home');
+
+    assert.throws(() => platform.pushUrl('https://evil.example/phish'), /origin/i);
+    assert.throws(() => platform.replaceUrl('http://app.example/downgrade'), /origin/i);
+    assert.throws(() => platform.pushUrl('javascript:alert(1)'), /scheme/i);
+    assert.throws(() => platform.replaceUrl('mailto:user@example.com'), /scheme/i);
+    assert.equal(state.calls.length, 0);
+    assert.equal(platform.currentUrl(), 'https://app.example/home');
+
+    // Browser SecurityError from history.pushState / replaceState is caught cleanly without updating watcher state.
+    const secErr = new DOMException('Blocked by sandboxed origin', 'SecurityError');
+    const sec = installHistoryEnv('https://app.example/home', { pushError: secErr, replaceError: secErr });
+    const seen = [];
+    const dispose = platform.watchLocation(href => seen.push(href));
+    assert.throws(() => platform.pushUrl('/blocked'), /sandboxed origin/);
+    assert.throws(() => platform.replaceUrl('/blocked'), /sandboxed origin/);
+    assert.equal(platform.currentUrl(), 'https://app.example/home');
+    sec.state.href = 'https://app.example/back';
+    sec.win.dispatchEvent({ type: 'popstate' });
+    assert.deepEqual(seen, ['https://app.example/back']);
+    dispose();
+});

@@ -75,6 +75,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_mods(&mut self, mods: crate::Mods, tx: &mut Tx) -> bool;
     fn has_on_visibility(&self) -> bool;
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx);
+    fn has_on_url_change(&self) -> bool;
+    fn on_url_change(&mut self, url: &str, tx: &mut Tx);
     fn has_on_file_drag(&self) -> bool;
     fn on_file_drag(&mut self, active: bool, tx: &mut Tx);
     fn has_on_frame_landed(&self) -> bool;
@@ -118,6 +120,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
     pub(crate) on_frame_landed: Option<crate::app::OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
@@ -147,6 +150,7 @@ impl<S: 'static> RuntimeHooks<S> {
             on_key_up_capture: None,
             on_mods: None,
             on_visibility: None,
+            on_url_change: None,
             on_file_drag: None,
             on_frame_landed: None,
             on_ime: None,
@@ -350,6 +354,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx) {
         if let Some(f) = self.hooks.on_visibility {
             app_call!(f, self.state, visible, tx);
+        }
+    }
+
+    fn has_on_url_change(&self) -> bool {
+        self.hooks.on_url_change.is_some()
+    }
+
+    fn on_url_change(&mut self, url: &str, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_url_change {
+            app_call!(f, self.state, url, tx);
         }
     }
 

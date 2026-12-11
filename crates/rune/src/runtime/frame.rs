@@ -254,6 +254,8 @@ impl RuntimeCore {
         let mut live_woke = self.take_live_wake();
         // Another window may have switched the font families since this one's last frame.
         self.follow_font_families();
+        // Sync live page URL in case a programmatic `web::push_url` / `replace_url` ran reentrantly.
+        self.sync_live_page_url();
         for v in self.commit.virtuals.values_mut() { v.frame_begins(); }
         self.frame.cache_counts = crate::FrameCacheCounts::default();
         let (memo_hits0, memo_misses0) = self.commit.memo_counts();

@@ -332,6 +332,23 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, runs when the browser moves through history (`popstate`) or changes the URL
+    /// fragment (`hashchange`), delivering the new absolute URL (`window.location.href`) so a
+    /// single-page app stays synchronized with Back and Forward navigation.
+    ///
+    /// Consecutive identical URLs (such as a browser firing both `popstate` and `hashchange` for
+    /// one hash navigation) are deduplicated and delivered once. Programmatic updates via
+    /// [`Tx::push_url`](crate::Tx::push_url) and [`Tx::replace_url`](crate::Tx::replace_url)
+    /// update [`Cx::current_url`](crate::Cx::current_url) without re-firing this hook, matching
+    /// the browser History API. Read the initial deep-link URL before frame 1 with
+    /// [`Cx::current_url`](crate::Cx::current_url) or `rune::web::current_url()`. Ignored on
+    /// live native windows; testable in headless runs with
+    /// [`Runtime::notify_url_change`](crate::Runtime::notify_url_change).
+    pub fn on_url_change(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
+        self.runtime.on_url_change = Some(f);
+        self
+    }
+
     /// On web, runs on the browser's main thread when the page permanently falls back off the GPU
     /// or exhausts GPU recovery (initial async GPU acquisition failure including a rejected
     /// software/fallback adapter under [`crate::CpuFirst::Auto`], async shader rejection,

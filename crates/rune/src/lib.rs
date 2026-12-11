@@ -215,7 +215,7 @@ pub use message_dialog::{
 pub use native_menu::{AboutPanel, MenuError, MenuItem};
 pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
-pub use open_url::OpenUrlError;
+pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
 pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};
 pub use overlay::options::{

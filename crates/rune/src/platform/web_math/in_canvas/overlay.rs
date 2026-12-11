@@ -114,6 +114,7 @@ impl PendingWebOverlay {
             core.set_window_key(Some(spec.name));
             core.set_os_drag(false);
             core.host.open_urls_natively = true;
+            core.enable_live_page_url();
             core.frame.set_record_events(false);
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
             core.set_renderer_kind(crate::RendererKind::Cpu);

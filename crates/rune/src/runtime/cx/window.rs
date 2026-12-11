@@ -27,6 +27,30 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn window_key(&self) -> Option<&str> { self.core.window_key() }
+    /// The browser page's current URL (`window.location.href`) on web, seeded at startup before
+    /// the first frame (for deep links) and kept synchronized across `popstate`, `hashchange`,
+    /// [`Tx::push_url`](crate::Tx::push_url), and [`Tx::replace_url`](crate::Tx::replace_url).
+    ///
+    /// Returns `None` on native platforms and in standalone headless
+    /// [`Runtime`](crate::Runtime)s until set via
+    /// [`Runtime::set_current_url`](crate::Runtime::set_current_url),
+    /// [`Runtime::notify_url_change`](crate::Runtime::notify_url_change), or
+    /// [`Tx::push_url`](crate::Tx::push_url) / [`Tx::replace_url`](crate::Tx::replace_url).
+    /// Views and memos rebuild automatically whenever the current URL changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let key = if cx.current_url() == Some("https://example.com/notes/42") { "note-42" } else { "other" };
+    ///     el().key(key).w(100.0).h(20.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_current_url(Some("https://example.com/notes/42"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("note-42").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn current_url(&self) -> Option<&str> { self.core.current_url() }
     /// The window's content size in view points `(width, height)` that this commit lays out into
     /// (the headless viewport in headless runs, the stage size in an open playground, or the
     /// browser layout viewport in `App::web_document`, divided by [`Self::zoom`]).

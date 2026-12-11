@@ -123,6 +123,9 @@ impl RuntimeCore {
     }
 
     pub(super) fn build_measurement<'a>(&'a mut self, mode: MeasureMode<'a>) -> (Measurement<'a>, &'a mut TextSystem) {
+        if self.sync_live_page_url() {
+            self.commit.set_state_unchanged(false);
+        }
         let window_size = self.cx_window_size();
         let (
             app, committing, hold_windows, full, content_sizing, content_limits,
@@ -197,6 +200,7 @@ impl Measurement<'_> {
         cx::CxCore {
             env: self.env,
             window_key: self.window_key.clone(),
+            current_url: self.current_url.clone(),
             a11y_active: self.a11y_active,
             a11y_read: Default::default(),
             titlebar_inset: self.titlebar_inset,

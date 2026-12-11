@@ -22,10 +22,14 @@ struct Page {
     /// The app to start once the running one has gone.
     next: Option<(Quitting, Start)>,
     router: Option<std::rc::Rc<dyn Fn(&str) -> bool>>,
+    url_wake: Option<winit::event_loop::EventLoopProxy<super::Wake>>,
     host: Option<ActiveHost>,
 }
 
-thread_local! { static PAGE: RefCell<Page> = RefCell::default(); }
+thread_local! {
+    static PAGE: RefCell<Page> = RefCell::default();
+    static URL_SYNC: RefCell<crate::platform::web_history::UrlSyncHub> = RefCell::default();
+}
 
 const BUSY: &str = "a Rune app is already running on this page; call its AppHandle::quit before starting another";
 
@@ -93,9 +97,12 @@ pub(super) fn vacate() {
     let next = PAGE.with_borrow_mut(|page| {
         page.live = None;
         page.router = None;
+        page.url_wake = None;
         page.host = None;
         page.next.take()
     });
+    URL_SYNC.with_borrow_mut(crate::platform::web_history::UrlSyncHub::clear);
+    crate::platform::web_history::clear_live_page_url();
     if let Some((_, start)) = next {
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(e) = start() { super::error(&e, None, false, false); }
@@ -107,6 +114,65 @@ pub(super) fn vacate() {
 pub(super) fn route(href: &str) -> bool {
     let router = PAGE.with_borrow(|page| page.router.clone());
     router.is_some_and(|route| route(href))
+}
+
+/// Installs the active browser event-loop proxy used to schedule deferred URL sync passes when a
+/// programmatic `push_url` / `replace_url` runs while a host's `Running` cell is borrowed.
+pub(super) fn set_url_wake(proxy: winit::event_loop::EventLoopProxy<super::Wake>) {
+    PAGE.with_borrow_mut(|page| {
+        page.url_wake = Some(proxy);
+    });
+}
+
+fn wake_url_sync() {
+    let proxy = PAGE.with_borrow(|page| page.url_wake.clone());
+    if let Some(proxy) = proxy {
+        proxy.send_event(super::Wake::SyncUrl).ok();
+    }
+}
+
+/// Registers a live web host's (primary app or sibling island) URL sync hook so programmatic
+/// `rune::web::push_url` / `rune::web::replace_url` calls synchronize every mounted view.
+pub(super) fn register_url_sync(
+    sync: impl Fn(&str) -> crate::platform::web_history::UrlSyncOutcome + 'static,
+) -> u64 {
+    URL_SYNC.with_borrow_mut(|hub| hub.register(sync))
+}
+
+/// Removes a host's URL sync registration when its `LocationWatch` drops.
+pub(super) fn unregister_url_sync(id: u64) {
+    URL_SYNC.with_borrow_mut(|hub| hub.unregister(id));
+}
+
+/// Updates the shared live page URL cell synchronously and fans out `href` to every live host
+/// (primary + sibling islands). When any host is currently borrowed (reentrant call inside a
+/// handler), schedules `Wake::SyncUrl` so it catches up once its borrow unwinds.
+pub(super) fn sync_url(href: &str) {
+    let deferred = URL_SYNC.with(|hub| {
+        crate::platform::web_history::UrlSyncHub::dispatch_cell(hub, href)
+    });
+    if deferred {
+        wake_url_sync();
+    }
+}
+
+/// Latches `href` for deferred synchronization when a location event arrived while a host's
+/// `Running` cell was already borrowed.
+pub(super) fn defer_url_sync(href: &str) {
+    let deferred = URL_SYNC.with(|hub| {
+        crate::platform::web_history::UrlSyncHub::defer_cell(hub, href)
+    });
+    if deferred {
+        wake_url_sync();
+    }
+}
+
+/// Flushes any deferred URL synchronization once the browser event loop is idle.
+pub(super) fn flush_url_sync() {
+    let still_deferred = URL_SYNC.with(crate::platform::web_history::UrlSyncHub::flush_cell);
+    if still_deferred {
+        wake_url_sync();
+    }
 }
 
 /// What Rune changed on the page, to put back when the app ends.

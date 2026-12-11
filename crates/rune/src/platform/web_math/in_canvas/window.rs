@@ -304,6 +304,7 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
             core.set_os_drag(false);
             core.set_live_waker(live_wake);
             core.host.open_urls_natively = true;
+            core.enable_live_page_url();
             core.frame.set_record_events(false);
             let _ = core.set_window_origin((content[0], content[1]));
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);

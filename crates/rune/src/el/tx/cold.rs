@@ -197,6 +197,8 @@ tx_cold_fields! {
             dispatch_actions: Vec<String>,
             playground: Vec<crate::playground::Request>,
             open_urls: Vec<crate::open_url::Link>,
+            /// `Tx::push_url` / `Tx::replace_url`, in call order.
+            history_urls: Vec<crate::open_url::HistoryRequest>,
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
