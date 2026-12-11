@@ -4,11 +4,17 @@ mod custom_elision;
 mod elision;
 mod leaf_measure;
 
-pub(in crate::runtime) use custom_elision::{clamped_custom, custom_first_line_width, truncated_custom};
+pub(in crate::runtime) use custom_elision::{
+    clamped_custom, clamped_custom_with_limit, custom_first_line_width,
+    try_layout_custom_clamped_probe, truncated_custom,
+};
 pub(crate) use elision::Elision;
-pub(in crate::runtime) use elision::{clamped, truncated};
+pub(in crate::runtime) use elision::{
+    clamped, layout_clamped_columns_for_measure, layout_clamped_final, layout_clamped_for_measure,
+    truncated,
+};
 #[cfg(test)]
-pub(in crate::runtime) use elision::last_line_width;
+pub(in crate::runtime) use elision::{clamp_probe_stats, last_line_width, reset_clamp_probe_stats};
 #[cfg(test)]
 use elision::{cut_bounds, has_pill_overlap};
 pub(in crate::runtime) use leaf_measure::{

@@ -522,3 +522,271 @@ fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
     zero.frame(0.0);
     assert_eq!(zero.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count(), 0);
 }
+
+#[test]
+fn huge_one_mb_single_line_and_multiline_clamp_stay_bounded_with_exact_parity() {
+    use crate::text;
+
+    fn run_clamp(content: String, width: f32) -> (String, Option<Elision>, usize, f32, usize, usize, Option<String>) {
+        struct S {
+            content: String,
+            width: f32,
+        }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            col().w_full().child(
+                text(s.content.as_str())
+                    .key("t")
+                    .w(s.width)
+                    .font(style())
+                    .selectable(true)
+                    .max_lines(3),
+            )
+        }
+        reset_clamp_probe_stats();
+        let mut rt = Runtime::new(S { content, width }, view, (width, 400.0), Env::new(true, 2.0));
+        rt.set_srgb_blend(false);
+        rt.frame(0.0);
+        let (max_layout_bytes, max_cut_bytes) = clamp_probe_stats();
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let c = &n.text().unwrap().content;
+        let shown = match n.elided {
+            Some(e) => [&c[..e.head], "…", &c[e.tail..]].concat(),
+            None => c.to_string(),
+        };
+        let lines = n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len();
+        let h = n.target[3] - n.target[1];
+        let a11y = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t")).and_then(|e| e.text);
+        (shown, n.elided, lines, h, max_layout_bytes, max_cut_bytes, a11y)
+    }
+
+    // 1. 1 MB single-line prose (zero newlines) matches a short unbounded reference prefix identically.
+    let single_unit = "alpha beta gamma delta epsilon zeta eta theta ";
+    let huge_single = single_unit.repeat((1_048_576 / single_unit.len()) + 1);
+    assert!(huge_single.len() >= 1_048_576);
+    let ref_single = single_unit.repeat(24);
+    let (h_shown, h_e, h_lines, h_h, h_lay_b, h_cut_b, h_a11y) = run_clamp(huge_single.clone(), 400.0);
+    let (r_shown, r_e, r_lines, r_h, _, _, _) = run_clamp(ref_single, 400.0);
+    assert_eq!(h_shown, r_shown, "1 MB single-line clamp must match reference output exactly");
+    assert_eq!((h_lines, h_h), (3, 48.0));
+    assert_eq!((h_lines, h_h), (r_lines, r_h));
+    assert_eq!(h_e.map(|e| e.head), r_e.map(|e| e.head));
+    assert_eq!(h_e.map(|e| e.tail), Some(huge_single.len()));
+    assert_eq!(h_a11y.as_deref(), Some(huge_single.as_str()), "a11y/tools keep full 1 MB string");
+    assert!(
+        h_lay_b < 16_384 && h_cut_b < 16_384,
+        "1 MB single-line clamp laid out {h_lay_b}B and segmented {h_cut_b}B"
+    );
+
+    // 2. 1 MB single unbroken token (zero spaces, zero newlines) stays bounded and matches prefix.
+    let huge_token = "a".repeat(1_048_576);
+    let ref_token = "a".repeat(1000);
+    let (ht_shown, ht_e, ht_lines, ht_h, ht_lay_b, ht_cut_b, _) = run_clamp(huge_token.clone(), 400.0);
+    let (rt_shown, rt_e, rt_lines, rt_h, _, _, _) = run_clamp(ref_token, 400.0);
+    assert_eq!(ht_shown, rt_shown, "1 MB unbroken token must match reference output exactly");
+    assert_eq!((ht_lines, ht_h), (rt_lines, rt_h));
+    assert_eq!(ht_e.map(|e| e.head), rt_e.map(|e| e.head));
+    assert!(
+        ht_lay_b < 16_384 && ht_cut_b < 16_384,
+        "1 MB unbroken token laid out {ht_lay_b}B and segmented {ht_cut_b}B"
+    );
+
+    // 3. 1 MB multi-line log (LF and CRLF) fast-cuts after 3 hard line breaks.
+    let line_unit = "2026-12-11 INFO request ok\n";
+    let huge_multi = line_unit.repeat((1_048_576 / line_unit.len()) + 1);
+    assert!(huge_multi.len() >= 1_048_576);
+    let ref_multi = line_unit.repeat(10);
+    let (hm_shown, hm_e, hm_lines, hm_h, hm_lay_b, hm_cut_b, _) = run_clamp(huge_multi.clone(), 400.0);
+    let (rm_shown, rm_e, rm_lines, rm_h, _, _, _) = run_clamp(ref_multi, 400.0);
+    assert_eq!(hm_shown, rm_shown, "1 MB multi-line clamp must match reference output exactly");
+    assert_eq!((hm_lines, hm_h), (3, 48.0));
+    assert_eq!((hm_lines, hm_h), (rm_lines, rm_h));
+    assert_eq!(hm_e.map(|e| e.head), rm_e.map(|e| e.head));
+    assert!(
+        hm_lay_b < 512 && hm_cut_b < 512,
+        "1 MB multi-line fast-cut must touch <512B, laid out {hm_lay_b}B and segmented {hm_cut_b}B"
+    );
+
+    // 4. Repeat commit reuses cached elision (0 shapes) and resize stays bounded.
+    struct ResizeS {
+        content: String,
+        width: f32,
+    }
+    fn resize_view(s: &ResizeS, _: &mut Cx<ResizeS>) -> El {
+        col().w_full().child(text(s.content.as_str()).key("t").w(s.width).font(style()).selectable(true).max_lines(3))
+    }
+    let mut rt = Runtime::new(ResizeS { content: huge_single.clone(), width: 400.0 }, resize_view, (400.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let shaped_after_first = rt.text.shaped;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.text.shaped, shaped_after_first, "repeat commit reuses cached 1 MB elision");
+
+    reset_clamp_probe_stats();
+    rt.update(|s, _| s.width = 240.0);
+    rt.frame(2.0 / 60.0);
+    let (resize_lay_b, resize_cut_b) = clamp_probe_stats();
+    assert!(
+        resize_lay_b < 16_384 && resize_cut_b < 16_384,
+        "resize of 1 MB clamped text must stay bounded: lay={resize_lay_b}B cut={resize_cut_b}B"
+    );
+
+    // Selecting all still copies the full 1 MB string across the ellipsis.
+    let r = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().target;
+    rt.pointer_move(r[0] + 10.0, r[1] + 8.0);
+    rt.pointer_down(r[0] + 10.0, r[1] + 8.0);
+    rt.pointer_up(r[0] + 10.0, r[1] + 8.0);
+    rt.frame(3.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.selected_text().as_deref(), Some(huge_single.as_str()));
+}
+
+#[test]
+fn huge_one_mb_middle_and_head_elision_bound_both_ends() {
+    use crate::{MiddleTruncate, text};
+
+    let middle_fill = "segment ".repeat(131_072);
+    let huge = format!("Start report header {middle_fill} final_budget_v3.xlsx");
+    assert!(huge.len() >= 1_048_576);
+    let small_fill = "segment ".repeat(85);
+    let ref_s = format!("Start report header {small_fill} final_budget_v3.xlsx");
+
+    fn run(content: String) -> [(String, usize, usize, usize); 3] {
+        struct S {
+            content: String,
+        }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            col().w_full().child(
+                col().w(260.0)
+                    .child(text(s.content.as_str()).key("mid").font(style()).max_lines(3).elide_middle())
+                    .child(
+                        text(s.content.as_str())
+                            .key("mid_tail")
+                            .font(style())
+                            .max_lines(3)
+                            .elide_middle_with(MiddleTruncate::tail(20).ellipsis("...")),
+                    )
+                    .child(text(s.content.as_str()).key("head").font(style()).max_lines(3).elide_head()),
+            )
+        }
+        reset_clamp_probe_stats();
+        let mut rt = Runtime::new(S { content }, view, (320.0, 400.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let (max_lay, max_cut) = clamp_probe_stats();
+        let extract = |key: &str| {
+            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let c = &n.text().unwrap().content;
+            let e = n.elided.expect(key);
+            let ell = e.ellipsis_str(n.text().unwrap());
+            let shown = [&c[..e.head], ell, &c[e.tail..]].concat();
+            let lines = n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len();
+            (shown, lines, max_lay, max_cut)
+        };
+        [extract("mid"), extract("mid_tail"), extract("head")]
+    }
+
+    let huge_res = run(huge);
+    let ref_res = run(ref_s);
+    for (label, h, r) in [("mid", &huge_res[0], &ref_res[0]), ("mid_tail", &huge_res[1], &ref_res[1]), ("head", &huge_res[2], &ref_res[2])] {
+        assert_eq!(h.0, r.0, "{label}: 1 MB output must match reference output identically");
+        assert_eq!(h.1, 3, "{label}: must fill 3 lines");
+        assert!(
+            h.2 < 16_384 && h.3 < 16_384,
+            "{label}: 1 MB middle/head clamp must stay bounded (lay={}B cut={}B)",
+            h.2,
+            h.3
+        );
+    }
+    assert!(huge_res[0].0.starts_with("Start report") && huge_res[0].0.ends_with(".xlsx"));
+    assert!(huge_res[1].0.ends_with("final_budget_v3.xlsx") && huge_res[1].0.contains("..."));
+    assert!(huge_res[2].0.starts_with('…') && huge_res[2].0.ends_with("final_budget_v3.xlsx"));
+}
+
+#[test]
+fn bounded_clamp_handles_combining_marks_zwj_emoji_cjk_and_rtl() {
+    use crate::text;
+
+    let combining = format!("e{} {}", "\u{0301}".repeat(4000), "word ".repeat(200_000));
+    let emoji = "👩‍👩‍👧‍👦 cafe\u{0301} 🇯🇵 ".repeat(35_000);
+    let rtl = "שלום עולם בדיקה ארוכה של טקסט בעברית ".repeat(25_000);
+    let cjk = "漢字仮名交じり文の折り返し確認テスト。".repeat(25_000);
+
+    for (label, content, is_rtl, max_bytes_cap) in [
+        ("combining", combining, false, 65_536usize),
+        ("emoji", emoji, false, 32_768),
+        ("rtl", rtl, true, 32_768),
+        ("cjk", cjk, false, 32_768),
+    ] {
+        struct S {
+            content: String,
+            is_rtl: bool,
+        }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let mut t = text(s.content.as_str()).key("t").w(280.0).font(style()).max_lines(3);
+            if s.is_rtl {
+                t = t.dir(crate::Direction::Rtl);
+            }
+            col().w_full().child(t)
+        }
+        reset_clamp_probe_stats();
+        let mut rt = Runtime::new(S { content: content.clone(), is_rtl }, view, (320.0, 400.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let (max_lay, max_cut) = clamp_probe_stats();
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let e = n.elided.expect(label);
+        let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
+        assert_eq!(l.len(), 3, "{label}: clamped to 3 lines");
+        assert!(content.is_char_boundary(e.head), "{label}: valid UTF-8 boundary");
+        // Verify cut lands on a true extended grapheme boundary by inspecting the local prefix.
+        let check_end = (e.head + 64).min(content.len());
+        let check_end = content.ceil_char_boundary(check_end);
+        let local_bounds: Vec<usize> = content[..check_end].grapheme_indices(true).map(|(i, _)| i).chain([check_end]).collect();
+        assert!(local_bounds.contains(&e.head), "{label}: cut {} split a grapheme cluster", e.head);
+        assert!(
+            max_lay < max_bytes_cap && max_cut < max_bytes_cap,
+            "{label}: stayed bounded (lay={max_lay}B cut={max_cut}B cap={max_bytes_cap}B)"
+        );
+    }
+}
+
+#[test]
+fn bounded_mixed_bidi_auto_matches_full_layout() {
+    use crate::text;
+    let content = format!("(2026-12-11) [001] — {}", "שלום עולם 1234 בדיקה ABC-5678 טקסט 90 ".repeat(600));
+    fn view(s: &String, _: &mut Cx<String>) -> El {
+        col().w_full().child(text(s.as_str()).key("t").w(280.0).font(style()).max_lines(3))
+    }
+    reset_clamp_probe_stats();
+    let mut rt = Runtime::new(content.clone(), view, (320.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let (max_lay, max_cut) = clamp_probe_stats();
+    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let spec = n.text().unwrap();
+    assert_eq!(spec.dir(), crate::el::TextDir::Auto);
+    let b_e = n.elided.expect("bounded mixed-BiDi must clamp");
+    let b_lay = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
+
+    let mut full_rt = Runtime::new((), |_: &(), _: &mut Cx<()>| col(), (320.0, 400.0), Env::new(true, 2.0));
+    let (scale, max_w) = (2.0, 280.0 * 2.0);
+    let wrap = Some(max_w + commit::text_layout::FIT_SLACK);
+    let uncut = full_rt.text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, parley::Alignment::Start);
+    let (f_lay, f_e) = commit::text_layout::clamped(&mut full_rt.text, spec, &content, scale, max_w, &uncut).unwrap();
+    let visual = |l: &Layout<Ink>| {
+        l.lines().map(|line| {
+            let runs: Vec<_> = line.items().filter_map(|it| match it {
+                parley::PositionedLayoutItem::GlyphRun(gr) => Some((
+                    gr.run().is_rtl(), gr.offset().to_bits(), gr.advance().to_bits(), gr.baseline().to_bits(),
+                    gr.glyphs().map(|g| (g.id, g.x.to_bits(), g.y.to_bits())).collect::<Vec<_>>(),
+                )),
+                _ => None,
+            }).collect();
+            (line.text_range(), runs)
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(b_e, f_e);
+    assert_eq!(b_e.drawn_text(spec, &content), f_e.drawn_text(spec, &content));
+    assert_eq!((b_lay.is_rtl(), b_lay.len()), (f_lay.is_rtl(), f_lay.len()));
+    assert!(b_lay.is_rtl() && b_lay.len() == 3);
+    assert_eq!(visual(b_lay.as_ref()), visual(f_lay.as_ref()));
+    assert!(max_lay < 16_384 && max_cut < 16_384, "lay={max_lay}B cut={max_cut}B");
+}

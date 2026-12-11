@@ -1,7 +1,13 @@
 //! Text truncation and multi-line clamping (`Elision`, `truncated`, `clamped`).
 
+pub(super) mod bounded;
 mod fitting;
 
+pub(in crate::runtime) use bounded::{
+    layout_clamped_columns_for_measure, layout_clamped_final, layout_clamped_for_measure,
+};
+#[cfg(test)]
+pub(in crate::runtime) use bounded::{clamp_probe_stats, reset_clamp_probe_stats};
 pub(in crate::runtime) use fitting::{clamped, truncated};
 pub(super) use fitting::is_blank_slice;
 
@@ -400,7 +406,7 @@ pub(super) fn spec_middle_options(spec: &TextSpec) -> Option<&crate::text::Middl
         .flatten()
 }
 
-fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: u8, param: usize, max_w: f32, align: parley::Alignment) -> Option<(u64, u64)> {
+pub(super) fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: u8, param: usize, max_w: f32, align: parley::Alignment) -> Option<(u64, u64)> {
     if spec.redacted || spec.cold.live.is_some() {
         return None;
     }
@@ -441,9 +447,9 @@ struct CutScratch {
 }
 
 impl CutScratch {
-    fn new(spec: &TextSpec, content_len: usize, ellipsis_len: usize) -> Self {
+    fn new(spec: &TextSpec, cap_hint: usize, ellipsis_len: usize) -> Self {
         Self {
-            text: if spec.redacted { String::new() } else { String::with_capacity(content_len + ellipsis_len) },
+            text: if spec.redacted { String::new() } else { String::with_capacity(cap_hint.min(4096) + ellipsis_len) },
             spans: Vec::new(),
             pills: Vec::new(),
             span_boxes: Vec::new(),
@@ -466,6 +472,7 @@ impl CutScratch {
         align: parley::Alignment,
     ) -> Rc<Layout<Ink>> {
         let content = input.content;
+        bounded::record_clamp_layout_bytes(e.head + ellipsis.len() + (content.len() - e.tail));
         e.spans_into(&spec.spans, &mut self.spans);
         if spec.redacted {
             let s = zeroize::Zeroizing::new([&content[..e.head], ellipsis, &content[e.tail..]].concat());
@@ -491,6 +498,7 @@ impl CutScratch {
 /// Grapheme boundaries in `content[start..end]`, omitting interior offsets of any pill so
 /// truncation and clamping keep or drop every pill (including replaced inline images) whole.
 pub(super) fn cut_bounds(content: &str, start: usize, end: usize, pills: &[crate::text::PillChip]) -> Vec<usize> {
+    bounded::record_cut_bounds_bytes(end - start);
     let slice = &content[start..end];
     if slice.is_ascii() {
         let bytes = slice.as_bytes();

@@ -1,6 +1,7 @@
 //! Fits single-line truncation and multi-line clamping to the available width.
 
 use super::super::{Ink, Layout, Rc, TextSpec, TextSystem, line_alignment};
+use super::bounded;
 use super::{
     CutScratch, Elision, cut_bounds, has_pill_overlap, last_line_width,
     spec_elide_keys, spec_middle_options,
@@ -198,6 +199,7 @@ fn clamp_end<M>(
     content: &str,
     pills: &[crate::text::PillChip],
     full: &Layout<Ink>,
+    probe_end: usize,
     lines: usize,
     max_w: f32,
     ellipsis_len: usize,
@@ -206,9 +208,10 @@ fn clamp_end<M>(
 where
     M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
 {
+    let limit = probe_end.min(content.len());
     // The cut falls in the last shown line or the next, whose first word may fill the last.
-    let start = pill_start_before(pills, full.lines().nth(lines.min(full.len()).max(1) - 1)?.text_range().start.min(content.len()));
-    let end = pill_end_after(pills, full.lines().nth(lines).map_or(content.len(), |l| l.text_range().end.min(content.len())), content.len());
+    let start = pill_start_before(pills, full.lines().nth(lines.min(full.len()).max(1) - 1)?.text_range().start.min(limit));
+    let end = pill_end_after(pills, full.lines().nth(lines).map_or(limit, |l| l.text_range().end.min(limit)), content.len());
     let bounds = cut_bounds(content, start, end, pills);
     let floor = pills.iter().filter(|p| p.end as usize <= start).map(|p| p.end as usize).max().unwrap_or(0);
     let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
@@ -228,12 +231,356 @@ where
     })
 }
 
+fn finish_elision<C, M>(
+    text: &mut TextSystem,
+    lo: usize,
+    best: Option<ElisionBest>,
+    cut: &C,
+    make: &mut M,
+) -> (Rc<Layout<Ink>>, Elision)
+where
+    C: Fn(usize) -> Elision,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+{
+    match best {
+        Some((k, l, e)) if k == lo => (l, e),
+        _ => {
+            let e = cut(lo);
+            (make(text, e), e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_middle_tail<M>(
+    text: &mut TextSystem,
+    spec: &TextSpec,
+    content: &str,
+    pills: &[crate::text::PillChip],
+    full: &Layout<Ink>,
+    probe_end: usize,
+    scale: f32,
+    lines: usize,
+    max_w: f32,
+    ellipsis: &str,
+    tail_g: usize,
+    make: &mut M,
+) -> Option<(Rc<Layout<Ink>>, Elision)>
+where
+    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+{
+    let ellipsis_len = ellipsis.len();
+    let Some(tail_b) = bounded::find_tail_grapheme_offset(content, tail_g, spec, pills) else {
+        return clamp_end(text, content, pills, full, probe_end, lines, max_w, ellipsis_len, make);
+    };
+    let e0 = Elision::new(0, tail_b, ellipsis_len);
+    let l0 = make(text, e0);
+    let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
+    if !fits(&l0) {
+        return clamp_end(text, content, pills, full, probe_end, lines, max_w, ellipsis_len, make);
+    }
+    let mut budget = bounded::initial_byte_budget(spec, scale, max_w, lines);
+    let ell_margin = bounded::ellipsis_margin(spec, scale, ellipsis);
+    let head_end = if tail_b <= budget {
+        tail_b
+    } else {
+        let mut prev_prefix_end = 0usize;
+        loop {
+            let (raw_end, hit_hard_break) = match bounded::hard_break_prefix_end(&content[..tail_b], lines, budget.min(tail_b)) {
+                Some(hb) => (hb, true),
+                None => (budget.min(tail_b), false),
+            };
+            let end = bounded::snap_prefix_end(&content[..tail_b], raw_end, spec);
+            if end >= tail_b {
+                break tail_b;
+            }
+            if end <= prev_prefix_end {
+                break end;
+            }
+            prev_prefix_end = end;
+            let trim_floor = pills.iter().filter(|p| p.end as usize <= end).map(|p| p.end as usize).max().unwrap_or(0);
+            let trimmed_end = trim_floor + content[trim_floor..end].trim_end().len();
+            let l_win = make(text, Elision::new(trimmed_end, tail_b, ellipsis_len));
+            if !fits(&l_win)
+                && (l_win.len() >= lines.saturating_add(2)
+                    || (hit_hard_break && l_win.len() > lines)
+                    || bounded::max_line_content_width(&l_win) > max_w + ell_margin)
+            {
+                break end;
+            }
+            budget = budget.max(end).saturating_mul(2);
+        }
+    };
+    let bounds = cut_bounds(content, 0, head_end, pills);
+    let head_n = bounds.len() - 1;
+    let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
+    let cut = |mut head: usize| {
+        while head > 0 && blank(head - 1) { head -= 1; }
+        Elision::new(bounds[head], tail_b, ellipsis_len)
+    };
+    let hi_max = head_n.saturating_sub(1);
+    let (mut lo, mut best) = search_elision(text, 0, hi_max, Some((0, l0, e0)), &cut, make, &fits);
+    if lines > 1
+        && best.as_ref().is_none_or(|(_, l, _)| l.len() < lines)
+        && let Some(ws) = (1..head_n).find(|&g| blank(g) && !blank(g - 1))
+    {
+        let k_h = ws + 2;
+        if k_h > lo && k_h <= hi_max {
+            let e = cut(k_h);
+            let l = make(text, e);
+            if fits(&l) {
+                (lo, best) = search_elision(text, k_h, hi_max, Some((k_h, l, e)), &cut, make, &fits);
+            }
+        }
+    }
+    Some(finish_elision(text, lo, best, &cut, make))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_head<M>(
+    text: &mut TextSystem,
+    spec: &TextSpec,
+    content: &str,
+    pills: &[crate::text::PillChip],
+    scale: f32,
+    lines: usize,
+    max_w: f32,
+    ellipsis: &str,
+    make: &mut M,
+) -> (Rc<Layout<Ink>>, Elision)
+where
+    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+{
+    let ellipsis_len = ellipsis.len();
+    let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
+    let mut budget = bounded::initial_byte_budget(spec, scale, max_w, lines);
+    let ell_margin = bounded::ellipsis_margin(spec, scale, ellipsis);
+    let bounds = loop {
+        if budget >= content.len() {
+            break cut_bounds(content, 0, content.len(), pills);
+        }
+        let floor = content.len() - budget;
+        let check_suffix = |text: &mut TextSystem, make: &mut M, raw: usize, hit_hb: bool| -> Result<Vec<usize>, usize> {
+            let start = bounded::snap_suffix_start(content, raw, spec);
+            let b = cut_bounds(content, start, content.len(), pills);
+            if start == 0 {
+                return Ok(b);
+            }
+            let n = b.len() - 1;
+            let mut t = 0usize;
+            while t < n && !has_pill_overlap(pills, b[t], b[t + 1]) && is_blank_slice(&content[b[t]..b[t + 1]]) {
+                t += 1;
+            }
+            let l_win = make(text, Elision::new(0, b[t], ellipsis_len));
+            if !fits(&l_win)
+                && (l_win.len() >= lines.saturating_add(2)
+                    || (hit_hb && l_win.len() > lines)
+                    || bounded::max_line_content_width(&l_win) > max_w + ell_margin)
+            {
+                Ok(b)
+            } else {
+                Err(start)
+            }
+        };
+        if let Some(hs) = bounded::hard_break_suffix_start(content, lines, floor)
+            && let Ok(b) = check_suffix(text, make, hs, true)
+        {
+            break b;
+        }
+        match check_suffix(text, make, floor, false) {
+            Ok(b) => break b,
+            Err(start) => budget = budget.max(content.len() - start).saturating_mul(2),
+        }
+    };
+    let n = bounds.len() - 1;
+    let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
+    let cut = |k: usize| {
+        let mut tail = n - k;
+        while tail < n && blank(tail) { tail += 1; }
+        Elision::new(0, bounds[tail], ellipsis_len)
+    };
+    let hi_max = n.saturating_sub(1);
+    let (mut lo, mut best) = search_elision(text, 0, hi_max, None, &cut, make, &fits);
+    if lines > 1
+        && best.as_ref().is_none_or(|(_, l, _)| l.len() < lines)
+        && let Some(ws) = (0..n.saturating_sub(1)).rev().find(|&g| blank(g) && !blank(g + 1))
+    {
+        let k_t = (n - ws) + 1;
+        if k_t > lo && k_t <= hi_max {
+            let e = cut(k_t);
+            let l = make(text, e);
+            if fits(&l) {
+                (lo, best) = search_elision(text, k_t, hi_max, Some((k_t, l, e)), &cut, make, &fits);
+            }
+        }
+    }
+    finish_elision(text, lo, best, &cut, make)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_middle_full<M>(
+    text: &mut TextSystem,
+    content: &str,
+    pills: &[crate::text::PillChip],
+    lines: usize,
+    max_w: f32,
+    ellipsis_len: usize,
+    make: &mut M,
+) -> (Rc<Layout<Ink>>, Elision)
+where
+    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+{
+    let bounds = cut_bounds(content, 0, content.len(), pills);
+    let n = bounds.len() - 1;
+    let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
+    let cut = |k: usize| {
+        let (mut head, tail_keep) = (k - k / 2, k / 2);
+        let mut tail = n - tail_keep;
+        while head > 0 && blank(head - 1) { head -= 1; }
+        while tail < n && blank(tail) { tail += 1; }
+        Elision::new(bounds[head], bounds[tail], ellipsis_len)
+    };
+    let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
+    let hi_max = n.saturating_sub(1);
+    let (mut lo, mut best) = search_elision(text, 0, hi_max, None, &cut, make, &fits);
+    // Joining head + ellipsis + tail before reaching a whitespace break can form one
+    // unbreakable chunk that overflows `max_w` even though a slightly larger `k` past that
+    // break wraps cleanly across `lines` lines. Probe just past the first/last whitespace
+    // when stuck below `lines` lines.
+    if lines > 1 && best.as_ref().is_none_or(|(_, l, _)| l.len() < lines) {
+        let mut probes = [0usize; 2];
+        let mut probe_len = 0usize;
+        if let Some(ws) = (1..n).find(|&g| blank(g) && !blank(g - 1)) {
+            let k_h = (ws + 2).saturating_mul(2).saturating_sub(1);
+            if k_h > lo && k_h <= hi_max {
+                probes[probe_len] = k_h;
+                probe_len += 1;
+            }
+        }
+        if let Some(ws) = (0..n.saturating_sub(1)).rev().find(|&g| blank(g) && !blank(g + 1)) {
+            let k_t = ((n - ws) + 1).saturating_mul(2);
+            if k_t > lo && k_t <= hi_max {
+                probes[probe_len] = k_t;
+                probe_len += 1;
+            }
+        }
+        for &k_c in &probes[..probe_len] {
+            if k_c <= lo { continue; }
+            let e = cut(k_c);
+            let l = make(text, e);
+            if fits(&l) {
+                (lo, best) = search_elision(text, k_c, hi_max, Some((k_c, l, e)), &cut, make, &fits);
+            }
+        }
+    }
+    finish_elision(text, lo, best, &cut, make)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_middle_even<M>(
+    text: &mut TextSystem,
+    spec: &TextSpec,
+    content: &str,
+    pills: &[crate::text::PillChip],
+    scale: f32,
+    lines: usize,
+    max_w: f32,
+    ellipsis: &str,
+    make: &mut M,
+) -> (Rc<Layout<Ink>>, Elision)
+where
+    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+{
+    let ellipsis_len = ellipsis.len();
+    let init = bounded::initial_byte_budget(spec, scale, max_w, lines);
+    let mut head_budget = init;
+    let mut tail_budget = init;
+    let ell_margin = bounded::ellipsis_margin(spec, scale, ellipsis);
+    let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
+    loop {
+        if head_budget.saturating_add(tail_budget) >= content.len() {
+            return clamp_middle_full(text, content, pills, lines, max_w, ellipsis_len, make);
+        }
+        let head_end = bounded::snap_prefix_end(content, head_budget, spec);
+        let tail_start = bounded::snap_suffix_start(content, content.len().saturating_sub(tail_budget), spec);
+        if head_end >= tail_start {
+            return clamp_middle_full(text, content, pills, lines, max_w, ellipsis_len, make);
+        }
+        let head_bounds = cut_bounds(content, 0, head_end, pills);
+        let tail_bounds = cut_bounds(content, tail_start, content.len(), pills);
+        let head_n = head_bounds.len() - 1;
+        let tail_n = tail_bounds.len() - 1;
+        let k_max = head_n.min(tail_n).saturating_mul(2);
+        let head_blank = |g: usize| !has_pill_overlap(pills, head_bounds[g], head_bounds[g + 1]) && is_blank_slice(&content[head_bounds[g]..head_bounds[g + 1]]);
+        let tail_blank = |g: usize| !has_pill_overlap(pills, tail_bounds[g], tail_bounds[g + 1]) && is_blank_slice(&content[tail_bounds[g]..tail_bounds[g + 1]]);
+        let cut = |k: usize| {
+            let (mut head, tail_keep) = (k - k / 2, k / 2);
+            let mut tail = tail_n - tail_keep;
+            while head > 0 && head_blank(head - 1) { head -= 1; }
+            while tail < tail_n && tail_blank(tail) { tail += 1; }
+            Elision::new(head_bounds[head], tail_bounds[tail], ellipsis_len)
+        };
+        if k_max > 0 {
+            let l_max = make(text, cut(k_max));
+            if !fits(&l_max)
+                && (l_max.len() >= lines.saturating_add(2)
+                    || bounded::max_line_content_width(&l_max) > 2.0 * max_w + ell_margin)
+            {
+                let hi_max = k_max.saturating_sub(1);
+                let (mut lo, mut best) = search_elision(text, 0, hi_max, None, &cut, make, &fits);
+                if lines > 1 && best.as_ref().is_none_or(|(_, l, _)| l.len() < lines) {
+                    let mut probes = [0usize; 2];
+                    let mut probe_len = 0usize;
+                    if let Some(ws) = (1..head_n).find(|&g| head_blank(g) && !head_blank(g - 1)) {
+                        let k_h = (ws + 2).saturating_mul(2).saturating_sub(1);
+                        if k_h > lo && k_h <= hi_max {
+                            probes[probe_len] = k_h;
+                            probe_len += 1;
+                        }
+                    }
+                    if let Some(ws) = (0..tail_n.saturating_sub(1)).rev().find(|&g| tail_blank(g) && !tail_blank(g + 1)) {
+                        let k_t = ((tail_n - ws) + 1).saturating_mul(2);
+                        if k_t > lo && k_t <= hi_max {
+                            probes[probe_len] = k_t;
+                            probe_len += 1;
+                        }
+                    }
+                    for &k_c in &probes[..probe_len] {
+                        if k_c <= lo { continue; }
+                        let e = cut(k_c);
+                        let l = make(text, e);
+                        if fits(&l) {
+                            (lo, best) = search_elision(text, k_c, hi_max, Some((k_c, l, e)), &cut, make, &fits);
+                        }
+                    }
+                }
+                return finish_elision(text, lo, best, &cut, make);
+            }
+        }
+        head_budget = head_budget.max(head_end).saturating_mul(2);
+        tail_budget = tail_budget.max(content.len() - tail_start).saturating_mul(2);
+    }
+}
+
 /// `spec`'s content wrapped at `max_w` device px and cut to at most `spec.max_lines` lines,
 /// placing the ellipsis at the end, middle or start as `spec.elide()` asks, with as many whole
 /// graphemes as fit within `max_w`, a word that wraps or overflows included. None when `full`
 /// (the uncut layout) already fits. Whitespace and line breaks beside the ellipsis are dropped
 /// (except an explicit tail preserved by `El::elide_middle_with`).
 pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, content: &str, scale: f32, max_w: f32, full: &Layout<Ink>) -> Option<(Rc<Layout<Ink>>, Elision)> {
+    clamped_with_limit(text, spec, content, scale, max_w, full, content.len())
+}
+
+/// Like [`clamped`], when `full` was laid out from a bounded prefix `content[..probe_end]`.
+pub(super) fn clamped_with_limit(
+    text: &mut TextSystem,
+    spec: &TextSpec,
+    content: &str,
+    scale: f32,
+    max_w: f32,
+    full: &Layout<Ink>,
+    probe_end: usize,
+) -> Option<(Rc<Layout<Ink>>, Elision)> {
     let lines = spec.max_lines as usize;
     let mt = spec_middle_options(spec);
     let ellipsis = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);
@@ -257,112 +604,17 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, conten
         return Some((hit.layout, Elision::new(hit.head, hit.tail, ellipsis_len)));
     }
     let pills = spec.cold.pills.as_slice();
-    let mut scratch = CutScratch::new(spec, content.len(), ellipsis_len);
+    let mut scratch = CutScratch::new(spec, probe_end, ellipsis_len);
     let input = spec.as_text_input_for(content, scale, false);
     let mut make = |text: &mut TextSystem, e: Elision| scratch.layout(text, spec, &input, e, ellipsis, scale, Some(max_w), align);
     let (layout, e) = if end_mode {
-        clamp_end(text, content, pills, full, lines, max_w, ellipsis_len, &mut make)?
+        clamp_end(text, content, pills, full, probe_end, lines, max_w, ellipsis_len, &mut make)?
     } else if let Some(tail_g) = tail_graphemes {
-        let bounds = cut_bounds(content, 0, content.len(), pills);
-        let n = bounds.len() - 1;
-        if tail_g >= n {
-            clamp_end(text, content, pills, full, lines, max_w, ellipsis_len, &mut make)?
-        } else {
-            let tail_idx = n - tail_g;
-            let tail_b = bounds[tail_idx];
-            let e0 = Elision::new(0, tail_b, ellipsis_len);
-            let l0 = make(text, e0);
-            let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
-            if !fits(&l0) {
-                clamp_end(text, content, pills, full, lines, max_w, ellipsis_len, &mut make)?
-            } else {
-                let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
-                let cut = |mut head: usize| {
-                    while head > 0 && blank(head - 1) { head -= 1; }
-                    Elision::new(bounds[head], tail_b, ellipsis_len)
-                };
-                let hi_max = tail_idx - 1;
-                let (mut lo, mut best) = search_elision(text, 0, hi_max, Some((0, l0, e0)), &cut, &mut make, &fits);
-                if lines > 1
-                    && best.as_ref().is_none_or(|(_, l, _)| l.len() < lines)
-                    && let Some(ws) = (1..tail_idx).find(|&g| blank(g) && !blank(g - 1))
-                {
-                    let k_h = ws + 2;
-                    if k_h > lo && k_h <= hi_max {
-                        let e = cut(k_h);
-                        let l = make(text, e);
-                        if fits(&l) {
-                            (lo, best) = search_elision(text, k_h, hi_max, Some((k_h, l, e)), &cut, &mut make, &fits);
-                        }
-                    }
-                }
-                match best {
-                    Some((k, l, e)) if k == lo => (l, e),
-                    _ => {
-                        let e = cut(lo);
-                        (make(text, e), e)
-                    }
-                }
-            }
-        }
+        clamp_middle_tail(text, spec, content, pills, full, probe_end, scale, lines, max_w, ellipsis, tail_g, &mut make)?
+    } else if spec.elide() == crate::el::Elide::Head {
+        clamp_head(text, spec, content, pills, scale, lines, max_w, ellipsis, &mut make)
     } else {
-        let bounds = cut_bounds(content, 0, content.len(), pills);
-        let n = bounds.len() - 1;
-        let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
-        let cut = |k: usize| {
-            let (mut head, tail_keep) = match spec.elide() {
-                crate::el::Elide::Middle => (k - k / 2, k / 2),
-                crate::el::Elide::Head => (0, k),
-                crate::el::Elide::End => unreachable!(),
-            };
-            let mut tail = n - tail_keep;
-            while head > 0 && blank(head - 1) { head -= 1; }
-            while tail < n && blank(tail) { tail += 1; }
-            Elision::new(bounds[head], bounds[tail], ellipsis_len)
-        };
-        let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
-        let hi_max = n.saturating_sub(1);
-        let (mut lo, mut best) = search_elision(text, 0, hi_max, None, &cut, &mut make, &fits);
-        // Joining head + ellipsis + tail before reaching a whitespace break can form one
-        // unbreakable chunk that overflows `max_w` even though a slightly larger `k` past that
-        // break wraps cleanly across `lines` lines. Probe just past the first/last whitespace
-        // when stuck below `lines` lines.
-        if lines > 1 && best.as_ref().is_none_or(|(_, l, _)| l.len() < lines) {
-            let mut probes = [0usize; 2];
-            let mut probe_len = 0usize;
-            if spec.elide() == crate::el::Elide::Middle
-                && let Some(ws) = (1..n).find(|&g| blank(g) && !blank(g - 1))
-            {
-                let k_h = (ws + 2).saturating_mul(2).saturating_sub(1);
-                if k_h > lo && k_h <= hi_max {
-                    probes[probe_len] = k_h;
-                    probe_len += 1;
-                }
-            }
-            if let Some(ws) = (0..n.saturating_sub(1)).rev().find(|&g| blank(g) && !blank(g + 1)) {
-                let tail_need = (n - ws) + 1;
-                let k_t = if spec.elide() == crate::el::Elide::Middle { tail_need.saturating_mul(2) } else { tail_need };
-                if k_t > lo && k_t <= hi_max {
-                    probes[probe_len] = k_t;
-                    probe_len += 1;
-                }
-            }
-            for &k_c in &probes[..probe_len] {
-                if k_c <= lo { continue; }
-                let e = cut(k_c);
-                let l = make(text, e);
-                if fits(&l) {
-                    (lo, best) = search_elision(text, k_c, hi_max, Some((k_c, l, e)), &cut, &mut make, &fits);
-                }
-            }
-        }
-        match best {
-            Some((k, l, e)) if k == lo => (l, e),
-            _ => {
-                let e = cut(lo);
-                (make(text, e), e)
-            }
-        }
+        clamp_middle_even(text, spec, content, pills, scale, lines, max_w, ellipsis, &mut make)
     };
     if let Some((shape, key)) = keys {
         text.insert_elision(
