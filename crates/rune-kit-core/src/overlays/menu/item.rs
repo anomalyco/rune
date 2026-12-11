@@ -10,10 +10,11 @@ use super::super::popover::anchored;
 use super::access_key::{
     MnemonicAction, MnemonicTarget, SelectEntry, SelectFn, access_key_text, normalize_access_key,
 };
-use super::{
-    AnyState, Bind, Closers, KeyFn, Menu, MenuEntry, MenuStyle, RowHover, SUBMENU_HOVER_DELAY,
+use super::wiring::{
+    AnyState, Bind, Closers, HoverEntry, HoverFn, KeyFn, MenuStyle, RowHover, SUBMENU_HOVER_DELAY,
     SUBMENU_SWITCH_DELAY, SubToggle, close_other_submenus, close_submenus, plain, submenu_arrows,
 };
+use super::{Menu, MenuEntry};
 use crate::{Kit, State, headless};
 
 /// Width and height of each trailing accessory column (check indicator or submenu chevron).
@@ -33,12 +34,18 @@ pub struct MenuItem {
     danger: bool,
     /// Checkbox and radio items: whether the indicator shows.
     checked: Option<bool>,
+    /// Persistent selected row fill distinct from hover highlight and `checked`.
+    selected: bool,
+    /// Wrap long labels onto multiple lines instead of truncating.
+    wrap: bool,
     pub(super) sub: Option<(Vec<MenuEntry>, bool)>,
     sub_placement: Placement,
+    sub_gutter: f32,
     sub_min_width: f32,
     pub(super) sub_toggle: Option<SubToggle>,
     state: State,
     selects: Vec<SelectEntry>,
+    hovers: Vec<HoverEntry>,
 }
 
 impl MenuItem {
@@ -61,12 +68,16 @@ impl MenuItem {
             help: None,
             danger: false,
             checked: None,
+            selected: false,
+            wrap: false,
             sub: None,
             sub_placement: Placement::RightStart,
+            sub_gutter: 0.0,
             sub_min_width: 160.0,
             sub_toggle: None,
             state: State::Rest,
             selects: Vec::new(),
+            hovers: Vec::new(),
         }
     }
     /// Explicit element key for this item row instead of the default positional
@@ -147,6 +158,35 @@ impl MenuItem {
         self.checked = Some(on);
         self
     }
+    /// Marks this item as currently selected with a persistent row fill (configurable via
+    /// [`MenuMetrics::selected_fill`](crate::MenuMetrics::selected_fill) or
+    /// [`Menu::selected_fill`]), distinct from transient hover/keyboard highlight (`State::Hover`)
+    /// and checkbox/radio [`Self::checked`] marks.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::MenuItem;
+    ///
+    /// let _item = MenuItem::new("Solarized").selected(true);
+    /// ```
+    pub fn selected(mut self, on: bool) -> Self {
+        self.selected = on;
+        self
+    }
+    /// Wraps long labels onto multiple lines instead of truncating with an ellipsis (default
+    /// `false`). When enabled, compact items grow past their single-line height with vertical
+    /// padding to fit wrapped lines inside [`Menu::max_width`].
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::MenuItem;
+    ///
+    /// let _item = MenuItem::new("A long localized menu label").wrap(true);
+    /// ```
+    pub fn wrap(mut self, on: bool) -> Self {
+        self.wrap = on;
+        self
+    }
     /// A submenu trigger; `open` shows its entries at [`Self::submenu_placement`] (right-start
     /// by default).
     pub fn submenu(mut self, entries: Vec<MenuEntry>, open: bool) -> Self {
@@ -197,7 +237,29 @@ impl MenuItem {
     /// }
     /// # let _ = file_menu(&App::default(), &Kit::neutral(true), &mut Vec::new());
     /// ```
-    pub fn on_submenu<S: 'static>(mut self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+    pub fn on_submenu<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+        self.on_submenu_tx(move |s: &mut S, open: bool, _: &mut Tx| f(s, open))
+    }
+    /// Like [`Self::on_submenu`], also passing the transaction [`Tx`] so opening or closing a
+    /// submenu can schedule focus updates, announcements, or async work in the same transaction
+    /// (matching [`Self::on_select_tx`] and [`Menu::on_close_tx`]).
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune::{LiveRegion, Tx};
+    /// use rune_kit::{MenuEntry, MenuItem};
+    ///
+    /// struct App { share_open: bool }
+    /// let _item = MenuItem::new("Share")
+    ///     .submenu(vec![MenuEntry::item(MenuItem::new("Mail"))], false)
+    ///     .on_submenu_tx(|s: &mut App, open: bool, tx: &mut Tx| {
+    ///         s.share_open = open;
+    ///         if open {
+    ///             tx.announce("Share submenu opened", LiveRegion::Polite);
+    ///         }
+    ///     });
+    /// ```
+    pub fn on_submenu_tx<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         self.sub_toggle = Some(SubToggle::new(f));
         self
     }
@@ -215,6 +277,22 @@ impl MenuItem {
     /// ```
     pub fn submenu_placement(mut self, placement: Placement) -> Self {
         self.sub_placement = placement;
+        self
+    }
+    /// Gap in points between this item row and its open submenu surface (default `0.0`).
+    /// Positive values add visual separation; negative values overlap the parent menu. Non-finite
+    /// values fall back to `0.0`.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::{MenuEntry, MenuItem};
+    ///
+    /// let _item = MenuItem::new("Export")
+    ///     .submenu(vec![MenuEntry::item(MenuItem::new("PDF"))], true)
+    ///     .submenu_gutter(4.0);
+    /// ```
+    pub fn submenu_gutter(mut self, gutter: f32) -> Self {
+        self.sub_gutter = if gutter.is_finite() { gutter } else { 0.0 };
         self
     }
     /// Minimum width of an open submenu in points (default `160.0`). Pass `0.0` to let the
@@ -251,6 +329,24 @@ impl MenuItem {
     }
     pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.selects.push(SelectEntry::new(f));
+        self
+    }
+    /// Runs `f(state, inside, tx)` when the pointer enters (`true`) or leaves (`false`) this
+    /// menu item row, for example to drive live hover previews. Composes cleanly with internal
+    /// submenu hover timing on the same menu. Dropped while the item is disabled.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune::Tx;
+    /// use rune_kit::MenuItem;
+    ///
+    /// struct App { preview: Option<&'static str> }
+    /// let _item = MenuItem::new("Ocean").on_hover(|s: &mut App, inside: bool, _: &mut Tx| {
+    ///     s.preview = inside.then_some("ocean");
+    /// });
+    /// ```
+    pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.hovers.push(HoverEntry::new(f));
         self
     }
 
@@ -306,19 +402,29 @@ impl MenuItem {
         self.key.clone().unwrap_or_else(|| format!("{menu_key}-item{index}"))
     }
 
-    /// Number of 16 pt trailing accessory columns this item occupies (check indicator and/or
-    /// submenu chevron).
-    pub(super) fn trailing_slots(&self) -> u8 {
-        u8::from(self.checked.is_some()) + u8::from(self.sub.is_some())
+    pub(super) fn has_checked(&self) -> bool {
+        self.checked.is_some()
+    }
+
+    /// Number of 16 pt trailing accessory columns this item occupies (trailing check indicator
+    /// and/or submenu chevron).
+    pub(super) fn trailing_slots(&self, check_leading: bool) -> u8 {
+        u8::from(!check_leading && self.checked.is_some()) + u8::from(self.sub.is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build(self, k: &Kit, style: MenuStyle, menu_key: &str, index: usize, row_hover: Option<RowHover>, tree: &Closers, layer: &mut Vec<El>) -> El {
-        let MenuStyle { standard, look, trailing_slots, show_cues } = style;
+        let MenuStyle { standard, look, leading_check, trailing_slots, show_cues } = style;
         let key = self.key.unwrap_or_else(|| format!("{menu_key}-item{index}"));
         let a11y_name = self.a11y_label.unwrap_or_else(|| self.label.clone());
         let c = &k.c;
+        let mm = k.menu_metrics();
         let row_m = k.popup_row_metrics();
+        let check_ink = look
+            .check_color
+            .or(mm.check_color)
+            .unwrap_or(if standard { c.std_icon } else { c.icon_base });
+        let selected_fill = look.selected_fill.or(mm.selected_fill).unwrap_or(c.pressed);
         let disabled = self.state == State::Disabled;
         let highlighted = self.state == State::Hover || self.sub.as_ref().is_some_and(|s| s.1);
         let hover = if standard { c.surface_raised_hover } else { c.hover };
@@ -368,21 +474,23 @@ impl MenuItem {
             h_item = h_item.expanded(*open);
         }
         let has_description = self.description.is_some();
-        let label = access_key_text(self.label, self.access_key, show_cues, font, ink, true);
+        let mut label = access_key_text(self.label, self.access_key, show_cues, font, ink, !self.wrap);
+        if self.wrap {
+            label = label.wrap().shrink().min_w(0.0);
+        }
         content = match self.description {
             Some(d) => {
                 let (font, ink) = if standard { (k.ty.text_xsmall, c.text_weak) } else { (k.ty.small, c.text_faint) };
-                content.child(
-                    col().key("text").shrink().min_w(0.0).gap(2.0).child(label).child(
-                        text(d).key("description").font(font).color(ink).truncate(),
-                    ),
-                )
+                let desc = text(d).key("description").font(font).color(ink);
+                let desc = if self.wrap { desc.wrap().shrink().min_w(0.0) } else { desc.truncate() };
+                content.child(col().key("text").shrink().min_w(0.0).gap(2.0).child(label).child(desc))
             }
             None => content.child(label),
         };
         // A popup opens on its checked item (NSPopUpButton).
         let mut e = h_item.build_menu_item(key.clone(), self.checked == Some(true));
-        e = match (standard, has_description) {
+        let multiline = has_description || self.wrap;
+        e = match (standard, multiline) {
             (true, _) => e.px(8.0).py(4.0),
             (false, false) => e.h(row_m.height).pl(12.0).pr(6.0),
             (false, true) => e.min_h(row_m.height).py(6.0).pl(12.0).pr(6.0),
@@ -391,15 +499,32 @@ impl MenuItem {
             // Lands at once, as the pointer's highlight it takes over from when a submenu opens
             // under the pointer: a spring would start it from transparent, and the row would
             // blink off and fade back in.
-            e = e.fill(hover).motion(Spring::NONE);
-        } else if !disabled {
-            // One highlight for pointer and keys, landing at once like NSMenu's.
-            e = e.focus_highlight(hover);
+            let fill = if self.selected { crate::over(hover, selected_fill) } else { hover };
+            e = e.fill(fill).motion(Spring::NONE);
+        } else {
+            if self.selected {
+                e = e.fill(selected_fill);
+            }
+            if !disabled {
+                // One highlight for pointer and keys, landing at once like NSMenu's.
+                e = e.focus_highlight(hover);
+            }
         }
-        let has_checked = self.checked.is_some();
+        let has_trailing_check = !leading_check && self.checked.is_some();
         let has_sub = self.sub.is_some();
+        let slot = k.text_size(TRAILING_SLOT);
+        if leading_check {
+            if let Some(on) = self.checked {
+                let mark = icon(k.glyph.check_small, k.text_size(14.0))
+                    .color(check_ink)
+                    .opacity(if on { 1.0 } else { 0.0 });
+                e = e.child(el().key("indicator").size(slot, slot).center().child(mark).a11y_hidden());
+            } else {
+                e = e.child(el().key("indicator-slot").size(slot, slot).a11y_hidden());
+            }
+        }
         e = e.child(content);
-        if self.shortcut.is_some() || self.badge.is_some() || has_checked || has_sub || trailing_slots > 0 {
+        if self.shortcut.is_some() || self.badge.is_some() || has_trailing_check || has_sub || trailing_slots > 0 {
             e = e.child(spacer().a11y_hidden());
         }
         if let Some(s) = self.shortcut {
@@ -420,13 +545,15 @@ impl MenuItem {
                     .child(text(b).font(TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium }).color(c.text_muted)),
             );
         }
-        if let Some(on) = self.checked {
-            let mark = icon(k.glyph.check_small, k.text_size(14.0))
-                .color(if standard { c.std_icon } else { c.icon_base })
-                .opacity(if on { 1.0 } else { 0.0 });
-            e = e.child(el().key("indicator").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).center().child(mark).a11y_hidden());
-        } else if trailing_slots >= 2 {
-            e = e.child(el().key("indicator-slot").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).a11y_hidden());
+        if !leading_check {
+            if let Some(on) = self.checked {
+                let mark = icon(k.glyph.check_small, k.text_size(14.0))
+                    .color(check_ink)
+                    .opacity(if on { 1.0 } else { 0.0 });
+                e = e.child(el().key("indicator").size(slot, slot).center().child(mark).a11y_hidden());
+            } else if trailing_slots >= 2 {
+                e = e.child(el().key("indicator-slot").size(slot, slot).a11y_hidden());
+            }
         }
         let sub_open = self.sub.as_ref().is_some_and(|s| s.1);
         let toggle = self.sub.as_ref().and(self.sub_toggle.clone()).filter(|_| !disabled);
@@ -442,17 +569,19 @@ impl MenuItem {
                         return false;
                     }
                     if let Some((index, closers)) = &siblings {
-                        close_other_submenus(closers, *index, s);
-                    }
-                    if !sub_open {
-                        set(s, true);
+                        close_other_submenus(closers, *index, s, tx);
                     }
                     // Its first focusable item (APG menu: the submenu opens with focus inside).
+                    // Request default focus first so `on_submenu_tx` can override it if desired.
                     tx.focus_when_shown(sub_menu.clone(), true);
+                    if !sub_open {
+                        set(s, true, tx);
+                    }
                     true
                 }),
             );
         }
+        let has_row_hover = row_hover.is_some();
         if let Some(h) = row_hover {
             // A disabled row still closes an open sibling submenu; it just opens nothing.
             // Keep the handler attached on every row (matching Menubar) so opening a submenu via
@@ -482,9 +611,9 @@ impl MenuItem {
                         tx.live_only();
                         return;
                     }
-                    let mut changed = close_other_submenus(&closers, index, s);
+                    let mut changed = close_other_submenus(&closers, index, s, tx);
                     if let Some(open) = &own {
-                        open(&mut *s, true);
+                        open(&mut *s, true, tx);
                         changed = true;
                     }
                     if !changed {
@@ -515,21 +644,35 @@ impl MenuItem {
                             if !plain(ev) || !(ev.key == submenu_arrows(tx).1 || ev.key == Key::Escape) {
                                 return false;
                             }
-                            set(s, false);
                             tx.focus(row_key.clone(), true);
+                            set(s, false, tx);
                             true
                         }),
                     );
                 }
-                layer.push(anchored(k, surface, &key, self.sub_placement, 0.0));
+                layer.push(anchored(k, surface, &key, self.sub_placement, self.sub_gutter));
                 layer.extend(deeper);
             }
         } else if trailing_slots >= 2 {
-            e = e.child(el().key("chevron-slot").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).a11y_hidden());
-        } else if trailing_slots == 1 && !has_checked {
-            e = e.child(el().key("trailing-slot").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).a11y_hidden());
+            e = e.child(el().key("chevron-slot").size(slot, slot).a11y_hidden());
+        } else if trailing_slots == 1 && !has_trailing_check {
+            e = e.child(el().key("trailing-slot").size(slot, slot).a11y_hidden());
         }
+        let user_hover = if !disabled && let Some(first) = self.hovers.first() {
+            let bind = first.bind.clone();
+            let calls: Rc<[HoverFn]> = self.hovers.into_iter().map(|h| h.call).collect();
+            Some((bind, calls))
+        } else {
+            None
+        };
+        let hover_wrap_key = user_hover
+            .as_ref()
+            .filter(|_| has_row_hover)
+            .map(|_| [key.as_str(), "-hover"].concat());
         let mut e = k.disabled_dim(e, disabled && !standard);
+        if user_hover.is_some() {
+            e = e.hit();
+        }
         if !disabled && let Some(first) = self.selects.first() {
             // A checkbox or radio pick may keep the menu open, so it leaves submenus and cues alone.
             let keep_cues = self.checked.is_some();
@@ -539,7 +682,7 @@ impl MenuItem {
             e = press(
                 e,
                 Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-                    close_submenus(&closers, s);
+                    close_submenus(&closers, s, tx);
                     if !keep_cues {
                         tx.set_keyboard_cues(false);
                     }
@@ -559,11 +702,11 @@ impl MenuItem {
                         // Pointer click or touch tap: open immediately without moving focus off
                         // the row; pressing an already-open submenu row keeps it open.
                         let mut changed = match &siblings {
-                            Some((index, closers)) => close_other_submenus(closers, *index, s),
+                            Some((index, closers)) => close_other_submenus(closers, *index, s, tx),
                             None => false,
                         };
                         if !sub_open {
-                            set(s, true);
+                            set(s, true, tx);
                             changed = true;
                         }
                         if !changed {
@@ -572,19 +715,30 @@ impl MenuItem {
                     } else if sub_open {
                         // Assistive Collapse (or re-activating an open submenu row from assistive
                         // technology): close and return focus to the row.
-                        set(s, false);
                         tx.focus(row_key.clone(), true);
+                        set(s, false, tx);
                     } else {
                         // Assistive Click (`AXPress`) / Expand (or non-pointer activation
                         // fallback): open immediately and move focus to the submenu's first item.
                         if let Some((index, closers)) = &siblings {
-                            close_other_submenus(closers, *index, s);
+                            close_other_submenus(closers, *index, s, tx);
                         }
-                        set(s, true);
                         tx.focus_when_shown(sub_menu.clone(), true);
+                        set(s, true, tx);
                     }
                 }),
             );
+        }
+        if let Some((bind, calls)) = user_hover {
+            let cb: HoverFn = Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
+                for call in calls.iter() {
+                    call(s, inside, tx);
+                }
+            });
+            e = match hover_wrap_key {
+                Some(wrap_key) => bind(col().key(wrap_key).items_stretch().child(e), cb),
+                None => bind(e, cb),
+            };
         }
         e
     }

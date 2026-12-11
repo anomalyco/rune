@@ -385,10 +385,9 @@ pub use tokens::legible::legible;
 pub use tokens::legible::legible_on_all;
 pub use tokens::metrics::{
     BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, DialogMetrics, FieldMetrics,
-    FocusRingMetrics, IconButtonLook, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuMetrics, Metrics,
-    PopoverMetrics,
-    PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook, SegmentedMetrics, SelectMetrics,
-    StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
+    FocusRingMetrics, IconButtonLook, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuCheckPlacement,
+    MenuMetrics, Metrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook,
+    SegmentedMetrics, SelectMetrics, StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
 };
 pub use tokens::palette::PaletteFocus;
 pub use tokens::palette::PaletteSeed;
