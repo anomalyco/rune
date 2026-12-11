@@ -37,7 +37,7 @@ pub use keymap::ActionHandler;
 pub use observers::{
     AnyPressHandler, ButtonHandler, DragEndHandler, GestureArenaHandler, RotateHandler,
     ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler,
-    SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler,
+    SpellcheckLanguagesHandler, TouchHandler, VisibleRowsDetailHandler, VisibleRowsHandler,
 };
 pub(crate) use pointer::PointerTelemetry;
 #[cfg(any(test, target_os = "ios"))]

@@ -172,7 +172,7 @@ impl VirtualList {
         self.keys_gen = self.keys_gen.wrapping_add(1);
         self.keys_fresh = true;
         self.held = held;
-        self.reported_visible = None;
+        self.clear_reported_visible();
         #[cfg(debug_assertions)]
         { self.append_only_fast = true; }
         Some(anchor)

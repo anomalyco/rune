@@ -100,7 +100,7 @@ pub use handlers::{
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PointerEvent, PointerHandler, PointerKind, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
     SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
-    TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
+    TouchHandler, TxHandler, ValueHandler, VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
 };
 pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(test, target_os = "ios"))]
@@ -122,8 +122,8 @@ pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
 pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
-pub use scroll::{DragAutoScroll, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
-pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
+pub use scroll::{DragAutoScroll, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
+pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsDetailFn, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderUniforms};

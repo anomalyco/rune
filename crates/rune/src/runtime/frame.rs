@@ -83,7 +83,7 @@ impl RuntimeCore {
                     | Action::DrawnLayout(..)
                     | Action::Visible(..)
                     | Action::Intersection(..)
-                    | Action::VisibleRows(..)
+                    | Action::VisibleRows(..) | Action::FullyVisibleRows(..) | Action::VisibleRowsDetail(..)
                     | Action::AtBottom(..)
                     | Action::ScrollSnap(..)
                     | Action::GrowthSettled(..)
@@ -205,7 +205,7 @@ impl RuntimeCore {
                     q.action,
                     Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
-                        | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
+                        | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..) | Action::FullyVisibleRows(..) | Action::VisibleRowsDetail(..)
                         | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
                         | Action::AnimComplete { .. }

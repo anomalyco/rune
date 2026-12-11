@@ -87,32 +87,97 @@ impl RuntimeCore {
     /// any pending queued report (clearing `reported_visible` only if an undelivered report was
     /// cancelled) and defer until their window mounts and measures; returns whether any eager
     /// (non-indexed) list was deferred and needs a follow-up frame to mount its viewport.
-    fn take_visible_row_reports(&mut self, quiet: bool) -> (Vec<(String, std::ops::Range<usize>)>, bool) {
+    fn take_visible_row_reports(&mut self, quiet: bool) -> (Vec<Action>, bool) {
         if self.commit.virtuals.is_empty() { return (Vec::new(), false); }
         let mut reports = Vec::new();
         let mut uncovered_eager = false;
         let lists = self.node_lists();
         for &i in &lists.on_visible_rows {
             if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { continue; }
-            let path = &self.tree.nodes[i].path;
+            let Some(h) = self.tree.nodes[i].handlers.get() else { continue };
+            let want_ov = h.on_visible_rows.is_some();
+            let want_full = h.on_fully_visible_rows.is_some();
+            let want_detail = h.on_visible_rows_detail.is_some();
+            if !want_ov && !want_full && !want_detail { continue; }
+            let path = self.tree.nodes[i].path.clone();
+            let Some(v_ref) = self.commit.virtuals.get(path.as_str()) else { continue };
+            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v_ref);
+            let uncovered = v_ref.viewport_uncovered(offset, pinned);
+            let horizontal = v_ref.horizontal;
+            let custom_inset = v_ref.visible_inset;
+            let scroll_idx = self.tree.index_of_path(&v_ref.scroll_path);
+            let (raw_scroll, raw_pinned) = scroll_idx
+                .and_then(|si| self.scroll.scrolls.get(&self.tree.nodes[si].id))
+                .map_or((0.0, false), |s| {
+                    if horizontal {
+                        (s.x.offset, false)
+                    } else if s.pinned() {
+                        (s.max, true)
+                    } else {
+                        (s.offset, false)
+                    }
+                });
+            let (sticky_lead, sticky_trail) = if !uncovered && (want_full || want_detail) {
+                scroll_idx.map_or((0.0, 0.0), |si| self.sticky_cover_in_viewport(si, i, horizontal))
+            } else {
+                (0.0, 0.0)
+            };
             let Some(v) = self.commit.virtuals.get_mut(path.as_str()) else { continue };
-            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
-            if v.viewport_uncovered(offset, pinned) {
-                let before = self.frame.queue.len();
-                self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if q.as_str() == path.as_str()));
-                if self.frame.queue.len() != before {
-                    v.reported_visible = None;
-                }
+            if uncovered {
+                let mut cancelled_ov = false;
+                let mut cancelled_full = false;
+                let mut cancelled_detail = false;
+                self.frame.queue.retain(|a| match a {
+                    Action::VisibleRows(q, _) if q.as_str() == path.as_str() => {
+                        cancelled_ov = true;
+                        false
+                    }
+                    Action::FullyVisibleRows(q, _) if q.as_str() == path.as_str() => {
+                        cancelled_full = true;
+                        false
+                    }
+                    Action::VisibleRowsDetail(q, _) if q.as_str() == path.as_str() => {
+                        cancelled_detail = true;
+                        false
+                    }
+                    _ => true,
+                });
+                if cancelled_ov { v.reported_visible = None; }
+                if cancelled_full { v.reported_fully_visible = None; }
+                if cancelled_detail { v.reported_visible_detail = None; }
                 uncovered_eager |= !v.indexed;
                 continue;
             }
-            let range = v.visible_range(offset, pinned);
-            if v.reported_visible.as_ref() != Some(&range) {
-                v.reported_visible = Some(range.clone());
-                let p = path.to_string();
-                self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == p));
-                if !quiet {
-                    reports.push((p, range));
+            if want_ov {
+                let range = v.visible_range(offset, pinned);
+                if v.reported_visible.as_ref() != Some(&range) {
+                    v.reported_visible = Some(range.clone());
+                    let p = path.to_string();
+                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == p));
+                    if !quiet {
+                        reports.push(Action::VisibleRows(p, range));
+                    }
+                }
+            }
+            if want_full || want_detail {
+                let lead = sticky_lead.max(f64::from(custom_inset.0));
+                let trail = sticky_trail.max(f64::from(custom_inset.1));
+                let detail = v.visible_rows_with_inset(raw_scroll, raw_pinned, lead, trail);
+                if want_full && v.reported_fully_visible.as_ref() != Some(&detail.fully_visible) {
+                    v.reported_fully_visible = Some(detail.fully_visible.clone());
+                    let p = path.to_string();
+                    self.frame.queue.retain(|a| !matches!(a, Action::FullyVisibleRows(q, _) if *q == p));
+                    if !quiet {
+                        reports.push(Action::FullyVisibleRows(p, detail.fully_visible.clone()));
+                    }
+                }
+                if want_detail && v.reported_visible_detail.as_ref() != Some(&detail) {
+                    v.reported_visible_detail = Some(detail.clone());
+                    let p = path.to_string();
+                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRowsDetail(q, _) if *q == p));
+                    if !quiet {
+                        reports.push(Action::VisibleRowsDetail(p, detail));
+                    }
                 }
             }
         }
@@ -123,8 +188,8 @@ impl RuntimeCore {
         let quiet = !self.layout_feedback_open() && !self.scrolling();
         let (reports, uncovered_eager) = self.take_visible_row_reports(quiet);
         let queued = !reports.is_empty();
-        for (path, range) in reports {
-            self.frame.queue.push(Action::VisibleRows(path, range));
+        for action in reports {
+            self.frame.queue.push(action);
         }
         queued || (!quiet && uncovered_eager)
     }
@@ -158,8 +223,8 @@ impl RuntimeCore {
             let (reports, _) = self.take_visible_row_reports(false);
             if reports.is_empty() { break; }
             let mut changed = false;
-            for (path, range) in reports {
-                changed |= self.run_action(app, Action::VisibleRows(path, range), None, None, &mut scratch_tx).ran;
+            for action in reports {
+                changed |= self.run_action(app, action, None, None, &mut scratch_tx).ran;
             }
             if !changed || !self.layout_feedback_open() { break; }
             self.count_layout_echo(true, false);

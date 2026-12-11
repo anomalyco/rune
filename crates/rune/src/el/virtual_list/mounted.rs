@@ -359,9 +359,10 @@ impl VirtualList {
         self.passed = false;
         self.sticky_headers = None;
         self.pinned_header = None;
+        self.visible_inset = (0.0, 0.0);
         self.anchor = None;
         self.anchor_offset = None;
-        self.reported_visible = None;
+        self.clear_reported_visible();
         self.mounted = None;
         self.pinned_fill = PinnedFill::Settled;
         self.keys_gen = self.keys_gen.wrapping_add(1);

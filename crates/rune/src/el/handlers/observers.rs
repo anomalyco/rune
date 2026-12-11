@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use crate::el::{
     AnyPressFn, AtBottomFn, DragEndFn, El, FarFromBottomBasis, KeyHandler, LanguagesFn,
-    LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRowsFn,
+    LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRows,
+    VisibleRowsDetailFn, VisibleRowsFn,
 };
 use crate::input::canvas_input::{
     ButtonFn, GestureArenaFn, GestureArenaSpec, RotateFn, SmartMagnifyFn, TouchFn,
@@ -29,9 +30,18 @@ define_erased_handler! {
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, Range<usize>) -> bool`.
     ///
-    /// Fits [`El::on_visible_rows_handler`]. Return `true` when the callback changed state the view
-    /// reads (triggering a same-frame rebuild), or `false` when it only updated bookkeeping.
+    /// Fits [`El::on_visible_rows_handler`] and [`El::on_fully_visible_rows_handler`]. Return
+    /// `true` when the callback changed state the view reads (triggering a same-frame rebuild), or
+    /// `false` when it only updated bookkeeping.
     "a" VisibleRowsHandler(VisibleRowsFn): fn(range: Range<usize>) -> bool;
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature
+    /// `(&mut S, VisibleRows) -> bool`.
+    ///
+    /// Fits [`El::on_visible_rows_detail_handler`]. Return `true` when the callback changed state
+    /// the view reads (triggering a same-frame rebuild), or `false` when it only updated
+    /// bookkeeping.
+    "a" VisibleRowsDetailHandler(VisibleRowsDetailFn): fn(visible: VisibleRows) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, bool) -> bool`.
     ///
@@ -112,6 +122,14 @@ impl El {
         /// [`El::on_visible_rows`] accepting a pre-erased [`VisibleRowsHandler`] without an extra `Rc`
         /// allocation.
         [handlers_tracked(visible_rows)] on_visible_rows_handler(handler: VisibleRowsHandler) => on_visible_rows;
+
+        /// [`El::on_fully_visible_rows`] accepting a pre-erased [`VisibleRowsHandler`] without an
+        /// extra `Rc` allocation.
+        [handlers_tracked(fully_visible_rows)] on_fully_visible_rows_handler(handler: VisibleRowsHandler) => on_fully_visible_rows;
+
+        /// [`El::on_visible_rows_detail`] accepting a pre-erased [`VisibleRowsDetailHandler`] without
+        /// an extra `Rc` allocation.
+        [handlers_tracked(visible_rows_detail)] on_visible_rows_detail_handler(handler: VisibleRowsDetailHandler) => on_visible_rows_detail;
 
         /// [`El::on_at_bottom`] / [`El::on_at_bottom_if`] accepting a pre-erased [`ScrollBoolHandler`]
         /// without an extra `Rc` allocation.

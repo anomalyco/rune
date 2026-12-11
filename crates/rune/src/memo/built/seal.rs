@@ -128,6 +128,8 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_anim_complete.is_some())
             + usize::from(r.on_far_from_bottom.is_some())
             + usize::from(r.on_visible_rows.is_some())
+            + usize::from(r.on_fully_visible_rows.is_some())
+            + usize::from(r.on_visible_rows_detail.is_some())
             + usize::from(r.on_layout.is_some())
             + usize::from(r.on_screen_layout.is_some())
             + usize::from(r.on_drawn_layout.is_some())

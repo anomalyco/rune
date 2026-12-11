@@ -75,6 +75,8 @@ impl RuntimeCore {
             | Action::AnimComplete { path: Some(p), .. }
             | Action::FarFromBottom(p, _)
             | Action::VisibleRows(p, _)
+            | Action::FullyVisibleRows(p, _)
+            | Action::VisibleRowsDetail(p, _)
             | Action::Layout(p, _)
             | Action::ScreenLayout(p, _)
             | Action::DrawnLayout(p, ..)
@@ -169,6 +171,8 @@ impl Action {
             | Action::Visible(..)
             | Action::Intersection(..)
             | Action::VisibleRows(..)
+            | Action::FullyVisibleRows(..)
+            | Action::VisibleRowsDetail(..)
             | Action::AtBottom(..)
             | Action::ScrollSnap(..)
             | Action::GrowthSettled(..)
@@ -545,6 +549,8 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::GrowthSettled(..) => "on_growth_settled",
         Action::FarFromBottom(..) => "on_far_from_bottom",
         Action::VisibleRows(..) => "on_visible_rows",
+        Action::FullyVisibleRows(..) => "on_fully_visible_rows",
+        Action::VisibleRowsDetail(..) => "on_visible_rows_detail",
         Action::Files(_) => "on_drop_files",
         Action::AppDrag(_) => "on_payload_drop",
         Action::Ime(_)
@@ -619,6 +625,8 @@ pub(super) fn stall_path(action: &Action) -> Option<&str> {
         | Action::GrowthSettled(path)
         | Action::FarFromBottom(path, _)
         | Action::VisibleRows(path, _)
+        | Action::FullyVisibleRows(path, _)
+        | Action::VisibleRowsDetail(path, _)
         | Action::Layout(path, _)
         | Action::ScreenLayout(path, _)
         | Action::Focus(path, ..)

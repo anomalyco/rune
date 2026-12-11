@@ -134,7 +134,7 @@ pub use el::{
     ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec, ShaderUniforms,
     Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler,
     SwipeEdge, TextGeometryLine, TextHelp, TextShadow, TextStr, TextStroke, TouchHandler, Tx,
-    TxHandler, ValueHandler, VirtualItems, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
+    TxHandler, ValueHandler, VirtualItems, VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
     anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
     lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,

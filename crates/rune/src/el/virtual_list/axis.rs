@@ -419,7 +419,7 @@ impl super::VirtualList {
         extents.advance_extents_gen_from(prev_ext_gen);
         self.extents = extents;
         self.layout_gen = self.layout_gen.wrapping_add(1);
-        self.reported_visible = None;
+        self.clear_reported_visible();
         true
     }
 

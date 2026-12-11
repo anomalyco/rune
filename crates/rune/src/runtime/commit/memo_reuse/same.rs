@@ -168,7 +168,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
     let crate::el::ElRare {
         looping, loop_times, trace_name, trace_namespace, ride_bottom, role, live, above, above_boundary, portal, span_y_of, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_grid_full_rows, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, retained, retained_layer, glide, help_icons, help_cut_target, help_cut_rest, help_delay, help_anchor, material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop, scroll_snap, on_path, data,
+        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_visible_inset, virtual_items, retained, retained_layer, glide, help_icons, help_cut_target, help_cut_rest, help_delay, help_anchor, material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop, scroll_snap, on_path, data,
         expanded_memo: _,
         memo_identity: _,
         virtual_flat: _,
@@ -237,6 +237,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
             _ => false,
         }
         && a.virtual_sticky_headers == *virtual_sticky_headers
+        && a.virtual_visible_inset == *virtual_visible_inset
         && opt_rc_eq(&a.virtual_items, virtual_items)
         && opt_rc_eq(&a.retained, retained)
         && match (&a.retained_layer, retained_layer) {
@@ -445,6 +446,8 @@ fn same_handlers_rare(
         on_anim_complete,
         on_far_from_bottom,
         on_visible_rows,
+        on_fully_visible_rows,
+        on_visible_rows_detail,
         on_layout,
         on_layout_exact,
         on_screen_layout,
@@ -545,6 +548,8 @@ fn same_handlers_rare(
             _ => false,
         }
         && opt_rc_eq(&a.on_visible_rows, on_visible_rows)
+        && opt_rc_eq(&a.on_fully_visible_rows, on_fully_visible_rows)
+        && opt_rc_eq(&a.on_visible_rows_detail, on_visible_rows_detail)
         && opt_rc_eq(&a.on_layout, on_layout)
         && a.on_layout_exact == *on_layout_exact
         && opt_rc_eq(&a.on_screen_layout, on_screen_layout)

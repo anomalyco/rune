@@ -139,7 +139,7 @@ impl VirtualList {
         self.places = places; self.measured = measured; self.known = known; self.estimates = estimates; self.row_no_anchor = row_no_anchor; self.born = born;
         self.keys = keys; self.extents = extents; self.grid_row_map = grid_row_map;
         self.keys_gen = self.keys_gen.wrapping_add(1); self.layout_gen = self.layout_gen.wrapping_add(1);
-        self.heights_cache.clear_stamp(); self.heights_cache.clear_reconcile(); self.recount_height_layers(); self.reported_visible = None;
+        self.heights_cache.clear_stamp(); self.heights_cache.clear_reconcile(); self.recount_height_layers(); self.clear_reported_visible();
         #[cfg(debug_assertions)]
         { self.append_only_fast = false; }
     }

@@ -87,6 +87,12 @@ impl RuntimeCore {
             Action::VisibleRows(path, range) => {
                 self.node(&path).and_then(|n| n.handlers.on_visible_rows.clone()).is_some_and(|f| f(app.states(), range))
             }
+            Action::FullyVisibleRows(path, range) => {
+                self.node(&path).and_then(|n| n.handlers.on_fully_visible_rows.clone()).is_some_and(|f| f(app.states(), range))
+            }
+            Action::VisibleRowsDetail(path, visible) => {
+                self.node(&path).and_then(|n| n.handlers.on_visible_rows_detail.clone()).is_some_and(|f| f(app.states(), visible))
+            }
             Action::Layout(path, rect) => node_tx!(path, on_layout, rect),
             Action::ScreenLayout(path, rect) => node_tx!(path, on_screen_layout, rect),
             Action::DrawnLayout(path, rect, _) => node_tx!(path, on_drawn_layout, rect),

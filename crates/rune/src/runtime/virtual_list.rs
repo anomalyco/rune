@@ -9,4 +9,6 @@ mod live_tail_tests;
 pub(super) mod row_reorder;
 #[cfg(test)]
 mod visible_jump_tests;
+#[cfg(test)]
+mod visible_rows_tests;
 pub(super) mod window;
