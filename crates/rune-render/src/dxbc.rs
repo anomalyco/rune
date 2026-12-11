@@ -154,9 +154,45 @@ pub(crate) fn capture_vulkan_ir<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleas
     vulkan_ir::capture(f)
 }
 
+mod private {
+    pub trait Sealed {}
+}
+
+/// Sealed marker trait for return types of [`release_vulkan_ir_after`] that cannot carry a raw
+/// `wgpu::ShaderModule` (whose Vulkan Naga IR is freed as soon as `f` returns).
+pub(crate) trait SealedIrFreeOutput: private::Sealed {}
+
+impl private::Sealed for wgpu::RenderPipeline {}
+impl SealedIrFreeOutput for wgpu::RenderPipeline {}
+
+impl private::Sealed for wgpu::ComputePipeline {}
+impl SealedIrFreeOutput for wgpu::ComputePipeline {}
+
+impl<T: SealedIrFreeOutput> private::Sealed for Option<T> {}
+impl<T: SealedIrFreeOutput> SealedIrFreeOutput for Option<T> {}
+
+impl<T: SealedIrFreeOutput, E: SealedIrFreeOutput> private::Sealed for Result<T, E> {}
+impl<T: SealedIrFreeOutput, E: SealedIrFreeOutput> SealedIrFreeOutput for Result<T, E> {}
+
+impl<T: SealedIrFreeOutput, const N: usize> private::Sealed for [T; N] {}
+impl<T: SealedIrFreeOutput, const N: usize> SealedIrFreeOutput for [T; N] {}
+
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput> private::Sealed for (A, B) {}
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput> SealedIrFreeOutput for (A, B) {}
+
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> private::Sealed
+    for (A, B, C)
+{
+}
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> SealedIrFreeOutput
+    for (A, B, C)
+{
+}
+
 /// Runs a one-shot WGSL shader + pipeline build and immediately releases any captured Vulkan
-/// `NagaShader` IR once `f` returns (the caller must drop its local `ShaderModule` inside `f`).
-pub(crate) fn release_vulkan_ir_after<R>(f: impl FnOnce() -> R) -> R {
+/// `NagaShader` IR once `f` returns. The [`SealedIrFreeOutput`] bound prevents returning a raw
+/// `wgpu::ShaderModule` at compile time so the local module must be dropped inside `f`.
+pub(crate) fn release_vulkan_ir_after<R: SealedIrFreeOutput>(f: impl FnOnce() -> R) -> R {
     let (out, releaser) = vulkan_ir::capture(f);
     if let Some(release) = releaser {
         release();
