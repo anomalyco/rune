@@ -9,7 +9,7 @@ mod controls;
 mod inputs;
 mod overlays;
 
-pub use controls::{BadgeMetrics, CalloutMetrics, FocusRingMetrics, ImageZoomMetrics, RadioLook};
+pub use controls::{BadgeMetrics, CalloutMetrics, FocusRingMetrics, IconButtonLook, ImageZoomMetrics, RadioLook};
 pub use inputs::{
     CheckboxColors, FieldMetrics, KeybindMetrics, ProgressMetrics, SegmentedMetrics, StandardSwitchMetrics, SwitchLook,
     SwitchMetrics, TextAreaMetrics,
@@ -167,6 +167,9 @@ pub struct Metrics {
     /// Square [`IconButton`](crate::IconButton) boxes and glyph sizes per [`ControlSize`]; else
     /// [`IconButtonMetrics::kit`].
     pub icon_button: Option<BySize<IconButtonMetrics>>,
+    /// Active (`pressed(true)` / `expanded(true)`) toggle surface and ink overrides for
+    /// [`IconButton`](crate::IconButton); else [`IconButtonLook::kit`].
+    pub icon_button_look: Option<IconButtonLook>,
     /// Compact [`Switch`](crate::Switch) sizes per [`ControlSize`]; else
     /// [`SwitchMetrics::NS_SWITCH`]. The web and standard appearances keep their own.
     pub switch: Option<BySize<SwitchMetrics>>,
