@@ -447,3 +447,19 @@ impl TextSystem {
         (primary, mono)
     }
 }
+
+pub(super) fn layout_has_notdef(layout: &parley::Layout<crate::Ink>) -> bool {
+    for line in layout.lines() {
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                if crate::is_hidden_size(gr.run().font_size()) {
+                    continue;
+                }
+                if gr.glyphs().any(|g| g.id == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

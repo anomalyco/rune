@@ -77,6 +77,54 @@ pub(crate) fn of_text(text: &str, chosen: Option<Language>) -> Option<Language> 
     }
 }
 
+/// Per-paragraph language detection for multi-paragraph text.
+///
+/// Returns `(default_language, overrides)` where `default_language` applies to the whole layout
+/// and `overrides` holds coalesced `(byte_range, language)` spans for paragraphs whose detected
+/// script language differs from `default_language`. Single-paragraph and ASCII texts return an
+/// empty `overrides` vector with zero allocations.
+///
+/// Detecting per paragraph (split on `\n`, `\r`, or `\u{2029}`, keeping `\r\n` as one break)
+/// prevents a single Japanese kana or Korean Hangul character in one paragraph from hijacking Han
+/// glyph selection in separate Simplified or Traditional Chinese paragraphs.
+pub(crate) fn paragraph_languages(
+    text: &str,
+    chosen: Option<Language>,
+) -> (Option<Language>, Vec<(std::ops::Range<usize>, Option<Language>)>) {
+    if text.is_ascii() {
+        return (chosen, Vec::new());
+    }
+    if !text.contains(['\n', '\r', '\u{2029}']) {
+        return (of_text(text, chosen), Vec::new());
+    }
+    let mut default: Option<Option<Language>> = None;
+    let mut overrides: Vec<(std::ops::Range<usize>, Option<Language>)> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start < text.len() {
+        let rest = &text[start..];
+        let end = match rest.find(['\n', '\r', '\u{2029}']) {
+            Some(rel) => {
+                let mut e = start + rel + rest[rel..].chars().next().map_or(1, char::len_utf8);
+                if bytes[start + rel] == b'\r' && bytes.get(e) == Some(&b'\n') {
+                    e += 1;
+                }
+                e
+            }
+            None => text.len(),
+        };
+        let lang = of_text(&text[start..end], chosen);
+        let base = *default.get_or_insert(lang);
+        if lang != base {
+            match overrides.last_mut() {
+                Some((last, prev)) if last.end == start && *prev == lang => last.end = end,
+                _ => overrides.push((start..end, lang)),
+            }
+        }
+        start = end;
+    }
+    (default.unwrap_or(chosen), overrides)
+}
 impl TextSystem {
     /// The language this text system shapes in.
     pub fn language(&self) -> Option<Language> {
@@ -242,5 +290,135 @@ mod tests {
         assert!(!ts.set_language(ja));
         assert_eq!(ts.language(), ja);
         assert_eq!(ts.current_language(), ja);
+    }
+
+    /// A kana or Hangul paragraph must not hijack Han locale detection for separate Chinese
+    /// paragraphs under `zh`, `zh-Hant`, or `en`.
+    #[test]
+    fn mixed_script_paragraphs_isolate_han_language() {
+        let ja = Language::parse("ja").ok();
+        let ko = Language::parse("ko").ok();
+        let zh = Language::parse("zh").ok();
+        let zht = Language::parse("zh-Hant").ok();
+        let zh_cn = Language::parse("zh-CN").ok();
+        let en = Language::parse("en").ok();
+
+        let text = "日本語のテスト\n\n繁體中文：直骨角次令海\n\n한국어 漢字";
+        let zh_start = text.find("繁體中文").unwrap();
+        let ko_start = text.find("한국어").unwrap();
+
+        let lang_at = |default: Option<Language>, overrides: &[(std::ops::Range<usize>, Option<Language>)], byte: usize| {
+            overrides
+                .iter()
+                .find(|(r, _)| r.contains(&byte))
+                .map_or(default, |(_, l)| *l)
+        };
+
+        // Under Traditional Chinese (`zh-Hant`), only the kana paragraph becomes `ja`; the Han
+        // paragraph stays `zh-Hant` and the Hangul paragraph becomes `ko`.
+        let (def, ovs) = paragraph_languages(text, zht);
+        assert_eq!(lang_at(def, &ovs, 0), ja);
+        assert_eq!(lang_at(def, &ovs, zh_start), zht);
+        assert_eq!(lang_at(def, &ovs, ko_start), ko);
+
+        // Under Simplified Chinese (`zh`), the Han paragraph stays `zh`.
+        let (def, ovs) = paragraph_languages(text, zh);
+        assert_eq!(lang_at(def, &ovs, 0), ja);
+        assert_eq!(lang_at(def, &ovs, zh_start), zh);
+        assert_eq!(lang_at(def, &ovs, ko_start), ko);
+
+        // Under English (`en`), the Han-only paragraph falls back to `zh-CN`, not `ja`.
+        let (def, ovs) = paragraph_languages(text, en);
+        assert_eq!(lang_at(def, &ovs, 0), ja);
+        assert_eq!(lang_at(def, &ovs, zh_start), zh_cn);
+        assert_eq!(lang_at(def, &ovs, ko_start), ko);
+
+        // Lone CR (`\r`) splits paragraphs just like `\n` so kana before `\r` never selects
+        // Japanese forms for Han after `\r`.
+        let cr_text = "日本語のテスト\r繁體中文：直骨角次令海\r한국어 漢字";
+        let cr_zh = cr_text.find("繁體中文").unwrap();
+        let cr_ko = cr_text.find("한국어").unwrap();
+        let (def, ovs) = paragraph_languages(cr_text, zht);
+        assert_eq!(lang_at(def, &ovs, 0), ja);
+        assert_eq!(lang_at(def, &ovs, cr_zh), zht);
+        assert_eq!(lang_at(def, &ovs, cr_ko), ko);
+        let (def, ovs) = paragraph_languages(cr_text, en);
+        assert_eq!(lang_at(def, &ovs, 0), ja);
+        assert_eq!(lang_at(def, &ovs, cr_zh), zh_cn);
+        assert_eq!(lang_at(def, &ovs, cr_ko), ko);
+
+        // CRLF (`\r\n`) stays one atomic break with no spurious override on the `\n` byte.
+        let (def, ovs) = paragraph_languages("日本語のテスト\r\n日本語のテスト", zht);
+        assert_eq!(def, ja);
+        assert!(ovs.is_empty());
+
+        // Single-paragraph Japanese sentence stays unified with zero overrides.
+        let (def, ovs) = paragraph_languages("設定を開く", zht);
+        assert_eq!(def, ja);
+        assert!(ovs.is_empty());
+    }
+    /// End-to-end shaping: a Japanese kana paragraph above a Traditional Chinese Han paragraph
+    /// must keep the Japanese paragraph on a Japanese CJK family while shaping the Chinese
+    /// paragraph with the Traditional Chinese family.
+    #[test]
+    fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use parley::PositionedLayoutItem;
+        use parley::fontique::Blob;
+        use rune_core::tok::TextStyle;
+        use skrifa::MetadataProvider;
+        use skrifa::string::StringId;
+
+        let shared = ['日', '本', '語', 'の', '直', '骨', '角'];
+        let jp_bytes = crate::fonts::system_fonts::tests::make_test_font("Hiragino Sans", &shared, false);
+        let tc_bytes = crate::fonts::system_fonts::tests::make_test_font("PingFang TC", &shared, false);
+
+        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
+        ts.set_language(Language::parse("zh-Hant").ok());
+        let jp_blob = Blob::new(Arc::new(jp_bytes));
+        let tc_blob = Blob::new(Arc::new(tc_bytes));
+        if crate::system_fonts_enabled() {
+            assert!(ts.register_cjk_entries(vec![
+                (PathBuf::from("test-hiragino-sans.ttf"), jp_blob),
+                (PathBuf::from("test-pingfang-tc.ttf"), tc_blob),
+            ]));
+        } else {
+            let mut ids = crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, jp_blob);
+            ids.extend(crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, tc_blob));
+            register(&mut ts.font_cx.collection, &ids);
+        }
+
+        let text = "日本語の\n直骨角";
+        let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 2.0, None);
+
+        let mut para1_fam = None;
+        let mut para2_fam = None;
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let run = gr.run();
+                let slice = &text[run.text_range()];
+                let font = run.font();
+                let fam = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+                    .ok()
+                    .and_then(|f| f.localized_strings(StringId::FAMILY_NAME).english_or_first())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if slice.contains('日') {
+                    para1_fam = Some(fam);
+                } else if slice.contains('直') {
+                    para2_fam = Some(fam);
+                }
+            }
+        }
+        let para1 = para1_fam.expect("Japanese paragraph run");
+        let para2 = para2_fam.expect("Traditional Chinese paragraph run");
+        assert!(draws(&JAPANESE, &para1).is_some(), "expected Japanese font for kana paragraph, got {para1:?}");
+        assert!(
+            draws(&TRADITIONAL, &para2).is_some() && draws(&JAPANESE, &para2).is_none(),
+            "Chinese paragraph must not be hijacked to Japanese font, got {para2:?}"
+        );
     }
 }

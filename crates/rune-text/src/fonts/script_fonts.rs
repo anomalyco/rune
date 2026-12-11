@@ -390,7 +390,7 @@ pub(crate) fn char_script_tag(ch: char, registered: &ScriptFallbackMap) -> Optio
     if registered.is_empty() {
         return None;
     }
-    if registered.contains_key(b"Zmth") && fallback::is_math_alphanumeric(ch) {
+    if registered.contains_key(b"Zmth") && fallback::is_math_symbol(ch) {
         return Some(*b"Zmth");
     }
     let script = CodePointMapData::<UScript>::new().get(ch);
@@ -431,7 +431,7 @@ pub(crate) fn script_runs(text: &str, registered: &ScriptFallbackMap) -> Vec<(Ra
 
     for (i, ch) in text.char_indices() {
         let end = i + ch.len_utf8();
-        if has_math && fallback::is_math_alphanumeric(ch) {
+        if has_math && fallback::is_math_symbol(ch) {
             active = Some((UScript::Common, *b"Zmth"));
             push(i..end, *b"Zmth");
             continue;

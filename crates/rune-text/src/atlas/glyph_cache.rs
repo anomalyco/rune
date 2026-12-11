@@ -340,11 +340,13 @@ impl Entry {
             let at = self.coords.len() as u32;
             self.coords.extend_from_slice(coords);
             self.faces.push((face, at, self.coords.len() as u32));
+            let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
             let mut rel = glyph_run.offset();
-            for g in glyph_run.glyphs() {
+            for (run_gi, g) in glyph_run.glyphs().enumerate() {
                 let byte = table.get(gi).copied().unwrap_or(0);
                 gi += 1;
-                self.push_glyph(g.id, rel, g.x + shift_x, g.y, byte, face_idx);
+                let gy = mark_ys.as_ref().and_then(|ys| ys.get(run_gi).copied()).unwrap_or(g.y);
+                self.push_glyph(g.id, rel, g.x + shift_x, gy, byte, face_idx);
                 rel += g.advance;
             }
         }

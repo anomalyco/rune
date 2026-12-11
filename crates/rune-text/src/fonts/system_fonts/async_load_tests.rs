@@ -10,8 +10,12 @@ use rune_core::tok::TextStyle;
 use crate::TextSystem;
 
 use super::super::blobs;
+use super::super::windows_fast_path::{
+    MsyhEffect, MsyhEvent, MsyhState, MsyhWeights, SegoeEffect, SegoeEvent, SegoeState,
+    SegoeStyles, step_msyh, step_segoe,
+};
 use super::super::worker::OnDemandWorker;
-use super::{CjkResult, FallbackResult, FallbackSlot, SlotLoadState};
+use super::{CjkResult, FallbackResult, FallbackSlot, MissingCharsResult, SlotLoadState};
 
 static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -221,6 +225,7 @@ fn on_demand_worker_exits_when_queue_empties_and_respawns_for_later_work() {
             done1.send(std::thread::current().id()).ok();
         }),
         run_boxed,
+        drop,
     ));
 
     let tid1 = done_rx.recv_timeout(Duration::from_secs(2)).expect("first job must run");
@@ -234,6 +239,7 @@ fn on_demand_worker_exits_when_queue_empties_and_respawns_for_later_work() {
             done_tx.send(std::thread::current().id()).ok();
         }),
         run_boxed,
+        drop,
     ));
 
     let tid2 = done_rx.recv_timeout(Duration::from_secs(2)).expect("second job must respawn worker");
@@ -260,6 +266,7 @@ fn on_demand_worker_drains_burst_on_single_thread_in_fifo_order() {
             o1.send((1usize, std::thread::current().id())).ok();
         }),
         run_boxed,
+        drop,
     ));
 
     started_rx.recv_timeout(Duration::from_secs(2)).expect("first burst job must start");
@@ -269,12 +276,14 @@ fn on_demand_worker_drains_burst_on_single_thread_in_fifo_order() {
             o2.send((2usize, std::thread::current().id())).ok();
         }),
         run_boxed,
+        drop,
     ));
     assert!(WORKER.enqueue(
         Box::new(move || {
             order_tx.send((3usize, std::thread::current().id())).ok();
         }),
         run_boxed,
+        drop,
     ));
     release_tx.send(()).ok();
 
@@ -303,6 +312,7 @@ fn on_demand_worker_recovers_after_panic_with_empty_queue() {
             panic!("simulated fallback job panic");
         }),
         run_boxed,
+        drop,
     ));
 
     let panicked_tid = exit_rx.recv_timeout(Duration::from_secs(2)).expect("panicking worker must unwind and exit");
@@ -315,6 +325,7 @@ fn on_demand_worker_recovers_after_panic_with_empty_queue() {
             done_tx.send(std::thread::current().id()).ok();
         }),
         run_boxed,
+        drop,
     ));
 
     let recovered_tid = done_rx.recv_timeout(Duration::from_secs(2)).expect("next job after panic must run");
@@ -339,6 +350,7 @@ fn on_demand_worker_hands_off_remaining_queued_jobs_when_a_job_panics() {
             panic!("simulated panic with queued follow-up");
         }),
         run_boxed,
+        drop,
     ));
 
     let panicked_tid = started_rx.recv_timeout(Duration::from_secs(2)).expect("first job must start");
@@ -348,6 +360,7 @@ fn on_demand_worker_hands_off_remaining_queued_jobs_when_a_job_panics() {
             done_tx.send(std::thread::current().id()).ok();
         }),
         run_boxed,
+        drop,
     ));
     release_tx.send(()).ok();
 
@@ -585,4 +598,121 @@ fn apply_cached_cjk_entries_invalidates_notdef_layout_and_is_idempotent() {
     let epoch1 = ts.text_epoch();
     assert!(!ts.apply_cached_cjk_entries(entries));
     assert_eq!(ts.text_epoch(), epoch1);
+}
+
+#[test]
+fn aborted_work_items_emit_empty_completions_and_clear_pending_slots() {
+    let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let waker: super::AsyncWaker = Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    ts.set_async_fallback_waker(Some(Arc::clone(&waker)));
+
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::Math));
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono));
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts));
+    ts.fallbacks.async_load.mark_script_pending(0);
+
+    let inbox = Arc::downgrade(ts.fallbacks.async_load.inbox.as_ref().expect("inbox initialized"));
+    for job in [
+        super::FallbackJob::Math,
+        super::FallbackJob::SystemMono,
+        super::FallbackJob::Script {
+            index: 0,
+            sample: '\u{0627}',
+            locale: None,
+            also_mono_scripts: true,
+        },
+    ] {
+        super::abort_work_item(super::WorkItem {
+            job,
+            inbox: inbox.clone(),
+            waker: Arc::clone(&waker),
+        });
+    }
+
+    assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    assert!(ts.async_fallbacks_ready());
+    let _ = ts.follow_async_fallbacks();
+    assert!(!ts.async_fallbacks_ready());
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::Math));
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::SystemMono));
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
+    assert!(!ts.fallbacks.async_load.is_script_pending(0));
+}
+
+#[test]
+fn follow_async_fallbacks_with_system_fonts_disabled_clears_pending_without_registering() {
+    let mut ts = TextSystem::with_config(crate::FontConfig::new().system_fonts(false));
+    assert!(!ts.system_fonts_allowed());
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+
+    let mono_path = bundled_font("IBMPlexMono-Regular.ttf");
+    let mono_blob = blobs::load_blob(&mono_path).expect("bundled IBMPlexMono-Regular.ttf");
+    let files_before = ts.font_files.len();
+    let epoch_before = ts.shaped_epoch;
+
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::Math));
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono));
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts));
+    ts.fallbacks.async_load.mark_script_pending(0);
+    step_msyh(&mut ts.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(MsyhWeights::REGULAR));
+    step_segoe(
+        &mut ts.fallbacks.windows_fast.segoe,
+        SegoeEvent::Enqueue { styles: SegoeStyles::REGULAR, with_text_symbols: true },
+    );
+
+    ts.fallbacks.async_load.push_for_test(FallbackResult::Math {
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+    });
+    ts.fallbacks.async_load.push_for_test(FallbackResult::SystemMono {
+        preferred_family: Some("IBM Plex Mono".to_owned()),
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+    });
+    ts.fallbacks.async_load.push_for_test(FallbackResult::Script {
+        index: 0,
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+        mono_entries: Some(Vec::new().into_boxed_slice()),
+    });
+    ts.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+        msyh_entries: vec![(mono_path.clone(), mono_blob.clone())],
+        msyh_weights: MsyhWeights::REGULAR,
+    })));
+    ts.fallbacks.async_load.push_for_test(FallbackResult::MissingChars(Box::new(MissingCharsResult {
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+        windows_text_entries: None,
+        windows_text_symbols_checked: true,
+        windows_segoe_entries: vec![(mono_path, mono_blob)],
+        windows_segoe_styles: SegoeStyles::REGULAR,
+    })));
+
+    assert!(ts.async_fallbacks_ready());
+    assert!(!ts.follow_async_fallbacks(), "disabled system fonts must skip font registration");
+    assert!(!ts.async_fallbacks_ready());
+    assert_eq!(ts.font_files.len(), files_before, "disabled system fonts must not register arrived blobs");
+    assert_eq!(ts.shaped_epoch, epoch_before, "disabled system fonts must not advance shaped_epoch");
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::Math));
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::SystemMono));
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
+    assert!(!ts.fallbacks.async_load.is_script_pending(0));
+    assert_eq!(ts.fallbacks.windows_fast.msyh, MsyhState::Idle);
+    assert_eq!(
+        step_msyh(&mut ts.fallbacks.windows_fast.msyh, MsyhEvent::Request(MsyhWeights::REGULAR)),
+        MsyhEffect::Load(MsyhWeights::REGULAR),
+    );
+    assert_eq!(ts.fallbacks.windows_fast.segoe, SegoeState::Idle);
+    assert_eq!(
+        step_segoe(
+            &mut ts.fallbacks.windows_fast.segoe,
+            SegoeEvent::Request {
+                styles: SegoeStyles::REGULAR,
+                needs_text_symbols: true,
+                text_symbols_loaded: false,
+            },
+        ),
+        SegoeEffect::Load { styles: SegoeStyles::REGULAR, allow_text_symbols: true },
+    );
 }

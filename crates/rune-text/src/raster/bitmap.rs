@@ -16,6 +16,42 @@ use zeno::Placement;
 /// Maximum bitmap glyph dimension (px) returned after scaling.
 const MAX_DIM: u32 = 1024;
 
+/// Horizontal ink bounds `(x_min, x_max)` in px for an embedded colour bitmap glyph
+/// (`sbix` or `CBDT`), reading only header dimensions without decoding pixels.
+pub(crate) fn color_bounds_x(font: &skrifa::FontRef<'_>, glyph: u32, size: f32) -> Option<(f32, f32)> {
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let gid = GlyphId::new(glyph);
+    let bitmap = [BitmapFormat::Sbix, BitmapFormat::Cbdt]
+        .into_iter()
+        .filter_map(|fmt| BitmapStrikes::with_format(font, fmt))
+        .find_map(|strikes| strikes.glyph_for_size(Size::new(size), gid))?;
+    if bitmap.ppem_x <= 0.0 {
+        return None;
+    }
+    let src_w = match &bitmap.data {
+        BitmapData::Png(bytes) if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" => {
+            u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]])
+        }
+        BitmapData::Bgra(_) => bitmap.width,
+        _ => return None,
+    };
+    if src_w == 0 {
+        return None;
+    }
+    let scale_x = size / bitmap.ppem_x;
+    let left = match bitmap.placement_origin {
+        Origin::TopLeft => bitmap.inner_bearing_x * scale_x,
+        Origin::BottomLeft => {
+            let upem = font.head().ok().map(|h| h.units_per_em()).unwrap_or(0);
+            let outer_x = if upem > 0 { bitmap.bearing_x * bitmap.ppem_x / upem as f32 } else { 0.0 };
+            (outer_x + bitmap.inner_bearing_x) * scale_x
+        }
+    };
+    Some((left, left + src_w as f32 * scale_x))
+}
+
 /// Colour bitmap image (`sbix` or `CBDT`) of `glyph` scaled to `size` px, wrapped in
 /// `Pixels` with its placement (`top` = rows above the baseline).
 pub(crate) fn rasterize_color(

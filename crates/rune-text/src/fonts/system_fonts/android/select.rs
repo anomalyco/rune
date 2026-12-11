@@ -33,7 +33,7 @@ impl FontConfig {
         for &ch in chars {
             if fallback::is_emoji(ch.encode_utf8(&mut [0; 4])) || fallback::is_pictographic(ch) {
                 needs_emoji = true;
-            } else if fallback::is_math_alphanumeric(ch) {
+            } else if fallback::is_math_symbol(ch) {
                 needs_math = true;
             } else if fallback::needs_symbols(ch)
                 || (!ch.is_ascii() && char_script_is_common_or_inherited(ch))

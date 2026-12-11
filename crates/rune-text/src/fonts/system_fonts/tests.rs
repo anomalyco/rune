@@ -557,7 +557,7 @@ fn mono_span_checks_mono_font_coverage_not_sans() {
                 && !is_cjk(c)
                 && !fallback::SCRIPT_FONTS.iter().any(|s| s.covers(c))
                 && !fallback::is_emoji(c.encode_utf8(&mut [0; 4]))
-                && !fallback::is_math_alphanumeric(c)
+                && !fallback::is_math_symbol(c)
                 && inter.charmap().map(c).is_some_and(|g| g.to_u32() != 0)
                 && plex.charmap().map(c).is_none_or(|g| g.to_u32() == 0)
         })
