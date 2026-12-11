@@ -86,7 +86,7 @@ fn document_mode_offset_shifts_clip_frame_without_shifting_local_cutouts() {
         rect: [60.0, 120.0, 80.0, 40.0],
         radii: [0.0; 4],
         alpha: 1.0,
-        color: Color::WHITE,
+        color: Some(Color::WHITE),
     };
     let draw = make_draw(&slot, [40.0, 100.0, 200.0, 120.0], None, 0.0, 1.0, false, vec![occ]);
 
@@ -126,13 +126,13 @@ fn css_clip_path_covers_none_square_rounded_overlapping_and_fully_occluded() {
         rect: [20.0, 20.0, 50.0, 50.0],
         radii: [0.0; 4],
         alpha: 1.0,
-        color: Color::WHITE,
+        color: Some(Color::WHITE),
     };
     let occ_b = Occluder {
         rect: [40.0, 30.0, 50.0, 50.0],
         radii: [0.0; 4],
         alpha: 1.0,
-        color: Color::WHITE,
+        color: Some(Color::WHITE),
     };
     let draw = make_draw(
         &slot,
@@ -153,7 +153,7 @@ fn css_clip_path_covers_none_square_rounded_overlapping_and_fully_occluded() {
         rect: [0.0, 0.0, 100.0, 100.0],
         radii: [0.0; 4],
         alpha: 1.0,
-        color: Color::WHITE,
+        color: Some(Color::WHITE),
     };
     let covered = make_draw(&slot, [0.0, 0.0, 100.0, 100.0], None, 0.0, 1.0, false, vec![full]);
     let covered_plan = WebSlotPlan::from_draw(&covered, 1.0, 0.0, 1).expect("covered");

@@ -9,11 +9,11 @@
 
 use serde_json::{Map, Value, json};
 
-use super::cutout::{ClipCutout, MaskPlan, clip_cutouts_from_draw, plan_mask};
-use super::focus::{FocusDir, PlatformFocusEvent, ResponderCommand};
-use super::{NativeViewDraw, NativeViewId, clip_and_inner_frames, dedup_last_indices};
+use super::super::cutout::{ClipCutout, MaskPlan, clip_cutouts_from_draw, plan_mask};
+use super::super::focus::{FocusDir, PlatformFocusEvent, ResponderCommand};
+use super::super::{NativeViewDraw, NativeViewId, clip_and_inner_frames, dedup_last_indices};
 
-/// Planned CSS-pixel state for one visible hosted [`NativeView`](super::NativeView) slot on web.
+/// Planned CSS-pixel state for one visible hosted [`NativeView`](super::super::NativeView) slot on web.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WebSlotPlan {
     pub(crate) view_id: NativeViewId,

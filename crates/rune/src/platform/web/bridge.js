@@ -4515,20 +4515,52 @@ function isNativeViewFocusable(el) {
     return false;
 }
 
-function collectNativeViewFocusables(root) {
-    const out = [];
-    const MAX = 256;
-    const walk = node => {
-        if (!node || !node.children || out.length >= MAX) return;
-        for (const child of node.children) {
-            if (out.length >= MAX) break;
-            if (isNativeViewNodeHidden(child)) continue;
-            if (isNativeViewFocusable(child)) out.push(child);
-            walk(child);
+function* iterNativeViewFocusables(root, backward = false) {
+    const kids = root?.children;
+    if (!kids?.length) return;
+    if (!backward) {
+        const stack = [];
+        for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+        while (stack.length) {
+            const node = stack.pop();
+            if (isNativeViewNodeHidden(node)) continue;
+            if (isNativeViewFocusable(node)) yield node;
+            const next = node.children;
+            if (next?.length) {
+                for (let i = next.length - 1; i >= 0; i--) stack.push(next[i]);
+            }
         }
-    };
-    walk(root);
-    return out;
+        return;
+    }
+    const stack = [];
+    const expanded = [];
+    for (let i = 0; i < kids.length; i++) {
+        stack.push(kids[i]);
+        expanded.push(false);
+    }
+    while (stack.length) {
+        const node = stack.pop();
+        const done = expanded.pop();
+        if (done) {
+            if (isNativeViewFocusable(node)) yield node;
+            continue;
+        }
+        if (isNativeViewNodeHidden(node)) continue;
+        stack.push(node);
+        expanded.push(true);
+        const next = node.children;
+        if (next?.length) {
+            for (let i = 0; i < next.length; i++) {
+                stack.push(next[i]);
+                expanded.push(false);
+            }
+        }
+    }
+}
+
+function firstNativeViewFocusable(root, backward = false) {
+    for (const el of iterNativeViewFocusables(root, backward)) return el;
+    return null;
 }
 
 function canScrollNativeViewAncestors(target, stopAt, dx, dy) {
@@ -4661,11 +4693,9 @@ function ensureNativeViewsLayer(h) {
         if (!id) return;
         const slot = h.nativeViewSlots.get(id);
         if (!slot || !slot.visible || slot.inert || slot.fullyOccluded) return;
-        const candidates = collectNativeViewFocusables(slot.containerEl);
-        if (!candidates.length) return;
-        const atBoundary = event.shiftKey
-            ? (event.target === candidates[0] || event.target === slot.containerEl)
-            : (event.target === candidates[candidates.length - 1] || event.target === slot.containerEl);
+        const boundary = firstNativeViewFocusable(slot.containerEl, !event.shiftKey);
+        if (!boundary) return;
+        const atBoundary = event.target === boundary || event.target === slot.containerEl;
         if (!atBoundary) return;
         event.preventDefault?.();
         disarmNativeViewSentinels(h, id);
@@ -4801,12 +4831,10 @@ export function focusNativeView(h, json) {
             h.send({ kind: 'native_view_focus', event: 'refused', id, seq });
             return;
         }
-        const candidates = collectNativeViewFocusables(slot.containerEl);
-        if (backward) candidates.reverse();
         let accepted = false;
         h.nvEntering = id;
         try {
-            for (const cand of candidates) {
+            for (const cand of iterNativeViewFocusables(slot.containerEl, backward)) {
                 try { cand.focus({ preventScroll: true }); } catch {}
                 const active = typeof document !== 'undefined' ? document?.activeElement : null;
                 if (active === cand || (active && slot.containerEl.contains?.(active))) {

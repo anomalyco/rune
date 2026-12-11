@@ -8968,6 +8968,56 @@ test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, 
     }
 });
 
+test('nativeViews large form (>256 focusable inputs) does not exit Tab early and enters last input backward', async () => {
+    const { h, doc, events } = setup();
+    try {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '9');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const inputs = [];
+        for (let i = 0; i < 300; i++) {
+            const inp = doc.createElement('input');
+            inp.type = 'text';
+            containerEl.insertBefore(inp, null);
+            inputs.push(inp);
+        }
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '9', clipEl, containerEl);
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '9', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
+        ]));
+
+        // Tab on the 256th input (index 255) stays inside the form.
+        events.length = 0;
+        let prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: inputs[255], key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, false);
+        assert.equal(events.filter(e => e.kind === 'native_view_focus').length, 0);
+
+        // Backward Enter focuses the true last input (index 299), and forward Tab exits there.
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '9', backward: true, seq: 21 }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, inputs[299]);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'entered', id: '9', seq: 21 }],
+        );
+
+        events.length = 0;
+        prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: inputs[299], key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '9', backward: false }],
+        );
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('nativeViews follows page height in document mode, chains unhandled wheel to canvas, and cleans up on destroy', () => {
     const { h, doc, canvas } = setup({ page: true });
     try {
