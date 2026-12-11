@@ -8,7 +8,6 @@
 //! plaintext layout or password length), using uncached `Keep::Secret` shaping.
 
 use super::{RunDeco, emit_layout_runs};
-use super::super::*;
 use super::super::super::*;
 
 /// Constant-length bullet mask emitted in [`Runtime::frame_snapshot`] for any non-empty unmasked

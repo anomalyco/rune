@@ -98,7 +98,7 @@ pub(super) fn script_fallback_paths(
     ch: char,
     locale: Option<&str>,
 ) -> Vec<PathBuf> {
-    let mut files: Vec<_> = super::platform::fallback_family_files(&[ch], locale)
+    let files: Vec<_> = super::platform::fallback_family_files(&[ch], locale)
         .into_iter()
         .take(16)
         .collect();
@@ -108,7 +108,7 @@ pub(super) fn script_fallback_paths(
             fallback::SCRIPT_FONTS[index].script,
         );
         if !defaults.is_empty() {
-            files = super::platform::family_files(defaults).into_iter().take(16).collect();
+            return super::platform::family_files(defaults).into_iter().take(16).collect();
         }
     }
     files
