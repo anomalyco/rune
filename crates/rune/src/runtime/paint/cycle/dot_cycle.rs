@@ -363,15 +363,23 @@ fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
     b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
 }
 
-fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances: &[Instance], surfaces: &[crate::native_surface::SurfaceDraw]) -> bool {
+fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances: &[Instance], surfaces: &[crate::render::PaintSurfaceDraw]) -> bool {
     let vis = cand.visible_edges;
     if instances[after_instance..].iter().any(|q| instance_overlaps_rect(q, vis)) { return true; }
-    surfaces.iter().any(|s| {
-        s.before_instance as usize >= after_instance && {
-            let b = intersect([s.rect[0], s.rect[1], s.rect[0] + s.rect[2], s.rect[1] + s.rect[3]], s.clip);
-            b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
-        }
-    })
+    #[cfg(feature = "media")]
+    {
+        surfaces.iter().any(|s| {
+            s.before_instance as usize >= after_instance && {
+                let b = intersect([s.rect[0], s.rect[1], s.rect[0] + s.rect[2], s.rect[1] + s.rect[3]], s.clip);
+                b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
+            }
+        })
+    }
+    #[cfg(not(feature = "media"))]
+    {
+        let _ = surfaces;
+        false
+    }
 }
 
 fn shift_slot_kind(kind: &mut SlotKind, at: usize, delta: usize) {
@@ -666,6 +674,7 @@ impl RuntimeCore {
                         self.track_marks.then_some(cand.mark),
                     );
                 }
+                #[cfg(feature = "media")]
                 for s in &mut self.surfaces { if s.before_instance as usize >= at { s.before_instance += count as u32; } }
                 for es in &mut self.paint.element_shaders { if es.layer_instance as usize >= at { es.layer_instance += count as u32; } }
                 for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }

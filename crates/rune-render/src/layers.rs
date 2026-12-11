@@ -22,7 +22,7 @@ use bindings::PageBindings;
 use descriptor::DescriptorCommit;
 pub use tiles::{can_tile_cache_bounds, tiled_cache_resident};
 pub use plan::is_scissor_clip;
-#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 pub use plan::isolated_surfaces;
 pub use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools, hide_unclosed};
 
@@ -410,6 +410,7 @@ impl Renderer {
         target.map_or(Blend::SourceOver, |p| self.layers.plan[p].blend)
     }
 
+    #[cfg(feature = "media")]
     pub fn position_layer_surfaces(&self, queue: &wgpu::Queue) {
         let Some(s) = &self.surfaces else { return };
         for index in 0..s.len() {

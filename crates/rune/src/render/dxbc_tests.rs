@@ -179,6 +179,7 @@ fn pass_dxbc_is_fresh() {
 
 /// rune-media's video pass (native surfaces): its two stages and the hash of the WGSL they came
 /// from, which `native_surface::dxbc` checks before it uses them.
+#[cfg(feature = "media")]
 #[test]
 fn video_dxbc_is_fresh() {
     capture();

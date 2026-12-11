@@ -14,9 +14,10 @@ use super::{ClipAxes, PaintContain, ShapeBuilder, SubtreeTransform};
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct VisualCold {
+    #[cfg(feature = "media")]
     pub surface: Option<(crate::NativeSurface, crate::SurfaceFit)>,
     /// Where a surface or `pixels_fit` image sits in the rect (`El::surface_anchor`, `El::surface_unscaled`).
-    pub(crate) surface_place: crate::native_surface::place::SurfacePlace,
+    pub(crate) surface_place: crate::SurfacePlace,
     /// Bottom colour of a vertical border gradient whose top is `border` (`El::border_gradient`).
     pub border_bottom: Option<Color>,
     /// Per-side border widths `[top, right, bottom, left]` in points (`El::border_sides`).
@@ -247,10 +248,23 @@ pub struct VisualCold {
     pub(crate) screen_units: crate::el::ScreenUnitOverride,
 }
 
+impl VisualCold {
+    /// Whether this element carries a `NativeSurface` / video stream handle (`El::native_surface`,
+    /// `El::video`). Always `false` when the `media` feature is disabled.
+    #[inline(always)]
+    pub(crate) fn has_surface(&self) -> bool {
+        #[cfg(feature = "media")]
+        { self.surface.is_some() }
+        #[cfg(not(feature = "media"))]
+        { false }
+    }
+}
+
 impl Empty for VisualCold {
     const EMPTY: &'static Self = &VisualCold {
+        #[cfg(feature = "media")]
         surface: None,
-        surface_place: crate::native_surface::place::SurfacePlace::CENTRED,
+        surface_place: crate::SurfacePlace::CENTRED,
         border_bottom: None,
         border_sides: None,
         border_layout: false,

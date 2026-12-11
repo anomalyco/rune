@@ -654,7 +654,7 @@ impl RuntimeCore {
                 min_a = max_a;
             }
         }
-        if n.vis.surface.is_some()
+        if n.vis.has_surface()
             || cold.is_some_and(|c| c.web_image.is_some() || c.shader.is_some() || c.mask.is_some() || c.motion_blur.is_some() || c.grid.is_some() || !c.blend_mode.is_normal())
             || n.vis.effect.is_some()
         {

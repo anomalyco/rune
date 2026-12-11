@@ -285,9 +285,12 @@ impl RuntimeCore {
             dt = (target_t - self.t).max(0.0) / f64::from(self.time_scale);
         }
         if self.wall_start.is_none() {
-            crate::video::headless_frame(self.clock);
-            // Fake recorders publish this frame's level to bound meters, drawn this frame.
-            crate::recorder::headless_frame(self.clock);
+            #[cfg(feature = "media")]
+            {
+                crate::video::headless_frame(self.clock);
+                // Fake recorders publish this frame's level to bound meters, drawn this frame.
+                crate::recorder::headless_frame(self.clock);
+            }
             live_woke |= self.take_live_wake();
         }
         if let Some((deadline, animation_time)) = self.motion.loop_wake()

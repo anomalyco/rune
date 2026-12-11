@@ -1,11 +1,11 @@
 //! Public offscreen rendering helper: `Renderer::render_runtime_to_offscreen`.
+#[cfg(feature = "media")]
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use rune::text::TextSystem;
-use rune::{
-    Color, Cx, El, Env, NativeSurface, Pixels, Runtime, ScrollFade, ScrollSpec, SurfaceFit,
-    TextStyle, col, el, text,
-};
+#[cfg(feature = "media")]
+use rune::{NativeSurface, ScrollFade, ScrollSpec, SurfaceFit};
+use rune::{Color, Cx, El, Env, Pixels, Runtime, TextStyle, col, el, text};
 
 fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let at = ((y * width + x) * 4) as usize;
@@ -58,6 +58,7 @@ fn renders_boxes_text_and_pixels_to_offscreen() {
     assert!(white_ink > 10, "expected visible text ink pixels, found {white_ink}");
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn renders_native_surface_and_syncs_fade_stops() {
     let Some(gpu) = Gpu::test_headless() else { return };

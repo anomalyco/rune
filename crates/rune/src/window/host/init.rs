@@ -45,6 +45,7 @@ impl HostWaker {
         standard_menus: bool,
         extract_startup_token: bool,
     ) -> (Self, WindowHandle, usize, Rc<RefCell<Weak<Gpu>>>, bool) {
+        #[cfg(feature = "media")]
         crate::video::enable_playback();
         cx.overlays.append(overlays);
         let native_handle = handle.unwrap_or_else(|| WindowHandle::new(key));

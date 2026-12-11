@@ -89,7 +89,7 @@ mod image_p3_tests;
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 #[path = "render/native_surface_tests.rs"]
 mod native_surface;
 #[cfg(test)]
@@ -172,7 +172,8 @@ pub(crate) use rune_render::corner_extent;
 pub(crate) use rune_render::damage_restore_via_copy;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
-#[cfg(any(target_os = "windows", test))]
+pub(crate) use rune_render::PaintSurfaceDraw;
+#[cfg(all(feature = "media", any(target_os = "windows", test)))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub(crate) use rune_render::isolated_surfaces;
 #[cfg(not(target_arch = "wasm32"))]

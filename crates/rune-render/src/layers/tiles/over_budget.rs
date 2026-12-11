@@ -288,7 +288,12 @@ impl Renderer {
                     index,
                     &self.layers.plan,
                     &self.effects,
-                    self.surfaces.as_ref(),
+                    {
+                        #[cfg(feature = "media")]
+                        { self.surfaces.as_ref() }
+                        #[cfg(not(feature = "media"))]
+                        { None }
+                    },
                 ) {
                 TileGrid::compute(l.edges, l.vis, tile_size)
             } else {

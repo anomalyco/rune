@@ -291,7 +291,7 @@ fn partial_scroll_remount_does_not_revive_cold_view_level_memos() {
     assert_eq!(TAB_A_BUILDS.get(), 3, "cold memo evicted after COLD_GRACE_COMMITS commits");
 }
 
-#[test]
+#[cfg(feature = "media")] #[test]
 fn native_surface_memos_evict_immediately_on_unmount_without_marking_has_pixels() {
     use crate::{NativeSurface, SurfaceFit};
 

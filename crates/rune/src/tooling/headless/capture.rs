@@ -95,7 +95,7 @@ impl OutputSink<'_> {
                 if rgba16le.is_some() {
                     let is_hdr = matches!(
                         color.transfer,
-                        crate::native_surface::Transfer::Pq | crate::native_surface::Transfer::Hlg
+                        crate::image::Transfer::Pq | crate::image::Transfer::Hlg
                     );
                     let png_px = if shot.video {
                         rgba16le.as_ref().unwrap().clone()

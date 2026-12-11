@@ -290,7 +290,7 @@ pub(crate) struct DecodedFrame {
     /// format exceeds 8 bits (`Rgb10a2Unorm` or `Rgba16Float`) and `--video` or `--out` is active.
     pub(crate) rgba16le: Option<Vec<u8>>,
     /// Output color metadata describing the encoded frame.
-    pub(crate) color: crate::native_surface::ColorInfo,
+    pub(crate) color: crate::image::ColorInfo,
 }
 
 impl DecodedFrame {
@@ -299,7 +299,7 @@ impl DecodedFrame {
         Self {
             rgba8: Some(px),
             rgba16le: None,
-            color: crate::native_surface::ColorInfo::default(),
+            color: crate::image::ColorInfo::default(),
         }
     }
 

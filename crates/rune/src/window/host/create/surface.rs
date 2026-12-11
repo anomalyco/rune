@@ -52,6 +52,7 @@ impl Host {
                 let native = &mut w.native;
                 native.materials.on_device_loss(native.mode.handover_mut());
             }
+            #[cfg(feature = "media")]
             {
                 let native = &mut w.native;
                 native.video_layers.release(native.mode.handover());
@@ -320,6 +321,7 @@ impl Host {
         w.damage.reset();
         #[cfg(target_os = "windows")]
         {
+            #[cfg(feature = "media")]
             w.native.video_layers.hold_premultiplied(handover::hold_premultiplied(
                 transparent,
                 gpu.adapter.get_info().vendor,
@@ -360,7 +362,7 @@ impl Host {
     /// same visual, committed once its first frame has presented (`SurfaceMode::rebind`), as for
     /// a lost device. Premultiplied costs DWM a blend of every region the UI presents, so it lasts
     /// only while a layer shows. Ok(false) when there's nothing to do.
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "media"))]
     #[allow(unsafe_code)]
     pub(in crate::window) fn rebind_alpha(&mut self, premultiplied: bool) -> Result<bool, String> {
         let Some((gpu, _)) = self.gpu.as_ref() else { return Ok(false) };

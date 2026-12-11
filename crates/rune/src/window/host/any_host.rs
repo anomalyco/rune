@@ -132,9 +132,9 @@ impl AnyHost for Host {
         let resize_sync = win.and_then(|w| w.native.resize_sync.deadline());
         #[cfg(not(target_os = "windows"))]
         let resize_sync = None;
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_opaque = None;
         runtime.into_iter()
             .chain(handover)
@@ -518,7 +518,7 @@ impl Host {
             w.request_redraw();
         }
         // No clip has wanted a layer for a while: a frame puts the swap chain back to opaque.
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if let Some(w) = &mut self.win && w.native.video_layers.opaque_due(crate::time::now) {
             w.request_redraw();
         }

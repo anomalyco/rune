@@ -21,12 +21,14 @@ impl Renderer {
             f();
             start.elapsed().as_secs_f64() * 1e3
         }
-        vec![
+        let mut out = vec![
             ("backdrop_blur", ms(|| BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format()).ensure_composite(device, self.format))),
             ("layer_blur", ms(|| drop(layer_blur::Pipeline::new(device, self.layer_format())))),
-            ("video", ms(|| drop(rune_media::native_surface::SurfaceRenderer::new(device, self.format)))),
-            ("alpha", ms(|| drop(AlphaSurface::new(device, self.format, (16, 16))))),
-        ]
+        ];
+        #[cfg(feature = "media")]
+        out.push(("video", ms(|| drop(rune_media::native_surface::SurfaceRenderer::new(device, self.format)))));
+        out.push(("alpha", ms(|| drop(AlphaSurface::new(device, self.format, (16, 16))))));
+        out
     }
 }
 

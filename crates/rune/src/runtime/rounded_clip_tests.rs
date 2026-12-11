@@ -43,6 +43,7 @@ fn rounded_clip_follows_paint_radii_unless_explicitly_overridden() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn per_corner_video_clip_matches_the_primitive_mask() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
@@ -246,6 +247,7 @@ fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn rounded_clip_native_video_inherits_capsule_without_a_layer() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};

@@ -52,11 +52,16 @@ impl RuntimeCore {
         if self.caret_blink_eligible() {
             self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
         }
-        let now = crate::time::now();
-        let video_clock = match self.wall_start {
-            None => crate::video::Clock::Virtual(self.clock),
-            Some(_) => crate::video::Clock::Display(self.frame.frame_target().filter(|t| *t > now).unwrap_or(now)),
+        #[cfg(feature = "media")]
+        let video_clock = {
+            let now = crate::time::now();
+            match self.wall_start {
+                None => crate::video::Clock::Virtual(self.clock),
+                Some(_) => crate::video::Clock::Display(self.frame.frame_target().filter(|t| *t > now).unwrap_or(now)),
+            }
         };
+        #[cfg(not(feature = "media"))]
+        let video_clock = super::VideoClock;
         let video_signature = 0u64;
         self.motion.clear_loop_wake();
         self.hit.overlay_hits.clear();

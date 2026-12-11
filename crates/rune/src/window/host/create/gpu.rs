@@ -272,6 +272,7 @@ impl Host {
                 }
                 gpu.install_surface_error_policy();
                 let configured = setup_surface(&gpu, &surface, None).map_err(format_window_setup_error)?;
+                #[cfg(feature = "media")]
                 crate::native_surface::note_device(&gpu.device, true);
                 *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
                 crate::render::surface_gpu(&gpu);

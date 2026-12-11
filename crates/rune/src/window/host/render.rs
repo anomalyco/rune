@@ -273,11 +273,11 @@ pub(super) fn prepare_window_render(
     let dirty_images = host.app.rt().images.dirty_images();
     {
         let rt = host.app.rt_mut();
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         let (fixed_alpha, mut layers_again) = (host.options.transparent, false);
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, rt| {
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "media"))]
             {
                 let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
@@ -286,12 +286,12 @@ pub(super) fn prepare_window_render(
                 renderer.set_punched_surfaces(layers.punched);
                 layers_again = layers.again;
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(all(target_os = "windows", feature = "media")))]
             let _ = (renderer, rt);
         });
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         { info.animating |= layers_again; }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "media")))]
         let _ = info;
         // The paint the instances come from, and on a loop-only frame the only ones it changed.
         renderer.next_instances_with_prefix(rt.paint_count(), looped.cloned(), rt.upload_prefix_proof(looped.is_some()), &rt.instances);
@@ -725,7 +725,7 @@ pub(super) fn submit_and_present_window(
     }
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else { return crate::time::now(); };
     if present_ok {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         l.note_gpu_frame_presented();
         #[cfg(target_os = "macos")]

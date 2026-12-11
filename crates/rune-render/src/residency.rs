@@ -283,6 +283,7 @@ fn write_owner_line(out: &mut String, prefix: &str, o: ResourceOwner, r: OwnerRe
     .ok();
 }
 
+#[cfg(feature = "media")]
 fn add_import(dst: &mut OwnerResidency, r: rune_media::native_surface::ImportResidency) {
     dst.add_classified(
         r.allocated_bytes,
@@ -379,12 +380,15 @@ impl Renderer {
     }
 
     fn fill_io_and_buffer_residency(&self, snap: &mut WindowResidency) {
-        let ns = snap.owner_mut(ResourceOwner::NativeSurfaceImports);
-        if let Some(sr) = &self.surfaces {
-            add_import(ns, sr.residency());
-        }
-        if let Some(imp) = &self.surface_importer {
-            add_import(ns, imp.residency());
+        #[cfg(feature = "media")]
+        {
+            let ns = snap.owner_mut(ResourceOwner::NativeSurfaceImports);
+            if let Some(sr) = &self.surfaces {
+                add_import(ns, sr.residency());
+            }
+            if let Some(imp) = &self.surface_importer {
+                add_import(ns, imp.residency());
+            }
         }
 
         let st = self.uploads.staging_residency();

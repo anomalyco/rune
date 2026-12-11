@@ -131,7 +131,9 @@ pub use instance::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use instance::{LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, translate_homography_3x3};
-#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use instance::PaintSurfaceDraw;
+#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 pub use layers::isolated_surfaces;
 pub use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS};
 pub use layers::motion_blur::{
@@ -274,8 +276,11 @@ macro_rules! def_renderer {
             $vis pinned_building: variant::PinnedState,
             $vis element_shader_worker: element_shader::CompileWorker,
             $vis first_frame_submitted: AtomicBool,
+            #[cfg(feature = "media")]
             $vis surfaces: Option<rune_media::native_surface::SurfaceRenderer>,
+            #[cfg(feature = "media")]
             $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
+            #[cfg(feature = "media")]
             $vis surfaces_building: Option<rune_media::native_surface::Building>,
             $vis pipeline: wgpu::RenderPipeline,
             $vis format: wgpu::TextureFormat,
@@ -406,6 +411,7 @@ impl Renderer {
     pub fn set_srgb_blend(&mut self, enabled: bool) {
         let old_layer_fmt = self.layer_format();
         self.srgb_blend = enabled;
+        #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(enabled);
         }

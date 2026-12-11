@@ -59,11 +59,14 @@ impl Renderer {
         }
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         self.encode_fills(encoder);
-        if let Some(s) = &self.surfaces {
-            s.encode_waits(encoder);
-        }
-        if let Some(i) = &self.surface_importer {
-            i.encode_waits(encoder);
+        #[cfg(feature = "media")]
+        {
+            if let Some(s) = &self.surfaces {
+                s.encode_waits(encoder);
+            }
+            if let Some(i) = &self.surface_importer {
+                i.encode_waits(encoder);
+            }
         }
     }
 
@@ -693,9 +696,12 @@ impl Renderer {
             }
         }
         let occ_before = self.uploads.occlusion.heap_bytes();
+        #[cfg(feature = "media")]
         self.uploads
             .occlusion
             .ensure(instances, self.surfaces.as_ref());
+        #[cfg(not(feature = "media"))]
+        self.uploads.occlusion.ensure(instances);
         if self.uploads.occlusion.heap_bytes() != occ_before {
             self.uploads.sync_gauge();
         }
@@ -720,6 +726,7 @@ impl Renderer {
             if atlas_changed || self.layers.binding_generation() != bindings_before {
                 self.refresh_layer_bindings(device);
             }
+            #[cfg(feature = "media")]
             if self.surfaces.is_some() {
                 self.position_layer_surfaces(queue);
             }

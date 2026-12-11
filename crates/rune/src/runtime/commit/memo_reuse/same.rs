@@ -19,17 +19,23 @@ fn opt_box_eq<T: PartialEq>(a: &Option<Box<T>>, b: &Option<Box<T>>) -> bool {
 
 fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> bool {
     let crate::el::VisualCold {
-        surface, surface_place, border_bottom, border_sides, border_layout, border_dash, border_dash_phase, shadows, shadow_outside, blur_motion,
+        #[cfg(feature = "media")] surface,
+        surface_place, border_bottom, border_sides, border_layout, border_dash, border_dash_phase, shadows, shadow_outside, blur_motion,
         clip, clip_axes, clip_radius, clip_corners, clip_in_scroll, clip_fade_while_moving, cutouts, icon, icon_inked, icon_one_color, icon_stroke_scale, icon_anim_rate, icon_playback, gradient, radial, outline, shape, shape_builder,
         grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, backdrop_color_matrix, hover_motion, hover_motion_default, hover_within, press_motion,
         group_opacity, group_color, group_fill, group_border, hover_alone, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
         origin, rotate_motion, rotate_y_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, exit_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
         hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, mirror_rtl, paint_order, screen_units,
     } = b;
-    (match (&a.surface, surface) {
-        (None, None) => true,
-        (Some((sa, fa)), Some((sb, fb))) => sa.key() == sb.key() && fa == fb,
-        _ => false,
+    ({
+        #[cfg(feature = "media")]
+        match (&a.surface, surface) {
+            (None, None) => true,
+            (Some((sa, fa)), Some((sb, fb))) => sa.key() == sb.key() && fa == fb,
+            _ => false,
+        }
+        #[cfg(not(feature = "media"))]
+        { true }
     }) && a.surface_place == *surface_place && a.border_bottom == *border_bottom && a.border_sides == *border_sides && a.border_layout == *border_layout && a.border_dash == *border_dash
         && a.border_dash_phase == *border_dash_phase && a.shadows == *shadows && a.shadow_outside == *shadow_outside
         && opt_box_eq(&a.blur_motion, blur_motion) && a.clip == *clip && a.clip_axes == *clip_axes

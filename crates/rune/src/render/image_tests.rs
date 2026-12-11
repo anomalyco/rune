@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::pixels::Pixels;
 
-#[test]
+#[cfg(feature = "media")] #[test]
 fn gpu_pages_interleave_with_video() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};

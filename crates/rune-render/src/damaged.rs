@@ -424,7 +424,7 @@ impl Renderer {
     fn in_place_besides_effects(&self) -> Result<(), &'static str> {
         if self.has_backdrop_blur() { return Err("backdrop blur"); }
         if !self.layers.in_place() { return Err("layer"); }
-        if self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) { return Err("surface"); }
+        if self.has_active_surfaces() { return Err("surface"); }
         Ok(())
     }
 

@@ -251,10 +251,13 @@ impl Host {
         let SurfaceMode::Cpu { cpu, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
         match handover {
             Some(handover) => {
-                let vendor = gpu.adapter.get_info().vendor;
-                w.native.video_layers.hold_premultiplied(
-                    hold_premultiplied(self.options.transparent, vendor, config.alpha_mode),
-                );
+                #[cfg(feature = "media")]
+                {
+                    let vendor = gpu.adapter.get_info().vendor;
+                    w.native.video_layers.hold_premultiplied(
+                        hold_premultiplied(self.options.transparent, vendor, config.alpha_mode),
+                    );
+                }
                 w.native.mode = SurfaceMode::HandingOver { cpu, handover, done: None, readback: None, since: crate::time::now(), nudged: None, tries, paused: false };
             }
             None => {
@@ -351,8 +354,11 @@ impl Host {
         {
             let rt = self.app.rt_mut();
             renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
-            renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
-            renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (l.config.width, l.config.height));
+            #[cfg(feature = "media")]
+            {
+                renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
+                renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (l.config.width, l.config.height));
+            }
             renderer.set_frame_wake(rt.live_wake());
         }
         let mut enc = gpu.device.create_command_encoder(&Default::default());

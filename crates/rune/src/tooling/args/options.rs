@@ -165,6 +165,7 @@ impl Args {
 pub fn is_headless() -> bool {
     static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let headless = *HEADLESS.get_or_init(|| Args::parse_process().headless());
+    #[cfg(feature = "media")]
     if headless {
         crate::audio::set_headless_audio(true);
     }

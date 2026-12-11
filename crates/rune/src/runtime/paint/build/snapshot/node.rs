@@ -148,7 +148,7 @@ impl RuntimeCore {
 
         let has_grad = n.vis.gradient.is_some();
         let has_radial = n.vis.radial.is_some();
-        let has_surface = n.vis.surface.is_some();
+        let has_surface = n.vis.has_surface();
         let layered = has_grad || has_radial || has_surface;
 
         if layered {
@@ -183,6 +183,7 @@ impl RuntimeCore {
                 };
                 self.paint.snapshot_warn(feat, key_arc.as_deref());
             }
+            #[cfg(feature = "media")]
             if let Some((surface, _)) = &self.tree.nodes[i].vis.surface {
                 if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker()) {
                     let wait = pulled
@@ -201,6 +202,8 @@ impl RuntimeCore {
                 }
                 self.paint.snapshot_warn("native_surface", key_arc.as_deref());
             }
+            #[cfg(not(feature = "media"))]
+            let _ = (video_clock, video_signature);
             let ov = overlay.map(|c| c * o);
             if has_area && ov[3] > 0.0005
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()

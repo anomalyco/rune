@@ -197,30 +197,33 @@ fn every_kind_declares_opacity_fields_and_end_layer_preserves_non_colour_payload
     }
 
     // Faded single video surface folds cleanly through `end_layer` without corrupting geometry.
-    let mut video_list = vec![Instance::begin_layer(
-        [0.0, 0.0, 160.0, 90.0],
-        [4.0, 6.0, 156.0, 84.0],
-        LayerSpec { opacity: 0.5, ..Default::default() },
-    )];
-    let mut surfaces = [crate::native_surface::SurfaceDraw {
-        surface: crate::NativeSurface::new(),
-        rect: [10.0, 12.0, 140.0, 70.0],
-        radii: [8.0; 4],
-        fit: crate::SurfaceFit::Fit,
-        place: crate::SurfacePlace::CENTRED,
-        filter: crate::ImageFilter::Linear,
-        clip: NO_CLIP,
-        fade: [0; 4],
-        opacity: 0.8,
-        before_instance: 1,
-    }];
-    let mut marks = Vec::new();
-    end_layer(&mut video_list, &mut surfaces, &mut marks, 0, 0);
-    assert!(video_list.is_empty(), "single-surface layer header must fold away");
-    assert!((surfaces[0].opacity - 0.4).abs() < 1e-6, "video surface opacity must multiply by 0.5");
-    assert_eq!(surfaces[0].before_instance, 0);
-    assert_eq!(surfaces[0].rect, [10.0, 12.0, 140.0, 70.0]);
-    assert_eq!(surfaces[0].clip, [4.0, 6.0, 156.0, 84.0]);
+    #[cfg(feature = "media")]
+    {
+        let mut video_list = vec![Instance::begin_layer(
+            [0.0, 0.0, 160.0, 90.0],
+            [4.0, 6.0, 156.0, 84.0],
+            LayerSpec { opacity: 0.5, ..Default::default() },
+        )];
+        let mut surfaces = [crate::native_surface::SurfaceDraw {
+            surface: crate::NativeSurface::new(),
+            rect: [10.0, 12.0, 140.0, 70.0],
+            radii: [8.0; 4],
+            fit: crate::SurfaceFit::Fit,
+            place: crate::SurfacePlace::CENTRED,
+            filter: crate::ImageFilter::Linear,
+            clip: NO_CLIP,
+            fade: [0; 4],
+            opacity: 0.8,
+            before_instance: 1,
+        }];
+        let mut marks = Vec::new();
+        end_layer(&mut video_list, &mut surfaces, &mut marks, 0, 0);
+        assert!(video_list.is_empty(), "single-surface layer header must fold away");
+        assert!((surfaces[0].opacity - 0.4).abs() < 1e-6, "video surface opacity must multiply by 0.5");
+        assert_eq!(surfaces[0].before_instance, 0);
+        assert_eq!(surfaces[0].rect, [10.0, 12.0, 140.0, 70.0]);
+        assert_eq!(surfaces[0].clip, [4.0, 6.0, 156.0, 84.0]);
+    }
 }
 
 #[test]

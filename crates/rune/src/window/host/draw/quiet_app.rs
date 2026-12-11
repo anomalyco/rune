@@ -123,9 +123,9 @@ impl Host {
         let native_ok = !w.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
         let native_ok = true;
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         let video_ok = !w.native.video_layers.needs_frame();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_ok = true;
         #[cfg(x11)]
         let resize_ok = !w.has_pending_surface_resize();
@@ -202,9 +202,9 @@ impl WindowFrame<'_> {
                 let resize_ok = !l.has_pending_surface_resize();
                 #[cfg(not(x11))]
                 let resize_ok = true;
-                #[cfg(target_os = "windows")]
+                #[cfg(all(target_os = "windows", feature = "media"))]
                 let video_ok = !l.native.video_layers.needs_frame();
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(not(all(target_os = "windows", feature = "media")))]
                 let video_ok = true;
                 l.surface_ok
                     && surface.swap != 0
@@ -237,7 +237,7 @@ impl WindowFrame<'_> {
         if l.has_pending_surface_resize() {
             return false;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if l.native.video_layers.needs_frame() {
             return false;
         }

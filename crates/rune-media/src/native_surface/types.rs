@@ -8,30 +8,9 @@ use super::linux;
 use super::macos;
 #[cfg(target_os = "windows")]
 use super::windows;
-use super::{ColorGamut, release};
+use super::release;
+pub use rune_image::{ColorInfo, Matrix, Transfer};
 use std::sync::Arc;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Matrix {
-    Bt601,
-    Bt709,
-    /// ITU-R BT.2020 non-constant luminance (`Kr = 0.2627`, `Kb = 0.0593`).
-    Bt2020,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Transfer {
-    Srgb,
-    Bt709,
-    Linear,
-    /// SMPTE ST 2084 / ITU-R BT.2100 Perceptual Quantizer (H.273 code 16).
-    /// Decodes to display-referred linear EDR normalized so `1.0 == 203 cd/m²` (BT.2408).
-    Pq,
-    /// ARIB STD-B67 / ITU-R BT.2100 Hybrid Log-Gamma (H.273 code 18).
-    /// Decodes via the BT.2100 inverse OETF and 1000 `cd/m²` nominal OOTF (`γ = 1.2`),
-    /// normalized so 75% HLG equals `1.0`.
-    Hlg,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -73,23 +52,6 @@ impl Format {
             [n * bpc, (n / 2) * bpc]
         } else {
             [0, 0]
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ColorInfo {
-    pub matrix: Matrix,
-    pub transfer: Transfer,
-    pub gamut: ColorGamut,
-}
-
-impl Default for ColorInfo {
-    fn default() -> Self {
-        Self {
-            matrix: Matrix::Bt709,
-            transfer: Transfer::Srgb,
-            gamut: ColorGamut::Srgb,
         }
     }
 }

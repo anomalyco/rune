@@ -527,7 +527,9 @@ impl Host {
                 None => handover::SurfaceMode::Gpu,
             };
             let last_maximized = window.is_maximized();
+            #[cfg(feature = "media")]
             let mut video_layers = crate::window::win32::video_layer::VideoLayers::default();
+            #[cfg(feature = "media")]
             video_layers.hold_premultiplied(handover::hold_premultiplied(
                 self.options.transparent,
                 gpu.adapter.get_info().vendor,
@@ -545,7 +547,18 @@ impl Host {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
-            Native { cloak, frame, slot, mode, a11y_start, last_maximized, video_layers, native_views, ..Default::default() }
+            Native {
+                cloak,
+                frame,
+                slot,
+                mode,
+                a11y_start,
+                last_maximized,
+                #[cfg(feature = "media")]
+                video_layers,
+                native_views,
+                ..Default::default()
+            }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let native = Native {

@@ -269,6 +269,7 @@ impl Renderer {
         let plan = &self.layers.plan;
         let mut cursor = range.start;
         let mut index = plan.partition_point(|l| l.begin < cursor);
+        #[cfg(feature = "media")]
         let plan_start = index;
         while index < plan.len() {
             let l = plan[index];
@@ -378,8 +379,11 @@ impl Renderer {
             }
             index += 1;
         }
+        #[cfg(feature = "media")]
         let include_end = range.end == self.count
             || (self.surfaces.is_some() && plan[..plan_start].iter().any(|l| l.end == range.end));
+        #[cfg(not(feature = "media"))]
+        let include_end = range.end == self.count;
         self.draw_plain(pass, format, cursor..range.end, target, include_end, hook);
     }
 
@@ -474,20 +478,28 @@ impl Renderer {
     }
 
     fn draw_plain(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, include_end: bool, hook: &mut EffectBackdropHook<'_>) {
-        let mut cursor = range.start;
-        if let Some(s) = &self.surfaces {
-            for index in 0..s.len() {
-                let before = s.before_instance(index);
-                if before < range.start || before > range.end || (before == range.end && !include_end) { continue; }
-                self.draw_with_effects(pass, format, cursor..before, target, hook);
-                // Only the window's own pass can punch a video's place out for its layer.
-                match target {
-                    None => s.draw_main(pass, index, format, self.layer_blend(target)),
-                    Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+        #[cfg(feature = "media")]
+        {
+            let mut cursor = range.start;
+            if let Some(s) = &self.surfaces {
+                for index in 0..s.len() {
+                    let before = s.before_instance(index);
+                    if before < range.start || before > range.end || (before == range.end && !include_end) { continue; }
+                    self.draw_with_effects(pass, format, cursor..before, target, hook);
+                    // Only the window's own pass can punch a video's place out for its layer.
+                    match target {
+                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
+                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+                    }
+                    cursor = before;
                 }
-                cursor = before;
             }
+            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
         }
-        self.draw_with_effects(pass, format, cursor..range.end, target, hook);
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = include_end;
+            self.draw_with_effects(pass, format, range, target, hook);
+        }
     }
 }

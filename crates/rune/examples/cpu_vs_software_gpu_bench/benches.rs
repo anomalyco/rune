@@ -30,6 +30,7 @@ pub(crate) fn new_gpu_renderer(gpu: &Gpu) -> (Renderer, Offscreen) {
 pub(crate) fn gpu_render_runtime<S: 'static>(gpu: &Gpu, renderer: &mut Renderer, target: &Offscreen, rt: &mut Runtime<S>) {
     let size = (target.width, target.height);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    #[cfg(feature = "media")]
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
     renderer.set_fade_stops(rt.fade_stops());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
