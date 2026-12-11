@@ -190,7 +190,7 @@ fn handler_fix(name: &str) -> &'static str {
             target inside a lit row) instead of state, or say `Tx::live_only` when the handler only sets live values",
         "on_layout_tx" | "on_drawn_layout_tx" | "on_pointer_move_local" | "on_wheel" => "when the handler only moves live values \
             or bookkeeping, say `Tx::live_only` (`on_layout` and `on_drawn_layout` take one in their `_tx` forms)",
-        "on_visible_rows" => "return true only when the visible range changed what the view shows",
+        "on_visible_rows" | "on_fully_visible_rows" | "on_visible_rows_detail" => "return true only when the visible range changed what the view shows",
         _ => "say `Tx::live_only` when the handler changes nothing the view reads",
     }
 }

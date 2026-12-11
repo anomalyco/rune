@@ -249,7 +249,7 @@ impl RuntimeCore {
                 let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
                 self.apply_select_request(app, request, from_change);
             }
-            if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
+            if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..) | Action::FullyVisibleRows(..) | Action::VisibleRowsDetail(..)) {
                 *ran_layout |= self.run_action(app, action, press_activation, mods_snapshot, tx).ran;
             } else {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));

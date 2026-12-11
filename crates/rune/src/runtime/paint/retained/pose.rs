@@ -252,6 +252,8 @@ impl RuntimeCore {
                 || h.on_at_bottom.is_some()
                 || h.on_far_from_bottom.is_some()
                 || h.on_visible_rows.is_some()
+                || h.on_fully_visible_rows.is_some()
+                || h.on_visible_rows_detail.is_some()
                 || h.on_scroll_snap.is_some()
                 || h.on_intersection.is_some()
                 || h.on_visible.is_some()

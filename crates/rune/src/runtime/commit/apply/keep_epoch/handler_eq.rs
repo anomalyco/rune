@@ -186,7 +186,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
-        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_layout, on_layout_exact, on_screen_layout,
+        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_fully_visible_rows, on_visible_rows_detail, on_layout, on_layout_exact, on_screen_layout,
         on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, local_only,
         #[cfg(debug_assertions)]
@@ -261,6 +261,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()
+        && a.on_fully_visible_rows.is_some() == on_fully_visible_rows.is_some()
+        && a.on_visible_rows_detail.is_some() == on_visible_rows_detail.is_some()
         && a.on_layout.is_some() == on_layout.is_some()
         && a.on_layout_exact == *on_layout_exact
         && a.on_screen_layout.is_some() == on_screen_layout.is_some()

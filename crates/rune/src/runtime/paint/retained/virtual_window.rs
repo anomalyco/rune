@@ -32,6 +32,8 @@ pub(super) fn has_non_visible_rows_observer(h: &crate::el::Handlers) -> bool {
         || h.on_at_bottom.is_some()
         || h.on_far_from_bottom.is_some()
         || h.on_scroll_snap.is_some()
+        || h.on_fully_visible_rows.is_some()
+        || h.on_visible_rows_detail.is_some()
 }
 
 /// Returns `true` when `cov` satisfies all non-transient static direct-pose invariants (allowing

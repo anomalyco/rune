@@ -679,9 +679,35 @@ pub use overscroll::OverscrollBehavior;
 mod snap;
 pub use snap::*;
 
+/// Row index ranges currently visible in a virtual list's scroll viewport, reported to
+/// [`El::on_visible_rows_detail`] and [`El::on_visible_rows_detail_handler`].
+///
+/// Both ranges are measured against the list's scroll viewport after applying any active stuck
+/// leading/trailing sticky cover (such as [`El::sticky_top`] or [`El::sticky_bottom`]) combined
+/// via `max` with any explicit [`El::visible_rows_inset`] leading and trailing insets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleRows {
+    /// Index range of rows that overlap the inset viewport (including partially visible edge
+    /// rows). Empty ranges are normalized to `0..0`.
+    pub overlapping: std::ops::Range<usize>,
+    /// Index range of rows wholly contained within the inset viewport (within a 1 pt tolerance
+    /// for fractional scroll offsets). Always a sub-range of `overlapping`; empty when no row
+    /// fits completely inside the inset viewport (normalized to `0..0`).
+    pub fully_visible: std::ops::Range<usize>,
+}
+
+impl Default for VisibleRows {
+    #[inline]
+    fn default() -> Self {
+        Self { overlapping: 0..0, fully_visible: 0..0 }
+    }
+}
+
 pub(crate) type AtBottomFn = Rc<dyn Fn(crate::states::States<'_>, bool) -> bool>;
 pub(crate) type VisibleRowsFn =
     Rc<dyn Fn(crate::states::States<'_>, std::ops::Range<usize>) -> bool>;
+pub(crate) type VisibleRowsDetailFn =
+    Rc<dyn Fn(crate::states::States<'_>, VisibleRows) -> bool>;
 
 #[cfg(test)]
 #[path = "scroll_tests.rs"]

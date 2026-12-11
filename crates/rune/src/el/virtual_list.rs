@@ -163,8 +163,14 @@ pub(crate) struct VirtualList {
     pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
+    /// Explicit `(start, end)` occlusion inset in points (`El::visible_rows_inset`).
+    pub(crate) visible_inset: (f32, f32),
     /// The visible row range last sent to `El::on_visible_rows`.
     pub reported_visible: Option<Range<usize>>,
+    /// The fully-visible row range last sent to `El::on_fully_visible_rows`.
+    pub reported_fully_visible: Option<Range<usize>>,
+    /// The detailed visible row ranges last sent to `El::on_visible_rows_detail`.
+    pub reported_visible_detail: Option<crate::el::VisibleRows>,
     /// What the last applied commit mounted, for a memo holding this list to keep its nodes.
     pub mounted: Option<Mounted>,
     /// Incremental fill phase for offscreen overscan rows above a bottom-pinned viewport.
@@ -264,6 +270,15 @@ pub(crate) fn clamp_virtual_overscan(overscan: f32, edge: f32) -> Option<(f32, f
     Some((overscan, edge))
 }
 
+/// Clamps `(start, end)` occlusion inset in points for `El::visible_rows_inset`: returns `None`
+/// when either argument is non-finite, and clamps negative finite values (and `-0.0`) to `0.0`.
+pub(crate) fn clamp_visible_rows_inset(start: f32, end: f32) -> Option<(f32, f32)> {
+    if !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    Some((if start <= 0.0 { 0.0 } else { start }, if end <= 0.0 { 0.0 } else { end }))
+}
+
 impl VirtualList {
     pub fn height(&self, key: &str) -> f32 {
         self.index_of(key).map_or(self.estimate, |i| self.item_extent(i))
@@ -327,6 +342,23 @@ impl VirtualList {
         self.overscan_override = override_vp;
         if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
         changed
+    }
+
+    pub(crate) fn set_visible_inset(&mut self, inset: Option<(f32, f32)>) {
+        let next = inset.unwrap_or((0.0, 0.0));
+        if self.visible_inset.0.to_bits() != next.0.to_bits()
+            || self.visible_inset.1.to_bits() != next.1.to_bits()
+        {
+            self.visible_inset = next;
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_reported_visible(&mut self) {
+        self.reported_visible = None;
+        self.reported_fully_visible = None;
+        self.reported_visible_detail = None;
     }
 
     #[inline]

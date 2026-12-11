@@ -10,7 +10,7 @@ use crate::cold::{Cold, Empty};
 use crate::el::{
     A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
     LayoutTxFn, MagicTapFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
-    SelectionCopy, VirtualDocumentCopy, VisibleRowsFn, WindowFocusFn,
+    SelectionCopy, VirtualDocumentCopy, VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
 };
 
 /// One custom accessibility action registered via [`crate::El::a11y_action`].
@@ -175,6 +175,8 @@ pub(crate) struct HandlersRare {
     /// clamps against the viewport/frame height or stays fixed, and its handler.
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
+    pub on_fully_visible_rows: Option<VisibleRowsFn>,
+    pub on_visible_rows_detail: Option<VisibleRowsDetailFn>,
     pub on_layout: Option<LayoutTxFn>,
     /// `El::on_layout_any_exact`: report any laid-out rect change without the half-point deadband.
     pub on_layout_exact: bool,
@@ -218,6 +220,8 @@ pub(crate) struct HandlerSites {
     pub layout: Site,
     pub drawn_layout: Site,
     pub visible_rows: Site,
+    pub fully_visible_rows: Site,
+    pub visible_rows_detail: Site,
 }
 
 /// Per-edge [`El::on_edge_drag`] registrations, indexed by [`SwipeEdge::index`].
@@ -386,6 +390,8 @@ impl Empty for HandlersRare {
         on_anim_complete: None,
         on_far_from_bottom: None,
         on_visible_rows: None,
+        on_fully_visible_rows: None,
+        on_visible_rows_detail: None,
         on_layout: None,
         on_layout_exact: false,
         on_screen_layout: None,
@@ -410,6 +416,8 @@ impl Empty for HandlersRare {
             layout: None,
             drawn_layout: None,
             visible_rows: None,
+            fully_visible_rows: None,
+            visible_rows_detail: None,
         },
     };
 }

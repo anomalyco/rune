@@ -78,7 +78,12 @@ impl NodeLists {
             if h.drawn_rect.is_some() { put(10, i); }
             if h.reveal_caret.is_some() { put(11, i); }
             if h.on_visible.is_some() || h.on_intersection.is_some() { put(4, i); }
-            if h.on_visible_rows.is_some() { put(5, i); }
+            if h.on_visible_rows.is_some()
+                || h.on_fully_visible_rows.is_some()
+                || h.on_visible_rows_detail.is_some()
+            {
+                put(5, i);
+            }
             if h.on_scroll_offset.is_some() { put(6, i); put_scroll_offset = true; }
             if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() { put(7, i); }
         }

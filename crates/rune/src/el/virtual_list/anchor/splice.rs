@@ -184,7 +184,7 @@ impl VirtualList {
         self.heights_cache.clear_stamp();
         self.heights_cache.clear_reconcile();
         self.recount_height_layers();
-        self.reported_visible = None;
+        self.clear_reported_visible();
         self.mounted = None;
         #[cfg(debug_assertions)]
         {

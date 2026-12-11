@@ -33,6 +33,8 @@ pub(in crate::runtime) enum Action {
     AnimComplete { path: Option<String>, token: u64, finished: bool },
     FarFromBottom(String, bool),
     VisibleRows(String, std::ops::Range<usize>),
+    FullyVisibleRows(String, std::ops::Range<usize>),
+    VisibleRowsDetail(String, crate::el::VisibleRows),
     Layout(String, [f32; 4]),
     ScreenLayout(String, [f32; 4]),
     /// `El::on_drawn_layout`; true when only a live value, scroll or animation moved it.
@@ -243,6 +245,8 @@ impl RuntimeCore {
             Action::Layout(p, _) => sites(p)?.layout,
             Action::DrawnLayout(p, ..) => sites(p)?.drawn_layout,
             Action::VisibleRows(p, _) => sites(p)?.visible_rows,
+            Action::FullyVisibleRows(p, _) => sites(p)?.fully_visible_rows,
+            Action::VisibleRowsDetail(p, _) => sites(p)?.visible_rows_detail,
             _ => None,
         }
     }

@@ -546,7 +546,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_grid_full_rows,
         virtual_rows: _, virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager,
         virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates,
-        virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items,
+        virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_visible_inset, virtual_items,
         retained, retained_layer, glide, help_icons: _,
         help_cut_target: _, help_cut_rest: _, help_delay: _, help_anchor: _,
         material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop,
@@ -574,6 +574,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_row_estimates_version == *virtual_row_estimates_version
         && a.virtual_row_set_pos.is_some() == virtual_row_set_pos.is_some()
         && a.virtual_sticky_headers == *virtual_sticky_headers
+        && a.virtual_visible_inset == *virtual_visible_inset
         && a.virtual_items.is_some() == virtual_items.is_some() && a.retained.is_some() == retained.is_some()
         && match (&a.retained_layer, retained_layer) { (Some(x), Some(y)) => x.same_bits(y), (None, None) => true, _ => false }
         && a.glide == *glide && a.material == *material
@@ -620,7 +621,7 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock, gestures, on_drag,
         drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis, edge_drags,
         long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag,
-        app_drop, on_at_bottom, on_scroll_snap, on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows,
+        app_drop, on_at_bottom, on_scroll_snap, on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_fully_visible_rows, on_visible_rows_detail,
         on_layout, on_layout_exact, on_screen_layout, on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect,
         reveal_caret, on_scroll_offset, selection_copy, selection_copy_html, virtual_document_copy,
         on_selection_change, local_only, sites: _,
@@ -681,6 +682,8 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         && a.on_growth_settled.is_some() == on_growth_settled.is_some()
         && a.on_anim_complete.is_some() == on_anim_complete.is_some()
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()
+        && a.on_fully_visible_rows.is_some() == on_fully_visible_rows.is_some()
+        && a.on_visible_rows_detail.is_some() == on_visible_rows_detail.is_some()
         && a.on_layout.is_some() == on_layout.is_some() && a.on_screen_layout.is_some() == on_screen_layout.is_some()
         && a.on_drawn_layout.is_some() == on_drawn_layout.is_some() && a.on_visible.is_some() == on_visible.is_some()
         && a.on_intersection.is_some() == on_intersection.is_some() && a.on_mount.is_some() == on_mount.is_some()

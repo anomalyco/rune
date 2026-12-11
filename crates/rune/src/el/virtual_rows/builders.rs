@@ -427,13 +427,18 @@ impl El {
     }
 
     /// On a virtual list ([`El::virtualize`] or [`El::virtual_rows`]), called with the index
-    /// range `start..end` of rows currently visible in its scroll viewport: on its first layout,
-    /// and whenever that range or the rows change. Changes from commits, rekeys, wheel scrolls
-    /// and scroll requests are delivered in the same frame (bounded against feedback loops);
-    /// range changes during scroll momentum or glides arrive on the next animation frame. Return
-    /// `true` when `f` changed state the view reads (so the view runs again in that frame), or
-    /// `false` when it only updated bookkeeping (so scrolling or rekeying when the view's output
-    /// does not depend on the range skips an extra view run and frame).
+    /// range `start..end` of rows currently overlapping its scroll viewport: on its first layout,
+    /// and whenever that range or the rows change. Any row intersecting `offset .. offset + viewport`
+    /// is included (including partially visible edge rows and rows behind stuck sticky headers);
+    /// use [`El::on_fully_visible_rows`] or [`El::on_visible_rows_detail`] (optionally paired with
+    /// [`El::visible_rows_inset`]) when you need wholly contained rows or occlusion insets.
+    ///
+    /// Changes from commits, rekeys, wheel scrolls and scroll requests are delivered in the same
+    /// frame (bounded against feedback loops); range changes during scroll momentum or glides
+    /// arrive on the next animation frame. Return `true` when `f` changed state the view reads (so
+    /// the view runs again in that frame), or `false` when it only updated bookkeeping (so
+    /// scrolling or rekeying when the view's output does not depend on the range skips an extra
+    /// view run and frame).
     #[track_caller]
     pub fn on_visible_rows<S: 'static>(
         mut self,
@@ -442,6 +447,62 @@ impl El {
         self.handlers.on_visible_rows = Some(Rc::new(move |s, r| f(downcast::<S>(s), r)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.visible_rows = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    /// On a virtual list ([`El::virtualize`], [`El::virtual_rows`], [`El::virtual_cols`], or
+    /// [`El::virtual_grid`]), called with the index range `start..end` of rows wholly contained
+    /// inside its scroll viewport (within a 1 pt tolerance for fractional scroll offsets),
+    /// excluding rows tucked under any active stuck sticky header/footer (such as
+    /// [`El::sticky_top`] or [`El::sticky_bottom`]) or explicit [`El::visible_rows_inset`] band.
+    ///
+    /// Reports `0..0` when no row fits completely inside the inset viewport. Delivery timing and
+    /// return-value semantics match [`El::on_visible_rows`]: return `true` when `f` changed state
+    /// the view reads, or `false` when it only updated bookkeeping (such as marking rows seen).
+    #[track_caller]
+    pub fn on_fully_visible_rows<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, std::ops::Range<usize>) -> bool + 'static,
+    ) -> Self {
+        self.handlers.on_fully_visible_rows = Some(Rc::new(move |s, r| f(downcast::<S>(s), r)));
+        #[cfg(debug_assertions)]
+        { self.handlers.sites.fully_visible_rows = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    /// On a virtual list ([`El::virtualize`], [`El::virtual_rows`], [`El::virtual_cols`], or
+    /// [`El::virtual_grid`]), called with [`VisibleRows`](crate::VisibleRows) containing both the
+    /// `overlapping` and `fully_visible` index ranges measured against the scroll viewport after
+    /// applying any active stuck sticky header/footer cover and [`El::visible_rows_inset`].
+    ///
+    /// Delivery timing and return-value semantics match [`El::on_visible_rows`]: fires only when
+    /// either range changes; return `true` when `f` changed state the view reads, or `false` for
+    /// bookkeeping only.
+    #[track_caller]
+    pub fn on_visible_rows_detail<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, crate::el::VisibleRows) -> bool + 'static,
+    ) -> Self {
+        self.handlers.on_visible_rows_detail = Some(Rc::new(move |s, r| f(downcast::<S>(s), r)));
+        #[cfg(debug_assertions)]
+        { self.handlers.sites.visible_rows_detail = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    /// Sets leading (`start`) and trailing (`end`) viewport occlusion insets in points along a
+    /// virtual list's scroll axis for [`El::on_fully_visible_rows`] and
+    /// [`El::on_visible_rows_detail`] (top/bottom for vertical lists and grids; left/right for
+    /// [`El::virtual_cols`]).
+    ///
+    /// Both values are measured from the scroll viewport's edges and combine via `max` with any
+    /// active stuck sticky header/footer cover (such as [`El::sticky_top`] or
+    /// [`El::sticky_bottom`]), so setting this to a floating overlay header or fade-band height
+    /// never double-counts a sticky header of the same size. Negative finite values clamp to
+    /// `0.0`; non-finite inputs (`NaN`, `±∞`) are ignored.
+    pub fn visible_rows_inset(mut self, start: f32, end: f32) -> Self {
+        if let Some(pair) = crate::el::virtual_list::clamp_visible_rows_inset(start, end) {
+            self.cold_mut().virtual_visible_inset = Some(pair);
+        }
         self
     }
 }
