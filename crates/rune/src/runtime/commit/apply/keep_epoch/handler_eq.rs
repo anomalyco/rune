@@ -145,11 +145,10 @@ fn same_app_drop(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::app_drag::AppDropSpec { required_type, accepts, on_hover, on_drop } = &**y;
-            x.required_type == *required_type
-                && x.accepts.is_some() == accepts.is_some()
+            let crate::app_drag::AppDropSpec { accepts, on_hover, drops } = &**y;
+            x.accepts.is_some() == accepts.is_some()
                 && x.on_hover.is_some() == on_hover.is_some()
-                && x.on_drop.is_some() == on_drop.is_some()
+                && x.drops.same_shape(drops)
         }
         _ => false,
     }

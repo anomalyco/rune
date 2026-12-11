@@ -146,28 +146,92 @@ impl El {
     ///
     /// Drop targets take no ordinary pointer hits, so placing one around or over interactive
     /// elements leaves clicks, hover, and context menus untouched.
+    ///
+    /// Calling `on_payload_drop` replaces the drop handler on this element. If typed handlers were
+    /// previously registered via [`El::on_payload_drop_as`], their accepted payload type filter(s)
+    /// are preserved so unregistered payload types remain rejected and can bubble to ancestor
+    /// targets; on a fresh element, `on_payload_drop` accepts any payload type permitted by
+    /// [`El::accepts_payload`].
+    ///
+    /// To accept several concrete payload types on one target, either chain
+    /// [`El::on_payload_drop_as`] calls or dispatch manually here using
+    /// [`DragPayload::downcast_ref`] (paired with [`El::accepts_payload`] to reject unsupported
+    /// types during hover):
+    ///
+    /// ```
+    /// use rune::el;
+    ///
+    /// struct App;
+    /// struct SnippetDrag;
+    /// struct RequestDrag;
+    ///
+    /// let _target = el()
+    ///     .accepts_payload(|_: &App, p| p.is::<SnippetDrag>() || p.is::<RequestDrag>())
+    ///     .on_payload_drop(|_state: &mut App, payload, _point, _tx| {
+    ///         if let Some(_snippet) = payload.downcast_ref::<SnippetDrag>() {
+    ///             // Handle snippets.
+    ///         } else if let Some(_request) = payload.downcast_ref::<RequestDrag>() {
+    ///             // Handle requests.
+    ///         }
+    ///     });
+    /// ```
     pub fn on_payload_drop<S: 'static>(
         mut self,
         f: impl Fn(&mut S, &DragPayload, PointerEvent, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.app_drop.get_or_insert_default().on_drop =
-            Some(Rc::new(move |s, payload, point, tx| f(downcast::<S>(s), payload, point, tx)));
+        self.handlers
+            .app_drop
+            .get_or_insert_default()
+            .drops
+            .set_untyped(Rc::new(move |s, payload, point, tx| {
+                f(downcast::<S>(s), payload, point, tx)
+            }));
         self
     }
 
-    /// Typed convenience over [`El::on_payload_drop`] that only accepts payloads of concrete type
-    /// `T` (combined with any [`El::accepts_payload`] predicate) and delivers `&T` directly.
+    /// Typed convenience over [`El::on_payload_drop`] that accepts payloads of concrete type `T`
+    /// (combined with any [`El::accepts_payload`] predicate) and delivers `&T` directly.
+    ///
+    /// Chaining multiple `on_payload_drop_as` calls on the same element composes typed handlers:
+    /// the target accepts any of the registered payload types for both [`El::on_payload_hover`]
+    /// and drop delivery, and dispatches each drop to the handler matching its concrete
+    /// [`TypeId`](std::any::TypeId). Registering a second handler for the same `T` replaces the
+    /// earlier handler for `T` while keeping handlers for other types.
+    ///
+    /// Calling `on_payload_drop_as` after an untyped [`El::on_payload_drop`] replaces the untyped
+    /// handler with typed dispatch; calling [`El::on_payload_drop`] after `on_payload_drop_as`
+    /// replaces the handler while preserving the previously registered payload type filter(s). For
+    /// dynamic or tag-based matching across payload types, use [`El::on_payload_drop`] with
+    /// [`DragPayload::downcast_ref`] instead.
+    ///
+    /// ```
+    /// use rune::el;
+    ///
+    /// struct App;
+    /// struct SnippetDrag;
+    /// struct RequestDrag;
+    ///
+    /// let _target = el()
+    ///     .on_payload_drop_as(|_state: &mut App, _snippet: &SnippetDrag, _point, _tx| {
+    ///         // Handle snippets.
+    ///     })
+    ///     .on_payload_drop_as(|_state: &mut App, _request: &RequestDrag, _point, _tx| {
+    ///         // Handle requests.
+    ///     });
+    /// ```
     pub fn on_payload_drop_as<S: 'static, T: Any + Send + Sync + 'static>(
         mut self,
         f: impl Fn(&mut S, &T, PointerEvent, &mut Tx) + 'static,
     ) -> Self {
         let spec = self.handlers.app_drop.get_or_insert_default();
-        spec.required_type = Some(TypeId::of::<T>());
-        spec.on_drop = Some(Rc::new(move |s, payload, point, tx| {
-            if let Some(typed) = payload.downcast_ref::<T>() {
-                f(downcast::<S>(s), typed, point, tx);
-            }
-        }));
+        spec.drops.insert_typed(
+            TypeId::of::<T>(),
+            Rc::new(move |s, payload, point, tx| {
+                if let Some(typed) = payload.downcast_ref::<T>() {
+                    f(downcast::<S>(s), typed, point, tx);
+                }
+            }),
+        );
         self
     }
 }

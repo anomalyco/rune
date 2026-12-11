@@ -184,7 +184,7 @@ fn setters_move_single_rc_without_extra_allocation() {
     assert_eq!(Rc::strong_count(&accepts_payload.0), 2);
     assert!(Rc::ptr_eq(app_drop.on_hover.as_ref().expect("on_hover"), &on_hover.0));
     assert_eq!(Rc::strong_count(&on_hover.0), 2);
-    assert!(Rc::ptr_eq(app_drop.on_drop.as_ref().expect("on_drop"), &on_drop.0));
+    assert!(Rc::ptr_eq(app_drop.drops.untyped().expect("on_drop"), &on_drop.0));
     assert_eq!(Rc::strong_count(&on_drop.0), 2);
 
     let alias_node = el().draggable_handler(on_draggable.clone());

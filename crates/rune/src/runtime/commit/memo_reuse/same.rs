@@ -360,10 +360,10 @@ fn same_app_drop(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            x.required_type == y.required_type
-                && opt_rc_eq(&x.accepts, &y.accepts)
-                && opt_rc_eq(&x.on_hover, &y.on_hover)
-                && opt_rc_eq(&x.on_drop, &y.on_drop)
+            let crate::app_drag::AppDropSpec { accepts, on_hover, drops } = &**y;
+            opt_rc_eq(&x.accepts, accepts)
+                && opt_rc_eq(&x.on_hover, on_hover)
+                && x.drops.same_by_ptr(drops)
         }
         _ => false,
     }

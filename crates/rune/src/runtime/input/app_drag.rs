@@ -425,5 +425,8 @@ impl RuntimeCore {
 #[path = "app_drag/handoff_tests.rs"]
 mod handoff_tests;
 #[cfg(test)]
+#[path = "app_drag/multi_type_tests.rs"]
+mod multi_type_tests;
+#[cfg(test)]
 #[path = "app_drag_tests.rs"]
 mod tests;
