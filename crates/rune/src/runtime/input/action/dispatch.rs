@@ -268,8 +268,9 @@ impl RuntimeCore {
             }
             Action::DragEnd(path, outcome) => {
                 log_event!(self, "drag-end {outcome:?} {path}");
+                let moved_text = self.run_text_drag_os_end(app, &path, outcome, one);
                 let fallback = self.pointer.app_drag.take_handoff_drag_end(&path);
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()).or(fallback) else { return false };
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()).or(fallback) else { return moved_text };
                 f(app.states(), outcome, one);
                 true
             }
@@ -347,6 +348,7 @@ impl RuntimeCore {
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
             Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
+            Action::TextDrag(drop) => self.run_text_drag_drop(app, *drop, one),
             Action::Blur => {
                 if self.kbd.focus.path().is_none() { return false; }
                 self.set_focus(app, None, self.kbd.focus.keyboard());

@@ -4,6 +4,7 @@ use super::*;
 pub(super) mod blink;
 pub(super) mod caret;
 pub(super) mod click;
+pub(super) mod drag;
 pub(crate) mod field_lines;
 pub(crate) mod highlight_reads;
 pub(super) mod highlights;

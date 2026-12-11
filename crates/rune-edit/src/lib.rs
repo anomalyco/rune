@@ -21,6 +21,7 @@ mod caret_motion;
 mod commands;
 mod direction_keys;
 mod display;
+mod drag;
 mod display_map;
 mod document;
 mod format;
@@ -51,6 +52,7 @@ pub use commands::{EditCmd, KeyCommands};
 #[doc(hidden)]
 pub use direction_keys::{DirChord, step_dir_chord};
 pub use display_map::{DisplayMap, DisplaySpan};
+pub use drag::DraggedSlice;
 #[doc(hidden)]
 pub use history::History;
 pub use ime::{Clause, Ime};

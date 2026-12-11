@@ -328,6 +328,8 @@ pub struct InputSpec {
     pub(crate) reveal_caret_on_focus: bool,
     /// [`El::select_all_on_focus`]: select all text on keyboard, autofocus, or programmatic focus.
     pub(crate) select_all_on_focus: bool,
+    /// [`El::drag_selection`]: dragging a non-empty selection moves/copies text or starts an OS text drag.
+    pub(crate) drag_selection: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.

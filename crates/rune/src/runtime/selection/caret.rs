@@ -41,6 +41,8 @@ pub(crate) struct TextInputState {
     pub(super) links: links::LinkState,
     /// Multi-click and drag selection state for `text_input`.
     pub(in crate::runtime) input_click: input_click::InputClick,
+    /// Text selection drag-and-drop and external text-drop caret state.
+    pub(in crate::runtime) text_drag: super::drag::TextDragState,
     /// Native touch selection handle drag state (`touch_ui`).
     pub(in crate::runtime) handle_drag: super::touch_ui::HandleDrag,
     /// Monotonic counter bumped on touch taps / field-menu opens / caret-handle releases so the
@@ -142,6 +144,7 @@ impl TextInputState {
             sel_heard: Default::default(),
             links: Default::default(),
             input_click: Default::default(),
+            text_drag: Default::default(),
             handle_drag: Default::default(),
             touch_selection_rev: 0,
             input_scroll: HashMap::default(),

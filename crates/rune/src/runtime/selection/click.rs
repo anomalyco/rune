@@ -70,6 +70,18 @@ impl InputClick {
         self.presses.clear();
     }
 
+    /// Holds an input press without arming selection-extension dragging (used while a press inside
+    /// a non-empty selection waits for drag-threshold travel or plain-click release).
+    pub(in crate::runtime) fn hold_for_text_drag(&mut self) {
+        self.capture = Capture::Held { dragging: None };
+    }
+
+    /// Enqueues a single-click `Step::Down` paired with an `Action::Focus` (used when a plain
+    /// click inside a selection releases without dragging past threshold).
+    pub(in crate::runtime) fn push_down_step(&mut self, path: String, clicks: u8, mods: crate::Mods, direct: bool, touch: bool) {
+        self.steps.push_back((path, Step::Down { clicks, mods, direct, touch }));
+    }
+
     /// The field stops following the press: queued drag steps do nothing, and the press keeps
     /// the pointer until it releases.
     pub(in crate::runtime) fn drop_drag(&mut self) {
@@ -364,7 +376,16 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn input_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool, activation: Option<crate::PressActivation>) {
         let shift = self.kbd.held_mods.shift;
-        let clicks = self.queue_input_focus_step(ji, (x, y), direct, false);
+        let clicks = self.record_input_clicks(ji, (x, y), shift, false);
+        if self.try_arm_text_drag(ji, (x, y), direct, clicks, shift) {
+            self.edit.input_click.hold_for_text_drag();
+            self.edit.caret_blink.activity();
+            let link = link.filter(|_| !shift && clicks == 1);
+            self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false, activation);
+            return;
+        }
+        self.edit.text_drag.cancel();
+        self.queue_input_focus_step_with(ji, (x, y), direct, false, clicks);
         let link = link.filter(|_| !shift && clicks == 1);
         self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false, activation);
     }
@@ -385,22 +406,31 @@ impl RuntimeCore {
         }
     }
 
-    fn queue_input_focus_step(&mut self, ji: usize, (x, y): (f32, f32), direct: bool, touch: bool) -> u8 {
+    fn record_input_clicks(&mut self, ji: usize, (x, y): (f32, f32), shift: bool, touch: bool) -> u8 {
         let now = self.now_clock();
-        let mods = self.kbd.held_mods;
-        let shift = mods.shift;
         let path = self.tree.nodes[ji].path.clone();
-        let clicks = if shift {
+        if shift {
             self.edit.input_click.presses.clear();
             1
         } else {
             self.edit.input_click.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3) as u8
-        };
+        }
+    }
+
+    fn queue_input_focus_step(&mut self, ji: usize, (x, y): (f32, f32), direct: bool, touch: bool) -> u8 {
+        let shift = self.kbd.held_mods.shift;
+        let clicks = self.record_input_clicks(ji, (x, y), shift, touch);
+        self.queue_input_focus_step_with(ji, (x, y), direct, touch, clicks);
+        clicks
+    }
+
+    fn queue_input_focus_step_with(&mut self, ji: usize, (x, y): (f32, f32), direct: bool, touch: bool, clicks: u8) {
+        let mods = self.kbd.held_mods;
+        let path = self.tree.nodes[ji].path.clone();
         self.edit.input_click.capture = Capture::Held { dragging: Some(path.to_string()) };
         self.edit.caret_blink.activity();
         self.edit.input_click.steps.push_back((path.to_string(), Step::Down { clicks, mods, direct, touch }));
         self.frame.queue.push(Action::Focus(path.to_string(), x, y));
-        clicks
     }
 
     #[allow(clippy::too_many_arguments)]
