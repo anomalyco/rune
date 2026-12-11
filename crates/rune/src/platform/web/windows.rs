@@ -439,6 +439,7 @@ impl Running {
         &mut self,
         event: &WindowEvent,
         window: &Arc<Window>,
+        wheel_meta: Option<crate::input::host_events::WebWheelMeta>,
     ) -> Option<bool> {
         if !self.in_canvas.manager.has_visible() && self.in_canvas.manager.focused_slot().is_none() {
             return None;
@@ -516,7 +517,7 @@ impl Running {
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
-                let wheel = crate::input::host_events::web_mouse_wheel_input_with_cancel(
+                let wheel = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta,
                     phase,
                     cancelled,
@@ -524,6 +525,7 @@ impl Running {
                     crate::window::map_mods(self.input.mods),
                     self.input.is_mac,
                     points,
+                    wheel_meta,
                 );
                 let (redraw, used) = self.in_canvas.manager.mouse_wheel(wheel, self.input.document, self.input.fit_height)?;
                 if let Some(used) = used {

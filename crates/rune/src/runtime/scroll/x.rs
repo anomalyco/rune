@@ -518,6 +518,9 @@ impl RuntimeCore {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.scroll_cancels_press(id);
             }
+            if self.paint.has_active_retained_layers() {
+                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
+            }
             return;
         }
         let delta = st.x.toward(f64::from(dx));

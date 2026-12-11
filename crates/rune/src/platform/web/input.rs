@@ -47,6 +47,8 @@ extern "C" {
     pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
     pub(super) fn sync_wheel(handle: &JsValue, used: bool);
+    #[wasm_bindgen(js_name = takeWheelMeta)]
+    fn take_wheel_meta(handle: &JsValue, expected_dx: f64, expected_dy: f64, out: &mut [f64]) -> bool;
     #[wasm_bindgen(js_name = syncGesture)]
     fn sync_gesture(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncKey)]
@@ -121,6 +123,19 @@ pub(super) struct Bridge {
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
     media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
+}
+
+/// Consumes the raw browser `WheelEvent` metadata queued in `bridge.js` whose logical
+/// `(-deltaX, -deltaY)` matches `(expected_dx, expected_dy)`.
+pub(super) fn take_web_wheel_meta(
+    handle: &JsValue,
+    expected_dx: f64,
+    expected_dy: f64,
+) -> Option<crate::input::host_events::WebWheelMeta> {
+    let mut buf = [f64::NAN; 5];
+    take_wheel_meta(handle, expected_dx, expected_dy, &mut buf)
+        .then(|| crate::input::host_events::decode_web_wheel_meta(&buf))
+        .flatten()
 }
 
 /// Reads the pasted image bytes from the page's clipboard bridge.
