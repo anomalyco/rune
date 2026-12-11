@@ -830,6 +830,13 @@ fn is_busy_never_flickers_false_across_worker_landing_or_supersede() {
         let saw_false = AtomicBool::new(false);
         let done = AtomicBool::new(false);
         std::thread::scope(|s| {
+            struct SignalOnDrop<'a>(&'a AtomicBool);
+            impl Drop for SignalOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
             s.spawn(|| {
                 while !done.load(Ordering::Acquire) {
                     if !search.is_busy() {
@@ -838,6 +845,7 @@ fn is_busy_never_flickers_false_across_worker_landing_or_supersede() {
                     std::hint::spin_loop();
                 }
             });
+            let _signal_done = SignalOnDrop(&done);
 
             // Transition 1: Running -> Settled(Some(_)).
             open_a.open();
@@ -848,8 +856,6 @@ fn is_busy_never_flickers_false_across_worker_landing_or_supersede() {
             search.request(i * 2, |n| n);
             eventually("superseding answer lands", || wakes.load(Ordering::SeqCst) == i * 2);
             assert!(search.has_ready());
-
-            done.store(true, Ordering::Release);
         });
 
         assert!(
