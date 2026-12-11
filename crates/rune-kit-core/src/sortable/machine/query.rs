@@ -111,6 +111,19 @@ impl SortableState {
             && self.drop_onto.as_ref().is_some_and(|d| d.target_group.as_deref() == group && d.target_id == item_id)
     }
 
+    /// Current window-space pointer coordinate while pointer-dragging, if any.
+    pub(crate) fn pointer_drag_point(&self) -> Option<[f32; 2]> {
+        match &self.phase {
+            SortablePhase::PointerDragging { pointer, .. } => Some(*pointer),
+            _ => None,
+        }
+    }
+
+    /// Scroll offset recorded at the latest pointer drag update.
+    pub(crate) fn current_scroll_offset(&self) -> f32 {
+        self.current_scroll_offset
+    }
+
     /// Pointer travel `[dx, dy]` from the press point while pointer-dragging.
     pub fn pointer_delta(&self) -> Option<[f32; 2]> {
         match &self.phase {

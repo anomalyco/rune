@@ -46,8 +46,11 @@ pub(crate) struct SortableMeasure {
     viewport_rect: Live<[f32; 4]>,
     host_rect: Live<[f32; 4]>,
     ghost_offset: Live<[f32; 2]>,
+    ghost_window_pos: Cell<Option<[f32; 2]>>,
     scroll_pos: Cell<ScrollPos>,
     painted_scroll: Cell<[f32; 2]>,
+    scroll_resync_pending: Cell<bool>,
+    last_list_drawn_rect: Cell<Option<[f32; 4]>>,
     has_viewport: Cell<bool>,
     host_is_scrolled: Cell<bool>,
     groups: RefCell<Vec<MeasuredGroup>>,
@@ -84,8 +87,11 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         viewport_rect: Live::new([0.0; 4]),
         host_rect: Live::new([0.0; 4]),
         ghost_offset: Live::new([0.0; 2]),
+        ghost_window_pos: Cell::new(None),
         scroll_pos: Cell::new(ScrollPos::default()),
         painted_scroll: Cell::new([0.0; 2]),
+        scroll_resync_pending: Cell::new(false),
+        last_list_drawn_rect: Cell::new(None),
         has_viewport: Cell::new(false),
         host_is_scrolled: Cell::new(false),
         groups: RefCell::new(Vec::new()),
@@ -112,8 +118,7 @@ pub(crate) fn watch_scroll_inner(scroll: El, m: &Rc<SortableMeasure>) -> El {
     let rect = m.viewport_rect.clone();
     let shared = m.clone();
     scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| {
-        shared.scroll_pos.set(at);
-        shared.painted_scroll.set(at.offset);
+        shared.on_scroll_offset(at);
     })
 }
 
@@ -135,15 +140,66 @@ impl SortableMeasure {
         self.host_is_scrolled.set(scrolled);
     }
 
+    /// Handles a scroll offset update from [`watch_scroll_inner`], marking any active pointer drag
+    /// for target resync and shifting [`Self::ghost_offset`] in the same frame when the ghost lives
+    /// inside a scrolled external host.
+    fn on_scroll_offset(&self, at: ScrollPos) {
+        let prev_painted = self.painted_scroll.get();
+        let scroll_moved = (at.offset[0] - prev_painted[0]).abs() > 1e-4
+            || (at.offset[1] - prev_painted[1]).abs() > 1e-4;
+        self.scroll_pos.set(at);
+        self.painted_scroll.set(at.offset);
+        if scroll_moved {
+            self.scroll_resync_pending.set(true);
+            if self.host_is_scrolled.get()
+                && let Some([gx, gy]) = self.ghost_window_pos.get()
+            {
+                let host = self.host_rect.get();
+                let adj_x = at.offset[0] - prev_painted[0];
+                let adj_y = at.offset[1] - prev_painted[1];
+                self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
+            }
+        }
+    }
+
+    /// Records the latest drawn rect of the list container during an active pointer drag and
+    /// returns `true` if its origin moved since the previous observation.
+    pub(crate) fn note_list_drawn_rect(&self, rect: [f32; 4]) -> bool {
+        let prev = self.last_list_drawn_rect.replace(Some(rect));
+        prev.is_some_and(|old| (old[0] - rect[0]).abs() > 1e-3 || (old[1] - rect[1]).abs() > 1e-3)
+    }
+
+    /// Marks the active drag as needing a target resync once the current frame's painted rects land.
+    pub(crate) fn mark_scroll_resync_pending(&self) {
+        self.scroll_resync_pending.set(true);
+    }
+
+    /// Consumes the pending scroll-resync flag, returning `true` if a scroll or virtual remount
+    /// occurred since the last resync.
+    pub(crate) fn take_scroll_resync_pending(&self) -> bool {
+        self.scroll_resync_pending.replace(false)
+    }
+
+    /// Clears scroll-resync tracking and cached ghost window coordinates when no pointer drag is
+    /// active so idle scrolling incurs zero wakes or extra work.
+    pub(crate) fn reset_scroll_resync(&self) {
+        self.scroll_resync_pending.set(false);
+        self.last_list_drawn_rect.set(None);
+        self.ghost_window_pos.set(None);
+    }
+
     /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position, keeping
     /// the floating ghost glued to the pointer even during same-frame auto-scroll steps.
     pub(crate) fn update_ghost_offset(&self, ghost_window_pos: Option<[f32; 2]>) {
         let Some([gx, gy]) = ghost_window_pos else {
+            self.ghost_window_pos.set(None);
             return;
         };
         if !gx.is_finite() || !gy.is_finite() {
+            self.ghost_window_pos.set(None);
             return;
         }
+        self.ghost_window_pos.set(Some([gx, gy]));
         let host = self.host_rect.get();
         let (adj_x, adj_y) = if self.host_is_scrolled.get() {
             let cur = self.scroll_pos.get().offset;

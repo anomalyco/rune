@@ -5,8 +5,8 @@ use std::rc::Rc;
 use rune::{El, LayoutHandler, Live, ScrollSpec, Spring, Tx, col, el, text};
 
 use super::handlers::{
-    CanDropOntoFn, DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler, StateAccess,
-    wire_item_handlers,
+    CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler,
+    StateAccess, wire_item_handlers, wire_scroll_resync_handler,
 };
 pub use super::items::{
     DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableItem,
@@ -429,6 +429,29 @@ impl<S: 'static> SortableList<S> {
         let mut list = self.build_list_container(list_spring).children(body_children);
         if let Some(on_layout) = self.on_layout.take() {
             list = list.chain_on_layout_handler(on_layout);
+        }
+        if matches!(self.snapshot.phase(), SortablePhase::PointerDragging { .. })
+            && let Some(access) = self.access.take()
+        {
+            list = wire_scroll_resync_handler(
+                list,
+                DragHandlers {
+                    list_key: self.key.clone(),
+                    state: access,
+                    on_move: self.on_move.take(),
+                    on_move_multi: self.on_move_multi.take(),
+                    on_drop_onto: self.on_drop_onto.take(),
+                    can_drop_onto: self.can_drop_onto.take(),
+                    on_drag_start: self.on_drag_start.take(),
+                    labels: self.labels.take(),
+                    measure: measure.clone(),
+                    scroll_key: active_scroll_key,
+                    presentation: self.presentation,
+                    keyboard_mode: self.keyboard_mode,
+                },
+            );
+        } else {
+            measure.reset_scroll_resync();
         }
 
         wrap_with_scroll(&self.key, list, ghost_el, effective_scroll, scroll_opts, &measure)
