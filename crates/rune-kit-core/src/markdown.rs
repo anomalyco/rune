@@ -626,11 +626,19 @@ impl Markdown {
             && render::has_streamed_greedy_doc(doc_id);
         let root = if can_cache {
             let h = rune::memo::digest(&(
-                src_ref, style, root_key.as_deref(), &self.block_keys, &self.highlights, self.reveal.to_bits(),
-                self.reveal_unit, self.dialect,
-                [self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify, settled_greedy_tail],
-                settled_greedy_tail.then_some(doc_id),
-                self.reveal_lines.map(f32::to_bits), self.missing_image, self.tentative,
+                (
+                    src_ref, style, root_key.as_deref(), &self.block_keys, &self.highlights,
+                    self.reveal.to_bits(), self.reveal_unit, self.dialect,
+                ),
+                (
+                    [
+                        self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable,
+                        self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify,
+                        settled_greedy_tail,
+                    ],
+                    if settled_greedy_tail { doc_id } else { None },
+                    self.reveal_lines.map(f32::to_bits), self.missing_image, self.tentative,
+                ),
             ));
             rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, settled_greedy_tail))
         } else {
@@ -640,7 +648,7 @@ impl Markdown {
         if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
     }
 
-    fn render_uncached(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>, doc_id: u64, settled_greedy_tail: bool) -> El {
+    fn render_uncached(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>, doc_id: Option<u64>, settled_greedy_tail: bool) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
@@ -684,6 +692,9 @@ impl Markdown {
             frame: self.code_frame.clone(), frame_key: self.code_frame_key,
             wrap: self.code_wrap.clone(), wrap_key: self.code_wrap_key, wrap_default: self.wrap_code,
         });
+        if blocks.is_empty() && (self.streaming || settled_greedy_tail) {
+            render::clear_streamed_greedy_doc(doc_id);
+        }
         let r = Renderer {
             trailing_last_line: RefCell::new(self.trailing_last_line.take()),
             cfg: &self, src: src_ref, s: style, sources,
@@ -715,6 +726,8 @@ mod hard_breaks_tests;
 mod html_as_text_tests;
 #[cfg(test)]
 mod inline_code_features_tests;
+#[cfg(test)]
+mod justify_stream_tests;
 #[cfg(test)]
 mod justify_tests;
 #[cfg(test)]

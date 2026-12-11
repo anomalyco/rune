@@ -13,7 +13,7 @@ pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
-pub(super) use inline::{greedy_doc_id, has_streamed_greedy_doc};
+pub(super) use inline::{clear_streamed_greedy_doc, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};
 pub(super) use source_copy::source_copy;
@@ -36,8 +36,8 @@ pub(super) struct Renderer<'a> {
     pub(super) current_block_key: RefCell<Rc<str>>,
     /// Current top-level block index being rendered (used to key streaming tail paragraphs).
     pub(super) current_top_block: Cell<usize>,
-    /// Stable per-document identity key (never derived from raw source text alone).
-    pub(super) doc_id: u64,
+    /// Stable per-document identity key for live runtime builds (never derived from raw source text alone).
+    pub(super) doc_id: Option<u64>,
     /// `Markdown::code_frame`, `Markdown::code_wrap` and `Markdown::wrap_code`, resolved once.
     pub(super) code_frame: Option<CodeWire>,
     /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
@@ -255,7 +255,7 @@ pub(super) fn test_renderer<'a>(
         next_task: Cell::new(0),
         current_block_key: RefCell::new("b0".into()),
         current_top_block: Cell::new(0),
-        doc_id: 0,
+        doc_id: None,
         code_frame: None,
         trailing_last_line: RefCell::new(None),
         flow: Cell::default(),

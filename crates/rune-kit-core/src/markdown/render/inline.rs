@@ -34,16 +34,32 @@ fn pad_styles_slot() -> Rc<RefCell<PadStyles>> {
 const MAX_GREEDY_DOCS: usize = 128;
 
 /// Per-runtime record of the active open streaming paragraph laid out under
-/// [`ParaJustify::Greedy`] per document identity (`doc_id`), so flipping
-/// `Markdown::streaming(true) -> streaming(false)` preserves its already-drawn line breaks and
-/// height on settle without ever leaking to an unrelated static document with identical text.
+/// [`ParaJustify::Greedy`] per document identity (`doc_id`), plus per-pass occurrence counters
+/// for unkeyed documents so distinct unkeyed `Markdown` views built via the same Rust helper
+/// function in one runtime never share an identity.
 #[derive(Default)]
 struct GreedyStreamed {
     entries: Vec<(u64, u64)>,
     next: usize,
+    pass: u64,
+    site_counts: Vec<(u64, u32)>,
 }
 
 impl GreedyStreamed {
+    fn next_occurrence(&mut self, pass: u64, base_id: u64) -> u32 {
+        if self.pass != pass {
+            self.pass = pass;
+            self.site_counts.clear();
+        }
+        if let Some((_, count)) = self.site_counts.iter_mut().find(|(id, _)| *id == base_id) {
+            let occ = *count;
+            *count = count.saturating_add(1);
+            return occ;
+        }
+        self.site_counts.push((base_id, 1));
+        0
+    }
+
     fn record(&mut self, doc_id: u64, para_key: u64) {
         if let Some(slot) = self.entries.iter_mut().find(|(d, _)| *d == doc_id) {
             slot.1 = para_key;
@@ -76,13 +92,23 @@ impl GreedyStreamed {
     }
 }
 
+fn rest_greedy_streamed(s: &mut GreedyStreamed, _commit_gen: u64) {
+    s.pass = 0;
+    s.site_counts.clear();
+    if s.site_counts.capacity() > 32 {
+        s.site_counts.shrink_to(0);
+    }
+}
+
 fn greedy_streamed_slot() -> Rc<RefCell<GreedyStreamed>> {
-    rune::runtime_slot(GreedyStreamed::default, None)
+    rune::runtime_slot(GreedyStreamed::default, Some(rest_greedy_streamed))
 }
 
 /// Computes a stable document identity for streaming-tail settle parity from explicit document
-/// identity ([`Markdown::key`], [`StreamSourceKey`], [`Markdown::block_keys`]) or caller site,
-/// never from raw paragraph text alone.
+/// identity ([`Markdown::key`], [`StreamSourceKey`]), or for unkeyed documents from the active
+/// memo/virtual-row scope, caller site, [`Markdown::block_keys`], and per-pass occurrence ordinal,
+/// never from raw paragraph text alone. Returns `None` outside a live non-verifying `Runtime`
+/// view build.
 pub(in crate::markdown) fn greedy_doc_id(
     key: Option<&str>,
     stream_key: Option<StreamSourceKey>,
@@ -91,13 +117,17 @@ pub(in crate::markdown) fn greedy_doc_id(
     render_caller: &'static std::panic::Location<'static>,
     dialect: Dialect,
     transform: Option<&InputTransform>,
-) -> u64 {
+) -> Option<u64> {
+    if rune::current_runtime_id() == 0 {
+        return None;
+    }
+    let (pass, scope, virtual_row) = rune::memo::build_scope()?;
     let tx_id = transform.map(InputTransform::id);
     if let Some(k) = key {
-        return hash_of((1u8, k, dialect, tx_id));
+        return Some(hash_of((1u8, k, scope, virtual_row, dialect, tx_id)));
     }
     if let Some(sk) = stream_key {
-        return hash_of((2u8, sk.source_id, sk.epoch, dialect, tx_id));
+        return Some(hash_of((2u8, sk.source_id, sk.epoch, dialect, tx_id)));
     }
     let loc = (
         construct_caller.file(),
@@ -107,10 +137,13 @@ pub(in crate::markdown) fn greedy_doc_id(
         render_caller.line(),
         render_caller.column(),
     );
-    if !block_keys.is_empty() {
-        return hash_of((3u8, block_keys, loc, dialect, tx_id));
-    }
-    hash_of((4u8, loc, dialect, tx_id))
+    let base_id = if !block_keys.is_empty() {
+        hash_of((3u8, scope, virtual_row, block_keys, loc, dialect, tx_id))
+    } else {
+        hash_of((4u8, scope, virtual_row, loc, dialect, tx_id))
+    };
+    let occ = greedy_streamed_slot().borrow_mut().next_occurrence(pass, base_id);
+    Some(hash_of((5u8, base_id, occ)))
 }
 
 fn greedy_para_key(
@@ -131,17 +164,17 @@ fn greedy_para_key(
 
 /// Whether the active live `Runtime` laid out an open streaming paragraph of document `doc_id`
 /// under [`ParaJustify::Greedy`].
-pub(in crate::markdown) fn has_streamed_greedy_doc(doc_id: u64) -> bool {
-    if rune::current_runtime_id() == 0 {
+pub(in crate::markdown) fn has_streamed_greedy_doc(doc_id: Option<u64>) -> bool {
+    let Some(doc_id) = doc_id else {
         return false;
-    }
+    };
     greedy_streamed_slot().borrow().has_doc(doc_id)
 }
 
 /// Clears any recorded open streaming paragraph for document `doc_id` in the active live
 /// `Runtime` (for example when a subsequent non-paragraph block closes the streaming tail).
-pub(in crate::markdown) fn clear_streamed_greedy_doc(doc_id: u64) {
-    if rune::current_runtime_id() != 0 {
+pub(in crate::markdown) fn clear_streamed_greedy_doc(doc_id: Option<u64>) {
+    if let Some(doc_id) = doc_id {
         greedy_streamed_slot().borrow_mut().remove_doc(doc_id);
     }
 }
@@ -577,35 +610,35 @@ impl Renderer<'_> {
             && self.reveal_lines.is_none()
             && (self.input_transform.is_some() || !tail_para_closed(self.src, map, flow.quoted));
         if live_tail {
-            if rune::current_runtime_id() != 0 {
+            if let Some(doc_id) = self.doc_id {
                 let para_key = greedy_para_key(
-                    self.doc_id,
+                    doc_id,
                     self.current_top_block.get(),
                     block_key,
                     flow,
                     map,
                     text,
                 );
-                greedy_streamed_slot().borrow_mut().record(self.doc_id, para_key);
+                greedy_streamed_slot().borrow_mut().record(doc_id, para_key);
             }
             return ParaJustify::Greedy;
         }
-        if open_tail && self.reveal_lines.is_none() && rune::current_runtime_id() != 0 {
+        if open_tail && self.reveal_lines.is_none() && let Some(doc_id) = self.doc_id {
             if self.streaming {
-                greedy_streamed_slot().borrow_mut().remove_doc(self.doc_id);
+                greedy_streamed_slot().borrow_mut().remove_doc(doc_id);
             } else if self.settled_greedy_tail {
                 let para_key = greedy_para_key(
-                    self.doc_id,
+                    doc_id,
                     self.current_top_block.get(),
                     block_key,
                     flow,
                     map,
                     text,
                 );
-                if greedy_streamed_slot().borrow().matches(self.doc_id, para_key) {
+                if greedy_streamed_slot().borrow().matches(doc_id, para_key) {
                     return ParaJustify::Greedy;
                 }
-                greedy_streamed_slot().borrow_mut().remove_doc(self.doc_id);
+                greedy_streamed_slot().borrow_mut().remove_doc(doc_id);
             }
         }
         ParaJustify::TotalFit

@@ -168,7 +168,7 @@ impl Renderer<'_> {
 
     fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool, block_key: &str) -> El {
         let s = &self.s;
-        if open_tail && self.streaming && !matches!(b, Block::Para(_)) {
+        if open_tail && (self.streaming || self.settled_greedy_tail) && !matches!(b, Block::Para(_)) {
             super::inline::clear_streamed_greedy_doc(self.doc_id);
         }
         // The width a code block or equation actually gets: the text width, less the prose
