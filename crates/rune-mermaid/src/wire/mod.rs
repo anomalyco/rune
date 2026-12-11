@@ -10,7 +10,8 @@ mod tests;
 use rune::Color;
 
 use crate::DiagramStyle;
-use crate::canvas::{Hover, Scene};
+use crate::canvas::Scene;
+use crate::canvas::model::Hover;
 use crate::error::MermaidError;
 use crate::steady_mem::SteadyMemory;
 

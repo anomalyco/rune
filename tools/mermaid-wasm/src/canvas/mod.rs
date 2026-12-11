@@ -29,4 +29,4 @@ pub(crate) use geometry::{
     arc, arrowhead, bezier, contains_polygon, diamond_head, dist, ellipse, lerp, rounded_rect,
     smooth, unit,
 };
-pub(crate) use model::{CARD_PAD, Hover, Label, Op, Scene, TITLE_GAP, room, title_font};
+pub(crate) use model::{CARD_PAD, Label, Op, Scene, TITLE_GAP, room, title_font};
