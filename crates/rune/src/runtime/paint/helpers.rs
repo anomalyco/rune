@@ -5,6 +5,20 @@ mod decorations;
 pub(in crate::runtime::paint) use decorations::fmt_u32_label;
 pub(in crate::runtime) use decorations::{TextPaint, emit_block_decorations, emit_line_fills};
 
+/// Converts a collapsed [`TextHighlight`](crate::TextHighlight) caret marker into a sanitized
+/// non-pulsing [`CaretStyle`](crate::CaretStyle) so paint and layout queries share exact bar
+/// width, vertical inset, centering, and corner radius.
+#[inline]
+pub(in crate::runtime) fn highlight_caret_style(h: &crate::text::TextHighlight) -> crate::CaretStyle {
+    crate::CaretStyle {
+        width: h.caret_width,
+        inset: h.caret_inset,
+        radius: h.radius,
+        pulse: None,
+    }
+    .sanitized()
+}
+
 /// Horizontal centering shift (in device px or logical points matching `caret_w`'s units) for a
 /// custom-width caret. Returns `0.0` at the default 1.5 pt width so existing carets stay exact.
 #[inline]

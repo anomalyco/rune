@@ -39,10 +39,14 @@ impl El {
         let mut each = |content: &str, out: &mut Vec<crate::text::TextHighlight>| {
             out.extend(f(content).into_iter().filter(|h| {
                 let (a, b) = (h.start as usize, h.end as usize);
-                a < b
-                    && b <= content.len()
-                    && content.is_char_boundary(a)
-                    && content.is_char_boundary(b)
+                if h.is_caret() {
+                    a <= content.len() && content.is_char_boundary(a)
+                } else {
+                    a < b
+                        && b <= content.len()
+                        && content.is_char_boundary(a)
+                        && content.is_char_boundary(b)
+                }
             }));
         };
         self.highlight_texts_in(&mut each, &mut scratch);

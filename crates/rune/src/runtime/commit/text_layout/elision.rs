@@ -377,6 +377,21 @@ impl Elision {
         }
     }
 
+    /// Maps a collapsed caret byte offset onto the drawn (elided) string, returning `None` when
+    /// the caret lies inside the hidden elided cut.
+    pub(crate) fn caret_byte(self, at: usize, content_len: usize) -> Option<usize> {
+        if self.head == self.tail {
+            return Some(at.min(content_len));
+        }
+        if self.head > 0 && at <= self.head {
+            Some(at)
+        } else if self.tail < content_len && at >= self.tail {
+            Some(self.after() + (at - self.tail))
+        } else {
+            None
+        }
+    }
+
     /// `highlights` moved onto the drawn string.
     pub(in crate::runtime) fn highlights(self, highlights: &[crate::text::TextHighlight]) -> Vec<crate::text::TextHighlight> {
         highlights.iter().filter_map(|h| {

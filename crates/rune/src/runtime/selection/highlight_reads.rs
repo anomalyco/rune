@@ -75,12 +75,25 @@ impl RuntimeCore {
             }
             let len = super::links::layout_len(n, spec);
             spec.cold.highlights.iter().find_map(|h| {
-                if h.start >= h.end {
+                if !h.is_caret() && h.start >= h.end {
                     return None;
                 }
                 let hkey = h.key.as_deref()?;
                 if !crate::flight::selects_under(key, &n.path, hkey) {
                     return None;
+                }
+                if h.is_caret() {
+                    let visible = if let Some(pt) = spec.positioned() {
+                        pt.caret(h.start as usize).is_some()
+                    } else {
+                        let content = spec.display_str(n.input.as_deref());
+                        let clamped = content.floor_char_boundary((h.start as usize).min(content.len()));
+                        n.elided.is_none_or(|e| e.caret_byte(clamped, content.len()).is_some())
+                    };
+                    return visible.then_some(HighlightAnchor {
+                        node: n.id,
+                        range: h.start as usize..h.end as usize,
+                    });
                 }
                 let (da, db) = super::links::drawn(n, h.start, h.end);
                 ((da as usize).min(len) < (db as usize).min(len)).then_some(HighlightAnchor {
@@ -198,9 +211,8 @@ impl RuntimeCore {
             lines: Vec<[f32; 4]>,
             matched_anchor: bool,
         }
-        struct NodeHit {
-            start: u32,
-            end: u32,
+        struct NodeHit<'a> {
+            highlight: &'a crate::text::TextHighlight,
             queries: Vec<usize>,
         }
 
@@ -216,7 +228,7 @@ impl RuntimeCore {
             {
                 return;
             }
-            let mut hits: Vec<NodeHit> = Vec::new();
+            let mut hits: Vec<NodeHit<'_>> = Vec::new();
             for h in &spec.cold.highlights {
                 let Some(hkey) = h.key.as_deref() else { continue };
                 let Some(q_indices) = wanted_by_tail.get(hkey) else { continue };
@@ -227,7 +239,7 @@ impl RuntimeCore {
                     }
                 }
                 if !matched.is_empty() {
-                    hits.push(NodeHit { start: h.start, end: h.end, queries: matched });
+                    hits.push(NodeHit { highlight: h, queries: matched });
                 }
             }
             if hits.is_empty() {
@@ -236,12 +248,21 @@ impl RuntimeCore {
             let node_win = self.placed(nodes, i, true);
             let dx = node_win[0] - n.target[0];
             let dy = node_win[1] - n.target[1];
-            let boxes = self.span_boxes_indexed(
+            let mut boxes = self.span_boxes_indexed(
                 n,
                 n.target,
                 1.0,
-                hits.iter().enumerate().map(|(slot, hit)| (slot, hit.start, hit.end)),
+                hits.iter().enumerate().filter_map(|(slot, hit)| {
+                    (!hit.highlight.is_caret()).then_some((slot, hit.highlight.start, hit.highlight.end))
+                }),
             );
+            for (slot, hit) in hits.iter().enumerate() {
+                if hit.highlight.is_caret()
+                    && let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, hit.highlight)
+                {
+                    boxes.push((slot, r));
+                }
+            }
             for (slot, r) in boxes {
                 let hit = &hits[slot];
                 let wx0 = r[0] + dx;
@@ -251,7 +272,7 @@ impl RuntimeCore {
                 let vp_line = [wx0 - vp_win[0], wy0 - vp_win[1], wx1 - wx0, wy1 - wy0];
                 let is_anchor = previous_anchor
                     .as_ref()
-                    .is_some_and(|a| a.node == n.id && a.range.start == hit.start as usize);
+                    .is_some_and(|a| a.node == n.id && a.range.start == hit.highlight.start as usize);
                 for &q_idx in &hit.queries {
                     match &mut accum[q_idx] {
                         Some(acc) => {
@@ -267,7 +288,7 @@ impl RuntimeCore {
                         slot_acc @ None => {
                             *slot_acc = Some(Accum {
                                 node: n.id,
-                                range: hit.start as usize..hit.end as usize,
+                                range: hit.highlight.start as usize..hit.highlight.end as usize,
                                 win_union: [wx0, wy0, wx1, wy1],
                                 lines: vec![vp_line],
                                 matched_anchor: is_anchor,

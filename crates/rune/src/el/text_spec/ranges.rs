@@ -518,7 +518,12 @@ impl TextSpec {
                 w.at = map_point(w.at);
             }
             for h in &mut cold.highlights {
-                (h.start, h.end) = map_range(h.start, h.end);
+                if h.is_caret() {
+                    let at = map_point(h.start);
+                    (h.start, h.end) = (at, at);
+                } else {
+                    (h.start, h.end) = map_range(h.start, h.end);
+                }
             }
             for f in &mut cold.line_fills {
                 (f.start, f.end) = map_range(f.start, f.end);

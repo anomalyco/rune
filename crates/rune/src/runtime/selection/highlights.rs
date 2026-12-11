@@ -11,6 +11,69 @@ impl RuntimeCore {
         self.highlight_boxes_where(nodes, i, rect, z, |_, _| true)
     }
 
+    /// Window-point rect `[x0, y0, x1, y1]` for a collapsed caret [`TextHighlight`] `h` inside
+    /// border box `rect` drawn at scale `z`, matching the painted caret geometry (including
+    /// single-line field horizontal scroll, UTF-8 clamping, soft-wrap affinity, and elision).
+    pub(super) fn highlight_caret_box(
+        &self,
+        n: &Node,
+        spec: &TextSpec,
+        rect: [f32; 4],
+        z: f32,
+        h: &crate::text::TextHighlight,
+    ) -> Option<[f32; 4]> {
+        if !h.is_caret() {
+            return None;
+        }
+        let z = z.max(1e-4);
+        let style = crate::runtime::paint::helpers::highlight_caret_style(h);
+        let w_pt = style.width * z;
+        let half_pt = crate::runtime::paint::helpers::caret_center_offset_px(Some(style), w_pt);
+        let ins = self.tree.tables.node_inset(n);
+        if let Some(pt) = spec.positioned() {
+            #[cfg(test)]
+            super::links::note_span_box_query();
+            let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
+            let [cx_s, cy_s, _, ch_s] = pt.caret(h.start as usize)?;
+            let local_x = if half_pt > 0.0 { (cx_s * tf.sx - half_pt).max(0.0) } else { cx_s * tf.sx };
+            let x0 = tf.ox + local_x;
+            let raw_h = (ch_s * tf.sy).max(1.0);
+            let (y0, h_pt) = crate::runtime::paint::helpers::caret_vertical_span(
+                tf.oy + cy_s * tf.sy,
+                raw_h,
+                z,
+                1.0,
+                Some(style),
+            );
+            return Some([x0, y0, x0 + w_pt, y0 + h_pt]);
+        }
+        let laid = n.text_layout()?;
+        let flow = laid.view();
+        let s = self.env.scale;
+        let [mut ox, oy] = super::links::origin(ins, spec, flow, rect, s, z);
+        if let Some(inp) = n.input.as_deref()
+            && inp.single_line
+        {
+            ox -= self.edit.single_line_scroll(&n.path) * z;
+        }
+        let content = spec.display_str(n.input.as_deref());
+        let content_len = content.len();
+        let clamped = content.floor_char_boundary((h.start as usize).min(content_len));
+        let drawn_byte = n.elided.map_or(Some(clamped), |e| e.caret_byte(clamped, content_len))?;
+        #[cfg(test)]
+        super::links::note_span_box_query();
+        let bb = flow.caret(drawn_byte, h.caret_affinity(), style.width * s);
+        let line_h_px = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+        let px = s / z;
+        let unshifted_x = bb.x0 as f32 / px;
+        let local_x = if half_pt > 0.0 { (unshifted_x - half_pt).max(0.0) } else { unshifted_x };
+        let x0 = ox + local_x;
+        let line_y = oy + bb.y0 as f32 / px;
+        let line_h = line_h_px / px;
+        let (y0, h_pt) = crate::runtime::paint::helpers::caret_vertical_span(line_y, line_h, z, 1.0, Some(style));
+        Some([x0, y0, x0 + w_pt, y0 + h_pt])
+    }
+
     /// Like [`Self::highlight_boxes_in`], laying out only highlights `wanted` selects.
     fn highlight_boxes_where(
         &self,
@@ -23,12 +86,29 @@ impl RuntimeCore {
         let n = &nodes[i];
         let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.highlights.is_empty() || n.is_secure() { return Vec::new(); }
-        self.span_boxes_indexed(
-            n,
-            rect,
-            z,
-            spec.cold.highlights.iter().enumerate().filter_map(|(k, h)| wanted(k, h).then_some((k, h.start, h.end))),
-        )
+        let mut ranges = Vec::new();
+        let mut carets = Vec::new();
+        for (k, h) in spec.cold.highlights.iter().enumerate() {
+            if !wanted(k, h) {
+                continue;
+            }
+            if h.is_caret() {
+                carets.push((k, h));
+            } else {
+                ranges.push((k, h.start, h.end));
+            }
+        }
+        let mut out = if ranges.is_empty() {
+            Vec::with_capacity(carets.len())
+        } else {
+            self.span_boxes_indexed(n, rect, z, ranges)
+        };
+        for (k, h) in carets {
+            if let Some(r) = self.highlight_caret_box(n, spec, rect, z, h) {
+                out.push((k, r));
+            }
+        }
+        out
     }
 
     /// Unscrolled inline font-metric target rect `[x0, y0, x1, y1]` (in window points) and first
@@ -44,16 +124,27 @@ impl RuntimeCore {
             if !super::in_scope(&n.path, scope) {
                 return;
             }
-            for (_, r) in self.span_inline_boxes(
-                n,
-                n.target,
-                1.0,
-                spec.cold.highlights.iter()
-                    .filter(|h| h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey)))
-                    .map(|h| (h.start, h.end)),
-            ) {
+            let mut ranges = Vec::new();
+            let mut carets = Vec::new();
+            for h in &spec.cold.highlights {
+                if !h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey)) {
+                    continue;
+                }
+                if h.is_caret() {
+                    carets.push(h);
+                } else {
+                    ranges.push((h.start, h.end));
+                }
+            }
+            for (_, r) in self.span_inline_boxes(n, n.target, 1.0, ranges) {
                 first_node.get_or_insert(i);
                 union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
+            }
+            for h in carets {
+                if let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, h) {
+                    first_node.get_or_insert(i);
+                    union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
+                }
             }
         };
         match index {
@@ -225,7 +316,11 @@ impl RuntimeCore {
                 let v = text.visible;
                 let (x0, y0) = (r[0].max(v[0]), r[1].max(v[1]));
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
-                let words = spec.inner_source_slice_with(n.input.as_deref(), h.start, h.end).map(str::to_owned);
+                let words = if h.is_caret() {
+                    None
+                } else {
+                    spec.inner_source_slice_with(n.input.as_deref(), h.start, h.end).map(str::to_owned)
+                };
                 elements.push(ElementInfo {
                     backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
@@ -252,7 +347,7 @@ impl RuntimeCore {
                     effective_fill: (h.bg.a > 0.0005).then_some(h.bg),
                     disabled: false,
                     text_color: h.fg.or(text.text_color),
-                    radius: 4.0,
+                    radius: if h.is_caret() { h.radius } else { 4.0 },
                     focusable: false,
                     focused: false,
                     focus_visible: false,

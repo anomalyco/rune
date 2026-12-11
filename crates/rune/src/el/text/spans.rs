@@ -424,20 +424,35 @@ impl El {
         }
         self
     }
-    /// A paint-only [`TextHighlight`](crate::TextHighlight) over bytes of the text.
+    /// A paint-only [`TextHighlight`](crate::TextHighlight) over bytes of the text, or a collapsed
+    /// caret marker ([`TextHighlight::caret`](crate::TextHighlight::caret)).
     ///
-    /// Drawn from the shaped layout's glyph boxes without splitting runs, so adding, moving or
-    /// clearing highlights never reshapes text or shifts line breaks.
+    /// Drawn from the shaped layout's glyph or cursor boxes without splitting runs, so adding,
+    /// moving or clearing highlights never reshapes text or shifts line breaks. On a
+    /// [`text_input`], byte offsets are relative to `edit.text` and shift across concealed ranges
+    /// and any active IME preedit.
     pub fn text_highlight(mut self, highlight: crate::text::TextHighlight) -> Self {
-        if let Some(t) = &mut self.text && highlight.start < highlight.end {
+        if highlight.start >= highlight.end && !highlight.is_caret() {
+            return self;
+        }
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.highlights.push(highlight);
+            self.sync_input_highlights();
+        } else if let Some(t) = &mut self.text {
             t.cold.highlights.push(highlight);
         }
         self
     }
     /// Paint-only [`TextHighlight`](crate::TextHighlight)s over bytes of the text (see [`El::text_highlight`]).
     pub fn text_highlights(mut self, highlights: impl IntoIterator<Item = crate::text::TextHighlight>) -> Self {
-        for h in highlights {
-            self = self.text_highlight(h);
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let before = inp.highlights.len();
+            inp.highlights.extend(highlights.into_iter().filter(|h| h.start < h.end || h.is_caret()));
+            if inp.highlights.len() != before {
+                self.sync_input_highlights();
+            }
+        } else if let Some(t) = &mut self.text {
+            t.cold.highlights.extend(highlights.into_iter().filter(|h| h.start < h.end || h.is_caret()));
         }
         self
     }

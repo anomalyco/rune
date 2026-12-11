@@ -76,6 +76,9 @@ fn hash_highlight<H: Hasher>(item: &TextHighlight, state: &mut H) {
     f32_hash_bits(item.radius).hash(state);
     f32_hash_bits(item.vpad).hash(state);
     item.key.hash(state);
+    f32_hash_bits(item.caret_width).hash(state);
+    f32_hash_bits(item.caret_inset).hash(state);
+    item.caret_upstream.hash(state);
 }
 
 /// Collects non-empty [`TextHighlight`]s for `(file, at)` from optional `.marks` and

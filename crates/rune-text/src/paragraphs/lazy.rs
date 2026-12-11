@@ -129,18 +129,26 @@ impl TextSystem {
     pub fn prepare_highlights(&mut self, laid: &mut Rc<ParagraphLayout>, marks: &[crate::TextHighlight]) {
         for m in marks {
             let Some(lazy) = &laid.lazy else { break };
-            let end = (m.end as usize).min(lazy.content.len());
-            let start = m.start as usize;
-            if start >= end { continue; }
-            let mut waiting = laid.paragraph_window(start, end).filter(|p| !p.shaped);
-            let Some(first) = waiting.next() else { continue };
-            let last = waiting.last().unwrap_or(first);
             let row = |p: Piece<'_>, byte: usize| {
                 let at = byte.clamp(p.start, p.end);
                 let lines = lazy.content.as_bytes()[p.start..at].iter().filter(|&&b| b == b'\n').count();
                 p.y + (lines as f32 + 0.5) * lazy.ascii.height
             };
-            let rows = (row(first, start), row(last, end - 1));
+            let rows = if m.is_caret() {
+                let at = (m.start as usize).min(lazy.content.len());
+                let p = laid.view().piece_at(at);
+                if p.shaped { continue; }
+                let y = row(p, at);
+                (y, y)
+            } else {
+                let end = (m.end as usize).min(lazy.content.len());
+                let start = m.start as usize;
+                if start >= end { continue; }
+                let mut waiting = laid.paragraph_window(start, end).filter(|p| !p.shaped);
+                let Some(first) = waiting.next() else { continue };
+                let last = waiting.last().unwrap_or(first);
+                (row(first, start), row(last, end - 1))
+            };
             if let Some((filled, moved)) = self.fill_paragraphs(laid, std::time::Duration::MAX, rows, 0.0) {
                 *laid = filled;
                 if moved && let Some((exact, _)) = self.fill_paragraphs(laid, std::time::Duration::MAX, rows, f32::INFINITY) { *laid = exact; }
