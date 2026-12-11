@@ -845,11 +845,11 @@ mod gpu_parity {
         let _ = ref_rt.frame(0.0);
         if offset_y != 0.0 {
             ref_rt.wheel_event(
-                WheelEvent::new(0.0, -offset_y)
-                    .at(100.0, 90.0)
-                    .precise(true),
+                WheelEvent::new(0.0, -offset_y).at(100.0, 90.0).phase(GesturePhase::Ended).precise(true),
             );
-            let _ = ref_rt.frame(0.0);
+            for _ in 0..8 {
+                if !ref_rt.frame(1.0 / 120.0) { break; }
+            }
         }
         let mut ref_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         let ref_target = Offscreen::new(&gpu.device, px_w, px_h);

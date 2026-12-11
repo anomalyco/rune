@@ -476,7 +476,9 @@ impl CommitState {
         if measured.kind == relayout::CommitKind::Retained {
             self.retained.note_fallback(retained_reason);
         }
-        self.layout = measured.layout;
+        if measured.owns_layout {
+            self.layout = measured.layout;
+        }
     }
 }
 

@@ -281,6 +281,30 @@ impl RuntimeCore {
         Ok(Some((list_idx, v)))
     }
 
+    /// Returns `true` when any row recorded in `v.entering` is still mid-entrance or awaiting
+    /// initial zero-height growth rather than already landed in `Phase::Present`.
+    fn has_unsettled_entering_rows(&self, list_path: &str, v: &VirtualList) -> bool {
+        if v.entering.is_empty() {
+            return false;
+        }
+        for key in &v.entering {
+            let row_path = crate::runtime::commit::path::node_path(list_path, Some(key), 0);
+            let Some(&id) = self.tree.path_ids.get(row_path.as_str()) else {
+                continue;
+            };
+            if self.scene.phase(id) != Some(rune_motion::Phase::Present)
+                || self
+                    .motion
+                    .grows
+                    .get(&id)
+                    .is_some_and(|g| g.moving() || (g.h <= 1e-4 && g.target > 1e-4))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Checks full structural AND settled/idle-fill/idle-growth eligibility for scroll viewport
     /// `viewport_idx` (excluding per-offset `needs_window` / `viewport_uncovered` checks so offset
     /// crossings classify cleanly as [`PoseRejectReason::OutsidePaintedCoverage`]).
@@ -291,11 +315,12 @@ impl RuntimeCore {
         let Some((list_idx, v)) = self.structural_virtual_list_for_viewport(viewport_idx)? else {
             return Ok(None);
         };
-        if self.commit.virtual_fill.is_active()
+        let list_path = self.tree.nodes[list_idx].path.as_str();
+        if (self.commit.virtual_fill.is_active() && self.virtual_window_changed())
             || v.has_deferred_pinned_fill()
             || v.has_stale_extents()
             || v.is_restored_pending()
-            || !v.entering.is_empty()
+            || self.has_unsettled_entering_rows(list_path, v)
             || v.anchor_delta() != 0.0
             || v.mounted.is_none()
         {

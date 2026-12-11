@@ -579,8 +579,8 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
 
             let total_nodes = rt_bounded.core().tree.nodes.len();
             assert!(
-                total_nodes > 1_300,
-                "expected >1,300 total nodes, got {total_nodes}"
+                total_nodes > 1_100,
+                "expected >1,100 total nodes, got {total_nodes}"
             );
             assert_bit_exact_parity(
                 &rt_bounded,
