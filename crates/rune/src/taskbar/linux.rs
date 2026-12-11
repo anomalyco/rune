@@ -161,48 +161,87 @@ pub(crate) fn progress_from_rank(rank: u8) -> TaskbarProgress {
     }
 }
 
-/// Normalizes a desktop entry identifier into a bare stem (without `.desktop` or surrounding
-/// whitespace). Returns `None` for empty/blank strings, leading dots, path traversal (`..`), path
-/// separators (`/` or `\`), internal whitespace, NUL, or control characters.
+/// Validates an already-trimmed desktop entry ID stem, rejecting empty strings, leading dots,
+/// path traversal (`..`), path separators (`/` or `\`), internal whitespace, NUL, or control
+/// characters.
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
-pub(crate) fn normalize_desktop_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let stem = trimmed.strip_suffix(".desktop").unwrap_or(trimmed);
-    if stem.is_empty()
-        || stem.starts_with('.')
-        || stem.contains("..")
-        || stem.contains('/')
-        || stem.contains('\\')
-        || stem.chars().any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+fn validate_desktop_id(id: &str) -> Option<&str> {
+    if id.is_empty()
+        || id.starts_with('.')
+        || id.contains("..")
+        || id.contains('/')
+        || id.contains('\\')
+        || id.chars().any(|c| c == '\0' || c.is_control() || c.is_whitespace())
     {
         return None;
     }
-    Some(stem.to_owned())
+    Some(id)
 }
 
-/// Resolves the effective normalized desktop ID for a window.
+/// Normalizes a bare desktop application identifier (such as `ai.opencode.desktop`,
+/// `opencode-rune`, or `com.example.App`) by trimming surrounding whitespace without stripping a
+/// trailing `.desktop` segment: Wayland `app_id` / X11 `WM_CLASS` values are never `.desktop`
+/// filenames, so reverse-DNS IDs ending in `.desktop` map to `<app-id>.desktop` (for example,
+/// `ai.opencode.desktop` -> `ai.opencode.desktop.desktop`).
+#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
+pub(crate) fn normalize_desktop_id(raw: &str) -> Option<String> {
+    validate_desktop_id(raw.trim()).map(str::to_owned)
+}
+
+/// Normalizes an explicit [`crate::taskbar::set_linux_desktop_id`] override into a bare desktop
+/// entry ID. Trims surrounding whitespace and strips at most one trailing `.desktop` filename
+/// suffix so callers can pass either a bare ID (`opencode-rune`) or a `.desktop` filename
+/// (`opencode-rune.desktop`, `ai.opencode.desktop.desktop`) without doubling `.desktop`.
+#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
+pub(crate) fn normalize_desktop_id_override(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stem = trimmed.strip_suffix(".desktop").unwrap_or(trimmed);
+    validate_desktop_id(stem).map(str::to_owned)
+}
+
+/// Resolves the effective desktop ID from already-normalized `window_app_id` and
+/// `desktop_override` values plus a raw process-wide `process_app_id`, without re-stripping
+/// `.desktop` from normalized overrides.
+#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
+fn resolve_normalized_desktop_id<'a>(
+    window_app_id: Option<&'a str>,
+    desktop_override: Option<&'a str>,
+    process_app_id: Option<&'a str>,
+) -> Option<&'a str> {
+    window_app_id
+        .or(desktop_override)
+        .or_else(|| process_app_id.and_then(|raw| validate_desktop_id(raw.trim())))
+}
+
+/// Resolves the effective normalized desktop ID for a window from raw inputs.
 ///
 /// Precedence:
-/// 1. Explicit per-window `App::app_id` / `WindowSpec::app_id` override.
-/// 2. Explicit process-wide [`crate::taskbar::set_linux_desktop_id`] override.
-/// 3. Process-wide [`crate::set_app_id`].
-#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
+/// 1. Explicit per-window `App::app_id` / `WindowSpec::app_id` override (bare app ID).
+/// 2. Explicit process-wide [`crate::taskbar::set_linux_desktop_id`] override (bare ID or
+///    `.desktop` filename).
+/// 3. Process-wide [`crate::set_app_id`] (bare app ID).
+#[cfg(test)]
 pub(crate) fn resolve_desktop_id(
     window_app_id: Option<&str>,
     desktop_override: Option<&str>,
     process_app_id: Option<&str>,
 ) -> Option<String> {
-    [window_app_id, desktop_override, process_app_id]
-        .into_iter()
-        .flatten()
-        .find_map(normalize_desktop_id)
+    window_app_id
+        .and_then(normalize_desktop_id)
+        .or_else(|| desktop_override.and_then(normalize_desktop_id_override))
+        .or_else(|| process_app_id.and_then(normalize_desktop_id))
 }
 
-/// Formats `desktop_id` as a Unity `LauncherEntry` URI (`application://<desktop-id>.desktop`),
-/// never doubling `.desktop`.
+/// Formats a normalized desktop entry ID as a Unity `LauncherEntry` URI
+/// (`application://<desktop-id>.desktop`).
+///
+/// `desktop_id` is a bare desktop entry ID (never a `.desktop` filename), so reverse-DNS IDs
+/// ending in `.desktop` resolve to `application://<desktop-id>.desktop` (for example,
+/// `application://ai.opencode.desktop.desktop`).
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 pub(crate) fn launcher_app_uri(desktop_id: &str) -> Option<String> {
-    normalize_desktop_id(desktop_id).map(|stem| ["application://", stem.as_str(), ".desktop"].concat())
+    validate_desktop_id(desktop_id.trim())
+        .map(|stem| ["application://", stem, ".desktop"].concat())
 }
 
 /// Deterministic 64-bit FNV-1a digest for mapping arbitrary desktop IDs to safe D-Bus names and
@@ -223,8 +262,8 @@ fn fnv1a_64(input: &str) -> u64 {
 /// for `desktop_id` (`/com/canonical/unity/launcherentry/e<16-hex>`).
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 pub(crate) fn launcher_object_path(desktop_id: &str) -> Option<String> {
-    let stem = normalize_desktop_id(desktop_id)?;
-    Some(format!("/com/canonical/unity/launcherentry/e{:016x}", fnv1a_64(&stem)))
+    let stem = validate_desktop_id(desktop_id.trim())?;
+    Some(format!("/com/canonical/unity/launcherentry/e{:016x}", fnv1a_64(stem)))
 }
 
 /// Deterministic valid D-Bus well-known bus name for cross-process coordination on `desktop_id`
@@ -232,16 +271,16 @@ pub(crate) fn launcher_object_path(desktop_id: &str) -> Option<String> {
 /// with an ASCII digit regardless of hash value.
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 pub(crate) fn coordinator_bus_name(desktop_id: &str) -> Option<String> {
-    let stem = normalize_desktop_id(desktop_id)?;
-    Some(format!("{AGGREGATOR_NAMESPACE}.e{:016x}", fnv1a_64(&stem)))
+    let stem = validate_desktop_id(desktop_id.trim())?;
+    Some(format!("{AGGREGATOR_NAMESPACE}.e{:016x}", fnv1a_64(stem)))
 }
 
 /// Deterministic valid D-Bus object path for the cross-process coordinator interface on
 /// `desktop_id` (`/dev/rune/TaskbarBadge/e<16-hex>`).
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 pub(crate) fn coordinator_object_path(desktop_id: &str) -> Option<String> {
-    let stem = normalize_desktop_id(desktop_id)?;
-    Some(format!("/dev/rune/TaskbarBadge/e{:016x}", fnv1a_64(&stem)))
+    let stem = validate_desktop_id(desktop_id.trim())?;
+    Some(format!("/dev/rune/TaskbarBadge/e{:016x}", fnv1a_64(stem)))
 }
 
 /// A deduplicated single-process aggregate update ready to dispatch for `desktop_id`.
@@ -294,11 +333,12 @@ impl WindowAggregator {
             dirty.insert(prev);
         }
         entry.app_id = normalized;
-        let next_id = resolve_desktop_id(
+        let next_id = resolve_normalized_desktop_id(
             entry.app_id.as_deref(),
             self.desktop_override.as_deref(),
             process_app_id,
-        );
+        )
+        .map(str::to_owned);
         if let Some(ref id) = next_id {
             dirty.insert(id.clone());
         }
@@ -313,18 +353,19 @@ impl WindowAggregator {
         raw: &str,
         process_app_id: Option<&str>,
     ) -> Vec<LauncherUpdate> {
-        let next_override = normalize_desktop_id(raw);
+        let next_override = normalize_desktop_id_override(raw);
         if self.desktop_override == next_override {
             return Vec::new();
         }
         self.desktop_override = next_override;
         let mut dirty = BTreeSet::new();
         for record in self.windows.values_mut() {
-            let next_id = resolve_desktop_id(
+            let next_id = resolve_normalized_desktop_id(
                 record.app_id.as_deref(),
                 self.desktop_override.as_deref(),
                 process_app_id,
-            );
+            )
+            .map(str::to_owned);
             if record.resolved_id != next_id {
                 if let Some(prev) = record.resolved_id.take() {
                     dirty.insert(prev);
@@ -351,11 +392,12 @@ impl WindowAggregator {
         }
         let mut dirty = BTreeSet::new();
         let record = self.windows.entry(window_id).or_default();
-        let next_id = resolve_desktop_id(
+        let next_id = resolve_normalized_desktop_id(
             record.app_id.as_deref(),
             self.desktop_override.as_deref(),
             process_app_id,
-        );
+        )
+        .map(str::to_owned);
         if record.resolved_id != next_id {
             if let Some(prev) = record.resolved_id.take() {
                 dirty.insert(prev);
@@ -401,13 +443,13 @@ impl WindowAggregator {
             for record in self.windows.values() {
                 let matches = match record.resolved_id.as_deref() {
                     Some(existing) => existing == desktop_id,
-                    None => resolve_desktop_id(
-                        record.app_id.as_deref(),
-                        self.desktop_override.as_deref(),
-                        process_app_id,
-                    )
-                    .as_deref()
-                        == Some(desktop_id.as_str()),
+                    None => {
+                        resolve_normalized_desktop_id(
+                            record.app_id.as_deref(),
+                            self.desktop_override.as_deref(),
+                            process_app_id,
+                        ) == Some(desktop_id.as_str())
+                    }
                 };
                 if matches {
                     combined = combined.merge(record.state);

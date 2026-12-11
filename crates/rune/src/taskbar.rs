@@ -76,8 +76,11 @@ impl Taskbar {
 }
 
 /// Overrides the process-wide Linux `.desktop` entry ID used for `com.canonical.Unity.LauncherEntry`
-/// updates (`application://<desktop-id>.desktop`). Accepts bare IDs or names ending in `.desktop`.
-/// Passing an empty or whitespace-only string clears the override so windows fall back to
+/// updates (`application://<desktop-id>.desktop`). Accepts bare IDs or `.desktop` filenames (a
+/// single trailing `.desktop` suffix is stripped, so IDs that themselves end in `.desktop` — such
+/// as `ai.opencode.desktop` for `ai.opencode.desktop.desktop` — should pass the full filename
+/// `"ai.opencode.desktop.desktop"` here, or rely on [`crate::set_app_id`] which preserves the full
+/// app ID). Passing an empty or whitespace-only string clears the override so windows fall back to
 /// [`crate::set_app_id`]. Explicit per-window overrides (`App::app_id` / `WindowSpec::app_id`) take
 /// precedence over this value.
 ///

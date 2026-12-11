@@ -6,23 +6,59 @@ fn desktop_id_normalization_and_launcher_uri_formatting() {
     assert_eq!(normalize_desktop_id("com.example.App").as_deref(), Some("com.example.App"));
     assert_eq!(normalize_desktop_id("  com.example.App  ").as_deref(), Some("com.example.App"));
     assert_eq!(
-        normalize_desktop_id("com.example.App.desktop").as_deref(),
-        Some("com.example.App")
+        normalize_desktop_id("ai.opencode.desktop").as_deref(),
+        Some("ai.opencode.desktop")
     );
+    assert_eq!(
+        normalize_desktop_id("org.telegram.desktop").as_deref(),
+        Some("org.telegram.desktop")
+    );
+    assert_eq!(normalize_desktop_id("opencode-rune").as_deref(), Some("opencode-rune"));
     assert_eq!(normalize_desktop_id("codenomad").as_deref(), Some("codenomad"));
     assert_eq!(normalize_desktop_id("my-app_v2").as_deref(), Some("my-app_v2"));
+
+    assert_eq!(
+        normalize_desktop_id_override("com.example.App").as_deref(),
+        Some("com.example.App")
+    );
+    assert_eq!(
+        normalize_desktop_id_override("com.example.App.desktop").as_deref(),
+        Some("com.example.App")
+    );
+    assert_eq!(
+        normalize_desktop_id_override("  org.gnome.Notes.desktop ").as_deref(),
+        Some("org.gnome.Notes")
+    );
+    assert_eq!(
+        normalize_desktop_id_override("opencode-rune.desktop").as_deref(),
+        Some("opencode-rune")
+    );
+    assert_eq!(
+        normalize_desktop_id_override("ai.opencode.desktop.desktop").as_deref(),
+        Some("ai.opencode.desktop")
+    );
+    assert_eq!(
+        normalize_desktop_id_override("foo.desktop.desktop").as_deref(),
+        Some("foo.desktop")
+    );
+    assert_eq!(normalize_desktop_id_override("foo .desktop"), None);
+    assert_eq!(normalize_desktop_id_override("..desktop"), None);
 
     assert_eq!(
         launcher_app_uri("com.example.App").as_deref(),
         Some("application://com.example.App.desktop")
     );
     assert_eq!(
-        launcher_app_uri("com.example.App.desktop").as_deref(),
-        Some("application://com.example.App.desktop")
+        launcher_app_uri("opencode-rune").as_deref(),
+        Some("application://opencode-rune.desktop")
     );
     assert_eq!(
-        launcher_app_uri("  org.gnome.Notes.desktop ").as_deref(),
-        Some("application://org.gnome.Notes.desktop")
+        launcher_app_uri("ai.opencode.desktop").as_deref(),
+        Some("application://ai.opencode.desktop.desktop")
+    );
+    assert_eq!(
+        launcher_app_uri("  org.telegram.desktop ").as_deref(),
+        Some("application://org.telegram.desktop.desktop")
     );
 
     for bad in [
@@ -41,6 +77,7 @@ fn desktop_id_normalization_and_launcher_uri_formatting() {
         "application://com.example.App.desktop",
     ] {
         assert_eq!(normalize_desktop_id(bad), None, "expected None for {bad:?}");
+        assert_eq!(normalize_desktop_id_override(bad), None, "expected None override for {bad:?}");
         assert_eq!(launcher_app_uri(bad), None, "expected None URI for {bad:?}");
     }
 }
@@ -52,26 +89,47 @@ fn desktop_id_resolution_precedence() {
         Some("win.id")
     );
     assert_eq!(
+        resolve_desktop_id(Some("ai.opencode.desktop"), Some("override.id"), Some("proc.id"))
+            .as_deref(),
+        Some("ai.opencode.desktop")
+    );
+    assert_eq!(
         resolve_desktop_id(Some("   "), Some("override.id.desktop"), Some("proc.id")).as_deref(),
         Some("override.id")
     );
     assert_eq!(
+        resolve_desktop_id(None, Some("ai.opencode.desktop.desktop"), Some("proc.id")).as_deref(),
+        Some("ai.opencode.desktop")
+    );
+    assert_eq!(
         resolve_desktop_id(None, Some("bad/id"), Some("proc.id")).as_deref(),
         Some("proc.id")
+    );
+    assert_eq!(
+        resolve_desktop_id(None, None, Some("ai.opencode.desktop")).as_deref(),
+        Some("ai.opencode.desktop")
     );
     assert_eq!(resolve_desktop_id(None, None, None), None);
 }
 
 #[test]
 fn dbus_paths_and_coordinator_bus_names_are_valid_and_deterministic() {
-    let ids = ["com.example.App", "codenomad", "0-leading-digit", "a-b.c_d", "com.example.Other"];
+    let ids = [
+        "com.example.App",
+        "ai.opencode.desktop",
+        "ai.opencode",
+        "codenomad",
+        "0-leading-digit",
+        "a-b.c_d",
+        "com.example.Other",
+    ];
     let mut names = std::collections::HashSet::new();
     let mut paths = std::collections::HashSet::new();
 
     for id in ids {
         let lp = launcher_object_path(id).expect("valid launcher object path");
         assert!(lp.starts_with("/com/canonical/unity/launcherentry/e"));
-        assert_eq!(launcher_object_path(&format!("{id}.desktop")).as_deref(), Some(lp.as_str()));
+        assert_eq!(launcher_object_path(id).as_deref(), Some(lp.as_str()));
 
         let bn = coordinator_bus_name(id).expect("valid bus name");
         assert!(bn.starts_with("dev.rune.TaskbarBadge.e"));
@@ -259,7 +317,7 @@ fn per_window_app_id_and_runtime_desktop_override_rekey_cleanly() {
     let proc_id = Some("com.example.Main");
     let mut agg = WindowAggregator::default();
 
-    assert!(agg.register_window_app_id(2, "com.example.Helper.desktop", proc_id).is_empty());
+    assert!(agg.register_window_app_id(2, "com.example.Helper", proc_id).is_empty());
     assert_eq!(
         agg.set(1, &Taskbar::new().badge(2, "main"), proc_id),
         vec![LauncherUpdate {
@@ -315,6 +373,80 @@ fn per_window_app_id_and_runtime_desktop_override_rekey_cleanly() {
             desktop_id: "com.example.Late".into(),
             state: LauncherEntryState { count: 6, progress: TaskbarProgress::None, urgent: false },
         }]
+    );
+
+    // Reverse-DNS app IDs ending in `.desktop` keep their trailing `.desktop` segment across
+    // process app_id, per-window app_id, and explicit `.desktop` filename overrides (never
+    // double-stripped or double-appended).
+    let mut rdns = WindowAggregator::default();
+    let updates = rdns.set(1, &Taskbar::new().badge(3, "unread"), Some("ai.opencode.desktop"));
+    assert_eq!(
+        updates,
+        vec![LauncherUpdate {
+            desktop_id: "ai.opencode.desktop".into(),
+            state: LauncherEntryState { count: 3, progress: TaskbarProgress::None, urgent: false },
+        }]
+    );
+    assert_eq!(
+        launcher_app_uri(&updates[0].desktop_id).as_deref(),
+        Some("application://ai.opencode.desktop.desktop")
+    );
+
+    // Explicit `.desktop` filename overrides strip at most one `.desktop` suffix.
+    let overridden = rdns.set_desktop_id_override("opencode-rune.desktop", Some("ai.opencode.desktop"));
+    assert_eq!(
+        overridden,
+        vec![
+            LauncherUpdate {
+                desktop_id: "ai.opencode.desktop".into(),
+                state: LauncherEntryState::EMPTY,
+            },
+            LauncherUpdate {
+                desktop_id: "opencode-rune".into(),
+                state: LauncherEntryState { count: 3, progress: TaskbarProgress::None, urgent: false },
+            },
+        ]
+    );
+    assert_eq!(
+        launcher_app_uri(&overridden[1].desktop_id).as_deref(),
+        Some("application://opencode-rune.desktop")
+    );
+
+    // Explicit `<id>.desktop` override for an ID that ends in `.desktop` keeps the inner segment.
+    let restored =
+        rdns.set_desktop_id_override("ai.opencode.desktop.desktop", Some("opencode-rune"));
+    assert_eq!(
+        restored,
+        vec![
+            LauncherUpdate {
+                desktop_id: "ai.opencode.desktop".into(),
+                state: LauncherEntryState { count: 3, progress: TaskbarProgress::None, urgent: false },
+            },
+            LauncherUpdate {
+                desktop_id: "opencode-rune".into(),
+                state: LauncherEntryState::EMPTY,
+            },
+        ]
+    );
+    assert_eq!(
+        launcher_app_uri(&restored[0].desktop_id).as_deref(),
+        Some("application://ai.opencode.desktop.desktop")
+    );
+
+    // Per-window `App::app_id` ending in `.desktop` also preserves the trailing segment.
+    let mut win_rdns = WindowAggregator::default();
+    assert!(win_rdns.register_window_app_id(2, "ai.opencode.desktop", Some("opencode-rune")).is_empty());
+    let win_updates = win_rdns.set(2, &Taskbar::new().badge(1, "alert"), Some("opencode-rune"));
+    assert_eq!(
+        win_updates,
+        vec![LauncherUpdate {
+            desktop_id: "ai.opencode.desktop".into(),
+            state: LauncherEntryState { count: 1, progress: TaskbarProgress::None, urgent: false },
+        }]
+    );
+    assert_eq!(
+        launcher_app_uri(&win_updates[0].desktop_id).as_deref(),
+        Some("application://ai.opencode.desktop.desktop")
     );
 }
 
@@ -530,7 +662,7 @@ fn zbus_update_signal_wire_encoding_and_names() {
         progress: TaskbarProgress::Error,
         urgent: true,
     };
-    let msg = crate::taskbar::dbus::build_update_signal("com.example.App.desktop", state)
+    let msg = crate::taskbar::dbus::build_update_signal("com.example.App", state)
         .expect("valid desktop id")
         .expect("signal message build");
     let header = msg.header();
@@ -541,6 +673,15 @@ fn zbus_update_signal_wire_encoding_and_names() {
     let (app_uri, props): (String, HashMap<String, OwnedValue>) =
         msg.body().deserialize().expect("deserialize Update(sa{sv})");
     assert_eq!(app_uri, "application://com.example.App.desktop");
+
+    let rdns_launch_path = launcher_object_path("ai.opencode.desktop").expect("rdns launch path");
+    let rdns_msg = crate::taskbar::dbus::build_update_signal("ai.opencode.desktop", state)
+        .expect("valid reverse-DNS .desktop app id")
+        .expect("signal message build");
+    assert_eq!(rdns_msg.header().path().map(|p| p.as_str()), Some(rdns_launch_path.as_str()));
+    let (rdns_uri, _): (String, HashMap<String, OwnedValue>) =
+        rdns_msg.body().deserialize().expect("deserialize reverse-DNS Update(sa{sv})");
+    assert_eq!(rdns_uri, "application://ai.opencode.desktop.desktop");
     assert_eq!(props.len(), 5);
 
     let count = props.get("count").expect("count");
