@@ -48,6 +48,16 @@ fn pack((w, h): (u32, u32)) -> u64 {
 }
 
 impl Renderer {
+    /// Test-only: forces `Globals.pad.x = 0.0` so shaders stay on the non-plain-view fallback path
+    /// (matching `wgpu::Backend::Gl` / WebGL2 where `DownlevelFlags::VIEW_FORMATS` is absent).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_plain_image_view_disabled(&mut self, disabled: bool) {
+        if self.uploads.disable_plain_image_view != disabled {
+            self.uploads.disable_plain_image_view = disabled;
+            self.uploads.srgb = None;
+        }
+    }
+
     /// Records pending uploads into `encoder`, ahead of the renderer's commands in it, and the
     /// atlas fills staged after them.
     pub fn flush_uploads(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -662,7 +672,20 @@ impl Renderer {
             }
         }
         if self.uploads.srgb.replace(mode) != Some(mode) {
-            let flags: [f32; 4] = [
+            #[cfg(any(test, feature = "test-hooks"))]
+            let plain_enabled = !self.uploads.disable_plain_image_view
+                && crate::pipelines::descriptors::supports_plain_image_view(device);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+            const _: () = {
+                assert!(
+                    std::mem::offset_of!(Globals, pad) + 8
+                        == std::mem::offset_of!(Globals, flags)
+                );
+            };
+            let tail: [f32; 6] = [
+                plain_enabled as u8 as f32,
+                0.0,
                 self.srgb_blend as u8 as f32,
                 byte_source as u8 as f32,
                 self.fade_stops[0],
@@ -670,8 +693,8 @@ impl Renderer {
             ];
             staging.write_buffer(
                 &self.globals,
-                std::mem::offset_of!(Globals, flags) as u64,
-                bytemuck::cast_slice(&flags),
+                std::mem::offset_of!(Globals, pad) as u64,
+                bytemuck::cast_slice(&tail),
             );
             #[cfg(any(test, feature = "test-hooks"))]
             {

@@ -79,7 +79,7 @@ impl Renderer {
                     staging.copy_texture_rows(old, &texture, old.height());
                     force_full = false;
                 }
-                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
+                let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((texture, bind));
                 self.layers.bump_image_version(index);
             }

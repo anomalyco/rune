@@ -2,7 +2,7 @@
 //! the sampled textures the CPU fills, and the bind group the uber shader reads.
 
 pub mod cache;
-mod descriptors;
+pub(crate) mod descriptors;
 pub mod fullscreen;
 #[cfg(any(target_os = "android", target_os = "linux", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;

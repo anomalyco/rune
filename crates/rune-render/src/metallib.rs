@@ -63,7 +63,7 @@ pub fn uber_wgsl_hash(wgsl: &str) -> blake3::Hash {
     blake3::hash(wgsl.as_bytes())
 }
 
-pub const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+pub const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     let uniform = wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Uniform,
         has_dynamic_offset: false,
@@ -86,6 +86,8 @@ pub const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
         wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: images, count: None },
         wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
         wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: sampler, count: None },
+        // The image atlas's plain `Rgba8Unorm` view (`images_plain`).
+        wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: images, count: None },
     ]
 }
 

@@ -20,6 +20,8 @@ struct Globals {
 // absolute and change only the final projection, including GPU-spring translations.
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
 @group(0) @binding(4) var image_sampler: sampler;
+// Plain `Rgba8Unorm` alias of the image atlas (sRGB-encoded bytes without hardware decode; active when `g.pad.x > 0.5`).
+@group(0) @binding(6) var images_plain: texture_2d<f32>;
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -281,13 +283,20 @@ fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
 /// to linear sRGB before `srgb_encode` so out-of-gamut channels clamp cleanly in linear light
 /// before gamma encoding, and filters in sRGB encoding to match vector anti-aliasing.
 fn image_texel(t: vec2<i32>, premultiplied: bool, display_p3: bool) -> vec4<f32> {
-    let c = textureLoad(images, t, 0);
     if (g.flags.x > 0.5) {
+        if (!display_p3 && g.pad.x > 0.5) {
+            let e = textureLoad(images_plain, t, 0);
+            if (!premultiplied) { return vec4<f32>(e.rgb * e.a, e.a); }
+            if (e.a <= 0.0) { return vec4<f32>(0.0); }
+            if (e.a >= 1.0) { return vec4<f32>(e.rgb, 1.0); }
+        }
+        let c = textureLoad(images, t, 0);
         if (c.a <= 0.0) { return vec4<f32>(0.0); }
         let lin = select(c.rgb, c.rgb / c.a, premultiplied && c.a < 1.0);
         let srgb_lin = select(lin, p3_to_srgb_linear(lin), display_p3);
         return vec4<f32>(srgb_encode(srgb_lin) * c.a, c.a);
     }
+    let c = textureLoad(images, t, 0);
     if premultiplied { return c; }
     return vec4<f32>(c.rgb * c.a, c.a);
 }
@@ -300,6 +309,15 @@ fn image_sample_clamped(uv_pos: vec2<f32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4
     let hi_f = vec2<f32>(hi);
     let sample_uv = clamp(lo_f + uv_pos, lo_f + vec2<f32>(0.5), hi_f + vec2<f32>(0.5)) / tex_dim;
     return textureSampleLevel(images, image_sampler, sample_uv, 0.0);
+}
+
+/// Clamped hardware single-tap bilinear over the plain `Rgba8Unorm` atlas view (encoded sRGB bytes).
+fn image_sample_plain(uv_pos: vec2<f32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4<f32> {
+    let tex_dim = vec2<f32>(textureDimensions(images_plain, 0));
+    let lo_f = vec2<f32>(lo);
+    let hi_f = vec2<f32>(hi);
+    let sample_uv = clamp(lo_f + uv_pos, lo_f + vec2<f32>(0.5), hi_f + vec2<f32>(0.5)) / tex_dim;
+    return textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
 }
 
 // Wraps integer texel index `k` into `[0, n)` (`n >= 1`) so wrapped images never bleed into
@@ -689,15 +707,22 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 } else if (hw_bilinear) {
                     c = image_sample_clamped(uv_pos, lo, hi);
                 } else {
-                    // Bilinear in the frame's blend space, clamped to the slot's own texels so
-                    // transparent neighbours never darken edges and neighbouring slots never bleed.
-                    let local = uv_pos - vec2<f32>(0.5);
-                    let base = floor(local);
-                    let f = local - base;
-                    let t0 = clamp(lo + vec2<i32>(base), lo, hi);
-                    let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
-                    c = mix(mix(image_texel(t0, premultiplied, display_p3), image_texel(vec2<i32>(t1.x, t0.y), premultiplied, display_p3), f.x),
-                            mix(image_texel(vec2<i32>(t0.x, t1.y), premultiplied, display_p3), image_texel(t1, premultiplied, display_p3), f.x), f.y);
+                    var tapped = false;
+                    if (srgb_blend && !display_p3 && g.pad.x > 0.5) {
+                        c = image_sample_plain(uv_pos, lo, hi);
+                        tapped = c.a >= 1.0;
+                    }
+                    if (!tapped) {
+                        // Bilinear in the frame's blend space, clamped to the slot's own texels so
+                        // transparent neighbours never darken edges and neighbouring slots never bleed.
+                        let local = uv_pos - vec2<f32>(0.5);
+                        let base = floor(local);
+                        let f = local - base;
+                        let t0 = clamp(lo + vec2<i32>(base), lo, hi);
+                        let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
+                        c = mix(mix(image_texel(t0, premultiplied, display_p3), image_texel(vec2<i32>(t1.x, t0.y), premultiplied, display_p3), f.x),
+                                mix(image_texel(vec2<i32>(t0.x, t1.y), premultiplied, display_p3), image_texel(t1, premultiplied, display_p3), f.x), f.y);
+                    }
                 }
             } else if (i.border.z > 0.0 && i.border.w > 0.0) {
                 let dim = hi - lo + vec2<i32>(1);
@@ -720,16 +745,23 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 } else if (wrap < 3u && hw_bilinear) {
                     c = image_sample_clamped(uv_pos, lo, hi);
                 } else {
-                    let local = uv_pos - vec2<f32>(0.5);
-                    let base = floor(local);
-                    let f = local - base;
-                    let b = vec2<i32>(base);
-                    let tx0 = lo.x + wrap_texel(b.x, dim.x, wrap);
-                    let ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
-                    let tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
-                    let ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
-                    c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, display_p3), image_texel(vec2<i32>(tx1, ty0), premultiplied, display_p3), f.x),
-                            mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, display_p3), image_texel(vec2<i32>(tx1, ty1), premultiplied, display_p3), f.x), f.y);
+                    var tapped = false;
+                    if (wrap < 3u && srgb_blend && !display_p3 && g.pad.x > 0.5) {
+                        c = image_sample_plain(uv_pos, lo, hi);
+                        tapped = c.a >= 1.0;
+                    }
+                    if (!tapped) {
+                        let local = uv_pos - vec2<f32>(0.5);
+                        let base = floor(local);
+                        let f = local - base;
+                        let b = vec2<i32>(base);
+                        let tx0 = lo.x + wrap_texel(b.x, dim.x, wrap);
+                        let ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
+                        let tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
+                        let ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
+                        c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, display_p3), image_texel(vec2<i32>(tx1, ty0), premultiplied, display_p3), f.x),
+                                mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, display_p3), image_texel(vec2<i32>(tx1, ty1), premultiplied, display_p3), f.x), f.y);
+                    }
                 }
             } else {
                 c = vec4<f32>(0.0);

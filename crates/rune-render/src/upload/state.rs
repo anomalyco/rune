@@ -109,6 +109,9 @@ pub struct Uploads {
     pub globals_writes: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub batch_runs: u64,
+    /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub disable_plain_image_view: bool,
 }
 
 /// Rust-heap breakdown gauge tracking GPU upload baseline, staging scratch, and occlusion buffers.
@@ -154,6 +157,8 @@ impl Default for Uploads {
             globals_writes: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             batch_runs: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            disable_plain_image_view: false,
         }
     }
 }

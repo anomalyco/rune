@@ -120,13 +120,21 @@ fn assert_matches_oracle(
 
 #[test]
 fn srgb_round_trip_matches_opaque_byte_swizzle_for_all_256_values() {
-    let (_, round_trip) = super::super::image::srgb_tables();
+    let decoded = super::super::image::srgb_decode_table();
     for b in 0u8..=255 {
-        assert_eq!(
-            blend::q(round_trip[b as usize] * 255.0),
-            b,
-            "sRGB decode->encode->quantize must preserve opaque byte {b} bit-exactly"
-        );
+        for premultiplied in [false, true] {
+            let px = super::super::image::decode_texel_bytes(
+                [b, b, b, 255],
+                premultiplied,
+                false,
+                decoded,
+            );
+            assert_eq!(
+                blend::q(px[0] * 255.0),
+                b,
+                "opaque sRGB texel decode->quantize must preserve byte {b} bit-exactly (premultiplied={premultiplied})"
+            );
+        }
     }
     let src = [[10u8, 20, 30, 255], [200, 100, 50, 255], [0, 255, 128, 255]];
     assert!(is_span_opaque(&src));

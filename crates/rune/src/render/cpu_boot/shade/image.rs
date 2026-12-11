@@ -32,69 +32,64 @@ fn image_texel(
         [c[0], c[1], c[2], c[3]],
         premultiplied,
         display_p3,
-        srgb_tables(),
+        srgb_decode_table(),
     )
 }
 
-/// Decodes one `Rgba8UnormSrgb` texel using pre-fetched sRGB tables.
+/// Decodes one `Rgba8UnormSrgb` texel using a pre-fetched linear sRGB decode table.
 #[inline]
 pub(super) fn decode_texel_bytes(
     c: [u8; 4],
     premultiplied: bool,
     display_p3: bool,
-    tables: &([f32; 256], [f32; 256]),
+    decoded: &[f32; 256],
 ) -> [f32; 4] {
     let a = c[3] as f32 / 255.0;
     if a <= 0.0 {
         return [0.0; 4];
     }
-    let (decoded, round_trip) = tables;
-    if display_p3 {
-        let lin = if premultiplied && c[3] != 255 {
-            [
-                decoded[c[0] as usize] / a,
-                decoded[c[1] as usize] / a,
-                decoded[c[2] as usize] / a,
-            ]
-        } else {
-            [
-                decoded[c[0] as usize],
-                decoded[c[1] as usize],
-                decoded[c[2] as usize],
-            ]
-        };
-        let [r, g, b] = crate::color::linear_p3_to_srgb(lin);
-        let enc = |v: f32| crate::color::srgb_encode(v.clamp(0.0, 1.0)) * a;
-        return [enc(r), enc(g), enc(b), a];
+    if !display_p3 {
+        if !premultiplied {
+            return [
+                (c[0] as f32 / 255.0) * a,
+                (c[1] as f32 / 255.0) * a,
+                (c[2] as f32 / 255.0) * a,
+                a,
+            ];
+        }
+        if c[3] == 255 {
+            return [
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+                1.0,
+            ];
+        }
+        let e = |v: u8| crate::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
+        return [e(c[0]), e(c[1]), e(c[2]), a];
     }
-    if !premultiplied {
-        return [
-            round_trip[c[0] as usize] * a,
-            round_trip[c[1] as usize] * a,
-            round_trip[c[2] as usize] * a,
-            a,
-        ];
-    }
-    if c[3] == 255 {
-        return [
-            round_trip[c[0] as usize],
-            round_trip[c[1] as usize],
-            round_trip[c[2] as usize],
-            1.0,
-        ];
-    }
-    let e = |v: u8| crate::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
-    [e(c[0]), e(c[1]), e(c[2]), a]
+    let lin = if premultiplied && c[3] != 255 {
+        [
+            decoded[c[0] as usize] / a,
+            decoded[c[1] as usize] / a,
+            decoded[c[2] as usize] / a,
+        ]
+    } else {
+        [
+            decoded[c[0] as usize],
+            decoded[c[1] as usize],
+            decoded[c[2] as usize],
+        ]
+    };
+    let [r, g, b] = crate::color::linear_p3_to_srgb(lin);
+    let enc = |v: f32| crate::color::srgb_encode(v.clamp(0.0, 1.0)) * a;
+    [enc(r), enc(g), enc(b), a]
 }
 
-/// Each byte's sRGB decode (what an `Rgba8UnormSrgb` texel reads as) and its encode back.
-pub(super) fn srgb_tables() -> &'static ([f32; 256], [f32; 256]) {
-    static TABLES: std::sync::OnceLock<([f32; 256], [f32; 256])> = std::sync::OnceLock::new();
-    TABLES.get_or_init(|| {
-        let decoded: [f32; 256] =
-            std::array::from_fn(|v| crate::color::srgb_decode(v as f32 / 255.0));
-        (decoded, decoded.map(crate::color::srgb_encode))
-    })
+/// Each byte's linear sRGB decode (matching hardware `Rgba8UnormSrgb` sampling).
+pub(super) fn srgb_decode_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|v| crate::color::srgb_decode(v as f32 / 255.0)))
 }
 
 /// Wraps integer texel index `k` into `[0, n)` (`n >= 1`), mirroring `shader.wgsl` `wrap_texel`.

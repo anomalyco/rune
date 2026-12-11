@@ -62,25 +62,31 @@ impl Renderer {
         glyph_binds.clear();
         let (layout, globals, sampler) = (&self.bind_layout, &self.globals, &self.image_sampler);
         let outlines = self.uber.outlines();
-        let bind = |atlas: &wgpu::Texture, image: &wgpu::Texture| {
+        let bind = |atlas: &wgpu::Texture, image: &wgpu::Texture, is_image_atlas: bool| {
             let target = Some(&proj_buf);
-            Self::bind_group(
-                device, layout, globals, outlines, atlas, image, sampler, target,
-            )
+            if is_image_atlas {
+                Self::image_bind_group(
+                    device, layout, globals, outlines, atlas, image, sampler, target,
+                )
+            } else {
+                Self::bind_group(
+                    device, layout, globals, outlines, atlas, image, sampler, target,
+                )
+            }
         };
-        let base_bind = bind(&self.atlas, &self.stand_in);
+        let base_bind = bind(&self.atlas, &self.stand_in, false);
         let start = self
             .image_batches
             .partition_point(|(b, _)| b.end <= retained_range.start);
         let batches = self.image_batches[start..].iter();
         for (_, kind) in batches.take_while(|(b, _)| b.start < retained_range.end) {
-            let (binds, page, atlas, image) = match *kind {
+            let (binds, page, atlas, image, is_image_atlas) = match *kind {
                 BatchBind::Image(page) => match self.images.get(page) {
-                    Some(Some((texture, _))) => (&mut image_binds, page, &self.atlas, texture),
+                    Some(Some((texture, _))) => (&mut image_binds, page, &self.atlas, texture, true),
                     _ => continue,
                 },
                 BatchBind::Glyph(page) => match self.atlas_pages.get(page) {
-                    Some((texture, _)) => (&mut glyph_binds, page, texture, texture),
+                    Some((texture, _)) => (&mut glyph_binds, page, texture, texture, false),
                     None => continue,
                 },
             };
@@ -88,7 +94,7 @@ impl Renderer {
                 binds.resize_with(page + 1, || None);
             }
             if binds[page].is_none() {
-                binds[page] = Some(bind(atlas, image));
+                binds[page] = Some(bind(atlas, image, is_image_atlas));
             }
         }
         if let Some(pose) = self.pose.as_deref_mut() {

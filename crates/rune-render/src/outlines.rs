@@ -286,7 +286,7 @@ impl Renderer {
         }
         for page in 0..self.images.len() {
             let Some((texture, _)) = &self.images[page] else { continue };
-            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None);
+            let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None);
             if let Some(slot) = &mut self.images[page] { slot.1 = bind; }
         }
         self.disarm_pose();

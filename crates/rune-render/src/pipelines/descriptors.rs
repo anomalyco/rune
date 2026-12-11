@@ -74,7 +74,7 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage,
-            view_formats: &[],
+            view_formats: plain_view_formats(device, format),
         })
     }
 
@@ -89,8 +89,41 @@ impl Renderer {
         image_sampler: &wgpu::Sampler,
         target: Option<&wgpu::Buffer>,
     ) -> wgpu::BindGroup {
+        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false)
+    }
+
+    /// Like [`Self::bind_group`], but binds `@binding(6)` (`images_plain`) through the image
+    /// atlas's plain `Rgba8Unorm` view when supported by `device`. Callers must pass a texture
+    /// created by [`Self::image_texture`] (with `plain_view_formats`), never a layer target.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn image_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+        outlines: Option<&wgpu::Texture>,
+        atlas: &wgpu::Texture,
+        images: &wgpu::Texture,
+        image_sampler: &wgpu::Sampler,
+        target: Option<&wgpu::Buffer>,
+    ) -> wgpu::BindGroup {
+        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_group_inner(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+        outlines: Option<&wgpu::Texture>,
+        atlas: &wgpu::Texture,
+        images: &wgpu::Texture,
+        image_sampler: &wgpu::Sampler,
+        target: Option<&wgpu::Buffer>,
+        alias_plain: bool,
+    ) -> wgpu::BindGroup {
         let atlas_view = atlas.create_view(&Default::default());
         let image_view = images.create_view(&Default::default());
+        let image_plain = plain_image_view(device, images, alias_plain);
         let outline_view = outlines.map(|t| t.create_view(&Default::default()));
         // `globals` is sized to `globals_target_offset + 16` in `try_create_warm`, so its
         // trailing 16-byte stand-in slot sits at `globals.size() - 16` without calling `device.limits()`.
@@ -106,13 +139,57 @@ impl Renderer {
                 size: std::num::NonZeroU64::new(16),
             }) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(image_sampler) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&image_plain) },
             // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 5.
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
             },
         ];
-        let count = if outline_view.is_some() { 6 } else { 5 };
+        let count = if outline_view.is_some() { 7 } else { 6 };
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
     }
+}
+
+/// Whether `device` supports aliasing an `Rgba8UnormSrgb` image-atlas texture with a plain
+/// `Rgba8Unorm` view. `wgpu::Backend::Gl` (WebGL2 and Android/Linux GLES) lacks
+/// `DownlevelFlags::VIEW_FORMATS` and ignores view-format reinterpretation.
+#[inline]
+pub(crate) fn supports_plain_image_view(device: &wgpu::Device) -> bool {
+    device.adapter_info().backend != wgpu::Backend::Gl
+}
+
+/// Extra view formats for a sampled image-atlas texture: `Rgba8Unorm` beside `Rgba8UnormSrgb`
+/// when the backend supports view-format aliasing so `images_plain` reads encoded sRGB bytes
+/// without hardware sRGB decode + `srgb_encode`.
+#[inline]
+pub(crate) fn plain_view_formats(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> &'static [wgpu::TextureFormat] {
+    if format == wgpu::TextureFormat::Rgba8UnormSrgb && supports_plain_image_view(device) {
+        &[wgpu::TextureFormat::Rgba8Unorm]
+    } else {
+        &[]
+    }
+}
+
+/// Creates the `@binding(6)` (`images_plain`) texture view: an `Rgba8Unorm` alias for an
+/// aliasable image-atlas texture (`alias_plain == true`), or the texture's default view otherwise
+/// (isolated layer targets created with `view_formats: &[]`, glyph pages, or GLES/WebGL2).
+#[inline]
+pub(crate) fn plain_image_view(
+    device: &wgpu::Device,
+    images: &wgpu::Texture,
+    alias_plain: bool,
+) -> wgpu::TextureView {
+    let format = if alias_plain {
+        plain_view_formats(device, images.format()).first().copied()
+    } else {
+        None
+    };
+    images.create_view(&wgpu::TextureViewDescriptor {
+        format,
+        ..Default::default()
+    })
 }
