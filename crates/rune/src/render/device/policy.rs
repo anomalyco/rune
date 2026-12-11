@@ -451,23 +451,36 @@ impl super::Gpu {
     /// Windows when automatic `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
     #[cfg(target_os = "windows")]
     pub(crate) fn wgpu_dx12_hwnd_instance() -> wgpu::Instance {
-        let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
-            std::sync::Mutex::new(Vec::new());
-        let backends = Self::default_backends();
-        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-        crate::gpu::health::cached_instance(
-            &mut made,
-            backends,
-            false,
-            crate::gpu::health::instance_is_current,
-            || {
-                let mut desc = Self::instance_descriptor(backends, false);
-                desc.backend_options.dx12.presentation_system =
-                    wgpu::Dx12SwapchainKind::DxgiFromHwnd;
-                (wgpu::Instance::new(desc), false)
-            },
-        )
+        let instance = {
+            let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
+                std::sync::Mutex::new(Vec::new());
+            let backends = Self::default_backends();
+            let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+            crate::gpu::health::cached_instance(
+                &mut made,
+                backends,
+                false,
+                crate::gpu::health::instance_is_current,
+                || {
+                    let instance = crate::gpu::dx12_compiler::create_with_fxc_fallback(
+                        Self::dx12_compiler(),
+                        |compiler| {
+                            let mut desc = Self::instance_descriptor(backends, false);
+                            desc.backend_options.dx12.presentation_system =
+                                wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+                            desc.backend_options.dx12.shader_compiler = compiler;
+                            wgpu::Instance::new(desc)
+                        },
+                        crate::gpu::dx12_compiler::instance_has_dx12,
+                        crate::gpu::dx12_compiler::latch_fxc_fallback,
+                    );
+                    (instance, false)
+                },
+            )
+        };
+        crate::gpu::dx12_compiler::flush_fallback_notice();
+        instance
     }
 
     /// Whether `self.instance` borrows the same DX12 `IDXGIFactory4` instance as `other`.

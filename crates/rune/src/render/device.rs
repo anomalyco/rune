@@ -362,18 +362,25 @@ impl Gpu {
     /// by default so healthy Vulkan hosts never load `libEGL` (with lazy GL fallback or explicit
     /// `RUNE_GPU_BACKEND=gl`), and active backends elsewhere.
     pub(crate) fn wgpu_instance() -> wgpu::Instance {
-        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_os = "windows")]
         let instance = {
-            let instance = Self::wgpu_instance_on(Self::active_backends(), false);
-            crate::marks::mark("gpu.instance");
+            let instance = {
+                let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+                let instance = Self::wgpu_instance_on(Self::active_backends(), false);
+                crate::marks::mark("gpu.instance");
+                instance
+            };
+            crate::gpu::dx12_compiler::flush_fallback_notice();
             instance
         };
         #[cfg(not(target_os = "windows"))]
-        let instance = Self::wgpu_instance_on(
-            Self::active_backends(),
-            Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
-        );
+        let instance = {
+            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            Self::wgpu_instance_on(
+                Self::active_backends(),
+                Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
+            )
+        };
         instance
     }
 
@@ -425,6 +432,7 @@ impl Gpu {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn new_wgpu_instance(backends: wgpu::Backends, unlimited_vulkan: bool) -> (wgpu::Instance, bool) {
         #[cfg(target_os = "linux")]
         {
@@ -441,9 +449,22 @@ impl Gpu {
                 },
             )
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
         {
-            let _ = unlimited_vulkan;
+            let instance = crate::gpu::dx12_compiler::create_with_fxc_fallback(
+                Self::dx12_compiler(),
+                |compiler| {
+                    let mut desc = Self::instance_descriptor(backends, false);
+                    desc.backend_options.dx12.shader_compiler = compiler;
+                    wgpu::Instance::new(desc)
+                },
+                crate::gpu::dx12_compiler::instance_has_dx12,
+                crate::gpu::dx12_compiler::latch_fxc_fallback,
+            );
+            (instance, false)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
             (wgpu::Instance::new(Self::instance_descriptor(backends, false)), false)
         }
     }

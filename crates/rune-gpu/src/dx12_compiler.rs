@@ -8,6 +8,13 @@
 //! executable's directory) prevents `PATH` lookups, leaves apps that do not ship DXC on FXC
 //! unchanged, and probes the filesystem at most once per process during GPU initialization
 //! (never in the frame loop).
+//!
+//! If dynamic DXC still fails to initialize a DX12 instance (for example a corrupt, wrong-arch,
+//! or incompatible `dxcompiler.dll`, or an unpatched `wgpu-hal` without in-HAL fallback),
+//! [`create_with_fxc_fallback`] latches FXC process-wide and retries immediately with
+//! `wgpu::Dx12Compiler::Fxc` so launch never stalls on an empty instance.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// File name of the redistributable DirectX Shader Compiler DLL looked up beside the executable.
 pub const DXC_DLL: &str = "dxcompiler.dll";
@@ -20,6 +27,19 @@ static COMPILER: std::sync::OnceLock<wgpu::Dx12Compiler> = std::sync::OnceLock::
 /// whichever sets it first wins, so a path `set_dxc_path` accepted is the one `pick` uses.
 #[cfg(target_os = "windows")]
 static APP_DXC: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Latched process-wide once dynamic DXC fails to initialize a DX12 instance so subsequent
+/// [`pick`] calls return FXC directly without retrying the failing DLL.
+static FXC_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+/// First dynamic-DXC fallback notice recorded while an internal GPU init lock may be held;
+/// flushed once outside locks by [`flush_fallback_notice`].
+#[cfg(target_os = "windows")]
+static FALLBACK_NOTICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Whether [`FALLBACK_NOTICE`] has already been emitted to stderr and diagnostics.
+#[cfg(target_os = "windows")]
+static FALLBACK_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Names the `dxcompiler.dll` to compile DX12 shaders with, for an app that keeps it somewhere
 /// other than beside its executable (a single-file app that unpacks it into its cache folder).
@@ -36,11 +56,15 @@ pub fn set_dxc_path(path: impl Into<std::path::PathBuf>) -> bool {
 /// On Windows, returns `wgpu::Dx12Compiler::DynamicDxc` with the explicit full path to
 /// `dxcompiler.dll` when the app named it with `set_dxc_path` or, without one, when that file
 /// sits directly in the running executable's directory, and `wgpu::Dx12Compiler::Fxc` otherwise.
-/// The filesystem check is cached per process via `OnceLock` so GPU re-creation never re-stats
-/// disk and the frame loop performs no file I/O.
+/// Once a dynamic DXC DLL fails to initialize a DX12 instance, returns `wgpu::Dx12Compiler::Fxc`
+/// for the rest of the process. The filesystem check is cached per process via `OnceLock` so GPU
+/// re-creation never re-stats disk and the frame loop performs no file I/O.
 ///
 /// Outside Windows, always returns `wgpu::Dx12Compiler::Fxc` with no filesystem access.
 pub fn pick() -> wgpu::Dx12Compiler {
+    if FXC_FALLBACK.load(Ordering::Acquire) {
+        return wgpu::Dx12Compiler::Fxc;
+    }
     #[cfg(target_os = "windows")]
     {
         COMPILER
@@ -54,6 +78,116 @@ pub fn pick() -> wgpu::Dx12Compiler {
     {
         wgpu::Dx12Compiler::Fxc
     }
+}
+
+/// Creates a DX12 instance with `compiler`, retrying once with `wgpu::Dx12Compiler::Fxc` when
+/// `compiler` is `DynamicDxc` and `is_ready` reports that DX12 did not initialize.
+///
+/// Runs `on_fallback` with the failed `dxc_path` before retrying with FXC so callers can latch
+/// FXC process-wide and record a diagnostic without touching global state in unit tests.
+pub fn create_with_fxc_fallback<I>(
+    compiler: wgpu::Dx12Compiler,
+    mut build: impl FnMut(wgpu::Dx12Compiler) -> I,
+    is_ready: impl Fn(&I) -> bool,
+    on_fallback: impl FnOnce(&str),
+) -> I {
+    let dxc_path = match &compiler {
+        wgpu::Dx12Compiler::DynamicDxc { dxc_path } => Some(dxc_path.clone()),
+        _ => None,
+    };
+    let first = build(compiler);
+    if is_ready(&first) {
+        return first;
+    }
+    let Some(dxc_path) = dxc_path else {
+        return first;
+    };
+    on_fallback(&dxc_path);
+    build(wgpu::Dx12Compiler::Fxc)
+}
+
+/// Formats the diagnostic message emitted once when dynamic DXC fails to initialize DX12 and Rune
+/// falls back to FXC (`d3dcompiler_47.dll`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(any(target_os = "windows", all(test, not(target_arch = "wasm32")))), allow(dead_code))]
+pub(crate) fn format_fxc_fallback_message(dxc_path: &str) -> String {
+    format!(
+        "DX12 dynamic DXC failed to initialize from {dxc_path:?}; falling back to FXC (d3dcompiler_47.dll)"
+    )
+}
+
+/// Emits a `ShaderPrecompiledFallback` degraded diagnostic and stderr notice for a dynamic-DXC to
+/// FXC fallback. Must be called outside internal GPU initialization locks (`GPU_INIT`).
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(any(target_os = "windows", all(test, not(target_arch = "wasm32")))), allow(dead_code))]
+pub(crate) fn emit_fxc_fallback_notice(message: &str) {
+    eprintln!("rune-gpu: {message}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+        None,
+        message,
+    );
+}
+
+/// Latches `latch` to FXC and records the first fallback notice in `notice` without invoking any
+/// diagnostic hooks (safe to call while holding internal GPU locks). Returns `true` on the first
+/// transition from DXC to FXC.
+#[cfg_attr(not(any(target_os = "windows", all(test, not(target_arch = "wasm32")))), allow(dead_code))]
+pub(crate) fn record_fxc_fallback_in(
+    latch: &AtomicBool,
+    notice: &std::sync::OnceLock<String>,
+    dxc_path: &str,
+) -> bool {
+    let first = !latch.swap(true, Ordering::AcqRel);
+    if first {
+        if let Err(duplicate) = notice.set(format_fxc_fallback_message(dxc_path)) {
+            drop(duplicate);
+        }
+    }
+    first
+}
+
+/// Flushes a recorded fallback notice at most once, passing the message to `emit` outside locks.
+#[cfg_attr(not(any(target_os = "windows", all(test, not(target_arch = "wasm32")))), allow(dead_code))]
+pub(crate) fn flush_fallback_notice_in(
+    notice: &std::sync::OnceLock<String>,
+    reported: &AtomicBool,
+    emit: impl FnOnce(&str),
+) -> bool {
+    let Some(message) = notice.get() else {
+        return false;
+    };
+    if reported.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    emit(message);
+    true
+}
+
+/// Whether `instance` successfully initialized a DX12 HAL backend on Windows.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn instance_has_dx12(instance: &wgpu::Instance) -> bool {
+    // SAFETY: borrows wgpu's DX12 HAL instance solely to check whether DX12 initialized.
+    unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }.is_some()
+}
+
+/// Latches process-wide FXC fallback and queues the diagnostic notice for [`flush_fallback_notice`]
+/// to emit once internal GPU locks are released.
+#[cfg(target_os = "windows")]
+pub fn latch_fxc_fallback(dxc_path: &str) {
+    record_fxc_fallback_in(&FXC_FALLBACK, &FALLBACK_NOTICE, dxc_path);
+}
+
+/// Emits any queued dynamic-DXC fallback notice to stderr and diagnostics once per process.
+/// Callers holding `GPU_INIT` or `MADE_INSTANCES` must call this only after releasing those locks.
+#[cfg(target_os = "windows")]
+pub fn flush_fallback_notice() {
+    flush_fallback_notice_in(&FALLBACK_NOTICE, &FALLBACK_REPORTED, emit_fxc_fallback_notice);
 }
 
 /// Resolves the DX12 shader compiler for a given executable path without consulting `PATH` or the

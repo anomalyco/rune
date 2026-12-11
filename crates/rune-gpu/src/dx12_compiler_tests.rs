@@ -1,8 +1,12 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{DXC_DLL, from_exe, from_exe_dir, pick};
+use super::{
+    DXC_DLL, create_with_fxc_fallback, emit_fxc_fallback_notice, flush_fallback_notice_in,
+    from_dll, from_exe, from_exe_dir, pick, record_fxc_fallback_in,
+};
 
 struct TempDir {
     path: PathBuf,
@@ -93,6 +97,7 @@ fn dx12_compiler_rejects_none_and_relative_paths() {
     assert!(matches!(from_exe(Some(Path::new("sub/app.exe"))), wgpu::Dx12Compiler::Fxc));
     assert!(matches!(from_exe_dir(Path::new("")), wgpu::Dx12Compiler::Fxc));
     assert!(matches!(from_exe_dir(Path::new(".")), wgpu::Dx12Compiler::Fxc));
+    assert!(matches!(from_dll(Path::new(DXC_DLL)), wgpu::Dx12Compiler::Fxc));
 
     #[cfg(target_os = "windows")]
     {
@@ -134,4 +139,221 @@ fn pick_is_cached_and_never_returns_bare_dll_name() {
             "expected FXC when no dxcompiler.dll sits beside the test binary, got {first:?}",
         );
     }
+}
+
+#[test]
+fn create_with_fxc_fallback_keeps_dynamic_dxc_when_instance_initializes() {
+    let mut attempts = Vec::new();
+    let mut fallbacks = Vec::new();
+    let compiler = wgpu::Dx12Compiler::DynamicDxc {
+        dxc_path: r"C:\app\dxcompiler.dll".to_owned(),
+    };
+
+    let chosen = create_with_fxc_fallback(
+        compiler,
+        |c| {
+            let tag = match c {
+                wgpu::Dx12Compiler::DynamicDxc { dxc_path } => format!("dxc:{dxc_path}"),
+                wgpu::Dx12Compiler::Fxc => "fxc".to_owned(),
+                other => format!("other:{other:?}"),
+            };
+            attempts.push(tag.clone());
+            (true, tag)
+        },
+        |(ready, _)| *ready,
+        |path| fallbacks.push(path.to_owned()),
+    );
+
+    assert_eq!(chosen, (true, r"dxc:C:\app\dxcompiler.dll".to_owned()));
+    assert_eq!(attempts, vec![r"dxc:C:\app\dxcompiler.dll"]);
+    assert!(fallbacks.is_empty(), "healthy DynamicDxc must never fall back");
+}
+
+#[test]
+fn create_with_fxc_fallback_retries_fxc_when_dynamic_dxc_fails_init() {
+    let mut attempts = Vec::new();
+    let mut fallbacks = Vec::new();
+    let compiler = wgpu::Dx12Compiler::DynamicDxc {
+        dxc_path: r"C:\app\dxcompiler.dll".to_owned(),
+    };
+
+    let chosen = create_with_fxc_fallback(
+        compiler,
+        |c| {
+            let (ready, tag) = match c {
+                wgpu::Dx12Compiler::DynamicDxc { dxc_path } => (false, format!("dxc:{dxc_path}")),
+                wgpu::Dx12Compiler::Fxc => (true, "fxc".to_owned()),
+                other => (false, format!("other:{other:?}")),
+            };
+            attempts.push(tag.clone());
+            (ready, tag)
+        },
+        |(ready, _)| *ready,
+        |path| fallbacks.push(path.to_owned()),
+    );
+
+    assert_eq!(chosen, (true, "fxc".to_owned()));
+    assert_eq!(attempts, vec![r"dxc:C:\app\dxcompiler.dll", "fxc"]);
+    assert_eq!(fallbacks, vec![r"C:\app\dxcompiler.dll"]);
+}
+
+#[test]
+fn create_with_fxc_fallback_does_not_retry_when_fxc_already_requested() {
+    let mut attempts = 0usize;
+    let mut fallbacks = 0usize;
+
+    let chosen = create_with_fxc_fallback(
+        wgpu::Dx12Compiler::Fxc,
+        |_| {
+            attempts += 1;
+            false
+        },
+        |&ready| ready,
+        |_| fallbacks += 1,
+    );
+
+    assert!(!chosen);
+    assert_eq!(attempts, 1, "FXC must not retry with FXC again");
+    assert_eq!(fallbacks, 0);
+}
+
+#[test]
+fn record_and_flush_fxc_fallback_latches_and_emits_diagnostic_once() {
+    use rune_core::diagnostic::{
+        DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics,
+    };
+
+    let latch = AtomicBool::new(false);
+    let notice = OnceLock::new();
+    let reported = AtomicBool::new(false);
+
+    assert!(!flush_fallback_notice_in(&notice, &reported, |_| panic!("must not emit before record")));
+    assert!(record_fxc_fallback_in(&latch, &notice, r"C:\app\dxcompiler.dll"));
+    assert!(latch.load(Ordering::Acquire));
+    assert!(!record_fxc_fallback_in(&latch, &notice, r"C:\other\dxcompiler.dll"));
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push((
+                diag.subsystem(),
+                diag.severity(),
+                diag.code(),
+                diag.window().map(str::to_owned),
+                diag.message().to_owned(),
+            ));
+        }
+    });
+
+    assert!(flush_fallback_notice_in(&notice, &reported, emit_fxc_fallback_notice));
+    assert!(!flush_fallback_notice_in(&notice, &reported, emit_fxc_fallback_notice));
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].0, DiagnosticSubsystem::Shader);
+    assert_eq!(list[0].1, DiagnosticSeverity::Degraded);
+    assert_eq!(list[0].2, DiagnosticCode::ShaderPrecompiledFallback);
+    assert_eq!(list[0].3, None);
+    assert!(list[0].4.contains("dxcompiler.dll"), "got: {}", list[0].4);
+    assert!(list[0].4.contains("d3dcompiler_47.dll"), "got: {}", list[0].4);
+}
+
+#[test]
+fn vendored_dx12_compiler_falls_back_to_fxc_and_keeps_system32_dll_defense() {
+    let instance_rs =
+        include_str!("../../../vendor/wgpu-hal/src/dx12/instance.rs").replace("\r\n", "\n");
+    let shader_rs =
+        include_str!("../../../vendor/wgpu-hal/src/dx12/shader_compilation.rs").replace("\r\n", "\n");
+    let mod_rs =
+        include_str!("../../../vendor/wgpu-hal/src/dx12/mod.rs").replace("\r\n", "\n");
+    let patch = include_str!("../../../vendor/wgpu-hal.patch").replace("\r\n", "\n");
+
+    let compiler_start = instance_rs
+        .find("let compiler_container = match desc.backend_options.dx12.shader_compiler.clone()")
+        .expect("shader compiler init present in dx12/instance.rs");
+    let compiler_end = instance_rs[compiler_start..]
+        .find("match compiler_container {")
+        .expect("compiler_container log follows init");
+    let compiler_block = &instance_rs[compiler_start..compiler_start + compiler_end];
+    assert!(
+        !compiler_block.contains("Failed to load dynamic DXC"),
+        "DynamicDxc / Auto must fall back to FXC instead of aborting DX12 Instance::init:\n{compiler_block}"
+    );
+    assert!(
+        compiler_block.contains("CompilerContainer::new_dynamic_dxc(dxc_path.clone().into())")
+            && compiler_block.contains("falling back to FXC"),
+        "DynamicDxc must log and fall back to FXC on load or instantiation failure:\n{compiler_block}"
+    );
+
+    assert!(
+        shader_rs.contains("crate::dx12::DynLib::new_system(Self::PATH)"),
+        "FxcLib must keep System32-only loading (LOAD_LIBRARY_SEARCH_SYSTEM32) for d3dcompiler_47.dll"
+    );
+    assert!(
+        shader_rs.contains("fxc: std::sync::OnceLock<FxcLib>")
+            && !shader_rs.contains("OnceLock<Result<FxcLib, String>>"),
+        "CompilerFxc must not permanently latch failed d3dcompiler_47.dll loads"
+    );
+    assert!(
+        !shader_rs.contains("version_info.GetVersion(&mut major, &mut minor).unwrap()"),
+        "new_dynamic_dxc must not panic on IDxcVersionInfo::GetVersion failure"
+    );
+    assert!(
+        shader_rs.contains("crate::dx12::DynLib::new_from_path(lib_path)"),
+        "DxcLib must use DynLib::new_from_path for absolute dxcompiler.dll paths"
+    );
+    assert!(
+        mod_rs.contains("unsafe fn new_from_path<P>")
+            && mod_rs.contains("LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR")
+            && mod_rs.contains("LOAD_LIBRARY_SEARCH_APPLICATION_DIR")
+            && mod_rs.contains("LOAD_LIBRARY_SEARCH_SYSTEM32"),
+        "DynLib::new_from_path must restrict dependency lookup to DLL dir, app dir, and System32"
+    );
+
+    assert!(
+        patch.contains("+    unsafe fn new_from_path<P>(filename: P)")
+            && patch.contains("+    fxc: std::sync::OnceLock<FxcLib>,")
+            && patch.contains(
+                r#"+                            "Failed to initialize dynamic DXC from {dxc_path:?} ({e}); falling back to FXC""#,
+            ),
+        "vendor/wgpu-hal.patch must stay in sync with vendored DX12 compiler fallback fixes"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
+    let root = TempDir::new("corrupt-dxc");
+    let corrupt_dll = root.path().join(DXC_DLL);
+    std::fs::write(&corrupt_dll, b"not-a-valid-pe-dll").unwrap();
+
+    let compiler = from_dll(&corrupt_dll);
+    assert!(
+        matches!(compiler, wgpu::Dx12Compiler::DynamicDxc { .. }),
+        "expected DynamicDxc for explicit full path to test file, got {compiler:?}",
+    );
+
+    let instance = create_with_fxc_fallback(
+        compiler,
+        |shader_compiler| {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = wgpu::Backends::DX12;
+            desc.backend_options.dx12.shader_compiler = shader_compiler;
+            wgpu::Instance::new(desc)
+        },
+        super::instance_has_dx12,
+        |_| {},
+    );
+
+    assert!(
+        super::instance_has_dx12(&instance),
+        "a corrupt dxcompiler.dll must fall back to FXC and still initialize a DX12 instance",
+    );
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+    assert!(
+        !adapters.is_empty(),
+        "DX12 instance recovered from corrupt dxcompiler.dll must enumerate adapters (at least WARP)",
+    );
 }
