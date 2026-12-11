@@ -285,8 +285,8 @@ impl Frames {
 
     /// Detaches an active SHM segment and replaces it with heap backing. When `preserve_pixels`
     /// is true, copies the active frame bytes into the heap buffer before detaching. Skips
-    /// `ShmDetach` when a prior `sync()` failed while a transfer was in flight so an unconfirmed
-    /// segment is never detached unsafely.
+    /// `ShmDetach` whenever any transfer in the batch is still pending or unconfirmed so an
+    /// active segment is never detached unsafely.
     fn demote_shm_to_heap(&mut self, preserve_pixels: bool) -> bool {
         let Backing::Shm { mut segment, len } =
             std::mem::replace(&mut self.backing, Backing::Heap(Vec::new()))
@@ -304,7 +304,7 @@ impl Frames {
         } else {
             Some(Vec::new())
         };
-        if !self.shm.has_unconfirmed_in_flight() {
+        if self.shm.can_detach() {
             segment.detach(&self.conn);
             self.conn.flush().ok();
         }
@@ -553,6 +553,7 @@ impl Frames {
 
         if matches!(self.backing, Backing::Shm { .. }) {
             if !self.shm.is_available() {
+                self.wait_shm_idle();
                 if !self.demote_shm_to_heap(true) {
                     return false;
                 }
@@ -603,7 +604,7 @@ impl Frames {
 impl Drop for Frames {
     fn drop(&mut self) {
         self.wait_shm_idle();
-        if !self.shm.has_unconfirmed_in_flight()
+        if self.shm.can_detach()
             && let Backing::Shm { segment, .. } = &mut self.backing
         {
             segment.detach(&self.conn);

@@ -147,9 +147,16 @@ impl ShmState {
         self.force_full_socket_repaint = false;
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(super) fn has_unconfirmed_in_flight(&self) -> bool {
         self.unconfirmed_in_flight
+    }
+
+    /// Whether no `ShmPutImage` request is still pending or unconfirmed, so sending `ShmDetach`
+    /// is safe.
+    #[inline]
+    pub(super) fn can_detach(&self) -> bool {
+        self.pending.is_none() && !self.unconfirmed_in_flight
     }
 
     /// Permanently disables MIT-SHM for this surface, preserving the first recorded root cause.
@@ -189,13 +196,19 @@ impl ShmState {
 
     /// Processes an incoming X11 error event; returns `true` if the error belonged to MIT-SHM and
     /// permanently disabled SHM for this surface, arming a full socket repaint.
+    ///
+    /// Only clears the pending batch when the error is for the batch's final request (`last_seq`):
+    /// an error on an earlier request leaves later requests in the same batch unconfirmed until
+    /// `last_seq` completes/errors or a synchronous round-trip succeeds.
     pub(super) fn on_error(&mut self, is_bad_seg: bool, sequence: u16) -> bool {
         let matches_pending = self
             .pending
             .is_some_and(|p| seq_in_range(sequence, p.first_seq, p.last_seq));
         if is_bad_seg || matches_pending {
-            self.pending = None;
-            self.unconfirmed_in_flight = false;
+            if self.pending.is_some_and(|p| p.last_seq == sequence) {
+                self.pending = None;
+                self.unconfirmed_in_flight = false;
+            }
             self.force_full_socket_repaint = true;
             self.disable(DisableReason::PutFailed);
             return true;
@@ -653,13 +666,20 @@ mod tests {
         assert!(state.is_available());
         assert!(!state.needs_full_socket_repaint());
 
-        // An X11 error matching a wrapped in-flight batch permanently disables SHM and arms a
-        // full socket repaint.
+        // An X11 error matching a non-final request in a wrapped in-flight batch permanently
+        // disables SHM and arms a full socket repaint, while keeping the batch in flight until
+        // the final request errors/completes or sync succeeds.
         state.on_submitted(0x100, 65_535, 1);
         assert!(state.on_error(false, 0));
-        assert!(!state.is_in_flight());
+        assert!(state.is_in_flight());
+        assert!(!state.can_detach());
         assert_eq!(state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
         assert!(state.needs_full_socket_repaint());
+
+        // Error on the final request (`last_seq = 1`) confirms the batch is complete.
+        assert!(state.on_error(false, 1));
+        assert!(!state.is_in_flight());
+        assert!(state.can_detach());
 
         // Subsequent disable calls preserve the original root-cause reason.
         state.disable(DisableReason::AttachFailed);
@@ -680,11 +700,14 @@ mod tests {
         // Poll queued X11 errors (e.g. BadMatch at seq 11) BEFORE finalizing sync so the error
         // still matches the in-flight range, disables SHM, and forces a full socket repaint.
         assert!(state.on_error(false, 11));
+        assert!(state.is_in_flight());
+        assert!(!state.can_detach());
         state.on_sync_result(true);
         assert!(!state.is_available());
         assert_eq!(state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
         assert!(!state.is_in_flight());
         assert!(!state.has_unconfirmed_in_flight());
+        assert!(state.can_detach());
         assert!(state.needs_full_socket_repaint());
 
         // Clearing after a full socket upload resets the repaint trigger but keeps SHM disabled.
@@ -726,7 +749,50 @@ mod tests {
         assert!(idle.is_available());
         assert!(!idle.is_in_flight());
         assert!(!idle.has_unconfirmed_in_flight());
+        assert!(idle.can_detach());
         assert!(!idle.needs_full_socket_repaint());
+    }
+
+    #[test]
+    fn non_final_batch_error_followed_by_failed_sync_keeps_pending_and_blocks_detach() {
+        let mut state = ShmState::new(ShmStatus::Available);
+        state.on_submitted(0x400, 30, 32);
+
+        // Non-final request (seq 31 of 30..=32) gets an async X11 error (e.g. BadMatch):
+        // disables SHM and arms a full socket repaint, but MUST NOT clear the pending batch
+        // while final request 32 is still unconfirmed.
+        assert!(state.on_error(false, 31));
+        assert!(state.is_in_flight());
+        assert!(!state.can_detach());
+        assert!(!state.is_available());
+        assert_eq!(state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
+        assert!(state.needs_full_socket_repaint());
+
+        // Subsequent `conn.sync()` fails while seq 32 is still pending: batch stays pending and
+        // unconfirmed so `demote_shm_to_heap` / `Drop` do NOT send `ShmDetach`, while preserving
+        // the original `PutFailed` root cause.
+        state.on_sync_result(false);
+        assert!(state.is_in_flight());
+        assert!(state.has_unconfirmed_in_flight());
+        assert!(!state.can_detach());
+        assert!(!state.is_available());
+        assert_eq!(state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
+        assert!(state.needs_full_socket_repaint());
+
+        // Only when the final request (seq 32) completes or errors does detach become safe.
+        let mut completed_late = state;
+        assert!(completed_late.on_completion(0x400, 32));
+        assert!(!completed_late.is_in_flight());
+        assert!(!completed_late.has_unconfirmed_in_flight());
+        assert!(completed_late.can_detach());
+        assert!(completed_late.needs_full_socket_repaint());
+
+        // Abandoning the segment without detaching clears in-flight tracking while preserving
+        // disabled status and the pending full socket repaint.
+        state.on_segment_abandoned();
+        assert!(!state.is_in_flight());
+        assert!(!state.has_unconfirmed_in_flight());
+        assert!(state.needs_full_socket_repaint());
     }
 
     #[test]
