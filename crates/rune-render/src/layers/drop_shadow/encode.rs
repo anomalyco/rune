@@ -1,93 +1,133 @@
 //! Alpha-blur pass encoding and drop-shadow layer compositing.
 
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::Ordering;
 
 use super::gpu::CompositeBindRef;
-use crate::layers::Target;
+use crate::layers::{Target, TargetEncodeSync};
 use crate::pass::ActivePass;
 use crate::{BlendMode, Renderer};
 
 impl Renderer {
-    /// Runs any cache-missed alpha-blur passes for drop-shadow layer `layer_index` right after its
-    /// sharp subtree rendered into `target.view`.
-    pub fn encode_drop_shadow_blurs(&self, encoder: &mut wgpu::CommandEncoder, layer_index: usize) {
+    /// Runs any cache-missed alpha-blur passes (registering each `R8Unorm` target in
+    /// `recorded_targets` so it only becomes cache-reusable once this command encoder passes
+    /// through `before_submit` and is not dropped) and any >4-sigma shadow accumulation batches
+    /// for drop-shadow layer `layer_index` right after its sharp subtree rendered into `target.view`.
+    pub(in crate::layers) fn encode_drop_shadow_blurs(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        layer_index: usize,
+        target: &Target,
+        recorded_targets: &mut Vec<(Arc<TargetEncodeSync>, u64)>,
+    ) {
         let Some(active) = self.layers.drop_shadow.get(layer_index) else {
             return;
         };
-        if active.blur_jobs.is_empty() {
+        if active.blur_jobs.is_empty() && active.accum.is_none() {
             return;
         }
         let Some(pipes) = self.layers.drop_shadow.pipelines.as_ref() else {
             return;
         };
-        let Some(blur_pipeline) = pipes.blur_pipeline.as_ref() else {
-            return;
-        };
-        let Some(work) = self.layers.drop_shadow.work_r8.as_ref() else {
-            return;
-        };
-        let Some((_, work_bind)) = work.bind.as_ref() else {
-            return;
-        };
-
-        for job in &active.blur_jobs {
-            let entry = &self.layers.drop_shadow.cache[job.cache_idx];
-            if job.direct {
-                // Pass 0: sharp RGBA.a -> work_r8 (horizontal)
-                Self::run_alpha_blur_pass(
-                    encoder,
-                    blur_pipeline,
-                    &work.view,
-                    &job.src_bind,
-                    pipes.blur_offset(job.pass_uniforms[0]),
-                    job.used,
-                );
-                // Pass 1: work_r8 -> entry.view (vertical)
-                Self::run_alpha_blur_pass(
-                    encoder,
-                    blur_pipeline,
-                    &entry.view,
-                    work_bind,
-                    pipes.blur_offset(job.pass_uniforms[1]),
-                    job.used,
-                );
-                #[cfg(any(test, feature = "test-hooks"))]
-                self.layers.drop_shadow.blur_passes_encoded.fetch_add(2, Ordering::Relaxed);
-            } else {
-                // Pass 0: sharp RGBA.a -> entry.view (exact area prefilter)
-                Self::run_alpha_blur_pass(
-                    encoder,
-                    blur_pipeline,
-                    &entry.view,
-                    &job.src_bind,
-                    pipes.blur_offset(job.pass_uniforms[0]),
-                    job.used,
-                );
-                // Pass 1: entry.view -> work_r8 (horizontal at reduced resolution)
-                let Some((_, out_bind)) = entry.out_bind.as_ref() else {
-                    continue;
-                };
-                Self::run_alpha_blur_pass(
-                    encoder,
-                    blur_pipeline,
-                    &work.view,
-                    out_bind,
-                    pipes.blur_offset(job.pass_uniforms[1]),
-                    job.used,
-                );
-                // Pass 2: work_r8 -> entry.view (vertical at reduced resolution)
-                Self::run_alpha_blur_pass(
-                    encoder,
-                    blur_pipeline,
-                    &entry.view,
-                    work_bind,
-                    pipes.blur_offset(job.pass_uniforms[2]),
-                    job.used,
-                );
-                #[cfg(any(test, feature = "test-hooks"))]
-                self.layers.drop_shadow.blur_passes_encoded.fetch_add(3, Ordering::Relaxed);
+        if !active.blur_jobs.is_empty()
+            && let (Some(blur_pipeline), Some(work)) = (
+                pipes.blur_pipeline.as_ref(),
+                self.layers.drop_shadow.work_r8.as_ref(),
+            )
+            && let Some((_, work_bind)) = work.bind.as_ref()
+        {
+            for job in &active.blur_jobs {
+                let entry = &self.layers.drop_shadow.cache[job.cache_idx];
+                if job.direct {
+                    // Pass 0: sharp RGBA.a -> work_r8 (horizontal)
+                    Self::run_alpha_blur_pass(
+                        encoder,
+                        blur_pipeline,
+                        &work.view,
+                        &job.src_bind,
+                        pipes.blur_offset(job.pass_uniforms[0]),
+                        job.used,
+                    );
+                    // Pass 1: work_r8 -> entry.view (vertical)
+                    Self::run_alpha_blur_pass(
+                        encoder,
+                        blur_pipeline,
+                        &entry.view,
+                        work_bind,
+                        pipes.blur_offset(job.pass_uniforms[1]),
+                        job.used,
+                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    self.layers.drop_shadow.blur_passes_encoded.fetch_add(2, Ordering::Relaxed);
+                } else {
+                    // Pass 0: sharp RGBA.a -> entry.view (exact area prefilter)
+                    Self::run_alpha_blur_pass(
+                        encoder,
+                        blur_pipeline,
+                        &entry.view,
+                        &job.src_bind,
+                        pipes.blur_offset(job.pass_uniforms[0]),
+                        job.used,
+                    );
+                    // Pass 1: entry.view -> work_r8 (horizontal at reduced resolution)
+                    let Some((_, out_bind)) = entry.out_bind.as_ref() else {
+                        continue;
+                    };
+                    Self::run_alpha_blur_pass(
+                        encoder,
+                        blur_pipeline,
+                        &work.view,
+                        out_bind,
+                        pipes.blur_offset(job.pass_uniforms[1]),
+                        job.used,
+                    );
+                    // Pass 2: work_r8 -> entry.view (vertical at reduced resolution)
+                    Self::run_alpha_blur_pass(
+                        encoder,
+                        blur_pipeline,
+                        &entry.view,
+                        work_bind,
+                        pipes.blur_offset(job.pass_uniforms[2]),
+                        job.used,
+                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    self.layers.drop_shadow.blur_passes_encoded.fetch_add(3, Ordering::Relaxed);
+                }
+                let seq = self.layers.encode_tracker.alloc_seq();
+                entry.encode_sync.on_record(seq);
+                recorded_targets.push((Arc::clone(&entry.encode_sync), seq));
             }
-            entry.encoded.store(true, Ordering::Release);
+        }
+        if let Some(accum) = &active.accum
+            && let (Some(comp_pipeline), Some(quad)) = (
+                pipes.get_composite(self.layer_format(), BlendMode::Normal),
+                self.layers.slabs.quad_slice(target.slab_slot.index()),
+            )
+        {
+            for (batch_idx, batch) in accum.batches.iter().enumerate() {
+                let load = if batch_idx == 0 {
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("drop shadow accum"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &accum.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_viewport(0.0, 0.0, accum.used[0], accum.used[1], 0.0, 1.0);
+                pass.set_pipeline(comp_pipeline);
+                pass.set_bind_group(0, &target.composite, &[]);
+                pass.set_bind_group(1, &batch.comp_bind, &[pipes.comp_offset(batch.comp_uniform_idx)]);
+                pass.set_vertex_buffer(0, quad);
+                pass.draw(0..4, 0..1);
+            }
         }
     }
 

@@ -8,12 +8,15 @@ use super::drop_shadow::{
     LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS, blur_dimensions,
     composite_source,
 };
+use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
     Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Live, Pixels, Runtime, Shadow, Tx, el};
+use rune_motion::Vec2;
+use rune_paint::Kind;
 use rune_render::damaged::{LayerHazards, hazards::check_patched_slots};
 
 fn pixel_at(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
@@ -108,6 +111,7 @@ fn cpu_gaussian_ref(
 
 #[test]
 fn size_invariants_and_uniform_abi_preserved() {
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
@@ -164,12 +168,65 @@ fn draw_record_reach_dedup_translate_and_visual_diff() {
     let drop_el = el().drop_shadow(0.0, 8.0, 16.0, Color::BLACK);
     assert!(!same_visual(&box_el.vis, &drop_el.vis));
 
+    // >4 distinct non-zero sigmas each receive their own exact slot without cap-aliasing.
+    let six: Vec<DropShadowEntry> = [1.0, 2.0, 3.0, 4.0, 5.0, 20.0]
+        .into_iter()
+        .map(|sigma_px| DropShadowEntry { offset_px: [0.0, 4.0], sigma_px, color: [0.0, 0.0, 0.0, 0.4] })
+        .collect();
+    let draw6 = LayerDropShadowDraw::new(1, [0.0, 0.0, 100.0, 100.0], &six).expect("6 sigmas");
+    let (sig6, distinct6, map6) = draw6.resolve_sigma_slots();
+    assert_eq!(distinct6, 6, "all 6 distinct non-zero sigmas must stay distinct");
+    for (i, want) in [1.0, 2.0, 3.0, 4.0, 5.0, 20.0].into_iter().enumerate() {
+        assert!(approx(sig6[i], want, 1e-6));
+        assert_eq!(map6[i], i as i8);
+    }
+
     // Blur dimensions match `layer_blur`'s reduced-resolution formula.
     let (pad, padded, reduced) = blur_dimensions([200, 200], 8.0);
     assert_eq!(pad, 24.0);
     assert_eq!(padded, [248.0, 248.0]);
     assert_eq!(reduced, [93.0, 93.0]);
     assert!(MAX_DROP_SHADOWS == 16);
+}
+
+#[test]
+fn retained_opacity_fallback_shifts_and_truncates_drop_shadow_indices() {
+    let mut rt = Runtime::new(
+        0.5f32,
+        |op: &f32, _: &mut Cx<f32>| {
+            let spec = RetainedLayerSpec::new(RetainedLayerId(77))
+                .with_opacity(*op)
+                .with_translation(Vec2::new(10.0, 6.0));
+            el().size(200.0, 200.0).child(
+                el().key("ret")
+                    .absolute(0.0, 0.0)
+                    .size(160.0, 160.0)
+                    .retained_layer(spec)
+                    .child(
+                        el().key("card")
+                            .absolute(20.0, 20.0)
+                            .size(80.0, 60.0)
+                            .fill(Color::BLACK)
+                            .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.5)),
+                    ),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().layer_drop_shadows().len(), 1, "drop shadow survives retained opacity fallback");
+    let ds = &rt.core().layer_drop_shadows()[0];
+    let marker = rt.instances[ds.layer_instance as usize];
+    assert_eq!(marker.kind(), Some(Kind::Layer), "shifted layer_instance points to opening Kind::Layer");
+    assert_eq!(marker.params[3], LAYER_DROP_SHADOW_PARAM);
+    assert_eq!(marker.uv, pack_u64_f32(ds.state_hash));
+    assert!(approx(ds.box_rect[0], 30.0, 1e-3) && approx(ds.box_rect[1], 26.0, 1e-3));
+
+    // Zero opacity truncates drop shadows inside the retained fallback subtree.
+    rt.update(|op, _| *op = 0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().layer_drop_shadows().is_empty(), "opacity=0 retained fallback truncates drop shadows");
 }
 
 #[test]
@@ -470,35 +527,79 @@ fn gpu_board_idle_zero_frames_and_pan_reuses_blur_cache() {
     }
     let (disc_px, _) = make_disc_pixels(64, 24.0);
     let pan = Live::new([0.0f32, 0.0]);
+    // 20 x 300x300 cards (with nested isolated Kind::Layer + Kind::LayerEnd children on half)
+    // kept unclipped inside a 960x720 board across integer and fractional live_offset pans.
     let mut rt = Runtime::new(
         BoardState { px: disc_px, pan: pan.clone() },
         |s, _: &mut Cx<BoardState>| {
-            let mut board = el().size(800.0, 600.0).live_offset(&s.pan);
+            let mut board = el().size(960.0, 720.0).live_offset(&s.pan);
             for i in 0..20usize {
                 let col = (i % 5) as f32;
                 let row = (i / 5) as f32;
-                board = board.child(
-                    el().absolute(20.0 + col * 140.0, 20.0 + row * 120.0)
-                        .size(80.0, 80.0)
-                        .pixels(&s.px)
-                        .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.45)),
-                );
+                let mut card = el()
+                    .absolute(20.0 + col * 120.0, 20.0 + row * 100.0)
+                    .size(300.0, 300.0)
+                    .pixels(&s.px)
+                    .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.45));
+                if i % 2 == 0 {
+                    // Two children inside opacity(0.6) guarantee a non-folded nested Layer + LayerEnd.
+                    card = card.child(
+                        el().absolute(40.0, 40.0)
+                            .size(120.0, 120.0)
+                            .opacity(0.6)
+                            .child(el().absolute(0.0, 0.0).size(60.0, 60.0).fill(Color::BLACK.alpha(0.5)))
+                            .child(el().absolute(40.0, 40.0).size(60.0, 60.0).fill(Color::BLACK.alpha(0.5))),
+                    );
+                }
+                board = board.child(card);
             }
-            el().size(800.0, 600.0).fill(Color::WHITE).child(board)
+            el().size(960.0, 720.0).fill(Color::WHITE).child(board)
         },
-        (800.0, 600.0),
+        (960.0, 720.0),
         Env::new(true, 1.0),
     );
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, 800, 600);
+    let target = Offscreen::new(&gpu.device, 960, 720);
 
     rt.frame(0.0);
     assert!(!rt.animating(), "still board with drop shadows must request 0 frames");
-    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    let passes_after_f1 = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
-    assert!(passes_after_f1 > 0, "initial frame encodes alpha blur passes");
+    assert!(
+        rt.instances.iter().filter(|i| i.kind() == Some(Kind::LayerEnd)).count() >= 30,
+        "expected nested LayerEnd markers inside drop-shadow cards",
+    );
 
-    // Pan via live_offset (both integer and fractional): must re-blur 0 times!
+    // 1. Encode without submitting (dropped encoder): blur cache entries MUST NOT become reusable!
+    {
+        let core = rt.core_mut();
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut core.images);
+        renderer.set_fade_stops(core.fade_stops());
+        renderer.set_layer_drop_shadows(core.layer_drop_shadows());
+        renderer.core.prepare_offscreen_instances(
+            &gpu.device,
+            &gpu.queue,
+            &mut core.text.atlas,
+            &core.instances,
+            (target.width, target.height),
+        );
+        let mut dropped_enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut dropped_enc, &target.view, core.clear_color());
+    }
+    let misses_after_drop = renderer.core.layers.drop_shadow.cache_misses;
+    let hits_after_drop = renderer.core.layers.drop_shadow.cache_hits;
+    assert_eq!(hits_after_drop, 0, "unsubmitted dropped encoder must not yield hits");
+
+    // 2. Real submitted frame: must re-blur (0 cache hits from the dropped encoder!).
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert_eq!(
+        renderer.core.layers.drop_shadow.cache_hits, hits_after_drop,
+        "submitted frame must NOT reuse blur textures from an unsubmitted dropped encoder",
+    );
+    assert!(
+        renderer.core.layers.drop_shadow.cache_misses > misses_after_drop,
+        "submitted frame must encode fresh blurs after dropped encoder",
+    );
+
+    // 3. Pan via live_offset (both integer and fractional) with nested layers: must re-blur 0 times!
     for &(dx, dy) in &[(12.0, 8.0), (19.5, 14.25), (31.0, 22.0)] {
         let misses_before = renderer.core.layers.drop_shadow.cache_misses;
         let hits_before = renderer.core.layers.drop_shadow.cache_hits;
@@ -511,6 +612,40 @@ fn gpu_board_idle_zero_frames_and_pan_reuses_blur_cache() {
         let passes_after = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
         assert_eq!(misses_after, misses_before, "pan ({dx}, {dy}) must have 0 blur cache misses");
         assert_eq!(passes_after, passes_before, "pan ({dx}, {dy}) must encode 0 blur passes");
-        assert_eq!(hits_after - hits_before, 20, "pan ({dx}, {dy}) must reuse all 20 cached blurs");
+        assert_eq!(hits_after - hits_before, 20, "pan ({dx}, {dy}) must reuse all 20 cached 300x300 blurs");
     }
+
+    // 4. >4 distinct non-zero sigmas on one element: 6th wide sigma blurs cleanly without aliasing.
+    let (big_disc, _) = make_disc_pixels(200, 80.0);
+    let mut rt6 = Runtime::new(
+        big_disc,
+        |px: &Pixels, _: &mut Cx<Pixels>| {
+            el().size(320.0, 320.0).fill(Color::WHITE).child(
+                el().absolute(60.0, 60.0)
+                    .size(200.0, 200.0)
+                    .pixels(px)
+                    .opacity(0.8)
+                    .drop_shadow(0.0, 0.0, 2.0, Color::BLACK.alpha(0.05))
+                    .drop_shadow(0.0, 0.0, 4.0, Color::BLACK.alpha(0.05))
+                    .drop_shadow(0.0, 0.0, 6.0, Color::BLACK.alpha(0.05))
+                    .drop_shadow(0.0, 0.0, 8.0, Color::BLACK.alpha(0.05))
+                    .drop_shadow(0.0, 0.0, 10.0, Color::BLACK.alpha(0.05))
+                    .drop_shadow(0.0, 10.0, 40.0, Color::BLACK.alpha(0.8)),
+            )
+        },
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt6.frame(0.0);
+    let mut r6 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let t6 = Offscreen::new(&gpu.device, 320, 320);
+    r6.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t6, &mut rt6);
+    assert_eq!(r6.core.layers.drop_shadow.cache_misses, 6, "all 6 distinct sigmas blurred separately");
+    let rgba6 = t6.read(&gpu.device);
+    let far = pixel_at(&rgba6, 320, 160, 275);
+    assert!(far[0] < 245, "6th shadow (sigma=20) must visibly extend past 5th shadow reach, got {far:?}");
+    // Second frame reuses all 6 cached blurs with 0 extra misses.
+    r6.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t6, &mut rt6);
+    assert_eq!(r6.core.layers.drop_shadow.cache_misses, 6);
+    assert_eq!(r6.core.layers.drop_shadow.cache_hits, 6);
 }

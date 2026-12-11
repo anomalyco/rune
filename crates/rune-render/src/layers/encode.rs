@@ -245,7 +245,7 @@ impl Renderer {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }
             if l.drop_shadow.is_some() {
-                self.encode_drop_shadow_blurs(encoder, index);
+                self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
             }
             let seq = self.layers.encode_tracker.alloc_seq();
             target.encode_sync.on_record(seq);

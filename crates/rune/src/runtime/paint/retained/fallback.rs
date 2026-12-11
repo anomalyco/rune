@@ -301,6 +301,9 @@ impl RuntimeCore {
             self.paint
                 .layer_masks
                 .truncate(cap.mask_start.min(self.paint.layer_masks.len()));
+            self.paint
+                .layer_drop_shadows
+                .retain(|ds| (ds.layer_instance as usize) < inst_start);
             self.paint.backdrop_filters.retain(|bf| (bf.instance as usize) < inst_start);
             self.paint
                 .materials
@@ -356,6 +359,16 @@ impl RuntimeCore {
                 mask.box_rect[0] += dx_px;
                 mask.box_rect[1] += dy_px;
             }
+            if dx_px != 0.0 || dy_px != 0.0 {
+                for ds in &mut self.paint.layer_drop_shadows {
+                    if ds.layer_instance as usize >= inst_start {
+                        ds.translate(dx_px, dy_px);
+                        if let Some(m) = self.instances.get_mut(ds.layer_instance as usize) {
+                            m.uv = crate::render::pack_u64_f32(ds.state_hash);
+                        }
+                    }
+                }
+            }
             let isolate_opacity = (pose.opacity < 1.0 - 1e-4 || pose.force_isolated)
                 && (self.instances.len() > inst_start || self.surfaces.len() > cap.surface_start);
             if isolate_opacity {
@@ -392,6 +405,9 @@ impl RuntimeCore {
                 }
                 for mask in &mut self.paint.layer_masks[mask_start..] {
                     mask.layer_instance = mask.layer_instance.saturating_add(1);
+                }
+                for ds in &mut self.paint.layer_drop_shadows {
+                    ds.shift_instances_from(inst_start as u32, 1);
                 }
                 for bf in &mut self.paint.backdrop_filters {
                     if bf.instance as usize >= inst_start { bf.instance = bf.instance.saturating_add(1); }

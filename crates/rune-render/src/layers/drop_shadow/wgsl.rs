@@ -175,13 +175,17 @@ struct Out {
 @vertex
 fn vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
-    let lo = i.rect.xy - ds.reach.xy - vec2<f32>(1.0);
-    let hi = i.rect.xy + i.rect.zw + ds.reach.zw + vec2<f32>(1.0);
-    let screen = select(lo, hi, corner > vec2<f32>(0.5));
-    let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
-    let local = screen - projection.xy;
     var o: Out;
-    o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
+    if (ds.origin_meta.w > 0.5 && ds.origin_meta.w < 1.5) {
+        o.pos = vec4<f32>(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+    } else {
+        let lo = i.rect.xy - ds.reach.xy - vec2<f32>(1.0);
+        let hi = i.rect.xy + i.rect.zw + ds.reach.zw + vec2<f32>(1.0);
+        let screen = select(lo, hi, corner > vec2<f32>(0.5));
+        let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
+        let local = screen - projection.xy;
+        o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
+    }
     o.rect = i.rect;
     o.radii = i.radii;
     o.fill = i.fill;
@@ -250,17 +254,19 @@ fn ds_sample_blur(slot: u32, p: vec2<f32>, used: vec2<f32>) -> f32 {
     }
 }
 
-@fragment
-fn fs(i: Out) -> @location(0) vec4<f32> {
-    let screen = i.pos.xy + projection.xy;
-    let mask_a = i.fill.a
-        * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw)
-        * ds_hole_alpha(screen, i.radii);
-    if (mask_a <= 0.0) {
-        discard;
+fn ds_sample_accum(p: vec2<f32>, used: vec2<f32>) -> vec4<f32> {
+    let edge = clamp(p + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0))
+        * clamp(used + vec2<f32>(0.5) - p, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (edge.x <= 0.0 || edge.y <= 0.0) {
+        return vec4<f32>(0.0);
     }
-    let span = i.rect.zw;
-    let additive = i.params.x == 1.0;
+    let hi = max(used - vec2<f32>(0.5), vec2<f32>(0.5));
+    let clamped = clamp(p, vec2<f32>(0.5), hi);
+    let uv = clamped / vec2<f32>(textureDimensions(blur0));
+    return textureSampleLevel(blur0, blur_sampler, uv, 0.0) * (edge.x * edge.y);
+}
+
+fn ds_eval_shadows(screen: vec2<f32>, rect_xy: vec2<f32>, span: vec2<f32>, additive: bool) -> vec4<f32> {
     let count = min(u32(ds.origin_meta.z + 0.5), 16u);
     var acc = vec4<f32>(0.0);
     for (var k = 0u; k < 16u; k = k + 1u) {
@@ -271,7 +277,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         let col = ds.shadow_color[k];
         var sa = 0.0;
         if (geo.z < -0.5) {
-            sa = ds_sample_sharp_alpha_bilinear(screen - geo.xy - i.rect.xy, span, additive);
+            sa = ds_sample_sharp_alpha_bilinear(screen - geo.xy - rect_xy, span, additive);
         } else {
             let slot = min(u32(geo.z + 0.5), 3u);
             let bm = ds.blur_map[slot];
@@ -281,6 +287,33 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         }
         let sh = col * sa;
         acc = sh + acc * (1.0 - sh.a);
+    }
+    return acc;
+}
+
+@fragment
+fn fs(i: Out) -> @location(0) vec4<f32> {
+    let mode = u32(ds.origin_meta.w + 0.5);
+    let span = i.rect.zw;
+    let additive = i.params.x == 1.0;
+    if (mode == 1u) {
+        let screen = ds.blur_size[0].zw + i.pos.xy * ds.blur_size[1].zw;
+        return ds_eval_shadows(screen, i.rect.xy, span, additive);
+    }
+    let screen = i.pos.xy + projection.xy;
+    let mask_a = i.fill.a
+        * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw)
+        * ds_hole_alpha(screen, i.radii);
+    if (mask_a <= 0.0) {
+        discard;
+    }
+    var acc = vec4<f32>(0.0);
+    if (mode == 2u) {
+        let bm = ds.blur_map[0];
+        let bs = ds.blur_size[0].xy;
+        acc = ds_sample_accum((screen - bm.xy) * bm.zw, bs);
+    } else {
+        acc = ds_eval_shadows(screen, i.rect.xy, span, additive);
     }
     let sharp = ds_sample_sharp(screen - i.rect.xy, span, additive);
     let out_c = sharp + acc * (1.0 - sharp.a);

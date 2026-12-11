@@ -192,10 +192,11 @@ impl LayerDropShadowDraw {
         }
     }
 
-    /// Deduplicates distinct non-zero blur sigmas (up to [`MAX_DROP_SHADOW_BLUR_SLOTS`]) and maps
-    /// each shadow entry to either `-1` (sharp / `sigma == 0`) or `0..distinct_len`.
-    pub fn resolve_sigma_slots(&self) -> ([f32; MAX_DROP_SHADOW_BLUR_SLOTS], usize, [i8; MAX_DROP_SHADOWS]) {
-        let mut sigmas = [0.0f32; MAX_DROP_SHADOW_BLUR_SLOTS];
+    /// Deduplicates every distinct non-zero blur sigma (up to [`MAX_DROP_SHADOWS`]) without
+    /// cap-aliasing and maps each shadow entry to either `-1` (sharp / `sigma == 0`) or
+    /// `0..distinct_len`.
+    pub fn resolve_sigma_slots(&self) -> ([f32; MAX_DROP_SHADOWS], usize, [i8; MAX_DROP_SHADOWS]) {
+        let mut sigmas = [0.0f32; MAX_DROP_SHADOWS];
         let mut distinct = 0usize;
         let mut map = [-1i8; MAX_DROP_SHADOWS];
         for (i, sh) in self.entries().iter().enumerate() {
@@ -206,20 +207,10 @@ impl LayerDropShadowDraw {
             let bits = canon_bits(sh.sigma_px);
             if let Some(slot) = (0..distinct).find(|&k| canon_bits(sigmas[k]) == bits) {
                 map[i] = slot as i8;
-            } else if distinct < MAX_DROP_SHADOW_BLUR_SLOTS {
+            } else {
                 sigmas[distinct] = sh.sigma_px;
                 map[i] = distinct as i8;
                 distinct += 1;
-            } else {
-                // More than 4 distinct non-zero sigmas: share the closest prepared blur slot.
-                let nearest = (0..distinct)
-                    .min_by(|&a, &b| {
-                        (sigmas[a] - sh.sigma_px)
-                            .abs()
-                            .total_cmp(&(sigmas[b] - sh.sigma_px).abs())
-                    })
-                    .unwrap_or(0);
-                map[i] = nearest as i8;
             }
         }
         (sigmas, distinct, map)
@@ -298,7 +289,7 @@ const _: () = {
 pub struct DropShadowCompositeUniforms {
     /// `[reach_l, reach_t, reach_r, reach_b]` in device pixels.
     pub reach: [f32; 4],
-    /// `[content_origin_x, content_origin_y, shadow_count, 0.0]`.
+    /// `[content_origin_x, content_origin_y, shadow_count, mode (0=single, 1=accum, 2=final)]`.
     pub origin_meta: [f32; 4],
     /// Per blur slot: `[pad_px, inv_scale_x, inv_scale_y, 0.0]`.
     pub blur_map: [[f32; 4]; MAX_DROP_SHADOW_BLUR_SLOTS],
@@ -319,3 +310,174 @@ const _: () = {
     assert!(offset_of!(DropShadowCompositeUniforms, shadow_geo) == 160);
     assert!(offset_of!(DropShadowCompositeUniforms, shadow_color) == 416);
 };
+
+pub(super) struct StagedAccumBatch {
+    pub(super) comp_uniform_idx: usize,
+    pub(super) cache_indices: [Option<usize>; MAX_DROP_SHADOW_BLUR_SLOTS],
+}
+
+pub(super) struct StagedAccum {
+    pub(super) used: [f32; 2],
+    pub(super) batches: Vec<StagedAccumBatch>,
+}
+
+/// Pushes 2 (direct) or 3 (prefilter + separable) blur uniform blocks for one cache miss.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_blur_pass_uniforms(
+    blur_uniforms: &mut Vec<DropShadowBlurUniforms>,
+    sigma: f32,
+    pad: f32,
+    padded: [f32; 2],
+    reduced: [f32; 2],
+    scale: [f32; 2],
+    src_info: [f32; 4],
+    additive: bool,
+) -> (bool, [usize; 3]) {
+    let direct = reduced == padded;
+    let add_f = if additive { 1.0 } else { 0.0 };
+    if direct {
+        let mut uh = build_gaussian_uniforms(sigma);
+        uh.config = [padded[0], padded[1], 3.0, uh.config[3]];
+        uh.mapping = [1.0, 1.0, pad, add_f];
+        uh.src_info = src_info;
+        let idx0 = blur_uniforms.len();
+        blur_uniforms.push(uh);
+
+        let mut uv = build_gaussian_uniforms(sigma);
+        uv.config = [padded[0], padded[1], 1.0, uv.config[3]];
+        uv.mapping = [1.0, 1.0, pad, add_f];
+        uv.src_info = src_info;
+        let idx1 = blur_uniforms.len();
+        blur_uniforms.push(uv);
+        (true, [idx0, idx1, 0])
+    } else {
+        let u0 = DropShadowBlurUniforms {
+            config: [reduced[0], reduced[1], 2.0, 0.0],
+            mapping: [scale[0], scale[1], pad, add_f],
+            src_info,
+            taps: [[0.0; 4]; BLUR_TAPS],
+        };
+        let idx0 = blur_uniforms.len();
+        blur_uniforms.push(u0);
+
+        let var_x = (scale[0] * scale[0] - 1.0) * 0.25;
+        let sig_x = (sigma * sigma - var_x).max(1e-6).sqrt() / scale[0];
+        let mut u1 = build_gaussian_uniforms(sig_x);
+        u1.config = [reduced[0], reduced[1], 0.0, u1.config[3]];
+        u1.mapping = [1.0, 1.0, pad, add_f];
+        u1.src_info = src_info;
+        let idx1 = blur_uniforms.len();
+        blur_uniforms.push(u1);
+
+        let var_y = (scale[1] * scale[1] - 1.0) * 0.25;
+        let sig_y = (sigma * sigma - var_y).max(1e-6).sqrt() / scale[1];
+        let mut u2 = build_gaussian_uniforms(sig_y);
+        u2.config = [reduced[0], reduced[1], 1.0, u2.config[3]];
+        u2.mapping = [1.0, 1.0, pad, add_f];
+        u2.src_info = src_info;
+        let idx2 = blur_uniforms.len();
+        blur_uniforms.push(u2);
+        (false, [idx0, idx1, idx2])
+    }
+}
+
+/// Builds the final composite uniform block (and painter-order accumulation batches when
+/// `distinct_count > MAX_DROP_SHADOW_BLUR_SLOTS`) so every distinct sigma blurs at its exact radius.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_composite_plan(
+    draw: &LayerDropShadowDraw,
+    rect: [f32; 4],
+    content_origin: [f32; 2],
+    max_dim: u32,
+    distinct_count: usize,
+    shadow_map: &[i8; MAX_DROP_SHADOWS],
+    all_blur_map: &[[f32; 4]; MAX_DROP_SHADOWS],
+    all_blur_size: &[[f32; 4]; MAX_DROP_SHADOWS],
+    all_cache_indices: &[Option<usize>; MAX_DROP_SHADOWS],
+    comp_uniforms: &mut Vec<DropShadowCompositeUniforms>,
+) -> (DropShadowCompositeUniforms, [Option<usize>; MAX_DROP_SHADOW_BLUR_SLOTS], Option<StagedAccum>) {
+    if distinct_count <= MAX_DROP_SHADOW_BLUR_SLOTS {
+        let mut u_comp = DropShadowCompositeUniforms {
+            reach: draw.reach_px,
+            origin_meta: [content_origin[0], content_origin[1], draw.count as f32, 0.0],
+            blur_map: std::array::from_fn(|s| all_blur_map[s]),
+            blur_size: std::array::from_fn(|s| all_blur_size[s]),
+            shadow_geo: [[0.0; 4]; MAX_DROP_SHADOWS],
+            shadow_color: [[0.0; 4]; MAX_DROP_SHADOWS],
+        };
+        for (k, sh) in draw.entries().iter().enumerate() {
+            u_comp.shadow_geo[k] = [sh.offset_px[0], sh.offset_px[1], shadow_map[k] as f32, 0.0];
+            u_comp.shadow_color[k] = sh.color;
+        }
+        return (u_comp, std::array::from_fn(|s| all_cache_indices[s]), None);
+    }
+
+    let acc_lo = [(rect[0] - draw.reach_px[0] - 1.0).floor(), (rect[1] - draw.reach_px[1] - 1.0).floor()];
+    let acc_hi = [(rect[0] + rect[2] + draw.reach_px[2] + 1.0).ceil(), (rect[1] + rect[3] + draw.reach_px[3] + 1.0).ceil()];
+    let acc_span = [(acc_hi[0] - acc_lo[0]).max(1.0), (acc_hi[1] - acc_lo[1]).max(1.0)];
+    let acc_used = [acc_span[0].min(max_dim as f32), acc_span[1].min(max_dim as f32)];
+    let acc_scale = [acc_span[0] / acc_used[0], acc_span[1] / acc_used[1]];
+    let mut batches = Vec::new();
+    let entries = draw.entries();
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        let mut batch_slots = [None::<usize>; MAX_DROP_SHADOW_BLUR_SLOTS];
+        let mut batch_cache = [None::<usize>; MAX_DROP_SHADOW_BLUR_SLOTS];
+        let mut batch_distinct = 0usize;
+        let mut u_batch = DropShadowCompositeUniforms {
+            reach: draw.reach_px,
+            origin_meta: [content_origin[0], content_origin[1], 0.0, 1.0],
+            blur_map: [[0.0; 4]; MAX_DROP_SHADOW_BLUR_SLOTS],
+            blur_size: [[0.0; 4]; MAX_DROP_SHADOW_BLUR_SLOTS],
+            shadow_geo: [[0.0; 4]; MAX_DROP_SHADOWS],
+            shadow_color: [[0.0; 4]; MAX_DROP_SHADOWS],
+        };
+        u_batch.blur_size[0][2] = acc_lo[0];
+        u_batch.blur_size[0][3] = acc_lo[1];
+        u_batch.blur_size[1][2] = acc_scale[0];
+        u_batch.blur_size[1][3] = acc_scale[1];
+        let mut batch_count = 0usize;
+        while idx < entries.len() {
+            let sh = entries[idx];
+            let gs = shadow_map[idx];
+            let local_slot = if gs < 0 {
+                -1i8
+            } else {
+                let gs_u = gs as usize;
+                if let Some(pos) = (0..batch_distinct).find(|&s| batch_slots[s] == Some(gs_u)) {
+                    pos as i8
+                } else if batch_distinct < MAX_DROP_SHADOW_BLUR_SLOTS {
+                    let pos = batch_distinct;
+                    batch_slots[pos] = Some(gs_u);
+                    batch_cache[pos] = all_cache_indices[gs_u];
+                    u_batch.blur_map[pos] = all_blur_map[gs_u];
+                    u_batch.blur_size[pos][0] = all_blur_size[gs_u][0];
+                    u_batch.blur_size[pos][1] = all_blur_size[gs_u][1];
+                    batch_distinct += 1;
+                    pos as i8
+                } else {
+                    break;
+                }
+            };
+            u_batch.shadow_geo[batch_count] = [sh.offset_px[0], sh.offset_px[1], local_slot as f32, 0.0];
+            u_batch.shadow_color[batch_count] = sh.color;
+            batch_count += 1;
+            idx += 1;
+        }
+        u_batch.origin_meta[2] = batch_count as f32;
+        let batch_u_idx = comp_uniforms.len();
+        comp_uniforms.push(u_batch);
+        batches.push(StagedAccumBatch { comp_uniform_idx: batch_u_idx, cache_indices: batch_cache });
+    }
+    let mut u_final = DropShadowCompositeUniforms {
+        reach: draw.reach_px,
+        origin_meta: [content_origin[0], content_origin[1], 0.0, 2.0],
+        blur_map: [[0.0; 4]; MAX_DROP_SHADOW_BLUR_SLOTS],
+        blur_size: [[0.0; 4]; MAX_DROP_SHADOW_BLUR_SLOTS],
+        shadow_geo: [[0.0; 4]; MAX_DROP_SHADOWS],
+        shadow_color: [[0.0; 4]; MAX_DROP_SHADOWS],
+    };
+    u_final.blur_map[0] = [acc_lo[0], acc_lo[1], 1.0 / acc_scale[0], 1.0 / acc_scale[1]];
+    u_final.blur_size[0] = [acc_used[0], acc_used[1], 0.0, 0.0];
+    (u_final, [None; MAX_DROP_SHADOW_BLUR_SLOTS], Some(StagedAccum { used: acc_used, batches }))
+}
