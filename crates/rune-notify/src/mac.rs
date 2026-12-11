@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
+use super::dispatch::PendingGenerations;
 use super::{Action, Click, Notification, Permission};
 use block2::{Block, RcBlock};
 use objc2::rc::Retained;
@@ -168,6 +169,21 @@ pub(super) unsafe fn request_permission_on(
     }
 }
 
+/// Tracks the latest in-flight post generation per notification identifier so a `remove(id)` or a
+/// newer `post(id)` that runs before `requestAuthorizationWithOptions:completionHandler:` finishes
+/// cancels the stale submission.
+fn pending_posts() -> &'static Mutex<PendingGenerations> {
+    static PENDING: OnceLock<Mutex<PendingGenerations>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(PendingGenerations::default()))
+}
+
+fn cancel_pending(ids: &[&str]) {
+    let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
+    for id in ids {
+        pending.remove(id);
+    }
+}
+
 pub(super) fn post(n: Notification) {
     // SAFETY: `post` is gated on `bundled()`, and `add` runs inside its own autorelease pool.
     unsafe { post_on(center(), n, add) };
@@ -175,9 +191,14 @@ pub(super) fn post(n: Notification) {
 
 unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&Notification)) {
     let options = auth_options(n.sound);
+    let seq = pending_posts().lock().unwrap_or_else(|e| e.into_inner()).post(&n.id);
     let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
         super::caught("a notification post callback", (), || {
-            if granted.as_bool() {
+            let current = pending_posts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .complete(&n.id, seq);
+            if granted.as_bool() && current {
                 // SAFETY: caller guarantees `add_fn` is valid when authorization is granted.
                 unsafe { add_fn(&n) };
             }
@@ -286,14 +307,18 @@ pub(super) unsafe fn dictionary(info: &[(String, String)]) -> *mut AnyObject {
 }
 
 pub(super) fn remove(ids: &[&str]) {
+    if ids.is_empty() {
+        return;
+    }
+    cancel_pending(ids);
     // SAFETY: gated on `bundled()` and wrapped in an autorelease pool; `items` holds `ids.len()`
     // live `NSString` pointers for `arrayWithObjects:count:`.
     objc2::rc::autoreleasepool(|_| unsafe {
         let items: Vec<*mut AnyObject> = ids.iter().map(|id| ns(id)).collect();
         let array: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: items.as_ptr(), count: items.len()];
         let center = center();
-        let _: () = msg_send![center, removeDeliveredNotificationsWithIdentifiers: array];
         let _: () = msg_send![center, removePendingNotificationRequestsWithIdentifiers: array];
+        let _: () = msg_send![center, removeDeliveredNotificationsWithIdentifiers: array];
     });
 }
 
@@ -534,5 +559,94 @@ mod tests {
             !UNWOUND.load(Ordering::SeqCst),
             "post completion block unwound across ObjC FFI boundary"
         );
+    }
+
+    #[test]
+    fn post_on_skips_add_when_cancelled_or_superseded_before_auth_completes() {
+        use std::sync::atomic::AtomicU8;
+
+        const MODE_DELIVER: u8 = 0;
+        const MODE_CANCEL: u8 = 1;
+        const MODE_SUPERSEDE: u8 = 2;
+
+        static MODE: AtomicU8 = AtomicU8::new(MODE_DELIVER);
+        static ADD_CALLED: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn request_auth_race(
+            _this: *mut AnyObject,
+            _cmd: Sel,
+            _options: usize,
+            done: &Block<dyn Fn(Bool, *mut AnyObject)>,
+        ) {
+            match MODE.load(Ordering::SeqCst) {
+                MODE_CANCEL => cancel_pending(&["n-race"]),
+                MODE_SUPERSEDE => {
+                    let seq = pending_posts()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .post("n-race");
+                    assert_ne!(seq, 0);
+                }
+                _ => {}
+            }
+            done.call((Bool::YES, std::ptr::null_mut()));
+        }
+
+        unsafe fn record_add(_: &Notification) {
+            ADD_CALLED.store(true, Ordering::SeqCst);
+        }
+
+        const NAME: &std::ffi::CStr = c"RuneMacRaceCompletionCenter";
+        let cls = AnyClass::get(NAME).unwrap_or_else(|| {
+            let mut b = ClassBuilder::new(NAME, class!(NSObject)).expect("race test center class");
+            // SAFETY: `request_auth_race` matches `requestAuthorizationWithOptions:completionHandler:`.
+            unsafe {
+                b.add_method(
+                    sel!(requestAuthorizationWithOptions:completionHandler:),
+                    request_auth_race as extern "C" fn(_, _, _, _),
+                );
+            }
+            b.register()
+        });
+
+        MODE.store(MODE_DELIVER, Ordering::SeqCst);
+        ADD_CALLED.store(false, Ordering::SeqCst);
+        // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let center: Retained<AnyObject> = msg_send![cls, new];
+            post_on(
+                Retained::as_ptr(&center).cast_mut(),
+                Notification::new("n-race", "Deliver"),
+                record_add,
+            );
+        });
+        assert!(ADD_CALLED.load(Ordering::SeqCst), "uncancelled post must invoke add");
+
+        MODE.store(MODE_CANCEL, Ordering::SeqCst);
+        ADD_CALLED.store(false, Ordering::SeqCst);
+        // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let center: Retained<AnyObject> = msg_send![cls, new];
+            post_on(
+                Retained::as_ptr(&center).cast_mut(),
+                Notification::new("n-race", "Cancelled"),
+                record_add,
+            );
+        });
+        assert!(!ADD_CALLED.load(Ordering::SeqCst), "cancelled post must not invoke add");
+
+        MODE.store(MODE_SUPERSEDE, Ordering::SeqCst);
+        ADD_CALLED.store(false, Ordering::SeqCst);
+        // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let center: Retained<AnyObject> = msg_send![cls, new];
+            post_on(
+                Retained::as_ptr(&center).cast_mut(),
+                Notification::new("n-race", "Superseded"),
+                record_add,
+            );
+        });
+        assert!(!ADD_CALLED.load(Ordering::SeqCst), "superseded post must not invoke add");
+        cancel_pending(&["n-race"]);
     }
 }
