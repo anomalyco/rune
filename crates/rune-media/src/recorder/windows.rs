@@ -427,9 +427,9 @@ fn win_opus_fns() -> Result<OpusFns, String> {
             for dll in ["opus.dll", "libopus-0.dll"] {
                 // SAFETY: Loads an optional runtime Opus DLL using safe default search directories
                 // (never the current working directory). Kept loaded for process lifetime.
-                let Ok(module) =
-                    unsafe { LoadLibraryExW(&HSTRING::from(dll), None, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }
-                else {
+                let Ok(module) = (unsafe {
+                    LoadLibraryExW(&HSTRING::from(dll), None, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+                }) else {
                     continue;
                 };
                 // SAFETY: Symbol signatures match `<opus/opus.h>` C ABI.

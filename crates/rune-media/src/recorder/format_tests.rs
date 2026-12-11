@@ -404,7 +404,7 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
     }
     feeder4.push_samples(&[0.5f32; 1_600]);
     wait_drained(&stream4_obs);
-    feeder4.simulate_device_lost("USB mic unplugged");
+    feeder4.disconnect("USB mic unplugged");
     for _ in 0..100 {
         if matches!(rec4.state(), RecorderState::Interrupted(_)) {
             break;

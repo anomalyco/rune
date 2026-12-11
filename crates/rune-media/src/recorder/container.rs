@@ -390,7 +390,7 @@ impl WebmFileWriter {
 }
 
 /// Linearly resamples interleaved `f32` PCM from `src_rate` to `dst_rate`.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn resample_interleaved(
     input: &[f32],
     channels: usize,
