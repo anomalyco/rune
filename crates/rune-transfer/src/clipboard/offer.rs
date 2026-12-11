@@ -129,6 +129,7 @@ struct OfferEntry {
 #[derive(Clone, Default)]
 pub struct ClipboardOffer {
     entries: Vec<OfferEntry>,
+    url_title: Option<String>,
     on_lost: Option<LostNotice>,
 }
 
@@ -210,8 +211,47 @@ impl ClipboardOffer {
         if bytes.is_empty() { self } else { self.mime(MIME_URI_LIST, bytes) }
     }
 
-    /// Packs every form in `content` (custom MIME types, files, image, HTML, RTF, and plain text)
-    /// into one multi-format offer. Explicit custom MIME types keep precedence over derived forms.
+    /// Adds a non-file URL (`https://...`, `mailto:...`, etc.) as `text/uri-list`, mapped to
+    /// native URL formats on macOS (`public.url`), Windows (`UniformResourceLocatorW` and
+    /// `UniformResourceLocator`), and Linux (`text/uri-list`).
+    ///
+    /// Adds the sanitized URL as plain UTF-8 text when no plain-text format is already in the
+    /// offer. Invalid, local `file://`, or script URLs are ignored.
+    pub fn url(self, url: impl AsRef<str>) -> Self {
+        self.put_url(url.as_ref(), None)
+    }
+
+    /// Like [`Self::url`], attaching an optional display title (`public.url-name` on macOS).
+    pub fn url_with_title(self, url: impl AsRef<str>, title: impl AsRef<str>) -> Self {
+        self.put_url(url.as_ref(), uri_list::sanitize_url_title(title.as_ref()))
+    }
+
+    fn put_url(mut self, url: &str, title: Option<String>) -> Self {
+        let Some(clean) = uri_list::sanitize_url(url) else {
+            return self;
+        };
+        let Some(uri_bytes) = uri_list::encode_url(clean) else {
+            return self;
+        };
+        self.insert(MIME_URI_LIST.to_owned(), OfferData::Eager(Arc::from(uri_bytes)));
+        self.url_title = title;
+        if !self.entries.iter().any(|e| is_plain_text_mime(&e.mime)) {
+            let shared: Arc<[u8]> = Arc::from(clean.as_bytes());
+            self.insert(MIME_TEXT_UTF8.to_owned(), OfferData::Eager(shared.clone()));
+            self.insert(MIME_TEXT_PLAIN.to_owned(), OfferData::Eager(shared));
+        }
+        self
+    }
+
+    /// Optional URL display title attached via [`Self::url_with_title`] or
+    /// [`ClipboardContent::with_url_and_title`].
+    pub fn url_title(&self) -> Option<&str> {
+        self.url_title.as_deref()
+    }
+
+    /// Packs every form in `content` (custom MIME types, files, URL, image, HTML, RTF, and plain
+    /// text) into one multi-format offer. Explicit custom MIME types keep precedence over derived
+    /// forms.
     pub fn from_content(content: &ClipboardContent) -> Self {
         let mut offer = Self::new();
         for (mime, bytes) in content.custom_types() {
@@ -223,6 +263,16 @@ impl ClipboardOffer {
                 offer.insert(MIME_URI_LIST.to_owned(), OfferData::Eager(Arc::from(bytes)));
             }
         }
+        if content.files().is_empty()
+            && let Some(url) = content.url()
+        {
+            if !offer.has_mime(MIME_URI_LIST)
+                && let Some(bytes) = uri_list::encode_url(url)
+            {
+                offer.insert(MIME_URI_LIST.to_owned(), OfferData::Eager(Arc::from(bytes)));
+            }
+            offer.url_title = content.url_title().map(str::to_owned);
+        }
         if let Some(image) = content.image() && !offer.has_mime(MIME_PNG) {
             offer.insert(MIME_PNG.to_owned(), OfferData::Eager(Arc::from(image.png())));
         }
@@ -232,8 +282,12 @@ impl ClipboardOffer {
         if let Some(rtf) = content.rtf() && !offer.has_mime(MIME_RTF) {
             offer.insert(MIME_RTF.to_owned(), OfferData::Eager(Arc::from(rtf.as_bytes())));
         }
-        let text = content.text();
-        if !text.is_empty() || offer.is_empty() {
+        let text = if !content.text().is_empty() {
+            Some(content.text())
+        } else {
+            content.url()
+        };
+        if let Some(text) = text {
             let shared: Arc<[u8]> = Arc::from(text.as_bytes());
             if !offer.has_mime(MIME_TEXT_UTF8) {
                 offer.insert(MIME_TEXT_UTF8.to_owned(), OfferData::Eager(shared.clone()));
@@ -241,6 +295,10 @@ impl ClipboardOffer {
             if !offer.has_mime(MIME_TEXT_PLAIN) {
                 offer.insert(MIME_TEXT_PLAIN.to_owned(), OfferData::Eager(shared));
             }
+        } else if offer.is_empty() {
+            let shared: Arc<[u8]> = Arc::from(&[][..]);
+            offer.insert(MIME_TEXT_UTF8.to_owned(), OfferData::Eager(shared.clone()));
+            offer.insert(MIME_TEXT_PLAIN.to_owned(), OfferData::Eager(shared));
         }
         offer
     }
@@ -320,6 +378,8 @@ impl ClipboardOffer {
             let paths = parse_uri_list_paths(&uris);
             if !paths.is_empty() {
                 content = content.with_files(paths);
+            } else if let Some(url) = uri_list::parse_first_url(&uris) {
+                content = content.with_url_only(url, self.url_title.clone());
             }
         }
         for entry in &self.entries {
@@ -405,14 +465,26 @@ pub(super) fn assemble_offered_content(
         .then(|| match_mime(&offered, MIME_PNG))
         .flatten()
         .and_then(|matched| read_matched(MIME_PNG, matched));
-    let files = (all && !offered.is_empty())
+    let (files, url) = (all && !offered.is_empty())
         .then(|| match_mime(&offered, MIME_URI_LIST))
         .flatten()
         .and_then(|matched| read_matched(MIME_URI_LIST, matched))
-        .map(|b| uri_list::parse(&b))
+        .map(|b| {
+            let paths = uri_list::parse(&b);
+            let url = paths.is_empty().then(|| uri_list::parse_first_url(&b)).flatten();
+            (paths, url)
+        })
         .unwrap_or_default();
     let offered_types = if all { offered } else { Vec::new() };
-    ClipboardContent::from_read_forms(ReadForms { text, html, png, files, offered_types, ..ReadForms::default() })
+    ClipboardContent::from_read_forms(ReadForms {
+        text,
+        html,
+        png,
+        files,
+        url,
+        offered_types,
+        ..ReadForms::default()
+    })
 }
 
 /// Deduplicates and filters a list of advertised MIME type names while preserving first-seen order.

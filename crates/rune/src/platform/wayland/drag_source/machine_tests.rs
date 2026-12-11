@@ -460,3 +460,35 @@ fn v3_abort_after_drop_performed_still_reports_cancelled() {
         assert_eq!(state, State::Idle);
     }
 }
+
+#[test]
+fn offers_from_item_formats_url_as_crlf_uri_list_with_plain_text_fallback() {
+    let item = DragItem::new().url_with_title("https://example.com/docs?q=1", "Example Docs");
+    let offers = offers_from_item(&item);
+    let mimes: Vec<&str> = offers.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(mimes, vec![MIME_URI_LIST, MIME_TEXT_UTF8, MIME_TEXT_PLAIN]);
+    assert_eq!(offers[0].bytes.as_ref(), b"https://example.com/docs?q=1\r\n");
+    assert_eq!(offers[1].bytes.as_ref(), b"https://example.com/docs?q=1");
+    assert_eq!(offers[2].bytes.as_ref(), b"https://example.com/docs?q=1");
+
+    // Explicit plain text wins over the URL fallback while keeping text/uri-list intact.
+    let custom_text = DragItem::new()
+        .url("https://example.com/guide")
+        .text("Guide");
+    let custom_offers = offers_from_item(&custom_text);
+    assert_eq!(custom_offers[0].mime, MIME_URI_LIST);
+    assert_eq!(custom_offers[0].bytes.as_ref(), b"https://example.com/guide\r\n");
+    assert_eq!(custom_offers[1].bytes.as_ref(), b"Guide");
+    assert_eq!(custom_offers[2].bytes.as_ref(), b"Guide");
+
+    // Explicit custom text/uri-list takes precedence without emitting duplicates.
+    let overridden = DragItem::new()
+        .url("https://example.com/default")
+        .data(MIME_URI_LIST, "https://example.com/override\r\n");
+    let overridden_offers = offers_from_item(&overridden);
+    assert_eq!(
+        overridden_offers.iter().filter(|o| o.mime == MIME_URI_LIST).count(),
+        1,
+    );
+    assert_eq!(overridden_offers[0].bytes.as_ref(), b"https://example.com/override\r\n");
+}

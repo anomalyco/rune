@@ -1,0 +1,365 @@
+use super::*;
+use windows::Win32::System::Com::DATADIR_GET;
+use windows::Win32::System::Ole::ReleaseStgMedium;
+
+#[test]
+fn format_cache_reuses_entries_and_caps_at_256() {
+    let mut cache = FormatCache::new();
+    let calls = Cell::new(0u16);
+    let reg = |_: &str| {
+        let n = calls.get() + 1;
+        calls.set(n);
+        0xC000 + n
+    };
+    let first = cache.get_or_register("text/uri-list", reg);
+    assert_eq!(first, Some(0xC001));
+    assert_eq!(cache.get_or_register("text/uri-list", reg), Some(0xC001));
+    assert_eq!(cache.get_or_register("TEXT/URI-LIST", reg), Some(0xC001));
+    assert_eq!(calls.get(), 1, "exact and case-variant lookups must reuse the cached format");
+
+    // A failed registration (0) is not cached and does not consume a slot.
+    assert_eq!(cache.get_or_register("application/x-fail", |_| 0), None);
+    assert_eq!(cache.by_name.len(), 1);
+
+    for i in 1..MAX_CUSTOM_FORMATS {
+        let name = format!("application/x-rune-cap-{i}");
+        assert!(cache.get_or_register(&name, reg).is_some());
+    }
+    assert_eq!(cache.by_name.len(), MAX_CUSTOM_FORMATS);
+    let before = calls.get();
+    assert_eq!(cache.get_or_register("application/x-rune-overflow", reg), None);
+    assert_eq!(calls.get(), before, "overflow must not call RegisterClipboardFormatW");
+    assert_eq!(cache.get_or_register("text/uri-list", reg), Some(0xC001), "existing entries stay reachable at the cap");
+}
+
+#[test]
+fn populate_data_object_enumerates_and_reads_custom_formats_in_process() {
+    let item = DragItem::new()
+        .data("text/uri-list", "sftp://host/file.txt\r\n")
+        .data("x-special/gnome-copied-files", "copy\nsftp://host/file.txt")
+        .data("application/x-kde-cutselection", b"0".as_slice())
+        .data("application/x-rune-test-id", b"drag-42".as_slice());
+
+    // SAFETY: in-process COM/OLE data object test (no window, no DoDragDrop, no clipboard).
+    unsafe {
+        OleInitialize(None).ok();
+        let data = populate_data_object(&item).expect("IDataObject");
+
+        let enumerator = data.EnumFormatEtc(DATADIR_GET.0 as u32).expect("EnumFormatEtc");
+        let mut enumerated = Vec::new();
+        let mut slot = [FORMATETC::default(); 1];
+        let mut fetched = 0u32;
+        while enumerator.Next(&mut slot, Some(&mut fetched)) == S_OK && fetched == 1 {
+            enumerated.push(slot[0].cfFormat);
+        }
+
+        for (mime, expected) in [
+            ("text/uri-list", b"sftp://host/file.txt\r\n".as_slice()),
+            ("x-special/gnome-copied-files", b"copy\nsftp://host/file.txt".as_slice()),
+            ("application/x-kde-cutselection", b"0".as_slice()),
+            ("application/x-rune-test-id", b"drag-42".as_slice()),
+        ] {
+            let fmt = custom_format(mime).expect("registered clipboard format");
+            assert!(enumerated.contains(&fmt), "EnumFormatEtc missing format {fmt} for {mime}; got {enumerated:?}");
+            let query = FORMATETC {
+                cfFormat: fmt,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let mut stg = data.GetData(&query).expect("GetData");
+            assert_eq!(stg.tymed, TYMED_HGLOBAL.0 as u32);
+            let h = stg.u.hGlobal.0;
+            let size = windows_sys::Win32::System::Memory::GlobalSize(h);
+            let ptr = windows_sys::Win32::System::Memory::GlobalLock(h);
+            assert!(!ptr.is_null());
+            let got = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+            windows_sys::Win32::System::Memory::GlobalUnlock(h);
+            ReleaseStgMedium(&mut stg);
+            assert_eq!(got, expected, "payload mismatch for {mime}");
+        }
+    }
+}
+
+#[test]
+fn drag_image_hotspot_sets_shdragimage_offset() {
+    let img = DragImage::rgba(48, 48, &[255; 48 * 48 * 4]).unwrap().size(48.0, 48.0).hotspot(12.0, 18.0);
+    let start = DragOutStart {
+        path: "row".into(),
+        item: DragItem::new().image(img.clone()),
+        rect: [0.0, 0.0, 100.0, 30.0],
+        bounds: [0.0, 0.0, 100.0, 30.0],
+        press: (50.0, 60.0),
+    };
+    let shdi = drag_image(&img, &start, 1.0).expect("SHDRAGIMAGE");
+    assert_eq!((shdi.ptOffset.x, shdi.ptOffset.y), (12, 18));
+    // SAFETY: `shdi.hbmpDragImage` was created by `CreateDIBSection` above and is not handed to the shell.
+    unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage.0); }
+}
+
+#[test]
+fn effects_map_operations_and_ignore_ask() {
+    assert_eq!(effects(&DragItem::new()), DROPEFFECT_COPY);
+    assert_eq!(effects(&DragItem::new().allow_move()), DROPEFFECT_COPY | DROPEFFECT_MOVE);
+    assert_eq!(effects(&DragItem::new().allow(DragOperation::Ask)), DROPEFFECT_COPY);
+    assert_eq!(
+        effects(&DragItem::new().allow_move().allow(DragOperation::Ask)),
+        DROPEFFECT_COPY | DROPEFFECT_MOVE,
+    );
+    assert_eq!(effects(&DragItem::new().operation(DragOperation::Ask)), DROPEFFECT_NONE);
+}
+
+#[test]
+fn query_continue_drag_records_escape_and_release_separately() {
+    let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
+    let source: IDropSource = Source { end: Arc::clone(&end) }.into();
+    // SAFETY: calling our own in-process `IDropSource` implementation.
+    unsafe {
+        assert_eq!(source.QueryContinueDrag(false, MK_LBUTTON), S_OK);
+        assert_eq!(SourceEnd::from_raw(end.load(Ordering::Acquire)), SourceEnd::None);
+
+        assert_eq!(source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_DROP);
+        assert_eq!(SourceEnd::from_raw(end.load(Ordering::Acquire)), SourceEnd::Released);
+
+        assert_eq!(source.QueryContinueDrag(true, MK_LBUTTON), DRAGDROP_S_CANCEL);
+        assert_eq!(SourceEnd::from_raw(end.load(Ordering::Acquire)), SourceEnd::Escaped);
+
+        // Escape takes precedence even if the left button was also up in the same call.
+        end.store(SourceEnd::None as u8, Ordering::Release);
+        assert_eq!(source.QueryContinueDrag(true, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_CANCEL);
+        assert_eq!(SourceEnd::from_raw(end.load(Ordering::Acquire)), SourceEnd::Escaped);
+    }
+}
+
+#[test]
+fn outcome_distinguishes_escape_unaccepted_drop_and_ole_cancel() {
+    assert_eq!(outcome(DRAGDROP_S_DROP, DROPEFFECT_COPY, SourceEnd::Released), DragOutcome::Copied);
+    assert_eq!(outcome(DRAGDROP_S_DROP, DROPEFFECT_MOVE, SourceEnd::Released), DragOutcome::Moved);
+    assert_eq!(outcome(DRAGDROP_S_DROP, DROPEFFECT_LINK, SourceEnd::Released), DragOutcome::Linked);
+    // Target accepted in DragOver, then declined in Drop (DROPEFFECT_NONE).
+    assert_eq!(outcome(DRAGDROP_S_DROP, DROPEFFECT_NONE, SourceEnd::Released), DragOutcome::NotAccepted);
+    // Released where no target accepted: OLE returns DRAGDROP_S_CANCEL after QueryContinueDrag returned DRAGDROP_S_DROP.
+    assert_eq!(outcome(DRAGDROP_S_CANCEL, DROPEFFECT_NONE, SourceEnd::Released), DragOutcome::NotAccepted);
+    // User pressed Escape: QueryContinueDrag saw escape and returned DRAGDROP_S_CANCEL.
+    assert_eq!(outcome(DRAGDROP_S_CANCEL, DROPEFFECT_NONE, SourceEnd::Escaped), DragOutcome::Escaped);
+    // OLE aborted without Escape or button release (e.g. capture loss / WM_CANCELMODE).
+    assert_eq!(outcome(DRAGDROP_S_CANCEL, DROPEFFECT_NONE, SourceEnd::None), DragOutcome::Cancelled);
+    // Unexpected OLE error HRESULT always maps to Cancelled.
+    let err = windows::Win32::Foundation::E_UNEXPECTED;
+    assert_eq!(outcome(err, DROPEFFECT_NONE, SourceEnd::Released), DragOutcome::Cancelled);
+    assert_eq!(outcome(err, DROPEFFECT_NONE, SourceEnd::Escaped), DragOutcome::Cancelled);
+}
+
+unsafe fn read_data_object_format(data: &IDataObject, fmt: u16) -> Vec<u8> {
+    let query = FORMATETC {
+        cfFormat: fmt,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    // SAFETY: caller ensures COM/OLE is initialized and `data` is a live `IDataObject`.
+    unsafe {
+        let mut stg = data.GetData(&query).expect("GetData");
+        assert_eq!(stg.tymed, TYMED_HGLOBAL.0 as u32);
+        let h = stg.u.hGlobal.0;
+        let size = windows_sys::Win32::System::Memory::GlobalSize(h);
+        let ptr = windows_sys::Win32::System::Memory::GlobalLock(h);
+        assert!(!ptr.is_null());
+        let got = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+        windows_sys::Win32::System::Memory::GlobalUnlock(h);
+        ReleaseStgMedium(&mut stg);
+        got
+    }
+}
+
+unsafe fn enumerated_formats(data: &IDataObject) -> Vec<u16> {
+    // SAFETY: caller ensures COM/OLE is initialized and `data` is a live `IDataObject`.
+    unsafe {
+        let enumerator = data.EnumFormatEtc(DATADIR_GET.0 as u32).expect("EnumFormatEtc");
+        let mut enumerated = Vec::new();
+        let mut slot = [FORMATETC::default(); 1];
+        let mut fetched = 0u32;
+        while enumerator.Next(&mut slot, Some(&mut fetched)) == S_OK && fetched == 1 {
+            enumerated.push(slot[0].cfFormat);
+        }
+        enumerated
+    }
+}
+
+#[test]
+fn populate_data_object_maps_html_rtf_and_plain_to_native_formats() {
+    let html_fragment = "<b>Héllo 🦀</b>";
+    let rtf_payload = br"{\rtf1\ansi\b Hello\b0}";
+    let item = DragItem::new()
+        .data("text/html; charset=utf-8", html_fragment)
+        .data("text/rtf", rtf_payload.as_slice())
+        .data("text/plain", "Héllo 🦀")
+        .data("application/x-rune-custom-drag", b"custom-1".as_slice());
+
+    // SAFETY: in-process COM/OLE data object test (no window, no DoDragDrop, no clipboard).
+    unsafe {
+        OleInitialize(None).ok();
+        let data = populate_data_object(&item).expect("IDataObject");
+        let formats = enumerated_formats(&data);
+
+        assert!(formats.contains(&html_format()), "missing HTML Format in {formats:?}");
+        assert!(formats.contains(&rtf_format()), "missing Rich Text Format in {formats:?}");
+        assert!(formats.contains(&CF_UNICODETEXT.0), "missing CF_UNICODETEXT in {formats:?}");
+        let custom_fmt = custom_format("application/x-rune-custom-drag").expect("custom format");
+        assert!(formats.contains(&custom_fmt), "missing custom format in {formats:?}");
+
+        let raw_html_mime = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+            wide("text/html; charset=utf-8").as_ptr(),
+        ) as u16;
+        let raw_rtf_mime = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+            wide("text/rtf").as_ptr(),
+        ) as u16;
+        assert!(!formats.contains(&raw_html_mime), "must not expose raw text/html MIME format");
+        assert!(!formats.contains(&raw_rtf_mime), "must not expose raw text/rtf MIME format");
+
+        let raw_html = read_data_object_format(&data, html_format());
+        let nul_pos = raw_html.iter().position(|&b| b == 0).unwrap_or(raw_html.len());
+        let cf_str = std::str::from_utf8(&raw_html[..nul_pos]).expect("UTF-8 CF_HTML");
+        assert!(cf_str.starts_with("Version:0.9\r\nStartHTML:"), "{cf_str}");
+        let start_frag: usize = cf_str
+            .lines()
+            .find_map(|l| l.strip_prefix("StartFragment:"))
+            .expect("StartFragment")
+            .parse()
+            .expect("numeric StartFragment");
+        let end_frag: usize = cf_str
+            .lines()
+            .find_map(|l| l.strip_prefix("EndFragment:"))
+            .expect("EndFragment")
+            .parse()
+            .expect("numeric EndFragment");
+        assert_eq!(&cf_str[start_frag..end_frag], html_fragment);
+        assert_eq!(
+            crate::clipboard::html::unpack_cf_html(&raw_html).as_deref(),
+            Some(html_fragment),
+        );
+
+        let raw_rtf = read_data_object_format(&data, rtf_format());
+        assert_eq!(raw_rtf.as_slice(), rtf_payload.as_slice());
+
+        let raw_text = read_data_object_format(&data, CF_UNICODETEXT.0);
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&raw_text).as_deref(),
+            Some("Héllo 🦀"),
+        );
+
+        let raw_custom = read_data_object_format(&data, custom_fmt);
+        assert_eq!(raw_custom.as_slice(), b"custom-1".as_slice());
+
+        // DragItem::text takes precedence over data("text/plain", ...), already-wrapped CF_HTML
+        // is not double-wrapped, and application/rtf maps to "Rich Text Format".
+        let pre_wrapped = crate::clipboard::html::pack_cf_html("<i>pre</i>");
+        let second = DragItem::new()
+            .text("from-setter")
+            .data("text/plain", "from-data")
+            .data("TEXT/HTML", pre_wrapped.as_bytes())
+            .data("application/rtf", rtf_payload.as_slice());
+        let data2 = populate_data_object(&second).expect("IDataObject 2");
+
+        let raw_text2 = read_data_object_format(&data2, CF_UNICODETEXT.0);
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&raw_text2).as_deref(),
+            Some("from-setter"),
+        );
+        let raw_html2 = read_data_object_format(&data2, html_format());
+        let nul_pos2 = raw_html2.iter().position(|&b| b == 0).unwrap_or(raw_html2.len());
+        let cf_str2 = std::str::from_utf8(&raw_html2[..nul_pos2]).expect("UTF-8 CF_HTML");
+        assert_eq!(cf_str2.matches("Version:0.9\r\nStartHTML:").count(), 1);
+        assert_eq!(
+            crate::clipboard::html::unpack_cf_html(&raw_html2).as_deref(),
+            Some("<i>pre</i>"),
+        );
+        let raw_rtf2 = read_data_object_format(&data2, rtf_format());
+        assert_eq!(raw_rtf2.as_slice(), rtf_payload.as_slice());
+    }
+}
+
+#[test]
+fn populate_data_object_writes_native_url_formats_and_text_fallback() {
+    // 1. ASCII URL with title -> UniformResourceLocatorW + UniformResourceLocator + CF_UNICODETEXT.
+    let item = DragItem::new().url_with_title("https://example.com/docs?q=1#top", "Example Docs");
+    // SAFETY: in-process COM/OLE data object test (no window, no DoDragDrop, no clipboard).
+    unsafe {
+        OleInitialize(None).ok();
+        let data = populate_data_object(&item).expect("IDataObject");
+        let formats = enumerated_formats(&data);
+
+        assert!(formats.contains(&url_w_format()), "missing UniformResourceLocatorW in {formats:?}");
+        assert!(formats.contains(&url_a_format()), "missing UniformResourceLocator in {formats:?}");
+        assert!(formats.contains(&CF_UNICODETEXT.0), "missing CF_UNICODETEXT in {formats:?}");
+
+        let raw_w = read_data_object_format(&data, url_w_format());
+        let expected_w = crate::clipboard::windows::encode_utf16_nul("https://example.com/docs?q=1#top");
+        assert!(raw_w.starts_with(&expected_w), "UTF-16LE NUL payload mismatch");
+        assert_eq!(
+            crate::clipboard::windows::decode_url_w(&raw_w).as_deref(),
+            Some("https://example.com/docs?q=1#top"),
+        );
+
+        let raw_a = read_data_object_format(&data, url_a_format());
+        assert!(raw_a.starts_with(b"https://example.com/docs?q=1#top\0"));
+        assert_eq!(
+            crate::clipboard::windows::decode_url_a(&raw_a).as_deref(),
+            Some("https://example.com/docs?q=1#top"),
+        );
+
+        let raw_text = read_data_object_format(&data, CF_UNICODETEXT.0);
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&raw_text).as_deref(),
+            Some("https://example.com/docs?q=1#top"),
+        );
+
+        // 2. Non-ASCII URL writes UniformResourceLocatorW + CF_UNICODETEXT, omitting ANSI format.
+        let unicode_item = DragItem::new().url("https://example.com/café");
+        let data_u = populate_data_object(&unicode_item).expect("unicode URL IDataObject");
+        let formats_u = enumerated_formats(&data_u);
+        assert!(formats_u.contains(&url_w_format()));
+        assert!(!formats_u.contains(&url_a_format()), "non-ASCII URL must omit ANSI UniformResourceLocator");
+        assert!(formats_u.contains(&CF_UNICODETEXT.0));
+        let raw_u = read_data_object_format(&data_u, url_w_format());
+        assert_eq!(
+            crate::clipboard::windows::decode_url_w(&raw_u).as_deref(),
+            Some("https://example.com/café"),
+        );
+
+        // 3. Explicit DragItem::text overrides CF_UNICODETEXT fallback while keeping native URL formats.
+        let titled = DragItem::new()
+            .url("https://example.com/guide")
+            .text("Custom Link Text");
+        let data_t = populate_data_object(&titled).expect("titled URL IDataObject");
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&read_data_object_format(&data_t, CF_UNICODETEXT.0)).as_deref(),
+            Some("Custom Link Text"),
+        );
+        assert_eq!(
+            crate::clipboard::windows::decode_url_w(&read_data_object_format(&data_t, url_w_format())).as_deref(),
+            Some("https://example.com/guide"),
+        );
+
+        // 4. Non-file text/uri-list custom data also emits native URL formats + CF_UNICODETEXT fallback.
+        let from_uri = DragItem::new().data("text/uri-list", "https://example.com/from-uri\r\n");
+        let data_uri = populate_data_object(&from_uri).expect("uri-list IDataObject");
+        let formats_uri = enumerated_formats(&data_uri);
+        assert!(formats_uri.contains(&url_w_format()));
+        assert!(formats_uri.contains(&url_a_format()));
+        assert!(formats_uri.contains(&CF_UNICODETEXT.0));
+        assert_eq!(
+            crate::clipboard::windows::decode_url_w(&read_data_object_format(&data_uri, url_w_format())).as_deref(),
+            Some("https://example.com/from-uri"),
+        );
+
+        // 5. Local file drags keep CF_HDROP and do not emit UniformResourceLocatorW.
+        let file_item = DragItem::new().file(r"C:\tmp\example.txt");
+        let data_file = populate_data_object(&file_item).expect("file IDataObject");
+        let formats_file = enumerated_formats(&data_file);
+        assert!(!formats_file.contains(&url_w_format()));
+        assert!(!formats_file.contains(&url_a_format()));
+    }
+}

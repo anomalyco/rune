@@ -12,6 +12,8 @@ mod uti;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod url_tests;
 
 pub use escape::consume_escape;
 

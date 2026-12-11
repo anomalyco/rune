@@ -482,3 +482,84 @@ fn assemble_offered_content_preserves_offered_types_for_custom_and_undecoded_for
         None
     );
 }
+
+#[test]
+fn clipboard_content_and_offer_url_round_trip_and_linux_uri_list() {
+    let content = ClipboardContent::default()
+        .with_url_and_title("  https://example.com/docs  ", "  Example\nDocs  ");
+    assert_eq!(content.text(), "https://example.com/docs");
+    assert_eq!(content.url(), Some("https://example.com/docs"));
+    assert_eq!(content.url_title(), Some("Example Docs"));
+    assert!(content.is_rich());
+    assert!(content.has_plain());
+
+    // Explicit plain text is preserved when adding a URL.
+    let custom_text = ClipboardContent::new("Docs").with_url("https://example.com/docs");
+    assert_eq!(custom_text.text(), "Docs");
+    assert_eq!(custom_text.url(), Some("https://example.com/docs"));
+    assert_eq!(custom_text.url_title(), None);
+
+    // ClipboardOffer::from_content emits RFC 2483 text/uri-list + UTF-8 plain text fallback.
+    let from_content = ClipboardOffer::from_content(&content);
+    assert_eq!(from_content.url_title(), Some("Example Docs"));
+    assert_eq!(
+        from_content.resolve(MIME_URI_LIST).as_deref(),
+        Some(b"https://example.com/docs\r\n".as_slice()),
+    );
+    assert_eq!(from_content.resolve_text().as_deref(), Some("https://example.com/docs"));
+
+    // ClipboardOffer::url_with_title and ::url populate text/uri-list + plain fallback without
+    // overriding an explicit .text() set before or after.
+    let offer = ClipboardOffer::new().url_with_title("https://example.com/a", "Page A");
+    assert_eq!(offer.resolve(MIME_URI_LIST).as_deref(), Some(b"https://example.com/a\r\n".as_slice()));
+    assert_eq!(offer.resolve_text().as_deref(), Some("https://example.com/a"));
+    assert_eq!(offer.url_title(), Some("Page A"));
+    let back = offer.to_content();
+    assert_eq!(back.text(), "https://example.com/a");
+    assert_eq!(back.url(), Some("https://example.com/a"));
+    assert_eq!(back.url_title(), Some("Page A"));
+
+    let with_before = ClipboardOffer::new().text("Label").url("https://example.com/b");
+    assert_eq!(with_before.resolve_text().as_deref(), Some("Label"));
+    assert_eq!(with_before.resolve(MIME_URI_LIST).as_deref(), Some(b"https://example.com/b\r\n".as_slice()));
+
+    let with_after = ClipboardOffer::new().url("https://example.com/c").text("After");
+    assert_eq!(with_after.resolve_text().as_deref(), Some("After"));
+
+    // Invalid / file / script URLs are ignored by both ClipboardContent and ClipboardOffer.
+    assert!(ClipboardOffer::new().url("file:///tmp/a.txt").is_empty());
+    assert!(ClipboardOffer::new().url("javascript:alert(1)").is_empty());
+    assert_eq!(ClipboardContent::default().with_url("file:///tmp/a.txt").url(), None);
+
+    // Linux Wayland/X11 assemble_offered_content reads non-file text/uri-list into content.url()
+    // while keeping local file:// text/uri-list in content.files().
+    let web_read = assemble_offered_content(
+        vec![MIME_URI_LIST.into(), MIME_TEXT_UTF8.into()],
+        true,
+        |req, _| match req {
+            MIME_URI_LIST => Some(b"# Title\r\nhttps://example.com/linux\r\n".to_vec()),
+            MIME_TEXT_UTF8 => Some(b"https://example.com/linux".to_vec()),
+            _ => None,
+        },
+    )
+    .expect("assembled web URL content");
+    assert_eq!(web_read.url(), Some("https://example.com/linux"));
+    assert!(web_read.files().is_empty());
+    assert_eq!(web_read.text(), "https://example.com/linux");
+
+    let url_only = assemble_offered_content(vec![MIME_URI_LIST.into()], true, |req, _| {
+        (req == MIME_URI_LIST).then(|| b"https://example.com/only\r\n".to_vec())
+    })
+    .expect("assembled URL-only content");
+    assert_eq!(url_only.url(), Some("https://example.com/only"));
+    assert_eq!(url_only.text(), "");
+    assert!(!url_only.has_plain());
+    assert!(url_only.clone().text_forms().is_none());
+
+    let file_read = assemble_offered_content(vec![MIME_URI_LIST.into()], true, |req, _| {
+        (req == MIME_URI_LIST).then(|| b"file:///tmp/doc.pdf\r\n".to_vec())
+    })
+    .expect("assembled file content");
+    assert_eq!(file_read.files(), &[std::path::PathBuf::from("/tmp/doc.pdf")]);
+    assert_eq!(file_read.url(), None);
+}

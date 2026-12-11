@@ -208,8 +208,21 @@ fn join_paths_newline(paths: &[PathBuf]) -> String {
 /// matching macOS and Windows with zero duplicate offers. When promised files are attached,
 /// `text/uri-list` is offered lazily so promise writers run only when a receiver reads the drop.
 pub(crate) fn offers_from_item(item: &crate::drag_out::DragItem) -> Vec<OfferedMime> {
+    let url = item.paths().is_empty().then(|| item.url_str()).flatten();
+    let effective_text = item.plain_text().or(url);
     if item.promises().is_empty() {
-        return assemble_offers(item.custom_data(), item.paths(), item.png_data(), item.plain_text());
+        let mut offers = assemble_offers(item.custom_data(), item.paths(), item.png_data(), effective_text);
+        if let Some(url) = url
+            && !offers.iter().any(|o| o.mime == MIME_URI_LIST)
+            && let Some(uri_list) = crate::clipboard::uri_list::encode_url(url)
+        {
+            let insert_at = item.custom_data().len().min(offers.len());
+            offers.insert(
+                insert_at,
+                OfferedMime::eager(MIME_URI_LIST.to_owned(), Arc::from(uri_list)),
+            );
+        }
+        return offers;
     }
     let has_custom_uri_list = item.custom_data().any(|(m, _)| m == MIME_URI_LIST);
     let mut offers = assemble_offers(

@@ -216,7 +216,12 @@ impl Client {
                     });
                     let content = copy.content();
                     let png = content.image().map_or(&[][..], ClipboardImage::png);
-                    let promise = crate::platform::web::platform::write_clipboard(content.text(), content.html().unwrap_or(""), png);
+                    let text = if !content.text().is_empty() {
+                        content.text()
+                    } else {
+                        content.url().unwrap_or("")
+                    };
+                    let promise = crate::platform::web::platform::write_clipboard(text, content.html().unwrap_or(""), png);
                     wasm_bindgen_futures::spawn_local(async move {
                         match wasm_bindgen_futures::JsFuture::from(promise).await {
                             Ok(_) => if let Some(r) = copy_reply { r.send(Ok(())); },

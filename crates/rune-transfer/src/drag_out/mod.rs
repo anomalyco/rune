@@ -125,6 +125,8 @@ pub struct DragItem {
     promises: Vec<PromisedFile>,
     png: Option<Vec<u8>>,
     text: Option<String>,
+    url: Option<String>,
+    url_title: Option<String>,
     custom: Vec<(String, Arc<[u8]>)>,
     image: Option<DragImage>,
     operations: u8,
@@ -135,7 +137,20 @@ pub struct DragItem {
 
 impl Default for DragItem {
     fn default() -> Self {
-        Self { files: Vec::new(), promises: Vec::new(), png: None, text: None, custom: Vec::new(), image: None, operations: DragOperation::Copy.bit(), backing: None, within_app: false, on_image: ImageSink::default() }
+        Self {
+            files: Vec::new(),
+            promises: Vec::new(),
+            png: None,
+            text: None,
+            url: None,
+            url_title: None,
+            custom: Vec::new(),
+            image: None,
+            operations: DragOperation::Copy.bit(),
+            backing: None,
+            within_app: false,
+            on_image: ImageSink::default(),
+        }
     }
 }
 
@@ -218,9 +233,47 @@ impl DragItem {
         }
     }
 
-    /// Plain text. Without it, a file's path is offered as text.
+    /// Plain text. Without it, a file's path or [`Self::url`] is offered as text.
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
+        self
+    }
+
+    /// Attach a non-file URL (`https://...`, `mailto:...`, etc.) in the platform's native link
+    /// format: `public.url` on macOS, `UniformResourceLocatorW` (and ASCII
+    /// `UniformResourceLocator`) on Windows, and `text/uri-list` on Linux, with the URL string as
+    /// plain-text fallback unless [`Self::text`] is also set.
+    ///
+    /// Invalid, local `file://`, or script URLs are ignored.
+    ///
+    /// ```
+    /// # use rune_transfer::DragItem;
+    /// let item = DragItem::new().url("https://example.com/docs");
+    /// assert_eq!(item.url_str(), Some("https://example.com/docs"));
+    /// assert!(!item.is_empty());
+    /// ```
+    pub fn url(mut self, url: impl AsRef<str>) -> Self {
+        if let Some(clean) = crate::clipboard::uri_list::sanitize_url(url.as_ref()) {
+            self.url = Some(clean.to_owned());
+            self.url_title = None;
+        }
+        self
+    }
+
+    /// Like [`Self::url`], attaching an optional display title (`public.url-name` on macOS) used
+    /// by browsers, mail/notes apps, and desktop link files.
+    ///
+    /// ```
+    /// # use rune_transfer::DragItem;
+    /// let item = DragItem::new().url_with_title("https://example.com", "Example");
+    /// assert_eq!(item.url_str(), Some("https://example.com"));
+    /// assert_eq!(item.url_title(), Some("Example"));
+    /// ```
+    pub fn url_with_title(mut self, url: impl AsRef<str>, title: impl AsRef<str>) -> Self {
+        if let Some(clean) = crate::clipboard::uri_list::sanitize_url(url.as_ref()) {
+            self.url = Some(clean.to_owned());
+            self.url_title = crate::clipboard::uri_list::sanitize_url_title(title.as_ref());
+        }
         self
     }
 
@@ -364,6 +417,10 @@ impl DragItem {
     pub fn promises(&self) -> &[PromisedFile] { &self.promises }
     pub fn png_data(&self) -> Option<&[u8]> { self.png.as_deref() }
     pub fn plain_text(&self) -> Option<&str> { self.text.as_deref() }
+    /// The non-file URL attached via [`DragItem::url`] or [`DragItem::url_with_title`], if any.
+    pub fn url_str(&self) -> Option<&str> { self.url.as_deref() }
+    /// The optional display title attached via [`DragItem::url_with_title`], if any.
+    pub fn url_title(&self) -> Option<&str> { self.url_title.as_deref() }
 
     /// The custom bytes attached for `mime` via [`DragItem::data`], if any.
     ///
@@ -402,7 +459,7 @@ impl DragItem {
     /// The colour the drag image is shown over, from [`DragItem::opaque`].
     pub fn backing(&self) -> Option<Color> { self.backing }
     /// Carries nothing a target could receive.
-    pub fn is_empty(&self) -> bool { self.files.is_empty() && self.promises.is_empty() && self.png.is_none() && self.text.is_none() && self.custom.is_empty() }
+    pub fn is_empty(&self) -> bool { self.files.is_empty() && self.promises.is_empty() && self.png.is_none() && self.text.is_none() && self.url.is_none() && self.custom.is_empty() }
 }
 
 /// Whether `mime` is non-empty, <= 255 bytes, printable ASCII without leading/trailing

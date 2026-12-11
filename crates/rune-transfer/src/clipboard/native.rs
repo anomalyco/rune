@@ -212,6 +212,14 @@ impl Backend for arboard::Clipboard {
         let image: Option<ClipboardImage> = None;
         let files = if all { self.get().file_list().unwrap_or_default() } else { Vec::new() };
         #[cfg(target_os = "windows")]
+        let url = if all && files.is_empty() {
+            super::windows::win32::read_url()
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let url = None;
+        #[cfg(target_os = "windows")]
         let offered_types = if all { super::windows::win32::available_formats() } else { Vec::new() };
         #[cfg(not(target_os = "windows"))]
         let offered_types = Vec::new();
@@ -220,6 +228,7 @@ impl Backend for arboard::Clipboard {
             html,
             image,
             files,
+            url,
             offered_types,
             ..ReadForms::default()
         })
@@ -272,7 +281,8 @@ fn write(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), Strin
             let custom_or_multi = content.custom_types().next().is_some()
                 || (!content.files().is_empty() && (!content.text().is_empty() || content.html().is_some() || content.image().is_some()))
                 || (content.image().is_some() && (!content.text().is_empty() || content.html().is_some()))
-                || content.rtf().is_some();
+                || content.rtf().is_some()
+                || content.url().is_some();
             if custom_or_multi {
                 return super::windows::win32::write_offer(&ClipboardOffer::from_content(content), false);
             }

@@ -14,7 +14,7 @@
 //! them even while backgrounded.
 
 use super::offer::{
-    ClipboardOffer, MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST,
+    ClipboardOffer, MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN, MIME_TEXT_UTF8,
     normalize_offered_types,
 };
 use super::*;
@@ -173,14 +173,7 @@ pub(super) fn prepare_offer(offer: &ClipboardOffer, secret: bool) -> Result<IosW
 /// Maps UIKit pasteboard type identifiers (UTIs or custom MIME strings) to canonical Rune MIME
 /// names, preserving first-seen order and deduplicating.
 pub(super) fn map_pasteboard_types(types: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mapped = types.into_iter().map(|ty| match ty.as_str() {
-        "public.utf8-plain-text" | "public.plain-text" | "public.text" => MIME_TEXT_UTF8.to_owned(),
-        "public.html" => MIME_HTML.to_owned(),
-        "public.rtf" => MIME_RTF.to_owned(),
-        "public.png" | "public.jpeg" | "public.tiff" | "public.heic" => MIME_PNG.to_owned(),
-        "public.file-url" => MIME_URI_LIST.to_owned(),
-        _ => ty,
-    });
+    let mapped = types.into_iter().map(|ty| super::mime::apple_uti_to_mime(&ty));
     normalize_offered_types(mapped)
 }
 

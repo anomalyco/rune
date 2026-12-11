@@ -13,6 +13,26 @@ pub const MIME_HTML: &str = "text/html";
 pub const MIME_RTF: &str = "text/rtf";
 pub const MIME_PNG: &str = "image/png";
 pub const MIME_URI_LIST: &str = "text/uri-list";
+/// macOS / iOS Uniform Type Identifier for a web or generic URL (`NSPasteboardTypeURL`).
+pub const UTI_URL: &str = "public.url";
+/// macOS / iOS pasteboard type carrying an optional display title alongside `public.url`.
+pub const UTI_URL_NAME: &str = "public.url-name";
+
+/// Maps an Apple pasteboard UTI (`public.utf8-plain-text`, `public.html`, `public.rtf`, raster
+/// image UTIs, `public.file-url`, `public.url`) to its canonical Rune MIME type, passing custom
+/// or unrecognized type identifiers through unchanged.
+pub fn apple_uti_to_mime(uti: &str) -> String {
+    match uti {
+        "public.utf8-plain-text" | "public.plain-text" | "public.text" => MIME_TEXT_UTF8.to_owned(),
+        "public.html" => MIME_HTML.to_owned(),
+        "public.rtf" => MIME_RTF.to_owned(),
+        "public.png" | "public.jpeg" | "public.heic" | "com.compuserve.gif" | "public.tiff" => {
+            MIME_PNG.to_owned()
+        }
+        "public.file-url" | UTI_URL => MIME_URI_LIST.to_owned(),
+        _ => uti.to_owned(),
+    }
+}
 
 /// Plain-text MIME aliases in preference order: the UTF-8 form first, then the X11 text targets.
 pub const TEXT_ALIASES: [&str; 5] =

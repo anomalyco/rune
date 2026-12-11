@@ -201,6 +201,145 @@ fn bytes_to_path(bytes: Cow<'_, [u8]>) -> Option<PathBuf> {
     }
 }
 
+/// Maximum UTF-8 byte length accepted for a single non-file clipboard or drag-out URL (16 KiB).
+pub const MAX_URL_BYTES: usize = 16_384;
+
+/// Maximum UTF-8 byte length accepted for an optional URL display title (1 KiB).
+pub const MAX_URL_TITLE_BYTES: usize = 1024;
+
+/// Validates and trims a non-file URL for native clipboard copy and drag-out.
+///
+/// Accepts RFC 3986 URIs with a scheme of at least two characters (so Windows drive paths such as
+/// `C:/...` are never mistaken for links) and a non-empty body, rejecting empty or oversized
+/// strings, scheme-relative `//...` links, empty-authority `scheme://` / `scheme:///...` forms,
+/// control characters, embedded whitespace, and local-file or script schemes (`file:`,
+/// `javascript:`, `vbscript:`).
+pub fn sanitize_url(raw: &str) -> Option<&str> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || trimmed.starts_with("//") {
+        return None;
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let colon = trimmed.find([':', '/', '?', '#'])?;
+    if trimmed.as_bytes()[colon] != b':' {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_at(colon);
+    let body = &rest[1..];
+    if scheme.len() < 2
+        || body.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("file")
+        || scheme.eq_ignore_ascii_case("javascript")
+        || scheme.eq_ignore_ascii_case("vbscript")
+    {
+        return None;
+    }
+    if let Some(after_slashes) = body.strip_prefix("//")
+        && (after_slashes.is_empty() || after_slashes.starts_with('/'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Sanitizes an optional display title for a copied or dragged URL (for example macOS
+/// `public.url-name`).
+///
+/// Collapses newlines and tabs into single spaces, strips NUL and other control characters, trims
+/// leading and trailing whitespace, caps at [`MAX_URL_TITLE_BYTES`] on a UTF-8 char boundary, and
+/// returns `None` when empty.
+pub fn sanitize_url_title(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(MAX_URL_TITLE_BYTES));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let mapped = if ch == '\r' || ch == '\n' || ch == '\t' {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.len() + mapped.len_utf8() > MAX_URL_TITLE_BYTES {
+            break;
+        }
+        out.push(mapped);
+    }
+    let trimmed_len = out.trim_end().len();
+    if trimmed_len == 0 {
+        return None;
+    }
+    out.truncate(trimmed_len);
+    Some(out)
+}
+
+/// Percent-encodes non-ASCII UTF-8 bytes in `url` while leaving ASCII bytes untouched, so
+/// Foundation's `NSURL::URLWithString:` accepts IRIs with Unicode path or query segments.
+pub fn percent_encode_non_ascii(url: &str) -> Cow<'_, str> {
+    if url.is_ascii() {
+        return Cow::Borrowed(url);
+    }
+    let mut out = Vec::with_capacity(url.len() + 16);
+    for &b in url.as_bytes() {
+        if b.is_ascii() {
+            out.push(b);
+        } else {
+            push_percent(b, &mut out);
+        }
+    }
+    Cow::Owned(String::from_utf8(out).unwrap_or_default())
+}
+
+/// Encodes a single non-file URL as an RFC 2483 `text/uri-list` payload (`<url>\r\n`).
+pub fn encode_url(url: &str) -> Option<Vec<u8>> {
+    let clean = sanitize_url(url)?;
+    let mut out = Vec::with_capacity(clean.len() + 2);
+    out.extend_from_slice(clean.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    Some(out)
+}
+
+/// Extracts the first valid non-file URL from an RFC 2483 `text/uri-list` payload.
+///
+/// Ignores blank lines, `#` comments, trailing NULs, local `file://` URIs, and invalid or
+/// unsafe URLs.
+pub fn parse_first_url(mut bytes: &[u8]) -> Option<String> {
+    while bytes.last() == Some(&0) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    for raw_line in bytes.split(|&byte| byte == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line).trim_ascii();
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(line)
+            && let Some(clean) = sanitize_url(text)
+        {
+            return Some(clean.to_owned());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[path = "uri_list_tests.rs"]
 mod tests;
