@@ -80,6 +80,8 @@ enum SlideKind {
         painted_snap: f32,
         /// Whole-pixel snap currently reflected in `RuntimeCore::instances`.
         applied_snap: f32,
+        /// Horizontal offset (points) currently reflected in `Scene::exact_x_f64`.
+        scene_x: f32,
         /// Packed fade of boxes under the stationary viewport (`pack_fade(fade, origin, clip)`).
         fade_exact: [u32; 4],
         /// Packed fade used by cached text quads (`pack_fade(fade, clip, clip)`).
@@ -104,6 +106,12 @@ impl Slide {
             SlideKind::Counter { counter, .. } => self.window == i || counter == i,
             SlideKind::Marquee { .. } => self.window == i,
         }
+    }
+
+    /// Whether `id` is any node in this slide's subtree (`window..end`).
+    #[inline]
+    pub(super) fn owns_subtree_id(&self, nodes: &[Node], id: NodeId) -> bool {
+        nodes.get(self.window..self.end).is_some_and(|s| s.iter().any(|n| n.id == id))
     }
 
     /// Stationary outer clip `[x0, y0, x1, y1]` when this slide is a `SlideKind::Counter`.
@@ -689,6 +697,7 @@ impl paint_state::PaintState {
         scene: &Scene,
         instances: &mut [Instance],
         patched: &mut Vec<u32>,
+        scene_offset_current: bool,
     ) {
         let keep = &mut self.keep;
         let drawn = &mut self.drawn;
@@ -738,51 +747,25 @@ impl paint_state::PaintState {
                         drawn[sl.window][2] = dw;
                     }
                 }
-                (SlidePose::Marquee { target_snap, ow_x }, SlideKind::Marquee { applied_snap, .. }) => {
-                    let step_dx = target_snap - *applied_snap;
-                    if step_dx != 0.0 {
-                        for at in sl.instances.clone() {
-                            instances[at].translate_geometry(step_dx, 0.0);
-                            patched.push(at as u32);
-                        }
-                        *applied_snap = target_snap;
-                        // Prevent the next ordinary frame's `PaintKeep` from copying instances that
-                        // `loop_step` shifted in place if the marquee wraps back to the painted pose.
-                        if let Some(recs) = keep.recs.get_mut(sl.window..sl.end) {
-                            for rec in recs {
-                                rec.keep = false;
-                            }
-                        }
-                    }
-                    if has_drawn && has_inh {
-                        for j in sl.window..sl.end {
-                            if nodes[j].hidden() || !seen.get(j).copied().unwrap_or(false) {
-                                continue;
-                            }
-                            let (Some(ex_x64), Some(ex)) =
-                                (scene.exact_x_f64(nodes[j].id), scene.exact_rect(nodes[j].id))
-                            else {
-                                continue;
-                            };
-                            let base_x64 = ex_x64 - f64::from(sl.painted[0]);
-                            let parent_dx = nodes[j].parent().map_or(0.0, |p| inh_scratch[p].dx);
-                            let [dx0, dw] = slide_drawn_x(
-                                base_x64,
-                                ex.w,
-                                ow_x,
-                                parent_dx,
-                                1.0,
-                                0.0,
-                                0.0,
-                                true,
-                                false,
-                                nodes[j].local.w,
-                                sl.s,
-                            );
-                            drawn[j][0] = dx0;
-                            drawn[j][2] = dw;
-                        }
-                    }
+                (SlidePose::Marquee { target_snap, ow_x }, SlideKind::Marquee { applied_snap, scene_x, .. }) => {
+                    marquee::apply(
+                        sl.window..sl.end,
+                        sl.instances.clone(),
+                        sl.s,
+                        (target_snap, ow_x, scene_offset_current),
+                        applied_snap,
+                        scene_x,
+                        nodes,
+                        scene,
+                        instances,
+                        &mut keep.recs,
+                        (has_drawn && has_inh).then(|| marquee::MarqueeDrawn {
+                            drawn: drawn.as_mut_slice(),
+                            inh_scratch: inh_scratch.as_slice(),
+                            seen,
+                        }),
+                        patched,
+                    );
                 }
                 _ => {}
             }

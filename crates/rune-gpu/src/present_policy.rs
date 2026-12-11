@@ -147,8 +147,9 @@ pub fn dx12_handover_swapchain_kind(
 /// `"no"` disables fixed-scale outline glides; `"1"` / `"true"` / `"on"` / `"yes"` forces them on).
 pub const OUTLINE_GLIDE_ENV: &str = "RUNE_OUTLINE_GLIDE";
 
-/// Whether `text` contains `word` as an ASCII alphanumeric token (case-insensitive), so `"xe"`
-/// matches `"Intel(R) Iris(R) Xe Graphics"` without matching substrings inside unrelated words.
+/// Whether `text` contains `word` as an ASCII alphanumeric token (case-insensitive), so `"arc"`,
+/// `"xe2"`, `"xe3"`, and `"warp"` match whole tokens without matching substrings inside unrelated
+/// words.
 fn has_ascii_word_ignore_case(text: &str, word: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|token| token.eq_ignore_ascii_case(word))
@@ -188,45 +189,19 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-/// Parses a 3- or 4-digit Intel UHD model number (including an optional workstation `P` prefix,
-/// e.g. `630`, `P630`, `770`) appearing after the `UHD` token in an adapter name.
-fn parse_intel_uhd_model(name: &str) -> Option<u16> {
-    let mut tokens = name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty());
-    tokens.find(|token| token.eq_ignore_ascii_case("uhd"))?;
-    for token in tokens {
-        let digits = token
-            .strip_prefix('P')
-            .or_else(|| token.strip_prefix('p'))
-            .unwrap_or(token);
-        if (3..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return digits.parse::<u16>().ok();
-        }
-    }
-    None
-}
-
-/// Whether `info` describes a legacy / low-fill-rate Intel integrated GPU (Gen7–Gen11 HD,
-/// Gen9.5 UHD 6xx, or non-Xe Iris Plus/Pro) where per-pixel Windfoil outline evaluation during
-/// fixed-scale fullscreen glides saturates fragment throughput.
+/// Whether `info` describes a low-fill-rate Intel integrated GPU (Gen7–Gen12 Xe-LP: HD,
+/// UHD 6xx/7xx, bare UHD Graphics, Iris Plus/Pro, Iris Xe, and non-Arc Intel Graphics) where
+/// per-pixel Windfoil outline evaluation during fixed-scale glides saturates fragment throughput.
 ///
-/// Modern Gen12+ Intel UHD 7xx (Rocket/Alder/Raptor Lake Xe-LP), Arc, and Iris Xe integrated
-/// GPUs, all discrete Intel GPUs, Apple Silicon, NVIDIA, and AMD adapters return `false`.
+/// High-tier Intel integrated GPUs (`Arc`, `Xe2`, `Xe3`), all discrete Intel GPUs (including
+/// discrete Arc), Apple Silicon, NVIDIA, and AMD adapters return `false`.
 pub fn is_low_fill_rate_intel_igpu(info: &wgpu::AdapterInfo) -> bool {
     if info.vendor != INTEL_VENDOR_ID || info.device_type != wgpu::DeviceType::IntegratedGpu {
         return false;
     }
-    if has_ascii_word_ignore_case(&info.name, "arc")
-        || has_ascii_word_ignore_case(&info.name, "xe")
+    !(has_ascii_word_ignore_case(&info.name, "arc")
         || has_ascii_word_ignore_case(&info.name, "xe2")
-    {
-        return false;
-    }
-    is_legacy_intel_igpu_device_id(info.device)
-        || has_ascii_word_ignore_case(&info.name, "hd")
-        || matches!(parse_intel_uhd_model(&info.name), Some(600..=699))
-        || has_ascii_word_ignore_case(&info.name, "iris")
+        || has_ascii_word_ignore_case(&info.name, "xe3"))
 }
 
 /// Known software rasterizer name/driver substrings, including WebGL/ANGLE and headless
@@ -288,10 +263,11 @@ pub fn parse_outline_glide_override(raw: Option<&str>) -> Option<bool> {
 /// Windfoil outlines (`Emit::Outline`) on `info`, honoring an explicit `RUNE_OUTLINE_GLIDE`
 /// override (`env_override`).
 ///
-/// Defaults to `true` on Apple Silicon, discrete GPUs, modern Intel Arc/Xe, and AMD/NVIDIA
-/// adapters; returns `false` on low-fill-rate legacy Intel integrated GPUs (Gen7–Gen11 HD/UHD/
-/// non-Xe Iris) and software/CPU rasterizers so fixed-scale glides stay on cached atlas quads
-/// (`Emit::Atlas` / `TextQuads`) while actual scale motion still evaluates outlines.
+/// Defaults to `true` on Apple Silicon, discrete GPUs, high-tier Intel Arc/Xe2/Xe3 integrated
+/// GPUs, and AMD/NVIDIA adapters; returns `false` on Gen7–Gen12 Xe-LP Intel integrated GPUs
+/// (HD, UHD 6xx/7xx, bare UHD, Iris Plus/Pro, Iris Xe, and non-Arc Intel Graphics) and
+/// software/CPU rasterizers so fixed-scale glides stay on cached atlas quads (`Emit::Atlas` /
+/// `TextQuads`) while actual scale motion still evaluates outlines.
 pub fn outline_gliding_for_adapter_with(
     info: &wgpu::AdapterInfo,
     env_override: Option<bool>,

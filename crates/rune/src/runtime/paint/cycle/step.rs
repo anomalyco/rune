@@ -412,7 +412,7 @@ impl RuntimeCore {
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
         self.apply_rotations(&turns, &mut patched);
-        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, &mut patched);
+        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, &mut patched, false);
         let icon_wake = if has_icons { self.sample_icon_slots(&mut patched) } else { None };
         self.apply_opacity_plan(&opacity_plan, wall, &mut patched);
         if !scroll_steps.is_empty() {
@@ -515,7 +515,7 @@ impl RuntimeCore {
 
     /// A layer may have folded a primitive after its slot was observed. Never patch a different
     /// instance, even if the instance count stayed the same.
-    fn slots_hold(&self) -> bool {
+    pub(super) fn slots_hold(&self) -> bool {
         let c = &self.paint.keep.cycles;
         c.slots.iter().all(|s| s.holds(&self.instances))
             && c.dot_cycles.iter().all(|s| s.holds(&self.instances))
@@ -528,7 +528,7 @@ impl RuntimeCore {
 
     /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step
     /// can't draw it.
-    fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
+    pub(super) fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
         let rotations = &self.paint.keep.cycles.rotations;
         if rotations.is_empty() {
             return Ok(Vec::new());
@@ -547,7 +547,7 @@ impl RuntimeCore {
     }
 
     /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance.
-    fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>) {
+    pub(super) fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>) {
         for (s, &turn) in self.paint.keep.cycles.rotations.iter().zip(turns) {
             self.instances[s.at].params[0] = turn;
             patched.push(s.at as u32);
@@ -556,7 +556,7 @@ impl RuntimeCore {
 
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
-    fn icon_slots_ready(&self) -> bool {
+    pub(super) fn icon_slots_ready(&self) -> bool {
         self.paint.keep.cycles.icons.iter().all(|s| {
             self.text.icon_anim_slots_ready_with_playback_source(&s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
         })
@@ -588,7 +588,7 @@ impl RuntimeCore {
     /// Evaluates animated SVG icon slots in place without rebuilding or walking the paint tree,
     /// patching only the `uv` and atlas page of instances whose quantized pixels actually changed
     /// and returning the earliest next animated-icon sample timestamp (in animation time).
-    fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
+    pub(super) fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
         if self.paint.keep.cycles.icons.is_empty() {
             return None;
         }
@@ -644,7 +644,7 @@ impl RuntimeCore {
     }
 
     /// Re-arms `loop_wake` to the earlier of any stepped ambient loop wake and `icon_wake`.
-    fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
+    pub(super) fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
         self.motion.clear_loop_wake();
         if let Some(dt) = self.ambient.map(f64::from) {
             self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
@@ -656,7 +656,7 @@ impl RuntimeCore {
     }
 
     /// Samples each cycle at the clock into its slot.
-    fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>) {
+    pub(super) fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>) {
         for s in &self.paint.keep.cycles.slots {
             let v = s.curve.sample(self.clock);
             s.apply(v, &mut self.instances);
@@ -762,7 +762,7 @@ impl RuntimeCore {
         self.paint.keep.cycles.rewind_deltas = deltas;
     }
 
-    fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
+    pub(super) fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
         let c = &self.paint.keep.cycles;
         let any_slide = c.slides.iter().any(|sl| sl.has_rewind_target);
         let any_track = opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates)
@@ -798,4 +798,3 @@ impl RuntimeCore {
 struct CaretPulsePlan {
     fill: [f32; 4],
 }
-

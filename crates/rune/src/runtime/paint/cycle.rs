@@ -718,6 +718,8 @@ pub(in crate::runtime::paint) mod dot_cycle;
 mod fast;
 #[path = "cycle/layers.rs"]
 mod layers;
+#[path = "cycle/quiet.rs"]
+mod quiet;
 #[path = "cycle/scroll.rs"]
 mod scroll;
 #[path = "cycle/step.rs"]
