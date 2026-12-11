@@ -101,14 +101,21 @@ pub(in crate::runtime::commit) struct ScrollCtx<'a> {
     pub(super) no_anchor: bool,
     pub(in crate::runtime::commit::measure) anchor: bool,
     pub(in crate::runtime::commit::measure) resize_proportion: bool,
+    pub(super) overscroll_x: crate::el::OverscrollBehavior,
+    pub(super) overscroll_y: crate::el::OverscrollBehavior,
     pub(super) rtl: bool,
 }
 
 impl<'a> ScrollCtx<'a> {
+    #[inline]
+    pub(super) const fn overscroll(self, horizontal: bool) -> crate::el::OverscrollBehavior {
+        if horizontal { self.overscroll_x } else { self.overscroll_y }
+    }
+
     pub(super) fn from_el(path: &'a str, sticky: bool, el: &El, bound_w: f32, bound: f32, flow: crate::el::Flow) -> Self {
         let (exact_w, exact_h) = resize_proportion::exact_size(&el.style);
         let e = el.cold.scroll_edges;
-        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion, rtl: flow == crate::el::Flow::Rtl }
+        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion, overscroll_x: e.overscroll_x, overscroll_y: e.overscroll_y, rtl: flow == crate::el::Flow::Rtl }
     }
 
     pub(super) fn resolve_for_window(
@@ -129,7 +136,8 @@ impl<'a> ScrollCtx<'a> {
                 path, sticky: false,
                 axes: if horizontal { crate::el::ScrollAxes::X } else { crate::el::ScrollAxes::Y },
                 bound_w: viewport.0, bound: viewport.1, exact_w: None, exact_h: None,
-                nested: false, sole_child: false, no_anchor: true, anchor: false, resize_proportion: false, rtl: false,
+                nested: false, sole_child: false, no_anchor: true, anchor: false, resize_proportion: false,
+                overscroll_x: crate::el::OverscrollBehavior::Auto, overscroll_y: crate::el::OverscrollBehavior::Auto, rtl: false,
             }
         });
         if has_scroll && horizontal && !ctx.axes.x() {
@@ -181,15 +189,16 @@ fn sole_in_flow_child_index(children: &[El]) -> Option<usize> {
 
 pub(super) struct OwnedScrollCtx {
     path: String, sticky: bool, axes: crate::el::ScrollAxes, bound_w: f32, bound: f32,
-    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, sole_child: bool, no_anchor: bool, anchor: bool, resize_proportion: bool, rtl: bool,
+    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, sole_child: bool, no_anchor: bool, anchor: bool, resize_proportion: bool,
+    overscroll_x: crate::el::OverscrollBehavior, overscroll_y: crate::el::OverscrollBehavior, rtl: bool,
 }
 
 impl OwnedScrollCtx {
     pub(super) fn from_ctx(c: ScrollCtx<'_>) -> Self {
-        Self { path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound, exact_w: c.exact_w, exact_h: c.exact_h, nested: c.nested, sole_child: c.sole_child, no_anchor: c.no_anchor, anchor: c.anchor, resize_proportion: c.resize_proportion, rtl: c.rtl }
+        Self { path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound, exact_w: c.exact_w, exact_h: c.exact_h, nested: c.nested, sole_child: c.sole_child, no_anchor: c.no_anchor, anchor: c.anchor, resize_proportion: c.resize_proportion, overscroll_x: c.overscroll_x, overscroll_y: c.overscroll_y, rtl: c.rtl }
     }
     pub(super) fn as_ref(&self) -> ScrollCtx<'_> {
-        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, exact_w: self.exact_w, exact_h: self.exact_h, nested: self.nested, sole_child: self.sole_child, no_anchor: self.no_anchor, anchor: self.anchor, resize_proportion: self.resize_proportion, rtl: self.rtl }
+        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, exact_w: self.exact_w, exact_h: self.exact_h, nested: self.nested, sole_child: self.sole_child, no_anchor: self.no_anchor, anchor: self.anchor, resize_proportion: self.resize_proportion, overscroll_x: self.overscroll_x, overscroll_y: self.overscroll_y, rtl: self.rtl }
     }
 }
 

@@ -112,6 +112,7 @@ impl Measurement<'_> {
 
             let horizontal = v.horizontal;
             let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
+            let overscroll = self.nodes[scroll_idx].scroll_edges.overscroll(horizontal);
             let old_scroll = self.scrolls.get(&scroll_id);
             let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
             let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
@@ -122,7 +123,7 @@ impl Measurement<'_> {
             let delta = if held || owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
             if !held && !owned {
-                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
+                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, overscroll);
             }
             let shown = std::mem::take(&mut v.shown);
             let budget = if pinned {

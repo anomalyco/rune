@@ -273,7 +273,7 @@ impl Measurement<'_> {
             offset = (offset + delta).max(0.0);
             if !held && !anchor_owned && let Some(&scroll_id) = self.path_ids.get(scroll_path) {
                 let before = self.scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
-                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
+                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, scroll_ctx.overscroll(horizontal));
                 if !horizontal && let Some(st) = self.scrolls.get(&scroll_id) {
                     self.resize_proportions.note_anchor_shift(scroll_id, st.offset - before);
                 }

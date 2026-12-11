@@ -588,3 +588,113 @@ fn touch_pan_and_fling_respect_overscroll_behavior_contain_and_none() {
     }
     assert!((scroll_offset(&rt_n, "list").0 - 400.0).abs() < 1e-3);
 }
+
+#[test]
+fn anchor_shift_reflow_clamps_flush_under_overscroll_none_on_both_axes() {
+    use std::borrow::Cow;
+    use crate::{GrowthSpec, TouchPhase};
+    use super::offset::shift_scroll_anchor;
+
+    // 1. Direct vertical & horizontal held anchor-shift checks: None clamps flush to [0, max]
+    //    with zero rubber-band and zero dead zone on next pan; Contain keeps elastic rubber-band.
+    fn xy_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col().key("vp").size(200.0, 200.0).scroll_xy()
+                .overscroll_behavior(OverscrollBehavior::None)
+                .child(el().size(600.0, 600.0)),
+        )
+    }
+    let mut rt = Runtime::new((), xy_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let vp = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+
+    // Vertical: drag at y = 20, shrink above by 60 pt (raw = -40) -> clamps flush to 0.0.
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 20.0));
+    rt.frame(DT);
+    let v = rt.touch_scroll_start(100.0, 100.0).expect("touch start");
+    assert_eq!(rt.touch_scroll_pan(100.0, 100.0, false, Some(v)), (Some(v), false));
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, -60.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 0.0, "vertical None must clamp flush to 0.0");
+    assert_eq!(rt.scroll.scrolls[&vp].max, 340.0);
+    rt.touch_scroll_move(vp, -15.0);
+    assert!((rt.scroll.scrolls[&vp].offset - 15.0).abs() < 1e-6, "zero vertical dead zone");
+
+    // Positive vertical shift when max == 0.0 under None stays flush at 0.0 (no rubber-band).
+    rt.scroll.scrolls.get_mut(&vp).unwrap().offset = 0.0;
+    rt.scroll.scrolls.get_mut(&vp).unwrap().max = 0.0;
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, 50.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 0.0);
+    rt.touch_scroll_end(Some(vp), 0.0);
+    rt.frame(DT);
+
+    // Horizontal: drag at x = 20, shrink before anchor by 60 pt (raw = -40) -> clamps flush to 0.0.
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 20.0, 0.0));
+    rt.frame(DT);
+    let v = rt.touch_scroll_start(100.0, 100.0);
+    assert_eq!(rt.touch_scroll_pan(100.0, 100.0, true, v), (Some(vp), true));
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, true, -60.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].x.offset, 0.0, "horizontal None must clamp flush to 0.0");
+    assert_eq!(rt.scroll.scrolls[&vp].x.max, 340.0);
+    rt.touch_scroll_move(vp, -15.0);
+    assert!((rt.scroll.scrolls[&vp].x.offset - 15.0).abs() < 1e-6, "zero horizontal dead zone");
+
+    // Positive horizontal shift when x.max == 0.0 under None stays flush at 0.0.
+    rt.scroll.scrolls.get_mut(&vp).unwrap().x.offset = 0.0;
+    rt.scroll.scrolls.get_mut(&vp).unwrap().x.max = 0.0;
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, true, 50.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].x.offset, 0.0);
+    rt.touch_scroll_end(Some(vp), 0.0);
+    rt.frame(DT);
+
+    // Coasting with a negative offset clamps flush to 0.0 under None.
+    *rt.pointer.touch_scroll_mut() = Some(super::touch::TouchScroll::Coasting { id: vp, horizontal: false });
+    rt.scroll.scrolls.get_mut(&vp).unwrap().offset = -10.0;
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, -20.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 0.0);
+    *rt.pointer.touch_scroll_mut() = None;
+
+    // Contain still preserves elastic rubber-banding on held anchor-shift reflow.
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 20.0, 20.0));
+    rt.frame(DT);
+    let v = rt.touch_scroll_start(100.0, 100.0).expect("touch start");
+    assert_eq!(rt.touch_scroll_pan(100.0, 100.0, false, Some(v)), (Some(v), false));
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, -60.0, OverscrollBehavior::Contain);
+    assert!(rt.scroll.scrolls[&vp].offset < -15.0, "Contain must keep elastic rubber-band");
+    rt.touch_scroll_end(Some(vp), 0.0);
+    rt.frame(DT);
+
+    // 2. End-to-end virtual-list anchor-shift reflow while held under overscroll_behavior_y(None).
+    struct ListState { rows: Vec<(String, f32)>, version: u64 }
+    fn vlist_view(s: &ListState, _: &mut Cx<ListState>) -> El {
+        col().size(300.0, 300.0).child(
+            col().key("list").size(300.0, 300.0).scroll(ScrollSpec { stick_bottom: false })
+                .overscroll_behavior_y(OverscrollBehavior::None)
+                .child(
+                    col().key("items").w_full().growth(GrowthSpec::default())
+                        .virtual_rows_version(s.version)
+                        .virtual_rows(
+                            s.rows.len(),
+                            40.0,
+                            |s: &ListState, i| Cow::Borrowed(s.rows[i].0.as_str()),
+                            |s: &ListState, i| el().w_full().h(s.rows[i].1),
+                        ),
+                ),
+        )
+    }
+    let init = ListState { rows: (0..20).map(|i| (format!("r{i}"), 40.0)).collect(), version: 0 };
+    let mut vrt = Runtime::new(init, vlist_view, (300.0, 300.0), Env::new(true, 1.0));
+    vrt.frame(0.0);
+    let list = vrt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+
+    // Hold and drag down 30 pt (past TOUCH_SLOP), then remove top 2 rows (80 pt -> delta = -80).
+    vrt.touch(1, TouchPhase::Started, 150.0, 200.0, 0.0);
+    vrt.touch(1, TouchPhase::Moved, 150.0, 170.0, 0.016);
+    vrt.frame(DT);
+    assert!((vrt.scroll.scrolls[&list].offset - 30.0).abs() < 1e-3);
+
+    vrt.update(|s, tx| { s.rows.drain(0..2); s.version += 1; tx.instant(); });
+    vrt.frame(DT);
+    assert_eq!(vrt.scroll.scrolls[&list].offset, 0.0, "virtual-list reflow under None must clamp flush");
+    vrt.touch(1, TouchPhase::Moved, 150.0, 155.0, 0.032);
+    assert!((vrt.scroll.scrolls[&list].offset - 15.0).abs() < 1e-3, "zero dead zone after virtual-list reflow");
+}
