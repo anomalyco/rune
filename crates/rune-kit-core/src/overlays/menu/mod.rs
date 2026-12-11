@@ -18,6 +18,8 @@ mod aim;
 #[cfg(test)]
 mod aim_tests;
 #[cfg(test)]
+mod focus_return_tests;
+#[cfg(test)]
 mod hover_tests;
 mod item;
 mod menubar;
@@ -183,7 +185,7 @@ pub struct Menu {
     /// Explicit anchor rectangle `[x, y, w, h]` in view points (e.g. from `PopupMenuRequest`).
     anchor_rect: Option<[f32; 4]>,
     /// Explicit focus-return target key when closing (defaults to `{key}-trigger`).
-    focus_return: Option<String>,
+    pub(super) focus_return: Option<String>,
     /// A context menu: its trigger is the area it opens over, not a button that opens it.
     context: bool,
     modal_wheel_outside: bool,
@@ -521,8 +523,18 @@ impl Menu {
         self.anchor_rect = Some(rect);
         self
     }
-    pub(super) fn with_focus_return(mut self, key: String) -> Self {
-        self.focus_return = Some(key);
+    /// Element key to receive focus when the open menu closes ([`El::focus_return`](rune::El::focus_return)).
+    ///
+    /// Defaults to `{key}-trigger` when unset or blank.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::Menu;
+    ///
+    /// let _menu = Menu::new("edit").focus_return("editor");
+    /// ```
+    pub fn focus_return(mut self, key: impl Into<String>) -> Self {
+        self.focus_return = crate::nonblank(key);
         self
     }
 
