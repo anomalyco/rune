@@ -4,7 +4,7 @@
 //! Renderer-owned loops cool through presence on removal; the spinner's and skeleton's run on the
 //! wall clock, so every instance on screen keeps one phase.
 
-use rune::{Color, Cycle, DotCycle, El, Icon, col, el, icon, row, spacer, text};
+use rune::{Color, Cycle, DotCycle, El, Icon, LineCap, Shape, col, el, icon, row, spacer, text};
 
 use crate::Kit;
 
@@ -177,12 +177,17 @@ impl Default for Loader {
     }
 }
 
+/// Clamps a progress fraction into `0.0..=1.0`, normalizing `NaN` to `0.0`.
+fn unit_progress(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
 /// A progress indicator's value for assistive technology: the fraction done, read as a percentage
 /// unless overridden by `value_text`.
 fn report(e: El, value: Option<f32>, value_text: Option<String>) -> El {
     match value {
         Some(v) => {
-            let v = v.clamp(0.0, 1.0);
+            let v = unit_progress(v);
             let text = value_text.unwrap_or_else(|| format!("{}%", (v * 100.0).round()));
             e.range_value((f64::from(v) * 1e4).round() / 1e4, 0.0, 1.0).a11y_value(text)
         }
@@ -285,20 +290,59 @@ impl Progress {
     }
 }
 
-/// A small ring that fills clockwise (`ProgressCircle`): `value` in 0..=1.
+const PROGRESS_CIRCLE_TRACK_ALPHA: f32 = 0.2;
+const PROGRESS_CIRCLE_MIN_SEGMENTS: usize = 32;
+const PROGRESS_CIRCLE_MAX_SEGMENTS: usize = 128;
+const PROGRESS_CIRCLE_SAGITTA_TOL: f32 = 0.05;
+
+/// A determinate ring that fills clockwise from 12 o'clock (`ProgressCircle`): `value` in `0..=1`.
+///
+/// Drawn as a continuous vector [`Shape`] stroke with round caps and exact angle (`2π * value`),
+/// 16 points by default at the kit's text scale, with a proportional stroke (`size / 8`, matching
+/// a 2-unit stroke in a 16-unit box) in `icon_muted` over a 0.2-opacity track.
 pub struct ProgressCircle {
     value: f32,
     size: Option<f32>,
+    thickness: Option<f32>,
+    color: Option<Color>,
+    track_color: Option<Color>,
     label: Option<String>,
     value_text: Option<String>,
 }
 
 impl ProgressCircle {
     pub fn new(value: f32) -> ProgressCircle {
-        ProgressCircle { value, size: None, label: None, value_text: None }
+        ProgressCircle {
+            value,
+            size: None,
+            thickness: None,
+            color: None,
+            track_color: None,
+            label: None,
+            value_text: None,
+        }
     }
+    /// Outer box size in points (`k.text_size(16.0)` by default).
     pub fn size(mut self, s: f32) -> Self {
-        self.size = Some(s);
+        self.size = Some(non_neg(s));
+        self
+    }
+    /// Stroke thickness in points, independent of [`Self::size`]. Defaults to `size / 8`
+    /// (2 points at the default 16-point size). Non-finite or negative values clamp to `0.0`;
+    /// values wider than the ring's outer radius (`size * 7 / 16`) clamp to that radius so the
+    /// stroke never crosses the centre or overflows the element box.
+    pub fn thickness(mut self, width: f32) -> Self {
+        self.thickness = Some(non_neg(width));
+        self
+    }
+    /// Indicator arc colour; `k.c.icon_muted` by default.
+    pub fn color(mut self, c: Color) -> Self {
+        self.color = Some(c);
+        self
+    }
+    /// Background track ring colour; defaults to the indicator colour at 0.2 opacity.
+    pub fn track_color(mut self, c: Color) -> Self {
+        self.track_color = Some(c);
         self
     }
     /// The accessible name: what is progressing ("Upload").
@@ -313,50 +357,95 @@ impl ProgressCircle {
         self
     }
     pub fn build(self, k: &Kit) -> El {
-        let ink = k.c.icon_muted;
-        let e = report(el().role("progressbar"), Some(self.value), self.value_text);
+        let value = unit_progress(self.value);
+        let ink = self.color.unwrap_or(k.c.icon_muted);
+        let track = self
+            .track_color
+            .unwrap_or_else(|| k.alpha(ink, ink.a * PROGRESS_CIRCLE_TRACK_ALPHA));
+        let size = non_neg(self.size.unwrap_or_else(|| k.text_size(16.0)));
+        let shape = progress_circle_shape(size, self.thickness, value, ink, track);
+        let e = report(el().role("progressbar"), Some(value), self.value_text);
         let e = match self.label {
             Some(l) => e.label(l),
             None => e,
         };
-        let size = self.size.unwrap_or_else(|| k.text_size(16.0));
-        e.size(size, size)
-            .child(icon(&RING, size).absolute(0.0, 0.0).color(ink).opacity(0.2))
-            .child(icon(arc_icon(self.value), size).absolute(0.0, 0.0).color(ink))
+        e.size(size, size).shape(shape)
     }
 }
 
-/// Arcs for progress values, quantised to 2% (icons are static; one leak per step at most).
-fn arc_icon(v: f32) -> &'static Icon {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Vec<Option<&'static Icon>>> = Mutex::new(Vec::new());
-    let step = (v.clamp(0.0, 1.0) * 50.0).round() as usize;
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() < 51 {
-        cache.resize(51, None);
+fn circle_segment_count(radius: f32) -> usize {
+    if !radius.is_finite() || radius <= 0.0 {
+        return PROGRESS_CIRCLE_MIN_SEGMENTS;
     }
-    if let Some(i) = cache[step] {
-        return i;
+    let cos_half = (1.0 - PROGRESS_CIRCLE_SAGITTA_TOL / radius).clamp(-1.0, 1.0);
+    let step_angle = 2.0 * cos_half.acos();
+    if !step_angle.is_finite() || step_angle <= 0.0 {
+        return PROGRESS_CIRCLE_MAX_SEGMENTS;
     }
-    let a = step as f32 / 50.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-    let (sin, cos) = a.sin_cos();
-    let (x, y) = (8.0 + 6.0 * cos, 8.0 + 6.0 * sin);
-    let large = if step > 25 { 1 } else { 0 };
-    let body: &'static str = if step == 0 {
-        ""
-    } else if step == 50 {
-        r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#
+    let n = (std::f32::consts::TAU / step_angle).ceil() as usize;
+    n.clamp(PROGRESS_CIRCLE_MIN_SEGMENTS, PROGRESS_CIRCLE_MAX_SEGMENTS)
+}
+
+fn ring_points(
+    center: [f32; 2],
+    radius: f32,
+    fraction: f32,
+    full_segments: usize,
+    closed: bool,
+) -> Vec<[f32; 2]> {
+    let steps = if closed {
+        full_segments
     } else {
-        Box::leak(
-            format!(
-                r#"<path d="M8 2A6 6 0 {large} 1 {x:.3} {y:.3}" stroke="currentColor" stroke-width="2" fill="none"/>"#
-            )
-            .into_boxed_str(),
-        )
+        (fraction * full_segments as f32)
+            .ceil()
+            .clamp(1.0, full_segments as f32) as usize
     };
-    let i: &'static Icon = Box::leak(Box::new(Icon { name: "kit-progress-arc", view: 16.0, body }));
-    cache[step] = Some(i);
-    i
+    let sweep = if closed {
+        std::f32::consts::TAU
+    } else {
+        fraction * std::f32::consts::TAU
+    };
+    let count = if closed { steps } else { steps + 1 };
+    let mut pts = Vec::with_capacity(count);
+    for i in 0..count {
+        let angle = -std::f32::consts::FRAC_PI_2 + sweep * (i as f32 / steps as f32);
+        let (sin, cos) = angle.sin_cos();
+        pts.push([center[0] + radius * cos, center[1] + radius * sin]);
+    }
+    pts
+}
+
+fn progress_circle_shape(
+    size: f32,
+    thickness: Option<f32>,
+    value: f32,
+    color: Color,
+    track_color: Color,
+) -> Shape {
+    let size = non_neg(size);
+    let outer = size * (7.0 / 16.0);
+    let stroke = thickness.map(non_neg).unwrap_or(size / 8.0).min(outer);
+    if size <= 0.0 || stroke <= 0.0 {
+        return Shape::new();
+    }
+    let radius = outer - stroke * 0.5;
+    if radius <= 0.0 {
+        return Shape::new();
+    }
+    let center = [size * 0.5, size * 0.5];
+    let full_segments = circle_segment_count(radius);
+    let v = unit_progress(value);
+    let mut shape = Shape::with_capacity(2);
+    if track_color.a > 0.0 {
+        let track_pts = ring_points(center, radius, 1.0, full_segments, true);
+        shape = shape.stroke_with(track_pts, true, stroke, LineCap::Round, track_color);
+    }
+    if v > 0.0 && color.a > 0.0 {
+        let closed = v >= 1.0;
+        let arc_pts = ring_points(center, radius, v, full_segments, closed);
+        shape = shape.stroke_with(arc_pts, closed, stroke, LineCap::Round, color);
+    }
+    shape
 }
 
 /// Smooth ease-in-out opacity curve (1.0 -> 0.5 -> 1.0 over 2 s), sampled symmetrically from a
@@ -637,3 +726,7 @@ mod progress_tests {
         assert_eq!(ring_tr["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
     }
 }
+
+#[cfg(test)]
+#[path = "feedback/progress_circle_tests.rs"]
+mod progress_circle_tests;
