@@ -64,7 +64,7 @@ fn read_notification_group<'a>(env: Env<'a>, notif: &LocalRef<'a>) -> Option<Str
 }
 
 fn active_notifications<'a>(env: Env<'a>) -> Option<(LocalRef<'a>, LocalRef<'a>)> {
-    let api = api_level(env)?;
+    let api = api_level(env);
     if !android_format::supports_active_notifications(api) {
         return None;
     }
@@ -123,7 +123,7 @@ fn list_active_with_env(env: Env<'_>) -> Vec<DeliveredNotification> {
     out
 }
 
-pub(super) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
+pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
     let list = match resolve_vm() {
         Some(vm) => {
             // SAFETY: `vm` is live for the process lifetime.
@@ -134,7 +134,7 @@ pub(super) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'st
     crate::caught("a delivered-notifications callback", (), || cb(list));
 }
 
-pub(super) fn remove_group(group: &str) {
+pub(crate) fn remove_group(group: &str) {
     if group.is_empty() {
         return;
     }

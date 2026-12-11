@@ -95,7 +95,7 @@ unsafe fn extract_pending_group_ids(requests: *mut AnyObject, group: &str) -> Ve
     }
 }
 
-pub(in crate::ios) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
+pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
     // SAFETY: `delivered` is gated on `bundled()`, so `center()` returns the app's singleton
     // `UNUserNotificationCenter` without throwing.
     unsafe {
@@ -119,7 +119,7 @@ pub(in crate::ios) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Se
     }
 }
 
-pub(in crate::ios) fn remove_group(group: &str) {
+pub(crate) fn remove_group(group: &str) {
     if group.is_empty() {
         return;
     }
