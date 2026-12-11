@@ -138,10 +138,7 @@ impl<'a> TextFlow<'a> {
                 let ci = c.column_index_for_byte(at, parley::layout::Affinity::Downstream).unwrap_or(c.columns.len() - 1);
                 Piece::of_column(ci, c, &c.columns[ci])
             }
-            TextFlow::Paragraphs(p) => {
-                let k = p.paragraphs.partition_point(|q| q.end_byte() < at).min(p.paragraphs.len() - 1);
-                Piece::of_paragraph(k, &p.paragraphs[k], p.disjoint_spans, p.nowrap_rtl_width())
-            }
+            TextFlow::Paragraphs(p) => p.piece_at(at),
         }
     }
 

@@ -462,3 +462,164 @@ fn read_highlights_after_layout_resolves_collapsed_caret_and_ignores_elided_or_p
     assert!(batch.highlights[2].is_none(), "TextHighlight::new(5..5) stays a no-op");
     assert!(batch.highlights[3].is_none(), "caret inside elided tail returns None");
 }
+
+#[test]
+fn caret_width_parity_between_paint_and_layout_reads_at_1x_and_2x() {
+    #[derive(Default)]
+    struct App {
+        read_thin: Option<[f32; 4]>,
+        read_med: Option<[f32; 4]>,
+        batch: Option<HighlightLayoutBatch>,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        col()
+            .key("scroll")
+            .size(200.0, 80.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                text("hello world")
+                    .key("doc")
+                    .font(font())
+                    .w(180.0)
+                    .text_highlight(TextHighlight::caret(2, RED).caret_width(0.5).key("thin"))
+                    .text_highlight(TextHighlight::caret(6, BLUE).caret_width(1.5).key("med")),
+            )
+    }
+
+    // At 1x: 0.5 pt floors to 1 px (1.0 pt) and 1.5 pt snaps to 2 px (2.0 pt).
+    // At 2x: 0.5 pt is 1 px (0.5 pt) and 1.5 pt is 3 px (1.5 pt).
+    for (scale, want_thin_pt, want_med_pt) in [(1.0_f32, 1.0_f32, 2.0_f32), (2.0_f32, 0.5_f32, 1.5_f32)] {
+        let mut rt = Runtime::new(App::default(), view, (200.0, 80.0), Env::new(true, scale));
+        rt.frame(0.0);
+
+        let red = find_color_rects(&rt, RED);
+        let blue = find_color_rects(&rt, BLUE);
+        assert_eq!(red.len(), 1, "scale={scale}: thin caret paints once");
+        assert_eq!(blue.len(), 1, "scale={scale}: medium caret paints once");
+        let painted_thin_pt = red[0].1.rect[2] / scale;
+        let painted_med_pt = blue[0].1.rect[2] / scale;
+        assert!((painted_thin_pt - want_thin_pt).abs() < 1e-4, "scale={scale}: painted thin={painted_thin_pt} want={want_thin_pt}");
+        assert!((painted_med_pt - want_med_pt).abs() < 1e-4, "scale={scale}: painted med={painted_med_pt} want={want_med_pt}");
+
+        let snap = rt.frame_snapshot(0.0);
+        let snap_thin_w = snap.snapshot.commands.iter().find_map(|cmd| match cmd {
+            PaintCommand::Fill { role: "highlight", color, shape, .. } if (color.r - 1.0).abs() < 0.02 => Some(shape.rect[2]),
+            _ => None,
+        }).expect("snapshot thin caret");
+        let snap_med_w = snap.snapshot.commands.iter().find_map(|cmd| match cmd {
+            PaintCommand::Fill { role: "highlight", color, shape, .. } if (color.b - 1.0).abs() < 0.02 => Some(shape.rect[2]),
+            _ => None,
+        }).expect("snapshot med caret");
+        assert!((snap_thin_w - painted_thin_pt).abs() < 1e-4, "scale={scale}: snapshot thin={snap_thin_w} painted={painted_thin_pt}");
+        assert!((snap_med_w - painted_med_pt).abs() < 1e-4, "scale={scale}: snapshot med={snap_med_w} painted={painted_med_pt}");
+
+        rt.update(|_, tx| {
+            tx.read_layout("thin", |s: &mut App, r, _| s.read_thin = r);
+            tx.read_layout("med", |s: &mut App, r, _| s.read_med = r);
+            tx.read_highlights_after_layout("scroll", ["thin", "med"], |s: &mut App, batch, tx| {
+                s.batch = Some(batch);
+                tx.live_only();
+            });
+        });
+        rt.frame(0.0);
+
+        let r_thin = rt.state.read_thin.expect("read_layout thin");
+        let r_med = rt.state.read_med.expect("read_layout med");
+        assert!((r_thin[2] - painted_thin_pt).abs() < 1e-4, "scale={scale}: read_layout thin={} painted={painted_thin_pt}", r_thin[2]);
+        assert!((r_med[2] - painted_med_pt).abs() < 1e-4, "scale={scale}: read_layout med={} painted={painted_med_pt}", r_med[2]);
+
+        let batch = rt.state.batch.as_ref().expect("batch delivered");
+        let b_thin = batch.highlights[0].as_ref().expect("batch thin");
+        let b_med = batch.highlights[1].as_ref().expect("batch med");
+        assert!((b_thin.viewport_rect[2] - painted_thin_pt).abs() < 1e-4, "scale={scale}: batch thin={} painted={painted_thin_pt}", b_thin.viewport_rect[2]);
+        assert!((b_thin.lines[0][2] - painted_thin_pt).abs() < 1e-4);
+        assert!((b_med.viewport_rect[2] - painted_med_pt).abs() < 1e-4, "scale={scale}: batch med={} painted={painted_med_pt}", b_med.viewport_rect[2]);
+        assert!((b_med.lines[0][2] - painted_med_pt).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn batched_field_highlight_read_reports_authored_offsets_across_preedit_and_concealed() {
+    struct App {
+        edit: TextEdit,
+        batch: Option<HighlightLayoutBatch>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .key("scroll")
+            .size(300.0, 80.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                text_input(&s.edit, font())
+                    .key("field")
+                    .size(280.0, 32.0)
+                    .on_edit(|s: &mut App| &mut s.edit)
+                    .text_highlight(TextHighlight::caret(5, RED).key("peer"))
+                    .text_highlight(TextHighlight::new(6..11, BLUE.alpha(0.3)).key("word")),
+            )
+    }
+
+    let mut edit = TextEdit::new("hello world");
+    edit.set_caret(2);
+    edit.focused = true;
+    let mut rt = Runtime::new(App { edit, batch: None }, view, (300.0, 80.0), Env::new(true, 1.0));
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    rt.update(|_, tx| {
+        tx.read_highlights_after_layout("scroll", ["peer", "word"], |s: &mut App, batch, tx| {
+            s.batch = Some(batch);
+            tx.live_only();
+        });
+    });
+    rt.frame(0.0);
+    let base = rt.state.batch.take().expect("baseline batch");
+    let base_peer = base.highlights[0].as_ref().expect("baseline peer");
+    let base_word = base.highlights[1].as_ref().expect("baseline word");
+    assert_eq!(base_peer.range, 5..5);
+    assert_eq!(base_word.range, 6..11);
+
+    // Start IME preedit "WWW" at byte 2: display shifts by +3, authored offsets stay 5..5 / 6..11.
+    rt.update(|s, tx| {
+        assert!(!s.edit.ime(&Ime::Preedit("WWW".into(), Some((3, 3)), Vec::new())).submit);
+        let q = HighlightLayoutQuery::new("scroll", ["peer", "word"]).previous_key("peer");
+        tx.read_highlights_after_layout_with(q, |s: &mut App, batch, tx| {
+            s.batch = Some(batch);
+            tx.live_only();
+        });
+    });
+    rt.frame(0.0);
+    let ime_batch = rt.state.batch.take().expect("preedit batch");
+    assert_eq!(ime_batch.previous_anchor.as_ref().map(|a| a.range.clone()), Some(5..5));
+    assert_eq!(ime_batch.matched_previous, Some(0), "previous_key matches authored caret across IME preedit");
+    let ime_peer = ime_batch.highlights[0].as_ref().expect("preedit peer");
+    let ime_word = ime_batch.highlights[1].as_ref().expect("preedit word");
+    assert_eq!(ime_peer.range, 5..5);
+    assert_eq!(ime_word.range, 6..11);
+    assert!(ime_peer.viewport_rect[0] > base_peer.viewport_rect[0] + 10.0);
+    assert!(ime_word.viewport_rect[0] > base_word.viewport_rect[0] + 10.0);
+
+    // Clear IME preedit and conceal 0..4 ("hell"): pre-commit anchor (from IME state) and
+    // post-commit layout (from concealed state) must both report authored model offsets.
+    rt.update(|s, tx| {
+        assert!(!s.edit.ime(&Ime::Preedit(String::new(), None, Vec::new())).submit);
+        s.edit.set_concealed([0..4]);
+        let q = HighlightLayoutQuery::new("scroll", ["peer", "word"]).previous_key("word");
+        tx.read_highlights_after_layout_with(q, |s: &mut App, batch, tx| {
+            s.batch = Some(batch);
+            tx.live_only();
+        });
+    });
+    rt.frame(0.0);
+    let conceal_batch = rt.state.batch.take().expect("concealed batch");
+    assert_eq!(conceal_batch.previous_anchor.as_ref().map(|a| a.range.clone()), Some(6..11));
+    assert_eq!(conceal_batch.matched_previous, Some(1), "previous_key matches authored range from preedit into concealed state");
+    let conceal_peer = conceal_batch.highlights[0].as_ref().expect("concealed peer");
+    let conceal_word = conceal_batch.highlights[1].as_ref().expect("concealed word");
+    assert_eq!(conceal_peer.range, 5..5);
+    assert_eq!(conceal_word.range, 6..11);
+    assert!(conceal_peer.viewport_rect[0] < base_peer.viewport_rect[0] - 10.0);
+    assert!(conceal_word.viewport_rect[0] < base_word.viewport_rect[0] - 10.0);
+}

@@ -527,7 +527,7 @@ impl El {
             }
             return;
         }
-        if !inp.edit.has_display_transforms() {
+        if !inp.edit.has_display_transforms() && inp.edit.preedit().is_none() {
             t.cold.highlights.clone_from(&inp.highlights);
             return;
         }

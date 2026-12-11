@@ -123,11 +123,7 @@ impl RuntimeCore {
             if h.is_caret() {
                 if let Some([cx_s, cy_s, _, ch_s]) = pt.caret(h.start as usize) {
                     let style = crate::runtime::paint::helpers::highlight_caret_style(h);
-                    let caret_w = if (tk - 1.0).abs() <= 1e-5 {
-                        (style.width * s).round().max(1.0)
-                    } else {
-                        (style.width * s * tk).max(1.0)
-                    };
+                    let caret_w = crate::runtime::paint::helpers::caret_width_px(Some(style), tk, s);
                     let half = crate::runtime::paint::helpers::caret_center_offset_px(Some(style), caret_w);
                     let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
                     let cx = tf.ox + local_x;
@@ -197,12 +193,7 @@ impl RuntimeCore {
             && let Some([cx_s, cy_s, _, ch_s]) = pt.caret(byte)
         {
             let style = spec.cold.caret_style;
-            let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-            let caret_w = if (tk - 1.0).abs() <= 1e-5 {
-                (width_pt * s).round().max(1.0)
-            } else {
-                (width_pt * s * tk).max(1.0)
-            };
+            let caret_w = crate::runtime::paint::helpers::caret_width_px(style, tk, s);
             let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
             let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
             let cx = tf.ox + local_x;

@@ -19,6 +19,22 @@ pub(in crate::runtime) fn highlight_caret_style(h: &crate::text::TextHighlight) 
     .sanitized()
 }
 
+/// Painted caret bar width in device pixels for `style` at element scale `scale` and display
+/// scale `s`, applying integer pixel snapping at `scale == 1` and a `1 px` floor.
+#[inline]
+pub(in crate::runtime) fn caret_width_px(
+    style: Option<crate::CaretStyle>,
+    scale: f32,
+    s: f32,
+) -> f32 {
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    if (scale - 1.0).abs() <= 1e-5 {
+        (width_pt * s).round().max(1.0)
+    } else {
+        (width_pt * s * scale).max(1.0)
+    }
+}
+
 /// Horizontal centering shift (in device px or logical points matching `caret_w`'s units) for a
 /// custom-width caret. Returns `0.0` at the default 1.5 pt width so existing carets stay exact.
 #[inline]
@@ -67,12 +83,7 @@ pub(in crate::runtime) fn caret_pixel_rect(
     glide_x: Option<f32>,
     style: Option<crate::CaretStyle>,
 ) -> [f32; 4] {
-    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-    let caret_w = if (scale - 1.0).abs() <= 1e-5 {
-        (width_pt * s).round().max(1.0)
-    } else {
-        (width_pt * s * scale).max(1.0)
-    };
+    let caret_w = caret_width_px(style, scale, s);
     let half = caret_center_offset_px(style, caret_w);
     let unshifted_x = bb_x0 * scale;
     let local_x = if half > 0.0 { (unshifted_x - half).max(0.0) } else { unshifted_x };

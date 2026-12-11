@@ -201,6 +201,12 @@ impl ParagraphLayout {
         self.max_width.is_none().then_some(self.width)
     }
 
+    /// Paragraph owning content byte `at` (clamped to the last paragraph when past the end).
+    pub(crate) fn piece_at(&self, at: usize) -> Piece<'_> {
+        let k = self.paragraphs.partition_point(|q| q.end_byte() < at).min(self.paragraphs.len() - 1);
+        Piece::of_paragraph(k, &self.paragraphs[k], self.disjoint_spans, self.nowrap_rtl_width())
+    }
+
     /// Paragraphs whose byte range or trailing newline intersects `a..b`.
     pub(crate) fn paragraph_window(&self, a: usize, b: usize) -> impl Iterator<Item = Piece<'_>> {
         let (from, disjoint, nowrap_w) = (self.paragraphs.partition_point(|q| q.end_byte() < a), self.disjoint_spans, self.nowrap_rtl_width());

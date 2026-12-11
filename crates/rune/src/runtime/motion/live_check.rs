@@ -330,7 +330,11 @@ impl NodePrint {
                 (w.at, w.height.to_bits(), w.child).hash(h);
             }), None),
             ("highlights", |t| key(|h| for hl in &t.cold.highlights {
-                (hl.start, hl.end, hl.bg, hl.fg, hl.pad.to_bits(), &hl.key, hl.ring.map(|(c, w)| (c, w.to_bits()))).hash(h)
+                (
+                    hl.start, hl.end, hl.bg, hl.fg, hl.pad.to_bits(), &hl.key,
+                    hl.ring.map(|(c, w)| (c, w.to_bits())),
+                    hl.caret_width.to_bits(), hl.caret_inset.to_bits(), hl.caret_upstream,
+                ).hash(h)
             }), None),
             ("line fills", |t| key(|h| t.cold.line_fills.hash(h)), None),
             ("no-wrap ranges", |t| key(|h| t.cold.no_wrap_ranges.hash(h)), None),

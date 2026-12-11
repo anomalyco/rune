@@ -136,7 +136,7 @@ impl TextSystem {
             };
             let rows = if m.is_caret() {
                 let at = (m.start as usize).min(lazy.content.len());
-                let p = laid.view().piece_at(at);
+                let p = laid.piece_at(at);
                 if p.shaped { continue; }
                 let y = row(p, at);
                 (y, y)

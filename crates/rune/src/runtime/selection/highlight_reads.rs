@@ -7,6 +7,39 @@ mod types;
 
 pub use types::*;
 
+/// Maps a display-space [`TextHighlight`](crate::TextHighlight) range on node `n` back to its
+/// authored/model UTF-8 byte range, inverting active `text_input` display transforms or IME
+/// preedit and any static [`TextSpec`] display projection.
+fn authored_highlight_range(
+    n: &Node,
+    spec: &TextSpec,
+    h: &crate::text::TextHighlight,
+) -> std::ops::Range<usize> {
+    if let Some(inp) = n.input.as_deref()
+        && (inp.edit.has_display_transforms() || inp.edit.preedit().is_some())
+    {
+        let map = inp.edit.display_map_cow();
+        if h.is_caret() {
+            let at = map.display_to_model(h.start as usize);
+            return at..at;
+        }
+        let start = map.display_to_model(h.start as usize);
+        let end = map.display_to_model_start(h.end as usize).max(start);
+        return start..end;
+    }
+    if let Some(src) = spec.cold.source.as_deref() {
+        if h.is_caret() {
+            if let Some((a, _)) = src.inner_source_range(h.start, h.start) {
+                let at = a as usize;
+                return at..at;
+            }
+        } else if let Some((a, b)) = src.inner_source_range(h.start, h.end) {
+            return a as usize..b as usize;
+        }
+    }
+    h.start as usize..h.end as usize
+}
+
 /// Whether node `i` is inside scroll viewport `viewport` without crossing an `El::above` overlay
 /// boundary.
 fn in_viewport(nodes: &[Node], i: usize, viewport: usize) -> bool {
@@ -90,15 +123,15 @@ impl RuntimeCore {
                         let clamped = content.floor_char_boundary((h.start as usize).min(content.len()));
                         n.elided.is_none_or(|e| e.caret_byte(clamped, content.len()).is_some())
                     };
-                    return visible.then_some(HighlightAnchor {
+                    return visible.then(|| HighlightAnchor {
                         node: n.id,
-                        range: h.start as usize..h.end as usize,
+                        range: authored_highlight_range(n, spec, h),
                     });
                 }
                 let (da, db) = super::links::drawn(n, h.start, h.end);
-                ((da as usize).min(len) < (db as usize).min(len)).then_some(HighlightAnchor {
+                ((da as usize).min(len) < (db as usize).min(len)).then(|| HighlightAnchor {
                     node: n.id,
-                    range: h.start as usize..h.end as usize,
+                    range: authored_highlight_range(n, spec, h),
                 })
             })
         };
@@ -265,6 +298,7 @@ impl RuntimeCore {
             }
             for (slot, r) in boxes {
                 let hit = &hits[slot];
+                let range = authored_highlight_range(n, spec, hit.highlight);
                 let wx0 = r[0] + dx;
                 let wy0 = r[1] + dy;
                 let wx1 = r[2] + dx;
@@ -272,7 +306,7 @@ impl RuntimeCore {
                 let vp_line = [wx0 - vp_win[0], wy0 - vp_win[1], wx1 - wx0, wy1 - wy0];
                 let is_anchor = previous_anchor
                     .as_ref()
-                    .is_some_and(|a| a.node == n.id && a.range.start == hit.highlight.start as usize);
+                    .is_some_and(|a| a.node == n.id && a.range.start == range.start);
                 for &q_idx in &hit.queries {
                     match &mut accum[q_idx] {
                         Some(acc) => {
@@ -288,7 +322,7 @@ impl RuntimeCore {
                         slot_acc @ None => {
                             *slot_acc = Some(Accum {
                                 node: n.id,
-                                range: hit.highlight.start as usize..hit.highlight.end as usize,
+                                range: range.clone(),
                                 win_union: [wx0, wy0, wx1, wy1],
                                 lines: vec![vp_line],
                                 matched_anchor: is_anchor,

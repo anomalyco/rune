@@ -26,8 +26,9 @@ impl RuntimeCore {
             return None;
         }
         let z = z.max(1e-4);
+        let s = self.env.scale.max(1e-4);
         let style = crate::runtime::paint::helpers::highlight_caret_style(h);
-        let w_pt = style.width * z;
+        let w_pt = crate::runtime::paint::helpers::caret_width_px(Some(style), z, s) / s;
         let half_pt = crate::runtime::paint::helpers::caret_center_offset_px(Some(style), w_pt);
         let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
@@ -37,19 +38,18 @@ impl RuntimeCore {
             let [cx_s, cy_s, _, ch_s] = pt.caret(h.start as usize)?;
             let local_x = if half_pt > 0.0 { (cx_s * tf.sx - half_pt).max(0.0) } else { cx_s * tf.sx };
             let x0 = tf.ox + local_x;
-            let raw_h = (ch_s * tf.sy).max(1.0);
-            let (y0, h_pt) = crate::runtime::paint::helpers::caret_vertical_span(
-                tf.oy + cy_s * tf.sy,
-                raw_h,
+            let raw_h_px = (ch_s * tf.sy * s).max(1.0);
+            let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
+                (tf.oy + cy_s * tf.sy) * s,
+                raw_h_px,
                 z,
-                1.0,
+                s,
                 Some(style),
             );
-            return Some([x0, y0, x0 + w_pt, y0 + h_pt]);
+            return Some([x0, y0_px / s, x0 + w_pt, (y0_px + h_px) / s]);
         }
         let laid = n.text_layout()?;
         let flow = laid.view();
-        let s = self.env.scale;
         let [mut ox, oy] = super::links::origin(ins, spec, flow, rect, s, z);
         if let Some(inp) = n.input.as_deref()
             && inp.single_line
@@ -68,10 +68,14 @@ impl RuntimeCore {
         let unshifted_x = bb.x0 as f32 / px;
         let local_x = if half_pt > 0.0 { (unshifted_x - half_pt).max(0.0) } else { unshifted_x };
         let x0 = ox + local_x;
-        let line_y = oy + bb.y0 as f32 / px;
-        let line_h = line_h_px / px;
-        let (y0, h_pt) = crate::runtime::paint::helpers::caret_vertical_span(line_y, line_h, z, 1.0, Some(style));
-        Some([x0, y0, x0 + w_pt, y0 + h_pt])
+        let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
+            oy * s + bb.y0 as f32 * z,
+            line_h_px * z,
+            z,
+            s,
+            Some(style),
+        );
+        Some([x0, y0_px / s, x0 + w_pt, (y0_px + h_px) / s])
     }
 
     /// Like [`Self::highlight_boxes_in`], laying out only highlights `wanted` selects.
