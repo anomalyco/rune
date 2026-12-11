@@ -389,3 +389,69 @@ fn dead_device_publish_preserves_gpu_only_cpu_pixels() {
         "dead-device publish must not fire a bogus wake"
     );
 }
+
+#[test]
+fn device_key_zero_and_u64_max_report_residency_handle_and_pending_reload() {
+    for dev_key in [0u64, u64::MAX] {
+        let (uploader, rx) = MockUploader::new(dev_key);
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let cache = ImageCache::new(Arc::new(move || {
+            wake_tx.send(()).ok();
+        }));
+        let png = {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, 300, 200);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[180, 70, 220, 255].repeat(300 * 200))
+                .unwrap();
+            drop(writer);
+            out
+        };
+        let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
+        assert_eq!(img.wait(), Ok([300, 200]));
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial decode wake");
+
+        img.warm();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("warm enqueues payload for sentinel device_key");
+        let payloads = uploader.take_payloads();
+        assert_eq!(payloads.len(), 1);
+        let slot_weak = payloads[0]
+            .publish(dev_key, Arc::downgrade(&uploader.alive), Arc::new(dev_key))
+            .expect("publish on sentinel device_key must succeed");
+        assert!(img.is_resident(), "device_key {dev_key}: is_resident must be true");
+        assert!(
+            img.is_resident_on(dev_key),
+            "device_key {dev_key}: is_resident_on must be true"
+        );
+        assert_eq!(img.decoded_bytes(), 0);
+        wake_rx.try_recv().expect("publish fires wake");
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(dev_key));
+        let placed = atlas
+            .place(img.pixels(), [64.0, 64.0])
+            .expect("warmed gpu_only image must place on sentinel device_key");
+        assert!(
+            atlas.page_gpu_handle(placed.page, dev_key).is_some(),
+            "device_key {dev_key}: page_gpu_handle must return published handle"
+        );
+
+        let slot = slot_weak.upgrade().expect("slot alive");
+        slot.note_pending_reload(Some(dev_key));
+        assert_eq!(
+            slot.take_pending_reload_device(),
+            Some(Some(dev_key)),
+            "device_key {dev_key}: pending reload target must round-trip without sentinel collision"
+        );
+        assert_eq!(slot.take_pending_reload_device(), None);
+        slot.note_pending_reload(None);
+        assert_eq!(slot.take_pending_reload_device(), Some(None));
+    }
+}

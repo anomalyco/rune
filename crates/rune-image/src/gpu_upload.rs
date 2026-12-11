@@ -7,7 +7,7 @@
 //! [`GpuImageHandle`] into the image's [`GpuResidentSlot`] and wake subscribed windows.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::{BlockFormat, ColorGamut, Decoded, DecodedSlot, GpuOnlyImage, ImageId, State};
@@ -72,22 +72,30 @@ impl ResidentEntry {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum PendingReload {
+    #[default]
+    None,
+    Device(u64),
+    All,
+}
+
 #[derive(Default)]
 struct GpuResidentInner {
     entries: Vec<ResidentEntry>,
     /// `(device_key, generation)` pairs currently queued or uploading on a worker thread.
     in_flight: Vec<(u64, u64)>,
-    /// Target `device_key` awaiting an async `with_gpu_only(true)` reload before GPU upload
-    /// (`0` = none, `u64::MAX` = all live devices).
-    pending_reload_device: u64,
+    /// Target device awaiting an async `with_gpu_only(true)` reload before GPU upload.
+    pending_reload: PendingReload,
 }
 
 /// Per-image off-UI-thread GPU residency slot, shared by [`State`] and [`crate::Pixels`].
 ///
-/// An `AtomicU64` mirrors the most recently published live `device_key` (or `0` when empty) so
-/// non-resident checks take a single lock-free `Acquire` load.
+/// An `AtomicBool` mirrors whether at least one live GPU entry is published so non-resident
+/// checks take a single lock-free `Acquire` load without reserving any sentinel `device_key`
+/// value (the first `DeviceKey::next()` in a process is `0`).
 pub struct GpuResidentSlot {
-    resident_device: AtomicU64,
+    has_resident: AtomicBool,
     warm_requested: AtomicBool,
     inner: Mutex<GpuResidentInner>,
 }
@@ -95,7 +103,7 @@ pub struct GpuResidentSlot {
 impl GpuResidentSlot {
     pub(crate) fn new() -> Self {
         Self {
-            resident_device: AtomicU64::new(0),
+            has_resident: AtomicBool::new(false),
             warm_requested: AtomicBool::new(false),
             inner: Mutex::new(GpuResidentInner::default()),
         }
@@ -113,26 +121,26 @@ impl GpuResidentSlot {
 
     pub(crate) fn note_pending_reload(&self, target_device: Option<u64>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending_reload_device = match (inner.pending_reload_device, target_device) {
-            (0, Some(k)) => k,
-            (_, None) => u64::MAX,
-            (prev, Some(k)) if prev == k => k,
-            _ => u64::MAX,
+        inner.pending_reload = match (inner.pending_reload, target_device) {
+            (PendingReload::None, Some(k)) => PendingReload::Device(k),
+            (_, None) => PendingReload::All,
+            (PendingReload::Device(prev), Some(k)) if prev == k => PendingReload::Device(k),
+            _ => PendingReload::All,
         };
     }
 
     pub(crate) fn take_pending_reload_device(&self) -> Option<Option<u64>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match std::mem::replace(&mut inner.pending_reload_device, 0) {
-            0 => None,
-            u64::MAX => Some(None),
-            k => Some(Some(k)),
+        match std::mem::take(&mut inner.pending_reload) {
+            PendingReload::None => None,
+            PendingReload::All => Some(None),
+            PendingReload::Device(k) => Some(Some(k)),
         }
     }
 
     /// Prunes entries whose owning device is lost or dropped, returning dead handles to drop
     /// outside `self.inner`.
-    fn prune_dead(inner: &mut GpuResidentInner, mirror: &AtomicU64) -> Vec<GpuImageHandle> {
+    fn prune_dead(inner: &mut GpuResidentInner, has_resident: &AtomicBool) -> Vec<GpuImageHandle> {
         let mut dead = Vec::new();
         let mut i = 0;
         while i < inner.entries.len() {
@@ -142,19 +150,18 @@ impl GpuResidentSlot {
                 dead.push(inner.entries.swap_remove(i).handle);
             }
         }
-        let next = inner.entries.last().map_or(0, |e| e.device_key);
-        mirror.store(next, Ordering::Release);
+        has_resident.store(!inner.entries.is_empty(), Ordering::Release);
         dead
     }
 
     /// Returns the published live GPU handle for `(device_key, generation)`, if resident.
     pub(crate) fn get_handle(&self, device_key: u64, generation: u64) -> Option<GpuImageHandle> {
-        if self.resident_device.load(Ordering::Acquire) == 0 {
+        if !self.has_resident.load(Ordering::Acquire) {
             return None;
         }
         let (found, dead) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let dead = Self::prune_dead(&mut inner, &self.resident_device);
+            let dead = Self::prune_dead(&mut inner, &self.has_resident);
             let found = inner
                 .entries
                 .iter()
@@ -169,12 +176,12 @@ impl GpuResidentSlot {
     /// Returns any published live GPU handle matching `generation` (used when `ImageAtlas` has not
     /// yet bound to a specific `device_key`, e.g. on frame 0 after `Image::warm()`).
     pub(crate) fn get_any_live_handle(&self, generation: u64) -> Option<(u64, GpuImageHandle)> {
-        if self.resident_device.load(Ordering::Acquire) == 0 {
+        if !self.has_resident.load(Ordering::Acquire) {
             return None;
         }
         let (found, dead) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let dead = Self::prune_dead(&mut inner, &self.resident_device);
+            let dead = Self::prune_dead(&mut inner, &self.has_resident);
             let found = inner
                 .entries
                 .iter()
@@ -188,12 +195,12 @@ impl GpuResidentSlot {
 
     /// Whether this image currently has a live published GPU texture on `device_key`.
     pub(crate) fn is_resident_on(&self, device_key: u64) -> bool {
-        if self.resident_device.load(Ordering::Acquire) == 0 {
+        if !self.has_resident.load(Ordering::Acquire) {
             return false;
         }
         let (ok, dead) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let dead = Self::prune_dead(&mut inner, &self.resident_device);
+            let dead = Self::prune_dead(&mut inner, &self.has_resident);
             let ok = inner.entries.iter().any(|e| e.device_key == device_key);
             (ok, dead)
         };
@@ -204,12 +211,12 @@ impl GpuResidentSlot {
     /// Whether this image has a live published GPU texture and no live registered uploader is
     /// still mid-upload for it.
     pub(crate) fn is_resident(&self) -> bool {
-        if self.resident_device.load(Ordering::Acquire) == 0 {
+        if !self.has_resident.load(Ordering::Acquire) {
             return false;
         }
         let (has_live, in_flight_devices, dead) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let dead = Self::prune_dead(&mut inner, &self.resident_device);
+            let dead = Self::prune_dead(&mut inner, &self.has_resident);
             let has_live = !inner.entries.is_empty();
             let in_flight_devices: Vec<u64> = if has_live && !inner.in_flight.is_empty() {
                 inner.in_flight.iter().map(|&(k, _)| k).collect()
@@ -229,7 +236,7 @@ impl GpuResidentSlot {
     pub(crate) fn is_resident_or_in_flight(&self, device_key: u64, generation: u64) -> bool {
         let (active, dead) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let dead = Self::prune_dead(&mut inner, &self.resident_device);
+            let dead = Self::prune_dead(&mut inner, &self.has_resident);
             let active = inner
                 .entries
                 .iter()
@@ -248,7 +255,7 @@ impl GpuResidentSlot {
     pub(crate) fn try_begin_upload(&self, device_key: u64, generation: u64) -> bool {
         let (started, dead) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let dead = Self::prune_dead(&mut inner, &self.resident_device);
+            let dead = Self::prune_dead(&mut inner, &self.has_resident);
             let already_resident = inner
                 .entries
                 .iter()
@@ -270,7 +277,11 @@ impl GpuResidentSlot {
 
     /// Atomically publishes a completed GPU texture handle for `(device_key, generation)` and
     /// drops any replaced or dead handles outside the lock.
-    pub(crate) fn publish(
+    ///
+    /// When `alive` is true, keeps `(device_key, generation)` in `in_flight` until the caller
+    /// finishes releasing `with_gpu_only(true)` CPU pixels and calls [`Self::finish_in_flight`];
+    /// when `alive` is false, clears `in_flight` immediately.
+    pub(crate) fn publish_entry(
         &self,
         device_key: u64,
         generation: u64,
@@ -280,10 +291,7 @@ impl GpuResidentSlot {
         let mut dropped = Vec::new();
         let published = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            dropped.extend(Self::prune_dead(&mut inner, &self.resident_device));
-            inner
-                .in_flight
-                .retain(|&(k, g)| !(k == device_key && g == generation));
+            dropped.extend(Self::prune_dead(&mut inner, &self.has_resident));
             let mut i = 0;
             while i < inner.entries.len() {
                 if inner.entries[i].device_key == device_key {
@@ -299,17 +307,29 @@ impl GpuResidentSlot {
                     handle,
                     alive,
                 });
-                self.resident_device.store(device_key, Ordering::Release);
+                self.has_resident.store(true, Ordering::Release);
                 true
             } else {
+                inner
+                    .in_flight
+                    .retain(|&(k, g)| !(k == device_key && g == generation));
                 dropped.push(handle);
-                let next = inner.entries.last().map_or(0, |e| e.device_key);
-                self.resident_device.store(next, Ordering::Release);
+                self.has_resident
+                    .store(!inner.entries.is_empty(), Ordering::Release);
                 false
             }
         };
         drop(dropped);
         published
+    }
+
+    /// Clears `(device_key, generation)` from `in_flight` once publication and CPU-RAM release
+    /// have completed.
+    pub(crate) fn finish_in_flight(&self, device_key: u64, generation: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .in_flight
+            .retain(|&(k, g)| !(k == device_key && g == generation));
     }
 
     /// Clears an aborted or failed in-flight upload attempt so a later draw or `warm()` can retry.
@@ -335,8 +355,8 @@ impl GpuResidentSlot {
                     i += 1;
                 }
             }
-            let next = inner.entries.last().map_or(0, |e| e.device_key);
-            self.resident_device.store(next, Ordering::Release);
+            self.has_resident
+                .store(!inner.entries.is_empty(), Ordering::Release);
         }
         drop(dropped);
     }
@@ -425,12 +445,13 @@ impl GpuUploadPayload {
         handle: GpuImageHandle,
     ) -> Option<Weak<GpuResidentSlot>> {
         let slot = self.slot.upgrade()?;
-        if !slot.publish(device_key, self.generation, alive, handle) {
+        if !slot.publish_entry(device_key, self.generation, alive, handle) {
             return None;
         }
         if let Some(gpu_only) = &self.gpu_only {
             gpu_only.release_cpu(&self.decoded);
         }
+        slot.finish_in_flight(device_key, self.generation);
         if let Some(state) = self.state.upgrade() {
             state.pixels.notify_all();
         }
