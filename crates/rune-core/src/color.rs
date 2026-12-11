@@ -301,6 +301,39 @@ impl Color {
     pub const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
     pub const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
+    /// Packed 24-bit sRGB `0xRRGGBB` with opaque alpha (`1.0`), decoded to linear sRGB.
+    ///
+    /// The top 8 bits of `rgb` are ignored.
+    #[inline]
+    pub fn srgb(rgb: u32) -> Color {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        Self::srgb_u8(r, g, b)
+    }
+
+    /// Packed 32-bit sRGB `0xRRGGBBAA` with straight alpha, decoded to linear sRGB.
+    #[inline]
+    pub fn srgba(rgba: u32) -> Color {
+        let [r, g, b, a] = rgba.to_be_bytes();
+        Self::srgba_u8(r, g, b, a)
+    }
+
+    /// 8-bit sRGB channels `(r, g, b)` with opaque alpha (`1.0`), decoded to linear sRGB.
+    #[inline]
+    pub fn srgb_u8(r: u8, g: u8, b: u8) -> Color {
+        Self::srgba_u8(r, g, b, u8::MAX)
+    }
+
+    /// 8-bit sRGB channels `(r, g, b)` and straight 8-bit alpha `a`, decoded to linear sRGB.
+    #[inline]
+    pub fn srgba_u8(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color {
+            r: srgb_decode(f32::from(r) / 255.0),
+            g: srgb_decode(f32::from(g) / 255.0),
+            b: srgb_decode(f32::from(b) / 255.0),
+            a: f32::from(a) / 255.0,
+        }
+    }
+
     pub fn alpha(self, a: f32) -> Color {
         Color { a, ..self }
     }
@@ -494,17 +527,16 @@ pub fn hex(s: &str) -> Option<Color> {
     if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let p = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok().map(|v| v as f32 / 255.0);
-    let (r, g, b, a) = match h.len() {
+    let p = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok();
+    match h.len() {
         3 => {
-            let q = |i: usize| u8::from_str_radix(h.get(i..i + 1)?, 16).ok().map(|v| (v * 17) as f32 / 255.0);
-            (q(0)?, q(1)?, q(2)?, 1.0)
+            let q = |i: usize| u8::from_str_radix(h.get(i..i + 1)?, 16).ok().map(|v| v * 17);
+            Some(Color::srgb_u8(q(0)?, q(1)?, q(2)?))
         }
-        6 => (p(0)?, p(2)?, p(4)?, 1.0),
-        8 => (p(0)?, p(2)?, p(4)?, p(6)?),
-        _ => return None,
-    };
-    Some(Color { r: srgb_decode(r), g: srgb_decode(g), b: srgb_decode(b), a })
+        6 => Some(Color::srgb_u8(p(0)?, p(2)?, p(4)?)),
+        8 => Some(Color::srgba_u8(p(0)?, p(2)?, p(4)?, p(6)?)),
+        _ => None,
+    }
 }
 
 /// Source-over of premultiplied `top` onto premultiplied `bottom`.
@@ -554,5 +586,84 @@ mod mix_premul_tests {
         assert!((half.a - a).abs() < 1e-6);
         assert!((half.r - 0.5 * 0.5 / a).abs() < 1e-6 && (half.b - 1.0 * 0.5 / a).abs() < 1e-6);
         assert_eq!(red.mix_premul(blue, 0.0), Color { a: 0.5, ..red }, "no transparency to collapse");
+    }
+}
+
+#[cfg(test)]
+mod srgb_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_constructors_match_hex_and_linear_endpoints() {
+        assert_eq!(Color::srgb(0x000000), Color::BLACK);
+        assert_eq!(Color::srgb_u8(0, 0, 0), Color::BLACK);
+        assert_eq!(Color::srgb(0xFFFFFF), Color::WHITE);
+        assert_eq!(Color::srgb_u8(255, 255, 255), Color::WHITE);
+        assert_eq!(Color::srgba(0x00000000), Color::TRANSPARENT);
+        assert_eq!(Color::srgba_u8(0, 0, 0, 0), Color::TRANSPARENT);
+        assert_eq!(Color::srgba(0xFFFFFFFF), Color::WHITE);
+        assert_eq!(Color::srgba_u8(255, 255, 255, 255), Color::WHITE);
+
+        // Mid-gray 0x808080 decodes through the sRGB transfer function (~0.21586 linear, not 0.5).
+        let mid = Color::srgb(0x808080);
+        let expected_mid = srgb_decode(128.0 / 255.0);
+        assert_eq!(mid, Color::srgb_u8(0x80, 0x80, 0x80));
+        assert_eq!(crate::hex("#808080"), Some(mid));
+        assert_eq!(mid, Color { r: expected_mid, g: expected_mid, b: expected_mid, a: 1.0 });
+        assert!((mid.r - 0.215_860_5).abs() < 1e-6);
+
+        // Upper byte of packed 24-bit RGB is ignored.
+        assert_eq!(Color::srgb(0xFF123456), Color::srgb(0x123456));
+        assert_eq!(Color::srgb(0xAAFFFFFF), Color::WHITE);
+
+        let samples = [
+            ("#000000", 0x000000, (0x00, 0x00, 0x00)),
+            ("#ffffff", 0xFFFFFF, (0xFF, 0xFF, 0xFF)),
+            ("#808080", 0x808080, (0x80, 0x80, 0x80)),
+            ("#0a0b0c", 0x0A0B0C, (0x0A, 0x0B, 0x0C)),
+            ("#ff0000", 0xFF0000, (0xFF, 0x00, 0x00)),
+            ("#00ff00", 0x00FF00, (0x00, 0xFF, 0x00)),
+            ("#0000ff", 0x0000FF, (0x00, 0x00, 0xFF)),
+            ("#ff8800", 0xFF8800, (0xFF, 0x88, 0x00)),
+            ("#3b63fb", 0x3B63FB, (0x3B, 0x63, 0xFB)),
+            ("#123456", 0x123456, (0x12, 0x34, 0x56)),
+        ];
+        for (h, packed, (r, g, b)) in samples {
+            let from_packed = Color::srgb(packed);
+            let from_u8 = Color::srgb_u8(r, g, b);
+            assert_eq!(from_packed, from_u8, "srgb vs srgb_u8 for {h}");
+            assert_eq!(crate::hex(h), Some(from_packed), "hex vs srgb for {h}");
+            assert_eq!(from_packed.a, 1.0, "opaque alpha for {h}");
+        }
+    }
+
+    #[test]
+    fn srgba_constructors_match_hex_and_keep_linear_alpha() {
+        let samples = [
+            ("#00000000", 0x00000000, (0x00, 0x00, 0x00, 0x00)),
+            ("#ffffff00", 0xFFFFFF00, (0xFF, 0xFF, 0xFF, 0x00)),
+            ("#80808080", 0x80808080, (0x80, 0x80, 0x80, 0x80)),
+            ("#ff880080", 0xFF880080, (0xFF, 0x88, 0x00, 0x80)),
+            ("#123456cc", 0x123456CC, (0x12, 0x34, 0x56, 0xCC)),
+            ("#3b63fbff", 0x3B63FBFF, (0x3B, 0x63, 0xFB, 0xFF)),
+        ];
+        for (h, packed, (r, g, b, a)) in samples {
+            let from_packed = Color::srgba(packed);
+            let from_u8 = Color::srgba_u8(r, g, b, a);
+            let expected_a = f32::from(a) / 255.0;
+            assert_eq!(from_packed, from_u8, "srgba vs srgba_u8 for {h}");
+            assert_eq!(crate::hex(h), Some(from_packed), "hex vs srgba for {h}");
+            assert_eq!(from_packed, Color::srgb_u8(r, g, b).alpha(expected_a), "alpha for {h}");
+            assert_eq!(from_packed.hex(), h, "hex round-trip for {h}");
+        }
+
+        // Exhaustive 8-bit greyscale round-trip across linear and gamma segments.
+        for v in 0..=255u8 {
+            let packed = (u32::from(v) << 16) | (u32::from(v) << 8) | u32::from(v);
+            let c = Color::srgb(packed);
+            assert_eq!(c, Color::srgb_u8(v, v, v));
+            assert_eq!(hex(&format!("#{v:02x}{v:02x}{v:02x}")), Some(c));
+            assert_eq!(c.hex(), format!("#{v:02x}{v:02x}{v:02x}ff"));
+        }
     }
 }
