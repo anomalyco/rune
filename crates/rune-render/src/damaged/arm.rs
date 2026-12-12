@@ -474,11 +474,23 @@ impl Renderer {
                 }
                 let compositor = this.armed_for_compositor();
                 this.check_cycle_slots(compositor, slots, instances)?;
-                let cull = this.cached_by_paint(
-                    (paint, size),
-                    |d| &mut d.cycle,
-                    || cycle_cull(instances, slots, size).map(std::sync::Arc::new),
-                )?;
+                // A patched `Kind::Layer` slot can cross the `is_plain_inline_layer` boundary
+                // (e.g. `opacity 1.0 <-> 0.5`) within the same `paint`, changing unit topology
+                // and `layers_reached`; invalidate `d.cycle` and recompute rather than reusing
+                // a stale cached cull.
+                let has_layer_slot = slots
+                    .iter()
+                    .any(|&s| instances.get(s as usize).is_some_and(|i| i.kind() == Some(Kind::Layer)));
+                let cull = if has_layer_slot {
+                    lock(&this.damage).cycle = None;
+                    cycle_cull(instances, slots, size).map(std::sync::Arc::new)?
+                } else {
+                    this.cached_by_paint(
+                        (paint, size),
+                        |d| &mut d.cycle,
+                        || cycle_cull(instances, slots, size).map(std::sync::Arc::new),
+                    )?
+                };
                 this.check_u32_rects_in_place(compositor, &cull.0, size, hazards::min_slot(slots))?;
                 Ok((cull, ()))
             },

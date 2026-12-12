@@ -1,5 +1,6 @@
 //! In-place patching of cached units for loop-stepped frames.
 
+use super::bounds::is_plain_inline_layer;
 use super::{Instance, Kind, Units, effect_pixel_bounds, rect_union, unit_bounds, units, units_into};
 
 #[inline]
@@ -7,16 +8,20 @@ pub(in crate::damaged) fn is_layer_marker(inst: &Instance) -> bool {
     matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd))
 }
 
-/// Whether `a` and `b` differ in any field that can change `units` bounds (`rect`, `clip`,
-/// `params`, `uv`, or for `Kind::Layer`, transform fields `border` and `fill[..3]`, while keeping
-/// `fill[3]` opacity-only cycles on the geometry-unchanged fast path).
+/// Whether `a` and `b` differ in any field that can change `units` bounds or inline/collapsed
+/// layer topology (`rect`, `clip`, `params`, `uv`, or for `Kind::Layer`, transform fields
+/// `border` and `fill[..3]`, or a plain-inline classification flip such as `opacity` crossing
+/// `1.0` or `fade`/`radii[3]` changing, while keeping strictly non-inline `fill[3]` opacity-only
+/// cycles on the geometry-unchanged fast path).
 #[inline]
 pub fn loop_instance_geom_changed(a: &Instance, b: &Instance) -> bool {
     if a.rect != b.rect || a.clip != b.clip || a.params != b.params || a.uv != b.uv {
         return true;
     }
     (a.kind() == Some(Kind::Layer) || b.kind() == Some(Kind::Layer))
-        && (a.border != b.border || a.fill[..3] != b.fill[..3])
+        && (a.border != b.border
+            || a.fill[..3] != b.fill[..3]
+            || is_plain_inline_layer(a) != is_plain_inline_layer(b))
 }
 
 pub(super) fn layer_scope_bounds(instances: &[Instance], start: usize, end: usize, w: i32, h: i32) -> [i32; 4] {
