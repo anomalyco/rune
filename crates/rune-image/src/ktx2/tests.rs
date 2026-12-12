@@ -669,8 +669,6 @@ fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
         "warm level-0 width while a follower stays alive must not re-decode the KTX2 body"
     );
     drop(last_follower);
-
     drop(still_lv0);
-    drop(held);
     std::fs::remove_dir_all(&dir).ok();
 }

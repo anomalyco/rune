@@ -508,24 +508,23 @@ fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
         "16 64×64 tails must fill exactly one 256×256 RGBA8 tail page"
     );
 
-    struct Grid {
-        imgs: Vec<Image>,
-    }
-    impl App for Grid {
-        fn build(&mut self, _: &Env) -> crate::El {
-            let mut r = row();
-            for img in &self.imgs {
-                r = r.child(el().w(32.0).h(32.0).pixels(img.pixels().clone()));
+    let dev_key = gpu.device_key().as_u64();
+    let mut rt = Runtime::new(
+        imgs.clone(),
+        |items, _| {
+            let mut r = row().size(512.0, 64.0).fill(Color::BLACK);
+            for img in items {
+                r = r.child(el().size(32.0, 32.0).pixels(img.pixels()));
             }
             r
-        }
-    }
-
-    let mut rt = Runtime::new(
-        AppSpec::new(Grid { imgs: imgs.clone() }).size(512.0, 64.0),
+        },
+        (512.0, 64.0),
+        Env::new(true, 1.0),
     );
+    rt.images.set_backing(crate::pixels::Backing::Gpu);
+    rt.images.set_gpu_device_key(Some(dev_key));
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, 512, 64);
+    let target = Offscreen::with_format(&gpu.device, 512, 64, OFFSCREEN_FORMAT);
 
     // Frame 1 (serial 1): submit draw sampling all 16 slots on tail page 0 without waiting yet.
     rt.frame(0.0);
@@ -545,7 +544,7 @@ fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
     // then encode frame 2 sampling the remaining 8 slots on page 0 WITHOUT submitting enc2 yet so
     // page 0 stays non-idle (`uses.active > 0`) even after serial 1 completes on the GPU!
     imgs.drain(0..8);
-    rt.state.imgs = imgs.clone();
+    rt.state = imgs.clone();
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
@@ -583,7 +582,7 @@ fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
 
     // Finish frame 2 cleanly, then draw the 8 newly packed images and verify exact pixels.
     renderer.submit(&gpu.queue, enc2);
-    rt.state.imgs = new_imgs;
+    rt.state = new_imgs;
     rt.invalidate();
     rt.frame(2.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);

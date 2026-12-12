@@ -157,7 +157,7 @@ struct MockTailUploader {
     live_leases: Arc<AtomicUsize>,
     tail_publishes: AtomicUsize,
     publish_threads: Mutex<Vec<ThreadId>>,
-    shared_tex: Arc<u64>,
+    shared_tex: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 impl MockTailUploader {
