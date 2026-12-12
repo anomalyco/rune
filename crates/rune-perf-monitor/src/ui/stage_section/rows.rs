@@ -3,10 +3,13 @@
 
 use std::fmt::Write as _;
 
+use rune::{Color, Direction, El, Side, TextStyle, row, text};
 use rune_perf::live::CacheCounts;
 
 use crate::ui::PerfSpanEntry;
 use crate::ui::format::{format_1, format_2};
+use crate::ui::sections::right_cell;
+use crate::ui::theme::typo;
 use crate::ui::waterfall::{WATERFALL_STAGE_LABELS, WaterfallData};
 
 const MAX_TOOLTIP_LINE_CHARS: usize = 72;
@@ -124,12 +127,17 @@ pub(crate) fn format_cache_whole(counts: CacheCounts) -> (String, bool) {
 }
 
 /// Concise two-line hover tooltip for a single cache readout (`Memo`, `Paint`, `App`).
+/// Formats only the displayed hit-rate tenths and coldness threshold so monotonic hit/miss
+/// counter ticks never invalidate the memoized cache footer.
 pub(crate) fn format_cache_tooltip(name: &str, counts: CacheCounts) -> String {
-    let total = counts.total();
     match counts.hit_rate().filter(|r| r.is_finite()) {
         Some(rate) => {
             let pct = (rate * 100.0).clamp(0.0, 100.0);
-            format!("{name}\n{}/{total} hits ({pct:.1}%)", counts.hits)
+            if counts.total() >= 50 && pct < 85.0 {
+                format!("{name}\n{pct:.1}% hit rate (cold < 85%)")
+            } else {
+                format!("{name}\n{pct:.1}% hit rate")
+            }
         }
         None => format!("{name}\nNo samples yet"),
     }
@@ -224,4 +232,105 @@ pub(crate) fn format_top_span_label(
         }
     }
     clean_name.to_owned()
+}
+
+#[inline]
+pub(super) fn nowrap_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
+    text(content)
+        .font(font)
+        .color(color)
+        .nowrap()
+        .dir(Direction::Ltr)
+}
+
+#[inline]
+fn truncate_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
+    text(content)
+        .font(font)
+        .color(color)
+        .nowrap()
+        .truncate()
+        .shrink()
+        .min_w(0.0)
+        .dir(Direction::Ltr)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_wf_row(
+    key: String,
+    label: &'static str,
+    lbl_font: TextStyle,
+    lbl_color: Color,
+    track: El,
+    ms: f64,
+    val_color: Color,
+    tip: String,
+    row_h: f32,
+    gap_x: f32,
+    label_col_w: f32,
+    ms_col_w: f32,
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(row_h)
+        .gap(gap_x)
+        .items_center()
+        .shrink_by(0.0)
+        .help(tip)
+        .help_delay(0.0)
+        .help_side(Side::Top)
+        .child(
+            row()
+                .w(label_col_w)
+                .shrink_by(0.0)
+                .items_center()
+                .child(nowrap_ltr(label, lbl_font, lbl_color)),
+        )
+        .child(track)
+        .child(right_cell(
+            ms_col_w,
+            nowrap_ltr(format_2(Some(ms)), typo::ROW_VALUE_NARROW, val_color),
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_blame_row(
+    key: String,
+    arrow_color: Color,
+    label: impl rune::IntoTextStr,
+    label_font: TextStyle,
+    label_color: Color,
+    ms_text: Option<(String, Color)>,
+    tooltip: String,
+    row_h: f32,
+    gap_x: f32,
+    ms_col_w: f32,
+) -> El {
+    let left = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .items_center()
+        .child(nowrap_ltr("↳", typo::ROW_LABEL_NARROW, arrow_color).shrink_by(0.0))
+        .child(truncate_ltr(label, label_font, label_color).grow(1.0));
+    let mut r = row()
+        .key(key)
+        .w_full()
+        .h(row_h)
+        .gap(gap_x)
+        .items_center()
+        .shrink_by(0.0)
+        .help(tooltip)
+        .help_delay(0.0)
+        .help_side(Side::Top)
+        .child(left);
+    if let Some((val, val_color)) = ms_text {
+        r = r.child(right_cell(
+            ms_col_w,
+            nowrap_ltr(val, typo::ROW_VALUE_NARROW, val_color),
+        ));
+    }
+    r
 }

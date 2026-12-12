@@ -111,6 +111,7 @@ pub(crate) fn format_1_key(v: Option<f64>) -> u64 {
 }
 
 /// Zero-allocation memo key matching [`format_2`] for every `f64` (including binary64 tie edges).
+#[cfg(test)]
 pub(crate) fn format_2_key(v: Option<f64>) -> u64 {
     key(ZEROS[2], |f| write_fixed(f, v, 2))
 }
