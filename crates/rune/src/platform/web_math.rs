@@ -19,6 +19,7 @@ pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
 pub(crate) mod startup;
+pub(crate) mod touch_selection;
 pub(crate) mod viewport_keyboard;
 pub(crate) mod wasm_worker;
 
