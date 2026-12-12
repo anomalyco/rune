@@ -89,9 +89,7 @@ impl Renderer {
             }
             let covered = |sr: &[u32; 4]| {
                 let r_i32 = [sr[0] as i32, sr[1] as i32, sr[2] as i32, sr[3] as i32];
-                r_i32[2] <= r_i32[0]
-                    || r_i32[3] <= r_i32[1]
-                    || rects.iter().any(|r| super::rect_covers(r, &r_i32))
+                r_i32[2] <= r_i32[0] || r_i32[3] <= r_i32[1] || super::rect_covers(rects, &r_i32)
             };
             if !s.active_damage_rects().iter().all(covered) {
                 return Err("surface");

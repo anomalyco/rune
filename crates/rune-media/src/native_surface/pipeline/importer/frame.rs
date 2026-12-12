@@ -77,6 +77,9 @@ impl SurfaceImporter {
         revision: u64,
         byte_dirty: Option<&ByteFrameDirty>,
     ) -> Result<Option<Arc<Imported>>, String> {
+        if !matches!(frame.source, Source::Bytes(_)) {
+            return self.import_for_draw(queue, surface, frame);
+        }
         let key = surface.key();
         if let Some(entry) = self.cache.get(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)

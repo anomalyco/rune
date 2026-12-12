@@ -270,11 +270,11 @@ pub struct Building {
     feature = "web-video"
 ))]
 #[derive(Default)]
-pub(super) struct SurfaceExtras {
-    pub(super) staging: Option<rune_staging::Staging>,
-    pub(super) byte_rings: byte_ring::ByteRingPool,
-    pub(super) damage: damage::SurfaceDamageTracker,
-    pub(super) quiet_prepares: u32,
+struct SurfaceExtras {
+    staging: Option<rune_staging::Staging>,
+    byte_rings: byte_ring::ByteRingPool,
+    damage: damage::SurfaceDamageTracker,
+    quiet_prepares: u32,
 }
 
 #[cfg(any(
@@ -507,12 +507,12 @@ impl SurfaceRenderer {
     }
 
     #[inline]
-    pub(super) fn extras_mut(&mut self) -> &mut SurfaceExtras {
+    fn extras_mut(&mut self) -> &mut SurfaceExtras {
         self.staging.get_or_insert_with(Default::default)
     }
 
     #[inline]
-    pub(super) fn staging_handle(&self) -> Option<&rune_staging::Staging> {
+    fn staging_handle(&self) -> Option<&rune_staging::Staging> {
         self.staging.as_deref().and_then(|e| e.staging.as_ref())
     }
 

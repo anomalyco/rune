@@ -182,7 +182,10 @@ impl Damage {
     /// rectangles (`[x0, y0, x1, y1]` in device pixels) when a non-punched `NativeSurface`
     /// advances, moves, or closes while keeping stationary `NativeSurface`s at zero damage.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
     pub(crate) fn plan_with_images_and_surfaces_inline(
         &mut self,
         prev: Option<&[Instance]>,
@@ -374,6 +377,7 @@ impl Damage {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole_prefix_scroll_inline(
         &mut self,
         prev: Option<&[Instance]>,

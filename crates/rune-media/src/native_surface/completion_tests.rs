@@ -920,7 +920,7 @@ fn completion_worker_degrades_cleanly_when_thread_spawn_fails() {
     worker.wake();
     waker.wake();
     worker.wait_polling();
-    worker.wait_stopped();
+    waker.wait_stopped();
     worker.stop();
     drop(worker);
 }
