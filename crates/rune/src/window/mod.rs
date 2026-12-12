@@ -216,15 +216,15 @@ pub(crate) use surface::frame_cap;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::native::Prime;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use surface::{present_mode, surface_config_from_caps};
+pub(crate) use surface::{
+    FRAME_LATENCY, effective_frame_latency, present_mode, surface_config_from_caps,
+};
 #[cfg(target_os = "android")]
 pub(crate) use surface::surface_config;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::surface_config_with;
 #[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub(crate) use surface::{apply_wide_color_depth, surface_config_with_latency};
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use surface::{FRAME_LATENCY, effective_frame_latency, surface_config_from_caps};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked,
