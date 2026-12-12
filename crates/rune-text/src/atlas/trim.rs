@@ -204,7 +204,7 @@ impl Atlas {
             popped = true;
         }
         let used_rows = self.page_used_rows(0);
-        let live = u64::from(self.shelf.live_texels.max(self.shelf.prev_live_texels()));
+        let live = u64::from(self.shelf.live_texels.max(self.shelf.last_active_live_texels()));
         let area = u64::from(used_rows).saturating_mul(u64::from(ATLAS_SIZE));
         if self.shelf.used == super::shelf::Use::Idle
             && self.shelf.non_empty()

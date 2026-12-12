@@ -464,7 +464,6 @@ fn bounded_remount_updates_ancestor_baseline_for_subsequent_items_baseline_rebui
 
 #[test]
 fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazards() {
-    use super::last_interior_validation_visited;
 
     struct State {
         hazard_row: Option<usize>,
@@ -548,7 +547,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
             &format!("clean skip step {step}"),
         );
         if rt_cand.stats.bounded_remounts > bounded_before {
-            let v = last_interior_validation_visited();
+            let v = rt_cand.core().commit.memo.remount_last_interior_visited;
             if first_visited.is_none() {
                 first_visited = Some(v);
             } else if second_visited.is_none() {
@@ -620,7 +619,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
         rt_cand.frame(DT);
         rt_ref.frame(DT);
         if rt_cand.stats.bounded_remounts > bounded_before {
-            post_full_visited = Some(last_interior_validation_visited());
+            post_full_visited = Some(rt_cand.core().commit.memo.remount_last_interior_visited);
             break;
         }
     }
@@ -629,4 +628,97 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
         v_after_full > v2,
         "intervening full commit must invalidate clean ReusedSpan cache (after_full={v_after_full}, skipped={v2})"
     );
+}
+
+#[test]
+fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanly() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        // Large estimated row height (120 pt) with much shorter actual rows (20 pt) from row 12 on:
+        // jumping deep into the list triggers `measure_virtuals` -> `RemountOutcome::Retry`.
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                120.0,
+                |_: &(), i| Cow::Owned(format!("row-{i}")),
+                |_: &(), i| {
+                    let h = if i < 12 { 40.0 } else { 20.0 };
+                    row().w_full().h(h).child(
+                        text(format!("Row {i:03}")).font(TextStyle::new(13.0, 400.0)),
+                    )
+                },
+            );
+        col().size(320.0, 240.0).child(
+            col()
+                .key("vp")
+                .size(320.0, 240.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let mut rt_cand = Runtime::new((), view, (320.0, 240.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), view, (320.0, 240.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    if !rt_cand.core().commit.layout.supports_subtree_layout() {
+        return;
+    }
+
+    // Seed a valid accepted clean scrollport record via a small scroll first.
+    for _ in 0..8 {
+        rt_cand.wheel(160.0, 120.0, -40.0);
+        rt_ref.wheel(160.0, 120.0, -40.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        if rt_cand.core().commit.memo.remount_clean_scrollport.is_some() {
+            break;
+        }
+    }
+
+    // Jump deep into the short-row zone where `virtual_rows` estimates under-fill the viewport,
+    // causing `apply_remount_plan` to abort with `RemountOutcome::Retry`.
+    let scroll_id = rt_cand
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("vp"))
+        .expect("scrollport")
+        .id;
+    let mut saw_retry = false;
+    for target_y in [2400.0_f64, 4800.0, 7200.0] {
+        rt_cand.core_mut().scroll.scrolls.get_mut(&scroll_id).unwrap().offset = target_y;
+        rt_ref.core_mut().scroll.scrolls.get_mut(&scroll_id).unwrap().offset = target_y;
+        let (core, app) = rt_cand.split_mut();
+        let (m, text) = core.measurement(&app, true);
+        let outcome = m.remount_virtuals(
+            text,
+            crate::runtime::commit::remount::RemountBoundaryEnv::default(),
+        );
+        if matches!(outcome, crate::runtime::commit::remount::RemountOutcome::Retry) {
+            saw_retry = true;
+            assert!(
+                rt_cand.core().commit.memo.remount_clean_scrollport.is_none(),
+                "Retry-aborted remount must never publish or retain a clean scrollport record"
+            );
+            break;
+        }
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+    }
+    assert!(saw_retry, "expected short-vs-estimated rows jump to trigger RemountOutcome::Retry");
+
+    // Completing the frame after Retry settles cleanly with bit-exact parity.
+    rt_cand.invalidate();
+    rt_ref.invalidate();
+    rt_cand.frame(DT);
+    rt_ref.frame(DT);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+    assert_bit_exact_parity(&rt_cand, &rt_ref, (320.0, 240.0), 1.0, "post-retry parity");
 }

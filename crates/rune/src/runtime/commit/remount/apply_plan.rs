@@ -242,10 +242,12 @@ impl Measurement<'_> {
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             self.virtual_items.clear_staged();
+            self.memo.remount_clean_scrollport = None;
             *self.layout = layout;
             return RemountOutcome::Retry;
         }
         if self.committing {
+            self.memo.remount_clean_scrollport = None;
             if skipped_solve {
                 self.stats.layout_commit_kind = Some("remount_empty");
             } else {
@@ -602,7 +604,7 @@ impl Measurement<'_> {
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let mut solved_boundary_idx: Option<usize> = None;
+        let mut solved_boundary: Option<(usize, boundary::CleanScrollport)> = None;
         let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
             let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(
@@ -613,8 +615,8 @@ impl Measurement<'_> {
                 eb,
                 &boundary_env,
             ) {
-                Ok(b_idx) => {
-                    solved_boundary_idx = Some(b_idx);
+                Ok((b_idx, clean)) => {
+                    solved_boundary = Some((b_idx, clean));
                     let mut preserved_above_fit = Vec::new();
                     for (old_idx, orig_style) in boundary_env.above_fit_styles {
                         if !(old_scroll_idx..old_scroll_end).contains(&old_idx)
@@ -652,7 +654,7 @@ impl Measurement<'_> {
         old_to_new.clear();
         self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
-            if let Some(b_idx) = solved_boundary_idx {
+            if let Some((b_idx, _)) = solved_boundary {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
@@ -667,14 +669,18 @@ impl Measurement<'_> {
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             self.virtual_items.clear_staged();
+            self.memo.remount_clean_scrollport = None;
             *self.layout = layout;
             return RemountOutcome::Retry;
         }
         if self.committing {
-            if solved_boundary_idx.is_some() {
+            if let Some((_, clean)) = solved_boundary {
+                self.memo.remount_clean_scrollport =
+                    (clean.scroll_id != NodeId(0)).then_some(clean);
                 self.stats.bounded_remounts += 1;
                 self.stats.layout_commit_kind = Some("remount_bounded");
             } else {
+                self.memo.remount_clean_scrollport = None;
                 if let Some(blocker) = pre_blocker {
                     blocker.record(self.stats);
                 }

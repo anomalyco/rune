@@ -679,3 +679,60 @@ fn emit_key_alpha_atlas_ignores_color_epoch_and_single_page_eviction() {
     ts.release_masks();
     assert_ne!(ts.emit_key_alpha_atlas(), alpha0);
 }
+
+#[test]
+fn dense_idle_page0_is_preserved_while_sparse_tall_idle_page0_is_compacted() {
+    use crate::atlas::ATLAS_SIZE;
+
+    // 1. Densely populated idle page 0 (>= 12.5% live density on its last active frame) must NOT
+    //    be evicted or reset when going idle on `rest()` or `trim_after_view_close()`.
+    let mut dense = TextSystem::default();
+    let block = vec![7u8; 1000 * 1100]; // 1,100,000 texels on ~1102 rows (~48.7% >= 12.5%)
+    let g = dense
+        .atlas
+        .put(1000, 1100, &block, 0, 0)
+        .expect("dense page 0 block");
+    assert_eq!(g.page, 0);
+    assert!(dense.atlas.page_used_rows(0) >= 1024);
+    let _ = dense.atlas.take_dirty_rect(0);
+    let gen0_before = dense.atlas.page_epoch(0);
+
+    // Two quiet frames transition page 0 to `Use::Idle` while retaining `last_active_live_texels`.
+    dense.begin_frame();
+    dense.begin_frame();
+    dense.trim_after_view_close();
+    assert_eq!(
+        dense.atlas.page_epoch(0),
+        gen0_before,
+        "dense idle page 0 (>= 12.5% density) must survive ColdTrim"
+    );
+    assert!(dense.atlas.page_used_rows(0) >= 1024);
+
+    dense.rest();
+    assert_eq!(
+        dense.atlas.page_epoch(0),
+        gen0_before,
+        "dense idle page 0 (>= 12.5% density) must survive idle rest()"
+    );
+    assert!(dense.atlas.cpu_bytes() >= (1024 * ATLAS_SIZE) as usize);
+
+    // 2. If a subsequent active frame touches only a tiny chrome strip (< 12.5% of the tall page)
+    //    and then goes idle, `last_active_live_texels` drops below 12.5% and `rest()` compacts it.
+    let chrome = vec![3u8; 32 * 32];
+    let c = dense
+        .atlas
+        .put(32, 32, &chrome, 0, 0)
+        .expect("small chrome mask on tall page 0");
+    assert_eq!(c.page, 0);
+    let _ = dense.atlas.take_dirty_rect(0);
+    dense.begin_frame(); // active frame ends with live_texels == 32*32 -> last_active = 1024
+    dense.begin_frame(); // now Use::Idle with last_active_live_texels == 1024 (< 12.5%)
+    dense.rest();
+    assert_ne!(
+        dense.atlas.page_epoch(0),
+        gen0_before,
+        "sparse tall idle page 0 (< 12.5% last active density) must reset on rest()"
+    );
+    assert_eq!(dense.atlas.page_used_rows(0), 0);
+    assert_eq!(dense.atlas.cpu_bytes(), 0);
+}

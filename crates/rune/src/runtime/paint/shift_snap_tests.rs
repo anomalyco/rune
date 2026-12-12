@@ -224,3 +224,71 @@ fn soft_fade_isolate_uses_live_own_paints_for_unhovered_hover_fill_rows() {
     );
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
+
+/// Material-backed rows (which can synthesize a fallback fill even when `fill.a == 0`), icon + fill
+/// rows, and outline + text rows inside `ScrollFade` must still isolate (`live_own_paints >= 2`).
+#[test]
+fn soft_fade_isolate_preserves_isolation_for_material_icon_and_outline_rows() {
+    static TEST_ICON: crate::text::Icon = crate::text::Icon {
+        name: "test-fade-icon",
+        view: 16.0,
+        body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"#,
+    };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(240.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(ScrollFade::strength(48.0))
+            .child(
+                text("Material row")
+                    .key("mat-row")
+                    .w(220.0)
+                    .h(20.0)
+                    .system_material(crate::SystemMaterial::Popover)
+                    .font(TextStyle::new(13.0, 500.0))
+                    .color(Color::WHITE),
+            )
+            .child(
+                crate::el::icon(&TEST_ICON, 14.0)
+                    .key("icon-row")
+                    .size(220.0, 20.0)
+                    .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 0.8 }),
+            )
+            .child(
+                text("Outlined row")
+                    .key("outline-row")
+                    .w(220.0)
+                    .h(20.0)
+                    .outline(1.0, 0.0, Color::WHITE)
+                    .font(TextStyle::new(13.0, 500.0))
+                    .color(Color::WHITE),
+            )
+            .children((0..10).map(|i| {
+                el().key(format!("pad-{i}")).size(220.0, 24.0)
+            }))
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    // Scroll slightly so the top soft-fade band (`48 pt`) actively covers all three rows.
+    rt.wheel(120.0, 80.0, -4.0);
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    let layers = rt
+        .instances
+        .iter()
+        .filter(|q| q.params[1] == KIND_LAYER)
+        .count();
+    assert!(
+        layers >= 3,
+        "material + text, fill + icon, and outline + text rows inside ScrollFade must all keep soft_fade_isolate layers (got {layers})"
+    );
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}

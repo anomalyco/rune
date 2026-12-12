@@ -198,6 +198,7 @@ pub(crate) struct MemoCache {
     pub(crate) split_scratch: Vec<bool>,
     pub(crate) remount_spine: Vec<bool>,
     pub(crate) remount_old_to_new: Vec<u32>,
+    pub(crate) remount_clean_scrollport: Option<crate::runtime::commit::remount::CleanScrollport>,
     pub(crate) path_scratch: String,
     id_scratch: String,
     pure_counts: HashMap<(u64, u64, u64, u64), u32>,
@@ -223,6 +224,8 @@ pub(crate) struct MemoCache {
     pub(crate) dep_pull_validations: usize,
     #[cfg(test)]
     pub(crate) last_reused_nodes: usize,
+    #[cfg(test)]
+    pub(crate) remount_last_interior_visited: usize,
 }
 
 impl MemoCache {
@@ -247,6 +250,7 @@ impl MemoCache {
         self.nested_scratch = Vec::new();
         self.live_ids_scratch = crate::runtime::HashSet::default();
         self.cold_evict_scratch = Vec::new();
+        self.remount_clean_scrollport = None;
         self.present_len = 0;
         self.last_since = 0;
         self.gauges.clear();

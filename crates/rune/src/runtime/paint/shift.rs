@@ -670,7 +670,6 @@ mod virtual_tests;
 #[path = "shift/shape_tests.rs"]
 mod shape_tests;
 #[cfg(test)]
-#[cfg(test)]
 #[path = "shift/contain_tests.rs"]
 mod contain_tests;
 #[cfg(test)]

@@ -337,9 +337,10 @@ impl RuntimeCore {
         } else {
             0.0
         };
-        let focus_ring = (n.focus.fill.is_some() || n.focus.border.is_some())
+        let focus_ring = (n.focus.fill.is_some() || n.focus.border.is_some() || n.focus.ring.is_some())
             && self.focus_ring_visible(i);
         let has_fill = v.fill.a > 0.0
+            || n.material.is_some()
             || store.is_animating(n.id, P_FILL)
             || (n.focus.highlight.is_some_and(|c| c.a > 0.0) && self.highlight_visible(i))
             || (focus_ring && n.focus.fill.is_some_and(|c| c.a > 0.0))
@@ -365,10 +366,12 @@ impl RuntimeCore {
         [
             has_fill,
             has_border,
+            v.outline.is_some() || store.is_animating(n.id, P_OUTLINE) || (focus_ring && n.focus.ring.is_some()),
             v.gradient.is_some() || v.radial.is_some() || v.has_surface(),
             v.has_shape(),
             v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),
-            v.pixels.is_some(),
+            v.pixels.is_some() || v.cold.get().is_some_and(|c| c.web_image.is_some()),
+            v.icon.is_some(),
             !v.shadows.is_empty(),
             n.text().is_some(),
             n.text_spec().is_some_and(TextSpec::has_glyph_effects),

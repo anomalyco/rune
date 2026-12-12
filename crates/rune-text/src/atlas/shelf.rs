@@ -96,6 +96,9 @@ pub(super) struct Shelf {
     pub(super) live_texels: u32,
     /// Previous frame's `live_texels` so mid-frame eviction prefers colder pages over active UI chrome.
     prev_live_texels: u32,
+    /// Most recent active frame's non-zero `live_texels`, retained across `Use::Idle` so idle
+    /// page-0 density checks distinguish densely populated pages from genuinely sparse tall pages.
+    last_active_live_texels: u32,
     packed_texels: u32,
 }
 
@@ -112,6 +115,7 @@ impl Shelf {
             age,
             live_texels: 0,
             prev_live_texels: 0,
+            last_active_live_texels: 0,
             packed_texels: 0,
         }
     }
@@ -131,6 +135,7 @@ impl Shelf {
         self.age = age;
         self.live_texels = 0;
         self.prev_live_texels = 0;
+        self.last_active_live_texels = 0;
         self.packed_texels = 0;
     }
 
@@ -145,8 +150,8 @@ impl Shelf {
     }
 
     #[inline]
-    pub(super) fn prev_live_texels(&self) -> u32 {
-        self.prev_live_texels
+    pub(super) fn last_active_live_texels(&self) -> u32 {
+        self.last_active_live_texels
     }
 
     /// Rows `[0, y1)` holding every glyph placed since the last reset, with the gutter below.
@@ -203,9 +208,13 @@ impl Shelf {
         } else {
             self.live_texels = self.live_texels.min(self.packed_texels);
         }
+        self.last_active_live_texels = self.last_active_live_texels.min(self.packed_texels);
     }
 
     pub(super) fn end_frame(&mut self) {
+        if self.live_texels != 0 {
+            self.last_active_live_texels = self.live_texels;
+        }
         self.prev_live_texels = self.live_texels;
         self.used = match self.used {
             Use::ThisFrame => Use::LastFrame,

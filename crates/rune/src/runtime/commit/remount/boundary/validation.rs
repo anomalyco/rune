@@ -495,91 +495,17 @@ pub(super) fn validate_boundary_style_and_spine(
     Ok(())
 }
 
-/// Bounded ring of recently validated clean scrollports so consecutive virtual remounts skip
-/// unchanged `ReusedSpan` subtrees inside `validate_interior_subtree` in O(1) per span while
-/// failing closed whenever an intervening non-remount commit, fallback, or scrollport change
-/// occurs.
-const CLEAN_SCROLLPORT_SLOTS: usize = 8;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct CleanScrollport {
-    pub(super) runtime_ptr: usize,
-    pub(super) scroll_id: NodeId,
-    pub(super) scroll_taffy: SlotId,
-    pub(super) commit: u64,
-    pub(super) scroll_idx: usize,
-    pub(super) scroll_end: usize,
-}
-
-#[derive(Default)]
-struct CleanScrollportRing {
-    slots: [Option<CleanScrollport>; CLEAN_SCROLLPORT_SLOTS],
-    next: usize,
-}
-
-thread_local! {
-    static CLEAN_SCROLLPORTS: std::cell::RefCell<CleanScrollportRing> =
-        std::cell::RefCell::new(CleanScrollportRing::default());
-    #[cfg(test)]
-    static LAST_INTERIOR_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Returns `Some((old_scroll_idx, old_scroll_end))` if the immediately preceding commit
-/// (`commit.checked_sub(1)`) validated this exact scrollport cleanly.
-pub(super) fn lookup_clean_scrollport(
-    runtime_ptr: usize,
-    scroll_id: NodeId,
-    scroll_taffy: SlotId,
-    commit: u64,
-    old_scroll_idx: usize,
-    old_scroll_end: usize,
-) -> Option<(usize, usize)> {
-    let prev_commit = commit.checked_sub(1)?;
-    CLEAN_SCROLLPORTS.with(|ring| {
-        let ring = ring.borrow();
-        ring.slots.iter().flatten().find_map(|s| {
-            (s.runtime_ptr == runtime_ptr
-                && s.scroll_id == scroll_id
-                && s.scroll_taffy == scroll_taffy
-                && s.commit == prev_commit
-                && s.scroll_idx == old_scroll_idx
-                && s.scroll_end == old_scroll_end)
-                .then_some((s.scroll_idx, s.scroll_end))
-        })
-    })
-}
-
-pub(super) fn record_clean_scrollport(entry: CleanScrollport) {
-    CLEAN_SCROLLPORTS.with(|ring| {
-        let mut ring = ring.borrow_mut();
-        if let Some(slot) = ring.slots.iter_mut().find(|s| {
-            s.is_some_and(|cur| {
-                cur.runtime_ptr == entry.runtime_ptr && cur.scroll_id == entry.scroll_id
-            })
-        }) {
-            *slot = Some(entry);
-            return;
-        }
-        let idx = ring.next;
-        ring.slots[idx] = Some(entry);
-        ring.next = (idx + 1) % CLEAN_SCROLLPORT_SLOTS;
-    });
-}
-
-pub(super) fn invalidate_clean_scrollport(runtime_ptr: usize, scroll_id: NodeId) {
-    CLEAN_SCROLLPORTS.with(|ring| {
-        let mut ring = ring.borrow_mut();
-        for slot in &mut ring.slots {
-            if slot.is_some_and(|s| s.runtime_ptr == runtime_ptr && s.scroll_id == scroll_id) {
-                *slot = None;
-            }
-        }
-    });
-}
-
-#[cfg(test)]
-pub(in crate::runtime::commit::remount) fn last_interior_validation_visited() -> usize {
-    LAST_INTERIOR_VISITED.with(std::cell::Cell::get)
+/// Runtime-owned record of the scrollport whose interior subtree passed `validate_interior_subtree`
+/// on an accepted committing bounded remount. Stored on `MemoCache` (never thread-local or keyed by
+/// raw addresses) and published only after `apply_plan` accepts the remount (never on `Retry` or
+/// fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CleanScrollport {
+    pub(crate) scroll_id: NodeId,
+    pub(crate) scroll_taffy: SlotId,
+    pub(crate) commit: u64,
+    pub(crate) scroll_idx: usize,
+    pub(crate) scroll_end: usize,
 }
 
 #[inline]
@@ -661,7 +587,7 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
     new_plan_indices: &[usize],
     reused: &[memo_reuse::ReusedSpan],
     clean_prev_range: Option<(usize, usize)>,
-) -> Result<(), RemountBoundaryBlocker> {
+) -> Result<usize, RemountBoundaryBlocker> {
     if new_plan_indices.is_empty() {
         return Err(RemountBoundaryBlocker::MultiOrItems);
     }
@@ -670,7 +596,6 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
             return Err(RemountBoundaryBlocker::Scrollport);
         }
     }
-    #[cfg(test)]
     let mut visited = 0usize;
     let mut span_idx = 0usize;
     let mut idx = new_scroll_idx + 1;
@@ -694,20 +619,11 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
                 continue;
             }
         }
-        #[cfg(test)]
-        {
-            visited += 1;
-        }
-        if let Err(blocker) = validate_interior_node(taffy, nodes, new_scroll_idx, &nodes[idx]) {
-            #[cfg(test)]
-            LAST_INTERIOR_VISITED.with(|c| c.set(visited));
-            return Err(blocker);
-        }
+        visited += 1;
+        validate_interior_node(taffy, nodes, new_scroll_idx, &nodes[idx])?;
         idx += 1;
     }
-    #[cfg(test)]
-    LAST_INTERIOR_VISITED.with(|c| c.set(visited));
-    Ok(())
+    Ok(visited)
 }
 
 #[cfg(test)]
