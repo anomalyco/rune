@@ -13,8 +13,8 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSLayoutAttribute, NSMenuItem, NSModalResponse, NSModalResponseOK,
-    NSOpenPanel, NSPopUpButton, NSSavePanel, NSStackView, NSTextField,
+    NSApplication, NSLayoutAttribute, NSMenuItem, NSModalResponse, NSModalResponseCancel,
+    NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSavePanel, NSStackView, NSTextField,
     NSUserInterfaceLayoutOrientation, NSView, NSWindow,
 };
 use objc2_foundation::{
@@ -22,8 +22,8 @@ use objc2_foundation::{
 };
 
 use super::{
-    OpenPanelConfig, SaveFilterEntry, SavePanelConfig, outcome_from_response,
-    save_outcome_from_response, uses_native_open_panel, uses_native_save_panel,
+    OpenPanelConfig, PanelResponse, SaveFilterEntry, SavePanelConfig, outcome_from_panel_response,
+    save_outcome_from_panel_response, uses_native_open_panel, uses_native_save_panel,
 };
 use crate::file_dialog::filter::extension_only_filter;
 use crate::file_dialog::{
@@ -380,14 +380,14 @@ fn present_on_main(
             let Some(panel) = panel_cell.borrow_mut().take() else {
                 return;
             };
-            let accepted = response == NSModalResponseOK;
-            let paths = if accepted {
+            let modal = PanelResponse::from_raw(response, NSModalResponseOK, NSModalResponseCancel);
+            let paths = if modal == PanelResponse::Ok {
                 collect_paths(&panel)
             } else {
                 Vec::new()
             };
             drop(panel);
-            complete_slot(&slot, outcome_from_response(accepted, multiple, paths));
+            complete_slot(&slot, outcome_from_panel_response(modal, multiple, paths));
         });
 
         if let Some(window) = parent {
@@ -419,8 +419,8 @@ fn present_save_on_main(
             let Some((panel, accessory, filters)) = state_cell.borrow_mut().take() else {
                 return;
             };
-            let accepted = response == NSModalResponseOK;
-            let path = if accepted {
+            let modal = PanelResponse::from_raw(response, NSModalResponseOK, NSModalResponseCancel);
+            let path = if modal == PanelResponse::Ok {
                 panel
                     .URL()
                     .and_then(|u| u.path())
@@ -435,7 +435,7 @@ fn present_save_on_main(
             drop(panel);
             complete_slot(
                 &slot,
-                save_outcome_from_response(accepted, path, selected, &filters),
+                save_outcome_from_panel_response(modal, path, selected, &filters),
             );
         });
 

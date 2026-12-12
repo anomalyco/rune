@@ -333,9 +333,16 @@ fn self_suspension_keeps_own_dialog_alive_and_delivers_answer_after_restore() {
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
     assert!(ov.file_dialog_due());
     assert!(!ov.has_active_file_dialog());
-    assert!(ov.rt.state.single.is_none(), "callback waits for restore before running");
+    // Real host guard: neither `hidden_input()` nor a concurrent wake may invoke `on_answer`
+    // while `dialog_suspend.is_suspended()` is still true; restoration must precede callback.
+    ov.hidden_input();
+    ov.apply_wake(false, vec![]);
+    assert!(
+        ov.rt.state.single.is_none(),
+        "on_answer must NOT run before the suspended overlay is restored"
+    );
 
-    // No dialogs active -> reconcile restores the overlay, and its frame runs `on_answer`.
+    // No dialogs active -> reconcile restores the overlay, and its restored frame runs `on_answer`.
     let effects = step(
         &mut ov.core.dialog_suspend,
         DialogSuspendEvent::Sync {
@@ -346,8 +353,117 @@ fn self_suspension_keeps_own_dialog_alive_and_delivers_answer_after_restore() {
     );
     assert_eq!(effects.as_slice(), &[DialogSuspendEffect::RestoreShow]);
     ov.mark_shown_for_test();
+    assert!(ov.core.presence.shown());
     ov.rt.frame(2.0 / 60.0);
     assert_eq!(ov.rt.state.single, Some(Ok(Some(PathBuf::from("/picked/note.md")))));
+}
+
+#[test]
+fn close_window_while_suspended_cancels_dialog_and_prevents_reappear() {
+    let app = host_app();
+    let (mut ov, _handle) = Overlay::new(spec("close-while-suspended", true), State::default(), &app);
+    ov.mark_shown_for_test();
+    ov.rt.frame(1.0 / 60.0);
+
+    let (fut, _slot, dropped) = manual_dialog();
+    ov.rt.update(|_, tx| {
+        tx.open_file(FileDialogOptions::default(), |s: &mut State, res, _| {
+            s.single = Some(res.map_err(|e| e.0));
+        });
+    });
+    assert!(!ov.open_file_dialog_with(move |_, _, _| Box::pin(fut)));
+    let _ = step(
+        &mut ov.core.dialog_suspend,
+        DialogSuspendEvent::Sync { dialogs_active: true, policy: true, shown: true },
+    );
+    ov.hide_for_suspend();
+    assert!(ov.core.dialog_suspend.is_suspended());
+    assert!(!dropped.load(Ordering::Acquire));
+
+    // A queued update calling `tx.close_window()` while suspended must cancel suspension and the
+    // active dialog rather than being dropped by `drop_window_requests`.
+    ov.apply_wake(false, vec![Box::new(|_: &mut State, tx: &mut crate::Tx| {
+        tx.close_window();
+        true
+    })]);
+    assert!(dropped.load(Ordering::Acquire), "Shell::Close while suspended must cancel active picker");
+    assert_eq!(ov.core.dialog_suspend, DialogSuspend::Idle);
+    assert!(!ov.has_active_file_dialog());
+    assert_eq!(ov.rt.state.single, Some(Ok(None)));
+    assert!(
+        step(
+            &mut ov.core.dialog_suspend,
+            DialogSuspendEvent::Sync { dialogs_active: false, policy: true, shown: false }
+        )
+        .is_empty(),
+        "overlay closed via Tx::close_window() while suspended must never auto-reappear"
+    );
+}
+
+#[test]
+fn live_inspect_socket_exposes_and_resolves_overlay_virtual_file_dialogs() {
+    use crate::tooling::inspect_socket::protocol::{Method, ParseOutcome, parse_line};
+    use crate::window::AnyHost;
+
+    let app = host_app();
+    let (mut host, handle) = OverlayHost::new(
+        spec("hud-inspect", true),
+        State::default(),
+        &app,
+        Default::default(),
+    );
+    host.core.file_dialog.set_virtual_dialogs(true);
+    // Simulate a shown overlay with a pending virtual file dialog under `--inspect-socket`.
+    host.core.presence = crate::overlay::Presence::Shown { occluded: false };
+    host.app.with_driver(&mut |rt, drv| {
+        let _ = rt.frame(drv, 1.0 / 60.0);
+    });
+    let picked = Arc::new(Mutex::new(None));
+    let picked_cb = Arc::clone(&picked);
+    handle.update(move |_, tx| {
+        tx.open_file(
+            FileDialogOptions { title: "Inspect Overlay".into(), ..Default::default() },
+            move |_: &mut State, res, _| {
+                *picked_cb.lock().unwrap() = Some(res.map_err(|e| e.0));
+            },
+        );
+    });
+    let _ = host.app.drain_updates();
+    assert!(!host.core.open_file_dialog(&mut *host.app), "virtual mode must suppress OS dialog");
+    assert!(host.has_active_file_dialog(), "virtual overlay dialog must report active");
+    assert!(host.inspect_has_file_dialog());
+
+    // Tree payload exposes the overlay's pending `fileDialog` and summary lists the overlay.
+    let summary = host.inspect_summary();
+    assert_eq!(summary["key"], "hud-inspect");
+    assert_eq!(summary["overlay"], true);
+    let tree_payload = host.inspect_tree_payload();
+    assert_eq!(tree_payload["window"], "hud-inspect");
+    assert_eq!(tree_payload["tree"]["fileDialog"]["kind"], "open");
+    assert_eq!(tree_payload["tree"]["fileDialog"]["title"], "Inspect Overlay");
+
+    // Resolve via `--inspect-socket` `file-dialog` input event on the live `OverlayHost`.
+    let raw = r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"window":"hud-inspect","type":"file-dialog","path":"/inspect/overlay.png"}}"#;
+    let ParseOutcome::Request(req) = parse_line(raw) else {
+        panic!("valid inspect input request");
+    };
+    let Method::Input(input) = req.method else {
+        panic!("expected Method::Input");
+    };
+    let (mut last_down, mut drag_target, mut active_drag_out) = ((0.0, 0.0), None, None);
+    for (idx, ev) in input.events.iter().enumerate() {
+        host.inspect_dispatch_event(idx, ev, &mut last_down, &mut drag_target, &mut active_drag_out)
+            .expect("resolve overlay file dialog via inspect socket");
+    }
+    assert!(!host.has_active_file_dialog());
+    assert!(host.inspect_tree_payload()["tree"].get("fileDialog").is_none());
+    host.app.with_driver(&mut |rt, drv| {
+        let _ = rt.frame(drv, 1.0 / 60.0);
+    });
+    assert_eq!(
+        *picked.lock().unwrap(),
+        Some(Ok(Some(PathBuf::from("/inspect/overlay.png"))))
+    );
 }
 
 #[test]

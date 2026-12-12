@@ -31,9 +31,10 @@ mod live;
 mod offscreen;
 
 use hosts::{
-    HostWindowSet, check_batch_input_denied, find_host_by_key_mut, host_ref_at,
-    request_inspect_redraws, resolve_host_index, resolve_host_mut, send_window_not_found,
-    summarize_windows,
+    HostWindowSet, check_batch_input_denied, dispatch_overlay_inspect_batch, find_host_by_key_mut,
+    find_overlay_by_key_mut, find_overlay_by_key_ref, find_overlay_with_file_dialog_mut,
+    host_ref_at, is_file_dialog_only_batch, request_inspect_redraws, resolve_host_index,
+    resolve_host_mut, send_window_not_found, summarize_windows,
 };
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
@@ -296,8 +297,15 @@ impl InspectBridge {
                 reply.send_ok(json!({ "windows": summaries, "defaultWindow": default_key, "frame": frame }));
             }
             Method::Tree { window } => {
+                let requested = window.as_deref().or(self.default_window.as_deref());
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
-                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    if let Some(target) = requested
+                        && let Some(ov) = find_overlay_by_key_ref(hosts, target)
+                    {
+                        reply.send_ok(ov.inspect_tree_payload());
+                        return;
+                    }
+                    send_window_not_found(reply, hosts, requested);
                     return;
                 };
                 let frame = host.presented_frame();
@@ -520,10 +528,44 @@ impl InspectBridge {
             }
             Method::Input(m) => {
                 let InputMethod { window, events, await_frame, paced, timeout } = *m;
+                let requested = window.as_deref().or(self.default_window.as_deref());
                 let Some(initial_idx) = resolve_host_index(hosts, window.as_deref(), self.default_window.as_deref()) else {
-                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    if let Some(target) = requested
+                        && let Some(ov) = find_overlay_by_key_mut(hosts, target)
+                    {
+                        match dispatch_overlay_inspect_batch(ov, &events) {
+                            Ok((key, frame, dispatched)) => reply.send_ok(json!({
+                                "frame": frame,
+                                "window": key,
+                                "dispatched": dispatched,
+                                "presented": false,
+                            })),
+                            Err(msg) => reply.send_err(ERR_INPUT, msg, Some(json!({ "window": target, "frame": 0 }))),
+                        }
+                        return;
+                    }
+                    send_window_not_found(reply, hosts, requested);
                     return;
                 };
+                // Default-window file-dialog resolution falls back to a live overlay holding a
+                // pending file dialog when the target window itself has none open (matching
+                // headless `--desktop` and `run_pool`).
+                if window.is_none()
+                    && is_file_dialog_only_batch(&events)
+                    && host_ref_at(hosts, initial_idx).app.rt().file_dialog().is_none()
+                    && let Some(ov) = find_overlay_with_file_dialog_mut(hosts)
+                {
+                    match dispatch_overlay_inspect_batch(ov, &events) {
+                        Ok((key, frame, dispatched)) => reply.send_ok(json!({
+                            "frame": frame,
+                            "window": key,
+                            "dispatched": dispatched,
+                            "presented": false,
+                        })),
+                        Err(msg) => reply.send_err(ERR_INPUT, msg, Some(json!({ "window": ov.name(), "frame": 0 }))),
+                    }
+                    return;
+                }
                 let (key, before_frame, initial_shown, initial_can_offscreen) = {
                     let h = host_ref_at(hosts, initial_idx);
                     (

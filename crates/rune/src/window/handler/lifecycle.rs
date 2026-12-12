@@ -146,6 +146,9 @@ impl Windows {
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);
                 this.session_lock.poll(event_loop);
+                for host in this.hosts.iter_mut().flatten() {
+                    host.poll_file_dialog();
+                }
                 reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
             }
             let mut animating = false;

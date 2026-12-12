@@ -603,7 +603,11 @@ impl OverlayCore {
         }
         self.apply_input(app.rt());
         self.drain_injected_pointers(app);
-        if self.frameless() && (app.rt().has_input_waiting() || app.rt().drag_ends_pending()) {
+        let _ = self.take_shell_close(app);
+        if self.frameless()
+            && !self.dialog_suspend.is_suspended()
+            && (app.rt().has_input_waiting() || app.rt().drag_ends_pending())
+        {
             self.advance(app);
         }
         self.open_file_dialog(app);

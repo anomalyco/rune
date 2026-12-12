@@ -154,6 +154,7 @@ impl<T: 'static> Overlay<T> {
         fn wake_due(now: Instant);
         fn hide();
         fn hide_for_suspend();
+        fn take_shell_close() -> bool;
         fn file_dialog_due() -> bool;
         fn open_file_dialog() -> bool;
         fn refuse_hidden_file_dialog() -> bool;

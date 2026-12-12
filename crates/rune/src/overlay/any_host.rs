@@ -482,12 +482,26 @@ impl AnyHost for OverlayHost {
         self.app.file_dialog_cancel(&mut self.core.file_dialog);
     }
 
+    fn poll_file_dialog(&mut self) {
+        let _ = self.core.file_dialog_due(&mut *self.app);
+    }
+
     fn has_active_file_dialog(&self) -> bool {
         self.core.has_active_file_dialog(self.app.rt())
     }
 
     fn sync_file_dialog_suspension(&mut self, event_loop: &ActiveEventLoop, active: bool) {
         self.core.sync_file_dialog_suspension(&mut *self.app, event_loop, active);
+    }
+
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay(&mut self) -> Option<&mut OverlayHost> {
+        Some(self)
+    }
+
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay_ref(&self) -> Option<&OverlayHost> {
+        Some(self)
     }
 }
 

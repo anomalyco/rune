@@ -211,48 +211,112 @@ pub(super) fn collect_allowed_file_types(
     (!out.is_empty()).then_some(out)
 }
 
+/// Normalized AppKit completion response for `NSOpenPanel` / `NSSavePanel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PanelResponse {
+    Ok,
+    Cancel,
+    /// `NSModalResponseAbort` (or any non-OK, non-Cancel response): AppKit failed to display the
+    /// panel.
+    Aborted(isize),
+}
+
+impl PanelResponse {
+    pub(super) const fn from_raw(raw: isize, ok: isize, cancel: isize) -> Self {
+        if raw == ok {
+            Self::Ok
+        } else if raw == cancel {
+            Self::Cancel
+        } else {
+            Self::Aborted(raw)
+        }
+    }
+}
+
+/// Maps an `NSOpenPanel` completion [`PanelResponse`] and its collected URLs into Rune's
+/// [`DialogOutcome`], turning `NSModalResponseAbort` into a presentation error instead of silent
+/// cancellation.
+pub(super) fn outcome_from_panel_response(
+    response: PanelResponse,
+    multiple: bool,
+    paths: Vec<PathBuf>,
+) -> DialogOutcome {
+    match response {
+        PanelResponse::Ok => Ok(if multiple {
+            DialogAnswer::Many(Some(paths))
+        } else {
+            DialogAnswer::Single(paths.into_iter().next())
+        }),
+        PanelResponse::Cancel => Ok(if multiple {
+            DialogAnswer::Many(None)
+        } else {
+            DialogAnswer::Single(None)
+        }),
+        PanelResponse::Aborted(code) => Err(super::FileDialogError(format!(
+            "macOS file dialog failed to display (modal response {code})"
+        ))),
+    }
+}
+
+/// Maps an `NSSavePanel` completion [`PanelResponse`] and the pop-up button's
+/// `indexOfSelectedItem` (`-1` when nothing is selected) back to the original zero-based filter
+/// index in [`FileDialogOptions::filters`], turning `NSModalResponseAbort` into an error.
+pub(super) fn save_outcome_from_panel_response(
+    response: PanelResponse,
+    path: Option<PathBuf>,
+    selected_popup_index: isize,
+    filters: &[SaveFilterEntry],
+) -> DialogOutcome {
+    match response {
+        PanelResponse::Ok => {
+            let Some(path) = path else {
+                return Ok(DialogAnswer::Saved(None));
+            };
+            let filter_index = usize::try_from(selected_popup_index)
+                .ok()
+                .and_then(|i| filters.get(i))
+                .map(|entry| entry.original_index);
+            Ok(DialogAnswer::Saved(Some(SaveFileChoice {
+                path,
+                filter_index,
+            })))
+        }
+        PanelResponse::Cancel => Ok(DialogAnswer::Saved(None)),
+        PanelResponse::Aborted(code) => Err(super::FileDialogError(format!(
+            "macOS file dialog failed to display (modal response {code})"
+        ))),
+    }
+}
+
 /// Maps an `NSOpenPanel` completion outcome (`accepted == (response == NSModalResponseOK)`) and
 /// its collected URLs into Rune's [`DialogOutcome`].
+#[cfg(test)]
 pub(super) fn outcome_from_response(
     accepted: bool,
     multiple: bool,
     paths: Vec<PathBuf>,
 ) -> DialogOutcome {
-    if !accepted {
-        return Ok(if multiple {
-            DialogAnswer::Many(None)
-        } else {
-            DialogAnswer::Single(None)
-        });
-    }
-    Ok(if multiple {
-        DialogAnswer::Many(Some(paths))
-    } else {
-        DialogAnswer::Single(paths.into_iter().next())
-    })
+    outcome_from_panel_response(
+        if accepted { PanelResponse::Ok } else { PanelResponse::Cancel },
+        multiple,
+        paths,
+    )
 }
 
 /// Maps an `NSSavePanel` completion outcome and the pop-up button's `indexOfSelectedItem` (`-1`
 /// when nothing is selected) back to the original zero-based filter index in
 /// [`FileDialogOptions::filters`].
+#[cfg(test)]
 pub(super) fn save_outcome_from_response(
     accepted: bool,
     path: Option<PathBuf>,
     selected_popup_index: isize,
     filters: &[SaveFilterEntry],
 ) -> DialogOutcome {
-    if !accepted {
-        return Ok(DialogAnswer::Saved(None));
-    }
-    let Some(path) = path else {
-        return Ok(DialogAnswer::Saved(None));
-    };
-    let filter_index = usize::try_from(selected_popup_index)
-        .ok()
-        .and_then(|i| filters.get(i))
-        .map(|entry| entry.original_index);
-    Ok(DialogAnswer::Saved(Some(SaveFileChoice {
+    save_outcome_from_panel_response(
+        if accepted { PanelResponse::Ok } else { PanelResponse::Cancel },
         path,
-        filter_index,
-    })))
+        selected_popup_index,
+        filters,
+    )
 }

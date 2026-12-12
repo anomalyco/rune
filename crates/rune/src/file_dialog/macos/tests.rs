@@ -601,3 +601,25 @@ fn standalone_open_folder_and_save_configs_work_without_rfd_or_filters() {
         Some(PathBuf::from("/tmp/scratch.md"))
     );
 }
+
+#[test]
+fn panel_response_abort_maps_to_error_instead_of_silent_cancel() {
+    use super::{PanelResponse, outcome_from_panel_response, save_outcome_from_panel_response};
+
+    assert_eq!(PanelResponse::from_raw(1, 1, 0), PanelResponse::Ok);
+    assert_eq!(PanelResponse::from_raw(0, 1, 0), PanelResponse::Cancel);
+    assert_eq!(PanelResponse::from_raw(-1001, 1, 0), PanelResponse::Aborted(-1001));
+    assert_eq!(PanelResponse::from_raw(-1000, 1, 0), PanelResponse::Aborted(-1000));
+
+    let err_single = outcome_from_panel_response(PanelResponse::Aborted(-1001), false, vec![])
+        .expect_err("NSModalResponseAbort must surface an error for single Open");
+    assert!(err_single.0.contains("-1001"));
+
+    let err_multi = outcome_from_panel_response(PanelResponse::Aborted(-1001), true, vec![])
+        .expect_err("NSModalResponseAbort must surface an error for multi Open");
+    assert!(err_multi.0.contains("-1001"));
+
+    let err_save = save_outcome_from_panel_response(PanelResponse::Aborted(-1001), None, -1, &[])
+        .expect_err("NSModalResponseAbort must surface an error for Save");
+    assert!(err_save.0.contains("-1001"));
+}

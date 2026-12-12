@@ -206,6 +206,12 @@ pub(crate) trait AnyHost {
     /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
     #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     fn as_inspect_host_ref(&self) -> Option<&Host> { None }
+    /// Direct mutable access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay(&mut self) -> Option<&mut crate::overlay::OverlayHost> { None }
+    /// Direct shared access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay_ref(&self) -> Option<&crate::overlay::OverlayHost> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.
@@ -260,6 +266,9 @@ pub(crate) trait AnyHost {
     /// Ends a tracking pop-up menu and answers waiting ones `None`, before the host drops or
     /// the loop exits.
     fn cancel_menus(&mut self) {}
+    /// Polls any in-flight native file dialog so completed dialogs clear before suspension
+    /// reconciliation runs (ensuring suspended overlays restore before delivering `on_answer`).
+    fn poll_file_dialog(&mut self) {}
     /// Whether this host currently owns an active native (or virtual `--inspect-socket`) file dialog.
     fn has_active_file_dialog(&self) -> bool { false }
     /// Reconciles opt-in overlay suspension against whether any host in the app currently has an

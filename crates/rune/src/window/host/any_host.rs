@@ -194,6 +194,13 @@ impl AnyHost for Host {
         }
     }
     fn cancel_menus(&mut self) { self.in_turn(Self::cancel_menus_in_turn) }
+    fn poll_file_dialog(&mut self) {
+        self.in_turn(|h| {
+            if h.file_dialog.answer_core(h.app.rt_mut()) && let Some(w) = h.shown_win() {
+                w.request_redraw();
+            }
+        });
+    }
     fn has_active_file_dialog(&self) -> bool { self.file_dialog.is_active(self.app.rt()) }
     #[cfg(target_os = "macos")]
     fn stop_pacing(&mut self) {

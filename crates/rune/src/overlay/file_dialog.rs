@@ -167,6 +167,18 @@ impl OverlayCore {
         true
     }
 
+    /// Handles `Tx::close_window()` (`Shell::Close`) on an overlay — including while suspended for
+    /// a file dialog — transitioning `DialogSuspend::Suspended -> Idle`, cancelling any in-flight
+    /// file dialog, and hiding the overlay so it never auto-reappears when the dialog ends.
+    pub(in crate::overlay) fn take_shell_close(&mut self, app: &mut dyn OverlayApp) -> bool {
+        if matches!(app.rt().shell_request, Some(crate::el::Shell::Close)) {
+            app.rt_mut().shell_request = None;
+            self.hide(app);
+            return true;
+        }
+        false
+    }
+
     /// Clears dialog suspension and cancels any in-flight file dialog owned by this overlay on an
     /// explicit hide, close, or termination.
     pub(in crate::overlay) fn on_explicit_hide(&mut self, app: &mut dyn OverlayApp) {
@@ -279,6 +291,87 @@ impl OverlayCore {
         self.dirty = true;
         self.release_frame_hold();
         true
+    }
+}
+
+#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+impl super::OverlayHost {
+    #[inline]
+    pub(crate) fn inspect_presented_frame(&self) -> u64 {
+        self.core.meter.totals().presents
+    }
+
+    #[inline]
+    pub(crate) fn inspect_has_file_dialog(&self) -> bool {
+        self.app.rt().file_dialog().is_some()
+    }
+
+    /// Summary entry exposed to `--inspect-socket` `hello` and `windows`.
+    pub(crate) fn inspect_summary(&self) -> serde_json::Value {
+        let rt = self.app.rt();
+        serde_json::json!({
+            "key": self.core.name,
+            "overlay": true,
+            "frame": self.inspect_presented_frame(),
+            "revision": rt.commit_generation(),
+            "idle": self.core.idle,
+            "shown": self.core.presence.shown(),
+            "suspended": self.core.dialog_suspend.is_suspended(),
+            "inputDenied": false,
+            "backgroundLocked": false,
+            "recording": false,
+            "clockMode": "wall",
+        })
+    }
+
+    /// Tree response payload exposed to `--inspect-socket` `tree` (including pending `fileDialog`).
+    pub(crate) fn inspect_tree_payload(&self) -> serde_json::Value {
+        let rt = self.app.rt();
+        let tree = crate::tooling::tree_json_core(rt, rt.clock);
+        serde_json::json!({
+            "frame": self.inspect_presented_frame(),
+            "revision": rt.commit_generation(),
+            "window": self.core.name,
+            "idle": self.core.idle,
+            "tree": tree,
+        })
+    }
+
+    /// Dispatches one `--inspect-socket` script event (including `file-dialog` and
+    /// `file-dialog-cancel`) onto this live overlay host.
+    pub(crate) fn inspect_dispatch_event(
+        &mut self,
+        idx: usize,
+        ev: &crate::tooling::Ev,
+        last_down: &mut (f32, f32),
+        drag_target: &mut Option<(f32, f32)>,
+        active_drag_out: &mut Option<crate::tooling::SyntheticDragOut>,
+    ) -> Result<(), String> {
+        let key = self.core.name;
+        let (file_dialog, popup) = (&mut self.core.file_dialog, &mut self.core.popup);
+        let mut out = Ok(());
+        self.app.with_driver(&mut |rt, driver| {
+            out = crate::tooling::dispatch_inspect_one_event(
+                rt,
+                driver,
+                idx,
+                ev,
+                key,
+                last_down,
+                drag_target,
+                active_drag_out,
+                |_| Err(crate::MenuError::NotRunning),
+                |dismiss| match dismiss {
+                    crate::tooling::InspectDismiss::FileDialog => file_dialog.dismiss(),
+                    crate::tooling::InspectDismiss::PopupMenu => popup.dismiss(),
+                },
+            );
+        });
+        if out.is_ok() {
+            self.core.dirty = true;
+            self.core.release_frame_hold();
+        }
+        out
     }
 }
 
