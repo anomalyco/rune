@@ -414,3 +414,23 @@ fn covering_range_with_scroll_padding_margin_and_2d_both() {
     assert_eq!((off_x(&rt_2d), off_y(&rt_2d)), (150.0, 220.0));
     assert_eq!(rt_2d.state.snaps.last().cloned(), Some(Some("big".into())));
 }
+
+#[test]
+fn fling_distance_matches_programmatic_and_touch_stop_thresholds() {
+    use crate::runtime::scroll::touch::{DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL};
+
+    // Programmatic/wheel/trackpad projection keeps the 1.0 pt/s stop threshold.
+    assert_eq!(fling_distance(0.0), 0.0);
+    assert_eq!(fling_distance(DEFAULT_END_COAST_VEL), 0.0);
+    assert_eq!(fling_distance(-DEFAULT_END_COAST_VEL), 0.0);
+    let expected_default = f64::from(700.0 - DEFAULT_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+    assert!((fling_distance(700.0) - expected_default).abs() < 1e-6);
+    assert!((fling_distance(-700.0) + expected_default).abs() < 1e-6);
+
+    // Touchscreen projection stops at TOUCH_END_COAST_VEL (10.0 pt/s).
+    assert_eq!(fling_distance_to(TOUCH_END_COAST_VEL, TOUCH_END_COAST_VEL), 0.0);
+    assert_eq!(fling_distance_to(-TOUCH_END_COAST_VEL, TOUCH_END_COAST_VEL), 0.0);
+    let expected_touch = f64::from(700.0 - TOUCH_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+    assert!((fling_distance_to(700.0, TOUCH_END_COAST_VEL) - expected_touch).abs() < 1e-6);
+    assert!((fling_distance_to(-700.0, TOUCH_END_COAST_VEL) + expected_touch).abs() < 1e-6);
+}

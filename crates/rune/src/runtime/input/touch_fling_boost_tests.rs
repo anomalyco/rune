@@ -1,5 +1,6 @@
 use super::touch_machine::{
     FLING_BOOST_MIN_VEL, FLING_BOOST_WINDOW_SECS, MAX_FLING_VELOCITY, PanOrigin,
+    TOUCH_MIN_FLING_VEL,
 };
 use super::*;
 use crate::{Direction, Phase, ScrollSpec, col, el, row};
@@ -148,6 +149,7 @@ fn rapid_sequential_same_direction_fling_boosts_vertical_horizontal_ltr_and_rtl(
     *rt.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting {
         id: list,
         horizontal: false,
+        touch_origin: true,
     });
     fling_y(&mut rt, 3, 120.0, 260.0, -240.0, 0.20); // -6000 + (-3500) -> clamped to -8000
     assert!((rt.scroll.scrolls[&list].coast() - MAX_FLING_VELOCITY).abs() < 1e-3);
@@ -212,7 +214,8 @@ fn fling_boost_skips_reversal_slow_drag_stale_hold_axis_change_and_perpendicular
     fling_y(&mut rt, 2, 120.0, 120.0, 100.0, 0.10);
     assert!((rt.scroll.scrolls[&list].coast() - (-2500.0)).abs() < 2.0);
 
-    // 2. Slow drag after catch (|release_vel| = 200 < FLING_BOOST_MIN_VEL = 250) does not boost.
+    // 2. Slow drag after catch (|release_vel| = 200 < TOUCH_MIN_FLING_VEL = 250) neither boosts nor coasts.
+    assert_eq!(FLING_BOOST_MIN_VEL, TOUCH_MIN_FLING_VEL);
     rt.settle_all();
     rt.frame(0.0);
     fling_y(&mut rt, 3, 120.0, 220.0, -100.0, 1.0);
@@ -232,7 +235,35 @@ fn fling_boost_skips_reversal_slow_drag_stale_hold_axis_change_and_perpendicular
     }
     rt.touch(4, TouchPhase::Ended, 120.0, 180.0, 1.205);
     let slow_v = rt.scroll.scrolls[&list].coast();
-    assert!((slow_v - 200.0).abs() < 2.0 && slow_v < FLING_BOOST_MIN_VEL);
+    let lift_y = rt.scroll.scrolls[&list].offset;
+    assert_eq!(slow_v, 0.0, "slow drag below TOUCH_MIN_FLING_VEL must not coast or boost");
+    assert!(!rt.frame(FRAME), "slow lift after catch must produce 0 coast frames");
+    assert_eq!(rt.scroll.scrolls[&list].offset, lift_y);
+
+    // 2b. Reversed gentle fling (~300 pt/s >= TOUCH_MIN_FLING_VEL) after catch coasts unboosted.
+    rt.settle_all();
+    rt.frame(0.0);
+    fling_y(&mut rt, 40, 120.0, 220.0, -100.0, 1.40);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&list].coast() > 2000.0);
+
+    rt.touch(41, TouchPhase::Started, 120.0, 120.0, 1.50);
+    for i in 1..=4 {
+        rt.touch(
+            41,
+            TouchPhase::Moved,
+            120.0,
+            120.0 + 7.5 * i as f32,
+            1.50 + i as f64 * 0.025,
+        );
+    }
+    rt.touch(41, TouchPhase::Ended, 120.0, 150.0, 1.605);
+    let gentle_v = rt.scroll.scrolls[&list].coast();
+    assert!(
+        (gentle_v - (-300.0)).abs() < 2.0 && gentle_v.abs() >= FLING_BOOST_MIN_VEL,
+        "reversed 300 pt/s fling above TOUCH_MIN_FLING_VEL must coast unboosted, got {gentle_v}"
+    );
 
     // 3. Stale hold exceeding FLING_BOOST_WINDOW_SECS (0.45 s) does not boost.
     rt.settle_all();

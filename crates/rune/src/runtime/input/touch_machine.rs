@@ -30,9 +30,13 @@ pub(super) const SPAN_SLOP: f32 = TOUCH_SLOP * 2.0;
 pub(super) const MIN_SPAN: f32 = 16.0;
 /// Angular turn (degrees) before two-finger rotation emits `Began` (subtracted on activation).
 pub(super) const ROTATE_SLOP_DEG: f32 = 8.0;
+/// Minimum finger release velocity (pt/s) required to launch momentum coasting on touch lift,
+/// matching iOS `UIScrollView`'s ~250 pt/s deliberate-fling floor so slow positioning drags stop
+/// cleanly where the finger lifts.
+pub(in crate::runtime) const TOUCH_MIN_FLING_VEL: f32 = 250.0;
 /// Minimum deliberate fling velocity (pt/s) needed to chain momentum from a caught coasting
 /// viewport onto a subsequent same-direction fling. Slow drags stay unboosted.
-pub(super) const FLING_BOOST_MIN_VEL: f32 = 250.0;
+pub(super) const FLING_BOOST_MIN_VEL: f32 = TOUCH_MIN_FLING_VEL;
 /// Maximum elapsed time (seconds) from catching a coasting viewport to lifting the finger for
 /// sequential fling momentum chaining to apply.
 pub(super) const FLING_BOOST_WINDOW_SECS: f64 = 0.45;
@@ -664,6 +668,13 @@ fn apply_fling_boost(release_vel: f32, boost: Option<FlingBoost>, lift_time: f64
     (release_vel + boost.vel * FLING_BOOST_FACTOR).clamp(-MAX_FLING_VELOCITY, MAX_FLING_VELOCITY)
 }
 
+/// Clamps non-finite or sub-threshold finger release velocity to `0.0` so slow positioning drags
+/// stop crisply on touch lift rather than coasting.
+#[inline]
+fn clamp_touch_fling_velocity(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < TOUCH_MIN_FLING_VEL { 0.0 } else { v }
+}
+
 fn step_single_end(
     f: Finger,
     pos: (f32, f32),
@@ -674,9 +685,12 @@ fn step_single_end(
     effects.push(TouchEffect::CancelHold);
     let velocity = match f.mode {
         Mode::Pan { origin: PanOrigin::Caught(boost), .. } if !cancelled => {
-            apply_fling_boost(f.vel.release_velocity(time), boost, time)
+            let release = clamp_touch_fling_velocity(f.vel.release_velocity(time));
+            apply_fling_boost(release, boost, time)
         }
-        Mode::Pan { origin: PanOrigin::Pressed, .. } if !cancelled => f.vel.release_velocity(time),
+        Mode::Pan { origin: PanOrigin::Pressed, .. } if !cancelled => {
+            clamp_touch_fling_velocity(f.vel.release_velocity(time))
+        }
         _ => 0.0,
     };
     effects.push(TouchEffect::EndScroll { scroll: f.mode.scroll(), velocity });
