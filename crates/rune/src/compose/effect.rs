@@ -262,6 +262,12 @@ impl PaintFrame<'_> {
         self.core.paint_at_scale(scale)
     }
 
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) into an isolated,
+    /// origin-translated [`ScaledPaint`] at `scale`.
+    pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> {
+        self.core.paint_rect_at_scale(rect, scale)
+    }
+
     /// Repaints the mounted element subtree named `key` into an isolated [`ScaledPaint`].
     pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
         self.core.paint_subtree_at_scale(key, scale)
@@ -276,6 +282,23 @@ impl PaintFrame<'_> {
         scale: f32,
     ) -> Result<(u32, u32), String> {
         let scaled = self.core.paint_at_scale(scale)?;
+        let size = scaled.size;
+        let range = scaled.instance_range();
+        self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
+        Ok(size)
+    }
+
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) at `scale` and
+    /// encodes it directly into `view`.
+    pub fn draw_ui_rect_at_scale(
+        &mut self,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        rect: [f32; 4],
+        scale: f32,
+    ) -> Result<(u32, u32), String> {
+        let scaled = self.core.paint_rect_at_scale(rect, scale)?;
         let size = scaled.size;
         let range = scaled.instance_range();
         self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
