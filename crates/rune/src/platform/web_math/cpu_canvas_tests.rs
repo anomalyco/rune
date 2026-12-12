@@ -696,3 +696,211 @@ fn cpu_canvas_failed_strip_alloc_rolls_back_and_retry_repaints_all_tiles() {
     assert_eq!(retry, initial, "retry must repaint the full cold tile set");
     assert_eq!(buffer, before_hide);
 }
+
+#[test]
+fn inline_and_island_resolve_web_start_and_in_place_canvas_policy() {
+    use crate::{CpuFirst, GpuLossPolicy};
+
+    // Inline embedded canvases and islands honor CpuFirst::Only (and RUNE_CPU_FIRST=only).
+    assert_eq!(
+        resolve_web_start(CpuFirst::Only, None, false, true, GpuLossPolicy::Recover, false),
+        WebStart::CpuOnly,
+    );
+    assert_eq!(
+        resolve_web_start(CpuFirst::Auto, Some("only"), false, true, GpuLossPolicy::Recover, false),
+        WebStart::CpuOnly,
+    );
+    assert_eq!(
+        resolve_web_start(CpuFirst::Gpu, Some("ONLY"), false, true, GpuLossPolicy::Recover, false),
+        WebStart::CpuOnly,
+    );
+    assert_eq!(
+        resolve_web_start(CpuFirst::Off, Some("only"), false, true, GpuLossPolicy::Recover, false),
+        WebStart::CpuOnly,
+    );
+
+    // Inline Auto/Gpu/Off (and env overrides off/auto/gpu) stay GPU-first.
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Off] {
+        assert_eq!(
+            resolve_web_start(mode, None, false, true, GpuLossPolicy::Recover, false),
+            WebStart::GpuFirst,
+        );
+    }
+    for env in ["0", "off", "auto", "gpu", "prefer-gpu"] {
+        assert_eq!(
+            resolve_web_start(CpuFirst::Only, Some(env), false, true, GpuLossPolicy::Recover, false),
+            WebStart::GpuFirst,
+            "inline RUNE_CPU_FIRST={env} overrides CpuFirst::Only",
+        );
+    }
+
+    // Document pages, GpuLossPolicy::Terminal, and explicit caller GPU always start GPU-first.
+    assert_eq!(
+        resolve_web_start(CpuFirst::Only, Some("only"), true, false, GpuLossPolicy::Recover, false),
+        WebStart::GpuFirst,
+    );
+    assert_eq!(
+        resolve_web_start(CpuFirst::Only, Some("only"), true, true, GpuLossPolicy::Recover, false),
+        WebStart::GpuFirst,
+    );
+    assert_eq!(
+        resolve_web_start(CpuFirst::Only, Some("only"), false, true, GpuLossPolicy::Terminal, false),
+        WebStart::GpuFirst,
+    );
+    assert_eq!(
+        resolve_web_start(CpuFirst::Only, Some("only"), false, true, GpuLossPolicy::Recover, true),
+        WebStart::GpuFirst,
+    );
+
+    // Inline CpuOnly paints directly onto the host <canvas> without opacity:0 underlay hand-off.
+    assert!(cpu_canvas_in_place(WebStart::CpuOnly, true));
+    assert!(!hide_host_canvas_for_underlay(WebStart::CpuOnly, true));
+
+    // Full-window CPU starts still use an underlay canvas under an opacity:0 GPU canvas.
+    for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu, WebStart::CpuOnly] {
+        assert!(!cpu_canvas_in_place(start, false), "{start:?} full-window");
+        assert!(hide_host_canvas_for_underlay(start, false), "{start:?} full-window");
+    }
+
+    // GpuFirst never uses in-place CPU canvas or opacity:0 underlay hiding.
+    for embedded in [false, true] {
+        assert!(!cpu_canvas_in_place(WebStart::GpuFirst, embedded));
+        assert!(!hide_host_canvas_for_underlay(WebStart::GpuFirst, embedded));
+    }
+
+    // CpuOnly never caps boot DPR and never takes a pending GPU.
+    let reason = CpuReason::for_start(WebStart::CpuOnly);
+    assert_eq!(reason, CpuReason::CpuOnly);
+    assert!(!cpu_reason_caps_boot_dpr(reason));
+    assert!(!can_take_pending_gpu(true, false, WebStart::CpuOnly, WebDrawMode::Cpu(reason), false));
+    assert!(!can_take_pending_gpu(false, true, WebStart::CpuOnly, WebDrawMode::Cpu(reason), false));
+}
+
+#[test]
+fn plan_cpu_backing_prep_with_dom_resets_when_host_canvas_dimensions_drift() {
+    assert_eq!(
+        plan_cpu_backing_prep_with_dom((640, 400), (640, 400), (640, 400), true),
+        CpuBackingPrep::Keep,
+    );
+    assert_eq!(
+        plan_cpu_backing_prep_with_dom((640, 400), (640, 400), (640, 400), false),
+        CpuBackingPrep::ReallocStripAndForget,
+    );
+    // Even if cached size matches target, a DOM width/height mismatch (for example an in-place
+    // inline canvas mutated by winit or host CSS/DOM) forces full ResizeAndReset.
+    assert_eq!(
+        plan_cpu_backing_prep_with_dom((640, 400), (300, 150), (640, 400), true),
+        CpuBackingPrep::ResizeAndReset,
+    );
+    assert_eq!(
+        plan_cpu_backing_prep_with_dom((640, 400), (0, 0), (640, 400), true),
+        CpuBackingPrep::ResizeAndReset,
+    );
+    assert_eq!(
+        plan_cpu_backing_prep_with_dom((640, 400), (800, 480), (800, 480), true),
+        CpuBackingPrep::ResizeAndReset,
+    );
+}
+
+#[test]
+fn inline_cpu_only_resize_dpr_partial_dirty_transparent_and_unmount_cycle() {
+    let mut rt = Runtime::new(
+        false,
+        |&active, _| {
+            let dot = if active {
+                Color { r: 0.95, g: 0.30, b: 0.20, a: 1.0 }
+            } else {
+                Color { r: 0.20, g: 0.70, b: 0.40, a: 1.0 }
+            };
+            crate::col()
+                .size(320.0, 200.0)
+                .fill(Color { r: 0.10, g: 0.14, b: 0.22, a: 0.5 })
+                .child(el().key("badge").size(24.0, 24.0).fill(dot))
+        },
+        (320.0, 200.0),
+        Env::new(true, 2.0),
+    );
+    rt.core_mut().transparent = true;
+    rt.core_mut().set_renderer_kind(crate::RendererKind::Cpu);
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+
+    let mut painter = CpuPainter::new(1);
+    let mut size = (0u32, 0u32);
+    let mut dom_size = (300u32, 150u32); // Default HTML <canvas> attributes before mount.
+    let mut has_strip = false;
+    let mut buffer = Vec::<u8>::new();
+
+    let paint = |rt: &mut Runtime<bool>,
+                 painter: &mut CpuPainter,
+                 size: &mut (u32, u32),
+                 dom_size: &mut (u32, u32),
+                 has_strip: &mut bool,
+                 buffer: &mut Vec<u8>,
+                 target: (u32, u32)| {
+        let cap_boot = cpu_reason_caps_boot_dpr(CpuReason::CpuOnly);
+        assert!(!cap_boot);
+        let backing_scale = cpu_backing_scale_for_size(target, rt.core().env.scale, cap_boot);
+        assert_eq!(backing_scale, rt.core().env.scale);
+        let prep = plan_cpu_backing_prep_with_dom(*size, *dom_size, target, *has_strip);
+        if prep == CpuBackingPrep::ResizeAndReset {
+            *dom_size = target;
+            painter.forget();
+            *has_strip = true;
+            buffer.clear();
+            buffer.resize(target.0 as usize * target.1 as usize * 4, 0);
+            *size = target;
+        }
+        painter.fill_masks(&mut rt.core_mut().text.atlas);
+        let core = rt.core();
+        let scene = Scene::new(&core.instances, &core.text.atlas, &core.images, target, core.clear_color())
+            .srgb_blend(core.srgb_blend())
+            .fade_stops(core.fade_stops())
+            .backdrop_filters(core.backdrop_filters())
+            .lcd(false);
+        let painted = painter.paint(&scene, &mut Target::new(buffer, target.0, target.1)).expect("inline CPU paint");
+        let plan = painter.upload_plan(&painted, target);
+        // Transparent inline canvases skip opaque drawImage self-blits and upload present_rects.
+        let uploads: Vec<_> = plan
+            .present_rects
+            .iter()
+            .flat_map(|&r| dirty_rect_strip_slices(target.0, target.1, r, CPU_IMAGE_STRIP_MAX_ROWS))
+            .collect();
+        (prep, uploads)
+    };
+
+    // 1. Initial frame at DPR 2 (640x400 physical): full resize + paint; translucent alpha preserved.
+    rt.frame(0.0);
+    let (prep0, uploads0) = paint(&mut rt, &mut painter, &mut size, &mut dom_size, &mut has_strip, &mut buffer, (640, 400));
+    assert_eq!(prep0, CpuBackingPrep::ResizeAndReset);
+    assert_eq!(dom_size, (640, 400));
+    assert!(!uploads0.is_empty());
+    // Bottom-right translucent background pixel has alpha ~128 (0.5), not forced opaque 255.
+    let bg_alpha = buffer[(399 * 640 + 639) * 4 + 3];
+    assert!((120..=136).contains(&bg_alpha), "expected ~0.5 translucent alpha, got {bg_alpha}");
+
+    // 2. Localized state update: only the badge region uploads (far smaller than full 640x400 canvas).
+    rt.update(|active, _| *active = true);
+    rt.frame(1.0 / 60.0);
+    let (prep1, uploads1) = paint(&mut rt, &mut painter, &mut size, &mut dom_size, &mut has_strip, &mut buffer, (640, 400));
+    assert_eq!(prep1, CpuBackingPrep::Keep);
+    let dirty_px: u64 = uploads1.iter().map(|u| u64::from(u.rw) * u64::from(u.rh)).sum();
+    assert!(dirty_px > 0 && dirty_px < 640 * 400 / 2, "expected partial dirty upload, got {dirty_px} px");
+
+    // 3. DPR + CSS resize (1.5x at 400x240 -> 600x360 physical): full resize and repaint.
+    rt.core_mut().set_viewport((400.0, 240.0), 1.5);
+    rt.frame(1.0 / 60.0);
+    let (prep2, uploads2) = paint(&mut rt, &mut painter, &mut size, &mut dom_size, &mut has_strip, &mut buffer, (600, 360));
+    assert_eq!(prep2, CpuBackingPrep::ResizeAndReset);
+    assert_eq!(size, (600, 360));
+    assert_eq!(dom_size, (600, 360));
+    assert!(!uploads2.is_empty());
+
+    // 4. Unmount / give_back(true) releases framebuffer and clears backing dimensions cleanly.
+    let _ = painter.give_back(true, &mut rt.core_mut().text.atlas.resident_caches);
+    buffer = Vec::new();
+    size = (0, 0);
+    dom_size = (0, 0);
+    has_strip = false;
+    assert_eq!(buffer.capacity(), 0);
+    assert_eq!(plan_cpu_backing_prep_with_dom(size, dom_size, (600, 360), has_strip), CpuBackingPrep::ResizeAndReset);
+}

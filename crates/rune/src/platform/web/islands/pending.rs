@@ -26,6 +26,7 @@ pub(crate) struct PendingIsland {
     pub(super) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
@@ -97,6 +98,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let confirm_leave = app.confirm_leave;
     let ambient_period = app.ambient_period;
     let unfocused_period = app.unfocused_period;
+    let cpu_first = app.cpu_first;
     let gpu_loss_policy = app.gpu_loss_policy;
     let font_urls = std::mem::take(&mut app.font_urls);
     let late_font_urls = std::mem::take(&mut app.late_font_urls);
@@ -136,6 +138,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         confirm_leave,
         ambient_period,
         unfocused_period,
+        cpu_first,
         gpu_loss_policy,
         font_urls,
         late_font_urls,
@@ -171,6 +174,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let click_through_empty = island.click_through_empty;
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
+    let cpu_first = super::super::web_math::cpu_canvas::resolve_island_cpu_first(island.cpu_first, defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
         island.on_frame_drawn.take().map(|f| f as crate::frame::encoded::OnFrameDrawn<S>);
@@ -210,6 +214,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         confirm_leave: false,
         ambient_period: None,
         unfocused_period: None,
+        cpu_first,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         font_urls: Vec::new(),
         late_font_urls: Vec::new(),

@@ -73,6 +73,7 @@ impl Running {
             self.frame_reports.clear_input();
             self.last_presented = None;
             if let Some(side) = self.draw.gpu_mut() { side.damage.reset(); side.renderer.disarm_pose(); }
+            if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
             return;
         }
         let next = (size.width.min(max_dim), size.height.min(max_dim));
@@ -90,6 +91,7 @@ impl Running {
             self.size = (side.config.width, side.config.height);
         } else {
             if self.size != next { self.last_presented = None; }
+            if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
             self.size = next;
         }
         self.set_surface_viewport((next.0 as f32 / scale, next.1 as f32 / scale), scale);

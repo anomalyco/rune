@@ -237,7 +237,7 @@ pub(super) struct Borrowed {
 }
 
 /// The attributes Rune and winit set on a canvas.
-const CANVAS_ATTRIBUTES: [&str; 5] = ["tabindex", "alt", "width", "height", "data-rune-canvas"];
+const CANVAS_ATTRIBUTES: [&str; 6] = ["tabindex", "alt", "width", "height", "data-rune-canvas", "data-rune-cpu"];
 
 impl Borrowed {
     /// Remembers a canvas the page owns, before Rune styles it.

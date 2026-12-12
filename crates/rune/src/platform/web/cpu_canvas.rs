@@ -13,7 +13,7 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use super::web_math::cpu_canvas::{
     CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingPrep, NeedsGpuLogMask, WebCpuNeedsGpuAction,
     classify_cpu_needs_gpu, cpu_backing_scale_for_size, cpu_strip_height, dirty_rect_strip_slices,
-    plan_cpu_backing_prep,
+    plan_cpu_backing_prep_with_dom,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
@@ -36,7 +36,9 @@ extern "C" {
 }
 
 pub(super) struct CpuCanvas {
-    over: web_sys::HtmlCanvasElement,
+    /// Overlay GPU canvas this 2D canvas sits beneath (`CpuCanvas::under`), or `None` when
+    /// painting directly onto the host's own inline `<canvas>` (`CpuCanvas::on`).
+    over: Option<web_sys::HtmlCanvasElement>,
     canvas: web_sys::HtmlCanvasElement,
     ctx: web_sys::CanvasRenderingContext2d,
     painter: CpuPainter,
@@ -89,23 +91,30 @@ thread_local! {
     static STATS: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+fn create_2d_context(
+    canvas: &web_sys::HtmlCanvasElement,
+    transparent: bool,
+) -> Option<web_sys::CanvasRenderingContext2d> {
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"alpha".into(), &JsValue::from_bool(transparent)).ok();
+    let ctx: web_sys::CanvasRenderingContext2d = canvas
+        .get_context_with_context_options("2d", &options)
+        .ok()??
+        .dyn_into()
+        .ok()?;
+    ctx.set_image_smoothing_enabled(false);
+    Some(ctx)
+}
+
 impl CpuCanvas {
-    /// A 2D canvas laid out exactly as `over` (the GPU's), drawn under it and taking no input.
-    pub(super) fn under(over: &web_sys::HtmlCanvasElement, transparent: bool) -> Option<CpuCanvas> {
-        let document = over.owner_document()?;
-        let canvas: web_sys::HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
-        let css = over.style().css_text();
-        // The GPU's canvas starts see-through: this one shows.
-        canvas.style().set_css_text(&format!("{css};pointer-events:none;opacity:1"));
-        canvas.set_attribute("aria-hidden", "true").ok();
-        canvas.set_attribute("data-rune-cpu", "").ok();
-        over.parent_node()?.insert_before(&canvas, Some(over)).ok()?;
-        let options = js_sys::Object::new();
-        js_sys::Reflect::set(&options, &"alpha".into(), &JsValue::from_bool(transparent)).ok();
-        let ctx: web_sys::CanvasRenderingContext2d = canvas.get_context_with_context_options("2d", &options).ok()??.dyn_into().ok()?;
-        ctx.set_image_smoothing_enabled(false);
-        Some(CpuCanvas {
-            over: over.clone(),
+    fn from_parts(
+        over: Option<web_sys::HtmlCanvasElement>,
+        canvas: web_sys::HtmlCanvasElement,
+        ctx: web_sys::CanvasRenderingContext2d,
+        transparent: bool,
+    ) -> CpuCanvas {
+        CpuCanvas {
+            over,
             canvas,
             ctx,
             painter: CpuPainter::new(1),
@@ -119,7 +128,33 @@ impl CpuCanvas {
             logged_needs_gpu: NeedsGpuLogMask::default(),
             #[cfg(all(target_os = "unknown", feature = "web-video"))]
             had_surfaces: false,
-        })
+        }
+    }
+
+    /// A 2D canvas laid out exactly as `over` (the GPU's), drawn under it and taking no input.
+    pub(super) fn under(over: &web_sys::HtmlCanvasElement, transparent: bool) -> Option<CpuCanvas> {
+        let document = over.owner_document()?;
+        let canvas: web_sys::HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
+        let css = over.style().css_text();
+        // The GPU's canvas starts see-through: this one shows.
+        canvas.style().set_css_text(&format!("{css};pointer-events:none;opacity:1"));
+        canvas.set_attribute("aria-hidden", "true").ok();
+        canvas.set_attribute("data-rune-cpu", "").ok();
+        over.parent_node()?.insert_before(&canvas, Some(over)).ok()?;
+        let Some(ctx) = create_2d_context(&canvas, transparent) else {
+            canvas.remove();
+            return None;
+        };
+        Some(Self::from_parts(Some(over.clone()), canvas, ctx, transparent))
+    }
+
+    /// Paints directly into `canvas` via its 2D context without inserting an underlay sibling.
+    /// Used for inline embedded canvases and islands configured with `CpuFirst::Only`, which sit
+    /// in the host document's flow and never request WebGPU or WebGL2.
+    pub(super) fn on(canvas: &web_sys::HtmlCanvasElement, transparent: bool) -> Option<CpuCanvas> {
+        let ctx = create_2d_context(canvas, transparent)?;
+        canvas.set_attribute("data-rune-cpu", "").ok();
+        Some(Self::from_parts(None, canvas.clone(), ctx, transparent))
     }
 
     /// Configures whether this canvas starts with the temporary `PendingGpu` backing cap.
@@ -148,10 +183,23 @@ impl CpuCanvas {
         self.scale
     }
 
+    /// Invalidates cached tile hashes and restores 2D context defaults when the host resized an
+    /// in-place inline `<canvas>` (`CpuCanvas::on`), since mutating `canvas.width`/`height`
+    /// clears the 2D backing store even if dimensions bounce back to `self.size` before paint.
+    pub(super) fn on_host_resized(&mut self) {
+        if self.over.is_none() {
+            self.painter.forget();
+            self.ctx.set_image_smoothing_enabled(false);
+        }
+    }
+
     /// Keeps the CPU canvas's CSS bounds aligned with `over` if its inline box changed outside
-    /// `platform.js::viewport`.
+    /// `platform.js::viewport`. Leaves an in-place host canvas (`CpuCanvas::on`) untouched.
     fn sync_bounds(&self) {
-        let src = self.over.style();
+        let Some(over) = &self.over else {
+            return;
+        };
+        let src = over.style();
         let dst = self.canvas.style();
         for prop in ["width", "height", "left", "top", "transform"] {
             let value = src.get_property_value(prop).unwrap_or_default();
@@ -192,7 +240,8 @@ impl CpuCanvas {
             Some(s) => (s.size.0.max(1), s.size.1.max(1), s.scale),
             None => (size.0.max(1), size.1.max(1), native_scale),
         };
-        match plan_cpu_backing_prep(self.size, (w, h), self.image.is_some()) {
+        let dom_size = (self.canvas.width(), self.canvas.height());
+        match plan_cpu_backing_prep_with_dom(self.size, dom_size, (w, h), self.image.is_some()) {
             CpuBackingPrep::ResizeAndReset => {
                 self.sync_bounds();
                 // A new size clears the canvas, and the buffer starts again: every tile paints.
@@ -539,12 +588,25 @@ impl CpuCanvas {
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.
     pub(super) fn pixels(&self) -> &[u8] { &self.buffer }
 
-    /// The canvas goes: the GPU's frames are on screen in its place. Its pixels go now (a 0x0
-    /// canvas has none), not when the page next collects garbage: 15.6 MB at 1280x800 until then.
+    /// Releases the 2D backing store immediately (a 0x0 canvas holds no backing pixels) and
+    /// removes the sibling canvas when created via [`Self::under`], leaving an in-place host
+    /// canvas in the DOM.
     pub(super) fn remove(self) {
+        drop(self);
+    }
+}
+
+impl Drop for CpuCanvas {
+    fn drop(&mut self) {
+        self.buffer = Vec::new();
+        self.image = None;
         self.canvas.set_width(0);
         self.canvas.set_height(0);
-        self.canvas.remove();
+        if self.over.is_some() {
+            self.canvas.remove();
+        } else {
+            self.canvas.remove_attribute("data-rune-cpu").ok();
+        }
     }
 }
 

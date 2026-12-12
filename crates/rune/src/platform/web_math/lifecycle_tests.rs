@@ -152,6 +152,7 @@ fn shared_island_runtime_runs_on_quit_with_scoped_quitting_and_clears_after() {
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        cpu_first: crate::CpuFirst::Auto,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,

@@ -166,6 +166,60 @@ pub(crate) enum CpuBackingPrep {
     ReallocStripAndForget,
 }
 
+/// Resolves how a web canvas or island starts from its configured [`crate::CpuFirst`],
+/// optional `globalThis.RUNE_CPU_FIRST` override, layout flags, [`crate::GpuLossPolicy`], and
+/// whether an explicit `App::with_gpu` device was supplied.
+///
+/// `GpuLossPolicy::Terminal` and an explicit caller GPU always start on the GPU
+/// (`WebStart::GpuFirst`). Otherwise follows
+/// `configured.resolve(env_override).web_start(document, embedded)`.
+pub(crate) fn resolve_web_start(
+    configured: crate::CpuFirst,
+    env_override: Option<&str>,
+    document: bool,
+    embedded: bool,
+    gpu_loss_policy: crate::GpuLossPolicy,
+    has_explicit_gpu: bool,
+) -> WebStart {
+    if gpu_loss_policy == crate::GpuLossPolicy::Terminal || has_explicit_gpu {
+        WebStart::GpuFirst
+    } else {
+        configured.resolve(env_override).web_start(document, embedded)
+    }
+}
+
+/// Resolves the configured [`crate::CpuFirst`] for a shared-state `WebIsland`, preferring an
+/// explicit per-island override over the owning app's inherited default.
+pub(crate) const fn resolve_island_cpu_first(
+    island_override: Option<crate::CpuFirst>,
+    parent_default: crate::CpuFirst,
+) -> crate::CpuFirst {
+    match island_override {
+        Some(mode) => mode,
+        None => parent_default,
+    }
+}
+
+/// Whether a web CPU canvas paints directly onto the host's own `<canvas>` (`CpuCanvas::on`)
+/// instead of inserting a sibling underlay `<canvas>` (`CpuCanvas::under`).
+///
+/// Inline embedded canvases and islands sit in normal document flow (`display: block`), where an
+/// underlay sibling would occupy its own flow box above the island. Under `WebStart::CpuOnly`,
+/// they never request WebGPU or WebGL2 and instead take the 2D context directly on their own
+/// `<canvas>`.
+pub(crate) const fn cpu_canvas_in_place(start: WebStart, embedded: bool) -> bool {
+    embedded && matches!(start, WebStart::CpuOnly)
+}
+
+/// Whether the host `<canvas>` must start at `opacity: 0` so a sibling underlay `CpuCanvas`
+/// shows through until GPU hand-over completes.
+///
+/// False for `WebStart::GpuFirst` and for in-place inline `WebStart::CpuOnly` canvases (where
+/// the host canvas itself is the visible 2D surface).
+pub(crate) const fn hide_host_canvas_for_underlay(start: WebStart, embedded: bool) -> bool {
+    !matches!(start, WebStart::GpuFirst) && !cpu_canvas_in_place(start, embedded)
+}
+
 /// Selects the backing-store preparation action for `CpuCanvas::paint`.
 pub(crate) const fn plan_cpu_backing_prep(
     current_size: (u32, u32),
@@ -178,6 +232,26 @@ pub(crate) const fn plan_cpu_backing_prep(
         CpuBackingPrep::ReallocStripAndForget
     } else {
         CpuBackingPrep::Keep
+    }
+}
+
+/// Like [`plan_cpu_backing_prep`], also checking the DOM `<canvas>`'s current backing
+/// dimensions (`dom_size`).
+///
+/// For an in-place inline CPU canvas (`CpuCanvas::on`), winit or the host DOM may mutate
+/// `canvas.width`/`canvas.height` on resize (which clears the 2D backing store and resets 2D
+/// context defaults per the HTML Canvas spec). Whenever `dom_size != target_size`, forces
+/// [`CpuBackingPrep::ResizeAndReset`] so context state and 100% of tiles are restored cleanly.
+pub(crate) const fn plan_cpu_backing_prep_with_dom(
+    current_size: (u32, u32),
+    dom_size: (u32, u32),
+    target_size: (u32, u32),
+    has_strip: bool,
+) -> CpuBackingPrep {
+    if dom_size.0 != target_size.0 || dom_size.1 != target_size.1 {
+        CpuBackingPrep::ResizeAndReset
+    } else {
+        plan_cpu_backing_prep(current_size, target_size, has_strip)
     }
 }
 

@@ -377,7 +377,12 @@ impl Browser {
                 let Some(canvas) = window.canvas() else {
                     return;
                 };
-                let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
+                let cpu = if web_math::cpu_canvas::cpu_canvas_in_place(self.start, self.embedded) {
+                    cpu_canvas::CpuCanvas::on(&canvas, self.transparent)
+                } else {
+                    cpu_canvas::CpuCanvas::under(&canvas, self.transparent)
+                };
+                let Some(cpu) = cpu else {
                     error(
                         "This page couldn't make a canvas to draw in.",
                         Some(&canvas),

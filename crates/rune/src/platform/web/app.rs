@@ -381,6 +381,7 @@ impl<S: 'static> TypedWebApp<S> {
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let families = app.spec.families;
         let srgb_blend = app.runtime.srgb_blend;
+        let cpu_first = app.cpu_first;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
         let on_quit = app.on_quit;
         let on_rest = app.on_rest;
@@ -417,6 +418,7 @@ impl<S: 'static> TypedWebApp<S> {
                     test_id_attribute,
                     web_automation: automation,
                     keep_awake,
+                    cpu_first,
                 };
                 let shared_rt = super::web_math::islands::SharedIslandRuntime::from_primary(
                     rt,

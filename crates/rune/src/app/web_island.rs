@@ -170,6 +170,7 @@ pub struct WebIsland<S: 'static> {
     pub(crate) size: (f32, f32),
     pub(crate) fit_content_height: bool,
     pub(crate) transparent: bool,
+    pub(crate) cpu_first: Option<crate::CpuFirst>,
     pub(crate) click_through_empty: bool,
     pub(crate) preserve_host_focus: bool,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
@@ -189,6 +190,7 @@ impl<S: 'static> WebIsland<S> {
             size: (640.0, 480.0),
             fit_content_height: false,
             transparent: false,
+            cpu_first: None,
             click_through_empty: false,
             preserve_host_focus: false,
             on_key: None,
@@ -219,6 +221,16 @@ impl<S: 'static> WebIsland<S> {
     /// Composite the island's canvas transparently over the page.
     pub fn transparent(mut self, transparent: bool) -> Self {
         self.transparent = transparent;
+        self
+    }
+
+    /// Controls whether this island uses Rune's CPU 2D canvas renderer ([`crate::CpuFirst::Only`])
+    /// instead of starting on WebGPU/WebGL2.
+    ///
+    /// When unset, inherits the owning [`crate::App`]'s [`crate::App::cpu_first`] setting;
+    /// `globalThis.RUNE_CPU_FIRST` overrides both without a rebuild.
+    pub fn cpu_first(mut self, mode: crate::CpuFirst) -> Self {
+        self.cpu_first = Some(mode);
         self
     }
 
