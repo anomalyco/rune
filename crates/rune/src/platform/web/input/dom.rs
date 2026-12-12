@@ -52,11 +52,30 @@ impl Running {
         true
     }
 
+    fn clear_touch_handles(&mut self) {
+        self.app.touch_handle_release();
+        if let Some(pose) = self.input.touch_selection.on_hide_or_blur() {
+            super::sync_touch_handles(
+                &self.input.handle,
+                pose.visible,
+                pose.start.x,
+                pose.start.top,
+                pose.start.bottom,
+                pose.start.visible,
+                pose.end.x,
+                pose.end.top,
+                pose.end.bottom,
+                pose.end.visible,
+            );
+        }
+    }
+
     fn finish_focus(&mut self, focus: web_math::platform_events::FocusChange, window: &Arc<Window>) {
         if !focus.focused {
             self.input.mods = ModifiersState::empty();
             self.app.rt_mut().set_key_modifier_state(crate::KeyModifierState::default());
             self.input.control_click = false;
+            self.clear_touch_handles();
             if focus.changed {
                 self.cursor.apply(window, crate::el::Cursor::Default, false);
             }
@@ -73,6 +92,7 @@ impl Running {
     fn commit_hidden(&mut self, window: &Arc<Window>) {
         crate::input::host_events::hide_reset(self.app.rt_mut(), &mut self.input.mods, &mut self.input.control_click);
         hide_menu(&self.input.handle);
+        self.clear_touch_handles();
         self.app.resolve_popup(None).ok();
         self.cursor.apply(window, crate::el::Cursor::Default, false);
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
@@ -208,6 +228,7 @@ impl Running {
             Some("touch_hold_confirm") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
                 if !self.app.confirm_touch_hold(attempt) { return false; }
+                self.input.touch_selection.note_touch_selection();
                 self.frame_touch.mark_full();
                 self.commit_dom_frame(window, false);
                 return true;
@@ -220,6 +241,46 @@ impl Running {
                     if !self.app.host_touch_hold(id) { return false; }
                     crate::input::time::record_last(now);
                     self.frame_reports.note_input_dispatch(now);
+                }
+                self.input.touch_selection.note_touch_selection();
+                self.frame_touch.mark_full();
+                self.commit_dom_frame(window, false);
+                return true;
+            }
+            Some("touch_handle_grab") => {
+                let Some(handle) = event["handle"].as_str().and_then(web_math::touch_selection::parse_handle) else { return false };
+                let x = event["x"].as_f64().unwrap_or(0.0) as f32;
+                let y = event["y"].as_f64().unwrap_or(0.0) as f32;
+                hide_menu(&self.input.handle);
+                self.app.rt_mut().dismiss_front_text_menu();
+                if !self.app.touch_handle_grab(handle, x, y) { return false; }
+                self.input.touch_selection.on_handle_grab(handle);
+                self.frame_touch.mark_full();
+                self.sync_touch_handles(true);
+                return true;
+            }
+            Some("touch_handle_drag") => {
+                let x = event["x"].as_f64().unwrap_or(0.0) as f32;
+                let y = event["y"].as_f64().unwrap_or(0.0) as f32;
+                let changed = self.app.touch_handle_drag(x, y);
+                if !changed && !self.input.touch_selection.is_dragging() { return false; }
+                self.frame_touch.mark_full();
+                self.commit_dom_frame(window, false);
+                return true;
+            }
+            Some("touch_handle_release") => {
+                let cancelled = event["cancelled"].as_bool().unwrap_or(false);
+                self.app.touch_handle_release();
+                let was_dragging = self.input.touch_selection.on_handle_release();
+                if !cancelled && was_dragging {
+                    let anchor = {
+                        let rt = self.app.rt();
+                        rt.touch_selection_snapshot()
+                            .map(|snap| web_math::touch_selection::menu_anchor_view(&snap, rt.zoom()))
+                    };
+                    if let Some(anchor) = anchor {
+                        let _ = self.app.open_selection_text_menu_at(anchor);
+                    }
                 }
                 self.frame_touch.mark_full();
                 self.commit_dom_frame(window, false);

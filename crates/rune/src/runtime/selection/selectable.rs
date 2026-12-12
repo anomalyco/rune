@@ -536,13 +536,14 @@ impl RuntimeCore {
     }
 
     /// A secondary click on selectable text `path` without its own `on_secondary_press` opens the
-    /// Copy menu. On macOS it selects the word under the pointer first when the click is outside
-    /// the selection, as AppKit text does; elsewhere the selection stays as it is, as Chromium's
-    /// does on Windows and Linux. False when the app's handler should run instead.
-    pub(in crate::runtime) fn selection_menu(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32) -> bool {
+    /// Copy menu. On macOS, on touch hosts (`host.text_menus`), and for touch long-presses
+    /// (`from_touch`) it selects the word under the pointer first when the press is outside the
+    /// selection; desktop mouse right-clicks on Windows, Linux and web leave the selection as it
+    /// is, as Chromium does. False when the app's handler should run instead.
+    pub(in crate::runtime) fn selection_menu(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32, from_touch: bool) -> bool {
         let Some(i) = self.live(path) else { return false };
         if !self.is_selectable(i) || self.tree.nodes[i].handlers.on_secondary_press.is_some() { return false; }
-        if (SECONDARY_SELECTS_WORD || self.host.text_menus)
+        if (SECONDARY_SELECTS_WORD || self.host.text_menus || from_touch)
             && let Some(at) = self.text_index_at(i, x, y)
             && range_in(&self.selection_ranges(), i).is_none_or(|(a, b)| at < a || at >= b)
         {
@@ -550,7 +551,25 @@ impl RuntimeCore {
             let (a, b) = self.unit_in(i, at, Unit::Word);
             self.edit.selectable.presses = Default::default();
             self.select_step(phase::Event::Select(phase::Selection::new(path.to_owned(), content, (a, b), (a, b))));
+            if from_touch {
+                self.edit.bump_touch_selection_rev();
+            }
+            self.commit.dirty = true;
         }
+        if from_touch && (!self.selection_ranges().is_empty() || self.has_nonempty_selection()) {
+            self.pointer.set_touch_hold_selected_text(true);
+        }
+        self.queue_selection_copy_menu(app, Some(path), x, y)
+    }
+
+    /// Queues the standard selectable-text Copy pop-up menu at view point `(x, y)`.
+    pub(in crate::runtime) fn queue_selection_copy_menu(
+        &mut self,
+        app: &dyn ViewDriver,
+        path: Option<&str>,
+        x: f32,
+        y: f32,
+    ) -> bool {
         let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
         let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
@@ -559,7 +578,9 @@ impl RuntimeCore {
             selectable: true,
             copy_enabled: text.is_some(),
         }) else { return false };
-        log_event!(self, "selection menu {path}");
+        if let Some(path) = path {
+            log_event!(self, "selection menu {path}");
+        }
         self.host.popups.push_back(crate::popup_menu::Request {
             menu,
             anchor: crate::PopupAnchor::Point(x, y),
@@ -572,6 +593,45 @@ impl RuntimeCore {
             text_menu: true,
         });
         true
+    }
+
+    /// Transitions a touch long-press selection from `Mode::Menu` into live word-granular drag
+    /// extension, dismissing the initial Copy menu while the finger drags.
+    pub(in crate::runtime) fn begin_hold_selection_drag(&mut self) {
+        self.dismiss_front_text_menu();
+        self.select_step(phase::Event::ResumeDrag { unit: Unit::Word });
+        self.edit.bump_touch_selection_rev();
+        self.commit.dirty = true;
+    }
+
+    /// Updates a hold-then-drag touch selection as the finger moves to view point `(x, y)`.
+    pub(in crate::runtime) fn move_hold_selection_drag(&mut self, x: f32, y: f32) {
+        self.pointer.pos = Some((x, y));
+        let before = self.selection_drag_snapshot();
+        self.selection_drag(x, y);
+        if self.selection_drag_snapshot() != before {
+            self.commit.dirty = true;
+        }
+        self.edge_scroll_moved(x, y);
+    }
+
+    /// Finishes a hold-then-drag touch selection on finger lift or cancel, committing the widened
+    /// range and re-queuing the Copy menu when the gesture ended normally.
+    pub(in crate::runtime) fn end_hold_selection_drag(&mut self, app: &dyn ViewDriver, x: f32, y: f32, cancelled: bool) {
+        self.pointer.set_touch_hold_selected_text(false);
+        if !cancelled {
+            self.pointer.pos = Some((x, y));
+            let before = self.selection_drag_snapshot();
+            self.selection_drag(x, y);
+            if self.selection_drag_snapshot() != before {
+                self.commit.dirty = true;
+            }
+        }
+        self.select_step(phase::Event::Release);
+        self.edit.bump_touch_selection_rev();
+        if !cancelled && self.copy_content(app).is_some() {
+            self.queue_selection_copy_menu(app, None, x, y);
+        }
     }
 }
 

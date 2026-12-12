@@ -25,6 +25,7 @@ impl Running {
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
+        let mut touch_end_range_before: Option<(bool, Option<u64>, bool)> = None;
         match event {
             WindowEvent::ModifiersChanged(mods) => {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
@@ -44,6 +45,10 @@ impl Running {
                 }
             }
             WindowEvent::MouseInput { button, state, .. } if !self.app.rt().touching() => {
+                if *state == ElementState::Pressed {
+                    self.input.touch_selection.on_mouse_input();
+                    self.sync_touch_handles(false);
+                }
                 let _drained = self.drain_native_view_focus();
                 if *state == ElementState::Pressed && self.native_views.has_hosted_first_responder() {
                     self.native_views.schedule_reclaim_on_rune_press();
@@ -160,9 +165,28 @@ impl Running {
                     None => (self.app.rt().now_clock(), performance_now()),
                 };
                 let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
+                let was_select_drag = self.app.rt().touch_in_select_drag();
+                if matches!(touch.phase, TouchPhase::Ended) {
+                    let before = self.app.rt().touch_selection_snapshot();
+                    let had_range = before.is_some_and(|s| matches!(
+                        s.kind,
+                        crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
+                    ));
+                    touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
+                }
                 let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
                 self.app.touch_at_with(touch, event_time, telemetry);
                 self.sync_touch_hold();
+                let now_select_drag = self.app.rt().touch_in_select_drag();
+                if !was_select_drag && now_select_drag {
+                    super::hide_menu(&self.input.handle);
+                }
+                let touch_select_active = self.app.rt().touch_in_menu()
+                    || now_select_drag
+                    || (matches!(touch.phase, TouchPhase::Ended) && was_select_drag);
+                if touch_select_active || was_select_drag {
+                    self.sync_touch_handles(touch_select_active);
+                }
                 touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 // A tap is a user activation: links, the clipboard and focus act before the handler
                 // returns. Lifting the finger after a long press opened a menu or after catching a
@@ -191,6 +215,16 @@ impl Running {
                 }
             }
             self.commit_requests(window);
+            if let Some((had_range, rev_before, ended_select_drag)) = touch_end_range_before {
+                let after = self.app.rt().touch_selection_snapshot();
+                let has_range = after.is_some_and(|s| matches!(
+                    s.kind,
+                    crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
+                ));
+                if has_range && (ended_select_drag || !had_range || after.map(|s| s.revision) != rev_before) {
+                    self.input.touch_selection.note_touch_selection();
+                }
+            }
             let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
             self.sync_input(focus);
             self.sync_native_views();
