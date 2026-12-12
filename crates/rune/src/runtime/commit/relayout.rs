@@ -42,8 +42,8 @@ pub(in crate::runtime) struct Reuse {
     pub(in crate::runtime) scale: f32,
     /// The `Cx::window_size` the last commit built its view at.
     pub(in crate::runtime) window_size: (f32, f32),
-    /// Whether the last committed view (or a reused memo inside it) read `Cx::window_size`.
-    pub(in crate::runtime) window_size_read: bool,
+    /// Which axes of `Cx::window_size` the last committed view (or a reused memo inside it) read.
+    pub(in crate::runtime) window_size_read: cx::WindowSizeRead,
     /// Native accessibility activity as last seen by a view that read `Cx::a11y_active`.
     pub(crate) a11y_view: Option<bool>,
     /// A layout read moved this frame, so the view runs to see it.
@@ -151,6 +151,12 @@ pub(in crate::runtime) enum CommitKind {
 }
 
 impl RuntimeCore {
+    /// Whether any window axis read by the last committed view changed since that view built.
+    #[inline]
+    pub(in crate::runtime) fn window_size_moved(&self) -> bool {
+        self.commit.reuse.window_size_read.moved(self.commit.reuse.window_size, self.cx_window_size())
+    }
+
     /// Which way this commit measures, together with the blocking virtual list (if a scroll-only
     /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
     fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
@@ -166,7 +172,7 @@ impl RuntimeCore {
         }
         let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved
             && self.commit.reuse.scale == self.env.scale
-            && !(self.commit.reuse.window_size_read && self.commit.reuse.window_size != self.cx_window_size())
+            && !self.window_size_moved()
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
             && !self.a11y_view_changed() && !self.tree.has_playground && !self.patch_pending() && !self.commit.panic.caught_in_frame()
             // Exiting nodes left the layout tree.

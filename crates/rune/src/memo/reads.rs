@@ -18,7 +18,8 @@ pub(crate) use api::{
     read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
-    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_size,
+    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_height,
+    read_window_size, read_window_width,
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -41,6 +42,10 @@ pub(super) enum Read {
     FieldSelection(String, Rc<[[f32; 4]]>),
     /// A `Cx::window_size` read, and the content size in view points it returned.
     WindowSize((f32, f32)),
+    /// A `Cx::window_width` read, and the width in view points it returned.
+    WindowWidth(f32),
+    /// A `Cx::window_height` read, and the height in view points it returned.
+    WindowHeight(f32),
     /// A `Cx::visible_viewport` read, and the unoccluded rect in view points it returned.
     VisibleViewport([f32; 4]),
     /// A `Cx::unoccluded_viewport_size` read, and the pre-keyboard size in view points it returned.
@@ -76,6 +81,8 @@ impl PartialEq for Read {
             (Read::Selection(a), Read::Selection(b)) => a == b,
             (Read::FieldSelection(a, x), Read::FieldSelection(b, y)) => a == b && x == y,
             (Read::WindowSize(a), Read::WindowSize(b)) => a == b,
+            (Read::WindowWidth(a), Read::WindowWidth(b)) => a == b,
+            (Read::WindowHeight(a), Read::WindowHeight(b)) => a == b,
             (Read::VisibleViewport(a), Read::VisibleViewport(b)) => a == b,
             (Read::UnoccludedViewportSize(a), Read::UnoccludedViewportSize(b)) => a == b,
             (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
@@ -109,6 +116,8 @@ impl Seen {
             Read::Selection(boxes) => !boxes_moved(boxes, &self.layout.selection),
             Read::FieldSelection(key, boxes) => !boxes_moved(boxes, field_selection_of(&self.layout.field_selection, key)),
             Read::WindowSize(size) => self.window_size == *size,
+            Read::WindowWidth(width) => self.window_size.0 == *width,
+            Read::WindowHeight(height) => self.window_size.1 == *height,
             Read::VisibleViewport(rect) => self.viewport_metrics.visible == *rect,
             Read::UnoccludedViewportSize(size) => self.viewport_metrics.unoccluded == *size,
             Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
@@ -142,10 +151,14 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::AnchorPlacement(k, _) => note_read(&mut replayed.layout, &anchor_key(k), None),
             Read::Selection(_) => note_read(&mut replayed.layout, SELECTION, None),
             Read::FieldSelection(k, _) => note_read(&mut replayed.layout, &field_selection_key(k), None),
+            Read::WindowWidth(_) => replayed.window_size.width = true,
+            Read::WindowHeight(_) => replayed.window_size.height = true,
             Read::WindowSize(_)
             | Read::VisibleViewport(_)
             | Read::UnoccludedViewportSize(_)
-            | Read::KeyboardResizesViewport(_) => replayed.window_size = true,
+            | Read::KeyboardResizesViewport(_) => {
+                replayed.window_size = crate::runtime::WindowSizeRead::BOTH;
+            }
             Read::PopupOpen(..) => {}
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
@@ -204,7 +217,7 @@ pub(super) fn note_reads(
 #[derive(Default)]
 pub(crate) struct Replayed {
     pub(crate) caret: bool,
-    pub(crate) window_size: bool,
+    pub(crate) window_size: crate::runtime::WindowSizeRead,
     pub(crate) edr_headroom: bool,
     pub(crate) shader_statuses: Vec<u64>,
     pub(crate) network_status: bool,
@@ -329,6 +342,8 @@ impl Reads {
                 }
                 Read::Selection(_)
                 | Read::WindowSize(_)
+                | Read::WindowWidth(_)
+                | Read::WindowHeight(_)
                 | Read::VisibleViewport(_)
                 | Read::UnoccludedViewportSize(_)
                 | Read::KeyboardResizesViewport(_)

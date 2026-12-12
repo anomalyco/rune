@@ -9,6 +9,16 @@ pub(crate) fn read_window_size(size: (f32, f32)) {
     record(|| Read::WindowSize(size));
 }
 
+/// Records a `Cx::window_width` read for the memo building, if any.
+pub(crate) fn read_window_width(width: f32) {
+    record(|| Read::WindowWidth(width));
+}
+
+/// Records a `Cx::window_height` read for the memo building, if any.
+pub(crate) fn read_window_height(height: f32) {
+    record(|| Read::WindowHeight(height));
+}
+
 /// Records a `Cx::visible_viewport` read for the memo building, if any.
 pub(crate) fn read_visible_viewport(rect: [f32; 4]) {
     record(|| Read::VisibleViewport(rect));

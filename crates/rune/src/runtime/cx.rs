@@ -12,6 +12,7 @@ pub(super) mod provided;
 pub(crate) mod shader_status;
 pub(crate) mod viewport;
 mod window;
+pub(crate) use window::WindowSizeRead;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Env {
@@ -132,7 +133,7 @@ pub(crate) struct CxCore {
     pub(super) zoom: f32,
     pub(super) window_size: (f32, f32),
     pub(super) viewport_metrics: viewport::ViewportMetrics,
-    pub(super) window_size_read: std::cell::Cell<bool>,
+    pub(super) window_size_read: std::cell::Cell<WindowSizeRead>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: std::cell::Cell<bool>,
     pub(super) wm_state: crate::WindowManagerState,
@@ -228,8 +229,8 @@ impl CxCore {
         self.time_scale = other.time_scale;
         self.zoom = other.zoom;
         self.defaults = other.defaults;
+        self.note_window_read(other.window_size_read.get());
         for (dst, src) in [
-            (&self.window_size_read, &other.window_size_read),
             (&self.a11y_read, &other.a11y_read),
             (&self.caret_read, &other.caret_read),
             (&self.wm_state_read, &other.wm_state_read),
@@ -261,11 +262,6 @@ impl CxCore {
     pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
         self.window_size = size;
         self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size);
-    }
-    pub(crate) fn window_size(&self) -> (f32, f32) {
-        self.window_size_read.set(true);
-        crate::memo::read_window_size(self.window_size);
-        self.window_size
     }
     pub(crate) fn system_chrome(&self) -> crate::SystemChrome {
         let value = self.system_chrome.get();

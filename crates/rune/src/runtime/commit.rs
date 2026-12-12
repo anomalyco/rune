@@ -432,12 +432,12 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn window_size_read(&self) -> bool {
+    pub(in crate::runtime) fn window_size_read(&self) -> cx::WindowSizeRead {
         self.reuse.window_size_read
     }
 
     #[inline]
-    pub(in crate::runtime) fn set_window_size_read(&mut self, read: bool) {
+    pub(in crate::runtime) fn set_window_size_read(&mut self, read: cx::WindowSizeRead) {
         self.reuse.window_size_read = read;
     }
 

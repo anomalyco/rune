@@ -489,7 +489,7 @@ impl Measurement<'_> {
             return RemountOutcome::Fallback;
         }
         self.caret_read |= replayed.caret;
-        self.window_size_read |= replayed.window_size;
+        self.window_size_read = self.window_size_read.merge(replayed.window_size);
         self.edr_headroom_read |= replayed.edr_headroom;
         for hash in replayed.shader_statuses {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
