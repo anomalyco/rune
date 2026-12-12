@@ -62,6 +62,7 @@ mod on_any_press;
 mod on_button;
 mod one_snap;
 mod picture_scale;
+mod placeholder_receiver;
 mod pointer_drag;
 mod pointer_hit;
 mod positioned_text;

@@ -110,6 +110,25 @@ impl tracks::MotionState {
         // Under Reduce Motion the old one exits and the new one enters, each by its own
         // transition (a crossfade in place) and with the parents it leaves or enters with.
         if instant || tx.commit.lands() || reduced_motion { return; }
+        // While both trees are available, a pending input launch whose source left with a paired
+        // ancestor moves its placeholder receiver to the arriving input; the binding itself commits
+        // only at `launched_from` (takeoff).
+        if self.launches.pending() {
+            let mut pairs = Vec::new();
+            for (key, from) in &old {
+                if let Some(&(i, true, _)) = by_id.get(&**key) {
+                    let to = nodes[i].id;
+                    let is_exiting = matches!(scene.phase(*from), Some(PresencePhase::Exiting { .. }));
+                    if *from != to && !tree.node_index.contains_key(from) && scene.contains(*from) && !is_exiting {
+                        pairs.push((*from, i));
+                    }
+                }
+            }
+            for source in self.launches.waiting_sources() {
+                let receiver = placeholder_receiver(tree, nodes, &pairs, source);
+                self.launches.set_waiting_receiver(source, receiver);
+            }
+        }
         let mut old_index: Option<HashMap<NodeId, usize>> = None;
         let mut built_index: Option<HashMap<NodeId, usize>> = None;
         // Descendants first: matching an element unmounts its old subtree, matched ones included.
@@ -393,7 +412,7 @@ impl tracks::MotionState {
         let index: HashMap<NodeId, usize> = tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
         let built: HashMap<NodeId, usize> = tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect();
         for mount in mounts {
-            let LaunchEffect::Mount { attempt, source, target, from, from_clip, source_rect, gate } = mount;
+            let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, gate } = mount;
             let Some(i) = nodes.iter().position(|n| crate::flight::selects(&target, &n.path, n.key.as_deref())) else {
                 self.launches.miss(attempt, "target_not_found", tracing);
                 continue;
@@ -460,7 +479,7 @@ impl tracks::MotionState {
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
             self.flight_clips.remove(to);
-            self.launches.launched_from(source, now);
+            self.launches.launched_from(source, receiver, now);
             self.launches.push_trace(
                 tracing,
                 LaunchTraceEvent {
@@ -505,6 +524,188 @@ impl tracks::MotionState {
             eprintln!("rune: {}", message());
         }
     }
+}
+
+impl RuntimeCore {
+    /// Physical-pixel clip `[l, t, r, b]` that node `i` (with presented top `rect_top_pt` in
+    /// logical points) actually paints under: its airborne `slot_clip` when lifted by a launch,
+    /// its `flight_clips` transition when flying as a matched element, or its parent's screen clip
+    /// adjusted for any active retained layer.
+    pub(in crate::runtime) fn presented_node_clip_px(&self, i: usize, rect_top_pt: f32) -> [f32; 4] {
+        let n = &self.tree.nodes[i];
+        let s = self.env.scale;
+        if self.motion.launches().flying(n.id) {
+            let dest_top = n
+                .parent()
+                .and_then(|p| self.paint.inh_scratch.get(p))
+                .map_or(n.target[1], |h| {
+                    let c = self.paint.inh_cold_of(h);
+                    let (k, a, ato) = c.still;
+                    let dy = h.dy - c.cover[1];
+                    ato[1] + (n.target[1] + dy - a[1]) * k
+                });
+            let mut clip = self
+                .motion
+                .launches()
+                .slot_clip(&self.scene, n.id, rect_top_pt, dest_top, s)
+                .unwrap_or(crate::render::NO_CLIP);
+            let parent_clip_top = self.screen_clip_of_parent(n.parent())[1];
+            let parent_paint_top = n
+                .parent()
+                .and_then(|p| self.paint.inh_scratch.get(p))
+                .map_or(parent_clip_top, |h| {
+                    self.paint.inh_paint_clip_of(h)[1].max(parent_clip_top)
+                });
+            if self
+                .motion
+                .launches()
+                .source_top(n.id)
+                .is_some_and(|st| st * s >= parent_paint_top - 1.0)
+            {
+                clip[1] = clip[1].max(parent_paint_top);
+            }
+            clip
+        } else {
+            self.motion.flight_clips().drawn_px(n.id, s).unwrap_or_else(|| {
+                let c = self.screen_clip_of_parent(n.parent());
+                if self.paint.has_active_retained_layers() {
+                    self.presented_clip_for(i, c.map(|v| v / s), false)
+                        .map(|v| v * s)
+                } else {
+                    c
+                }
+            })
+        }
+    }
+
+    /// Visible screen rect `[l, t, r, b]` (logical points) of live node `id` after a paint pass,
+    /// clipped to the bounds it actually painted under, or `None` when exiting or unrendered.
+    pub(in crate::runtime) fn visible_node_rect(&self, id: NodeId) -> Option<[f32; 4]> {
+        let &i = self.tree.node_index.get(&id)?;
+        if !self.motion.launches().flying(id) && self.subtree_exiting(i) {
+            return None;
+        }
+        let raw = *self.paint.drawn.get(i)?;
+        if raw[2] <= 0.0 || raw[3] <= 0.0 {
+            return None;
+        }
+        let rect = self.offset_xywh_for_presented(i, raw);
+        let s = self.env.scale.max(1e-6);
+        let clip = self.presented_node_clip_px(i, rect[1]);
+        let [l, t] = [rect[0].max(clip[0] / s), rect[1].max(clip[1] / s)];
+        let [rr, bb] = [(rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s)];
+        (rr > l && bb > t).then_some([l, t, rr, bb])
+    }
+
+    pub(in crate::runtime) fn step_placeholder_clearance(&mut self) {
+        if !self.motion.launches().has_recent_sources() {
+            return;
+        }
+        let mut recent = self.motion.launches_mut().take_recent_sources();
+        self.motion
+            .launches()
+            .step_recent_sources(&mut recent, |id| self.visible_node_rect(id), self.t);
+        self.motion.launches_mut().restore_recent_sources(recent);
+    }
+}
+
+/// The editor whose placeholder must wait for an input launch from `source`: `source` itself
+/// while it stays mounted, else the one empty input holding the same relative keyed path under
+/// the nearest paired ancestor that carried the input across (the card it was drawn in). Scoped
+/// strictly to that ancestor's subtree so a leaf key shared by an unrelated editor elsewhere
+/// never receives the guard.
+fn placeholder_receiver(
+    tree: &types::TreeState,
+    nodes: &[Node],
+    pairs: &[(NodeId, usize)],
+    source: NodeId,
+) -> NodeId {
+    if pairs.is_empty()
+        || tree
+            .node_index
+            .get(&source)
+            .is_some_and(|&i| nodes.get(i).is_some_and(|n| n.id == source))
+        || nodes.iter().any(|n| n.id == source)
+    {
+        return source;
+    }
+    let Some(si) = tree.nodes.iter().position(|n| n.id == source) else { return source };
+    if tree.nodes[si].input.is_none() {
+        return source;
+    }
+    let mut ancestor = tree.nodes[si].parent();
+    while let Some(p) = ancestor {
+        let old = &tree.nodes[p];
+        let Some(&(_, ni)) = pairs.iter().find(|&&(from, _)| from == old.id) else {
+            ancestor = old.parent();
+            continue;
+        };
+        let rel = keyed_path(&tree.nodes, p, si);
+        let mut matched_input = None;
+        let mut ambiguous = false;
+        for j in (ni + 1)..nodes.len() {
+            if !is_descendant(nodes, ni, j) {
+                break;
+            }
+            if nodes[j].input.is_none() || keyed_path(nodes, ni, j) != rel {
+                continue;
+            }
+            if matched_input.is_some() {
+                ambiguous = true;
+                break;
+            }
+            matched_input = Some(j);
+        }
+        if ambiguous {
+            return source;
+        }
+        if let Some(j) = matched_input {
+            let Some(inp) = &nodes[j].input else { return source };
+            return if inp.edit.text.is_empty() && inp.edit.preedit().is_none() {
+                nodes[j].id
+            } else {
+                source
+            };
+        }
+        // Only climb past an inert childless anchor (`{card}/editor` -> `editor-flight-anchor`);
+        // never climb out of a real paired container into an outer matched shell.
+        if nodes.get(ni + 1).is_some_and(|c| c.parent() == Some(ni)) {
+            return source;
+        }
+        ancestor = old.parent();
+    }
+    source
+}
+
+fn is_descendant(nodes: &[Node], ancestor: usize, mut cur: usize) -> bool {
+    while cur > ancestor {
+        let Some(parent) = nodes[cur].parent() else { return false };
+        if parent == ancestor {
+            return true;
+        }
+        if parent >= cur {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// The keys on the way from below `ancestor` down to `node`, root first: an input's relative
+/// keyed path inside the card it lives in.
+fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>> {
+    let mut keys = Vec::new();
+    let mut cur = node;
+    while cur != ancestor {
+        keys.push(nodes[cur].key.as_deref());
+        let Some(parent) = nodes[cur].parent() else { return Vec::new() };
+        if parent >= cur {
+            return Vec::new();
+        }
+        cur = parent;
+    }
+    keys.reverse();
+    keys
 }
 
 #[cfg(test)]

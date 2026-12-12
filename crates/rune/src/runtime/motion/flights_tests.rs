@@ -119,8 +119,8 @@ fn each_launching_input_fades_its_own_placeholder_back_in() {
     let (a, b) = (NodeId(1), NodeId(2));
     let mut launches = Launches::default();
     assert!(!launches.placeholder_fading(0.0, false));
-    launches.launched_from(a, 0.0);
-    launches.launched_from(b, 0.05);
+    launches.launched_from(a, a, 0.0);
+    launches.launched_from(b, b, 0.05);
     assert_eq!(launches.placeholder_alpha(a, 0.05, false), 0.0, "a is still clear");
     let mid = launches.placeholder_alpha(a, 0.14, false);
     assert!(mid > 0.0 && mid < 1.0, "a fades in on its own clock, not b's: {mid}");
@@ -129,7 +129,7 @@ fn each_launching_input_fades_its_own_placeholder_back_in() {
     assert!(launches.placeholder_fading(0.21, false), "b is still fading");
     assert!(!launches.placeholder_fading(0.26, false), "both are whole");
     assert!(!launches.placeholder_fading(0.1, true), "reduced motion shows placeholders at once");
-    launches.launched_from(a, 1.0);
+    launches.launched_from(a, a, 1.0);
     assert_eq!(launches.recent_sources.len(), 1, "finished fades are forgotten");
     assert_eq!(launches.recent_sources[0].source, a);
 }
@@ -176,8 +176,8 @@ fn peer_launch_does_not_evict_active_overlapping_placeholder() {
     fa.source = a;
     fa.source_rect = [0.0, 0.0, 100.0, 40.0];
     launches.take_off(asked[0].0, fa);
-    launches.launched_from(a, 0.0);
-    launches.launched_from(b, 0.25);
+    launches.launched_from(a, a, 0.0);
+    launches.launched_from(b, b, 0.25);
     assert_eq!(launches.placeholder_alpha(a, 0.25, false), 0.0, "A's active flight still holds its placeholder at 0");
 }
 
@@ -386,4 +386,132 @@ fn tall_upward_launch_clips_below_sticky_scroll_header() {
     assert!(saw_airborne, "launch must actually fly");
     assert!(saw_top_fade, "airborne tall launch must emit soft top fade while unrolling / under sticky header");
     assert!(saw_bottom_fade, "airborne tall launch must emit soft bottom fade while clearing editor slot");
+}
+
+/// A launch of `source`'s text to `NodeId(10)`, guarded on `receiver`, taken off at 0.
+fn received_launch(source: NodeId, receiver: NodeId) -> Launches {
+    let mut launches = Launches::default();
+    launches.wait(source, "u-1/bubble".into(), [0.0; 2], None, [0.0; 4], None, false);
+    let asked = mounts(&mut launches);
+    let mut f = flight(NodeId(10));
+    f.source = source;
+    launches.take_off(asked[0].0, f);
+    launches.launched_from(source, receiver, 0.0);
+    launches
+}
+
+/// The visible rects of the flight's bubble and the receiving editor.
+fn seen(bubble: [f32; 4], editor: [f32; 4]) -> impl Fn(NodeId) -> Option<[f32; 4]> {
+    move |id| match id {
+        NodeId(10) => Some(bubble),
+        NodeId(2) => Some(editor),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_launch_guards_the_receiving_editor_not_the_gone_source() {
+    let (source, receiver) = (NodeId(1), NodeId(2));
+    let launches = received_launch(source, receiver);
+    assert_eq!(launches.placeholder_alpha(source, 0.05, false), 1.0, "the gone source has no placeholder left to hold");
+    assert_eq!(launches.placeholder_alpha(receiver, 0.05, false), 0.0, "the receiving editor's placeholder waits for the text");
+}
+
+#[test]
+fn the_receiver_clears_only_once_the_presented_bubble_is_disjoint_by_four_points() {
+    let (source, receiver) = (NodeId(1), NodeId(2));
+    let mut launches = received_launch(source, receiver);
+    let bubble = [0.0, 0.0, 100.0, 40.0];
+    // The bubble still overlaps the editor: the placeholder stays hidden.
+    launches.update_placeholder_clearance(seen(bubble, [0.0, 30.0, 100.0, 70.0]), 0.10);
+    assert!(launches.recent_sources[0].cleared_at.is_none(), "overlap holds the placeholder");
+    // Three points of air is not four: the bubble has not really cleared it.
+    launches.update_placeholder_clearance(seen(bubble, [0.0, 43.0, 100.0, 83.0]), 0.11);
+    assert!(launches.recent_sources[0].cleared_at.is_none(), "3 pt gap is still too close");
+    // Exactly four points of clearance, presented: now it may return.
+    launches.update_placeholder_clearance(seen(bubble, [0.0, 44.0, 100.0, 84.0]), 0.12);
+    let cleared = launches.recent_sources[0].cleared_at.expect("a disjoint presented frame releases");
+    assert_eq!(cleared, 0.12, "the 80 ms minimum has already passed");
+    assert!(launches.placeholder_alpha(receiver, 0.12, false) < 0.001, "the fade starts at zero");
+    let mid = launches.placeholder_alpha(receiver, 0.18, false);
+    assert!(mid > 0.0 && mid < 1.0, "the 120 ms smoothstep is under way: {mid}");
+    assert_eq!(launches.placeholder_alpha(receiver, 0.24, false), 1.0);
+    assert_eq!(launches.placeholder_alpha(source, 0.24, false), 1.0);
+}
+
+#[test]
+fn missing_geometry_keeps_the_placeholder_hidden_until_landing() {
+    let (source, receiver) = (NodeId(1), NodeId(2));
+    let mut launches = received_launch(source, receiver);
+    // The receiver has not presented and then the bubble has not either: neither proves a
+    // clear frame, so the placeholder waits rather than flashing under the text.
+    launches.update_placeholder_clearance(seen([0.0, 0.0, 100.0, 40.0], [0.0, 0.0, 0.0, 0.0]), 5.0);
+    assert!(launches.recent_sources[0].cleared_at.is_none());
+    assert_eq!(launches.placeholder_alpha(receiver, 5.0, false), 0.0);
+    launches.update_placeholder_clearance(|id| (id == receiver).then_some([0.0, 200.0, 100.0, 240.0]), 5.1);
+    assert!(launches.recent_sources[0].cleared_at.is_none(), "no bubble rect yet");
+    assert_eq!(launches.placeholder_alpha(receiver, 5.1, false), 0.0);
+    // It lands: no launch owns it, and the visible receiver clears on this pass.
+    launches.keep(&[], false);
+    launches.update_placeholder_clearance(|id| (id == receiver).then_some([0.0, 200.0, 100.0, 240.0]), 5.2);
+    assert_eq!(launches.recent_sources[0].cleared_at, Some(5.2), "landing releases it");
+    assert_eq!(launches.placeholder_alpha(receiver, 5.33, false), 1.0);
+}
+
+#[test]
+fn a_rapid_retarget_replaces_the_guard_and_leaves_no_stale_receiver() {
+    let (source, first) = (NodeId(1), NodeId(2));
+    let second = NodeId(3);
+    let mut launches = received_launch(source, first);
+    launches.wait(source, "u-2/bubble".into(), [0.0; 2], None, [0.0; 4], None, false);
+    let asked = mounts(&mut launches);
+    let mut f = flight(NodeId(11));
+    f.source = source;
+    launches.take_off(asked[0].0, f);
+    launches.launched_from(source, second, 0.05);
+    assert_eq!(launches.recent_sources.len(), 1, "one owner per flight");
+    assert_eq!(launches.recent_sources[0].receiver, second, "the newest receiver holds the guard");
+    assert_eq!(launches.placeholder_alpha(first, 0.05, false), 1.0, "the abandoned receiver is not hidden");
+    assert_eq!(launches.placeholder_alpha(second, 0.05, false), 0.0);
+}
+
+#[test]
+fn a_receiver_that_left_the_tree_or_rolled_back_drops_its_binding() {
+    let (source, receiver) = (NodeId(1), NodeId(2));
+    // A flight still in the air keeps the binding while its receiver is gone, and drops it once
+    // there is nothing left to receive on landing.
+    let mut launches = received_launch(source, receiver);
+    launches.update_placeholder_clearance(|id| (id == NodeId(10)).then_some([0.0, 0.0, 100.0, 40.0]), 1.0);
+    assert_eq!(launches.recent_sources.len(), 1, "the flight still owns it");
+    assert_eq!(launches.placeholder_alpha(receiver, 1.0, false), 0.0);
+    launches.keep(&[], false);
+    launches.update_placeholder_clearance(|_| None, 1.1);
+    assert!(launches.recent_sources.is_empty(), "a binding whose receiver left is dropped");
+
+    // A rolled-back launch that never took off leaves no guard behind.
+    let mut launches = Launches::default();
+    launches.wait(source, "nowhere".into(), [0.0; 2], None, [0.0; 4], None, false);
+    let asked = mounts(&mut launches);
+    launches.miss(asked[0].0, "target_not_found", false);
+    launches.update_placeholder_clearance(|_| None, 1.0);
+    assert!(launches.recent_sources.is_empty());
+}
+
+#[test]
+fn a_retarget_that_overlaps_the_receiver_again_resets_clearance_to_zero() {
+    let (source, receiver) = (NodeId(1), NodeId(2));
+    let mut launches = received_launch(source, receiver);
+    // Disjoint presented frame starts the 120 ms return.
+    launches.update_placeholder_clearance(seen([0.0, 0.0, 100.0, 40.0], [0.0, 44.0, 100.0, 84.0]), 0.12);
+    assert_eq!(launches.recent_sources[0].cleared_at, Some(0.12));
+    assert!(launches.placeholder_alpha(receiver, 0.16, false) > 0.0);
+    // Mid-flight retarget brings the still-airborne bubble back within 4 pt of the editor.
+    launches.update_placeholder_clearance(seen([0.0, 20.0, 100.0, 60.0], [0.0, 62.0, 100.0, 102.0]), 0.17);
+    assert!(launches.recent_sources[0].cleared_at.is_none(), "re-overlap clears the stamp");
+    assert_eq!(launches.placeholder_alpha(receiver, 0.17, false), 0.0, "alpha snaps back to 0 while overlapping");
+    // Once it clears by 4 pt again, the 120 ms smoothstep restarts cleanly from 0.
+    launches.update_placeholder_clearance(seen([0.0, 0.0, 100.0, 40.0], [0.0, 44.0, 100.0, 84.0]), 0.20);
+    assert_eq!(launches.recent_sources[0].cleared_at, Some(0.20));
+    assert!(launches.placeholder_alpha(receiver, 0.20, false) < 0.001);
+    assert_eq!(launches.placeholder_alpha(receiver, 0.33, false), 1.0);
 }
