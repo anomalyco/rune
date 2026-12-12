@@ -27,9 +27,10 @@ pub(crate) enum SelectBudget<'a> {
     /// Freshly mounted, restored, or replaced bottom-pinned settle pass: mount 100% of visible
     /// rows plus `PINNED_FIRST_GUARD` above and mark [`OverscanFill::Deferred`] if any rows remain.
     PinnedFirst(&'a HashSet<String>),
-    /// Freshly mounted, restored, or replaced unpinned (scrolled-up) settle pass on anchored lists:
-    /// mount 100% of visible rows plus `PINNED_FIRST_GUARD` around the viewport on Frame 0 and mark
-    /// [`OverscanFill::Deferred`] so offscreen overscan hydrates progressively via `virtual_fill`.
+    /// Freshly mounted, restored, or replaced unpinned pass (including instant/unprompted opens
+    /// and early fresh-window retries) on anchored lists: mount 100% of visible rows plus
+    /// `PINNED_FIRST_GUARD` around the viewport on Frame 0 and mark [`OverscanFill::Deferred`] so
+    /// offscreen overscan hydrates progressively via `virtual_fill`.
     UnpinnedFirst(&'a HashSet<String>),
     /// Incremental bottom-pinned overscan fill: mount 100% of visible rows plus up to
     /// `INDEXED_BUDGET` (at least one unmounted row) above per frame while keeping
@@ -44,6 +45,7 @@ impl<'a> SelectBudget<'a> {
     pub(crate) fn for_window(
         indexed: bool,
         spreads: bool,
+        budgets_fresh_retry: bool,
         rescaled: bool,
         pinned: bool,
         no_anchor: bool,
@@ -54,15 +56,22 @@ impl<'a> SelectBudget<'a> {
         deferred_overscan_fill: bool,
         shown: &'a HashSet<String>,
     ) -> Self {
-        if !(indexed && spreads && !rescaled) {
+        if !indexed || rescaled || force_all {
+            return Self::None;
+        }
+        if (spreads || budgets_fresh_retry) && committing && fresh_window {
+            if pinned && lands {
+                return Self::PinnedFirst(shown);
+            }
+            if !pinned && !no_anchor {
+                return Self::UnpinnedFirst(shown);
+            }
+        }
+        if !spreads {
             Self::None
-        } else if pinned && lands && committing && !force_all && fresh_window {
-            Self::PinnedFirst(shown)
-        } else if !pinned && !no_anchor && lands && committing && !force_all && fresh_window {
-            Self::UnpinnedFirst(shown)
-        } else if pinned && committing && !force_all && deferred_overscan_fill {
+        } else if pinned && committing && deferred_overscan_fill {
             Self::PinnedFill(shown)
-        } else if !pinned && committing && !force_all && deferred_overscan_fill {
+        } else if !pinned && committing && deferred_overscan_fill {
             Self::Scroll(shown)
         } else if !lands {
             Self::Scroll(shown)

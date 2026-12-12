@@ -352,3 +352,107 @@ fn numeric_table_inherits_the_last_strong_paragraph_direction() {
         }
     }
 }
+
+#[test]
+fn large_table_samples_boundedly_and_catches_deep_wide_cell_while_small_tables_stay_exact() {
+    use std::fmt::Write;
+
+    let style = MarkdownStyle::neutral(false).table_full_width(false);
+    let make_table = |rows: usize, wide_at: Option<(usize, &str)>| -> String {
+        let mut src = String::from("| Key | Description | Tag |\n| --- | --- | --- |\n");
+        for i in 0..rows {
+            if let Some((idx, wide)) = wide_at
+                && i == idx
+            {
+                writeln!(src, "| k{i:03} | {wide} | t{i:02} |").unwrap();
+            } else {
+                writeln!(src, "| k{i:03} | item {i:03} | t{i:02} |").unwrap();
+            }
+        }
+        src
+    };
+
+    // 1. <= 32 rows: every body row is measured exactly (no sampling).
+    let small_src = make_table(32, Some((31, "exact-row-thirty-one-widest-cell-value")));
+    let small_plan = Markdown::new(&small_src).table_plan(0, &style).unwrap();
+    assert_eq!(measure::last_sampled_body_rows(), 32, "<= 32-row table measures all rows exactly");
+    assert!(small_plan.column_widths()[1] > small_plan.column_widths()[0]);
+
+    // 2. 100-row table with a wide cell at row 85: samples <= 24 + 8 * 3 = 48 rows (< 100),
+    //    still catches row 85 via the per-column top-8 widest-byte-length sample, and produces
+    //    strictly wider column 1 than a 100-row table without the wide cell.
+    let wide_cell = "unusually-wide-description-cell-sitting-deep-at-row-eighty-five-for-sampling";
+    let narrow_src = make_table(100, None);
+    let wide_src = make_table(100, Some((85, wide_cell)));
+
+    let narrow_plan = Markdown::new(&narrow_src).table_plan(0, &style).unwrap();
+    let narrow_measured = measure::last_sampled_body_rows();
+    assert!(
+        (24..=48).contains(&narrow_measured),
+        "100-row 3-col table must sample boundedly (24..=48), measured {narrow_measured}",
+    );
+
+    let wide_plan = Markdown::new(&wide_src).table_plan(0, &style).unwrap();
+    let wide_measured = measure::last_sampled_body_rows();
+    assert!(
+        (24..=48).contains(&wide_measured),
+        "100-row 3-col wide table must sample boundedly (24..=48), measured {wide_measured}",
+    );
+    assert!(
+        wide_plan.column_widths()[1] > narrow_plan.column_widths()[1] + 150.0,
+        "top-8 widest-byte sample must catch wide cell in row 85: wide={} vs narrow={}",
+        wide_plan.column_widths()[1],
+        narrow_plan.column_widths()[1],
+    );
+
+    // Repeating with the same content hits TableMetricCaches::widths with 0 rows measured.
+    let cached_plan = Markdown::new(&wide_src).table_plan(0, &style).unwrap();
+    assert_eq!(measure::last_sampled_body_rows(), 0, "cached table widths skip re-measuring rows");
+    assert_eq!(cached_plan.column_widths(), wide_plan.column_widths());
+
+    // 3. Mounted row heights inside virtual_rows still override estimates cleanly when row 85 wraps.
+    let wrapped_style = MarkdownStyle::neutral(false).table_full_width(true).text_width(240.0);
+    let wrapped_src = make_table(
+        100,
+        Some((
+            85,
+            "deep row eighty five carries enough prose words to wrap onto multiple lines when mounted inside a narrow table column",
+        )),
+    );
+    let wrapped_plan = Markdown::new(&wrapped_src).table_plan(0, &wrapped_style).unwrap();
+    let mut rt = Runtime::new(
+        wrapped_plan,
+        |p: &TablePlan, _| {
+            let list = col().key("rows").growth(GrowthSpec::default()).virtual_rows(
+                p.body_row_count() + 1,
+                28.0,
+                |p: &TablePlan, i| p.row_key(i).into(),
+                |p: &TablePlan, i| if i == 0 { p.render_header() } else { p.render_body_row(i - 1) },
+            );
+            col()
+                .key("scroll")
+                .size(240.0, 200.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(p.wrap_rows(list).key("table"))
+        },
+        (240.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_key_to("b0/r85", 0.0));
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    let row85 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("r85"))
+        .expect("row 85 mounted after scroll_key_to");
+    assert!(
+        row85.rect[3] > 40.0,
+        "mounted wrapped row 85 height ({}) overrides compact 28 pt estimate",
+        row85.rect[3],
+    );
+}
