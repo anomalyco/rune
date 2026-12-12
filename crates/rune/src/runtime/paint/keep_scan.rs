@@ -29,7 +29,7 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
     }
     let mut h = rune_motion::Fx::default();
     h.write_u64(base);
-    pixel_snap.hash_layer_snap(snap_layer, &mut h);
+    pixel_snap.hash_layer_snap_base(snap_layer, &mut h);
     h.finish()
 }
 
@@ -50,7 +50,8 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
         bits(&mut h, &band);
         base = h.finish();
     }
-    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
+    let lx = pixel_snap.layer_snap_x(c.snap_layer);
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
 
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold`, sticky band,
@@ -144,7 +145,8 @@ pub(super) fn cached_inh_keys(
         let raw_base = fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer);
         if has_sticky { fold_sticky(raw_base) } else { raw_base }
     };
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
+    let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
     debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, clips, pcold, is_default));
     (full, inh_base)
