@@ -330,10 +330,17 @@ impl RuntimeCore {
         mods_snapshot: Option<ModifiersSnapshot>,
         tx: &mut Tx,
     ) -> ActionResult {
-        // A caret key or a press reads the field's layout where it lands: a long paste's
-        // paragraphs still waiting there are shaped first. Typing at the caret needs none.
-        if !self.paint.text_rows.is_empty() && reads_text_layout(&action) {
-            self.fill_text_near();
+        // A caret key or a press reads the field's layout where it lands: shape waiting
+        // paragraphs only on the action's target subtree or focused node. Typing at the caret
+        // needs none, and unrelated off-target `by_line` blocks stay on background `fill_text`.
+        if reads_text_layout(&action)
+            && (!self.paint.text_rows.is_empty()
+                || self
+                    .tree
+                    .fresh_input_indices()
+                    .is_none_or(|ix| !ix.inputs.is_empty()))
+        {
+            self.fill_text_near_for(&action);
         }
         let saved_mods = mods_snapshot.map(|snap| {
             (
@@ -451,30 +458,38 @@ impl RuntimeCore {
     }
 }
 
-/// Whether `action` reads a text's layout away from its caret: caret movement, a press or a
-/// drag. Text typed, deleted or composed at the caret doesn't.
-fn reads_text_layout(action: &Action) -> bool {
+fn key_reads_text_layout(ev: &KeyEvent) -> bool {
     use crate::Key;
+    match &ev.key {
+        Key::Text(_) | Key::Backspace | Key::Delete => ev.mods.cmd || ev.mods.ctrl || ev.mods.alt,
+        Key::Modifier { .. } => false,
+        _ => true,
+    }
+}
+
+/// Whether `action` reads a text's layout away from its caret: caret movement, a press, focus,
+/// field menu, handle drag, or text drag. Text typed, deleted or composed at the caret doesn't.
+fn reads_text_layout(action: &Action) -> bool {
     match action {
         Action::Key { ev, .. }
         | Action::KeyboardEdit {
             edit: app_ime::KeyboardEdit::Key(ev),
             ..
-        } => match &ev.key {
-            Key::Text(_) | Key::Backspace | Key::Delete => {
-                ev.mods.cmd || ev.mods.ctrl || ev.mods.alt
-            }
-            Key::Modifier { .. } => false,
-            _ => true,
-        },
-        Action::Physical(_, Some(fb), _) if fb.has_commands() => true,
-        Action::EditCommands(_) => true,
-        Action::Press(..)
+        } => key_reads_text_layout(ev),
+        Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _)
+            if fb.has_commands() || fb.key().is_some_and(key_reads_text_layout) =>
+        {
+            true
+        }
+        Action::EditCommands(_)
+        | Action::Focus(..)
+        | Action::FieldMenu(..)
+        | Action::HandleDrag(..)
+        | Action::Press(..)
         | Action::DoublePress(..)
         | Action::MiddlePress(..)
         | Action::ModifiedPress(..)
         | Action::SecondaryPress(..)
-        | Action::SecondaryRepost { .. }
         | Action::LongPress(..)
         | Action::LongPressDrag(..)
         | Action::Drag(..)

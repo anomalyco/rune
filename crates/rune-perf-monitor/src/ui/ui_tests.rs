@@ -960,3 +960,15 @@ fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
     assert_eq!(gen_cell.get(), before_spike + 3);
     panel.close();
 }
+
+#[test]
+fn waterfall_classifies_input_and_motion_stages_under_host() {
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("input")),
+        Some(0)
+    );
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("motion")),
+        Some(0)
+    );
+}

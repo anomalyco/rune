@@ -33,7 +33,7 @@ const MAX_HOST_SPAN_US: u32 = (1 << 23) - 1;
 /// Maximum 24-bit microsecond value for packed stage and scalar fields (`16,777,215 us` ≈ `16.777 s`).
 const MAX_U24_US: u32 = 0x00FF_FFFF;
 
-const _: () = assert!(EXPORT_STAGE_COUNT == 18);
+const _: () = assert!(EXPORT_STAGE_COUNT == 20);
 const _: () = assert!(EXPORT_STAGE_COUNT <= 32);
 const _: () = assert!(MAX_HOST_SPANS <= 16);
 
@@ -167,7 +167,7 @@ pub(crate) struct ExportFrameParts {
     pub(crate) damage_pct: Option<u8>,
 }
 
-/// Compact microsecond record retained inside the lazy rolling export ring (`<= 144 B`).
+/// Compact microsecond record retained inside the lazy rolling export ring (`<= 152 B`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportFrame {
     pub seq: u64,
@@ -207,10 +207,10 @@ pub struct ExportFrame {
     runtime_uninstrumented_us_raw: [u8; 3],
     /// Rounded duration of the resolved top system in 24-bit microseconds.
     top_system_us_raw: [u8; 3],
-    /// Exclusive Rune [`rune::FrameStage`] durations packed as 18 × 24-bit microsecond slots (`<= 16.78 s`).
+    /// Exclusive Rune [`rune::FrameStage`] durations packed as 20 × 24-bit microsecond slots (`<= 16.78 s`).
     stages_us_raw: [[u8; 3]; EXPORT_STAGE_COUNT],
 }
-const _: () = assert!(std::mem::size_of::<ExportFrame>() <= 144);
+const _: () = assert!(std::mem::size_of::<ExportFrame>() <= 152);
 
 impl ExportFrame {
     pub(crate) fn from_parts(p: ExportFrameParts) -> Self {
