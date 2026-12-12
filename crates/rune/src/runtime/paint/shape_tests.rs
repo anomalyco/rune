@@ -755,3 +755,63 @@ fn crisp_fills_support_fill_rules_translucency_rotation_mixed_ops_and_degenerate
     let buf_zero = cpu_render(&rt_zero, 20.0, 20.0, 1.0);
     assert!(buf_zero.chunks_exact(4).all(|px| px == WHITE), "zero-height crisp canvas paints nothing");
 }
+
+#[test]
+fn packed_ops_paint_and_export_svg_identically_across_rect_corners_styled_tris_and_gradients() {
+    let style = crate::StrokeStyle::new()
+        .with_cap(crate::LineCap::Square)
+        .with_join(crate::LineJoin::Miter)
+        .with_dash_array([4.0, 2.0]);
+    let grad = crate::ShapeGradient::vertical(Color::WHITE, BAR_COLOR);
+    let shape = Shape::new()
+        .rounded_rect([2.0, 4.0, 20.0, 10.0], 3.0, Color::WHITE)
+        .rounded_rect_corners([2.0, 18.0, 20.0, 10.0], [3.0, 1.0, 0.0, 2.0], FOOT_COLOR)
+        .stroke_styled([[2.0, 32.0], [22.0, 32.0], [22.0, 40.0]], false, 2.0, style, BAR_COLOR)
+        .triangles([[26.0, 4.0], [36.0, 4.0], [31.0, 14.0]], [BAR_COLOR])
+        .rounded_rect_corners_gradient([26.0, 18.0, 12.0, 10.0], [2.0, 1.0, 0.0, 2.0], grad);
+
+    assert!(matches!(&shape.ops[0], crate::shape::Op::Rect { radius, .. } if *radius == 3.0));
+    assert!(matches!(&shape.ops[1], crate::shape::Op::RectCorners(..)));
+    assert!(matches!(&shape.ops[2], crate::shape::Op::StrokeStyled(..)));
+    assert!(matches!(&shape.ops[3], crate::shape::Op::Tris(..)));
+    assert!(matches!(&shape.ops[4], crate::shape::Op::RectGradient { .. }));
+
+    let mut rt = Runtime::new(
+        shape,
+        |s, _| el().size(48.0, 48.0).child(canvas(s.clone()).key("packed").size(48.0, 48.0)),
+        (48.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    rt.page_mode();
+    rt.frame(0.0);
+
+    let rects: Vec<[f32; 4]> = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == KIND_RECT)
+        .map(|i| i.radii)
+        .collect();
+    assert!(rects.contains(&[3.0; 4]), "uniform Op::Rect must emit [3, 3, 3, 3] radii: {rects:?}");
+    assert!(
+        rects.contains(&[3.0, 1.0, 0.0, 2.0]),
+        "non-uniform Op::RectCorners must emit [3, 1, 0, 2] radii: {rects:?}"
+    );
+    assert!(
+        rt.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE),
+        "styled stroke and triangles must emit KIND_TRIANGLE instances"
+    );
+
+    let nodes = rt.export_nodes();
+    let node = nodes.iter().find(|n| n.path.ends_with("packed")).expect("packed canvas node");
+    assert!(
+        node.inner.contains(r##"<rect x="2" y="4" width="20" height="10" rx="3" ry="3" fill="#ffffff"/>"##),
+        "uniform Op::Rect must export as <rect>: {}",
+        node.inner
+    );
+    assert!(
+        node.inner.contains(r#"stroke-dasharray="4 2""#),
+        "Op::StrokeStyled must export dasharray: {}",
+        node.inner
+    );
+    assert!(node.inner.contains("<linearGradient "), "Op::RectGradient must export gradient def: {}", node.inner);
+}

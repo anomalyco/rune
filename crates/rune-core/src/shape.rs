@@ -80,21 +80,61 @@ pub enum FillRule {
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
+pub struct StyledStrokeOp {
+    pub points: Vec<[f32; 2]>,
+    pub closed: bool,
+    pub width: f32,
+    pub style: StrokeStyle,
+    pub color: Color,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RectCornersOp {
+    pub rect: [f32; 4],
+    pub radii: [f32; 4],
+    pub color: Color,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrisOp {
+    pub points: Vec<[f32; 2]>,
+    pub colors: Vec<Color>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Stroke { points: Vec<[f32; 2]>, closed: bool, width: f32, cap: LineCap, color: Color },
     Segment { a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color },
     Hidden,
-    StrokeStyled { points: Vec<[f32; 2]>, closed: bool, width: f32, style: Box<StrokeStyle>, color: Color },
+    StrokeStyled(Box<StyledStrokeOp>),
     Fill { points: Vec<[f32; 2]>, color: Color, anti_alias: bool },
     FillCompound { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, color: Color, anti_alias: bool },
     FillArea { area: Area, color: Color, anti_alias: bool },
     FillDiagram { spec: DiagramPathSpec, offset: [f32; 2], color: Color, budget: Option<Box<PathBudget>> },
-    Rect { rect: [f32; 4], radii: [f32; 4], color: Color },
-    Tris { points: Vec<[f32; 2]>, colors: Vec<Color> },
-    FillGradient { points: Vec<[f32; 2]>, gradient: Gradient },
-    FillCompoundGradient { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, gradient: Gradient },
-    FillAreaGradient { area: Area, gradient: Gradient },
-    RectGradient { rect: [f32; 4], radii: [f32; 4], gradient: Gradient },
+    Rect { rect: [f32; 4], radius: f32, color: Color },
+    RectCorners(Box<RectCornersOp>),
+    Tris(Box<TrisOp>),
+    FillGradient { points: Vec<[f32; 2]>, gradient: Box<Gradient> },
+    FillCompoundGradient { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, gradient: Box<Gradient> },
+    FillAreaGradient { area: Area, gradient: Box<Gradient> },
+    RectGradient { rect: [f32; 4], radii: [f32; 4], gradient: Box<Gradient> },
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Op>() == 48);
+
+impl Op {
+    #[inline]
+    pub(crate) fn rect_with_radii(rect: [f32; 4], radii: [f32; 4], color: Color) -> Self {
+        if radii[0] == radii[1] && radii[0] == radii[2] && radii[0] == radii[3] {
+            Self::Rect { rect, radius: radii[0], color }
+        } else {
+            Self::RectCorners(Box::new(RectCornersOp { rect, radii, color }))
+        }
+    }
 }
 
 /// A list of strokes and fills, painted in order over the element's fill and under its text.
@@ -266,7 +306,7 @@ impl Shape {
         if count > 0 && !colors.is_empty() {
             points.truncate(count * 3);
             colors.truncate(count);
-            self.ops.push(Op::Tris { points, colors });
+            self.ops.push(Op::Tris(Box::new(TrisOp { points, colors })));
         }
         self
     }
@@ -288,7 +328,7 @@ impl Shape {
     pub fn rounded_rect_corners(mut self, rect: [f32; 4], radii: [f32; 4], color: Color) -> Shape {
         if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
-            self.ops.push(Op::Rect { rect, radii, color });
+            self.ops.push(Op::rect_with_radii(rect, radii, color));
         }
         self
     }
@@ -452,32 +492,31 @@ impl Shape {
                 Op::Stroke { points, .. } | Op::Fill { points, .. } => {
                     vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
                 }
-                Op::StrokeStyled { points, style, .. } => {
-                    vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
-                        .saturating_add(std::mem::size_of::<StrokeStyle>())
-                        .saturating_add(style.heap_bytes())
-                }
+                Op::StrokeStyled(styled) => std::mem::size_of::<StyledStrokeOp>()
+                    .saturating_add(vec_bytes(styled.points.capacity(), std::mem::size_of::<[f32; 2]>()))
+                    .saturating_add(styled.style.heap_bytes()),
                 Op::FillCompound { contours, .. } => contours_bytes(contours),
                 Op::FillArea { area, .. } => area.retained_bytes(),
                 Op::FillDiagram { spec, budget, .. } => {
                     spec.retained_bytes()
                         .saturating_add(if budget.is_some() { std::mem::size_of::<PathBudget>() } else { 0 })
                 }
-                Op::Tris { points, colors } => {
-                    vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
-                        .saturating_add(vec_bytes(colors.capacity(), std::mem::size_of::<Color>()))
+                Op::RectCorners(_) => std::mem::size_of::<RectCornersOp>(),
+                Op::Tris(tris) => std::mem::size_of::<TrisOp>()
+                    .saturating_add(vec_bytes(tris.points.capacity(), std::mem::size_of::<[f32; 2]>()))
+                    .saturating_add(vec_bytes(tris.colors.capacity(), std::mem::size_of::<Color>())),
+                Op::FillGradient { points, gradient } => std::mem::size_of::<Gradient>()
+                    .saturating_add(vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>()))
+                    .saturating_add(gradient.heap_bytes()),
+                Op::FillCompoundGradient { contours, gradient, .. } => std::mem::size_of::<Gradient>()
+                    .saturating_add(contours_bytes(contours))
+                    .saturating_add(gradient.heap_bytes()),
+                Op::FillAreaGradient { area, gradient } => std::mem::size_of::<Gradient>()
+                    .saturating_add(area.retained_bytes())
+                    .saturating_add(gradient.heap_bytes()),
+                Op::RectGradient { gradient, .. } => {
+                    std::mem::size_of::<Gradient>().saturating_add(gradient.heap_bytes())
                 }
-                Op::FillGradient { points, gradient } => {
-                    vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
-                        .saturating_add(gradient.heap_bytes())
-                }
-                Op::FillCompoundGradient { contours, gradient, .. } => {
-                    contours_bytes(contours).saturating_add(gradient.heap_bytes())
-                }
-                Op::FillAreaGradient { area, gradient } => {
-                    area.retained_bytes().saturating_add(gradient.heap_bytes())
-                }
-                Op::RectGradient { gradient, .. } => gradient.heap_bytes(),
                 Op::Segment { .. } | Op::Hidden | Op::Rect { .. } => 0,
             };
             bytes = bytes.saturating_add(op_bytes);
@@ -494,13 +533,14 @@ impl Shape {
             Op::Hidden => 0,
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
             Op::Segment { .. }
-            | Op::StrokeStyled { .. }
+            | Op::StrokeStyled(..)
             | Op::Fill { .. }
             | Op::FillCompound { .. }
             | Op::FillArea { .. }
             | Op::FillDiagram { .. }
             | Op::Rect { .. }
-            | Op::Tris { .. }
+            | Op::RectCorners(..)
+            | Op::Tris(..)
             | Op::FillGradient { .. }
             | Op::FillCompoundGradient { .. }
             | Op::FillAreaGradient { .. }
@@ -532,7 +572,8 @@ impl Shape {
             open + if closed && pts.len() > 2 { dist(pts[pts.len() - 1], pts[0]) } else { 0.0 }
         };
         let total: f32 = self.ops.iter().map(|op| match op {
-            Op::Stroke { points, closed, .. } | Op::StrokeStyled { points, closed, .. } => len(points, *closed),
+            Op::Stroke { points, closed, .. } => len(points, *closed),
+            Op::StrokeStyled(styled) => len(&styled.points, styled.closed),
             Op::Segment { a, b, .. } => dist(*a, *b),
             _ => 0.0,
         }).sum();
@@ -541,16 +582,21 @@ impl Shape {
         let mut ops = Vec::new();
         for op in &self.ops {
             match op {
-                Op::Stroke { points, closed, .. } | Op::StrokeStyled { points, closed, .. } => {
-                    let l = len(points, *closed);
+                Op::Stroke { .. } | Op::StrokeStyled(..) => {
+                    let (points, closed) = match op {
+                        Op::Stroke { points, closed, .. } => (points.as_slice(), *closed),
+                        Op::StrokeStyled(styled) => (styled.points.as_slice(), styled.closed),
+                        _ => unreachable!(),
+                    };
+                    let l = len(points, closed);
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
                     } else if hi > lo {
                         // Sized for the closing point up front, so pushing it never reallocates.
-                        let mut ring = Vec::with_capacity(points.len() + usize::from(*closed));
+                        let mut ring = Vec::with_capacity(points.len() + usize::from(closed));
                         ring.extend_from_slice(points);
-                        if *closed {
+                        if closed {
                             ring.push(points[0]);
                         }
                         let cut = slice(&ring, lo - done, hi - done);
@@ -563,18 +609,18 @@ impl Shape {
                                     cap: *cap,
                                     color: *color,
                                 },
-                                Op::StrokeStyled { width, style, color, .. } => {
-                                    let mut next_style = (**style).clone();
+                                Op::StrokeStyled(styled) => {
+                                    let mut next_style = styled.style.clone();
                                     if lo > done {
                                         next_style.advance_dash_offset(lo - done);
                                     }
-                                    Op::StrokeStyled {
+                                    Op::StrokeStyled(Box::new(StyledStrokeOp {
                                         points: cut,
                                         closed: false,
-                                        width: *width,
-                                        style: Box::new(next_style),
-                                        color: *color,
-                                    }
+                                        width: styled.width,
+                                        style: next_style,
+                                        color: styled.color,
+                                    }))
                                 }
                                 _ => unreachable!(),
                             });
@@ -608,12 +654,13 @@ impl Shape {
                         | Op::FillArea { color, .. }
                         | Op::FillDiagram { color, .. }
                         | Op::Rect { color, .. } => color.a *= a,
-                        Op::Tris { colors, .. } => colors.iter_mut().for_each(|c| c.a *= a),
+                        Op::RectCorners(rc) => rc.color.a *= a,
+                        Op::Tris(tris) => tris.colors.iter_mut().for_each(|c| c.a *= a),
                         Op::FillGradient { gradient, .. }
                         | Op::FillCompoundGradient { gradient, .. }
                         | Op::FillAreaGradient { gradient, .. }
-                        | Op::RectGradient { gradient, .. } => *gradient = gradient.with_alpha(a),
-                        Op::Stroke { .. } | Op::StrokeStyled { .. } | Op::Segment { .. } | Op::Hidden => unreachable!(),
+                        | Op::RectGradient { gradient, .. } => **gradient = gradient.with_alpha(a),
+                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden => unreachable!(),
                     }
                     ops.push(next);
                 }

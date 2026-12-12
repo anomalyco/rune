@@ -431,7 +431,7 @@ impl super::Shape {
     pub fn fill_gradient(mut self, points: impl Into<Vec<[f32; 2]>>, gradient: Gradient) -> super::Shape {
         let points = points.into();
         if points.len() >= 3 && !gradient.is_empty() {
-            self.ops.push(super::Op::FillGradient { points, gradient });
+            self.ops.push(super::Op::FillGradient { points, gradient: Box::new(gradient) });
         }
         self
     }
@@ -458,7 +458,7 @@ impl super::Shape {
             .map(|sub| sub.points.clone())
             .collect();
         if !contours.is_empty() {
-            self.ops.push(super::Op::FillCompoundGradient { contours, rule, gradient });
+            self.ops.push(super::Op::FillCompoundGradient { contours, rule, gradient: Box::new(gradient) });
         }
         self
     }
@@ -466,7 +466,7 @@ impl super::Shape {
     /// Fills pre-triangulated `area` with `gradient`.
     pub fn fill_area_gradient(mut self, area: &super::Area, gradient: Gradient) -> super::Shape {
         if !area.is_empty() && !gradient.is_empty() {
-            self.ops.push(super::Op::FillAreaGradient { area: area.clone(), gradient });
+            self.ops.push(super::Op::FillAreaGradient { area: area.clone(), gradient: Box::new(gradient) });
         }
         self
     }
@@ -503,7 +503,7 @@ impl super::Shape {
     ) -> super::Shape {
         if !gradient.is_empty() && rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
-            self.ops.push(super::Op::RectGradient { rect, radii, gradient });
+            self.ops.push(super::Op::RectGradient { rect, radii, gradient: Box::new(gradient) });
         }
         self
     }
@@ -532,13 +532,13 @@ impl super::Shape {
                 color: *color,
             },
             super::Op::Hidden => super::Op::Hidden,
-            super::Op::StrokeStyled { points, closed, width, style, color } => super::Op::StrokeStyled {
-                points: points.iter().copied().map(rot).collect(),
-                closed: *closed,
-                width: *width,
-                style: style.clone(),
-                color: *color,
-            },
+            super::Op::StrokeStyled(styled) => super::Op::StrokeStyled(Box::new(super::StyledStrokeOp {
+                points: styled.points.iter().copied().map(rot).collect(),
+                closed: styled.closed,
+                width: styled.width,
+                style: styled.style.clone(),
+                color: styled.color,
+            })),
             super::Op::Fill { points, color, anti_alias } => super::Op::Fill {
                 points: points.iter().copied().map(rot).collect(),
                 color: *color,
@@ -561,31 +561,36 @@ impl super::Shape {
                 color: *color,
                 budget: budget.clone(),
             },
-            super::Op::Rect { rect, radii, color } => super::Op::Fill {
-                points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),
+            super::Op::Rect { rect, radius, color } => super::Op::Fill {
+                points: rounded_rect_points(*rect, [*radius; 4]).into_iter().map(rot).collect(),
                 color: *color,
                 anti_alias: true,
             },
-            super::Op::Tris { points, colors } => super::Op::Tris {
-                points: points.iter().copied().map(rot).collect(),
-                colors: colors.clone(),
+            super::Op::RectCorners(rc) => super::Op::Fill {
+                points: rounded_rect_points(rc.rect, rc.radii).into_iter().map(rot).collect(),
+                color: rc.color,
+                anti_alias: true,
             },
+            super::Op::Tris(tris) => super::Op::Tris(Box::new(super::TrisOp {
+                points: tris.points.iter().copied().map(rot).collect(),
+                colors: tris.colors.clone(),
+            })),
             super::Op::FillGradient { points, gradient } => super::Op::FillGradient {
                 points: points.iter().copied().map(rot).collect(),
-                gradient: gradient.rotated(radians, pivot),
+                gradient: Box::new(gradient.rotated(radians, pivot)),
             },
             super::Op::FillCompoundGradient { contours, rule, gradient } => super::Op::FillCompoundGradient {
                 contours: contours.iter().map(|c| c.iter().copied().map(rot).collect()).collect(),
                 rule: *rule,
-                gradient: gradient.rotated(radians, pivot),
+                gradient: Box::new(gradient.rotated(radians, pivot)),
             },
             super::Op::FillAreaGradient { area, gradient } => super::Op::FillAreaGradient {
                 area: area.rotated(radians, pivot),
-                gradient: gradient.rotated(radians, pivot),
+                gradient: Box::new(gradient.rotated(radians, pivot)),
             },
             super::Op::RectGradient { rect, radii, gradient } => super::Op::FillGradient {
                 points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),
-                gradient: gradient.rotated(radians, pivot),
+                gradient: Box::new(gradient.rotated(radians, pivot)),
             },
         }).collect();
         super::Shape { ops, view_box: self.view_box, fixed_arity: self.fixed_arity }

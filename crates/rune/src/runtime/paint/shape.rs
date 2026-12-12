@@ -148,7 +148,8 @@ pub(in crate::runtime) fn push_shape(
                     }
                 }
                 Op::Hidden => push_hidden(out),
-                Op::StrokeStyled { points, closed, width, style, color } => {
+                Op::StrokeStyled(styled) => {
+                    let crate::shape::StyledStrokeOp { points, closed, width, style, color } = styled.as_ref();
                     let fill = premul(*color, opacity, srgb);
                     if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 {
                         break 'op;
@@ -242,7 +243,8 @@ pub(in crate::runtime) fn push_shape(
                     unshiftable |= !verts.iter().all(|p| pt_local_on_grid([p[0] + off[0], p[1] + off[1]], k, quantize));
                     push_triangles(out, &verts, &tris, spec.anti_alias(), |p| at([p[0] + off[0], p[1] + off[1]]), |_| fill, clip, fade);
                 }
-                Op::Tris { points, colors } => {
+                Op::Tris(tris) => {
+                    let crate::shape::TrisOp { points, colors } = tris.as_ref();
                     if colors.is_empty() || points.len() < 3 {
                         break 'op;
                     }
@@ -254,20 +256,25 @@ pub(in crate::runtime) fn push_shape(
                     let (tris, fills) = ready_triangles(points, &palette);
                     push_triangles(out, points, &tris, true, at, |i| fills[i], clip, fade);
                 }
-                Op::Rect { rect, radii, color } => {
-                    let fill = premul(*color, opacity, srgb);
-                    let [_, _, rw, rh] = *rect;
+                Op::Rect { .. } | Op::RectCorners(..) => {
+                    let (rect, radii, color) = match op {
+                        Op::Rect { rect, radius, color } => (*rect, [*radius; 4], *color),
+                        Op::RectCorners(rc) => (rc.rect, rc.radii, rc.color),
+                        _ => unreachable!(),
+                    };
+                    let fill = premul(color, opacity, srgb);
+                    let [_, _, rw, rh] = rect;
                     if fill[3] <= 0.0005 || rw <= 0.0 || rh <= 0.0 {
                         break 'op;
                     }
                     if direct_turn.is_some() {
-                        let pts = crate::shape::rounded_rect_points(*rect, *radii);
+                        let pts = crate::shape::rounded_rect_points(rect, radii);
                         let tris = crate::shape::triangulate(&pts);
                         push_triangles(out, &pts, &tris, true, at, |_| fill, clip, fade);
                         break 'op;
                     }
-                    unshiftable |= matches!(rect_snap, RectSnap::Window { origin_pt: Some(_), .. }) || !rect_local_on_grid(rect, k);
-                    let [x0, y0, x1, y1] = resolve_rect_edges(rect, origin, k, rect_snap);
+                    unshiftable |= matches!(rect_snap, RectSnap::Window { origin_pt: Some(_), .. }) || !rect_local_on_grid(&rect, k);
+                    let [x0, y0, x1, y1] = resolve_rect_edges(&rect, origin, k, rect_snap);
                     let (bw, bh) = (x1 - x0, y1 - y0);
                     if bw <= 0.0 || bh <= 0.0 {
                         break 'op;
