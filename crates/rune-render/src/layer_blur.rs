@@ -128,6 +128,11 @@ impl ScratchPool {
     }
 
     #[inline]
+    pub fn primary_texture(&self) -> Option<&wgpu::Texture> {
+        self.primary.as_ref().map(|(t, _)| t.as_ref())
+    }
+
+    #[inline]
     pub fn primary_view(&self) -> Option<&wgpu::TextureView> {
         self.primary.as_ref().map(|(_, v)| v)
     }
@@ -150,6 +155,11 @@ impl ScratchPool {
     #[inline]
     pub fn work_extent(&self) -> Option<[u32; 2]> {
         self.work.as_ref().map(|(t, _)| [t.width(), t.height()])
+    }
+
+    #[inline]
+    pub fn work_texture(&self) -> Option<&wgpu::Texture> {
+        self.work.as_ref().map(|(t, _)| t.as_ref())
     }
 
     #[inline]

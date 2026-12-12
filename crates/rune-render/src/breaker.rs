@@ -111,9 +111,15 @@ pub struct Breakers {
     isolation: Health,
     plus_lighter: Health,
     layer_blur: Health,
+    /// Batched blur-atlas pipelines validated alongside `Feature::LayerBlur`; refusal falls back
+    /// cleanly to own-target `Disposition::Render` + `layer_blur::Pipeline` so layers still blur.
+    pub blur_atlas: Health,
     /// Tests: build this feature's pipelines broken, as a device that refuses them would.
     #[cfg(any(test, feature = "test-hooks"))]
     pub refuse: Option<Feature>,
+    /// Tests: build only `BlurAtlasPipelines` broken while `Feature::LayerBlur` succeeds.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub refuse_blur_atlas: bool,
 }
 
 impl Breakers {
@@ -134,22 +140,29 @@ impl Breakers {
         health.step(&mut self.seq, event)
     }
 
+    pub fn step_blur_atlas(&mut self, event: Event) -> Effects<Effect> {
+        self.blur_atlas.step(&mut self.seq, event)
+    }
+
     /// Resets every lazy feature breaker back to `Untried` when `Renderer::layer_format` changes.
     pub fn reset_all(&mut self) {
         self.isolation = Health::Untried;
         self.plus_lighter = Health::Untried;
         self.layer_blur = Health::Untried;
+        self.blur_atlas = Health::Untried;
     }
 
     /// Whether a check is waiting on the browser, which wakes the web host when answered.
     pub fn checking(&self) -> bool {
-        [&self.isolation, &self.plus_lighter, &self.layer_blur].iter().any(|h| matches!(h, Health::Checking { .. }))
+        [&self.isolation, &self.plus_lighter, &self.layer_blur, &self.blur_atlas]
+            .iter()
+            .any(|h| matches!(h, Health::Checking { .. }))
     }
 
     /// Non-destructive check for whether any pending browser check already has an answer.
     #[cfg(target_arch = "wasm32")]
     pub fn has_answer(&self) -> bool {
-        [&self.isolation, &self.plus_lighter, &self.layer_blur].iter().any(|h| {
+        [&self.isolation, &self.plus_lighter, &self.layer_blur, &self.blur_atlas].iter().any(|h| {
             matches!(h, Health::Checking { answer, .. } if answer.lock().unwrap_or_else(|e| e.into_inner()).is_some())
         })
     }
@@ -178,6 +191,10 @@ impl Renderer {
                 settled = true;
             }
         }
+        if let Some(answer) = self.breakers.blur_atlas.answered() {
+            self.run_blur_atlas_breaker(device, answer);
+            settled = true;
+        }
         if let Some(cache) = &mut self.layers.element_shaders {
             #[cfg(target_arch = "wasm32")]
             { settled |= cache.poll_checks(); }
@@ -193,6 +210,93 @@ impl Renderer {
             if let Some(answer) = self.breakers.health(feature).answered() { self.run_breaker(device, feature, answer); }
             if wanted(feature) { self.run_breaker(device, feature, Event::Wanted); }
         }
+        if let Some(answer) = self.breakers.blur_atlas.answered() {
+            self.run_blur_atlas_breaker(device, answer);
+        }
+        if wanted(Feature::LayerBlur) && self.breakers.health(Feature::LayerBlur).working() {
+            self.run_blur_atlas_breaker(device, Event::Wanted);
+        }
+    }
+
+    /// Validates `BlurAtlasPipelines` in its own error scope so refusal falls back to own-target
+    /// `layer_blur::Pipeline` without poisoning `Feature::LayerBlur`.
+    pub(crate) fn run_blur_atlas_breaker(&mut self, device: &wgpu::Device, event: Event) {
+        let mut queue: std::collections::VecDeque<Effect> = self.breakers.step_blur_atlas(event).into_iter().collect();
+        while let Some(effect) = queue.pop_front() {
+            match effect {
+                Effect::Build => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.try_harvest_warmed_blur_atlas(device) {
+                        queue.extend(self.breakers.step_blur_atlas(Event::Built(Verdict::Now(None))));
+                        continue;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let wake = self.uber_check_wake.clone();
+                    #[cfg(target_arch = "wasm32")]
+                    let v = checked(device, &wake, || self.build_blur_atlas_pipelines(device));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let v = checked(device, || self.build_blur_atlas_pipelines(device));
+                    queue.extend(self.breakers.step_blur_atlas(Event::Built(v)));
+                }
+                Effect::Drop => self.layers.blur_atlas.clear_all(),
+                Effect::Report(why) => report_blur_atlas(device, &why),
+            }
+        }
+    }
+
+    fn build_blur_atlas_pipelines(&mut self, device: &wgpu::Device) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let refused = self.breakers.refuse_blur_atlas;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let refused = false;
+        let layer_fmt = self.layer_format();
+        let main_fmt = self.format;
+        let blur_fmt = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
+        let comp_main = if refused { wgpu::TextureFormat::Rgba8Snorm } else { main_fmt };
+        let cache = self
+            .layers
+            .blur_atlas
+            .pipelines
+            .get_or_insert_with(|| super::layers::blur_atlas::BlurAtlasPipelines::new(device, &self.bind_layout));
+        cache.ensure_blur(device, blur_fmt);
+        cache.ensure_for_format(device, comp_main);
+        cache.ensure_for_format(device, blur_fmt);
+        if !refused {
+            for fmt in self
+                .layers
+                .explicit_formats
+                .iter()
+                .copied()
+                .chain(self.extra.iter().map(|&(f, _)| f))
+            {
+                cache.ensure_for_format(device, fmt);
+            }
+        }
+    }
+
+    /// Validates an extra surface/target format for already-working `BlurAtlasPipelines` inside
+    /// error scopes; on refusal, drops `BlurAtlasPipelines` and falls back to own-target blur.
+    pub(crate) fn ensure_blur_atlas_format_checked(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) {
+        if !self.breakers.blur_atlas.working() || self.layers.blur_atlas.pipelines.is_none() {
+            return;
+        }
+        if self.layers.blur_atlas.pipelines.as_ref().is_some_and(|p| p.get_composite(format).is_some()) {
+            return;
+        }
+        let verdict = checked_sync_scopes(device, || {
+            if let Some(ba) = &mut self.layers.blur_atlas.pipelines {
+                ba.ensure_for_format(device, format);
+            }
+        });
+        if let Verdict::Now(Some(why)) = verdict {
+            self.layers.blur_atlas.clear_all();
+            self.breakers.blur_atlas = Health::Broken;
+            report_blur_atlas(device, &why);
+        }
     }
 
     /// The uber shader changed: the features built from it are built again, and checked again,
@@ -200,6 +304,7 @@ impl Renderer {
     pub fn shader_changed(&mut self, device: &wgpu::Device) {
         self.effect_warm.shader_changed();
         for feature in [Feature::Isolation, Feature::PlusLighter] { self.run_breaker(device, feature, Event::ShaderChanged); }
+        self.run_blur_atlas_breaker(device, Event::ShaderChanged);
     }
 
     /// Steps `feature`'s breaker on `event` and carries out what it asks, until nothing is left.
@@ -302,6 +407,9 @@ impl Renderer {
                     .and_then(|c| c.get_layer_blur(format, precompiled))
                     .unwrap_or_else(|| layer_blur::Pipeline::new_uncached(device, format));
                 self.layers.blur = Some(blur);
+                if !refused {
+                    self.run_blur_atlas_breaker(device, Event::Wanted);
+                }
             }
         }
     }
@@ -418,6 +526,32 @@ fn report(device: &wgpu::Device, feature: Feature, why: &str) {
         Feature::PlusLighter => "plus-lighter layers draw source-over",
         Feature::LayerBlur => "layers draw unblurred",
     };
+    #[cfg(target_arch = "wasm32")]
+    let msg = {
+        let msg = format!("a pipeline the GPU refused ({why}) on {}; {fallback}", crate::host::web_device_summary(device));
+        web_sys::console::error_1(&format!("rune: {msg}").into());
+        msg
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let msg = {
+        let _ = device;
+        let msg = format!("a pipeline the GPU refused ({why}); {fallback}");
+        eprintln!("rune: {msg}");
+        msg
+    };
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPipelineFallback,
+        None,
+        &msg,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn report_blur_atlas(device: &wgpu::Device, why: &str) {
+    let fallback = "batched blur atlas disabled; falling back to per-layer Gaussian blur";
     #[cfg(target_arch = "wasm32")]
     let msg = {
         let msg = format!("a pipeline the GPU refused ({why}) on {}; {fallback}", crate::host::web_device_summary(device));

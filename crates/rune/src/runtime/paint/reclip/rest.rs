@@ -255,7 +255,7 @@ impl PaintState {
             + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
             + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
-            + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.backdrop_filters) + vb(&self.open_sfb_exempt)
+            + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.backdrop_filters) + vb(&self.presence_blur_cohort) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta)
             + vb(&self.offset_snap_now) + vb(&self.row_lifts)
             + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
@@ -296,6 +296,7 @@ impl PaintState {
         self.layer_scroll_fade_blurs = Vec::new();
         self.layer_drop_shadows = Vec::new();
         self.backdrop_filters = Vec::new();
+        self.presence_blur_cohort = Vec::new();
         self.open_sfb_exempt = Vec::new();
         self.row_dy = Vec::new();
         self.row_h = Vec::new();
@@ -381,6 +382,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_live_vec(&mut ps.layer_scroll_fade_blurs, 16, idle_rest);
     shrink_live_vec(&mut ps.layer_drop_shadows, 16, idle_rest);
     shrink_live_vec(&mut ps.backdrop_filters, 16, idle_rest);
+    shrink_live_vec(&mut ps.presence_blur_cohort, 16, idle_rest);
     shrink_live_vec(&mut ps.open_sfb_exempt, 8, idle_rest);
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] {
         shrink_live_vec(v, 64, idle_rest);

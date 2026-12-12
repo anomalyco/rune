@@ -513,6 +513,40 @@ impl Renderer {
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..4, draw.leaf_instance..draw.leaf_instance + 1);
     }
+
+    /// Draws an inline leaf cutout inside a blur-atlas Pass 0 capture using the hosting tile's
+    /// `TileCaptureSlot` projection.
+    pub(crate) fn draw_inline_cutout_into_atlas(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        slot: u32,
+        tile: &super::blur_atlas::TileCaptureSlot,
+    ) {
+        let Some(cache) = self.layers.cutout.as_ref() else {
+            return;
+        };
+        let Some(pipeline) = cache.get(format) else {
+            return;
+        };
+        let Some(draw) = self.layers.inline_cutouts.get(slot as usize) else {
+            return;
+        };
+        let bind = if draw.leaf_is_image {
+            tile.images
+                .get(draw.image_page as usize)
+                .and_then(Option::as_ref)
+                .unwrap_or(&tile.base)
+        } else {
+            &tile.base
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(slot as usize)]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        self.frame_draw_counters.add_draws(1);
+        pass.draw(0..4, draw.leaf_instance..draw.leaf_instance + 1);
+    }
 }
 #[cfg(test)]
 mod tests {

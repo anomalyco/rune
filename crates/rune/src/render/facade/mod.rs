@@ -234,6 +234,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn set_presence_blur_cohort(&mut self, cohort: &[crate::render::BlurCohortSlot]) {
+        self.core.set_presence_blur_cohort(cohort);
+    }
+
+    #[inline]
     pub fn format(&self) -> wgpu::TextureFormat {
         self.core.format()
     }

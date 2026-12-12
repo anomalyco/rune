@@ -61,6 +61,7 @@ pub struct WarmedEffects {
     pub affine: Option<layers::affine::AffinePipelines>,
     pub mask: Option<layers::mask::MaskPipelines>,
     pub scroll_fade_blur: Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
+    pub blur_atlas: Option<layers::blur_atlas::BlurAtlasPipelines>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub refused: Option<breaker::Feature>,
 }
@@ -75,6 +76,7 @@ impl WarmedEffects {
             && self.affine.is_none()
             && self.mask.is_none()
             && self.scroll_fade_blur.is_none()
+            && self.blur_atlas.is_none()
     }
 
     /// Takes in what the worker handed over for one more effect or secondary pass.
@@ -87,12 +89,13 @@ impl WarmedEffects {
         if part.affine.is_some() { self.affine = part.affine; }
         if part.mask.is_some() { self.mask = part.mask; }
         if part.scroll_fade_blur.is_some() { self.scroll_fade_blur = part.scroll_fade_blur; }
+        if part.blur_atlas.is_some() { self.blur_atlas = part.blur_atlas; }
         #[cfg(any(test, feature = "test-hooks"))]
         if part.refused.is_some() { self.refused = part.refused; }
     }
 
     /// Drops what the renderer built itself meanwhile.
-    fn prune(&mut self, built: PrewarmEffects, affine: bool, mask: bool, scroll_fade_blur: bool) {
+    fn prune(&mut self, built: PrewarmEffects, affine: bool, mask: bool, scroll_fade_blur: bool, blur_atlas: bool) {
         if built.contains(PrewarmEffects::ISOLATION) { self.isolation = None; }
         if built.contains(PrewarmEffects::PLUS_LIGHTER) { self.plus_lighter = None; }
         if built.contains(PrewarmEffects::LAYER_BLUR) { self.layer_blur = None; }
@@ -100,6 +103,7 @@ impl WarmedEffects {
         if affine { self.affine = None; }
         if mask { self.mask = None; }
         if scroll_fade_blur { self.scroll_fade_blur = None; }
+        if blur_atlas { self.blur_atlas = None; }
     }
 }
 
