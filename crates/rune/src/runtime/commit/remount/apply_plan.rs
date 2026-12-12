@@ -21,6 +21,44 @@ fn build_indexed_row(
     row
 }
 
+const EMPTY_ROLE_IN_SCOPE: u8 = 1 << 0;
+const EMPTY_ROLE_ANCESTOR: u8 = 1 << 1;
+const EMPTY_ROLE_PORTAL: u8 = 1 << 2;
+
+/// Marks nodes that belong to a protected role during `finish_empty_remount`: any scrollport or
+/// virtual container, every interior descendant inside one, every ancestor on their spine to the
+/// root, and any portal/overlay node (plus its descendants). Only unmarked nodes are proven
+/// exterior and eligible for resting `live_width` / `live_height` admission.
+fn empty_remount_protected_roles(nodes: &[Node]) -> Vec<u8> {
+    let mut roles = vec![0u8; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        let is_scope_root = n.scroll.is_some() || n.virtual_list() || n.virtual_items();
+        if is_scope_root
+            || n.parent()
+                .is_some_and(|p| (roles[p] & EMPTY_ROLE_IN_SCOPE) != 0)
+        {
+            roles[i] |= EMPTY_ROLE_IN_SCOPE;
+        }
+        if n.has_portal_state()
+            || n.parent()
+                .is_some_and(|p| (roles[p] & EMPTY_ROLE_PORTAL) != 0)
+        {
+            roles[i] |= EMPTY_ROLE_PORTAL;
+        }
+        if is_scope_root {
+            let mut cur = n.parent();
+            while let Some(p) = cur {
+                if (roles[p] & EMPTY_ROLE_ANCESTOR) != 0 {
+                    break;
+                }
+                roles[p] |= EMPTY_ROLE_ANCESTOR;
+                cur = nodes[p].parent();
+            }
+        }
+    }
+    roles
+}
+
 impl Measurement<'_> {
     /// Fast path when `had_eligible == true && plans.is_empty()`: every virtual window stayed
     /// unchanged, so carry node geometry verbatim with zero Taffy solve and zero `MultiOrItems`
@@ -54,14 +92,30 @@ impl Measurement<'_> {
 
         let mut any_kept = false;
         let mut relayout_text: Vec<usize> = Vec::new();
+        let mut protected_roles: Option<Vec<u8>> = None;
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
                     || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
-                    || boundary::node_has_boundary_hazard(n)
                 {
                     can_skip_solve = false;
                     break;
+                }
+                if boundary::node_has_boundary_hazard(n) {
+                    let roles = protected_roles
+                        .get_or_insert_with(|| empty_remount_protected_roles(self.nodes));
+                    if roles[i] != 0
+                        || boundary::node_has_exterior_hazard(
+                            n,
+                            true,
+                            boundary_env.has_active_live_sizes,
+                            self.live_clock,
+                            self.clock,
+                        )
+                    {
+                        can_skip_solve = false;
+                        break;
+                    }
                 }
                 if let Some(spec) = n.text_spec() {
                     if text_layout::needs_inline_placement(spec)

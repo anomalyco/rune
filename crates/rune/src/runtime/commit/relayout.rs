@@ -362,6 +362,8 @@ impl RuntimeCore {
                         || this.edit.app_ime_owner.is_some(),
                     has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
                     above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
+                    has_active_live_sizes: this.frame.live_size_springs
+                        || !this.frame.live_size_patches.is_empty(),
                     spine_motion_scrolls: this.remount_spine_motion_scrolls(),
                     #[cfg(test)]
                     force_full_solve: this.commit.reuse.force_full_remount_solve,
