@@ -187,3 +187,69 @@ fn multi_island_deadlines_are_never_starved_by_primary_armed_raf() {
         "idle island timer must still arm ControlFlow::WaitUntil while primary is rAF-armed"
     );
 }
+
+#[test]
+fn expired_rest_deadline_reclaims_idle_without_arming_raf_when_no_frame_wake_due() {
+    use std::time::Duration;
+    use crate::window::rest::{REST_AFTER, step as step_rest};
+    use crate::window::{Rest, RestEffect, RestEvent};
+
+    let t0 = crate::time::now();
+    let mut rest = Rest::default();
+    let mut raf = WebRafState::Idle;
+
+    // Draw while rAF is armed: rest deadline is suppressed while pacing to avoid 120 Hz WaitUntil churn.
+    assert!(step_rest(&mut rest, RestEvent::Drew { now: t0, low: false }).is_empty());
+    let _ = step_web_raf(&mut raf, WebRafEvent::RequestRedraw);
+    assert_eq!(raf, WebRafState::Armed);
+    assert_eq!(rest.wake_deadline(raf == WebRafState::Armed, t0), None);
+
+    // Frame settles and rAF returns to Idle: 10 s rest deadline arms cleanly.
+    let _ = step_web_raf(&mut raf, WebRafEvent::RedrawDelivered);
+    assert_eq!(raf, WebRafState::Idle);
+    let rest_due = rest
+        .wake_deadline(raf == WebRafState::Armed, t0)
+        .expect("idle canvas must arm Rest wake deadline");
+    assert_eq!(merge_earliest_instant(None, Some(rest_due)), Some(rest_due));
+
+    // ResumeTimeReached fires at rest_due with no app/frame deadline and clean on_rest (false):
+    // GiveBackUnused runs, Rest transitions to Idle, and WebTimerResumeAction::Idle leaves rAF unarmed.
+    let effects: Vec<_> = step_rest(&mut rest, RestEvent::Woke { now: rest_due })
+        .into_iter()
+        .collect();
+    assert_eq!(effects, vec![RestEffect::GiveBackUnused]);
+    assert_eq!(rest, Rest::Idle);
+    assert_eq!(rest.wake_deadline(false, rest_due), None);
+    assert_eq!(
+        plan_timer_resume(raf, false, false, None, REST_AFTER.as_secs_f64(), 0.0, false),
+        WebTimerResumeAction::Idle,
+        "expired Rest deadline with no due frame timer must NOT arm rAF"
+    );
+    assert_eq!(raf, WebRafState::Idle);
+
+    // If on_rest returned true (dirtied state), visible canvas requests a redraw while covered stays Idle.
+    assert_eq!(
+        plan_timer_resume(raf, false, false, None, REST_AFTER.as_secs_f64(), 0.0, true),
+        WebTimerResumeAction::RequestRedraw
+    );
+    assert_eq!(
+        plan_timer_resume(WebRafState::Occluded, false, false, None, REST_AFTER.as_secs_f64(), 0.0, true),
+        WebTimerResumeAction::Idle
+    );
+
+    // A later frame timer (t = 25 s) is preserved untouched when the 10 s Rest timer expires.
+    let frame_at = t0 + Duration::from_secs(25);
+    assert_eq!(merge_earliest_instant(Some(frame_at), Some(rest_due)), Some(rest_due));
+    assert_eq!(
+        plan_timer_resume(raf, false, false, Some(25.0), 10.0, 0.0, false),
+        WebTimerResumeAction::Idle
+    );
+    assert_eq!(
+        plan_timer_resume(raf, false, false, Some(25.0), 25.0, 0.0, false),
+        WebTimerResumeAction::RequestRedraw
+    );
+    assert_eq!(
+        plan_timer_resume(WebRafState::Occluded, false, false, Some(25.0), 25.0, 0.0, false),
+        WebTimerResumeAction::CoveredWake
+    );
+}

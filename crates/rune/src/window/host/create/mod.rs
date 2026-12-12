@@ -622,7 +622,7 @@ impl Host {
             corners: None,
             timer_frame: TimerFrame::default(),
             loop_frame: LoopFrame::default(),
-            damage: Default::default(),
+            damage: crate::window::damage::Damage::with_whole_frames(self.whole_frames),
             presented: None,
             #[cfg(target_os = "windows")]
             covered_draw: CoveredDraw::Current,

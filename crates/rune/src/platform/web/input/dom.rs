@@ -81,6 +81,7 @@ impl Running {
         // shut down `PresentBridge` before `rt.release_hidden()` so retained `base_instances` /
         // `contents` free immediately, hidden `InlinePresenter` momentum wakes stop, and no stale
         // retained hit target or property splice can reference dropped atlas/image handles.
+        let _ = crate::window::rest::step(&mut self.rest, crate::window::RestEvent::Unseen);
         self.clear_retained_present_pending();
         self.shutdown_retained_present();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
@@ -112,8 +113,8 @@ impl Running {
                 rt.invalidate();
             }
         }
-        self.in_canvas.give_back_cpu();
-        self.in_canvas.give_back_gpu();
+        self.in_canvas.give_back_cpu(true);
+        self.in_canvas.give_back_gpu(true);
     }
 
     /// Handles one DOM event. Returns whether a frame must be drawn: a page's scroll only draws

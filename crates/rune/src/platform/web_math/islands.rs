@@ -75,6 +75,7 @@ pub(crate) struct SharedIslandDefaults {
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) web_automation: bool,
     pub(crate) keep_awake: bool,
+    pub(crate) whole_frames: bool,
 }
 
 /// One web island's retained `RuntimeCore` coupled to a shared `Rc<SharedStateCell<S>>`.
@@ -85,6 +86,10 @@ pub(crate) struct SharedIslandRuntime<S: 'static> {
     poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     hooks: RuntimeHooks<S>,
     shared: Option<Arc<Shared<S>>>,
     defaults: SharedIslandDefaults,
@@ -112,6 +117,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
             poll,
             on_key,
             on_quit: None,
+            on_rest: None,
+            on_active_trim: None,
             hooks,
             shared: Some(shared),
             defaults,
@@ -160,6 +167,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
             poll: None,
             on_key: island.on_key,
             on_quit: None,
+            on_rest: None,
+            on_active_trim: None,
             hooks,
             shared: None,
             defaults,
@@ -299,6 +308,77 @@ impl<S: 'static> SharedIslandRuntime<S> {
     pub(crate) fn with_on_quit(mut self, on_quit: Option<fn(&mut S, &mut Tx)>) -> Self {
         self.on_quit = on_quit;
         self
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn with_on_rest(mut self, on_rest: Option<fn(&mut S, &mut Tx) -> bool>) -> Self {
+        self.on_rest = on_rest;
+        self
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn with_on_active_trim(
+        mut self,
+        on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
+    ) -> Self {
+        self.on_active_trim = on_active_trim;
+        self
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    fn run_bool_hook(
+        &mut self,
+        f: fn(&mut S, &mut Tx) -> bool,
+        panic_label: &'static str,
+    ) -> bool {
+        let mut mutated = false;
+        let stale = {
+            let mut state = self.state.state.borrow_mut();
+            let mut app = AppRefMut {
+                state: &mut *state,
+                poll: self.poll,
+                on_key: self.on_key,
+                hooks: &mut self.hooks,
+                state_mutated: Some(&mut mutated),
+            };
+            let (mut one, stall) = self.core.begin_update(&app);
+            if self.core.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+                    self.core.panic_location_capture_enabled(),
+                );
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    f(app.state, &mut one)
+                })) {
+                    Ok(changed) => self.core.finish_update(&mut app, stall, one, changed, false).0,
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named(panic_label);
+                        self.core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                        mutated = true;
+                        true
+                    }
+                }
+            } else {
+                let changed = f(app.state, &mut one);
+                self.core.finish_update(&mut app, stall, one, changed, false).0
+            }
+        };
+        if mutated {
+            self.seen_version = self.state.bump();
+        }
+        stale
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn run_on_rest(&mut self) -> bool {
+        let Some(f) = self.on_rest else { return false };
+        self.run_bool_hook(f, "an `on_rest` hook")
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn run_on_active_trim(&mut self) -> bool {
+        let Some(f) = self.on_active_trim else { return false };
+        self.run_bool_hook(f, "an `on_active_trim` hook")
     }
 
     /// Runs the primary app's [`App::on_quit`](crate::App::on_quit) hook synchronously under a

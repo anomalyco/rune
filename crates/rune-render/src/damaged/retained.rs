@@ -256,6 +256,13 @@ impl Retained {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Drop for Retained {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 /// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps the full-window
 /// `"last frame"` texture warm before releasing it and returning to `RetainedState::Cold`
 /// (`3 s` at 120 Hz, avoiding allocation churn across brief resizes or scroll bursts).

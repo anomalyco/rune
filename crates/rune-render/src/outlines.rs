@@ -250,7 +250,6 @@ impl Renderer {
     pub(crate) fn shrink_idle_text_textures(&mut self) {
         self.shrink_oversized_glyph_atlas();
         self.shrink_idle_outlines();
-        #[cfg(not(target_arch = "wasm32"))]
         self.trim_damage_unused();
     }
 

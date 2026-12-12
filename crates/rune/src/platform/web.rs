@@ -39,6 +39,7 @@ mod pointer_telemetry;
 mod present;
 mod readback;
 mod recovery;
+mod rest;
 mod static_snapshot;
 mod surface;
 pub mod wasm_worker;
@@ -238,7 +239,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     page::occupy(quitting(&shared), None);
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     proxy.send_event(Wake::Islands).ok();
-    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: false,
+    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, whole_frames: false, owns_canvas: false,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running: Rc::default(),
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
@@ -295,7 +296,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     let running: Rc<RefCell<Option<Running>>> = Rc::default();
     let panic_target = Some(panic_hook::register_target(true, None, shared.clone(), Rc::downgrade(&running)));
-    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, whole_frames: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running,
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
@@ -329,6 +330,8 @@ struct Browser {
     click_through_empty: bool,
     /// `App::preserve_host_focus`: keep host DOM keyboard focus until explicit focus entry into Rune.
     preserve_host_focus: bool,
+    /// `App::whole_frames`: always draw whole frames instead of maintaining a retained `"last frame"` texture.
+    whole_frames: bool,
     /// Rune made the canvas (no `App::canvas_id`), so it removes it when the app ends.
     owns_canvas: bool,
     borrowed: page::Borrowed,
@@ -386,6 +389,8 @@ struct Running {
     frame_touch: web_math::present::WebFrameTouch,
     /// Explicit rAF wake & occlusion pacing state (`Idle`, `Armed`, or `Occluded`).
     raf_wake: web_math::raf_wake::WebRafState,
+    /// Visible-idle rest (`10 s`) and sustained active-trim (`30 s`) state machine for this canvas.
+    rest: crate::window::Rest,
     embedded: bool,
     document: bool,
     /// The first frame is on screen.
@@ -728,7 +733,7 @@ impl Browser {
         let mut owns_gpu_device = true;
         let draw = match gpu {
             Some(ready) => {
-                match gpu::gpu_side(ready, physical, app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
+                match gpu::gpu_side(ready, physical, app.rt_mut(), self.transparent, self.whole_frames, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
                     Ok(side) => {
                         if !gpu_first
                             && let Some(c) = window.canvas()
@@ -819,7 +824,7 @@ impl Browser {
             initial_overlays,
         );
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), proxy: self.proxy.clone(), input, web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas,
-            clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible), embedded: self.embedded,
+            clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible), rest: crate::window::Rest::default(), embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
             late_fonts, fonts: page_fonts, cursor, lifecycle, _network, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts, prewarm_shaders });
         if !queued_shared.is_empty() {

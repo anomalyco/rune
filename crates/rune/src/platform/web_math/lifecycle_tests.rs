@@ -152,6 +152,7 @@ fn shared_island_runtime_runs_on_quit_with_scoped_quitting_and_clears_after() {
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        whole_frames: false,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,
@@ -179,4 +180,64 @@ fn shared_island_runtime_runs_on_quit_with_scoped_quitting_and_clears_after() {
     let mut sibling = primary.spawn_sibling(&sibling_spec, (200.0, 100.0), Env::default(), Arc::new(|| {}));
     assert!(!sibling.run_on_quit());
     assert_eq!(primary.state.state.borrow().flushes, 1);
+}
+
+#[test]
+fn shared_island_runtime_runs_on_rest_and_on_active_trim() {
+    #[derive(Default)]
+    struct RestLog {
+        rests: u32,
+        trims: u32,
+        dirty_next: bool,
+    }
+
+    let spec = AppSpec::new("RestWeb", (320.0, 200.0), RestLog::default, |_, _| el());
+    let app = App::new(spec)
+        .on_rest(|s, _| {
+            s.rests += 1;
+            s.dirty_next
+        })
+        .on_active_trim(|s, _| {
+            s.trims += 1;
+            s.dirty_next
+        });
+    let on_rest = app.on_rest;
+    let on_active_trim = app.on_active_trim;
+    let wake: crate::Waker = Arc::new(|| {});
+    let (rt, shared, _, _, spec_fonts) =
+        start_web_runtime(app, (320.0, 200.0), Env::default(), wake.clone(), wake);
+    let defaults = SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+        whole_frames: false,
+    };
+    let mut primary = SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    )
+    .with_on_rest(on_rest)
+    .with_on_active_trim(on_active_trim);
+
+    assert!(!primary.run_on_rest(), "returning false from on_rest must not request redraw");
+    assert!(!primary.run_on_active_trim(), "returning false from on_active_trim must not request redraw");
+    primary.state.state.borrow_mut().dirty_next = true;
+    assert!(primary.run_on_rest(), "returning true from on_rest must report stale");
+    assert!(primary.run_on_active_trim(), "returning true from on_active_trim must report stale");
+    assert_eq!(primary.state.state.borrow().rests, 2);
+    assert_eq!(primary.state.state.borrow().trims, 2);
+
+    // Sibling islands do not duplicate primary's on_rest / on_active_trim hooks.
+    let sibling_spec = crate::WebIsland::new("side", |_, _| el());
+    let mut sibling = primary.spawn_sibling(&sibling_spec, (200.0, 100.0), Env::default(), Arc::new(|| {}));
+    assert!(!sibling.run_on_rest());
+    assert!(!sibling.run_on_active_trim());
+    assert_eq!(primary.state.state.borrow().rests, 2);
+    assert_eq!(primary.state.state.borrow().trims, 2);
 }

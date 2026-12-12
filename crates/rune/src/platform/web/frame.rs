@@ -785,8 +785,10 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.finish_in_canvas_present();
             let rt = self.r.app.rt_mut();
             for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
+            let _ = self.r.step_rest(crate::window::RestEvent::Drew { now, low: false });
         }
-        if wants_frame || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented() || self.r.app.rt().has_pending_input() || self.retry_handover || self.handover_completed || !self.r.frame_touch.is_untouched() {
+        let rest_dirty = self.r.step_rest(crate::window::RestEvent::Woke { now });
+        if wants_frame || rest_dirty || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented() || self.r.app.rt().has_pending_input() || self.retry_handover || self.handover_completed || !self.r.frame_touch.is_untouched() {
             self.r.request_redraw(self.window);
         }
         self.try_gpu_came = (self.r.presented || self.r.cpu_blocked_on_gpu) && !handing;

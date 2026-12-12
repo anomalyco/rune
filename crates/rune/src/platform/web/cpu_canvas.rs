@@ -511,6 +511,11 @@ impl CpuCanvas {
         true
     }
 
+    /// Periodic soft trim of CPU painter caches and scratch buffers during sustained active drawing.
+    pub(super) fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>) {
+        self.painter.trim_unused(resident);
+    }
+
     /// Releases retained CPU painter caches, scratch buffers, and — when `all == true` (tab
     /// hide) — the BGRA framebuffer, reusable JS `ImageData` strip, and DOM `<canvas>` backing
     /// store; returns `true` if an active cached layer entry was evicted so the caller invalidates

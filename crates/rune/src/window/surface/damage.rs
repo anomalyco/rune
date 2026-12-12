@@ -107,9 +107,40 @@ pub(crate) struct Damage {
     scratch: Scratch,
     #[cfg(not(target_arch = "wasm32"))]
     scroll: scroll::ScrollScratch,
+    /// Per-surface policy forcing whole-frame redraws (`App::whole_frames`, `WindowSpec::whole_frames`,
+    /// `SharedWindowSpec::whole_frames`, `WebIsland::whole_frames`), overridden at runtime by
+    /// `RUNE_WHOLE_FRAMES` / `globalThis.RUNE_WHOLE_FRAMES`.
+    force_whole: bool,
     /// The last change seen, however much was drawn (frame-profile).
     #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
     pub(crate) seen: Option<[u32; 4]>,
+}
+
+impl Damage {
+    /// Creates a damage planner configured to always draw whole frames when `force_whole` is
+    /// `true` (overridden at runtime by `RUNE_WHOLE_FRAMES` / `globalThis.RUNE_WHOLE_FRAMES`).
+    pub(crate) fn with_whole_frames(force_whole: bool) -> Self {
+        Self { force_whole, ..Self::default() }
+    }
+
+    /// Updates whether this surface forces whole-frame draws (overridden at runtime by
+    /// `RUNE_WHOLE_FRAMES` / `globalThis.RUNE_WHOLE_FRAMES`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_whole_frames(&mut self, force_whole: bool) {
+        self.force_whole = force_whole;
+    }
+
+    /// Whether this surface currently forces whole-frame draws after applying any
+    /// `RUNE_WHOLE_FRAMES` / `globalThis.RUNE_WHOLE_FRAMES` runtime override.
+    #[inline]
+    pub(crate) fn effective_whole_frames(&self) -> bool {
+        self.effective_whole_frames_with_override(resolve_whole_frames_override())
+    }
+
+    #[inline]
+    pub(crate) fn effective_whole_frames_with_override(&self, runtime_override: Option<bool>) -> bool {
+        runtime_override.unwrap_or(self.force_whole)
+    }
 }
 
 /// Rectangles `[x0, y0, x1, y1]` in the window's pixels.
@@ -597,14 +628,74 @@ pub(crate) fn copy_ring_target(
     crate::render::CopyRingTarget::NonPreserving
 }
 
-/// `RUNE_WHOLE_FRAMES=1`: every frame draws and presents whole, to check partial frames against.
-pub(crate) fn whole_frames() -> bool {
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WHOLE.get_or_init(|| parse_whole_frames(std::env::var_os("RUNE_WHOLE_FRAMES").as_deref()))
+/// Parses a string value for `RUNE_WHOLE_FRAMES` / `globalThis.RUNE_WHOLE_FRAMES`.
+///
+/// `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`; `"0"` / `"false"` / `"off"` / `"no"` ->
+/// `Some(false)`; empty or unrecognized values return `None` so the surface policy stands.
+pub(crate) fn parse_whole_frames_str(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn parse_whole_frames_os(val: Option<&std::ffi::OsStr>) -> Option<bool> {
+    val.and_then(|v| v.to_str()).and_then(parse_whole_frames_str)
+}
+
+/// Resolves the runtime `RUNE_WHOLE_FRAMES` (native) or `globalThis.RUNE_WHOLE_FRAMES` (web)
+/// override, returning `None` when unset so per-surface [`crate::App::whole_frames`] / [`crate::WebIsland::whole_frames`]
+/// policy applies.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_whole_frames_override() -> Option<bool> {
+    static WHOLE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| parse_whole_frames_os(std::env::var_os("RUNE_WHOLE_FRAMES").as_deref()))
+}
+
+/// Resolves the runtime `globalThis.RUNE_WHOLE_FRAMES` override on web (`true` / `"1"` ->
+/// `Some(true)`, `false` / `"0"` / `"false"` / `"off"` -> `Some(false)`, undefined / null -> `None`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn resolve_whole_frames_override() -> Option<bool> {
+    let val = js_sys::Reflect::get(&js_sys::global(), &"RUNE_WHOLE_FRAMES".into()).ok()?;
+    if val.is_undefined() || val.is_null() {
+        return None;
+    }
+    if let Some(b) = val.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = val.as_f64() {
+        return Some(n != 0.0 && !n.is_nan());
+    }
+    if let Some(s) = val.as_string() {
+        return parse_whole_frames_str(&s);
+    }
+    Some(val.is_truthy())
+}
+
+/// `RUNE_WHOLE_FRAMES=1`: every frame draws and presents whole, to check partial frames against.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn whole_frames() -> bool {
+    resolve_whole_frames_override().unwrap_or(false)
+}
+
+#[cfg(test)]
 fn parse_whole_frames(val: Option<&std::ffi::OsStr>) -> bool {
-    val.is_some_and(|v| v == "1")
+    parse_whole_frames_os(val).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -627,3 +718,6 @@ mod scroll_tests;
 #[cfg(test)]
 #[path = "damage_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "damage/whole_frames_tests.rs"]
+mod whole_frames_tests;

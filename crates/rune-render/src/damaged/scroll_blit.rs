@@ -224,6 +224,13 @@ impl ScrollBack {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Drop for ScrollBack {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 /// Zero-sized in non-test builds; records the last [`ScrollBlit`] executed on the GPU by
 /// `draw_armed_with_timed`.
 #[derive(Default)]

@@ -67,6 +67,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: Option<bool>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) whole_frames: Option<bool>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) unfocused_period: Option<Option<std::time::Duration>>,
@@ -178,7 +180,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             windows_window: WindowsWindowOptions::default(), resize_edges: ResizeEdges::Auto,
             transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
             color_scheme: ColorScheme::System, window_backdrop: WindowBackdrop::None,
-            srgb_blend: None, font_smoothing: None, vsync: None, ambient_period: None,
+            srgb_blend: None, font_smoothing: None, vsync: None, whole_frames: None, ambient_period: None,
             unfocused_period: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
             fit_content_height: false, open_inactive: false, keep_running: false,
             on_created: None, on_ready: None, on_frame_encoded: None, on_frame_presented: None,
@@ -218,6 +220,9 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Ignored on
         /// iOS, Android, and the web.
         vsync(enabled: bool) => vsync;
+        /// Always redraw and present whole frames on this shared window instead of maintaining a
+        /// retained `"last frame"` partial-redraw texture, overriding [`App::whole_frames`](crate::App::whole_frames).
+        whole_frames(enabled: bool) => whole_frames;
         /// Locks the content aspect ratio during user and programmatic resizes.
         aspect_ratio(ratio: (f32, f32)) => aspect_ratio;
         /// Optional per-frame poll callback for this window. Returning `true` rebuilds every window

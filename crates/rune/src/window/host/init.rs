@@ -96,6 +96,7 @@ pub(super) struct HostInit {
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
     pub(super) vsync: bool,
+    pub(super) whole_frames: bool,
     pub(super) native_handle: WindowHandle,
     pub(super) hooks: crate::window::geometry::WindowHooks,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -207,6 +208,7 @@ impl Host {
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
         let vsync = app.vsync;
+        let whole_frames = app.whole_frames;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -340,6 +342,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            whole_frames,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -415,6 +418,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            whole_frames,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -605,6 +609,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            whole_frames,
             applied_theme: None,
             native_handle,
             hooks,

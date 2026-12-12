@@ -279,7 +279,7 @@ impl Browser {
                 let _ = startup.step(seq, web_math::GpuStartupEvent::WebGpuSucceeded);
             }
             let side = made.and_then(|ready| {
-                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
+                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.whole_frames, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
             });
             let mut reset_loss = false;
             let mut upgrade_redraw = false;

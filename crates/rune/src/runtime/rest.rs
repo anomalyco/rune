@@ -316,7 +316,6 @@ impl RuntimeCore {
     /// virtual lists warm, skips full companion thread-local rest hooks, O(words) rewind-tape
     /// compaction (shrinking only slack rewind buffer capacities with 2× hysteresis), and
     /// `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_unused(&mut self) {
         // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
         // references from prior commits drop their strong counts on this pass; if zero view

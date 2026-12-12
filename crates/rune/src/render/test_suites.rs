@@ -95,6 +95,8 @@ mod damaged_suite {
         use rune_render::damaged::*;
         #[path = "retained_tests.rs"]
         mod tests;
+        #[path = "idle_rest_tests.rs"]
+        mod idle_rest_tests;
     }
 
     #[cfg(not(target_arch = "wasm32"))]

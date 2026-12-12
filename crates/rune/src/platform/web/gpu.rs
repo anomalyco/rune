@@ -189,11 +189,13 @@ pub(super) async fn gpu(
 /// The GPU's side for a canvas of `size`: the surface configured, the renderer made, and the
 /// text system told its masks are the renderer's to fill from now on. `lost` records the reason
 /// and wakes `proxy` if the device is lost.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_side(
     ready: ReadyGpu,
     size: (u32, u32),
     rt: &mut RuntimeCore,
     transparent: bool,
+    whole_frames: bool,
     policy: crate::GpuLossPolicy,
     lost: Rc<RefCell<Option<Loss>>>,
     proxy: EventLoopProxy<Wake>,
@@ -256,7 +258,7 @@ pub(super) fn gpu_side(
         config,
         renderer,
         backend,
-        damage: crate::window::damage::Damage::default(),
+        damage: crate::window::damage::Damage::with_whole_frames(whole_frames),
         subtree_readbacks: Default::default(),
         window_key: rt.window_key().map(str::to_owned),
         configure_gen: Rc::new(Cell::new(0)),

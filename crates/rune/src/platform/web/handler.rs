@@ -87,6 +87,7 @@ impl ApplicationHandler<Wake> for Browser {
         self.transparent = app.transparent;
         self.click_through_empty = web_math::click_through::resolve_click_through_empty(app.click_through_empty, self.document);
         self.preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, self.document);
+        self.whole_frames = app.whole_frames;
         self.gpu_loss_policy = app.gpu_loss_policy;
         let existing = match &app.canvas_id {
             Some(id) => {
@@ -483,6 +484,7 @@ impl ApplicationHandler<Wake> for Browser {
         crate::cursor::os::make_pending(event_loop);
         // Channels the app serves with `task::serve` get their turn after the handlers that fed them.
         crate::task::pump();
+        let now = Instant::now();
         let mut earliest: Option<Instant> = None;
         let mut needs_redraw = false;
         {
@@ -512,14 +514,14 @@ impl ApplicationHandler<Wake> for Browser {
                         earliest = Some(wall_start + Duration::from_secs_f64(target.max(0.0)));
                     }
                 }
+                earliest = web_math::raf_wake::merge_earliest_instant(
+                    earliest,
+                    r.rest.wake_deadline(r.raf_wake == web_math::raf_wake::WebRafState::Armed, now),
+                );
             }
         }
         if needs_redraw && let Some(window) = &self.window { window.request_redraw(); }
-        if let Some(at) = self.islands.earliest_deadline()
-            && earliest.is_none_or(|best| at < best)
-        {
-            earliest = Some(at);
-        }
+        earliest = web_math::raf_wake::merge_earliest_instant(earliest, self.islands.earliest_deadline(now));
         let flow = match earliest {
             Some(at) => ControlFlow::WaitUntil(crate::time::for_winit(at)),
             None => ControlFlow::Wait,
@@ -534,15 +536,36 @@ impl ApplicationHandler<Wake> for Browser {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.terminal.failed() { return; }
         if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
-            let covered = self.running.borrow().as_ref().is_some_and(|r| {
-                web_math::raf_wake::web_timer_wake_covered(r.raf_wake, !self.shared.is_visible(), r.suspended)
-            });
-            if covered {
-                self.covered_wake(event_loop);
-            } else {
-                self.request_primary_redraw();
+            let now = Instant::now();
+            let action = {
+                let mut running = self.running.borrow_mut();
+                if let Some(r) = &mut *running {
+                    let rest_dirty = r.step_rest(crate::window::RestEvent::Woke { now });
+                    let rt = r.app.rt();
+                    let elapsed = rt.wall_start.map_or(0.0, |s| s.elapsed().as_secs_f64());
+                    web_math::raf_wake::plan_timer_resume(
+                        r.raf_wake,
+                        !self.shared.is_visible(),
+                        r.suspended,
+                        r.merged_wake_deadline(),
+                        elapsed,
+                        rt.polled_at(),
+                        rest_dirty,
+                    )
+                } else {
+                    web_math::raf_wake::WebTimerResumeAction::Idle
+                }
+            };
+            match action {
+                web_math::raf_wake::WebTimerResumeAction::Idle => {}
+                web_math::raf_wake::WebTimerResumeAction::CoveredWake => {
+                    self.covered_wake(event_loop);
+                }
+                web_math::raf_wake::WebTimerResumeAction::RequestRedraw => {
+                    self.request_primary_redraw();
+                }
             }
-            self.islands.resume_timers();
+            self.islands.resume_timers(now);
             if self.islands.should_exit_loop() { event_loop.exit(); }
         }
     }

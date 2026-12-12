@@ -40,10 +40,11 @@ impl<S: 'static> App<S> {
     /// using [`Tx::clock`] and [`Tx::window_key`]) and leave full compaction or aggressive
     /// flushing to [`Self::on_rest`].
     ///
-    /// **Supported hosts:** invoked only for desktop primary and secondary windows (`App`,
-    /// [`crate::WindowSpec`], and opt-in [`crate::SharedWindowSpec`]). Overlays do not invoke
-    /// `on_active_trim`, and on web (`wasm32`), mobile, and headless hosts that do not drive the
-    /// desktop rest state machine, this builder compiles cleanly and is never called.
+    /// **Supported hosts:** invoked for desktop primary and secondary windows (`App`,
+    /// [`crate::WindowSpec`], and opt-in [`crate::SharedWindowSpec`]) and web (`wasm32`) primary
+    /// canvases and independent islands. Overlays do not invoke `on_active_trim`, and on mobile
+    /// and headless hosts that do not drive the rest state machine, this builder compiles cleanly
+    /// and is never called.
     ///
     /// Calling `on_active_trim` again replaces any earlier `on_active_trim` hook on this `App`;
     /// call [`Self::clear_on_active_trim`] to remove it.
