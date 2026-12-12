@@ -305,7 +305,7 @@ pub(super) fn canvas_config(
 /// GPU frame resources prepared before encoding and submission.
 pub(super) struct PreparedGpu {
     frame: wgpu::SurfaceTexture,
-    encoder: wgpu::CommandEncoder,
+    encoder: rune_render::draw::TrackedEncoder,
     size: (u32, u32),
     armed_loop: bool,
     pub(super) pose_only: bool,
@@ -326,7 +326,7 @@ pub(super) fn prepare_gpu_pose_frame(
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
     side.damage.reset();
-    let encoder = side.gpu.device.create_command_encoder(&Default::default());
+    let encoder = side.renderer.core.create_command_encoder(&side.gpu.device, &Default::default());
     PreparedGpu {
         frame,
         encoder,
@@ -465,7 +465,7 @@ pub(super) fn prepare_gpu_frame(
             }
         }
     };
-    let encoder = side.gpu.device.create_command_encoder(&Default::default());
+    let encoder = side.renderer.core.create_command_encoder(&side.gpu.device, &Default::default());
     PreparedGpu { frame, encoder, size, armed_loop, pose_only: false, encoded_present_frame_id, part, whole_why, readback, copy: None, capture: None }
 }
 
@@ -597,7 +597,7 @@ pub(super) fn submit_gpu_frame(
         drop((encoder, frame));
         return SubmittedGpu { present_ok: false, pose_only, encoded_present_frame_id, copy: None };
     }
-    side.renderer.submit(&side.gpu.queue, encoder);
+    side.renderer.core.submit_tracked(&side.gpu.queue, encoder);
     if side.gpu.is_lost() {
         if let Some((batch, _)) = capture {
             for item in batch.items { frame_capture.send(item.id, Err(crate::CaptureError::DeviceLost)); }

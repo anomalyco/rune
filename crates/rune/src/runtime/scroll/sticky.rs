@@ -23,6 +23,18 @@ fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {
         .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
 }
 
+/// Phase-A rigid-translation regime for a vertical `.sticky_top` header inside a vertical scroll
+/// viewport (`PoseOnly` safe when `Unstuck` or `Pushed`, fails closed when `Clamped`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) enum StickyTopPhase {
+    /// Strictly before sticking (`y < y_stick`): sticky shift is constantly `0.0`.
+    Unstuck { y_stick: f64 },
+    /// Actively clamped (`y_stick <= y <= y_push`): sticky shift varies with `y`.
+    Clamped,
+    /// Strictly past push-out (`y > y_push`): sticky shift is constantly `(B_0 - T_0 - h).max(0.0)`.
+    Pushed { y_push: f64 },
+}
+
 /// Legacy scalar `ElementInfo::stuck` from `[dx, dy]`: vertical shift when non-zero,
 /// otherwise horizontal shift.
 #[inline]
@@ -548,6 +560,189 @@ impl RuntimeCore {
             }
         }
         (leading, trailing)
+    }
+
+    /// Whether descendant `node_idx` inside `viewport_idx` is a Phase-A vertical `.sticky_top`
+    /// candidate (vertical-only scrollport, `StickyEdge::Top` only, and no `sticky_x`,
+    /// `stuck_shadow`, `stuck_fade`, or `stuck_reveal`).
+    #[inline]
+    pub(in crate::runtime) fn is_phase_a_sticky_top_candidate(
+        &self,
+        viewport_idx: usize,
+        node_idx: usize,
+    ) -> bool {
+        if node_idx <= viewport_idx {
+            return false;
+        }
+        let Some(vp) = self.tree.nodes.get(viewport_idx) else {
+            return false;
+        };
+        if vp.scroll.is_none() || !vp.scroll_axes.y() || vp.scroll_axes.x() {
+            return false;
+        }
+        let Some(sticky) = self.tree.nodes.get(node_idx).and_then(|n| n.sticky.as_deref()) else {
+            return false;
+        };
+        matches!(sticky.vertical(), Some((StickyEdge::Top, _, _)))
+            && sticky.x.is_none()
+            && sticky.shadows.is_empty()
+            && sticky.fade.is_none()
+            && sticky.reveal.is_none()
+    }
+
+    /// Classifies a Phase-A vertical `.sticky_top` header `node_idx` inside vertical scroll
+    /// viewport `viewport_idx` at logical offset `ref_y` (and optional baked `drawn_y`), returning
+    /// its exact DPI-grid-safe rigid-translation interval or `Err(())` when ineligible.
+    pub(in crate::runtime) fn sticky_top_phase_for_node(
+        &self,
+        viewport_idx: usize,
+        node_idx: usize,
+        ref_y: f64,
+        drawn_y: Option<f64>,
+    ) -> Result<StickyTopPhase, ()> {
+        if !self.is_phase_a_sticky_top_candidate(viewport_idx, node_idx)
+            || !ref_y.is_finite()
+            || drawn_y.is_some_and(|d| !d.is_finite())
+        {
+            return Err(());
+        }
+        let nodes = &self.tree.nodes;
+        let node = &nodes[node_idx];
+        let Some((StickyEdge::Top, inset, tail)) = node.sticky.as_deref().and_then(crate::el::Sticky::vertical)
+        else {
+            return Err(());
+        };
+        if !inset.is_finite()
+            || self.scroll.hold_of(&node.path).is_some()
+            || self.motion.fold_headers.values().any(|p| p == &node.path)
+        {
+            return Err(());
+        }
+        let Some(p) = node.parent() else {
+            return Err(());
+        };
+        if self.scroll.sticky_bands.iter().any(|b| b.0 == p)
+            || vertical_viewport(nodes, node_idx) != Some(viewport_idx)
+        {
+            return Err(());
+        }
+        let mut cur = node_idx;
+        while cur != viewport_idx {
+            let cn = &nodes[cur];
+            if cur != node_idx && cn.sticky.is_some() {
+                return Err(());
+            }
+            if self.paint.row_dy_at(cur).abs() > 1e-3 {
+                return Err(());
+            }
+            let row_h = self.paint.row_h_at(cur);
+            if row_h >= 0.0 && (row_h - (cn.target[3] - cn.target[1])).abs() > 1e-3 {
+                return Err(());
+            }
+            if self.motion.grows.get(&cn.id).is_some_and(|g| g.moving() || g.shutting_fold()) {
+                return Err(());
+            }
+            if self.scene.get(cn.id, prop::OFFSET).is_some_and(|o| o.y != 0.0)
+                || self.scene.get(cn.id, prop::SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-4)
+            {
+                return Err(());
+            }
+            cur = cn.parent().ok_or(())?;
+        }
+
+        let st_y = f64::from(nodes[viewport_idx].target[1]);
+        let p_origin = if p == viewport_idx {
+            0.0
+        } else {
+            virtual_layout_origin_between_in(nodes, &self.commit.virtuals, p, Some(viewport_idx))
+        };
+        let origin = p_origin
+            + if nodes[p].virtual_list() {
+                self.commit
+                    .virtuals
+                    .get(nodes[p].path.as_str())
+                    .map_or(0.0, |v| v.layout_origin)
+            } else {
+                0.0
+            };
+        let t0 = f64::from(node.target[1]) - st_y + origin;
+        let h = f64::from(node.local.h);
+        if !t0.is_finite() || !h.is_finite() || h < 0.0 {
+            return Err(());
+        }
+        let mut b0 = if p == viewport_idx {
+            f64::INFINITY
+        } else if let Some((v, _, sec_end)) =
+            virtual_sticky_section(nodes, &self.commit.virtuals, node_idx, p, StickyEdge::Top)
+        {
+            let pins = self.tree.tables.node_inset(&nodes[p]);
+            f64::from(nodes[p].target[1]) - st_y + f64::from(pins[1] - v.taffy_before())
+                + p_origin
+                + sec_end
+        } else {
+            let pins = self.tree.tables.node_inset(&nodes[p]);
+            let p_extra = if nodes[p].virtual_list() {
+                self.commit
+                    .virtuals
+                    .get(nodes[p].path.as_str())
+                    .filter(|v| !v.horizontal)
+                    .map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
+            } else {
+                0.0
+            };
+            f64::from(nodes[p].target[3]) - st_y - f64::from(pins[3]) + p_origin + p_extra
+        };
+        let mut anc = (p != viewport_idx).then(|| nodes[p].parent()).flatten();
+        while let Some(a) = anc {
+            if a == viewport_idx {
+                break;
+            }
+            if self.paint.row_h_at(a) >= 0.0 {
+                let a_origin = virtual_layout_origin_between_in(
+                    nodes,
+                    &self.commit.virtuals,
+                    a,
+                    Some(viewport_idx),
+                );
+                let a_pins = self.tree.tables.node_inset(&nodes[a]);
+                let a_bot = f64::from(nodes[a].target[3]) - st_y - f64::from(a_pins[3]) + a_origin;
+                b0 = b0.min(a_bot);
+            }
+            anc = nodes[a].parent();
+        }
+        if b0.is_nan() || b0 == f64::NEG_INFINITY {
+            return Err(());
+        }
+
+        let eff_inset = if tail { f64::from(inset) - h } else { f64::from(inset) };
+        let y_stick = t0 - eff_inset;
+        if !y_stick.is_finite() {
+            return Err(());
+        }
+        let y_push = if b0.is_infinite() {
+            f64::INFINITY
+        } else {
+            (b0 - h - eff_inset).max(y_stick)
+        };
+        let scale = f64::from(if self.env.scale.is_finite() && self.env.scale > 0.0 {
+            self.env.scale
+        } else {
+            1.0
+        });
+        let safe_y_stick = (y_stick * scale).floor() / scale;
+        let safe_y_push = if y_push.is_infinite() {
+            f64::INFINITY
+        } else {
+            (y_push * scale).ceil() / scale
+        };
+        if ref_y < safe_y_stick && drawn_y.is_none_or(|d| d < y_stick - 1e-3) {
+            return Ok(StickyTopPhase::Unstuck { y_stick: safe_y_stick });
+        }
+        if safe_y_push.is_finite() && ref_y > safe_y_push && drawn_y.is_none_or(|d| d > y_push + 1e-3)
+        {
+            return Ok(StickyTopPhase::Pushed { y_push: safe_y_push });
+        }
+        Ok(StickyTopPhase::Clamped)
     }
 }
 

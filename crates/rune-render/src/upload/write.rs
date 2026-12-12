@@ -9,6 +9,7 @@ use rune_staging::Staging;
 use super::image_fast::SpanImageScan;
 use super::*;
 
+mod env;
 pub(super) mod spans;
 
 use spans::{push_dirty_bytes, slot_in_ranges};
@@ -105,20 +106,16 @@ impl Renderer {
         }
 
         let inst_buf = self.instances.buffer();
+        let promoted = &mut self.uploads.promoted;
         for (span, scan) in dirty_spans {
             if new_skipped.is_empty()
                 || draw::compact_glyph::should_coalesce_wide_span(span, &new_skipped)
             {
                 image_fast::write_promoted_classified(
-                    inst_buf,
-                    staging,
-                    &mut self.uploads.promoted,
-                    span.start,
-                    &instances[span.clone()],
-                    *scan,
+                    inst_buf, staging, promoted, span.start, &instances[span.clone()], *scan,
                 );
             } else {
-                draw::compact_glyph::for_each_excluding(span.clone(), &new_skipped, |sub| {
+                let flush_sub = |sub: Range<usize>| {
                     let sub_scan = if sub == *span {
                         *scan
                     } else if matches!(scan, SpanImageScan::ProvenNone) {
@@ -127,14 +124,15 @@ impl Renderer {
                         SpanImageScan::Unknown
                     };
                     image_fast::write_promoted_classified(
-                        inst_buf,
-                        staging,
-                        &mut self.uploads.promoted,
-                        sub.start,
-                        &instances[sub],
-                        sub_scan,
+                        inst_buf, staging, promoted, sub.start, &instances[sub], sub_scan,
                     );
-                });
+                };
+                #[cfg(target_arch = "wasm32")]
+                for_each_excluding_coalesced(
+                    span.clone(), &new_skipped, WASM_WIDE_HOLE_COALESCE_MAX, flush_sub,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                draw::compact_glyph::for_each_excluding(span.clone(), &new_skipped, flush_sub);
             }
         }
 
@@ -414,23 +412,13 @@ impl Renderer {
             } => Some((held.as_slice(), *held_paint)),
             _ => None,
         };
-        let decision = match prefix_env {
-            Some(env) => {
-                let baseline_top_scopes =
-                    shadow_view.and_then(|(held, _)| self.layers.top_scopes_for(held.len()));
-                prefix::validate_prefix_proof(
-                    next_prefix.as_ref(),
-                    is_ui,
-                    shadow_view,
-                    self.uploads.shadow_stamp.as_ref(),
-                    env,
-                    baseline_top_scopes,
-                    instances,
-                    self.uploads.strict_prefix_check,
-                )
-            }
-            None => prefix::PrefixDecision::NoCandidate,
-        };
+        let decision = self.validate_upload_prefix(
+            next_prefix.as_ref(),
+            is_ui,
+            shadow_view,
+            prefix_env,
+            instances,
+        );
         let (skip_prefix, skip_suffix, skip_spans, skip_span_count) = match decision {
             prefix::PrefixDecision::Admitted {
                 prefix_len,
@@ -781,3 +769,7 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "write_tests.rs"]
+mod write_tests;

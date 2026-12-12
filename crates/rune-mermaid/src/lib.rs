@@ -115,16 +115,27 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod bridge;
 mod canvas;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod chart;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+mod coalesce;
 mod error;
 mod fence;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[path = "fence_tests.rs"]
+mod fence_tests;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod fetch;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod graph;
 mod header;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod layout;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod measure;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod parser;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -136,15 +147,14 @@ mod style;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod syntax;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-#[path = "fence_tests.rs"]
-mod fence_tests;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasm_host;
 mod web_state;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 mod wire;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod worker;
 
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
 

@@ -4,7 +4,7 @@
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
 //! Invariants: layouts are in device pixels; every layout is cached by a 64-bit hash of
-//! (text, spans, style, scale, width), kept for two commits unused and then while a budget of
+//! (text, spans, style, scale, width), kept for the current commit and then while a budget of
 //! stale layouts lasts (`STALE_BYTES`), least recently used out first; a width not cached re-breaks
 //! a cached layout of the same text and style rather than shaping it again; glyph keys include
 //! the run's variation coordinates, so one variable font serves every weight.
@@ -487,8 +487,8 @@ pub struct TextSystem {
     layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
-    /// glyphs a new width re-breaks instead of shaping the text again.
-    shapes: FxHashMap<u64, u64>,
+    /// glyphs a new width re-breaks instead of shaping the text again. Backed by `CACHES_GAUGE`.
+    shapes: layout::cache::ShapeIndex,
     /// Shapings whose text was edited this commit (see [`Self::supersede`]).
     superseded: FxHashSet<u64>,
     elisions: Cache<CachedElision>,

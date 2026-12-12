@@ -209,7 +209,7 @@ impl Renderer {
                 || layers_reached
                 || self.layers.has_pending_cache_renders()
             {
-                self.encode_layers_timed_inner(encoder, begin_only.as_ref(), hook)
+                self.encode_layers_timed_for_rects(encoder, begin_only.as_ref(), hook, Some(rects))
             } else {
                 self.flush_uploads(encoder);
                 false
@@ -262,6 +262,7 @@ impl Renderer {
             #[cfg(not(all(not(target_arch = "wasm32"), feature = "frame-profile")))]
             let spoil = false;
             let opaque = clear[3] == 1.0 && !(slots && self.effects.iter().any(|(_, i)| i.kind() != Some(Kind::BackdropBlur)));
+            let mut open_layers = Vec::new();
             for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
                 let [x, y, w, h] = rect;
                 pass.set_scissor_rect(x, y, w, h);
@@ -283,7 +284,7 @@ impl Renderer {
                 active.set_scissor(None, size);
                 match runs.as_deref().and_then(|r| r.get(n)) {
                     // Only what reaches the rectangle (`arm_cycle`): none of the rest draws there.
-                    Some(runs) => for run in runs { self.draw_layer_range(&mut active, self.format, run.clone(), None, hook); },
+                    Some(runs) => self.draw_culled_layer_runs(&mut active, self.format, runs, hook, &mut open_layers),
                     None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, hook),
                 }
             }

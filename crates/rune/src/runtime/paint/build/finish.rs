@@ -260,8 +260,8 @@ impl RuntimeCore {
                 let id = n.id;
                 let commit_gen = self.commit.commit_gen();
                 let needs = st.snap_phase.needs_sample(commit_gen, pinned, s);
-                let phase_triple = if self.paint.is_masked_snapshot_pass() {
-                    (0.0, 0.0, 0)
+                let phase_quad = if self.paint.is_masked_snapshot_pass() {
+                    (0.0, 0.0, 0.0, 0)
                 } else {
                     self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s)
                 };
@@ -277,7 +277,7 @@ impl RuntimeCore {
                     next_rigid[1] -= drawn32;
                     next_cold.in_scroll = true;
                 }
-                scroll_pose::combine_phase_quad(&mut next_cold, phase_triple);
+                scroll_pose::combine_phase_quad(&mut next_cold, phase_quad);
             }
             let n = &self.tree.nodes[i];
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);

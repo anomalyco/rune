@@ -180,6 +180,17 @@ struct ColdEvictItem {
     id: EntryKey,
 }
 
+/// Runtime-owned record of the scrollport whose interior subtree passed
+/// `validate_interior_subtree` on an accepted committing bounded remount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CleanScrollport {
+    pub(crate) scroll_id: rune_motion::NodeId,
+    pub(crate) scroll_taffy: rune_taffy::prelude::SlotId,
+    pub(crate) commit: u64,
+    pub(crate) scroll_idx: usize,
+    pub(crate) scroll_end: usize,
+}
+
 /// One window's cached subtrees.
 #[derive(Default)]
 pub(crate) struct MemoCache {
@@ -198,6 +209,7 @@ pub(crate) struct MemoCache {
     pub(crate) split_scratch: Vec<bool>,
     pub(crate) remount_spine: Vec<bool>,
     pub(crate) remount_old_to_new: Vec<u32>,
+    pub(crate) remount_clean_scrollport: Option<CleanScrollport>,
     pub(crate) path_scratch: String,
     id_scratch: String,
     pure_counts: HashMap<(u64, u64, u64, u64), u32>,
@@ -223,21 +235,37 @@ pub(crate) struct MemoCache {
     pub(crate) dep_pull_validations: usize,
     #[cfg(test)]
     pub(crate) last_reused_nodes: usize,
+    #[cfg(test)]
+    pub(crate) remount_last_interior_visited: usize,
 }
 
 impl MemoCache {
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.digest_entries.clear();
-        self.flattened.clear();
-        self.flattened_lists.clear();
-        self.flattened_siblings.clear();
+        self.entries = HashMap::default();
+        self.digest_entries = HashMap::default();
+        self.flattened = crate::runtime::HashMap::default();
+        self.flattened_lists = crate::runtime::HashMap::default();
+        self.flattened_siblings = crate::runtime::HashMap::default();
+        self.pure_counts = HashMap::default();
         self.parked.clear();
-        self.park_staging.clear();
+        self.park_staging = Vec::new();
         self.park_staging_commit = None;
+        self.pending_scratch = Vec::new();
+        self.reused_scratch = Vec::new();
+        self.skip_scratch = Vec::new();
+        self.split_scratch = Vec::new();
+        self.remount_spine = Vec::new();
+        self.remount_old_to_new = Vec::new();
+        self.path_scratch = String::new();
+        self.id_scratch = String::new();
+        self.nested_scratch = Vec::new();
+        self.live_ids_scratch = crate::runtime::HashSet::default();
+        self.cold_evict_scratch = Vec::new();
+        self.remount_clean_scrollport = None;
         self.present_len = 0;
         self.last_since = 0;
         self.gauges.clear();
+        self.sync_tables_gauge();
     }
 
     /// Flushes all parked flattened subtrees and staged snapshots (called on rest/hide).

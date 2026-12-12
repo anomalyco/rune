@@ -156,6 +156,7 @@ impl IslandManager {
                                     if r.app.covered_wake() || r.app.rt().needs_commit() {
                                         r.note_covered_dirty();
                                     }
+                                    let _ = r.note_covered_trim_wake(crate::time::Instant::now());
                                     r.commit_requests(&slot.window);
                                     if r.app.rt_mut().shell_request.take().is_some() {
                                         to_unmount.push(slot.id);
@@ -205,6 +206,7 @@ impl IslandManager {
                     if r.app.covered_wake() || r.app.rt().needs_commit() {
                         r.note_covered_dirty();
                     }
+                    let _ = r.note_covered_trim_wake(crate::time::Instant::now());
                     r.commit_requests(&slot.window);
                 } else {
                     r.request_redraw(&slot.window);

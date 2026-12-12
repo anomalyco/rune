@@ -977,8 +977,30 @@ export function viewport(canvas, callback, embedded) {
     // distortion and spurious relayouts; instead report the visual viewport's vertical band
     // (plus `scale` when pinch-zoomed past 1.01) so Rune preserves `keyboard_inset` detection
     // under accessibility pinch-zoom without mistaking pure pinch-zoom for a keyboard.
-    const readViewport = () => {
+    const readOrientation = () => {
+        const type = globalThis.screen?.orientation?.type;
+        if (typeof type === 'string' && type.length > 0) return type;
+        const angle = globalThis.screen?.orientation?.angle;
+        if (typeof angle === 'number' && Number.isFinite(angle)) return angle;
+        return typeof window.orientation === 'number' && Number.isFinite(window.orientation)
+            ? window.orientation
+            : null;
+    };
+    const readInsets = () => {
+        if (embedded) return [0, 0, 0, 0];
         const s = getComputedStyle(probe);
+        return [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat);
+    };
+    let cachedInsets = null;
+    let cachedInsetWidth = null;
+    let cachedOrientation = readOrientation();
+    const readViewport = (freshInsets = false) => {
+        const layoutW = Number.isFinite(innerWidth) && innerWidth > 0 ? innerWidth : 0;
+        const orientation = readOrientation();
+        const rotated = cachedInsetWidth !== layoutW || cachedOrientation !== orientation;
+        const insets = freshInsets || cachedInsets === null || rotated
+            ? (cachedInsetWidth = layoutW, cachedOrientation = orientation, cachedInsets = readInsets())
+            : cachedInsets;
         const layoutH = Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0;
         const v = window.visualViewport;
         const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
@@ -997,23 +1019,56 @@ export function viewport(canvas, callback, embedded) {
         }
         return {
             h: largestHeight || innerHeight,
-            insets: embedded ? [0, 0, 0, 0] : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat),
+            insets,
             visual,
         };
     };
     let disposed = false;
-    const update = () => {
+    let visualRaf = null;
+    const cancelVisualRaf = () => {
+        if (visualRaf !== null) {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(visualRaf);
+            visualRaf = null;
+        }
+    };
+    // Emit a viewport snapshot without re-reading `documentElement.fontSize` (already watched by
+    // `textScaleObserver` and re-checked on `window.resize` / foreground visibility).
+    const emitViewport = (freshInsets = false) => {
         if (disposed) return;
+        cancelVisualRaf();
         checkDpr();
         if (disposed) return;
-        textScale();
+        callback(JSON.stringify({ kind: 'viewport', ...readViewport(freshInsets) }));
+    };
+    // Coalesce `visualViewport` `resize` + `scroll` bursts into one rAF pass per vsync so iOS
+    // Safari keyboard animations and URL-bar collapse never run style reads + JSON serialization
+    // twice per frame.
+    const onVisualViewport = () => {
         if (disposed) return;
-        callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
+        if (typeof requestAnimationFrame !== 'function') {
+            emitViewport(false);
+            return;
+        }
+        if (visualRaf !== null) return;
+        visualRaf = requestAnimationFrame(() => {
+            visualRaf = null;
+            emitViewport(false);
+        });
+    };
+    const onInsetsResize = () => emitViewport(true);
+    const onOrientationChange = () => {
+        cachedInsets = null;
+        emitViewport(true);
     };
     const onWindowResize = () => {
         if (disposed) return;
         largestHeight = largest.offsetHeight || 0;
-        update();
+        cancelVisualRaf();
+        checkDpr();
+        if (disposed) return;
+        textScale();
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'viewport', ...readViewport(true) }));
     };
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const reduced = () => callback(JSON.stringify({ kind: 'motion', reduced: motion.matches }));
@@ -1154,13 +1209,16 @@ export function viewport(canvas, callback, embedded) {
         emitDpr(dpr);
     }
     watchDpr(lastDpr);
-    window.visualViewport?.addEventListener('resize', update);
-    window.visualViewport?.addEventListener('scroll', update);
+    const screenOrientation = globalThis.screen?.orientation;
+    window.visualViewport?.addEventListener('resize', onVisualViewport);
+    window.visualViewport?.addEventListener('scroll', onVisualViewport);
     window.addEventListener('resize', onWindowResize);
-    // The safe area can change with no resize (Safari settles nv() after a rotation's resize;
+    window.addEventListener('orientationchange', onOrientationChange);
+    screenOrientation?.addEventListener?.('change', onOrientationChange);
+    // The safe area can change with no resize (Safari settles env() after a rotation's resize;
     // a Home Screen app's status bar): the probe's padding is the insets, so its border box follows
     // them (its content box is always empty, which is what an observer watches by default).
-    const insets = new ResizeObserver(update);
+    const insets = new ResizeObserver(onInsetsResize);
     insets.observe(probe, { box: 'border-box' });
     const largestObserver = new ResizeObserver((entries) => {
         if (disposed) return;
@@ -1177,7 +1235,7 @@ export function viewport(canvas, callback, embedded) {
         }
         if (next === largestHeight) return;
         largestHeight = next;
-        update();
+        emitViewport(false);
     });
     largestObserver.observe(largest, { box: 'border-box' });
     const textScaleObserver = new ResizeObserver(textScale);
@@ -1210,10 +1268,11 @@ export function viewport(canvas, callback, embedded) {
     // single snapshot instead of six separate callbacks.
     queueMicrotask(() => {
         if (disposed) return;
+        cancelVisualRaf();
         lastTextScale = readTextScale();
         callback(JSON.stringify({
             kind: 'init',
-            ...readViewport(),
+            ...readViewport(true),
             reduced: motion.matches,
             reducedTransparency: transparency.matches,
             hover: !hoverNone.matches,
@@ -1229,14 +1288,17 @@ export function viewport(canvas, callback, embedded) {
     const dispose = () => {
         if (disposed) return;
         disposed = true;
+        cancelVisualRaf();
         activeViewportDisposers.delete(dispose);
         dprMedia?.removeEventListener('change', onDpr);
         dprMedia = null;
         dprObserver?.disconnect();
         dprObserver = null;
-        window.visualViewport?.removeEventListener('resize', update);
-        window.visualViewport?.removeEventListener('scroll', update);
+        window.visualViewport?.removeEventListener('resize', onVisualViewport);
+        window.visualViewport?.removeEventListener('scroll', onVisualViewport);
         window.removeEventListener('resize', onWindowResize);
+        window.removeEventListener('orientationchange', onOrientationChange);
+        screenOrientation?.removeEventListener?.('change', onOrientationChange);
         insets.disconnect();
         largestObserver.disconnect();
         textScaleObserver.disconnect();

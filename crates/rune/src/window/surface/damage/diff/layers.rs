@@ -262,7 +262,7 @@ pub(super) fn middle_union_with_occlude(
             max_area: ctx.max_area,
             is_reordered: fallback == Area::All,
         };
-        match primitive_clusters::try_cluster_middle(old_mid, new_mid, suffix, cluster_ctx, &s.suffix_occluders, &mut s.sub_scratch) {
+        match primitive_clusters::try_cluster_middle(&old_full[..start], old_mid, new_mid, suffix, cluster_ctx, &s.suffix_occluders, &mut s.sub_scratch) {
             primitive_clusters::ClusterOutcome::Clustered(rects) => return Area::Rects(rects),
             primitive_clusters::ClusterOutcome::Many => return fallback,
             primitive_clusters::ClusterOutcome::Unsafe => return Area::All,

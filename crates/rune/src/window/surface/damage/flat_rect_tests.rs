@@ -527,3 +527,115 @@ fn duplicate_rect_across_unchanged_layer_keeps_exact_fast_general_parity() {
         assert_eq!(sf.counts_capacity(), 0, "{label}: fast path must stay HashMap-free");
     }
 }
+
+#[test]
+fn pre_many_top_k_flat_rect_extraction_and_tight_glyph_clusters_localize_damage() {
+    let size = (1920u32, 1080u32);
+    let viewport_px = u64::from(size.0) * u64::from(size.1);
+    let clear = [0.06, 0.07, 0.09, 1.0];
+    let fill = [0.14, 0.15, 0.19, 1.0];
+    let atlas = GlyphAtlas::default();
+    let old_panel = solid_rect(252.0, 40.0, 1600.0, 1000.0, [10.0; 4], fill);
+    let new_panel = solid_rect(240.0, 40.0, 1612.0, 1000.0, [10.0; 4], fill);
+
+    // 1. > MANY (1,100) shifted glyphs inside a resizing 1600x1000 opaque panel stay localized
+    //    (`Area::Rects`, well below `MOST`) via pre-`MANY` top-K `flat_rect` extraction.
+    let mut frame_a = vec![old_panel];
+    let mut frame_b = vec![new_panel];
+    for i in 0..1_100usize {
+        let x = 280.0 + (i % 40) as f32 * 10.0;
+        let y = 80.0 + (i / 40) as f32 * 28.0;
+        frame_a.push(glyph(x, y, i as f32));
+        frame_b.push(glyph(x - 12.0, y, i as f32));
+    }
+    let mut s = Scratch::default();
+    let Area::Rects(rects) = changed(&frame_a, &frame_b, size, &mut s) else {
+        panic!("resizing 1600x1000 opaque panel with > MANY shifted glyphs must stay Area::Rects");
+    };
+    let dirty_px: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+    assert!(
+        (dirty_px as f32) < 0.35 * viewport_px as f32,
+        "localized dirty area must stay well below MOST, got {dirty_px} / {viewport_px} ({rects:?})",
+    );
+    let untouched_right = [750u32, 80, 1820, 1000];
+    assert!(
+        rects.iter().all(|&r| !rects_overlap(r, untouched_right)),
+        "untouched panel interior {untouched_right:?} must stay clean: {rects:?}",
+    );
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &frame_a, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(
+            dmg.plan_with(Some(&frame_a), &frame_b, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::Part { .. }
+        ),
+        "Damage::plan_with must stay Plan::Part for > MANY shifted glyphs + resizing panel"
+    );
+
+    // 2. Tight small-area glyph-only > MANY updates across two disjoint text pockets stay
+    //    clustered (`Area::Rects`) instead of falling back to a single window-spanning box.
+    let mut g_old = Vec::with_capacity(1_100);
+    let mut g_new = Vec::with_capacity(1_100);
+    for i in 0..550usize {
+        let x = 40.0 + (i % 25) as f32 * 9.0;
+        let y = 40.0 + (i / 25) as f32 * 10.0;
+        g_old.push(glyph(x, y, i as f32));
+        g_new.push(glyph(x, y, 5000.0 + i as f32));
+    }
+    for i in 0..550usize {
+        let x = 1520.0 + (i % 25) as f32 * 9.0;
+        let y = 800.0 + (i / 25) as f32 * 8.0;
+        g_old.push(glyph(x, y, 1000.0 + i as f32));
+        g_new.push(glyph(x, y, 6000.0 + i as f32));
+    }
+    let Area::Rects(g_rects) = changed(&g_old, &g_new, size, &mut s) else {
+        panic!("tight disjoint > MANY glyph pockets must cluster into Area::Rects");
+    };
+    let g_area: u64 = g_rects.iter().map(|&r| area_u64(r)).sum();
+    assert!(
+        (g_area as f32) < 0.15 * viewport_px as f32,
+        "tight glyph pockets must stay localized, got {g_area} / {viewport_px} ({g_rects:?})",
+    );
+
+    // 3. Fail closed on swapped panel order, blurred enclosing layer, and translucent panel.
+    let fill_b = [0.22, 0.16, 0.18, 1.0];
+    let old_b = solid_rect(252.0, 40.0, 1600.0, 1000.0, [0.0; 4], fill_b);
+    let new_b = solid_rect(240.0, 40.0, 1612.0, 1000.0, [0.0; 4], fill_b);
+    let mut swap_a = vec![old_panel, old_b];
+    let mut swap_b = vec![new_b, new_panel];
+    swap_a.extend_from_slice(&frame_a[1..]);
+    swap_b.extend_from_slice(&frame_b[1..]);
+    assert_eq!(
+        changed(&swap_a, &swap_b, size, &mut s),
+        Area::Many,
+        "swapped large panels must fail closed to Area::Many"
+    );
+
+    let blur_open = Instance::begin_layer(
+        [0.0, 0.0, 1920.0, 1080.0],
+        NO_CLIP,
+        LayerSpec { blur: 4.0, ..Default::default() },
+    );
+    let mut blur_a = vec![blur_open];
+    blur_a.extend_from_slice(&frame_a);
+    blur_a.push(Instance::end_layer());
+    let mut blur_b = vec![blur_open];
+    blur_b.extend_from_slice(&frame_b);
+    blur_b.push(Instance::end_layer());
+    assert_eq!(
+        changed(&blur_a, &blur_b, size, &mut s),
+        Area::All,
+        "blurred enclosing layer must fail closed to Area::All"
+    );
+
+    let alpha_fill = [0.14, 0.15, 0.19, 0.85];
+    let mut alpha_a = vec![solid_rect(252.0, 40.0, 1600.0, 1000.0, [10.0; 4], alpha_fill)];
+    let mut alpha_b = vec![solid_rect(240.0, 40.0, 1612.0, 1000.0, [10.0; 4], alpha_fill)];
+    alpha_a.extend_from_slice(&frame_a[1..]);
+    alpha_b.extend_from_slice(&frame_b[1..]);
+    assert_eq!(
+        changed(&alpha_a, &alpha_b, size, &mut s),
+        Area::Many,
+        "translucent resizing panel must fail closed to Area::Many"
+    );
+}

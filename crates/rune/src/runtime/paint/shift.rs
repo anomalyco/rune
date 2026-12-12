@@ -672,3 +672,6 @@ mod shape_tests;
 #[cfg(test)]
 #[path = "shift/contain_tests.rs"]
 mod contain_tests;
+#[cfg(test)]
+#[path = "shift_snap_tests.rs"]
+mod snap_tests;

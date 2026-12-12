@@ -18,9 +18,9 @@ use crate::geom::PresentRect;
 use crate::types::HitRegion;
 
 /// Maximum number of recycled buffers retained per pool on one window's [`PresentBridge`].
-const MAX_POOLED_BUFFERS: usize = 8;
+const MAX_POOLED_BUFFERS: usize = 2;
 /// Maximum total Rust heap bytes retained across all recycle pools on one [`PresentBridge`].
-const MAX_POOL_BYTES: usize = 4 << 20;
+const MAX_POOL_BYTES: usize = 512 << 10;
 /// Floor below which over-capacity reuse is permitted without allocating a smaller buffer.
 const MAX_OVERCAP_FLOOR: usize = 64;
 

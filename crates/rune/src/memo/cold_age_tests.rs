@@ -81,7 +81,7 @@ fn assert_leases(cache: &MemoCache, live_before: usize) {
 #[test]
 fn cold_stamp_is_set_once_at_zero_and_expires_exactly_at_the_threshold() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!(COLD_MAX_AGE_SECS, 360.0);
+    assert_eq!(COLD_MAX_AGE_SECS, 120.0);
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert_eq!(COLD_MAX_AGE_SECS, 15.0);
 

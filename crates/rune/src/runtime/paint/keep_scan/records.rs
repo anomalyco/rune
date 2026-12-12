@@ -18,7 +18,7 @@ pub(in crate::runtime::paint::keep) fn unmark_after(k: &mut PaintKeep, owner: us
     for rec in &mut k.recs[owner + 1..hi] {
         if rec.capture_slot != owner_slot { continue; }
         for v in rec.inst.iter_mut() { if *v as usize > start { *v -= 1; } }
-        if rec.inst[0] as usize <= start && start < rec.inst[1] as usize { rec.keep = false; }
+        if rec.inst[0] < rec.inst[1] && (rec.inst[1] as usize) > start { rec.keep = false; }
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(test)]

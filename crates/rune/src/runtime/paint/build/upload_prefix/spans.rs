@@ -10,7 +10,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::render::upload::prefix::{MAX_UPLOAD_CLEAN_SPANS, UploadCleanSpan};
+use crate::render::upload::prefix::{
+    MAX_UPLOAD_CLEAN_SPANS, PrefixExclusionRanges, UploadCleanSpan, span_disjoint_from_ranges,
+};
 
 use super::certify::exported_inh_exact_eq;
 use super::*;
@@ -116,6 +118,43 @@ fn flush_open_span(
 }
 
 impl RuntimeCore {
+    /// Collects exact sorted, disjoint `[start, end)` exclusion intervals for every custom layer
+    /// draw (widened to its enclosing `SELF_LAYER` scope), failing closed on capacity overflow or
+    /// lifted-root ambiguity so `collect_interior_clean_spans` admits clean spans between draws.
+    fn collect_custom_draw_exclusions(&self) -> PrefixExclusionRanges {
+        let mut out = PrefixExclusionRanges::EMPTY;
+        let k = &self.paint.keep;
+        let mut note = |idx: u32| {
+            let i = idx as usize;
+            if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i) {
+                out.push(lo, hi.max(i + 1));
+            } else if k.has_lifted {
+                out.mark_overflow();
+            } else {
+                out.push(i, i + 1);
+            }
+        };
+        for d in &self.paint.element_shaders {
+            note(d.layer_instance);
+        }
+        for d in &self.paint.layer_masks {
+            note(d.layer_instance);
+        }
+        for d in &self.paint.layer_motion_blurs {
+            note(d.layer_instance);
+        }
+        for d in &self.paint.layer_scroll_fade_blurs {
+            note(d.layer_instance);
+        }
+        for d in &self.paint.layer_drop_shadows {
+            note(d.layer_instance);
+        }
+        for d in &self.paint.backdrop_filters {
+            note(d.instance);
+        }
+        out.finalize();
+        out
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn collect_interior_clean_spans(
         &self,
@@ -136,20 +175,25 @@ impl RuntimeCore {
             return (out_spans, 0, false);
         };
 
+        let custom_exclusions = self.collect_custom_draw_exclusions();
+        let custom_exact = custom_exclusions.as_exact_slice();
         let (custom_lo, mut custom_hi) = custom_bounds;
-        if custom_hi > 0 && custom_lo < custom_hi {
+        if custom_exact.is_none() && custom_hi > 0 && custom_lo < custom_hi {
             if let Some((_, hi)) = self.enclosing_layer_bounds_for_instance(custom_hi - 1) {
                 custom_hi = custom_hi.max(hi);
             } else if k.has_lifted {
                 custom_hi = self.instances.len();
             }
         }
-        let has_custom = custom_lo < custom_hi;
+        let has_custom_hull = custom_lo < custom_hi;
         let (loop_lo, loop_hi) = loop_dirty_bounds;
         let has_loop_dirty = loop_lo < loop_hi;
         let hits_excluded = |start: usize, end: usize| -> bool {
-            (has_custom && start < custom_hi && end > custom_lo)
-                || (has_loop_dirty && start < loop_hi && end > loop_lo)
+            let hits_custom = match custom_exact {
+                Some(ranges) => !span_disjoint_from_ranges(ranges, start, end),
+                None => has_custom_hull && start < custom_hi && end > custom_lo,
+            };
+            hits_custom || (has_loop_dirty && start < loop_hi && end > loop_lo)
         };
         let is_lifted_root = |idx: usize| -> bool {
             self.tree.nodes[idx].vis_flags.raise()

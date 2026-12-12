@@ -11,8 +11,9 @@ use super::super::diff::flat_rect::{
 };
 use super::super::diff::{area_u64, bounds, hash, intersect_rect, join};
 use super::geom::{
-    clamp_blit_dst, hash_flat_style, hash_noclip, moved_by, shift_rect_clamped,
-    stationary_invariant, visit_layer_scope_bounds,
+    backdrop_blur_expanded_bounds, clamp_blit_dst, edge_disjoint_layer_pad, expand_rect_clamped,
+    hash_flat_style, hash_noclip, hazard_expanded_bounds, is_scroll_safe_layer, moved_by,
+    shift_rect_clamped, stationary_invariant, visit_layer_scope_bounds,
 };
 use super::{MatchKind, Pair, ScrollScratch, Tag};
 
@@ -219,8 +220,15 @@ fn map_layer_ends(instances: &[Instance], open: &mut Vec<u32>, out: &mut Vec<u32
     }
 }
 
+/// Precomputes matching `Kind::Layer` <-> `Kind::LayerEnd` index tables for `old` and `new`.
+pub(super) fn map_all_layer_ends(old: &[Instance], new: &[Instance], s: &mut ScrollScratch) {
+    map_layer_ends(old, &mut s.layer_open, &mut s.old_layer_end);
+    map_layer_ends(new, &mut s.layer_open, &mut s.new_layer_end);
+}
+
 /// Verifies balanced matched `Kind::Layer` scopes and identical enclosing layer stacks on every
-/// matched pair. Returns `false` if any matched layer scope changed nesting order (fail closed).
+/// matched pair. Caller must have populated `s.old_layer_end` / `s.new_layer_end` via
+/// [`map_all_layer_ends`]. Returns `false` if any matched layer scope changed nesting order.
 pub(super) fn verify_layer_matches(
     old: &[Instance],
     new: &[Instance],
@@ -232,9 +240,6 @@ pub(super) fn verify_layer_matches(
 ) -> bool {
     const OLD_UNMATCHED_LAYER: u32 = u32::MAX;
     const NEW_UNMATCHED_LAYER: u32 = u32::MAX - 1;
-
-    map_layer_ends(old, &mut s.layer_open, &mut s.old_layer_end);
-    map_layer_ends(new, &mut s.layer_open, &mut s.new_layer_end);
 
     for (i, inst) in old.iter().enumerate() {
         if inst.kind() != Some(Kind::Layer) {
@@ -337,52 +342,177 @@ pub(super) fn verify_layer_matches(
     true
 }
 
-/// Trims border-hugging stationary obstacles (such as sticky headers, floating composers, or edge
-/// rails) off `dst_rect` so they remain untouched in the stationary exterior.
-pub(super) fn carve_stationary_borders(
+/// Verifies every `BackdropBlur` and non-scroll-safe `Kind::Layer` across both `old` and `new`
+/// stayed strictly stationary in ascending painter order, under stationary enclosing layers, with
+/// byte-identical contents inside every non-scroll-safe `Kind::Layer` scope (matching `rune-render`'s
+/// `BlurHazard` and `LayerPartialMode::DisjointOnly` requirements).
+pub(super) fn verify_stationary_hazards(
     old: &[Instance],
-    old_tags: &[Tag],
-    mut dst_rect: [u32; 4],
+    new: &[Instance],
+    s: &mut ScrollScratch,
+) -> bool {
+    s.old_lstack.clear();
+    let mut non_safe_depth: Option<usize> = None;
+    for (i, inst) in old.iter().enumerate() {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if non_safe_depth.is_some() || !is_scroll_safe_layer(inst) {
+                    let Tag::Stationary(nj_u) = s.old_tags[i] else {
+                        return false;
+                    };
+                    if s.old_lstack
+                        .iter()
+                        .any(|&anc| !matches!(s.old_tags[anc as usize], Tag::Stationary(_)))
+                    {
+                        return false;
+                    }
+                    if non_safe_depth.is_none() {
+                        let o_end = s.old_layer_end[i] as usize;
+                        let nj = nj_u as usize;
+                        let n_end = s.new_layer_end[nj] as usize;
+                        if o_end >= old.len() || n_end >= new.len() || (o_end - i) != (n_end - nj) {
+                            return false;
+                        }
+                        for rel in 0..=(o_end - i) {
+                            if bytemuck::bytes_of(&old[i + rel]) != bytemuck::bytes_of(&new[nj + rel])
+                                || s.old_tags[i + rel] != Tag::Stationary((nj + rel) as u32)
+                            {
+                                return false;
+                            }
+                        }
+                        non_safe_depth = Some(s.old_lstack.len());
+                    }
+                }
+                s.old_lstack.push(i as u32);
+            }
+            Some(Kind::LayerEnd) => {
+                if s.old_lstack.pop().is_none() {
+                    return false;
+                }
+                if non_safe_depth == Some(s.old_lstack.len()) {
+                    non_safe_depth = None;
+                }
+            }
+            Some(Kind::BackdropBlur) => {
+                if !matches!(s.old_tags[i], Tag::Stationary(_))
+                    || s.old_lstack
+                        .iter()
+                        .any(|&anc| !matches!(s.old_tags[anc as usize], Tag::Stationary(_)))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !s.old_lstack.is_empty() || non_safe_depth.is_some() {
+        return false;
+    }
+    for (j, inst) in new.iter().enumerate() {
+        let is_hazard = inst.kind() == Some(Kind::BackdropBlur)
+            || (inst.kind() == Some(Kind::Layer) && !is_scroll_safe_layer(inst));
+        if is_hazard && !matches!(s.new_tags[j], Tag::Stationary(_)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Union of conservative expanded bounds for a non-scroll-safe `Kind::Layer` scope `begin..=end`.
+fn hazard_layer_scope_union(
+    instances: &[Instance],
+    begin: usize,
+    end: usize,
+    size: (u32, u32),
+) -> Option<Option<[u32; 4]>> {
+    let mut acc: Option<[u32; 4]> = None;
+    let mut total_pad = 0.0f32;
+    let mut pad_stack = [0.0f32; 16];
+    let mut depth = 0usize;
+    for inst in &instances[begin..=end] {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                let pad = edge_disjoint_layer_pad(inst)?;
+                if depth >= pad_stack.len() {
+                    return None;
+                }
+                pad_stack[depth] = pad;
+                depth += 1;
+                total_pad += pad;
+                if let Some(b) = hazard_expanded_bounds(inst, total_pad, size)? {
+                    acc = Some(acc.map_or(b, |a| join(a, b)));
+                }
+            }
+            Some(Kind::LayerEnd) => {
+                depth = depth.checked_sub(1)?;
+                total_pad = (total_pad - pad_stack[depth]).max(0.0);
+            }
+            _ => {
+                if let Some(b) = bounds(inst, size) {
+                    let exp = expand_rect_clamped(b, total_pad, size);
+                    acc = Some(acc.map_or(exp, |a| join(a, exp)));
+                }
+            }
+        }
+    }
+    (depth == 0).then_some(acc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_trim_obstacle(
+    dst_rect: [u32; 4],
+    src_rect: [u32; 4],
+    b: [u32; 4],
+    is_hazard: bool,
     dx: i32,
     dy: i32,
     size: (u32, u32),
 ) -> Option<[u32; 4]> {
-    let mut src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
-    for (i, inst) in old.iter().enumerate() {
-        if !matches!(old_tags[i], Tag::Stationary(_))
-            || matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd))
-        {
-            continue;
+    if intersect_rect(b, dst_rect).is_none() && intersect_rect(b, src_rect).is_none() {
+        return Some(dst_rect);
+    }
+    let mut obst = b;
+    if let Some(bs) = shift_rect_clamped(b, dx, dy, size) {
+        obst = join(obst, bs);
+    }
+    let dw = dst_rect[2] - dst_rect[0];
+    let dh = dst_rect[3] - dst_rect[1];
+    if dw == 0 || dh == 0 {
+        return None;
+    }
+    let Some(hit) = intersect_rect(obst, dst_rect) else {
+        return Some(dst_rect);
+    };
+    let dst_area = area_u64(dst_rect);
+    let mut best_trim: Option<([u32; 4], u64)> = None;
+    let mut consider = |next: [u32; 4]| {
+        if next[2] <= next[0] || next[3] <= next[1] {
+            return;
         }
-        let Some(b) = bounds(inst, size) else { continue };
-        if intersect_rect(b, dst_rect).is_none() && intersect_rect(b, src_rect).is_none() {
-            continue;
+        let loss = dst_area.saturating_sub(area_u64(next));
+        if is_hazard && loss.saturating_mul(2) >= dst_area {
+            return;
         }
-        if stationary_invariant(inst, join(dst_rect, src_rect), dx, dy) {
-            continue;
+        if best_trim.is_none_or(|best| loss < best.1) {
+            best_trim = Some((next, loss));
         }
-        let mut obst = b;
-        if let Some(bs) = shift_rect_clamped(b, dx, dy, size) {
-            obst = join(obst, bs);
+    };
+    if is_hazard {
+        if hit[3] < dst_rect[3] {
+            consider([dst_rect[0], hit[3], dst_rect[2], dst_rect[3]]);
         }
-        let dw = dst_rect[2] - dst_rect[0];
-        let dh = dst_rect[3] - dst_rect[1];
-        if dw == 0 || dh == 0 {
-            return None;
+        if hit[1] > dst_rect[1] {
+            consider([dst_rect[0], dst_rect[1], dst_rect[2], hit[1]]);
         }
-        let Some(hit) = intersect_rect(obst, dst_rect) else { continue };
+        if hit[2] < dst_rect[2] {
+            consider([hit[2], dst_rect[1], dst_rect[2], dst_rect[3]]);
+        }
+        if hit[0] > dst_rect[0] {
+            consider([dst_rect[0], dst_rect[1], hit[0], dst_rect[3]]);
+        }
+    } else {
         let hw = hit[2] - hit[0];
         let hh = hit[3] - hit[1];
-        let mut best_trim: Option<([u32; 4], u64)> = None;
-        let mut consider = |next: [u32; 4]| {
-            if next[2] <= next[0] || next[3] <= next[1] {
-                return;
-            }
-            let loss = area_u64(dst_rect).saturating_sub(area_u64(next));
-            if best_trim.is_none_or(|b| loss < b.1) {
-                best_trim = Some((next, loss));
-            }
-        };
         if hw.saturating_mul(5) >= dw.saturating_mul(2) {
             if hit[1] == dst_rect[1] && hit[3] < dst_rect[3] {
                 consider([dst_rect[0], hit[3], dst_rect[2], dst_rect[3]]);
@@ -399,9 +529,79 @@ pub(super) fn carve_stationary_borders(
                 consider([dst_rect[0], dst_rect[1], hit[0], dst_rect[3]]);
             }
         }
-        if let Some((next, _)) = best_trim {
-            dst_rect = next;
-            src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+    }
+    Some(best_trim.map_or(dst_rect, |(next, _)| next))
+}
+
+/// Trims border-hugging stationary obstacles (such as sticky headers, floating composers, edge
+/// rails, or stationary border-hugging `BackdropBlur` / disjoint layer scopes) off `dst_rect` so
+/// they remain untouched in the stationary exterior.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn carve_stationary_borders(
+    old: &[Instance],
+    old_tags: &[Tag],
+    old_layer_end: &[u32],
+    mut dst_rect: [u32; 4],
+    dx: i32,
+    dy: i32,
+    size: (u32, u32),
+    has_hazards: bool,
+) -> Option<[u32; 4]> {
+    let mut src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+    let mut i = 0usize;
+    while i < old.len() {
+        let inst = &old[i];
+        if !matches!(old_tags[i], Tag::Stationary(_)) {
+            i += 1;
+            continue;
+        }
+        match inst.kind() {
+            Some(Kind::BackdropBlur) => {
+                if let Some(b) = backdrop_blur_expanded_bounds(inst, size)? {
+                    let next = try_trim_obstacle(dst_rect, src_rect, b, true, dx, dy, size)?;
+                    if next != dst_rect {
+                        dst_rect = next;
+                        src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                    }
+                }
+                i += 1;
+            }
+            Some(Kind::Layer) => {
+                if has_hazards
+                    && !is_scroll_safe_layer(inst)
+                    && let Some(&end_u) = old_layer_end.get(i)
+                    && (end_u as usize) < old.len()
+                {
+                    let end = end_u as usize;
+                    if let Some(b) = hazard_layer_scope_union(old, i, end, size)? {
+                        let next = try_trim_obstacle(dst_rect, src_rect, b, true, dx, dy, size)?;
+                        if next != dst_rect {
+                            dst_rect = next;
+                            src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                        }
+                    }
+                    i = end + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(Kind::LayerEnd) => {
+                i += 1;
+            }
+            _ => {
+                if let Some(b) = bounds(inst, size)
+                    && (intersect_rect(b, dst_rect).is_some()
+                        || intersect_rect(b, src_rect).is_some())
+                    && !stationary_invariant(inst, join(dst_rect, src_rect), dx, dy)
+                {
+                    let next = try_trim_obstacle(dst_rect, src_rect, b, false, dx, dy, size)?;
+                    if next != dst_rect {
+                        dst_rect = next;
+                        src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                    }
+                }
+                i += 1;
+            }
         }
     }
     clamp_blit_dst(dst_rect, dx, dy, size)

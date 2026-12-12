@@ -415,4 +415,65 @@ impl Renderer {
         self.frame_draw_counters.add_draws(1);
         pass.draw(0..4, 0..count);
     }
+
+    /// Composites a non-atlas offscreen child `Target` (`Render` or `Cached`) into an enclosing
+    /// `BlurAtlas` Pass 0 capture using the hosting tile's `TileCaptureSlot` projection.
+    pub(crate) fn draw_child_target_into_atlas(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        child_index: usize,
+        tile_blend: Blend,
+    ) {
+        let Some(l) = self.layers.plan.get(child_index).copied() else { return };
+        let Some(t) = self.layers.targets.get(child_index).and_then(Option::as_ref) else { return };
+        let blend_mode = if !l.blend_mode.is_normal() {
+            l.blend_mode
+        } else {
+            BlendMode::from(tile_blend)
+        };
+        if l.drop_shadow.is_some() {
+            self.draw_drop_shadow_pass(pass, format, blend_mode, t, child_index);
+            self.frame_draw_counters.add_draws(1);
+        } else if let Some(mb_idx) = l.motion_blur {
+            self.draw_motion_blur_pass(pass, format, blend_mode, t, mb_idx);
+            self.frame_draw_counters.add_draws(1);
+        } else if let Some(mask_idx) = l.mask {
+            self.draw_masked_pass(pass, format, blend_mode, t, mask_idx);
+            self.frame_draw_counters.add_draws(1);
+        } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+            if let Some(pipeline) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode))
+                && let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index())
+            {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_vertex_buffer(0, quad);
+                self.frame_draw_counters.add_draws(1);
+                pass.draw(0..4, 0..1);
+            }
+        } else if !l.blend_mode.is_normal() {
+            if let Some((_, _, pipeline)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode)
+                && let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index())
+            {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_vertex_buffer(0, quad);
+                self.frame_draw_counters.add_draws(1);
+                pass.draw(0..4, 0..1);
+            }
+        } else {
+            let pipeline = if tile_blend == Blend::PlusLighter {
+                &self.layers.additive.as_ref().expect("prepared dissolve").1
+            } else {
+                self.layer_composite_pipeline(format)
+            };
+            if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_vertex_buffer(0, quad);
+                self.frame_draw_counters.add_draws(1);
+                pass.draw(0..4, 0..1);
+            }
+        }
+    }
 }

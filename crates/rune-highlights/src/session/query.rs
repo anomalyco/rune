@@ -8,7 +8,6 @@ use super::edit::{checked_byte_to_utf16, checked_utf16_to_byte};
 use super::types::{FLAG_WIDE32, line_ending_from_flags};
 use super::{
     EditError, Engine, HighlightSession, LineBytePos, LineEnding, LineStatus, LineTokens, Utf16Pos,
-    mem_slice,
 };
 
 impl HighlightSession {
@@ -85,10 +84,9 @@ impl HighlightSession {
                 let Some(tok_bytes_len) = tok_count.checked_mul(if wide { 8 } else { 4 }) else {
                     return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
                 };
-                let Some(tok_bytes) = mem_slice(&wasm.mem, tok_ptr, tok_bytes_len) else {
-                    return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
-                };
-                let Some(text_bytes) = mem_slice(&wasm.mem, text_ptr, byte_len) else {
+                let Some((text_bytes, tok_bytes)) =
+                    wasm.read_line_and_tokens(text_ptr, byte_len, tok_ptr, tok_bytes_len)
+                else {
                     return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
                 };
                 let Ok(line_text) = std::str::from_utf8(text_bytes) else {
@@ -361,7 +359,7 @@ pub(super) fn live_line_str(wasm: &mut Wasm, line: usize) -> Option<&str> {
         return Some("");
     }
     let ptr = wasm.live_line_text_ptr(li) as u32 as usize;
-    let bytes = mem_slice(&wasm.mem, ptr, len)?;
+    let bytes = wasm.read_line_bytes(ptr, len)?;
     std::str::from_utf8(bytes).ok()
 }
 

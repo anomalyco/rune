@@ -619,8 +619,10 @@ fn batch_tables_tail(
     mut start: u32,
     mut bind: BatchBind,
 ) {
-    kinds.extend(instances[from..].iter().map(RunKind::of));
-    for (offset, instance) in instances[from..].iter().enumerate() {
+    let tail = &instances[from..];
+    kinds.reserve(tail.len());
+    for (offset, instance) in tail.iter().enumerate() {
+        kinds.push(RunKind::of(instance));
         let i = from + offset;
         let Some(kind) = instance.kind() else {
             continue;

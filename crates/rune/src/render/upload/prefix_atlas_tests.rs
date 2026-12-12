@@ -228,8 +228,59 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
 
     // Recover warm prefix hit after resize.
     rt_fast.state.tail.set("v4");
+    rt_ref.state.tail.set("v4");
     rt_fast.frame(dt);
+    rt_ref.frame(dt);
     assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
+    render_ref(&mut rt_ref, &mut ref_r);
+
+    // 2b. Appending a brand-new secondary overflow glyph atlas page (`atlas_pages.len()` 0 -> 1)
+    //     without resizing/resetting page 0 preserves `atlas_structural_gen` and ADMITS the prefix.
+    if fast.atlas.height() < ATLAS_SIZE {
+        rt_fast.state.tail.set("v4a");
+        rt_ref.state.tail.set("v4a");
+        rt_fast.frame(dt);
+        rt_ref.frame(dt);
+        assert!(rt_fast.text.icon_quad(&ICON, 1100, [0.0, 0.0]).is_some());
+        let _ = render_fast(&mut rt_fast, &mut fast);
+        render_ref(&mut rt_ref, &mut ref_r);
+        rt_fast.state.tail.set("v4b");
+        rt_ref.state.tail.set("v4b");
+        rt_fast.frame(dt);
+        rt_ref.frame(dt);
+        assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
+        render_ref(&mut rt_ref, &mut ref_r);
+    }
+    assert_eq!(fast.atlas.height(), ATLAS_SIZE);
+    assert_eq!(fast.atlas_pages.len(), 0);
+    let struct_before_overflow = fast.layers.atlas_structural_gen;
+    rt_fast.state.tail.set("v4c");
+    rt_ref.state.tail.set("v4c");
+    rt_fast.frame(dt);
+    rt_ref.frame(dt);
+    assert!(rt_fast.text.icon_quad(&ICON, 1050, [0.0, 0.0]).is_some());
+    assert_eq!(rt_fast.text.atlas.page_count(), 2, "must overflow onto secondary page 1");
+    let overflow_stats = render_fast(&mut rt_fast, &mut fast);
+    render_ref(&mut rt_ref, &mut ref_r);
+    assert_eq!(fast.atlas_pages.len(), 1, "renderer must append secondary page 1");
+    assert_eq!(
+        fast.layers.atlas_structural_gen, struct_before_overflow,
+        "pure overflow page append must preserve atlas_structural_gen",
+    );
+    assert_eq!(
+        (
+            overflow_stats.prefix_hits,
+            overflow_stats.prefix_fallbacks,
+            overflow_stats.reject_reasons.atlas_epoch_changed,
+        ),
+        (1, 0, 0),
+        "pure secondary overflow page append must admit prefix proof",
+    );
+    assert_eq!(
+        fast_target.read(device),
+        ref_target.read(device),
+        "overflow-page prefix hit must match full reference render bit-for-bit",
+    );
 
     // 3. Atlas reset / eviction (`release_masks_keeping_backing`) bumps `atlas_structural_gen`
     //    and rejects with `RejectReason::AtlasEpochChanged`.
@@ -283,5 +334,291 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
         ),
         (0, 1, 1),
         "external dirty-row overwrite must reject stale prefix with AtlasEpochChanged",
+    );
+}
+
+#[test]
+fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (160u32, 64u32);
+    let scope_clip = [8.0, 8.0, 152.0, 56.0];
+    let mut scope = Instance::begin_layer(
+        [0.0, 0.0, 160.0, 64.0],
+        scope_clip,
+        LayerSpec::default(),
+    );
+    scope.fade = pack_fade([20.0, 0.0, 20.0, 0.0], scope_clip, scope_clip);
+
+    let bg = Instance {
+        rect: [0.0, 0.0, 160.0, 64.0],
+        fill: [0.08, 0.10, 0.14, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let children = [
+        Instance {
+            rect: [14.0, 16.0, 24.0, 32.0],
+            radii: [6.0; 4],
+            fill: [0.90, 0.25, 0.20, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        },
+        Instance {
+            rect: [52.0, 18.0, 36.0, 28.0],
+            fill: [0.20, 0.78, 0.45, 0.85],
+            border: [0.85, 0.92, 0.98, 0.85],
+            params: [2.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        },
+        Instance {
+            rect: [108.0, 16.0, 34.0, 32.0],
+            radii: [16.0; 4],
+            fill: [0.22, 0.46, 0.94, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        },
+    ];
+
+    // Folded stream through `end_layer`.
+    let mut folded = vec![bg, scope];
+    folded.extend_from_slice(&children);
+    let mut marks = Vec::new();
+    end_layer(&mut folded, &mut [], &mut marks, 1, 0);
+    assert_eq!(folded.len(), 1 + children.len(), "disjoint faded row must fold inline");
+    assert!(folded.iter().all(|i| i.params[1] != KIND_LAYER));
+
+    // Explicit isolated reference stream (exact same scope + children + LayerEnd).
+    let mut isolated = vec![bg, scope];
+    isolated.extend_from_slice(&children);
+    isolated.push(Instance::end_layer());
+
+    let mut atlas = Atlas::new();
+    let mut render_stream = |stream: &[Instance]| -> Vec<u8> {
+        let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
+        let target = Offscreen::new(device, size.0, size.1);
+        renderer.prepare(device, queue, &mut atlas, stream, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(queue, enc);
+        target.read(device)
+    };
+
+    let px_folded = render_stream(&folded);
+    let px_isolated = render_stream(&isolated);
+    let mut max_lsb = 0u8;
+    let mut interior_max_lsb = 0u8;
+    for y in 0..size.1 as usize {
+        for x in 0..size.0 as usize {
+            let base = (y * size.0 as usize + x) * 4;
+            for c in 0..4 {
+                let d = px_folded[base + c].abs_diff(px_isolated[base + c]);
+                max_lsb = max_lsb.max(d);
+                // Strictly inside the non-fade interior ([8 + 20 .. 152 - 20]), clip_alpha == 1.0.
+                if (29..131).contains(&x) && (9..55).contains(&y) {
+                    interior_max_lsb = interior_max_lsb.max(d);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        interior_max_lsb, 0,
+        "non-fade interior pixels must match isolated layer render at exact 0 LSB",
+    );
+    // Soft-fade ramp edges match single-primitive fade folding: eliminating the intermediate
+    // `Rgba8Unorm` offscreen texture removes the extra `round(ch * 255) / 255` step (<= 1 LSB on `Rgba8Unorm`).
+    assert!(
+        max_lsb <= 1,
+        "folded pairwise-disjoint scroll-faded row must stay within <= 1 LSB on Rgba8Unorm, got {max_lsb}",
+    );
+
+    // On unquantized Rgba16Float targets, verify algebraic parity across the entire fade ramp.
+    let render_f16 = |stream: &[Instance]| -> Vec<u8> {
+        let mut r = Renderer::new(device, wgpu::TextureFormat::Rgba16Float);
+        r.attach_gpu(&gpu);
+        let target = Offscreen::with_format(device, size.0, size.1, wgpu::TextureFormat::Rgba16Float);
+        let mut local_atlas = Atlas::new();
+        r.prepare(device, queue, &mut local_atlas, stream, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        r.submit(queue, enc);
+        target.read(device)
+    };
+    let f16_folded = render_f16(&folded);
+    let f16_isolated = render_f16(&isolated);
+    let max_f16_diff = f16_folded
+        .chunks_exact(2)
+        .zip(f16_isolated.chunks_exact(2))
+        .map(|(a, b)| {
+            let fa = f16_bits_to_f32(u16::from_le_bytes([a[0], a[1]]));
+            let fb = f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            (fa - fb).abs()
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_f16_diff <= 1e-3,
+        "Rgba16Float folded scroll-fade row must match isolated layer algebraically, got max diff {max_f16_diff}",
+    );
+}
+
+#[test]
+fn between_custom_layer_draws_certifies_and_admits_depth_zero_clean_span() {
+    use crate::el;
+
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (320u32, 360u32);
+    let vp = (320.0, 360.0);
+    let dt = 1.0 / 60.0;
+
+    fn view(s: &AppendScene, _: &mut Cx<AppendScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let top_custom = el()
+            .key("top_custom")
+            .w_full()
+            .h(20.0)
+            .fill(rgb(0.20, 0.24, 0.34))
+            .mask_fade_x(8.0, 8.0);
+        let ticker = row()
+            .key("ticker_card")
+            .w_full()
+            .h(20.0)
+            .fill(rgb(0.18, 0.15, 0.24))
+            .child(
+                text("v0")
+                    .key("ticker_live")
+                    .size(220.0, 18.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.tail),
+            );
+        let middle = col().key("mid_rows").w_full().children((0..24).map(|i| {
+            row()
+                .key(format!("m{i}"))
+                .w_full()
+                .h(12.0)
+                .fill(if i % 2 == 0 {
+                    rgb(0.10, 0.12, 0.16)
+                } else {
+                    rgb(0.12, 0.14, 0.19)
+                })
+                .child(
+                    text(format!("Mid {i} static line"))
+                        .key(format!("mt{i}"))
+                        .font(font)
+                        .color(Color::WHITE),
+                )
+        }));
+        let bot_custom = el()
+            .key("bot_custom")
+            .w_full()
+            .h(20.0)
+            .fill(rgb(0.22, 0.20, 0.32))
+            .mask_fade_x(8.0, 8.0);
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(top_custom)
+            .child(ticker)
+            .child(middle)
+            .child(bot_custom)
+    }
+
+    let mut rt_fast = Runtime::new(AppendScene { tail: LiveText::new("v0") }, view, vp, Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new(AppendScene { tail: LiveText::new("v0") }, view, vp, Env::new(true, 1.0));
+    rt_fast.set_paint_keep_strict(true);
+    rt_ref.set_paint_keep_strict(true);
+
+    let mut fast = Renderer::new(device, OFFSCREEN_FORMAT);
+    fast.attach_gpu(&gpu);
+    let mut ref_r = Renderer::new(device, OFFSCREEN_FORMAT);
+    ref_r.attach_gpu(&gpu);
+    let fast_target = Offscreen::new(device, size.0, size.1);
+    let ref_target = Offscreen::new(device, size.0, size.1);
+
+    let render_pair = |rt_f: &mut Runtime<AppendScene>,
+                       rt_r: &mut Runtime<AppendScene>,
+                       r_f: &mut Renderer,
+                       r_r: &mut Renderer|
+     -> (Option<UploadPrefixProof>, UploadPrefixStats) {
+        r_f.set_strict_upload_prefix_check(true);
+        r_f.reset_upload_prefix_stats();
+        r_f.set_fade_stops(rt_f.fade_stops());
+        r_f.set_layer_masks(rt_f.layer_masks());
+        let proof = rt_f.upload_prefix_proof();
+        let inst_f = rt_f.instances.clone();
+        r_f.next_instances_with_prefix(rt_f.paint_count(), None, proof, &inst_f);
+        r_f.prepare_ui(device, queue, &mut rt_f.text.atlas, &inst_f, size);
+        let mut enc_f = device.create_command_encoder(&Default::default());
+        r_f.draw(&mut enc_f, &fast_target.view, [0.0, 0.0, 0.0, 1.0]);
+        fast_target.copy(&mut enc_f);
+        r_f.submit(queue, enc_f);
+
+        r_r.set_fade_stops(rt_r.fade_stops());
+        r_r.set_layer_masks(rt_r.layer_masks());
+        r_r.uploads.forget_instances();
+        let inst_r = rt_r.instances.clone();
+        r_r.prepare_ui(device, queue, &mut rt_r.text.atlas, &inst_r, size);
+        let mut enc_r = device.create_command_encoder(&Default::default());
+        r_r.draw(&mut enc_r, &ref_target.view, [0.0, 0.0, 0.0, 1.0]);
+        ref_target.copy(&mut enc_r);
+        r_r.submit(queue, enc_r);
+
+        (proof, r_f.upload_prefix_stats())
+    };
+
+    rt_fast.frame(0.0);
+    rt_ref.frame(0.0);
+    let _ = render_pair(&mut rt_fast, &mut rt_ref, &mut fast, &mut ref_r);
+    assert_eq!(
+        fast.layers.plan.iter().filter(|l| l.mask.is_some()).count(),
+        2,
+        "scene must contain both top and bottom custom mask draws",
+    );
+
+    rt_fast.state.tail.set("v1");
+    rt_ref.state.tail.set("v1");
+    rt_fast.frame(dt);
+    rt_ref.frame(dt);
+    let _ = render_pair(&mut rt_fast, &mut rt_ref, &mut fast, &mut ref_r);
+
+    rt_fast.state.tail.set("v2");
+    rt_ref.state.tail.set("v2");
+    rt_fast.frame(dt);
+    rt_ref.frame(dt);
+    let (proof, stats) = render_pair(&mut rt_fast, &mut rt_ref, &mut fast, &mut ref_r);
+    let proof = proof.expect("between-custom-draws frame must certify an UploadPrefixProof");
+    assert!(proof.span_count >= 1, "must emit >= 1 interior clean span between custom draws");
+    assert_eq!(
+        (
+            stats.prefix_hits,
+            stats.prefix_fallbacks,
+            stats.reject_reasons.surface_or_env_changed,
+        ),
+        (1, 0, 0),
+        "renderer must admit depth-0 interior clean span between disjoint custom draws",
+    );
+    assert!(
+        stats.skipped_prefix_instances >= 64,
+        "expected >= 64 skipped instances between custom draws, got {}",
+        stats.skipped_prefix_instances,
+    );
+    assert_eq!(
+        fast_target.read(device),
+        ref_target.read(device),
+        "between-custom-draw clean-span admission must match full render bit-for-bit",
     );
 }

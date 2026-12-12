@@ -4,6 +4,7 @@
 use super::*;
 
 use crate::runtime::paint::inh::quantize_px_f64;
+mod rigid;
 pub(super) use crate::runtime::paint::inh::{add_f32_err, add_f64_err, quantize_rigid_y};
 
 #[inline]
@@ -33,12 +34,13 @@ fn shift_phase_quad(cold: &mut InhCold, delta_px: f64) {
         wrap_phase_quad(r_raw, e_raw, cold.snap_shift_int.saturating_add(d_int));
 }
 
-/// Composes an inner scroll viewport's `(rigid_px, exact_px, shift_int)` triple into `cold`
-/// while preserving any inherited exact rigid phase residual `snap_phase_err`.
+/// Composes an inner scroll viewport's `(rigid_px, rigid_err, exact_px, shift_int)` quad into
+/// `cold` while preserving both inherited and incoming exact rigid phase residuals
+/// (`snap_phase_err`).
 #[inline]
-pub(super) fn combine_phase_quad(cold: &mut InhCold, b: (f32, f64, i64)) {
-    let r_raw = f64::from(cold.snap_phase) + cold.snap_phase_err + f64::from(b.0);
-    let e_raw = cold.snap_phase_exact + b.1;
+pub(super) fn combine_phase_quad(cold: &mut InhCold, b: (f32, f64, f64, i64)) {
+    let r_raw = f64::from(cold.snap_phase) + cold.snap_phase_err + f64::from(b.0) + b.1;
+    let e_raw = cold.snap_phase_exact + b.2;
     if !r_raw.is_finite() || !e_raw.is_finite() {
         (cold.snap_phase, cold.snap_phase_err, cold.snap_phase_exact, cold.snap_shift_int) =
             (0.0, 0.0, 0.0, 0);
@@ -50,7 +52,7 @@ pub(super) fn combine_phase_quad(cold: &mut InhCold, b: (f32, f64, i64)) {
         wrap_phase_quad(
             r_rem,
             e_raw - r_int as f64,
-            cold.snap_shift_int.saturating_add(b.2).saturating_add(r_int),
+            cold.snap_shift_int.saturating_add(b.3).saturating_add(r_int),
         );
 }
 
@@ -77,7 +79,10 @@ pub(super) fn apply_row_dy(
             || virtual_sub_err != 0.0
             || cur_cold.scroll_dy_err != 0.0
             || cur_cold.scroll_rigid_err != 0.0
-            || (rdy != 0.0 && grid(rdy, s) != rdy));
+            || (rdy != 0.0
+                && (grid(rdy, s) != rdy
+                    || f64::from(pinh.dy) + f64::from(rdy) != f64::from(pinh.dy + rdy)
+                    || f64::from(pinh.rigid[1]) + f64::from(rdy) != f64::from(pinh.rigid[1] + rdy))));
     if !need_err {
         let total = (f64::from(rdy) + virtual_origin) as f32;
         pinh.dy += total;
@@ -357,439 +362,81 @@ pub(super) fn paint_exact_rect(
     px
 }
 
-/// Environment variable overriding high-DPI integer scroll pixel snapping (`"1"` / `"true"` /
-/// `"on"` / `"yes"` forces whole-pixel snapping; `"0"` / `"false"` / `"off"` / `"no"` forces
-/// continuous sub-pixel scroll glides for A/B testing).
-const SCROLL_PIXEL_SNAP_ENV: &str = "RUNE_SCROLL_PIXEL_SNAP";
-
-/// Parses an explicit [`SCROLL_PIXEL_SNAP_ENV`] (`RUNE_SCROLL_PIXEL_SNAP`) override value.
-fn parse_scroll_pixel_snap_override(raw: Option<&str>) -> Option<bool> {
-    let trimmed = raw?.trim();
-    if trimmed.eq_ignore_ascii_case("1")
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("on")
-        || trimmed.eq_ignore_ascii_case("yes")
-    {
-        Some(true)
-    } else if trimmed.eq_ignore_ascii_case("0")
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("no")
-    {
-        Some(false)
+/// Snaps an actively animating growth row's bottom edge (`row_h != rest_h`) onto the same
+/// resting bottom pixel grid and `dh_row = row_h - rest_h` rigid shift that the following sibling
+/// row uses for its top edge, so shared fold boundaries meet with zero seam or bleed into the next
+/// row's first scanline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn growth_row_snapped_bottom(
+    scene: &rune_motion::Scene,
+    id: rune_motion::NodeId,
+    exact_override: Option<rune_motion::Rect>,
+    rest: Option<rune_motion::Rect>,
+    presented_y: f32,
+    r_paint_exact_bottom: f32,
+    row_h: f32,
+    rest_h: f32,
+    off_d_rest_y: f32,
+    pinh: &Inh,
+    pcold: &InhCold,
+    rigid_px_y: f32,
+    scale: f32,
+) -> Option<f32> {
+    if row_h < 0.0 || scale <= 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let dh_row = row_h - rest_h;
+    if dh_row.abs() <= 1e-4 || !dh_row.is_finite() {
+        return None;
+    }
+    let mut b_rigid_pt = pinh.rigid[1];
+    let mut b_rigid_err = pcold.scroll_rigid_err;
+    if pcold.in_scroll {
+        add_f32_err(&mut b_rigid_pt, &mut b_rigid_err, dh_row);
     } else {
-        None
+        b_rigid_pt += dh_row;
     }
-}
-
-/// Whether rigid scroll translations at display scale `s` should snap to whole physical pixels
-/// (`round(raw)`) given an optional `RUNE_SCROLL_PIXEL_SNAP` override and `is_android` target flag.
-#[inline]
-fn scroll_pixel_snap_for(
-    s: f32,
-    is_android: bool,
-    env_override: Option<bool>,
-) -> bool {
-    if let Some(explicit) = env_override {
-        return explicit;
-    }
-    is_android && s.is_finite() && s >= 2.0
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_SCROLL_PIXEL_SNAP: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
-}
-
-fn scroll_pixel_snap_env() -> Option<bool> {
-    #[cfg(test)]
-    if let Some(override_val) = TEST_SCROLL_PIXEL_SNAP.with(std::cell::Cell::get) {
-        return override_val;
-    }
-    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        parse_scroll_pixel_snap_override(rune_core::env::var(SCROLL_PIXEL_SNAP_ENV).as_deref())
-    })
-}
-
-#[inline]
-fn should_snap_scroll_to_pixels(s: f32) -> bool {
-    scroll_pixel_snap_for(s, cfg!(target_os = "android"), scroll_pixel_snap_env())
-}
-
-impl RuntimeCore {
-    /// Whether growth stack `id` currently has active row growth, climbs, or slides.
-    #[inline]
-    pub(in crate::runtime::paint) fn growth_stack_moving(&self, id: rune_motion::NodeId) -> bool {
-        self.motion.has_active_growth
-            && self.motion.stacks.get(&id).is_some_and(|stack| {
-                stack.moving || stack.growing || stack.slides.shifts().next().is_some()
-            })
-    }
-
-    /// Whether growth stack `id` may step or mutate `RigidGlide` state this frame (moving growth
-    /// or an active/settling/snapped `RigidTrack`).
-    #[inline]
-    pub(in crate::runtime::paint) fn growth_rigid_active(&self, id: rune_motion::NodeId) -> bool {
-        self.paint.pixel_snap.has_active_or_snapped_rigid(id) || self.growth_stack_moving(id)
-    }
-
-    /// Computes vertical rigid-motion flags `(y_driven, reflow_only_y, hold_corr_y, target_y_end)`
-    /// for scroll viewport `i`. `hold_corr_y` is true when scroll moves solely to track a
-    /// growing/folding stack (pinned tail, `give_way` collapse, or `keep_on_screen` anchor, with
-    /// no user scroll/glide/momentum/touch). When `target_y_end` is also true (unpinned active
-    /// `give_way` converging to `st.laid()`, where `SnapPhase` holds constant), `RigidGlide`
-    /// aligns `corr` to the resting target pixel grid during early motion; pinned viewports keep
-    /// `from_corr` locked while `SnapPhase` absorbs the pinned reflow so `rc == from_corr` at rest.
-    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
-        let n = &self.tree.nodes[i];
-        let id = n.id;
-        let stack_moving = self.viewport_growth_moving(i);
-        let touch_y = self
-            .pointer
-            .touch_scroll()
-            .is_some_and(|ts| ts.id() == id && !ts.horizontal());
-        let scroll_driven = n.scroll.is_some()
-            && (matches!(
-                st.mode,
-                scroll_mode::ScrollMode::Wheel { .. }
-                    | scroll_mode::ScrollMode::Glide { .. }
-                    | scroll_mode::ScrollMode::Momentum { .. }
-            ) || st.slack.height() != 0.0
-                || touch_y);
-        let hand_y = st.mode.hand().scrolling || st.mode.hand().direct;
-        let user_hand_y = st.user_hand_moving();
-        let giving_y = n.scroll.is_some() && stack_moving && !user_hand_y && self.viewport_giving_way(i);
-        let hold_corr_y = n.scroll.is_some() && !scroll_driven && !user_hand_y && stack_moving;
-        let y_driven = scroll_driven || (n.scroll.is_some() && (st.pinned() || giving_y) && stack_moving);
-        let target_y_end = hold_corr_y && giving_y && !st.pinned();
-        let reflow_only_y =
-            !y_driven && !hand_y && !user_hand_y && !stack_moving && self.scene.store().active_len() == 0;
-        (y_driven, reflow_only_y, hold_corr_y, target_y_end)
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn debug_scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
-        self.scroll_rigid_motion_y(i, st)
-    }
-
-    /// Whether any enclosing vertical scroll viewport above node `i` snapped Y to `Rest` on this
-    /// paint frame (e.g. a `wheel_glide(false)` discrete notch or `scroll_to_instant` jump).
-    #[inline]
-    fn enclosing_scroll_snapped_y(&self, i: usize) -> bool {
-        if !self.paint.pixel_snap.any_snapped_y_this_frame() {
-            return false;
-        }
-        let mut cur = self.tree.nodes[i].parent();
-        while let Some(p) = cur {
-            let pn = &self.tree.nodes[p];
-            if pn.scroll.is_some() && self.paint.pixel_snap.snapped_y_this_frame(pn.id) {
-                return true;
-            }
-            cur = pn.parent();
-        }
-        false
-    }
-
-    /// Updates inherited continuous rigid-translation glide state (`next_cold.rigid_corr` /
-    /// `next_cold.rigid_gliding`) for scroll viewports and growth stacks so all descendants
-    /// share one uniform sub-pixel shift while moving and ease smoothly onto `round(rigid)` at rest.
-    pub(super) fn step_node_rigid_glide(
-        &mut self,
-        i: usize,
-        pcold: &InhCold,
-        next_cold: &mut InhCold,
-        next_rigid: [f32; 2],
-        scroll_drawn_y: Option<f64>,
-        s: f32,
-    ) {
-        let n = &self.tree.nodes[i];
-        let is_scroll = n.scroll.is_some() || n.scroll_axes.x();
-        let is_growth = n.growth.is_some();
-        if !is_scroll && !is_growth {
-            return;
-        }
-        let id = n.id;
-        let raw = [
-            pixel_snap::quantize_px(next_rigid[0] * s),
-            quantize_rigid_y(
-                next_rigid[1],
-                next_cold.scroll_rigid_err,
-                next_cold.snap_phase,
-                next_cold.snap_phase_err,
-                s,
-            ),
-        ];
-        if self.host.renderer_kind.is_cpu() {
-            // CPU software rendering snaps rigid scroll and growth translations to whole physical
-            // pixels (`round(raw)`) so `PaintKeep` and `CpuPainter`'s tile scroll blitter hit and
-            // glyph `subpy` stays 0. Keep `rigid_tracks` synced at `Rest` so a later CPU->GPU
-            // handover starts smoothly across half-pixel boundaries.
-            self.paint.pixel_snap.rest_rigid(id, raw);
-            next_cold.rigid_corr = [0.0; 2];
-            next_cold.rigid_gliding = [false; 2];
-            return;
-        }
-        let mut scroll_snapped_y = false;
-        if is_scroll
-            && let Some(st) = self.scroll.scrolls.get(&id)
-        {
-            if should_snap_scroll_to_pixels(s) {
-                // High-DPI mobile scroll (or explicit `RUNE_SCROLL_PIXEL_SNAP=1`): snap rigid
-                // scroll translations to whole physical pixels (`round(raw)`) so every drag and
-                // fling frame produces an exact integer `(dx, dy)` for `ScrollBlit` and stable
-                // `inh_base` for `PaintKeep`.
-                self.paint.pixel_snap.rest_rigid(id, raw);
-                for a in 0..2 {
-                    if !pcold.rigid_gliding[a] {
-                        next_cold.rigid_corr[a] = 0.0;
-                        next_cold.rigid_gliding[a] = false;
-                    }
-                }
-            } else {
-                let (y_driven, reflow_only_y, hold_corr_y, target_y_end) = self.scroll_rigid_motion_y(i, st);
-                let direct_y = n.scroll.is_some() && st.user_hand_moving();
-                let target_raw_y = if target_y_end
-                    && let Some(drawn_now) = scroll_drawn_y
-                {
-                    let target_offset = st.laid().unwrap_or(st.max);
-                    let target_rigid_y64 = f64::from(next_rigid[1])
-                        + next_cold.scroll_rigid_err
-                        + (drawn_now - target_offset);
-                    if target_offset.is_finite() && target_rigid_y64.is_finite() {
-                        let y32 = target_rigid_y64 as f32;
-                        Some(quantize_rigid_y(
-                            y32,
-                            target_rigid_y64 - f64::from(y32),
-                            next_cold.snap_phase,
-                            next_cold.snap_phase_err,
-                            s,
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let touch_x = self
-                    .pointer
-                    .touch_scroll()
-                    .is_some_and(|ts| ts.id() == id && ts.horizontal());
-                let x_driven = n.scroll_axes.x()
-                    && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
-                let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
-                let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
-                    id,
-                    raw,
-                    [x_driven, y_driven],
-                    [false, direct_y],
-                    [false, reflow_only_y],
-                    [false, hold_corr_y],
-                    [None, target_raw_y],
-                    !fingers_held,
-                );
-                scroll_snapped_y = self.paint.pixel_snap.snapped_y_this_frame(id);
-                for a in 0..2 {
-                    if gliding[a] {
-                        next_cold.rigid_corr[a] = corr[a];
-                        next_cold.rigid_gliding[a] = true;
-                    } else if !pcold.rigid_gliding[a] {
-                        next_cold.rigid_corr[a] = 0.0;
-                        next_cold.rigid_gliding[a] = false;
-                    }
-                }
-            }
-        }
-        if is_growth {
-            if next_cold.rigid_gliding[1] {
-                // Keep the growth stack's raw baseline synced while an enclosing scroll viewport
-                // owns the active rigid glide so landing at rest never trips a stale-delta glide.
-                self.paint.pixel_snap.advance_rigid_raw(id, raw);
-            } else {
-                let stack_moving = self.growth_stack_moving(id);
-                if !stack_moving && (scroll_snapped_y || self.enclosing_scroll_snapped_y(i)) {
-                    // An enclosing scroll viewport snapped Y to `Rest` on this frame (e.g. a
-                    // `wheel_glide(false)` discrete notch or `scroll_to_instant` jump): snap any
-                    // stale settling track on this idle growth stack so it lands at `Rest` cleanly.
-                    self.paint.pixel_snap.snap_rigid_y(id);
-                }
-                let (corr, gliding) = self.paint.pixel_snap.rigid_glide_with(
-                    id,
-                    raw,
-                    [false, stack_moving],
-                    [true, !stack_moving],
-                    [false, stack_moving],
-                    stack_moving,
-                );
-                if gliding[1] {
-                    next_cold.rigid_corr[1] = corr[1];
-                    next_cold.rigid_gliding[1] = true;
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rune_motion::{Mount, NodeId, NodeSpec, Rect, Scene, Transition, Vec2};
-
-    #[test]
-    fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor() {
-        let mut scene = Scene::new();
-        scene.set_pixel_scale(1.5);
-        let parent = NodeId(1);
-        let child = NodeId(2);
-        let custom_anchor = Vec2::new(0.25, 0.8);
-        scene.insert(parent, NodeSpec::new(Rect::new(0.0, 10.5, 200.0, 200.0)), Mount::Initial);
-        scene.insert(
-            child,
-            NodeSpec::new(Rect::new(4.0, 12.25, 80.0, 20.0))
-                .parent(parent)
-                .transition(Transition::asymmetric(
-                    Transition::scale_anchor(0.92, custom_anchor),
-                    Transition::scale_anchor(0.95, Vec2::new(0.5, 0.5)),
-                )),
-            Mount::Initial,
-        );
-        scene.frame_at(0.0);
-
-        let exact = scene.exact_rect(child).unwrap();
-        let pinh = Inh { dy: -16.5, rigid: [0.0, -16.5], ..Inh::default() };
-        let pcold_scroll = InhCold { in_scroll: true, ..InhCold::DEFAULT };
-        let r_exact = [6.0, 9.375, 126.0, 39.375];
-        let raw_edges_px = r_exact;
-
-        for snap_disabled in [false, true] {
-            for origin in [None, Some([0.5, 0.25])] {
-                let a = resolve_scroll_pose_y(
-                    &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
-                    [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
-                    None, 1.0, 1.0, true, snap_disabled, false, 1.5,
-                );
-                let b = resolve_scroll_pose_y(
-                    &scene, child, Some(exact), r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
-                    [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
-                    None, 1.0, 1.0, true, snap_disabled, false, 1.5,
-                );
-                assert_eq!(a.r_paint_exact.map(f32::to_bits), b.r_paint_exact.map(f32::to_bits));
-                assert_eq!(a.unscaled_px.map(f32::to_bits), b.unscaled_px.map(f32::to_bits));
-                assert_eq!(a.pivot_y_px.map(f32::to_bits), b.pivot_y_px.map(f32::to_bits));
-                assert_eq!(a.exact_anchor_y.to_bits(), b.exact_anchor_y.to_bits());
-                assert_eq!(a.exact_anchor_to_y.to_bits(), b.exact_anchor_to_y.to_bits());
-                assert_eq!(a.has_exact_anchor, b.has_exact_anchor);
-            }
-        }
-
-        // Verify custom scene anchor (y = 0.8) actually drives `pivot_y_px` when `origin` is None.
-        let sp_custom = resolve_scroll_pose_y(
-            &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, None,
-            [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
-            None, 1.0, 1.0, true, false, false, 1.5,
-        );
-        let sp_mid = resolve_scroll_pose_y(
-            &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, Some([0.5, 0.5]),
-            [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
-            None, 1.0, 1.0, true, false, false, 1.5,
-        );
-        assert_ne!(sp_custom.pivot_y_px, sp_mid.pivot_y_px, "custom scene anchor_frac.y must be preserved");
-    }
-    struct ScopedScrollPixelSnap(Option<Option<bool>>);
-
-    impl ScopedScrollPixelSnap {
-        fn set(val: Option<bool>) -> Self {
-            let prev = TEST_SCROLL_PIXEL_SNAP.with(|c| c.replace(Some(val)));
-            Self(prev)
-        }
-    }
-
-    impl Drop for ScopedScrollPixelSnap {
-        fn drop(&mut self) {
-            TEST_SCROLL_PIXEL_SNAP.with(|c| c.set(self.0));
-        }
-    }
-
-    #[test]
-    fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
-        assert_eq!(SCROLL_PIXEL_SNAP_ENV, "RUNE_SCROLL_PIXEL_SNAP");
-        for truthy in ["1", "true", "TRUE", "on", "yes", "  1 "] {
-            assert_eq!(parse_scroll_pixel_snap_override(Some(truthy)), Some(true));
-        }
-        for falsy in ["0", "false", "FALSE", "off", "no", " 0 "] {
-            assert_eq!(parse_scroll_pixel_snap_override(Some(falsy)), Some(false));
-        }
-        for ignored in [None, Some(""), Some("  "), Some("auto"), Some("2")] {
-            assert_eq!(parse_scroll_pixel_snap_override(ignored), None);
-        }
-
-        // Desktop defaults stay continuous; high-DPI Android (`scale >= 2.0`) defaults to integer snap.
-        assert!(!scroll_pixel_snap_for(1.0, false, None));
-        assert!(!scroll_pixel_snap_for(2.0, false, None));
-        assert!(!scroll_pixel_snap_for(3.0, false, None));
-        assert!(!scroll_pixel_snap_for(1.0, true, None));
-        assert!(!scroll_pixel_snap_for(1.5, true, None));
-        assert!(scroll_pixel_snap_for(2.0, true, None));
-        assert!(scroll_pixel_snap_for(2.625, true, None));
-        assert!(scroll_pixel_snap_for(3.0, true, None));
-        assert!(scroll_pixel_snap_for(1.5, false, Some(true)));
-        assert!(!scroll_pixel_snap_for(3.0, true, Some(false)));
-
-        // End-to-end runtime check: with `RUNE_SCROLL_PIXEL_SNAP=1` at fractional high-DPI scale
-        // (2.625x), fractional scroll deltas produce exact integer physical pixel translations
-        // across every frame (ready for `ScrollBlit` and `PaintKeep`).
-        use crate::render::KIND_RECT;
-        use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
-
-        fn grid_view(_: &(), _: &mut Cx<()>) -> El {
-            col()
-                .key("scroll")
-                .size(360.0, 640.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .children((0..24u32).map(|i| {
-                    el().key(format!("card-{i}"))
-                        .size(320.0, 80.0)
-                        .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 })
-                }))
-        }
-
-        let _guard = ScopedScrollPixelSnap::set(Some(true));
-        let mut rt = Runtime::new((), grid_view, (360.0, 640.0), Env::new(true, 2.625));
-        rt.set_system_reduced_motion(false);
-        rt.frame(0.0);
-
-        let card_ys = |rt: &Runtime<()>| -> Vec<f32> {
-            rt.instances
-                .iter()
-                .filter(|q| q.params[1] == KIND_RECT && q.rect[2] > 500.0)
-                .map(|q| q.rect[1])
-                .collect()
+    let b_rigid_px = quantize_rigid_y(
+        b_rigid_pt,
+        b_rigid_err,
+        pcold.snap_phase,
+        pcold.snap_phase_err,
+        scale,
+    );
+    let b_eff_shift = if pcold.rigid_gliding[1] {
+        b_rigid_px + pcold.rigid_corr[1]
+    } else {
+        (b_rigid_px + 0.5).floor()
+    };
+    let by_y = rest.map_or(0.0, |rr| (presented_y - rr.y) * scale);
+    let u1_rest = if pcold.in_scroll {
+        let y0_rest = match rest {
+            Some(rr) => scene
+                .exact_rest_with_y_f64(id)
+                .map_or_else(|| f64::from(rr.y), |(_, y64)| y64),
+            None => match exact_override {
+                Some(r) => f64::from(r.y),
+                None => scene.exact_scroll_pose(id)?.1,
+            },
         };
-
-        let mut prev_ys = card_ys(&rt);
-        assert!(prev_ys.len() >= 4, "expected visible card rects");
-        let initial_y0 = prev_ys[0];
-        for step in 1..=6 {
-            rt.wheel(180.0, 320.0, -7.3);
-            rt.frame(1.0 / 90.0);
-            let ys = card_ys(&rt);
-            assert!(ys.len() >= 4);
-            for &y in &ys {
-                assert_eq!(
-                    y.fract(),
-                    0.0,
-                    "step {step}: snapped scroll card y={y} must land on an integer physical pixel",
-                );
-            }
-            let dy = ys[0] - prev_ys[0];
-            assert_eq!(dy.fract(), 0.0, "step {step}: frame delta dy={dy} must be integer px");
-            prev_ys = ys;
-        }
-        assert!(
-            prev_ys[0] < initial_y0,
-            "expected scroll to advance cards upward ({} -> {})",
-            initial_y0,
-            prev_ys[0],
-        );
-    }
+        let s64 = f64::from(scale);
+        let free_dy = (f64::from(pinh.dy) + pcold.scroll_dy_err)
+            - (f64::from(pinh.rigid[1]) + pcold.scroll_rigid_err);
+        quantize_px_f64(
+            (y0_rest + f64::from(rest_h) + free_dy) * s64
+                + f64::from(off_d_rest_y)
+                - pcold.snap_phase_exact,
+        )
+    } else {
+        pixel_snap::quantize_px((r_paint_exact_bottom - by_y - dh_row * scale) - rigid_px_y)
+    };
+    let hi = (u1_rest + 0.5).floor();
+    Some(hi + b_eff_shift + by_y)
 }
+
+#[cfg(test)]
+use rigid::{SCROLL_PIXEL_SNAP_ENV, TEST_SCROLL_PIXEL_SNAP, parse_scroll_pixel_snap_override, scroll_pixel_snap_for};
+
+#[cfg(test)]
+#[path = "scroll_pose_tests.rs"]
+mod tests;

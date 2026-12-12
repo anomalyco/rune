@@ -424,8 +424,8 @@ impl Renderer {
             ib.add_pinned(sb_alloc, sb_used, 1);
         }
         if let variant::Uber::Windfoil { fill, .. } = &self.uber {
-            let (bytes, allocs) = fill.buffer_residency();
-            ib.add_pinned(bytes, bytes, allocs);
+            let (alloc, used, allocs) = fill.buffer_residency_usage();
+            ib.add_pinned(alloc, used, allocs);
         }
         self.add_pose_residency(ib);
     }

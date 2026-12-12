@@ -12,6 +12,35 @@ use crate::platform::web_math;
 
 impl Running {
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
+        // Safari/WebKit trackpad GestureEvent forwarding wakes `window_input` via a zero-delta
+        // synthetic `wheel` event without polluting `wheelMetaQueue`.
+        if matches!(
+            event,
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. }
+                if pos.x == 0.0 && pos.y == 0.0
+        ) && let Some(first) = pointer_telemetry::take_web_gesture(&self.input.handle)
+        {
+            let mut redraw = false;
+            let mut next = Some(first);
+            while let Some(mut ev) = next {
+                ev.point = ev.point.and_then(|(x, y)| self.app.map_window_point(x, y));
+                if crate::input::host_events::web_gesture(self.app.rt_mut(), ev) {
+                    redraw = true;
+                }
+                next = pointer_telemetry::take_web_gesture(&self.input.handle);
+            }
+            return self.frame_touch.mark_full_if(redraw);
+        }
+        // Prevent double-zooming on Safari/WebKit when a trackpad pinch also emits `Ctrl+wheel`.
+        if matches!(event, WindowEvent::MouseWheel { .. })
+            && crate::input::host_events::web_wheel_suppressed_by_gesture(
+                crate::window::map_mods(self.input.mods),
+                pointer_telemetry::is_web_gesture_active(&self.input.handle),
+            )
+        {
+            sync_wheel(&self.input.handle, true);
+            return false;
+        }
         let wheel_meta = match event {
             WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. } => {
                 let scale = window.scale_factor();
@@ -156,7 +185,7 @@ impl Running {
             WindowEvent::Touch(touch) => {
                 let was_touch_pan = matches!(touch.phase, TouchPhase::Moved)
                     && self.app.rt().touch_pan_active_for(touch.id);
-                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, self.app.rt().zoom());
+                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, touch.phase, self.app.rt().zoom());
                 let is_finger = telemetry.as_ref().is_none_or(|t| t.kind == crate::PointerKind::Touch);
                 let (rt_now, perf_now_ms) = match crate::input::time::current()
                     .and_then(|at| crate::time::instant_page_ms(at).map(|ms| (self.app.rt().input_clock(), ms)))

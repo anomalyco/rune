@@ -18,6 +18,13 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 use crate::runtime::rect::intersect;
 
+/// Minimum and maximum vertical overscan (in viewports) captured around a `virtual_rows` viewport.
+/// Clamping virtual lists to their mounted window prevents `POSE_MAX_CAPTURE_OVERSCAN_VP` (`8.0`)
+/// from rasterizing multi-screen off-screen content beyond the virtual window.
+const POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_VP: f32 = 0.5;
+const POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP: f32 = 1.0;
+const POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_PT: f32 = 64.0;
+
 impl PaintState {
     /// Returns the active device-pixel viewport window for node visibility and leaf text/image
     /// emission (`default_vp` outside retained capture). Once a scrollable capture exceeds
@@ -83,11 +90,35 @@ impl RuntimeCore {
     /// within `spec.scroll.populated` so huge multi-screen documents bound glyph rasterization and
     /// instance allocation up front while keeping `proven_interval` aligned to the exact capture
     /// window.
+    /// Returns `Some((overscan_vp, mounted_min_y, mounted_max_y))` when `node_index` owns a
+    /// vertical `virtual_rows` list so capture overscan stays bounded to the mounted virtual
+    /// window (`0.5..=1.0` vp) instead of `POSE_MAX_CAPTURE_OVERSCAN_VP` (`8.0` vp).
+    pub(super) fn virtual_capture_window_y(
+        &self,
+        node_index: usize,
+    ) -> Option<(f32, Option<f32>, Option<f32>)> {
+        let Ok(Some((_, v))) = self.structural_virtual_list_for_viewport(node_index) else {
+            return None;
+        };
+        let overscan_vp = v.overscan_vp().clamp(
+            POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_VP,
+            POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP,
+        );
+        let cur = v.mounted_row_range();
+        let rows = v.row_count();
+        let pad = v.pad_start_f64();
+        let top = f64::from(v.top);
+        let mounted_lo = (cur.start > 0).then(|| (top + pad + v.row_end(cur.start)) as f32);
+        let mounted_hi = (cur.end < rows).then(|| (top + pad + v.prefix(cur.end)) as f32);
+        Some((overscan_vp, mounted_lo, mounted_hi))
+    }
+
     pub(super) fn compute_bounded_capture_window(
         spec: &crate::present::RetainedLayerSpec,
         base_bounds: PresentRect,
         baked_offset: Vec2,
         scroll_axes: Option<crate::el::ScrollAxes>,
+        virtual_window_y: Option<(f32, Option<f32>, Option<f32>)>,
         scale: f32,
     ) -> (PopulatedRange, [f32; 4], u8) {
         let Some(sc) = spec.scroll else {
@@ -108,7 +139,10 @@ impl RuntimeCore {
         let vw = base_bounds.w.max(0.0);
         let vh = base_bounds.h.max(0.0);
         let overscan_x = (vw * POSE_MAX_CAPTURE_OVERSCAN_VP).max(POSE_MIN_CAPTURE_OVERSCAN_PT);
-        let overscan_y = (vh * POSE_MAX_CAPTURE_OVERSCAN_VP).max(POSE_MIN_CAPTURE_OVERSCAN_PT);
+        let overscan_y = match virtual_window_y {
+            Some((v_vp, _, _)) => (vh * v_vp).max(POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_PT),
+            None => (vh * POSE_MAX_CAPTURE_OVERSCAN_VP).max(POSE_MIN_CAPTURE_OVERSCAN_PT),
+        };
 
         let (win_min_x, win_max_x) = if pop_scrolls_x {
             let lo = sc.populated.min_x.max(baked_offset.x - overscan_x);
@@ -122,12 +156,24 @@ impl RuntimeCore {
             (sc.populated.min_x, sc.populated.max_x)
         };
         let (win_min_y, win_max_y) = if pop_scrolls_y {
-            let lo = sc.populated.min_y.max(baked_offset.y - overscan_y);
-            let hi = sc
+            let mut lo = sc.populated.min_y.max(baked_offset.y - overscan_y);
+            let mut hi = sc
                 .populated
                 .max_y
                 .min(baked_offset.y + vh + overscan_y)
                 .max(lo);
+            if let Some((_, mounted_lo, mounted_hi)) = virtual_window_y {
+                if let Some(mlo) = mounted_lo
+                    && mlo.is_finite()
+                {
+                    lo = lo.max(mlo.min(baked_offset.y));
+                }
+                if let Some(mhi) = mounted_hi
+                    && mhi.is_finite()
+                {
+                    hi = hi.min(mhi.max(baked_offset.y + vh)).max(lo);
+                }
+            }
             (lo, hi)
         } else {
             (sc.populated.min_y, sc.populated.max_y)
@@ -187,12 +233,14 @@ impl RuntimeCore {
         let scroll_axes = self.tree.nodes[node_index]
             .scroll
             .map(|_| self.tree.nodes[node_index].scroll_axes);
+        let virtual_window_y = self.virtual_capture_window_y(node_index);
         let (proven_interval, cull_rect_px, scroll_axes_mask) =
             Self::compute_bounded_capture_window(
                 &spec,
                 base_bounds,
                 baked_offset,
                 scroll_axes,
+                virtual_window_y,
                 dpi_scale,
             );
         let inst_len = self.instances.len();

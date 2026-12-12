@@ -1,6 +1,8 @@
 //! Loop-only step execution (`RuntimeCore::loop_step`), parity verification (`loop_checked`),
 //! rotation/icon slot sampling, and wake re-arming split from `cycle.rs`.
 
+#[path = "step/retained.rs"]
+mod retained;
 #[path = "step/tick.rs"]
 mod tick;
 
@@ -33,15 +35,19 @@ impl CyclePaint {
 
     #[inline]
     pub(in crate::runtime::paint) fn begin_retained_capture(&mut self) {
-        if self.open.is_some() || self.has_open_cycle() {
+        if self.open.is_some() || self.has_open_cycle() || self.open_track.is_some() {
             self.retained_conflict = true;
         }
         self.retained_capture_counts = self.retained_slot_counts();
     }
 
     #[inline]
-    pub(in crate::runtime::paint) fn end_retained_capture(&mut self) {
-        if self.retained_slot_counts() != self.retained_capture_counts {
+    pub(in crate::runtime::paint) fn end_retained_capture(&mut self, allow_stationary_direct: bool) {
+        if self.open.is_some() || self.has_open_cycle() || self.open_track.is_some() {
+            self.retained_conflict = true;
+        } else if !allow_stationary_direct
+            && self.retained_slot_counts() != self.retained_capture_counts
+        {
             self.retained_conflict = true;
         }
     }
@@ -51,68 +57,12 @@ impl CyclePaint {
         self.retained_conflict = true;
     }
 
-    /// Maps recorded base-stream slot indices into composited `RuntimeCore::instances` indices
-    /// using `shifts` emitted by `finish_retained_paint()`.
-    pub(in crate::runtime::paint) fn apply_retained_shifts(
-        &mut self,
-        shifts: &crate::present::CompositeShifts,
-    ) {
-        if shifts.entries.is_empty() {
-            return;
-        }
-        let map = |idx: &mut usize| {
-            *idx = shifts.offset_for(*idx as u32) as usize;
-        };
-        for s in &mut self.slots {
-            match &mut s.kind {
-                SlotKind::Rect { at, .. } => map(at),
-                SlotKind::Layer { at, end, .. } => {
-                    map(at);
-                    map(end);
-                }
-                SlotKind::Instances(items) => {
-                    for it in items {
-                        map(&mut it.at);
-                    }
-                }
-            }
-        }
-        for s in &mut self.dot_cycles {
-            map(&mut s.first_inst);
-        }
-        for r in &mut self.rotations {
-            map(&mut r.at);
-        }
-        for ic in &mut self.icons {
-            map(&mut ic.at);
-        }
-        for ts in &mut self.track_slots {
-            match &mut ts.kind {
-                SlotKind::Rect { at, .. } => map(at),
-                SlotKind::Layer { at, end, .. } => {
-                    map(at);
-                    map(end);
-                }
-                SlotKind::Instances(items) => {
-                    for it in items {
-                        map(&mut it.at);
-                    }
-                }
-            }
-        }
-        if let Some(cp) = self.caret_pulse.as_mut() {
-            for (at, _) in &mut cp.rects {
-                map(at);
-            }
-        }
-        for sl in &mut self.slides {
-            let len = sl.instances.end.saturating_sub(sl.instances.start);
-            if !shifts.range_is_contiguous(sl.instances.start, sl.instances.end) {
-                self.retained_conflict = true;
-                return;
-            }
-            let new_start = shifts.offset_for(sl.instances.start as u32) as usize;
-            sl.instances = new_start..new_start + len;
+    #[inline]
+    fn map_slot_kind(kind: &mut SlotKind, map: impl Fn(&mut usize) -> bool) -> bool {
+        match kind {
+            SlotKind::Rect { at, .. } => map(at),
+            SlotKind::Layer { at, end, .. } => map(at) && map(end),
+            SlotKind::Instances(items) => items.iter_mut().all(|it| map(&mut it.at)),
         }
     }
 }

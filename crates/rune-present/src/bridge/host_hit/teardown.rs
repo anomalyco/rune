@@ -4,9 +4,11 @@ use rune_core::time::now;
 use rune_paint::Instance;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::super::{Executor, PendingHostFrame, PresentBridge};
+use rune_motion::NodeId;
+
+use super::super::{CommittedLayerMeta, Executor, PendingHostFrame, PresentBridge};
 use crate::content::RetainedLayerContent;
-use crate::types::{RetainedLayerId, TargetGeneration, TargetId};
+use crate::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
 /// Maximum retired (non-live) layer IDs retained in `PresentBridge::layer_gens` before pruning.
 const MAX_RETIRED_LAYER_GENS: usize = 512;
@@ -45,6 +47,30 @@ fn prune_gen_table<K: Eq + core::hash::Hash>(
 }
 
 impl PresentBridge {
+    /// Soft-trims transient pool and staging buffers during active 30 s `TrimUnused` without
+    /// disturbing live retained layers, armed pose state, or active presenter springs.
+    pub fn trim_unused(&mut self) {
+        self.prev_contents.clear();
+        if self.prev_contents.capacity() > 16 {
+            self.prev_contents.shrink_to(0);
+        }
+        self.capture_pool.clear();
+        shrink_vec_to_zero(&mut self.frame_captures, 16);
+        shrink_vec_to_zero(&mut self.drained_z_slots, 16);
+        self.chrome_paint_spans.clear();
+        shrink_vec_to_zero(&mut self.chrome_paint_spans, 16);
+        if !self.has_base_stream {
+            if self.base_instances.capacity() > 256 {
+                self.base_instances = Vec::new();
+            }
+            if self.base_overlay_hits.capacity() > 64 {
+                self.base_overlay_hits = Vec::new();
+            }
+        }
+        self.prune_retired_generations(false);
+        self.update_gauge();
+    }
+
     /// Trims transient buffers during rest; returns `true` when the bridge is completely idle and
     /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
     /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
@@ -182,17 +208,35 @@ impl PresentBridge {
             .map(RetainedLayerContent::approx_heap_bytes)
             .sum();
         use core::mem::size_of;
+        let committed: usize = self
+            .committed
+            .capacity()
+            .saturating_mul(size_of::<(RetainedLayerId, CommittedLayerMeta)>())
+            + self
+                .committed
+                .values()
+                .map(|m| {
+                    m.hit_regions
+                        .capacity()
+                        .saturating_mul(size_of::<HitRegion>())
+                        + m.resource_fences
+                            .capacity()
+                            .saturating_mul(size_of::<ResourceFence>())
+                })
+                .sum::<usize>();
         let base = self.base_instances.capacity() * size_of::<Instance>()
-            + self.base_marks.as_ref().map_or(0, |m| m.capacity() * 4);
+            + self.base_marks.as_ref().map_or(0, |m| m.capacity() * 4)
+            + self.base_overlay_hits.capacity() * size_of::<[f32; 4]>();
         let offset_caps = self.base_surface_offsets.capacity()
             + self.base_shader_offsets.capacity()
             + self.base_mask_offsets.capacity();
         let aux = offset_caps * 4
+            + self.chrome_paint_spans.capacity() * size_of::<(NodeId, u32, u32, bool)>()
             + self.spliced_captures.capacity() * size_of::<(usize, usize, usize, usize)>()
             + self.pending_present.capacity() * size_of::<PendingHostFrame>()
             + self.layer_gens.capacity() * size_of::<(RetainedLayerId, TargetGeneration)>()
             + self.target_gens.capacity() * size_of::<(TargetId, TargetGeneration)>();
-        contents + prev + base + aux + self.capture_pool.approx_heap_bytes()
+        contents + prev + committed + base + aux + self.capture_pool.approx_heap_bytes()
     }
 
     pub(in super::super) fn update_gauge(&mut self) {
