@@ -7,7 +7,7 @@
 /// caller-supplied GPU texture without allocating a staging buffer or encoding a readback copy
 /// unless opted in via [`Offscreen::with_readback`].
 pub struct Offscreen {
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
     readback: Option<rune_staging::Readback>,
     pub width: u32,
@@ -54,7 +54,7 @@ impl Offscreen {
         let readback =
             rune_staging::Readback::new(device, "readback", width, height, bytes_per_pixel);
         Offscreen {
-            texture,
+            texture: texture.into(),
             view,
             readback: Some(readback),
             width,
@@ -92,7 +92,7 @@ impl Offscreen {
         );
         let view = texture.create_view(&Default::default());
         Offscreen {
-            texture,
+            texture: texture.into(),
             view,
             readback: None,
             width: size.width,
@@ -151,7 +151,7 @@ impl Offscreen {
 
     /// Consumes this offscreen target and returns ownership of the underlying [`wgpu::Texture`].
     pub fn into_texture(self) -> wgpu::Texture {
-        self.texture
+        self.texture.into_inner()
     }
 
     /// Tightly packed pixel bytes (`width * height * bytes_per_pixel`, sRGB RGBA8 for

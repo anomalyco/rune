@@ -39,18 +39,18 @@ pub struct WarmRenderer {
     pub(crate) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) bind_layout: wgpu::BindGroupLayout,
-    pub(crate) globals: wgpu::Buffer,
-    pub(crate) atlas: wgpu::Texture,
+    pub(crate) globals: rune_staging::OwnedBuffer,
+    pub(crate) atlas: rune_staging::OwnedTexture,
     pub(crate) uber: variant::Uber,
     pub(crate) pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
     pub(crate) pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
     pub(crate) kinds: Vec<RunKind>,
     pub(crate) lcd_frame: bool,
     pub(crate) frame_wake: Option<std::sync::Arc<rune_core::live::Wake>>,
-    pub(crate) stand_in: wgpu::Texture,
+    pub(crate) stand_in: rune_staging::OwnedTexture,
     pub(crate) image_sampler: wgpu::Sampler,
-    pub(crate) atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
-    pub(crate) images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
+    pub(crate) atlas_pages: Vec<(rune_staging::OwnedTexture, wgpu::BindGroup)>,
+    pub(crate) images: Vec<Option<(upload::ImageSlotTexture, wgpu::BindGroup)>>,
     pub(crate) image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
     pub(crate) instances: rune_staging::GrowBuffer,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -72,7 +72,7 @@ pub struct WarmRenderer {
     #[doc(hidden)]
     pub device_key: DeviceKey,
     pub(crate) max_texture_dim: u32,
-    pub(crate) clear_quad: std::sync::OnceLock<wgpu::Buffer>,
+    pub(crate) clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
     pub(crate) damage: std::sync::Mutex<damaged::DamageState>,
 }
 
@@ -245,6 +245,7 @@ impl Renderer {
         self.release_gpu_timer();
         self.frame_draw_counters.reset();
         self.release_damage_retained();
+        self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }

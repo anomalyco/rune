@@ -303,11 +303,13 @@ impl TextSpec {
 
     /// Borrowed read-only layout inputs for auxiliary text (such as a field's placeholder) whose
     /// bytes differ from this spec's shape-keyed content. Leaves `shape_key` unset without
-    /// consulting [`Self::shape_key_for`], drops content-indexed spans, preserves `redacted` with
-    /// `masked_display = false`, and applies `style`.
+    /// consulting [`Self::shape_key_for`], drops content-indexed spans, no-wrap ranges, and span
+    /// styles, preserves `redacted` with `masked_display = false`, and applies `style`.
     pub(crate) fn as_text_input_unkeyed<'a>(&'a self, content: &'a str, style: TextStyle) -> crate::text::TextInput<'a> {
         let mut out = self.as_text_input_with_key(content, None, false);
         out.spans = &[];
+        out.no_wrap_ranges = &[];
+        out.span_styles = &[];
         out.style = style;
         out
     }

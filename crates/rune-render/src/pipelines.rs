@@ -75,13 +75,13 @@ impl Renderer {
         let limits = device.limits();
         let globals_target_offset =
             u64::from(limits.min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64);
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+        let globals = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: globals_target_offset + 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let stand_in = Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1);
+        }));
+        let stand_in = rune_staging::OwnedTexture::from(Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1));
         let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("image linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -185,7 +185,7 @@ impl Renderer {
         cache::flush_pipeline_cache_async(device);
         #[cfg(not(target_arch = "wasm32"))]
         crate::host::maybe_trim_heap_post_compile();
-        let atlas = Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS);
+        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let instances = rune_staging::GrowBuffer::new(
             device,

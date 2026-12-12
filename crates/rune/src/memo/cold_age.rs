@@ -89,6 +89,7 @@ impl super::MemoCache {
     /// drops a live entry or one a live entry reaches through `nested`. Prunes orphaned
     /// `flattened` spans and resyncs the gauges when anything went. Returns how many went.
     pub(super) fn expire_aged_cold(&mut self, now_s: f64, max_age_s: f64) -> usize {
+        self.parked.trim_unused(now_s, max_age_s);
         let since = self.last_since;
         if !now_s.is_finite()
             || since == 0

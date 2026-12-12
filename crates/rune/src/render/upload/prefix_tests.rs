@@ -855,6 +855,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         text_emit_key: before_stamp.text_emit_key,
         proof_compared_instances: 0,
         strict_verify: true,
+        ..UploadPrefixProof::default()
     };
 
     rig.fast.next_instances_with_prefix(
@@ -903,6 +904,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         text_emit_key: after_stamp.text_emit_key,
         proof_compared_instances: 0,
         strict_verify: true,
+        ..UploadPrefixProof::default()
     };
     rig.fast.reset_upload_prefix_stats();
     rig.fast
@@ -933,6 +935,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         text_emit_key: cur_stamp.text_emit_key,
         proof_compared_instances: 0,
         strict_verify: true,
+        ..UploadPrefixProof::default()
     };
     rig.fast.reset_upload_prefix_stats();
     rig.fast
@@ -956,6 +959,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         next_stream_gen: sync_gen, prefix_len: 0, suffix_len: 0, prefix_has_layers: false,
         scale_bits: sync_before.scale_bits, paint_vp_bits: sync_before.paint_vp_bits,
         text_emit_key: sync_before.text_emit_key, proof_compared_instances: 0, strict_verify: true,
+        ..UploadPrefixProof::default()
     };
     next_insts[tail_slot as usize].fill[2] = 0.66;
     rig.fast.next_instances_with_prefix(paint + 2, Some(vec![tail_slot]), Some(sync_proof), &next_insts);

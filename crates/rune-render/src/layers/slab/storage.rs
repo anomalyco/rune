@@ -21,8 +21,8 @@ pub(super) fn expand_dirty(dirty: &mut Option<(u32, u32)>, slot: u32) {
 }
 
 pub(super) struct AllocatedSlab {
-    pub(super) projection: wgpu::Buffer,
-    pub(super) quad: wgpu::Buffer,
+    pub(super) projection: rune_staging::OwnedBuffer,
+    pub(super) quad: rune_staging::OwnedBuffer,
     pub(super) proj_stride: u64,
     pub(super) capacity: u32,
     pub(super) proj_values: Vec<[f32; 4]>,
@@ -165,20 +165,20 @@ fn create_slab_buffers(
     device: &wgpu::Device,
     proj_stride: u64,
     capacity: u32,
-) -> (wgpu::Buffer, wgpu::Buffer) {
+) -> (rune_staging::OwnedBuffer, rune_staging::OwnedBuffer) {
     let proj_size = u64::from(capacity).saturating_mul(proj_stride);
     let quad_size = u64::from(capacity).saturating_mul(QUAD_STRIDE);
-    let projection = device.create_buffer(&wgpu::BufferDescriptor {
+    let projection = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("layer projection slab"),
         size: proj_size,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
-    let quad = device.create_buffer(&wgpu::BufferDescriptor {
+    }));
+    let quad = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("layer quad slab"),
         size: quad_size,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
+    }));
     (projection, quad)
 }

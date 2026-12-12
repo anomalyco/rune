@@ -85,6 +85,23 @@ impl RuntimeCore {
         let Some(i) = self.tree.nodes.get(hint).filter(|n| n.id == id).map(|_| hint)
             .or_else(|| last.find(&self.tree.nodes, id))
         else { return f32::INFINITY };
+        // A fold containing a nested growth stack (or inside an ancestor growth stack under the
+        // same viewport) must not truncate its height independently of its inner/outer track
+        // (matching `ride_from_end`'s `nested` guard), or the two tracks diverge and jump rows.
+        let mut end = i + 1;
+        while end < self.tree.nodes.len() && self.tree.nodes[end].parent().is_some_and(|p| p >= i) {
+            end += 1;
+        }
+        if self.tree.nodes[i + 1..end].iter().any(|n| n.growth.is_some()) {
+            return f32::INFINITY;
+        }
+        if let Some(parent) = self.tree.nodes[i].parent()
+            && std::iter::successors(self.tree.nodes[parent].parent(), |&a| self.tree.nodes[a].parent())
+                .take_while(|&a| !(self.tree.nodes[a].scroll.is_some() && self.tree.nodes[a].scroll_axes.y()))
+                .any(|a| self.tree.nodes[a].growth.is_some())
+        {
+            return f32::INFINITY;
+        }
         let d = self.paint.drawn[i];
         let k = d[3] / h;
         if k.is_nan() || k <= 0.01 { return f32::INFINITY; }

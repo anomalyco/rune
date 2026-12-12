@@ -91,9 +91,9 @@ fn bump_gen(generation: &mut u64) {
 /// frame uses `Mode::Reduced`) is live regardless of how many layers blur concurrently.
 #[derive(Default)]
 pub struct ScratchPool {
-    primary: Option<(wgpu::Texture, wgpu::TextureView)>,
+    primary: Option<(rune_staging::OwnedTexture, wgpu::TextureView)>,
     primary_gen: u64,
-    work: Option<(wgpu::Texture, wgpu::TextureView)>,
+    work: Option<(rune_staging::OwnedTexture, wgpu::TextureView)>,
     work_gen: u64,
 }
 
@@ -232,7 +232,7 @@ impl ScratchPool {
 }
 
 pub struct Scratch {
-    pub uniforms: [wgpu::Buffer; 4],
+    pub uniforms: [rune_staging::OwnedBuffer; 4],
     /// Pass-0 input bind group reading the owning layer `source`.
     source_bind: wgpu::BindGroup,
     /// Pass-1 and pass-3 input bind groups reading `ScratchPool::primary`. Cleared when the
@@ -352,8 +352,8 @@ impl Pipeline {
         Self { format, pipelines, layout, sampler }
     }
 
-    fn make_texture(&self, device: &wgpu::Device, label: &'static str, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+    fn make_texture(&self, device: &wgpu::Device, label: &'static str, size: [u32; 2]) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -362,7 +362,7 @@ impl Pipeline {
             format: self.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         (texture, view)
     }
@@ -382,10 +382,10 @@ impl Pipeline {
     pub fn scratch(&self, device: &wgpu::Device, source: &wgpu::Texture, pool: &ScratchPool) -> Scratch {
         let primary_view = pool.primary_view().expect("blur scratch pool prepared before Scratch::new");
         let input = source.create_view(&Default::default());
-        let uniforms = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = std::array::from_fn(|_| rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gaussian taps"), size: std::mem::size_of::<Uniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        }));
+        })));
         let source_bind = self.bind_input(device, "gaussian input", &input, &uniforms[0]);
         let primary_binds = Some([
             self.bind_input(device, "gaussian input", primary_view, &uniforms[1]),

@@ -484,6 +484,13 @@ impl RuntimeCore {
             self.build();
             self.end_exit_mask();
         }
+        if let Some(target) = self
+            .secondary_target(down.0, down.1)
+            .filter(|&p| self.secondary_target(up.0, up.1) == Some(p))
+            .and_then(|p| self.live(p))
+        {
+            self.fill_text_near_node(target);
+        }
         let Some((i, path, link, point)) = self.resolve_repost_target(down, up) else { return false };
         if let Some(control) = self.secondary_focus_control(i) {
             self.set_focus(app, Some(control), false);

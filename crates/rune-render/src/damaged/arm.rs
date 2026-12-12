@@ -137,7 +137,7 @@ impl Renderer {
                 let blit_bind =
                     needs_blit.then(|| d.blit.as_ref().expect("blit prepared").bind(device, &view));
                 d.retained.install(Retained {
-                    texture,
+                    texture: texture.into(),
                     view,
                     view_format: self.format,
                     blit_bind,
@@ -162,12 +162,12 @@ impl Renderer {
                 }
                 let existed = self.clear_quad.get().is_some();
                 let quads = self.clear_quad.get_or_init(|| {
-                    device.create_buffer(&wgpu::BufferDescriptor {
+                    rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("damage clear"),
                         size: (std::mem::size_of::<Instance>() * MAX_RECTS) as u64,
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
-                    })
+                    }))
                 });
                 if !existed {
                     d.clear_quad_cache.invalidate();

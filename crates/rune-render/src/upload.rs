@@ -34,11 +34,12 @@ pub use block_hash::{
     Baseline, DiffOutcome, diff_shadow_with, diff_with_hashes, diff_with_shadow,
     diff_with_shadow_from, same, write_patched_slots,
 };
+pub use compressed::ImageSlotTexture;
 #[cfg(any(target_os = "macos", target_os = "android"))]
 pub use head_control::PlainSubmitPinGuard;
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
-pub use prefix::{UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
+pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
 pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
 
@@ -69,6 +70,7 @@ impl Renderer {
     /// Records pending uploads into `encoder`, ahead of the renderer's commands in it, and the
     /// atlas fills staged after them.
     pub fn flush_uploads(&self, encoder: &mut wgpu::CommandEncoder) {
+        rune_staging::track_encoder(encoder);
         self.uploads
             .unsubmitted_flush
             .store(true, Ordering::Release);
@@ -481,7 +483,7 @@ impl Renderer {
         if rows > self.atlas.height() {
             self.submit_fills();
             let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            let grown = Self::atlas_texture(device, filled, height);
+            let grown = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, height));
             let old = std::mem::replace(&mut self.atlas, grown);
             if self.can_copy_grown_atlas_page(atlas, 0, &old, staging_lost) {
                 staging.copy_texture_rows(&old, &self.atlas, old.height());
@@ -497,7 +499,7 @@ impl Renderer {
         {
             // Emptied shelf-managed page 0: shrink straight back to `ATLAS_START_ROWS` on all backends (zero `COPY_SRC`).
             self.submit_fills();
-            self.atlas = Self::atlas_texture(device, filled, ATLAS_START_ROWS);
+            self.atlas = Self::atlas_texture(device, filled, ATLAS_START_ROWS).into();
             self.uploads.set_atlas_page_state(0, (0, 0));
             self.rebind_all(device);
             atlas_mutated = true;
@@ -536,7 +538,7 @@ impl Renderer {
                 .clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             let mut created = false;
             if index >= self.atlas_pages.len() {
-                let texture = Self::atlas_texture(device, filled, needed);
+                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, needed));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,
@@ -557,7 +559,7 @@ impl Renderer {
                 created = true;
             } else if needed > self.atlas_pages[index].0.height() {
                 self.submit_fills();
-                let texture = Self::atlas_texture(device, filled, needed);
+                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, needed));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,
@@ -585,7 +587,7 @@ impl Renderer {
                 && self.atlas_pages[index].0.height() > ATLAS_START_ROWS
             {
                 self.submit_fills();
-                let texture = Self::atlas_texture(device, filled, ATLAS_START_ROWS);
+                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, ATLAS_START_ROWS));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,
@@ -657,9 +659,7 @@ impl Renderer {
                 .uploads
                 .next_prefix
                 .as_ref()
-                .is_some_and(|(p, expected)| {
-                    *expected == id && (p.prefix_len > 0 || p.suffix_len > 0)
-                });
+                .is_some_and(|(p, expected)| *expected == id && p.has_clean_ranges());
         let prefix_env = has_prefix_candidate.then(|| {
             self.build_prefix_env(
                 viewport,
@@ -770,7 +770,7 @@ impl Renderer {
                 scoped,
             );
         } else {
-            self.layers.tick_retained_age();
+            self.tick_retained_age_and_expire_spares(device);
             if atlas_changed || self.layers.binding_generation() != bindings_before {
                 self.refresh_layer_bindings(device);
             }

@@ -130,7 +130,7 @@ impl CooldownState {
 /// On the steady path `ensure` is a single comparison and allocates nothing. When it returns
 /// `true`, the underlying [`wgpu::Buffer`] was replaced and callers must rebind or rewrite.
 pub struct GrowBuffer {
-    buffer: wgpu::Buffer,
+    buffer: crate::OwnedBuffer,
     label: &'static str,
     usage: wgpu::BufferUsages,
     stride: usize,
@@ -250,13 +250,13 @@ impl GrowBuffer {
         stride: usize,
         capacity: usize,
         min_bytes: u64,
-    ) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+    ) -> crate::OwnedBuffer {
+        crate::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: (capacity as u64).saturating_mul(stride as u64).max(min_bytes),
             usage,
             mapped_at_creation: false,
-        })
+        }))
     }
 
     #[inline]
@@ -351,7 +351,7 @@ pub fn unpad_rows(data: &[u8], row_bytes: usize, height: u32, padded_row: u32) -
 
 /// A reusable `COPY_DST | MAP_READ` buffer sized to read back a 2D texture.
 pub struct Readback {
-    buffer: wgpu::Buffer,
+    buffer: crate::OwnedBuffer,
     width: u32,
     height: u32,
     bytes_per_pixel: u32,
@@ -361,12 +361,12 @@ pub struct Readback {
 impl Readback {
     pub fn new(device: &wgpu::Device, label: &'static str, width: u32, height: u32, bytes_per_pixel: u32) -> Self {
         let padded_row = padded_row_bytes(width, bytes_per_pixel);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = crate::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: u64::from(padded_row) * u64::from(height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        });
+        }));
         Self { buffer, width, height, bytes_per_pixel, padded_row }
     }
 
@@ -402,6 +402,7 @@ impl Readback {
 
     /// Records a copy of `texture`'s mip 0 starting at `origin` into this readback buffer.
     pub fn copy_from_origin(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture, origin: wgpu::Origin3d) {
+        crate::track_encoder(encoder);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture,

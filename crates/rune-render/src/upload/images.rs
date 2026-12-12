@@ -229,7 +229,7 @@ impl Renderer {
                     force_full = false;
                 }
                 let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
-                self.images[index] = Some((texture, bind));
+                self.images[index] = Some((super::ImageSlotTexture::Owned(texture.into()), bind));
                 self.uploads.block_images.mip_levels[index] = 0;
                 self.uploads.block_images.keys[index] = None;
                 self.uploads.block_images.page_kinds[index] = None;

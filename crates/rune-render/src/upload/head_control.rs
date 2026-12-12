@@ -7,7 +7,7 @@ use rune_image::pixels::ImageAtlas;
 use rune_image::{BlockFormat, GpuHeadControl, GpuResidentSlot};
 
 use crate::Renderer;
-use crate::upload::compressed::block_wgpu_format;
+use crate::upload::compressed::{ImageSlotTexture, block_wgpu_format};
 
 /// Tracks `ImageAtlas` IDs whose drawn heads are pinned against background-upload eviction until
 /// the current frame's `queue.submit` completes (or this renderer drops).
@@ -229,7 +229,7 @@ impl Renderer {
             None,
             0,
         );
-        self.images[index] = Some((uploaded.texture.clone(), bind));
+        self.images[index] = Some((ImageSlotTexture::Shared(uploaded.texture.clone()), bind));
         self.uploads.block_images.mip_levels[index] = 0;
         self.uploads.block_images.keys[index] = None;
         self.uploads.block_images.page_kinds[index] = Some(kind);
@@ -302,7 +302,7 @@ impl Renderer {
                 None,
                 0,
             );
-            self.images[index] = Some((texture, bind));
+            self.images[index] = Some((ImageSlotTexture::Owned(texture.into()), bind));
             self.uploads.block_images.mip_levels[index] = 0;
             self.layers.bump_image_version(index);
         }

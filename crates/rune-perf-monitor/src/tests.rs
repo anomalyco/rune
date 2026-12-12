@@ -582,8 +582,8 @@ fn latest_frame_tracks_drawn_samples_wraps_and_clears() {
 }
 
 #[test]
-fn stage_times_72b_saturation_and_roundtrip_parity() {
-    assert_eq!(std::mem::size_of::<StageTimes>(), 72);
+fn stage_times_80b_saturation_and_roundtrip_parity() {
+    assert_eq!(std::mem::size_of::<StageTimes>(), 80);
 
     let mut st = StageTimes::default();
     st.add_stage(FrameStage::View, Duration::from_nanos(123_456));
@@ -629,4 +629,53 @@ fn stage_times_72b_saturation_and_roundtrip_parity() {
         mon.input_to_frame_p95(),
         Some(Duration::from_nanos(u64::from(u32::MAX - 1)))
     );
+}
+
+#[test]
+fn input_and_motion_stages_group_under_host_and_nest_text_without_double_count() {
+    assert_eq!(EXPORT_STAGE_COUNT, 20);
+    assert_eq!(STAGE_NAMES[17], "input");
+    assert_eq!(STAGE_NAMES[18], "motion");
+    assert_eq!(STAGE_NAMES[19], "other");
+    assert_eq!(default_stage_group(FrameStage::Input), StageGroup::Host);
+    assert_eq!(default_stage_group(FrameStage::Motion), StageGroup::Host);
+
+    let mut reducer = crate::stages::AttemptReducer::default();
+    let base = rune::time::now();
+    // Redraw (0..5000 us)
+    //   Runtime (100..4900 us)
+    //     Input (200..1500 us)
+    //       Text (400..1000 us) -> 600 us exclusive Text; 700 us exclusive Input
+    //     Motion (2000..4500 us)
+    //       Text (2100..2600 us) -> 500 us exclusive Text
+    //       Paint (3000..4000 us) -> 1000 us exclusive Paint; 1000 us exclusive Motion
+    let events = [
+        (0, FrameStage::Redraw, StageBoundary::Begin),
+        (100, FrameStage::Runtime, StageBoundary::Begin),
+        (200, FrameStage::Input, StageBoundary::Begin),
+        (400, FrameStage::Text, StageBoundary::Begin),
+        (1_000, FrameStage::Text, StageBoundary::End),
+        (1_500, FrameStage::Input, StageBoundary::End),
+        (2_000, FrameStage::Motion, StageBoundary::Begin),
+        (2_100, FrameStage::Text, StageBoundary::Begin),
+        (2_600, FrameStage::Text, StageBoundary::End),
+        (3_000, FrameStage::Paint, StageBoundary::Begin),
+        (4_000, FrameStage::Paint, StageBoundary::End),
+        (4_500, FrameStage::Motion, StageBoundary::End),
+        (4_900, FrameStage::Runtime, StageBoundary::End),
+        (5_000, FrameStage::Redraw, StageBoundary::End),
+    ];
+    for (us, stage, boundary) in events {
+        reducer.on_stage_parts(t(base, us), stage, boundary, Some(7));
+    }
+    let (stages, _) = reducer.take_for_encoded(7);
+    let stages = stages.expect("balanced nested Input/Motion/Text attempt");
+    assert_eq!(stages.get(FrameStage::Redraw), Duration::from_micros(200));
+    assert_eq!(stages.get(FrameStage::Runtime), Duration::from_micros(1_000));
+    assert_eq!(stages.get(FrameStage::Input), Duration::from_micros(700));
+    assert_eq!(stages.get(FrameStage::Motion), Duration::from_micros(1_000));
+    assert_eq!(stages.get(FrameStage::Text), Duration::from_micros(1_100));
+    assert_eq!(stages.get(FrameStage::Paint), Duration::from_micros(1_000));
+    assert_eq!(stages.group(StageGroup::Host), Duration::from_micros(2_900));
+    assert_eq!(stages.total_exclusive_nanos(), 5_000_000);
 }

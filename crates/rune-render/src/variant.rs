@@ -243,7 +243,7 @@ pub enum Uber {
     /// shader.wgsl alone, and no outline store.
     Classic,
     /// shader.wgsl and outline.wgsl, with the outline store's texture and the atlas fill pass.
-    Windfoil { source: Source, outlines: wgpu::Texture, fill: fill::FillPass },
+    Windfoil { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil was asked for and couldn't be built: Classic from now on.
     Unavailable,
 }
@@ -253,7 +253,7 @@ pub enum Event {
     /// Text drew glyphs from outlines.
     OutlinesWanted,
     /// Windfoil's pipeline was built.
-    Built { source: Source, outlines: wgpu::Texture, fill: fill::FillPass },
+    Built { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil's pipeline couldn't be built, and why.
     Refused(String),
 }
@@ -423,7 +423,7 @@ impl Renderer {
             match effect {
                 Effect::Build => {
                     use super::pipelines::cache;
-                    let outlines = Self::outline_texture(device, outlines::MIN_ROWS);
+                    let outlines = rune_staging::OwnedTexture::from(Self::outline_texture(device, outlines::MIN_ROWS));
 
                     #[cfg(any(test, feature = "test-hooks"))]
                     let refuse_windfoil = super::shader_check::refuse_windfoil();
@@ -597,10 +597,10 @@ impl Renderer {
             }
         };
         let h0 = page_height(0, self.atlas.height(), self.uploads.external_atlas_rows(0));
-        self.atlas = Self::atlas_texture(device, true, h0);
+        self.atlas = Self::atlas_texture(device, true, h0).into();
         for (i, page) in self.atlas_pages.iter_mut().enumerate() {
             let hi = page_height(i + 1, page.0.height(), self.uploads.external_atlas_rows(i + 1));
-            page.0 = Self::atlas_texture(device, true, hi);
+            page.0 = Self::atlas_texture(device, true, hi).into();
         }
         if !self.atlas_pages.is_empty() {
             glyph_dropped_or_replaced = true;

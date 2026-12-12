@@ -294,6 +294,8 @@ impl SurfaceImporter {
             {
                 entry.exported = true;
             }
+            #[cfg(target_arch = "wasm32")]
+            entry.imported.mark_exported();
             entry.last_direct_gen = current_gen;
             let imported = entry.imported.clone();
             byte_rings.mark_exported(key, &imported.textures[0]);
@@ -331,6 +333,8 @@ impl SurfaceImporter {
                     )
                 ))]
                 self.deferred.cancel(key);
+                #[cfg(target_arch = "wasm32")]
+                imported.mark_exported();
                 let imported = Arc::new(imported);
                 self.replace_cached(
                     key,
@@ -450,6 +454,8 @@ impl SurfaceImporter {
         let current_gen = *self.frame_gen.get_mut();
         let device = &self.device;
         let max_dim = self.max_texture_dimension_2d;
+        #[cfg(target_arch = "wasm32")]
+        let mut owned: Option<Arc<super::super::imported::OwnedPlanes>> = None;
         let (textures, reusable, lease) = match &frame.source {
             // Checks the size itself, so every failure reaches the producer.
             #[cfg(target_os = "linux")]
@@ -487,6 +493,10 @@ impl SurfaceImporter {
                         for_export,
                     )?;
                     *retired_out = uploaded.retired_texture;
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        owned = uploaded.owned;
+                    }
                     (uploaded.textures, uploaded.reusable, uploaded.lease)
                 } else {
                     if matches!(b.format, Format::P010Video | Format::P010Full)
@@ -513,6 +523,10 @@ impl SurfaceImporter {
                         swizzle_bgra,
                         [0, 0, b.width, b.height],
                     );
+                    #[cfg(target_arch = "wasm32")]
+                    if !for_export {
+                        owned = Some(super::super::imported::OwnedPlanes::new(textures.clone(), false));
+                    }
                     (textures, false, None)
                 }
             }
@@ -526,19 +540,33 @@ impl SurfaceImporter {
                 if [video.video_width(), video.video_height()] != frame.size {
                     return Err("video dimensions changed before upload".into());
                 }
-                let reusable_tex = self.cache.get(&surface).and_then(|entry| {
+                let reusable_slot = self.cache.get(&surface).and_then(|entry| {
                     (!entry.exported && matches!(entry.imported.frame.source, Source::WebVideo(_)))
-                        .then(|| &entry.imported.textures[0])
-                        .filter(|tex| tex.width() == width && tex.height() == height)
-                        .cloned()
+                        .then(|| &entry.imported)
+                        .filter(|imp| imp.textures[0].width() == width && imp.textures[0].height() == height)
+                        .map(|imp| (imp.textures[0].clone(), imp.owned.clone()))
                 });
-                let tex = reusable_tex.unwrap_or_else(|| {
-                    let mut desc =
-                        super::super::descriptor(width, height, wgpu::TextureFormat::Rgba8Unorm);
-                    desc.usage |=
-                        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
-                    device.create_texture(&desc)
-                });
+                let tex = match reusable_slot {
+                    Some((tex, prev_owned)) => {
+                        if for_export && let Some(o) = &prev_owned {
+                            o.mark_exported();
+                        }
+                        owned = prev_owned;
+                        tex
+                    }
+                    None => {
+                        let mut desc =
+                            super::super::descriptor(width, height, wgpu::TextureFormat::Rgba8Unorm);
+                        desc.usage |=
+                            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
+                        let tex = device.create_texture(&desc);
+                        owned = Some(super::super::imported::OwnedPlanes::new(
+                            [tex.clone(), tex.clone()],
+                            for_export,
+                        ));
+                        tex
+                    }
+                };
                 queue.copy_external_image_to_texture(
                     &wgpu::CopyExternalImageSourceInfo {
                         source: wgpu::ExternalImageSource::HTMLVideoElement(video.clone()),
@@ -603,13 +631,18 @@ impl SurfaceImporter {
                     }
                 };
                 let tex = match action {
-                    web::TextureSlotAction::Reuse { .. } => self
-                        .cache
-                        .get(&surface)
-                        .expect("planned reuse requires cached texture")
-                        .imported
-                        .textures[0]
-                        .clone(),
+                    web::TextureSlotAction::Reuse { .. } => {
+                        let imp = &self
+                            .cache
+                            .get(&surface)
+                            .expect("planned reuse requires cached texture")
+                            .imported;
+                        if for_export && let Some(o) = &imp.owned {
+                            o.mark_exported();
+                        }
+                        owned = imp.owned.clone();
+                        imp.textures[0].clone()
+                    }
                     web::TextureSlotAction::Allocate { .. } => {
                         let mut desc = super::super::descriptor(
                             width,
@@ -618,7 +651,12 @@ impl SurfaceImporter {
                         );
                         desc.usage |=
                             wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
-                        device.create_texture(&desc)
+                        let tex = device.create_texture(&desc);
+                        owned = Some(super::super::imported::OwnedPlanes::new(
+                            [tex.clone(), tex.clone()],
+                            for_export,
+                        ));
+                        tex
                     }
                 };
                 queue.copy_external_image_to_texture(
@@ -697,6 +735,8 @@ impl SurfaceImporter {
             textures,
             reusable,
             _lease: lease,
+            #[cfg(target_arch = "wasm32")]
+            owned,
         }))
     }
 }

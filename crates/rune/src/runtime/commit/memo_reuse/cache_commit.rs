@@ -106,6 +106,22 @@ impl crate::memo::MemoCache {
         self.reused_scratch = reused;
     }
 
+    /// Commits staged unmounted subtrees into `self.parked` after a rebuild `apply`, evicting
+    /// any parked entries that just remounted live and stamping newly parked entries with `now_s`.
+    pub(crate) fn commit_parked(&mut self, is_rebuild: bool, now_s: f64) {
+        self.park_staging_commit = None;
+        self.parked
+            .remove_live(&self.flattened, &self.flattened_siblings);
+        if is_rebuild && !self.park_staging.is_empty() {
+            for entry in self.park_staging.drain(..) {
+                self.parked.park(entry);
+            }
+            self.parked.stamp_pending(now_s);
+        } else {
+            self.park_staging.clear();
+        }
+    }
+
     /// Rebases flattened subtree indices after `prune_exited` compacts `self.nodes`.
     pub(crate) fn on_prune(&mut self, remap: &[Option<usize>]) {
         self.present_len = remap

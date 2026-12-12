@@ -65,7 +65,12 @@ impl RuntimeCore {
     pub fn layout_seed(&self) -> Option<LayoutSeed> {
         let seen = &self.commit.layout_seen;
         if seen.is_empty() { return None; }
-        let mut rects: Vec<_> = seen.rects.iter().filter(|(k, _)| k.as_str() != SELECTION).map(|(k, r)| (k.clone(), *r)).collect();
+        let mut rects: Vec<_> = seen
+            .rects
+            .iter()
+            .filter(|(k, _)| k.as_str() != SELECTION && seen.is_rect_in_last_reads(k))
+            .map(|(k, r)| (k.clone(), *r))
+            .collect();
         if rects.is_empty() { return None; }
         rects.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Some(LayoutSeed { viewport: [self.viewport.0, self.viewport.1], scale: self.env.scale, zoom: self.host.zoom(), rects })

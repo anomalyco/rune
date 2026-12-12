@@ -18,12 +18,12 @@ fn thread_safety_frame_size_and_table_validation() {
     assert_send_sync::<HostSpanHandle>();
     assert_send_sync_static::<CaptureExport>();
     assert!(
-        std::mem::size_of::<ExportFrame>() <= 144,
+        std::mem::size_of::<ExportFrame>() <= 152,
         "ExportFrame grew to {} bytes",
         std::mem::size_of::<ExportFrame>()
     );
     assert_eq!(STAGE_NAMES.len(), EXPORT_STAGE_COUNT);
-    assert_eq!(STAGE_NAMES[17], "other");
+    assert_eq!(STAGE_NAMES[EXPORT_STAGE_COUNT - 1], "other");
 
     assert!(HostSpanId::new(0).is_some());
     assert!(HostSpanId::new((MAX_HOST_SPANS - 1) as u8).is_some());

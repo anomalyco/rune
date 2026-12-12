@@ -84,6 +84,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         line_widgets: Vec::new(),
         line_layouts: Vec::new(),
         no_wrap_ranges: Vec::new(),
+        span_styles: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,

@@ -194,28 +194,74 @@ impl RuntimeCore {
     }
 
     /// Before a commit runs the view: what it is given for each key it read becomes the
-    /// current rect, since it re-runs anyway.
+    /// current rect, since it re-runs anyway. Cold keys retained from unmounted tabs keep their
+    /// last settled rect or placement when absent from `self.tree.nodes`, so switching back to a
+    /// resident tab sees its cached rect in Pass 1 and settles in one pass unless it moved.
     pub(in crate::runtime) fn refresh_layout_seen(&mut self) {
-        let has_field_sel = self.commit.layout_seen.reads.iter().any(|r| field_selection_read_key(&r.key).is_some());
-        let len = self.commit.layout_seen.rects.len() + self.commit.layout_seen.rects.placements.len();
-        if len == 0 && !has_field_sel { return; }
+        self.commit
+            .layout_seen
+            .flush_cold_if_env_changed(self.viewport, self.env.scale);
+        let has_field_sel = self
+            .commit
+            .layout_seen
+            .reads
+            .iter()
+            .any(|r| field_selection_read_key(&r.key).is_some());
+        let len = self.commit.layout_seen.rects.len()
+            + self.commit.layout_seen.rects.placements.len();
+        if len == 0 && !has_field_sel {
+            return;
+        }
         if len > 0 {
             self.tree.prepare_key_index(self.commit.commit_gen(), len);
-            let index = self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen());
-            let now: Vec<_> = self.commit.layout_seen.rects.keys().map(|k| self.layout_of(&self.tree.nodes, index, k)).collect();
-            for (seen, rect) in self.commit.layout_seen.rects.values_mut().zip(now) { *seen = rect; }
-            if !self.commit.layout_seen.rects.placements.is_empty() {
-                let now_p: Vec<_> = self.commit.layout_seen.rects.placements.keys()
-                    .map(|k| self.anchor_placement_of(&self.tree.nodes, index, k, true))
-                    .collect();
-                if self.commit.layout_seen.rects.placements.values().zip(&now_p).any(|(seen, p)| seen != p) {
-                    for (seen, p) in Rc::make_mut(&mut self.commit.layout_seen.rects.placements).values_mut().zip(now_p) { *seen = p; }
+            let index = self
+                .tree
+                .key_index_for(&self.tree.nodes, self.commit.commit_gen());
+            let mut rect_updates: Vec<(String, Option<[f32; 4]>)> = Vec::new();
+            for (k, seen) in self.commit.layout_seen.rects.iter() {
+                if k.as_str() == SELECTION {
+                    continue;
+                }
+                let now = self.layout_of(&self.tree.nodes, index, k);
+                let in_last_reads = self.commit.layout_seen.is_rect_in_last_reads(k);
+                if (now.is_some() || in_last_reads) && *seen != now {
+                    rect_updates.push((k.clone(), now));
                 }
             }
-            if self.commit.layout_seen.rects.contains_key(SELECTION) { self.commit.layout_seen.rects.selection = self.selection_boxes().into(); }
+            if !rect_updates.is_empty() {
+                let rects = &mut *self.commit.layout_seen.rects;
+                for (k, rect) in rect_updates {
+                    if let Some(seen) = rects.get_mut(&k) {
+                        *seen = rect;
+                    }
+                }
+            }
+            if !self.commit.layout_seen.rects.placements.is_empty() {
+                let mut placement_updates: Vec<(String, Option<(crate::Side, crate::Align)>)> =
+                    Vec::new();
+                for (k, seen) in self.commit.layout_seen.rects.placements.iter() {
+                    let now = self.anchor_placement_of(&self.tree.nodes, index, k, true);
+                    let in_last_reads = self.commit.layout_seen.is_placement_in_last_reads(k);
+                    if (now.is_some() || in_last_reads) && *seen != now {
+                        placement_updates.push((k.clone(), now));
+                    }
+                }
+                if !placement_updates.is_empty() {
+                    let placements = Rc::make_mut(&mut self.commit.layout_seen.rects.placements);
+                    for (k, p) in placement_updates {
+                        if let Some(seen) = placements.get_mut(&k) {
+                            *seen = p;
+                        }
+                    }
+                }
+            }
+            if self.commit.layout_seen.rects.contains_key(SELECTION) {
+                self.commit.layout_seen.rects.selection = self.selection_boxes().into();
+            }
         }
         if has_field_sel {
-            self.commit.layout_seen.rects.field_selection = self.field_selection_boxes_in(&self.tree.nodes);
+            self.commit.layout_seen.rects.field_selection =
+                self.field_selection_boxes_in(&self.tree.nodes);
         }
     }
 
@@ -229,12 +275,18 @@ impl RuntimeCore {
     }
 
     /// Re-measures `measured` while a layout read moved, at most [`PASSES`] times, then leaves
-    /// the reads matching the final layout so a view that can't settle doesn't loop. Keys no
-    /// pass read any more go only at the end, so one read behind a gate the next pass opens
-    /// keeps its rect.
+    /// the reads matching the final layout so a view that can't settle doesn't loop. Previously
+    /// live keys not read in this commit transition to bounded cold retention rather than being
+    /// discarded immediately, so switching back to a resident tab settles in one pass.
     pub(in crate::runtime) fn settle_layout_reads(&mut self, app: &dyn ViewDriver, mut measured: Measured, tx: &Tx) -> Measured {
         if measured.layout_reads.is_empty() {
-            self.commit.layout_seen = LayoutSeen::default();
+            self.commit.layout_seen.reads.clear();
+            if self.seed_unchecked() {
+                self.seed_checked(true);
+            }
+            self.commit
+                .layout_seen
+                .finish_settle(self.viewport, self.env.scale);
             return measured;
         }
         let mut settled = false;
@@ -247,13 +299,346 @@ impl RuntimeCore {
             measured = self.measure(app, tx);
         }
         if !settled { self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); }
-        let LayoutSeen { rects, reads, .. } = &mut self.commit.layout_seen;
-        rects.retain(|k, _| reads.iter().any(|r| r.key == *k));
-        if rects.placements.keys().any(|k| !reads.iter().any(|r| r.key.strip_prefix(ANCHOR) == Some(k.as_str()))) {
-            Rc::make_mut(&mut rects.placements).retain(|k, _| reads.iter().any(|r| r.key.strip_prefix(ANCHOR) == Some(k.as_str())));
-        }
-        if !rects.contains_key(SELECTION) { rects.selection = Rc::default(); }
-        if !reads.iter().any(|r| field_selection_read_key(&r.key).is_some()) { rects.field_selection = None; }
+        self.commit
+            .layout_seen
+            .finish_settle(self.viewport, self.env.scale);
         measured
+    }
+}
+
+impl LayoutSeen {
+    #[inline]
+    pub(in crate::runtime) fn is_rect_in_last_reads(&self, key: &str) -> bool {
+        matches!(
+            self.rect_retention.get(key).map(|r| r.phase),
+            Some(RetentionPhase::Live)
+        )
+    }
+
+    #[inline]
+    pub(super) fn is_placement_in_last_reads(&self, key: &str) -> bool {
+        matches!(
+            self.placement_retention.get(key).map(|r| r.phase),
+            Some(RetentionPhase::Live)
+        )
+    }
+
+    /// Flushes retained cold entries when viewport or display scale changed since the last
+    /// settled commit, leaving live entries intact so Pass 1 does not consume stale coordinates.
+    pub(in crate::runtime) fn flush_cold_if_env_changed(
+        &mut self,
+        viewport: (f32, f32),
+        scale: f32,
+    ) {
+        let current = ColdLayoutEnv { viewport, scale };
+        if self.settled_env.is_some_and(|env| env != current) {
+            self.flush_cold();
+        }
+    }
+
+    /// Updates explicit `Live`/`Cold` retention state after `settle_layout_reads`, transitioning
+    /// previously-live keys to `Cold` (bounded by LRU caps), dropping unread launch-seed keys and
+    /// stale keys after viewport/scale changes, and clearing transient selection caches.
+    pub(super) fn finish_settle(&mut self, viewport: (f32, f32), scale: f32) {
+        let current_env = ColdLayoutEnv { viewport, scale };
+        let env_changed = self.settled_env.is_some_and(|env| env != current_env);
+        self.settled_env = Some(current_env);
+        self.settle_seq = self.settle_seq.saturating_add(1);
+        let seq = self.settle_seq;
+
+        let mut has_selection = false;
+        let mut has_field_selection = false;
+        for r in &self.reads {
+            if field_selection_read_key(&r.key).is_some() {
+                has_field_selection = true;
+            } else if r.key == SELECTION {
+                has_selection = true;
+            } else if let Some(k) = r.key.strip_prefix(ANCHOR) {
+                if self.rects.placements.contains_key(k) {
+                    if let Some(slot) = self.placement_retention.get_mut(k) {
+                        slot.last_read_commit = seq;
+                        slot.phase = RetentionPhase::Live;
+                    } else {
+                        self.placement_retention.insert(
+                            k.to_owned(),
+                            LayoutKeyRetention {
+                                last_read_commit: seq,
+                                phase: RetentionPhase::Live,
+                            },
+                        );
+                    }
+                }
+            } else if self.rects.contains_key(r.key.as_str()) {
+                if let Some(slot) = self.rect_retention.get_mut(r.key.as_str()) {
+                    slot.last_read_commit = seq;
+                    slot.phase = RetentionPhase::Live;
+                } else {
+                    self.rect_retention.insert(
+                        r.key.clone(),
+                        LayoutKeyRetention {
+                            last_read_commit: seq,
+                            phase: RetentionPhase::Live,
+                        },
+                    );
+                }
+            }
+        }
+
+        if !has_selection {
+            if self.rects.contains_key(SELECTION) {
+                Rc::make_mut(&mut self.rects.rects).remove(SELECTION);
+            }
+            self.rects.selection = Rc::default();
+        }
+        if !has_field_selection {
+            self.rects.field_selection = None;
+        }
+
+        settle_retention_entries(
+            &mut self.rects.rects,
+            &mut self.rect_retention,
+            seq,
+            env_changed,
+            COLD_LAYOUT_RECTS_CAP,
+            Some(SELECTION),
+        );
+        settle_retention_entries(
+            &mut self.rects.placements,
+            &mut self.placement_retention,
+            seq,
+            env_changed,
+            COLD_LAYOUT_PLACEMENTS_CAP,
+            None,
+        );
+    }
+
+    /// Stamps newly-cold entries once at commit end with `now_s`, matching `MemoCache` and
+    /// `RecentVirtuals` so subsequent commits never extend expiry.
+    pub(in crate::runtime) fn stamp_pending_cold(&mut self, now_s: f64) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = now_s;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let stamp = ColdStamp::from_clock(now_s);
+            for r in self.rect_retention.values_mut() {
+                if let RetentionPhase::Cold { stamp: s } = &mut r.phase
+                    && *s == ColdStamp::Pending
+                {
+                    *s = stamp;
+                }
+            }
+            for r in self.placement_retention.values_mut() {
+                if let RetentionPhase::Cold { stamp: s } = &mut r.phase
+                    && *s == ColdStamp::Pending
+                {
+                    *s = stamp;
+                }
+            }
+        }
+    }
+
+    /// Expires cold layout entries aged `>= MemoCache::COLD_MAX_AGE_SECS` at `now_s` while keeping
+    /// live entries intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
+        trim_cold_entries(&mut self.rects.rects, &mut self.rect_retention, now_s);
+        trim_cold_entries(
+            &mut self.rects.placements,
+            &mut self.placement_retention,
+            now_s,
+        );
+    }
+
+    /// Drops all cold layout entries while preserving live reads for the currently mounted view.
+    pub(in crate::runtime) fn flush_cold(&mut self) {
+        flush_cold_entries(&mut self.rects.rects, &mut self.rect_retention);
+        flush_cold_entries(&mut self.rects.placements, &mut self.placement_retention);
+    }
+
+    /// Shrinks slack capacity across rect, placement, read, and retention tables without copying
+    /// shared `Rc` maps unless their capacity actually exceeds the shrink threshold.
+    pub(in crate::runtime) fn shrink_tables(&mut self) {
+        use crate::runtime::rest::shrink_map;
+        if self.rects.capacity() > (self.rects.len().saturating_mul(2)).max(32) {
+            shrink_map(&mut self.rects, 32);
+        }
+        if self.rects.placements.capacity()
+            > (self.rects.placements.len().saturating_mul(2)).max(16)
+        {
+            shrink_map(Rc::make_mut(&mut self.rects.placements), 16);
+        }
+        shrink_map(&mut self.rect_retention, 32);
+        shrink_map(&mut self.placement_retention, 16);
+        let reads_cap = (self.reads.len().saturating_mul(2)).max(32);
+        if self.reads.capacity() > reads_cap {
+            self.reads.shrink_to(reads_cap);
+        }
+    }
+
+    /// Estimates heap bytes retained by `LayoutSeen` rects, placements, reads, and retention state.
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        let rects = self.rects.keys().fold(
+            self.rects
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, Option<[f32; 4]>)>() + 1),
+            |acc, k| acc.saturating_add(k.capacity()),
+        );
+        let placements = self.rects.placements.keys().fold(
+            self.rects.placements.capacity().saturating_mul(
+                std::mem::size_of::<(String, Option<(crate::Side, crate::Align)>)>() + 1,
+            ),
+            |acc, k| acc.saturating_add(k.capacity()),
+        );
+        let rect_ret = self.rect_retention.keys().fold(
+            self.rect_retention
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, LayoutKeyRetention)>() + 1),
+            |acc, k| acc.saturating_add(k.capacity()),
+        );
+        let placement_ret = self.placement_retention.keys().fold(
+            self.placement_retention
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, LayoutKeyRetention)>() + 1),
+            |acc, k| acc.saturating_add(k.capacity()),
+        );
+        let reads = self.reads.iter().fold(
+            self.reads
+                .capacity()
+                .saturating_mul(std::mem::size_of::<LayoutRead>()),
+            |acc, r| acc.saturating_add(r.key.capacity()),
+        );
+        rects
+            .saturating_add(placements)
+            .saturating_add(rect_ret)
+            .saturating_add(placement_ret)
+            .saturating_add(reads)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cold_rect_count(&self) -> usize {
+        self.rect_retention
+            .values()
+            .filter(|r| r.phase.is_cold())
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cold_placement_count(&self) -> usize {
+        self.placement_retention
+            .values()
+            .filter(|r| r.phase.is_cold())
+            .count()
+    }
+}
+
+fn settle_retention_entries<V: Clone>(
+    map: &mut Rc<HashMap<String, V>>,
+    retention: &mut HashMap<String, LayoutKeyRetention>,
+    seq: u64,
+    env_changed: bool,
+    cap: usize,
+    skip_key: Option<&str>,
+) {
+    let mut drop_keys: Vec<String> = Vec::new();
+    let mut cold_count = 0usize;
+    for k in map.keys() {
+        if skip_key == Some(k.as_str()) {
+            continue;
+        }
+        match retention.get_mut(k.as_str()) {
+            Some(entry) if entry.last_read_commit == seq && entry.phase == RetentionPhase::Live => {
+            }
+            Some(entry) if !env_changed => {
+                if !entry.phase.is_cold() {
+                    entry.phase = RetentionPhase::new_cold();
+                }
+                cold_count += 1;
+            }
+            _ => drop_keys.push(k.clone()),
+        }
+    }
+    retention.retain(|k, _| map.contains_key(k.as_str()));
+    if cold_count > cap {
+        let mut cold: Vec<(u64, String)> = retention
+            .iter()
+            .filter_map(|(k, r)| r.phase.is_cold().then(|| (r.last_read_commit, k.clone())))
+            .collect();
+        if cold.len() > cap {
+            let excess = cold.len() - cap;
+            cold.select_nth_unstable_by(excess - 1, |a, b| {
+                a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            });
+            for (_, k) in cold.into_iter().take(excess) {
+                drop_keys.push(k);
+            }
+        }
+    }
+    if !drop_keys.is_empty() {
+        let m = Rc::make_mut(map);
+        for k in drop_keys {
+            m.remove(&k);
+            retention.remove(&k);
+        }
+    }
+}
+
+fn flush_cold_entries<V: Clone>(
+    map: &mut Rc<HashMap<String, V>>,
+    retention: &mut HashMap<String, LayoutKeyRetention>,
+) {
+    let mut drop_keys: Vec<String> = Vec::new();
+    retention.retain(|k, r| {
+        if r.phase.is_cold() {
+            drop_keys.push(k.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if !drop_keys.is_empty() {
+        let m = Rc::make_mut(map);
+        for k in drop_keys {
+            m.remove(&k);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trim_cold_entries<V: Clone>(
+    map: &mut Rc<HashMap<String, V>>,
+    retention: &mut HashMap<String, LayoutKeyRetention>,
+    now_s: f64,
+) {
+    if !now_s.is_finite() || retention.is_empty() {
+        return;
+    }
+    let mut drop_keys: Vec<String> = Vec::new();
+    retention.retain(|k, r| match &mut r.phase {
+        RetentionPhase::Live => true,
+        RetentionPhase::Cold { stamp } => match *stamp {
+            ColdStamp::Pending => {
+                *stamp = ColdStamp::At(now_s);
+                true
+            }
+            ColdStamp::Unstamped => true,
+            ColdStamp::At(cold_since_s) => {
+                if crate::memo::MemoCache::cold_aged(
+                    cold_since_s,
+                    now_s,
+                    crate::memo::MemoCache::COLD_MAX_AGE_SECS,
+                ) {
+                    drop_keys.push(k.clone());
+                    false
+                } else {
+                    true
+                }
+            }
+        },
+    });
+    if !drop_keys.is_empty() {
+        let m = Rc::make_mut(map);
+        for k in drop_keys {
+            m.remove(&k);
+        }
     }
 }

@@ -130,6 +130,7 @@ impl Renderer {
             let ctx = self.descriptor_ctx(&staging);
             self.layers.slabs.flush_cached(&staging, ctx, &mut self.layers.descriptor_commit);
         }
+        let _ = self.maybe_expire_aged_spares(device);
         for t in &mut self.layers.retained {
             t.clear_page_bindings();
         }
@@ -179,12 +180,12 @@ impl Renderer {
                         }
                     }
                     None => {
-                        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("layer fade globals"),
                             size: std::mem::size_of::<Globals>() as u64,
                             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                             mapped_at_creation: false,
-                        });
+                        }));
                         staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
                         t.composite_globals = Some((buf, words));
                         t.composite_globals_state = CompositeGlobalsState::Stale;
@@ -252,6 +253,7 @@ impl Renderer {
         } else {
             Some(self.layer_plan_guard(instances.len(), viewport))
         };
+        self.sync_layers_and_staging_gauges();
     }
 
     /// Carries out the moves the plan decided, in its order: the one place a target changes pool.

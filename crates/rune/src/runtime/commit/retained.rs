@@ -101,6 +101,7 @@ impl Measurement<'_> {
             self.layout_seen.clone(),
         );
         let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
+        let base_a11y_active = self.a11y_active;
         let base_zoom = self.zoom;
         let base_reduced_motion = self.reduced_motion;
         let base_time_scale = self.time_scale;
@@ -110,6 +111,7 @@ impl Measurement<'_> {
         let template_cx = self.fresh_cx();
         let state = self.app.states_ref();
         let mut fallback: Option<RetainedFallbackReason> = None;
+        let mut extra_a11y_read = false;
         let mut extra_caret_read = false;
         let mut extra_window_size_read = false;
         let mut extra_edr_read = false;
@@ -128,6 +130,7 @@ impl Measurement<'_> {
                 for (plan_idx, plan) in plans.iter_mut().enumerate() {
                     active_plan_idx.set(Some(plan_idx));
                     let mut sub_cx = template_cx.clone();
+                    sub_cx.a11y_active = base_a11y_active;
                     sub_cx.zoom = base_zoom;
                     sub_cx.reduced_motion = base_reduced_motion;
                     sub_cx.time_scale = base_time_scale;
@@ -151,7 +154,6 @@ impl Measurement<'_> {
                         || child_cx.defaults != base_defaults
                         || child_cx.titlebar != base_titlebar
                         || child_cx.caption_color.is_some()
-                        || child_cx.a11y_read.get()
                         || child_cx.wm_state_read.get()
                         || child_cx.primary_pointer_read.get()
                         || child_cx.app_drag_read.get() != 0
@@ -163,6 +165,7 @@ impl Measurement<'_> {
                         fallback = Some(reason);
                         break;
                     }
+                    extra_a11y_read |= child_cx.a11y_read.get();
                     extra_caret_read |= child_cx.caret_read.get();
                     extra_window_size_read |= child_cx.window_size_read.get();
                     extra_edr_read |= child_cx.edr_headroom_read.get();
@@ -334,6 +337,7 @@ impl Measurement<'_> {
                     committed: &empty_committed,
                     committed_lists: &empty_committed,
                     committed_siblings: None,
+                    parked: None,
                     retained: None,
                     pending,
                     reused,
@@ -529,6 +533,11 @@ impl Measurement<'_> {
             return SpliceOutcome::Fallback;
         }
 
+        if let Some(read) = &mut self.a11y_view
+            && (read.is_some() || extra_a11y_read)
+        {
+            **read = Some(base_a11y_active);
+        }
         #[cfg(test)]
         {
             self.retained.last_splice_order = built_order;

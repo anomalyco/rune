@@ -52,8 +52,9 @@ impl Renderer {
         if !self.can_execute_pose_plan(&plan) || view.texture().mip_level_count() != 1 {
             return None;
         }
+        rune_staging::track_encoder(encoder);
         let proj_buf = match self.pose.as_deref() {
-            Some(pose) => pose.projection_buf.clone(),
+            Some(pose) => pose.projection_buf.clone_handle(),
             None => return None,
         };
         let proj_bytes: [u8; 16] = bytemuck::cast(plan.projection);
@@ -187,7 +188,7 @@ impl Renderer {
         if let Some(submit) =
             self.draw_pose_only_with_stats(device, queue, encoder, view, clear, plan)
         {
-            self.layers.tick_retained_age();
+            self.tick_retained_age_and_expire_spares(device);
             return Some(submit);
         }
         // Defensive fallback if GPU state drifted between prepare and draw.

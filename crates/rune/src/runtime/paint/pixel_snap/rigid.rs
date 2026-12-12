@@ -86,6 +86,22 @@ impl Glides {
         reflow_only: [bool; 2],
         wake_direct: bool,
     ) -> ([f32; 2], [bool; 2]) {
+        self.rigid_glide_with(id, raw, moving_hint, reflow_only, [false, false], wake_direct)
+    }
+
+    /// Like [`Self::rigid_glide`], with `hold_corr[a]` keeping the resting pixel-grid phase
+    /// `from_corr` locked across growth-driven motion (pinned tails / anchored folds) instead of
+    /// releasing `from_corr -> 0` and drifting back over `RIGID_SETTLE`. Moving rows still glide
+    /// continuously sub-pixel, while stationary tail rows stay locked on their exact resting pixels.
+    pub(in crate::runtime) fn rigid_glide_with(
+        &mut self,
+        id: NodeId,
+        raw: [f32; 2],
+        moving_hint: [bool; 2],
+        reflow_only: [bool; 2],
+        hold_corr: [bool; 2],
+        wake_direct: bool,
+    ) -> ([f32; 2], [bool; 2]) {
         let (t, frame) = (self.t, self.frame);
         let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
         if self.settled || self.reduced_motion || self.cpu_integer_rigid {
@@ -144,7 +160,9 @@ impl Glides {
                     // Seed `from_corr = round(prev_rigid) - rigid_now` so motion crossing a
                     // half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) continues from
                     // 10.0 px with zero jump and releases smoothly over the first 1 px.
-                    let (from_corr, travel) = if delta < RIGID_RELEASE_PX {
+                    let (from_corr, travel) = if hold_corr[a] {
+                        (if rc.abs() < RIGID_EPS { 0.0 } else { rc }, 0.0)
+                    } else if delta < RIGID_RELEASE_PX {
                         let fc = round(prev_raw) - raw[a];
                         (if fc.abs() < RIGID_EPS { 0.0 } else { fc }, 0.0)
                     } else {
@@ -171,10 +189,11 @@ impl Glides {
             if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a]) {
                 let (from_corr, travel) = match tr.phase[a] {
                     RigidPhase::Rest | RigidPhase::Settling { .. } => {
-                        (tr.corr[a], delta.min(RIGID_RELEASE_PX))
+                        (tr.corr[a], if hold_corr[a] { 0.0 } else { delta.min(RIGID_RELEASE_PX) })
                     }
                     RigidPhase::Moving { from_corr, travel } => {
-                        (from_corr, (travel + delta).min(RIGID_RELEASE_PX))
+                        let next_travel = if hold_corr[a] { travel } else { (travel + delta).min(RIGID_RELEASE_PX) };
+                        (from_corr, next_travel)
                     }
                 };
                 let u = (travel / RIGID_RELEASE_PX).clamp(0.0, 1.0);

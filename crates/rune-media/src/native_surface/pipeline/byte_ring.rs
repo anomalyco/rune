@@ -32,6 +32,8 @@ struct ByteSlot {
     staging_lost: u64,
     in_use: Weak<()>,
     exported: bool,
+    #[cfg(target_arch = "wasm32")]
+    owned: Arc<super::imported::OwnedPlanes>,
 }
 
 impl ByteSlot {
@@ -63,6 +65,8 @@ pub(in crate::native_surface::pipeline) struct UploadedByteSlot {
     pub(in crate::native_surface::pipeline) lease: Option<Arc<()>>,
     pub(in crate::native_surface::pipeline) reusable: bool,
     pub(in crate::native_surface::pipeline) retired_texture: Option<wgpu::Texture>,
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::native_surface::pipeline) owned: Option<Arc<super::imported::OwnedPlanes>>,
 }
 
 /// Per-renderer `wgpu::Texture` ring pool and sub-rectangle packing scratch for [`ByteFrame`]
@@ -140,6 +144,8 @@ impl ByteRingPool {
             for slot in &mut ring.slots {
                 if &slot.textures[0] == tex0 {
                     slot.exported = true;
+                    #[cfg(target_arch = "wasm32")]
+                    slot.owned.mark_exported();
                 }
             }
         }
@@ -290,6 +296,10 @@ impl ByteRingPool {
             .find(|s| s.matches_frame(frame, b, staging_lost))
         {
             existing.exported |= for_export;
+            #[cfg(target_arch = "wasm32")]
+            if for_export {
+                existing.owned.mark_exported();
+            }
             let lease = existing.in_use.upgrade().unwrap_or_else(|| {
                 let fresh = Arc::new(());
                 existing.in_use = Arc::downgrade(&fresh);
@@ -297,12 +307,16 @@ impl ByteRingPool {
             });
             let reusable = !existing.exported;
             let textures = existing.textures.clone();
+            #[cfg(target_arch = "wasm32")]
+            let owned = Some(Arc::clone(&existing.owned));
             ring.last_import_frame_gen = current_frame_gen;
             return Ok(UploadedByteSlot {
                 textures,
                 lease: Some(lease),
                 reusable,
                 retired_texture: None,
+                #[cfg(target_arch = "wasm32")]
+                owned,
             });
         }
 
@@ -344,11 +358,16 @@ impl ByteRingPool {
                 self.uploaded_luma_texels += _texels;
             }
             ring.last_import_frame_gen = current_frame_gen;
+            #[cfg(target_arch = "wasm32")]
+            let owned = (!for_export)
+                .then(|| super::imported::OwnedPlanes::new(textures.clone(), false));
             return Ok(UploadedByteSlot {
                 textures,
                 lease: None,
                 reusable: false,
                 retired_texture: None,
+                #[cfg(target_arch = "wasm32")]
+                owned,
             });
         };
 
@@ -426,6 +445,17 @@ impl ByteRingPool {
         }
 
         let lease = Arc::new(());
+        #[cfg(target_arch = "wasm32")]
+        let slot_owned = match slot_idx {
+            Some(idx) => {
+                let existing = &ring.slots[idx].owned;
+                if for_export {
+                    existing.mark_exported();
+                }
+                Arc::clone(existing)
+            }
+            None => super::imported::OwnedPlanes::new(textures.clone(), for_export),
+        };
         let new_slot = ByteSlot {
             textures: textures.clone(),
             frame: Arc::downgrade(frame),
@@ -435,6 +465,8 @@ impl ByteRingPool {
             staging_lost,
             in_use: Arc::downgrade(&lease),
             exported: for_export,
+            #[cfg(target_arch = "wasm32")]
+            owned: Arc::clone(&slot_owned),
         };
         match slot_idx {
             Some(idx) => ring.slots[idx] = new_slot,
@@ -471,6 +503,8 @@ impl ByteRingPool {
             lease: Some(lease),
             reusable: !for_export,
             retired_texture,
+            #[cfg(target_arch = "wasm32")]
+            owned: Some(slot_owned),
         })
     }
 }

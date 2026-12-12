@@ -14,6 +14,7 @@ mod phase;
 mod poll;
 mod step;
 
+pub(crate) use phase::pick_frozen_process;
 pub use phase::{PUBLISH_INTERVAL, PublishedPhase, WARMUP_INTERVAL};
 pub use step::step_lifecycle;
 
@@ -114,8 +115,11 @@ pub enum PanelEvent {
     Rest,
     ControlApplied {
         capture_after: Capture,
+        at: Instant,
+        raw_gen: u64,
         fallback_process: Option<ProcessMetrics>,
         fallback_history: Option<Box<ProcessHistory>>,
+        frozen_snapshot: Option<Rc<PanelSnapshot>>,
     },
     Poll {
         displayed: bool,

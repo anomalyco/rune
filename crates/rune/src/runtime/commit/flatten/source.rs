@@ -369,9 +369,13 @@ fn flatten_children_with_retained_siblings(
     if reg.has_staged_under(&retained_path) {
         return flatten_plain_children(children, env, t);
     }
-    let can_reuse = reg.is_staged_same_path(plan.retained_id, &retained_path)
-        && t.memo_ctx.committed_siblings.is_some()
-        && t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
+    let frozen_clear = t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
+    let same_live_path = reg.is_staged_same_path(plan.retained_id, &retained_path);
+    let can_reuse_live = same_live_path && t.memo_ctx.committed_siblings.is_some() && frozen_clear;
+    let can_reuse_parked = !same_live_path
+        && reg.is_staged_at_path(plan.retained_id, &retained_path)
+        && t.memo_ctx.parked.is_some()
+        && frozen_clear;
 
     let ranges = plan.ranges();
     let mut children_dirty = false;
@@ -387,8 +391,8 @@ fn flatten_children_with_retained_siblings(
                 built_id: built.id,
                 range_idx: next_range as u8,
             };
-            let reused = can_reuse
-                && memo_reuse::try_reuse_sibling_range(
+            let reuse = if can_reuse_live || can_reuse_parked {
+                memo_reuse::try_reuse_sibling_range(
                     key,
                     &it.as_slice()[..count],
                     idx,
@@ -396,11 +400,18 @@ fn flatten_children_with_retained_siblings(
                     t.path_buf,
                     child_inherited,
                     child_hover_within,
+                    can_reuse_live,
                     t.taffy,
                     t.nodes,
                     t.memo_ctx,
-                );
-            if reused {
+                )
+            } else {
+                memo_reuse::SiblingReuse::Miss
+            };
+            if reuse != memo_reuse::SiblingReuse::Miss {
+                if reuse == memo_reuse::SiblingReuse::Parked {
+                    children_dirty = true;
+                }
                 for _ in 0..count {
                     let _ = it.next();
                 }

@@ -18,8 +18,11 @@ use rune::time::Instant;
 use rune::{FrameGate, Waker};
 
 use crate::ui::PerfSpanEntry;
+use crate::ui::dock::PerfLayout;
+use crate::ui::memory_section::MemoryShapes;
 use crate::ui::ring::{CeilState, LiveRing};
 use crate::ui::snapshot::dur_ms;
+use crate::ui::stage_section::StageShapes;
 use crate::{
     FastPathsReport, HostAttribution, HostSpanHandle, HostSpanSummary, HostSpanTable,
     MonitorConfig, WindowMonitor, WindowSnapshot,
@@ -289,12 +292,37 @@ impl WindowMonitorSnapshot<'_> {
     }
 }
 
+/// Observer-owned passive `El::shape_with_rev` state for Column 2 (waterfall bars + hairline)
+/// and Column 3 (memory sparkline + composition bar), scoped per docked full layout
+/// (`BottomFull` vs `RightFull`) so simultaneous bottom/right views backed by one
+/// [`PerfObserverHandle`] keep independent shape specs and revision cells while paint-time reads
+/// stay decoupled from [`MonitorCore`]'s `RefCell`.
+struct HudShapes {
+    stages: [StageShapes; 2],
+    memory: [MemoryShapes; 2],
+}
+
+impl HudShapes {
+    fn new() -> Self {
+        Self {
+            stages: [StageShapes::new(), StageShapes::new()],
+            memory: [MemoryShapes::new(), MemoryShapes::new()],
+        }
+    }
+
+    #[inline]
+    const fn slot(layout: PerfLayout) -> usize {
+        if layout.is_right() { 1 } else { 0 }
+    }
+}
+
 /// Cloneable UI-thread handle binding `App::on_frame_observation_when` directly to one window's
-/// [`super::PerfPanelState`] and its passive `El::shape_with_rev` bar charts.
+/// [`super::PerfPanelState`] and its passive `El::shape_with_rev` HUD vector charts.
 #[derive(Clone)]
 pub struct PerfObserverHandle {
     pub(super) core: Rc<RefCell<MonitorCore>>,
     drawn_gen: Rc<Cell<u64>>,
+    hud_shapes: Rc<HudShapes>,
     spans: HostSpanHandle,
 }
 
@@ -323,6 +351,7 @@ impl PerfObserverHandle {
                 waker: None,
             })),
             drawn_gen: Rc::new(Cell::new(0)),
+            hud_shapes: Rc::new(HudShapes::new()),
             spans,
         }
     }
@@ -405,6 +434,19 @@ impl PerfObserverHandle {
     /// Passive live bar revision cell passed to `El::shape_with_rev`.
     pub(crate) fn drawn_gen(&self) -> Rc<Cell<u64>> {
         Rc::clone(&self.drawn_gen)
+    }
+
+    /// Passive `El::shape_with_rev` state for Column 2's Budget Waterfall shapes in `layout`.
+    #[inline]
+    pub(crate) fn stage_shapes(&self, layout: PerfLayout) -> &StageShapes {
+        &self.hud_shapes.stages[HudShapes::slot(layout)]
+    }
+
+    /// Passive `El::shape_with_rev` state for Column 3's memory sparkline and composition bar
+    /// in `layout`.
+    #[inline]
+    pub(crate) fn memory_shapes(&self, layout: PerfLayout) -> &MemoryShapes {
+        &self.hud_shapes.memory[HudShapes::slot(layout)]
     }
 
     #[inline]

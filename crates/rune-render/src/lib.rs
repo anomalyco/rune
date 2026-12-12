@@ -83,6 +83,8 @@ mod wgsl_minify;
 pub mod windfoil_metallib;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod owned_residency_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod webgl_shader_tests;
 
 use draw::RunKind;
@@ -320,18 +322,18 @@ macro_rules! def_renderer {
             $vis extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
             $vis bind_group: wgpu::BindGroup,
             $vis bind_layout: wgpu::BindGroupLayout,
-            $vis globals: wgpu::Buffer,
-            $vis atlas: wgpu::Texture,
+            $vis globals: rune_staging::OwnedBuffer,
+            $vis atlas: rune_staging::OwnedTexture,
             $vis uber: variant::Uber,
             $vis pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
             $vis pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
             $vis kinds: Vec<RunKind>,
             $vis lcd_frame: bool,
             $vis frame_wake: Option<Arc<rune_core::live::Wake>>,
-            $vis stand_in: wgpu::Texture,
+            $vis stand_in: rune_staging::OwnedTexture,
             $vis image_sampler: wgpu::Sampler,
-            $vis atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
-            $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
+            $vis atlas_pages: Vec<(rune_staging::OwnedTexture, wgpu::BindGroup)>,
+            $vis images: Vec<Option<(upload::ImageSlotTexture, wgpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -356,7 +358,7 @@ macro_rules! def_renderer {
             $vis prefer_backdrop_blit: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
-            $vis clear_quad: std::sync::OnceLock<wgpu::Buffer>,
+            $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
             $vis damage: std::sync::Mutex<damaged::DamageState>,
             $vis pose: Option<Box<pose::PoseGpuState>>,
             $vis layer_encode_passes: std::sync::atomic::AtomicU64,

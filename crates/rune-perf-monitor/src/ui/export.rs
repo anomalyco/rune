@@ -372,7 +372,7 @@ fn write_summary_json(
         }
         None => out.write_all(b"null")?,
     }
-    write!(out, ",\"frameCount\":{}}}", w.frames.len())?;
+    write!(out, ",\"frameCount\":{}}}", w.frame_count())?;
 
     out.write_all(b",\"process\":{\"status\":")?;
     write_json_str(out, snap.process.status.as_str())?;

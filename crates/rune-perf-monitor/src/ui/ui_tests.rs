@@ -869,13 +869,25 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
         .unwrap();
     assert_eq!(via_closure, 2);
 
-    // Projected PanelSnapshot aligns frame at_ms, memory sample at_ms, and rest reclaim at_ms
-    // against the same shared launch origin.
+    // Live published PanelSnapshot omits redundant WindowMetrics::frames (passive charts read
+    // LiveRing directly) while keeping worst/memory/rest timestamps aligned to launch origin.
     let pub_snap = panel.snapshot().unwrap();
-    assert!((pub_snap.window.frames[0].at_ms - 502.0).abs() < 1e-3);
-    assert!((pub_snap.window.frames[1].at_ms - 1_207.0).abs() < 1e-3);
+    assert!(pub_snap.window.frames.is_empty());
+    assert!((pub_snap.window.worst.unwrap().point.at_ms - 1_207.0).abs() < 1e-3);
     assert!((pub_snap.process.samples[0].at_ms - 1_500.0).abs() < 1e-3);
     assert!((pub_snap.process.last_rest_reclaim_at_ms.unwrap() - 2_000.0).abs() < 1e-3);
+
+    // Freezing populates full WindowMetrics::frames immediately (BEFORE polling) so charts never
+    // flash empty on the Live -> Frozen transition.
+    panel.control(Control::Freeze, now, &feed);
+    let frozen_immediate = panel.snapshot().unwrap();
+    assert_eq!(frozen_immediate.window.capture, Capture::Frozen);
+    assert_eq!(frozen_immediate.window.frames.len(), 2);
+    assert_eq!(frozen_immediate.window.frame_count(), 2);
+    assert!((frozen_immediate.window.frames[0].at_ms - 502.0).abs() < 1e-3);
+    assert!((frozen_immediate.window.frames[1].at_ms - 1_207.0).abs() < 1e-3);
+    let _out = panel.poll_with_clock(&mut feed, now, 2.05, true);
+    assert_eq!(panel.snapshot().unwrap().window.frames.len(), 2);
 
     // Seeded mode returns None / empty for live monitor accessors.
     panel.install_seeded(std::rc::Rc::new(PanelSnapshot::default()));
@@ -959,4 +971,16 @@ fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
     panel.control(Control::Clear, at_ms(base, 410), &feed);
     assert_eq!(gen_cell.get(), before_spike + 3);
     panel.close();
+}
+
+#[test]
+fn waterfall_classifies_input_and_motion_stages_under_host() {
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("input")),
+        Some(0)
+    );
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("motion")),
+        Some(0)
+    );
 }

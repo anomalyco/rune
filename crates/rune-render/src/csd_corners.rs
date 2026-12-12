@@ -28,7 +28,7 @@
 pub struct CsdCorners {
     pipeline: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
-    vertices: wgpu::Buffer,
+    vertices: rune_staging::OwnedBuffer,
     /// The radius, in device pixels, and target size `vertices` were written for.
     prepared: Option<(f32, (u32, u32))>,
 }
@@ -130,13 +130,13 @@ struct Vertex {
                 }
                 pipeline
             });
-        let vertices = device.create_buffer(&wgpu::BufferDescriptor {
+        let vertices = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rounded corners"),
             // Two corners, two triangles each, five values a vertex.
             size: 12 * stride,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         Self { pipeline, format, vertices, prepared: None }
     }
 

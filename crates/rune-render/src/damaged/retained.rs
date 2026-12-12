@@ -220,7 +220,7 @@ impl RetainedSpec {
 
 /// The window's allocated `"last frame"` texture and its hazard snapshot.
 pub struct Retained {
-    pub texture: wgpu::Texture,
+    pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
     pub view_format: wgpu::TextureFormat,
     pub blit_bind: Option<wgpu::BindGroup>,

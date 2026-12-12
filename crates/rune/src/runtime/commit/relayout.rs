@@ -258,6 +258,12 @@ impl RuntimeCore {
     /// was built, remounts virtual rows alone when only their window moved, else runs the view.
     pub(in crate::runtime) fn measure_commit(&mut self, app: &dyn ViewDriver, tx: &Tx) -> Measured {
         self.stats.reset_layout_pass();
+        // Flush cold `LayoutSeen` entries before choosing `Relayout` vs `measure()` so a
+        // resize-only relayout that triggers Pass 2 never hands pre-resize cold coordinates to a
+        // newly-conditional layout read.
+        self.commit
+            .layout_seen
+            .flush_cold_if_env_changed(self.viewport, self.env.scale);
         let (kind, blocker) = self.commit_kind_with_blocker(tx);
         if kind == CommitKind::Rebuild && let Some((path, blocker)) = blocker {
             blocker.warn_virtual_fallback(self.commit.watch.cause, &path);

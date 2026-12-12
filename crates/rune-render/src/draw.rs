@@ -534,6 +534,7 @@ impl Renderer {
     pub fn srgb_blend(&self) -> bool { self.srgb_blend }
 
     pub fn submit(&self, queue: &wgpu::Queue, mut encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        let enc_key = rune_staging::encoder_key(&encoder);
         self.before_submit(&mut encoder);
         #[cfg(feature = "media")]
         let index = if let Some(s) = &self.surfaces {
@@ -545,6 +546,7 @@ impl Renderer {
         };
         #[cfg(not(feature = "media"))]
         let index = queue.submit([encoder.finish()]);
+        rune_staging::flush_retired_for_encoder(enc_key);
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
         self.uploads.pinned_budget_atlases.unpin_all();
         index
@@ -605,6 +607,7 @@ impl Renderer {
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         owns_ring: bool,
     ) {
+        rune_staging::track_encoder(encoder);
         #[cfg(feature = "media")]
         let timestamps = timestamps.or_else(|| self.surfaces.as_ref().and_then(|s| s.timestamp_writes()));
         let layers_wrote_begin = self.encode_layers_timed_inner(encoder, timestamps.as_ref(), &mut |_, _| {});
