@@ -22,9 +22,9 @@ fn format_key_into(s: &KeyWithState, i: usize, buf: &mut String) {
         return;
     }
     if s.long_every > 0 && i.is_multiple_of(s.long_every) {
-        let _ = write!(buf, "{}-spilled-long-virtual-row-key-{i:04}", s.prefix);
+        write!(buf, "{}-spilled-long-virtual-row-key-{i:04}", s.prefix).unwrap();
     } else {
-        let _ = write!(buf, "{}{i}", s.prefix);
+        write!(buf, "{}{i}", s.prefix).unwrap();
     }
 }
 

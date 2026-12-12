@@ -271,11 +271,11 @@ fn mutations_invalidate_alt_layout_so_stale_rows_never_resurface() {
 
     warm_split_cache(&mut s);
     let prep = PreparedDiff::new(multi_hunk_diff());
-    let _ = s.adopt_prepared(prep);
+    assert!(s.adopt_prepared(prep).is_some());
     assert_split_matches_fresh(&mut s);
 
     warm_split_cache(&mut s);
-    let _ = s.take_files();
+    assert_eq!(s.take_files().len(), 2);
     assert!(!s.has_alt_layout(DiffMode::Split));
     assert_eq!(s.row_count(), 0);
 
