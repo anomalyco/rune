@@ -2,9 +2,7 @@
 //! Shaped-layout cache stale eviction budgets and oversized `parley::LayoutContext` scratch
 //! reset state machine.
 
-use super::Cache;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use super::Entry;
+use super::{Cache, Entry};
 
 /// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
 /// multi-MiB scratch vectors behind.
@@ -156,22 +154,48 @@ fn shrink_oversized_map<T>(cache: &mut Cache<T>, budget: usize) {
     }
 }
 
+/// Whether a cached layout entry is still pinned live by a mounted node (`Rc::strong_count > 1`).
+pub(super) trait CachePinned {
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        false
+    }
+}
+
+impl<T: ?Sized> CachePinned for std::rc::Rc<T> {
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        std::rc::Rc::strong_count(self) > 1
+    }
+}
+
+impl CachePinned for super::CachedElision {
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        std::rc::Rc::strong_count(&self.layout) > 1
+    }
+}
+
+#[cfg(test)]
+impl CachePinned for u32 {}
+
 /// Drops what `cache` hasn't used in the current commit (`age >= 1`) once stale entries plus
-/// hashbrown `map_bytes()` outgrow `budget` bytes, least recently used first. A view's layouts all
-/// share the commit it was last shown in, so the outgoing view enters the `budget` LRU immediately
-/// instead of stacking unbudgeted on top of it.
-pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
+/// hashbrown `map_bytes()` outgrow `budget` bytes, least recently used first, while preserving
+/// entries pinned live by mounted nodes (`CachePinned::is_pinned`, i.e. `Rc::strong_count > 1`).
+/// A view's layouts all share the commit it was last shown in, so the outgoing view enters the
+/// `budget` LRU immediately instead of stacking unbudgeted on top of it.
+pub(super) fn evict_to<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usize) {
     // Stale entry payloads + map table overhead are a subset of `heap_bytes()`; skip the bucket
     // scan when the whole cache fits inside `budget`.
     if cache.heap_bytes() <= budget {
         return;
     }
     shrink_oversized_map(cache, budget);
-    let stale = |used: u32| g.wrapping_sub(used) >= 1;
+    let stale = |e: &Entry<T>| g.wrapping_sub(e.used) >= 1 && !e.value.is_pinned();
     let entry_budget = budget.saturating_sub(cache.map_bytes());
     let total: usize = cache
         .values()
-        .filter(|e| stale(e.used))
+        .filter(|e| stale(e))
         .map(|e| e.cost as usize)
         .sum();
     if total <= entry_budget {
@@ -179,7 +203,7 @@ pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
     }
     let mut ages: Vec<(u32, usize)> = cache
         .values()
-        .filter(|e| stale(e.used))
+        .filter(|e| stale(e))
         .map(|e| (g.wrapping_sub(e.used), e.cost as usize))
         .collect();
     ages.sort_unstable_by_key(|a| a.0);
@@ -196,6 +220,9 @@ pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
     }
     let mut room = entry_budget.saturating_sub(younger);
     cache.retain(|_, e| {
+        if e.value.is_pinned() {
+            return true;
+        }
         let (age, cost) = (g.wrapping_sub(e.used), e.cost as usize);
         age < cutoff
             || age == cutoff && cost <= room && {

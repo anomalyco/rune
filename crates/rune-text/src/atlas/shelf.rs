@@ -144,6 +144,11 @@ impl Shelf {
         self.x > 1 || self.y > 1 || self.h > 0
     }
 
+    #[inline]
+    pub(super) fn prev_live_texels(&self) -> u32 {
+        self.prev_live_texels
+    }
+
     /// Rows `[0, y1)` holding every glyph placed since the last reset, with the gutter below.
     pub(super) fn used_rows(&self) -> Option<(u32, u32)> {
         self.non_empty()
@@ -271,7 +276,11 @@ impl Atlas {
         if blanks > MAX_BLANKS {
             self.map.retain(|_, v| !matches!(v, Residency::Blank));
         }
-        self.outline_fills = outline_fills;
+        self.clear_page_gpu_only(page);
+        if !outline_fills {
+            self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
+            self.outline_fills = false;
+        }
         if let Some(queue) = self.fills.get_mut(page) {
             queue.clear();
         }

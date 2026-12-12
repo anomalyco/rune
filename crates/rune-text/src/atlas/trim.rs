@@ -148,6 +148,76 @@ impl Atlas {
         }
     }
 
+    /// Minimum used rows on `page 0` (`1024 × 2048 = 2 MiB` CPU shadow) before an idle,
+    /// low-density page 0 is compacted/reset on `ColdTrim` or `GiveBackUnused`.
+    pub(crate) const PAGE0_RECLAIM_MIN_ROWS: u32 = 1024;
+
+    fn page_busy_for_reclaim(&self, page: usize) -> bool {
+        if self.fills.get(page).is_some_and(|q| !q.is_empty()) {
+            return true;
+        }
+        if page == 0 {
+            self.dirty.is_some()
+                || self.sparse.has_pending_work()
+                || self.sparse.external_data
+        } else {
+            self.pages.get(page - 1).is_some_and(|p| {
+                p.dirty.is_some()
+                    || p.sparse.has_pending_work()
+                    || p.sparse.external_data
+            })
+        }
+    }
+
+    /// Reclaims idle overflow pages (`page >= 1`) and sparsely populated idle `page 0` buffers on
+    /// `ColdTrim` (`trim_after_view_close`) and `GiveBackUnused` (`rest`).
+    ///
+    /// - Evicts any `Use::Idle` overflow page (`page >= 1`) with zero dirty rows, pending fills,
+    ///   or external writes, and pops all trailing empty `Use::Idle` overflow pages so their GPU
+    ///   textures and 4 MiB CPU shadows release immediately.
+    /// - Resets `Use::Idle` `page 0` when `used_rows >= 1024`, live density is `< 12.5%`, and
+    ///   zero dirty rows, pending fills, or external writes exist.
+    pub(crate) fn reclaim_idle_pages(&mut self) {
+        for p in 1..self.page_count() {
+            let s = self.shelf(p);
+            if s.used == super::shelf::Use::Idle
+                && s.non_empty()
+                && !self.page_busy_for_reclaim(p)
+            {
+                self.evict_page(p);
+            }
+        }
+        let mut popped = false;
+        while self.page_count() > 1 {
+            let last = self.page_count() - 1;
+            let s = self.shelf(last);
+            if s.used != super::shelf::Use::Idle
+                || s.non_empty()
+                || self.page_busy_for_reclaim(last)
+            {
+                break;
+            }
+            self.pages.pop();
+            if self.fills.len() > self.page_count() {
+                self.fills.truncate(self.page_count());
+            }
+            popped = true;
+        }
+        let used_rows = self.page_used_rows(0);
+        let live = u64::from(self.shelf.live_texels.max(self.shelf.prev_live_texels()));
+        let area = u64::from(used_rows).saturating_mul(u64::from(ATLAS_SIZE));
+        if self.shelf.used == super::shelf::Use::Idle
+            && self.shelf.non_empty()
+            && used_rows >= Self::PAGE0_RECLAIM_MIN_ROWS
+            && live.saturating_mul(8) < area
+            && !self.page_busy_for_reclaim(0)
+        {
+            self.evict_page(0);
+        } else if popped {
+            self.sync_gauge();
+        }
+    }
+
     /// Shrinks post-eviction glyph atlas CPU shadow buffers, lookup tables, fill queues, and the
     /// GPU outline texel store using 2× hysteresis without evicting any live glyph, disturbing
     /// externally written pages, or forcing a GPU re-upload.
@@ -250,6 +320,7 @@ impl Atlas {
         self.page0_rev = 0;
         self.page0_drained_rev = 0;
         self.map = GlyphMap::default();
+        self.gpu_only_counts = [0; super::MAX_OVERFLOW_PAGES];
         self.outline_fills = false;
         self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();

@@ -184,10 +184,14 @@ impl TextSystem {
             let g = self.generation.wrapping_sub(1);
             match mode {
                 TrimMode::IdleRest => {
-                    self.layouts.retain(|_, e| e.used == g);
-                    self.paragraphs.retain(|_, e| e.used == g);
-                    self.elisions.retain(|_, e| e.used == g);
-                    self.runs.retain(|_, e| e.used == g);
+                    self.layouts
+                        .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.paragraphs
+                        .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.elisions
+                        .retain(|_, e| e.used == g || Rc::strong_count(&e.value.layout) > 1);
+                    self.runs
+                        .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                 }
                 TrimMode::LocalMeasurer => {
                     self.layouts
@@ -321,6 +325,9 @@ impl TextSystem {
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
+        if matches!(mode, TrimMode::IdleRest | TrimMode::ColdTrim) {
+            self.atlas.reclaim_idle_pages();
+        }
         self.atlas.trim_unused();
         if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
             self.evict_unused_color_glyphs(true);

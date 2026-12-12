@@ -231,13 +231,31 @@ impl Measurement<'_> {
         {
             new_scroll_end += 1;
         }
+        let runtime_ptr = std::sync::Arc::as_ptr(self.live_clock) as usize;
+        let scroll_id = nodes[new_scroll_idx].id;
+        let scroll_taffy = nodes[new_scroll_idx].taffy;
+        let clean_prev_range = (scroll_id != NodeId(0))
+            .then(|| {
+                validation::lookup_clean_scrollport(
+                    runtime_ptr,
+                    scroll_id,
+                    scroll_taffy,
+                    self.commits,
+                    emit_boundary.old_scroll_idx,
+                    emit_boundary.old_scroll_end,
+                )
+            })
+            .flatten();
         if let Err(blocker) = validate_interior_subtree(
             taffy,
             nodes,
             new_scroll_idx,
             new_scroll_end,
             &new_plan_indices,
+            reused,
+            clean_prev_range,
         ) {
+            validation::invalidate_clean_scrollport(runtime_ptr, scroll_id);
             return Err((blocker, Some(new_scroll_idx)));
         }
         if emit_boundary.layout_reads.interior_shadows_deferred_reads(
@@ -417,8 +435,17 @@ impl Measurement<'_> {
 
         propagate_spine_first_baseline(taffy, nodes, new_scroll_idx);
 
-        if any_kept && self.committing {
-            text.touch_kept_layouts();
+        let _ = any_kept;
+        let final_scroll_id = nodes[new_scroll_idx].id;
+        if self.committing && final_scroll_id != NodeId(0) {
+            validation::record_clean_scrollport(validation::CleanScrollport {
+                runtime_ptr,
+                scroll_id: final_scroll_id,
+                scroll_taffy,
+                commit: self.commits,
+                scroll_idx: new_scroll_idx,
+                scroll_end: new_scroll_end,
+            });
         }
         self.stats.layout_nodes = nodes.len();
         if self.committing {
