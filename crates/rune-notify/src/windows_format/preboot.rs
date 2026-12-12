@@ -1,5 +1,5 @@
 //! Explicit state machines for the background Windows toast-removal worker: worker startup and
-//! apartment-failure backoff ([`WorkerGateState`]), bounded queue coalescing, and per-AUMID
+//! bounded queue coalescing and per-AUMID
 //! pre-launch Action Center history reconciliation ([`PrebootHistoryTracker`]).
 
 use super::removal::{push_unique_pair, push_unique_string};
@@ -11,8 +11,10 @@ pub(crate) const REMOVAL_QUEUE_CAP: usize = 256;
 /// dropping a wedged pending batch.
 pub(crate) const HISTORY_OPEN_MAX_RETRIES: u8 = 3;
 /// Calls skipped between OS thread-spawn retries when worker thread creation fails transiently.
+#[cfg(test)]
 pub(crate) const WORKER_SPAWN_COOLDOWN_CALLS: u16 = 64;
 /// Maximum OS thread-spawn failures before permanently disabling background history removal.
+#[cfg(test)]
 pub(crate) const WORKER_SPAWN_MAX_FAILURES: u8 = 3;
 /// Maximum distinct `AppUserModelID`s tracked concurrently in [`PrebootHistoryTracker`].
 pub(crate) const MAX_TRACKED_AUMIDS: usize = 8;
@@ -20,6 +22,7 @@ pub(crate) const MAX_TRACKED_AUMIDS: usize = 8;
 pub(crate) const PREBOOT_PROBE_MAX_RETRIES: u8 = 3;
 
 /// Explicit lifecycle and backoff state machine for the background WinRT removal worker thread.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WorkerGateState {
     #[default]
@@ -32,6 +35,7 @@ pub(crate) enum WorkerGateState {
     Disabled,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerGateEvent {
     AcquireForSend,
@@ -41,6 +45,7 @@ pub(crate) enum WorkerGateEvent {
     ApartmentFailed,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerGateDecision {
     UseRunning,
@@ -48,6 +53,7 @@ pub(crate) enum WorkerGateDecision {
     DropDisabled,
 }
 
+#[cfg(test)]
 pub(crate) fn step_worker_gate(
     state: &mut WorkerGateState,
     event: WorkerGateEvent,
@@ -142,6 +148,10 @@ pub(crate) struct PrebootHistoryTracker {
 }
 
 impl PrebootHistoryTracker {
+    pub(crate) const fn new() -> Self {
+        Self { apps: Vec::new() }
+    }
+
     fn state_mut(&mut self, app: &str) -> &mut AppPrebootState {
         if let Some(idx) = self.apps.iter().position(|(a, _)| a == app) {
             return &mut self.apps[idx].1;

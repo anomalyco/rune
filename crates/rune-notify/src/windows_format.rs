@@ -6,17 +6,19 @@
 use std::fmt::{self, Write as _};
 use std::marker::PhantomData;
 
+mod mta;
 mod preboot;
 mod removal;
 
 #[cfg(target_os = "windows")]
+pub(crate) use mta::{MtaDispatcher, MtaTask};
+#[cfg(target_os = "windows")]
 pub(crate) use preboot::{
     HISTORY_OPEN_MAX_RETRIES, PrebootHistoryTracker, REMOVAL_QUEUE_CAP, RemovalEffect,
-    RemovalEvent, WorkerGateDecision, WorkerGateEvent, WorkerGateState, coalesce_queued_event,
-    coalesce_removal_effects, step_preboot_history, step_worker_gate,
+    RemovalEvent, coalesce_queued_event, coalesce_removal_effects, step_preboot_history,
 };
 #[cfg(target_os = "windows")]
-pub(crate) use removal::TrackedToast;
+pub(crate) use removal::{ActivationGate, TrackedToast};
 pub(crate) use removal::{EventToken, PostedTracker};
 
 use super::{

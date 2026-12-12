@@ -2,6 +2,8 @@
 //! post-sequence ledger.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     DEFAULT_CLICK_RETENTION, DEFAULT_GROUP, MAX_CLICK_RETENTION, clamp_click_retention, toast_key,
@@ -29,6 +31,37 @@ impl EventToken {
     #[cfg(test)]
     pub(crate) const fn is_attached(&self) -> bool {
         self.token.is_some()
+    }
+}
+
+/// Shared lock-free liveness flag paired with a Windows `ToastHandle` and its `Activated`
+/// callback closure.
+///
+/// Removing, replacing, evicting, or failing a toast calls [`Self::cancel`] synchronously on the
+/// caller thread before asynchronous `RemoveActivated` runs on the WinRT MTA worker, so any late
+/// `Activated` callback arriving in that race window is silently suppressed instead of delivering
+/// a click for an already-removed notification.
+#[derive(Clone, Debug)]
+pub(crate) struct ActivationGate {
+    live: Arc<AtomicBool>,
+}
+
+impl ActivationGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            live: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Marks the toast handle as inactive so any in-flight or late `Activated` callback is
+    /// dropped immediately.
+    pub(crate) fn cancel(&self) {
+        self.live.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` while this toast handle has not been removed, replaced, evicted, or failed.
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
     }
 }
 
@@ -275,6 +308,22 @@ impl<T> PostedTracker<T> {
         let mut idx = 0;
         while idx < self.entries.len() {
             if self.entries[idx].tag == tag {
+                if let Some(old) = self.entries.remove(idx) {
+                    removed.push(old);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
+    /// Removes and returns all tracked entries matching both `tag` and `group`.
+    pub(crate) fn remove_tag_in_group(&mut self, tag: &str, group: &str) -> Vec<TrackedToast<T>> {
+        let mut removed = Vec::new();
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].tag == tag && self.entries[idx].group == group {
                 if let Some(old) = self.entries.remove(idx) {
                     removed.push(old);
                 }

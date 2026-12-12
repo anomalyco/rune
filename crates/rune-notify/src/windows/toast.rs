@@ -1,7 +1,6 @@
 //! Post, track, list, and remove this process's WinRT toast notifications.
 
-use std::sync::{Mutex, mpsc};
-use std::time::Duration;
+use std::sync::Mutex;
 
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
@@ -11,33 +10,40 @@ use windows::UI::Notifications::{
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::core::{HSTRING, IInspectable, Interface, Ref};
 
-use super::{SCHEME, app_id, decode, enter_winrt_apartment, notifier_permission, xml_with_images};
+use super::{
+    SCHEME, app_id, decode, notifier_permission, run_in_winrt_mta, try_run_in_winrt_mta_async,
+    try_run_in_winrt_mta_sync, xml_with_images,
+};
 use crate::windows_format::{
-    self, EventToken, HISTORY_OPEN_MAX_RETRIES, PostedTracker, PrebootHistoryTracker,
-    REMOVAL_QUEUE_CAP, RemovalEffect, RemovalEvent, TrackedToast, WorkerGateDecision,
-    WorkerGateEvent, WorkerGateState,
+    self, ActivationGate, EventToken, HISTORY_OPEN_MAX_RETRIES, PostedTracker,
+    PrebootHistoryTracker, REMOVAL_QUEUE_CAP, RemovalEffect, RemovalEvent, TrackedToast,
 };
 use crate::{Click, DeliveredNotification, Notification};
-
-const REMOVAL_BATCH_CAP: usize = 64;
-const HISTORY_RETRY_WAIT: Duration = Duration::from_millis(50);
 
 struct ToastHandle {
     /// Held so its `Activated` handler stays wired until detached.
     toast: ToastNotification,
     /// Event registration token returned by `ToastNotification::Activated`.
     activated: EventToken,
+    /// Shared liveness flag checked by the `Activated` closure to drop late clicks after removal.
+    gate: ActivationGate,
 }
 
 impl ToastHandle {
-    fn new(toast: ToastNotification, token: i64) -> Self {
+    fn new(toast: ToastNotification, token: i64, gate: ActivationGate) -> Self {
         Self {
             toast,
             activated: EventToken::new(token),
+            gate,
         }
     }
 
+    fn cancel(&self) {
+        self.gate.cancel();
+    }
+
     fn detach(&mut self) {
+        self.gate.cancel();
         let toast = &self.toast;
         self.activated.detach_with(|token| {
             toast.RemoveActivated(token).ok();
@@ -51,358 +57,350 @@ impl Drop for ToastHandle {
     }
 }
 
+fn cancel_all(entries: &[TrackedToast<ToastHandle>]) {
+    for entry in entries {
+        entry.handle.cancel();
+    }
+}
+
 fn detach_all(entries: Vec<TrackedToast<ToastHandle>>) {
     for mut entry in entries {
         entry.handle.detach();
     }
 }
 
-struct RemovalWorkerSlot {
-    gate: WorkerGateState,
-    tx: Option<mpsc::SyncSender<RemovalEvent>>,
-    overflow: Vec<RemovalEvent>,
-    prior_failures: u8,
+fn detach_sync(entries: Vec<TrackedToast<ToastHandle>>) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Err(failed_task) = try_run_in_winrt_mta_sync(Box::new(move || {
+        detach_all(entries);
+    })) {
+        // The persistent MTA worker is unavailable; avoid invoking `RemoveActivated` / COM
+        // `Release` on the caller thread outside a live MTA apartment.
+        std::mem::forget(failed_task);
+    }
 }
 
-impl RemovalWorkerSlot {
+fn detach_async(entries: Vec<TrackedToast<ToastHandle>>) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Err(failed_task) = try_run_in_winrt_mta_async(Box::new(move || {
+        detach_all(entries);
+    })) {
+        // The persistent MTA worker is unavailable; avoid invoking `RemoveActivated` / COM
+        // `Release` on the caller thread outside a live MTA apartment.
+        std::mem::forget(failed_task);
+    }
+}
+
+struct RemovalQueueState {
+    pending: Vec<RemovalEvent>,
+    scheduled: bool,
+    tracker: PrebootHistoryTracker,
+    history_failures: u8,
+}
+
+impl RemovalQueueState {
     const fn new() -> Self {
         Self {
-            gate: WorkerGateState::Unstarted,
-            tx: None,
-            overflow: Vec::new(),
-            prior_failures: 0,
+            pending: Vec::new(),
+            scheduled: false,
+            tracker: PrebootHistoryTracker::new(),
+            history_failures: 0,
         }
     }
 }
 
-/// Serializes `post()`'s `reserve_post_seq + notifier.Show + commit_post` against the background
-/// worker's `has_*_posted_after + Remove*` WinRT calls so `Show` and `Remove*` are strictly
-/// linearizable without ever blocking UI-thread `remove()` or `remove_group()`.
-///
-/// Lock order when nested: always `WINRT_MUTEX` before `POSTED`.
-static WINRT_MUTEX: Mutex<()> = Mutex::new(());
+/// All WinRT toast operations (`post`, `delivered`, `detach_all`, and Action Center history
+/// removals) run on the single persistent WinRT MTA dispatcher (`WINRT_MTA`), so `Show` and
+/// `Remove*` are strictly serialized without holding any mutex across WinRT COM calls or user
+/// activation callbacks.
 static POSTED: Mutex<PostedTracker<ToastHandle>> = Mutex::new(PostedTracker::new());
-static REMOVAL_WORKER: Mutex<RemovalWorkerSlot> = Mutex::new(RemovalWorkerSlot::new());
+static REMOVAL_QUEUE: Mutex<RemovalQueueState> = Mutex::new(RemovalQueueState::new());
 
-struct WorkerExitGuard {
-    clean_exit: bool,
+fn enqueue_removal(cmd: RemovalEvent) {
+    let should_schedule = {
+        let mut queue = REMOVAL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        windows_format::coalesce_queued_event(&mut queue.pending, cmd, REMOVAL_QUEUE_CAP);
+        if queue.scheduled {
+            false
+        } else {
+            queue.scheduled = true;
+            true
+        }
+    };
+    if should_schedule && try_run_in_winrt_mta_async(Box::new(drain_removal_batch)).is_err() {
+        let mut queue = REMOVAL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.scheduled = false;
+    }
 }
 
-impl Drop for WorkerExitGuard {
+struct RemovalDrainGuard {
+    finished: bool,
+}
+
+impl Drop for RemovalDrainGuard {
     fn drop(&mut self) {
-        if self.clean_exit {
+        if self.finished {
             return;
         }
-        let mut slot = REMOVAL_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-        let prior = slot.prior_failures;
-        slot.tx = None;
-        windows_format::step_worker_gate(
-            &mut slot.gate,
-            WorkerGateEvent::ChannelDisconnected {
-                prior_failures: prior,
-            },
-        );
-        slot.prior_failures = prior.saturating_add(1);
+        let reschedule = {
+            let mut queue = REMOVAL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.pending.is_empty() {
+                queue.scheduled = false;
+                false
+            } else {
+                true
+            }
+        };
+        if reschedule && try_run_in_winrt_mta_async(Box::new(drain_removal_batch)).is_err() {
+            let mut queue = REMOVAL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            queue.scheduled = false;
+        }
     }
 }
 
-fn send_removal(cmd: RemovalEvent) {
-    let mut slot = REMOVAL_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    let decision =
-        windows_format::step_worker_gate(&mut slot.gate, WorkerGateEvent::AcquireForSend);
-    let mut spawn_prior = match decision {
-        WorkerGateDecision::DropDisabled => return,
-        WorkerGateDecision::SpawnNow { prior_failures } => Some(prior_failures),
-        WorkerGateDecision::UseRunning => None,
+fn drain_removal_batch() {
+    let mut guard = RemovalDrainGuard { finished: false };
+    let (mut batch, mut tracker, mut history_failures) = {
+        let mut queue = REMOVAL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.pending.is_empty() {
+            queue.scheduled = false;
+            guard.finished = true;
+            return;
+        }
+        (
+            std::mem::take(&mut queue.pending),
+            std::mem::take(&mut queue.tracker),
+            queue.history_failures,
+        )
     };
 
-    if spawn_prior.is_none() {
-        if let Some(tx) = slot.tx.as_ref() {
-            match tx.try_send(cmd) {
-                Ok(()) => return,
-                Err(mpsc::TrySendError::Full(full_cmd)) => {
-                    windows_format::coalesce_queued_event(
-                        &mut slot.overflow,
-                        full_cmd,
-                        REMOVAL_QUEUE_CAP,
-                    );
-                    return;
-                }
-                Err(mpsc::TrySendError::Disconnected(disconnected_cmd)) => {
-                    windows_format::coalesce_queued_event(
-                        &mut slot.overflow,
-                        disconnected_cmd,
-                        REMOVAL_QUEUE_CAP,
-                    );
-                    slot.tx = None;
-                    let prior = slot.prior_failures;
-                    windows_format::step_worker_gate(
-                        &mut slot.gate,
-                        WorkerGateEvent::ChannelDisconnected {
-                            prior_failures: prior,
-                        },
-                    );
-                    slot.prior_failures = prior.saturating_add(1);
-                    return;
-                }
+    let mut retry_batch = false;
+    crate::caught("a toast removal", (), || {
+        let Ok(history) = ToastNotificationManager::History() else {
+            history_failures = history_failures.saturating_add(1);
+            if history_failures >= HISTORY_OPEN_MAX_RETRIES {
+                batch.clear();
+                history_failures = 0;
+            } else {
+                retry_batch = true;
             }
-        } else {
-            spawn_prior = Some(slot.prior_failures);
-        }
-    }
+            return;
+        };
+        history_failures = 0;
 
-    let prior_failures = spawn_prior.unwrap_or(0);
-    let (tx, rx) = mpsc::sync_channel::<RemovalEvent>(REMOVAL_QUEUE_CAP);
-    if tx.try_send(cmd).is_err() {
-        return;
-    }
-    if std::thread::Builder::new()
-        .name("rune-toast-remove".into())
-        .spawn(move || run_removal_worker(rx))
-        .is_ok()
-    {
-        windows_format::step_worker_gate(&mut slot.gate, WorkerGateEvent::SpawnSucceeded);
-        slot.prior_failures = 0;
-        slot.tx = Some(tx);
-    } else {
-        windows_format::step_worker_gate(
-            &mut slot.gate,
-            WorkerGateEvent::SpawnFailed { prior_failures },
-        );
-        slot.prior_failures = prior_failures.saturating_add(1);
-    }
-}
-
-fn take_overflow_events(target: &mut Vec<RemovalEvent>) {
-    let drained = {
-        let mut slot = REMOVAL_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut slot.overflow)
-    };
-    for ev in drained {
-        windows_format::coalesce_queued_event(target, ev, REMOVAL_QUEUE_CAP);
-    }
-}
-
-fn run_removal_worker(rx: mpsc::Receiver<RemovalEvent>) {
-    let mut exit_guard = WorkerExitGuard { clean_exit: false };
-    let Some(_apartment) = enter_winrt_apartment() else {
-        let mut slot = REMOVAL_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-        slot.tx = None;
-        slot.overflow.clear();
-        windows_format::step_worker_gate(&mut slot.gate, WorkerGateEvent::ApartmentFailed);
-        exit_guard.clean_exit = true;
-        return;
-    };
-
-    let mut tracker = PrebootHistoryTracker::default();
-    let mut pending_events: Vec<RemovalEvent> = Vec::new();
-    let mut effects: Vec<RemovalEffect> = Vec::new();
-    let mut history_failures: u8 = 0;
-
-    loop {
-        if pending_events.is_empty() {
-            take_overflow_events(&mut pending_events);
-        }
-        if pending_events.is_empty() {
-            let Ok(first) = rx.recv() else {
-                exit_guard.clean_exit = true;
-                return;
-            };
-            windows_format::coalesce_queued_event(&mut pending_events, first, REMOVAL_QUEUE_CAP);
-        } else if history_failures > 0 {
-            match rx.recv_timeout(HISTORY_RETRY_WAIT) {
-                Ok(next) => {
-                    windows_format::coalesce_queued_event(
-                        &mut pending_events,
-                        next,
-                        REMOVAL_QUEUE_CAP,
-                    );
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    exit_guard.clean_exit = true;
-                    return;
-                }
-            }
+        let mut effects: Vec<RemovalEffect> = Vec::new();
+        for event in batch.drain(..) {
+            windows_format::coalesce_removal_effects(
+                &mut effects,
+                0,
+                windows_format::step_preboot_history(&mut tracker, event),
+            );
         }
 
-        for _ in 0..REMOVAL_BATCH_CAP {
-            match rx.try_recv() {
-                Ok(next) => {
-                    windows_format::coalesce_queued_event(
-                        &mut pending_events,
-                        next,
-                        REMOVAL_QUEUE_CAP,
-                    );
-                }
-                Err(_) => break,
-            }
-        }
-        take_overflow_events(&mut pending_events);
-
-        crate::caught("a toast removal", (), || {
-            let Ok(history) = ToastNotificationManager::History() else {
-                history_failures = history_failures.saturating_add(1);
-                if history_failures >= HISTORY_OPEN_MAX_RETRIES {
-                    pending_events.clear();
-                    history_failures = 0;
-                }
-                return;
-            };
-            history_failures = 0;
-
-            effects.clear();
-            for event in pending_events.drain(..) {
-                windows_format::coalesce_removal_effects(
-                    &mut effects,
-                    0,
-                    windows_format::step_preboot_history(&mut tracker, event),
-                );
-            }
-
-            let mut idx = 0;
-            while idx < effects.len() {
-                let effect = effects[idx].clone();
-                idx += 1;
-                match effect {
-                    RemovalEffect::RemoveGroupedTag {
-                        app,
-                        seq,
-                        tag,
-                        group,
-                    } => {
-                        let _winrt = WINRT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-                        let superseded = POSTED
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .has_tag_posted_after(&tag, &group, seq);
-                        if !superseded {
-                            history
-                                .RemoveGroupedTagWithId(
-                                    &HSTRING::from(&tag),
-                                    &HSTRING::from(&group),
-                                    &HSTRING::from(&app),
-                                )
-                                .ok();
-                        }
+        let mut idx = 0;
+        while idx < effects.len() {
+            let effect = effects[idx].clone();
+            idx += 1;
+            match effect {
+                RemovalEffect::RemoveGroupedTag {
+                    app,
+                    seq,
+                    tag,
+                    group,
+                } => {
+                    let (superseded, stale) = {
+                        let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
+                        let superseded = posted.has_tag_posted_after(&tag, &group, seq);
+                        let stale = if superseded {
+                            Vec::new()
+                        } else {
+                            let stale = posted.remove_tag_in_group(&tag, &group);
+                            cancel_all(&stale);
+                            stale
+                        };
+                        (superseded, stale)
+                    };
+                    if !stale.is_empty() {
+                        detach_all(stale);
                     }
-                    RemovalEffect::RemoveGroup {
-                        app,
-                        seq,
-                        group,
-                        detached_tags,
-                    } => {
-                        let group_superseded = {
-                            let _winrt = WINRT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-                            let superseded = POSTED
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .has_group_posted_after(&group, seq);
-                            let app_h = HSTRING::from(&app);
-                            let group_h = HSTRING::from(&group);
-                            if !superseded {
-                                history.RemoveGroupWithId(&group_h, &app_h).ok();
-                            } else {
-                                for tag in &detached_tags {
-                                    let tag_superseded = POSTED
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .has_tag_posted_after(tag, &group, seq);
-                                    if !tag_superseded {
-                                        history
-                                            .RemoveGroupedTagWithId(
-                                                &HSTRING::from(tag),
-                                                &group_h,
-                                                &app_h,
-                                            )
-                                            .ok();
-                                    }
-                                }
-                            }
-                            superseded
-                        };
-                        if group_superseded {
-                            windows_format::coalesce_removal_effects(
-                                &mut effects,
-                                idx,
-                                windows_format::step_preboot_history(
-                                    &mut tracker,
-                                    RemovalEvent::ResolveSupersededGroup { app, seq, group },
-                                ),
-                            );
-                        }
+                    if !superseded {
+                        history
+                            .RemoveGroupedTagWithId(
+                                &HSTRING::from(&tag),
+                                &HSTRING::from(&group),
+                                &HSTRING::from(&app),
+                            )
+                            .ok();
                     }
-                    RemovalEffect::QueryHistory { app } => {
-                        let read_complete = || -> Option<Vec<(String, String)>> {
-                            let list = history.GetHistoryWithId(&HSTRING::from(&app)).ok()?;
-                            let count = list.Size().ok()?;
-                            let mut entries = Vec::with_capacity(count as usize);
-                            for i in 0..count {
-                                let toast = list.GetAt(i).ok()?;
-                                let tag = toast.Tag().ok()?.to_string_lossy();
-                                let group = toast.Group().ok()?.to_string_lossy();
-                                entries.push((tag, group));
+                }
+                RemovalEffect::RemoveGroup {
+                    app,
+                    seq,
+                    group,
+                    detached_tags,
+                } => {
+                    let (superseded, stale) = {
+                        let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
+                        let superseded = posted.has_group_posted_after(&group, seq);
+                        let stale = if superseded {
+                            Vec::new()
+                        } else {
+                            let stale = posted.remove_group(&group);
+                            cancel_all(&stale);
+                            stale
+                        };
+                        (superseded, stale)
+                    };
+                    if !stale.is_empty() {
+                        detach_all(stale);
+                    }
+                    let app_h = HSTRING::from(&app);
+                    let group_h = HSTRING::from(&group);
+                    if !superseded {
+                        history.RemoveGroupWithId(&group_h, &app_h).ok();
+                    } else {
+                        for tag in &detached_tags {
+                            let (tag_superseded, stale_tag) = {
+                                let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
+                                let tag_superseded =
+                                    posted.has_tag_posted_after(tag, &group, seq);
+                                let stale_tag = if tag_superseded {
+                                    Vec::new()
+                                } else {
+                                    let stale_tag = posted.remove_tag_in_group(tag, &group);
+                                    cancel_all(&stale_tag);
+                                    stale_tag
+                                };
+                                (tag_superseded, stale_tag)
+                            };
+                            if !stale_tag.is_empty() {
+                                detach_all(stale_tag);
                             }
-                            Some(entries)
-                        };
-                        let follow_up = match read_complete() {
-                            Some(entries) => RemovalEvent::HistoryLoaded { app, entries },
-                            None => RemovalEvent::HistoryLoadFailed { app },
-                        };
+                            if !tag_superseded {
+                                history
+                                    .RemoveGroupedTagWithId(
+                                        &HSTRING::from(tag),
+                                        &group_h,
+                                        &app_h,
+                                    )
+                                    .ok();
+                            }
+                        }
                         windows_format::coalesce_removal_effects(
                             &mut effects,
                             idx,
-                            windows_format::step_preboot_history(&mut tracker, follow_up),
+                            windows_format::step_preboot_history(
+                                &mut tracker,
+                                RemovalEvent::ResolveSupersededGroup { app, seq, group },
+                            ),
                         );
                     }
                 }
+                RemovalEffect::QueryHistory { app } => {
+                    let read_complete = || -> Option<Vec<(String, String)>> {
+                        let list = history.GetHistoryWithId(&HSTRING::from(&app)).ok()?;
+                        let count = list.Size().ok()?;
+                        let mut entries = Vec::with_capacity(count as usize);
+                        for i in 0..count {
+                            let toast = list.GetAt(i).ok()?;
+                            let tag = toast.Tag().ok()?.to_string_lossy();
+                            let group = toast.Group().ok()?.to_string_lossy();
+                            entries.push((tag, group));
+                        }
+                        Some(entries)
+                    };
+                    let follow_up = match read_complete() {
+                        Some(entries) => RemovalEvent::HistoryLoaded { app, entries },
+                        None => RemovalEvent::HistoryLoadFailed { app },
+                    };
+                    windows_format::coalesce_removal_effects(
+                        &mut effects,
+                        idx,
+                        windows_format::step_preboot_history(&mut tracker, follow_up),
+                    );
+                }
             }
-        });
+        }
+    });
+
+    let reschedule = {
+        let mut queue = REMOVAL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.tracker = tracker;
+        queue.history_failures = history_failures;
+        if retry_batch {
+            let newer = std::mem::take(&mut queue.pending);
+            for ev in batch {
+                windows_format::coalesce_queued_event(&mut queue.pending, ev, REMOVAL_QUEUE_CAP);
+            }
+            for ev in newer {
+                windows_format::coalesce_queued_event(&mut queue.pending, ev, REMOVAL_QUEUE_CAP);
+            }
+        }
+        if queue.pending.is_empty() {
+            queue.scheduled = false;
+            false
+        } else {
+            true
+        }
+    };
+    guard.finished = true;
+    if reschedule && try_run_in_winrt_mta_async(Box::new(drain_removal_batch)).is_err() {
+        let mut queue = REMOVAL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.scheduled = false;
     }
 }
 
 pub(crate) fn set_click_retention(max: usize) -> usize {
     let (applied, evicted) = {
         let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-        posted.set_limit(max)
+        let (applied, evicted) = posted.set_limit(max);
+        cancel_all(&evicted);
+        (applied, evicted)
     };
     if !evicted.is_empty() {
-        let _apartment = enter_winrt_apartment();
-        detach_all(evicted);
+        detach_sync(evicted);
     }
     applied
 }
 
 pub(crate) fn post(n: &Notification) -> bool {
     let Some(app) = app_id() else { return false };
-    let Some(_apartment) = enter_winrt_apartment() else {
-        return false;
-    };
+    let notification = n.clone();
+    run_in_winrt_mta(move || post_on_mta(&app, &notification)).unwrap_or(false)
+}
+
+fn post_on_mta(app: &str, n: &Notification) -> bool {
     let tag = windows_format::toast_key(&n.id);
     let group = windows_format::toast_group(n.group.as_deref());
-    let Ok(Some((notifier, mut handle))) = prepare_toast(&app, n, &tag, &group) else {
+    let Ok(Some((notifier, mut handle))) = prepare_toast(app, n, &tag, &group) else {
         return false;
     };
-    let (shown, displaced) = {
-        let _winrt = WINRT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let post_seq = POSTED
+    // Release `POSTED` before `notifier.Show` so no toast lock is held across WinRT COM calls or
+    // any reentrant activation callback.
+    let post_seq = POSTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve_post_seq(&tag, &group);
+    let (shown, displaced) = if notifier.Show(&handle.toast).is_ok() {
+        let displaced = {
+            let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
+            let displaced = posted.commit_post(post_seq, n.id.clone(), tag, group, handle);
+            cancel_all(&displaced);
+            displaced
+        };
+        (true, displaced)
+    } else {
+        handle.cancel();
+        POSTED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .reserve_post_seq(&tag, &group);
-        if notifier.Show(&handle.toast).is_ok() {
-            let displaced = POSTED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .commit_post(post_seq, n.id.clone(), tag, group, handle);
-            (true, displaced)
-        } else {
-            POSTED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .cancel_reserved_post(post_seq, &tag, &group);
-            handle.detach();
-            (false, Vec::new())
-        }
+            .cancel_reserved_post(post_seq, &tag, &group);
+        handle.detach();
+        (false, Vec::new())
     };
     if !displaced.is_empty() {
         detach_all(displaced);
@@ -445,29 +443,37 @@ fn prepare_toast(
     // With a scheme the body's click comes back as a link; a button's still comes here, unless
     // the install's activator takes it (`serve`).
     let links = scheme.is_some();
+    let gate = ActivationGate::new();
+    let click_gate = gate.clone();
+    let click_id = n.id.clone();
     let token = toast.Activated(&TypedEventHandler::new(
-        move |sender: Ref<ToastNotification>, args: Ref<IInspectable>| {
-            // A WinRT event runs on COM's thread: a panic must not unwind through it, so it is logged
-            // and this one click is dropped.
+        move |_sender: Ref<ToastNotification>, args: Ref<IInspectable>| {
+            // A WinRT event runs on COM's thread: a panic must not unwind through it, so it is
+            // logged and this one click is dropped.
             crate::caught("a toast click", Ok(()), || -> windows::core::Result<()> {
-                let tag = sender.ok()?.Tag()?.to_string_lossy();
+                if !click_gate.is_live() {
+                    return Ok(());
+                }
                 let args = args.ok()?.cast::<ToastActivatedEventArgs>()?;
                 let mut info = decode(&args.Arguments()?.to_string_lossy());
                 if links && !info.iter().any(|(k, _)| k == crate::ACTION) {
                     return Ok(());
                 }
                 info.extend(typed(&args));
-                let id = POSTED
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .id_for_tag(&tag)
-                    .map_or(tag, str::to_owned);
-                crate::deliver(Click { id, info });
+                if !click_gate.is_live() {
+                    return Ok(());
+                }
+                // Dispatch with zero toast locks held so reentrant `post()`/`remove()` calls from
+                // the user's `on_click` handler cannot deadlock.
+                crate::deliver(Click {
+                    id: click_id.clone(),
+                    info,
+                });
                 Ok(())
             })
         },
     ))?;
-    Ok(Some((notifier, ToastHandle::new(toast, token))))
+    Ok(Some((notifier, ToastHandle::new(toast, token, gate))))
 }
 
 /// What the toast's text boxes held, under `rune.input.<id>`.
@@ -505,16 +511,17 @@ pub(crate) fn remove(ids: &[&str]) {
     let Some(app) = app_id() else { return };
     let (seq, removed, known_pairs, unresolved_tags) = {
         let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-        posted.plan_remove(ids)
+        let planned = posted.plan_remove(ids);
+        cancel_all(&planned.1);
+        planned
     };
     if !removed.is_empty() {
-        let _apartment = enter_winrt_apartment();
-        detach_all(removed);
+        detach_async(removed);
     }
     if known_pairs.is_empty() && unresolved_tags.is_empty() {
         return;
     }
-    send_removal(RemovalEvent::Remove {
+    enqueue_removal(RemovalEvent::Remove {
         app,
         seq,
         known_pairs,
@@ -541,13 +548,14 @@ pub(crate) fn remove_group(group: &str) {
     let group_key = windows_format::toast_group(Some(group));
     let (seq, removed, detached_tags) = {
         let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-        posted.plan_remove_group(&group_key)
+        let planned = posted.plan_remove_group(&group_key);
+        cancel_all(&planned.1);
+        planned
     };
     if !removed.is_empty() {
-        let _apartment = enter_winrt_apartment();
-        detach_all(removed);
+        detach_async(removed);
     }
-    send_removal(RemovalEvent::RemoveGroup {
+    enqueue_removal(RemovalEvent::RemoveGroup {
         app,
         seq,
         group: group_key,
@@ -559,13 +567,14 @@ pub(crate) fn delivered() -> Vec<DeliveredNotification> {
     let Some(app) = app_id() else {
         return Vec::new();
     };
-    let Some(_apartment) = enter_winrt_apartment() else {
-        return Vec::new();
-    };
+    run_in_winrt_mta(move || delivered_on_mta(&app)).unwrap_or_default()
+}
+
+fn delivered_on_mta(app: &str) -> Vec<DeliveredNotification> {
     let Ok(history) = ToastNotificationManager::History() else {
         return Vec::new();
     };
-    let Ok(list) = history.GetHistoryWithId(&HSTRING::from(&app)) else {
+    let Ok(list) = history.GetHistoryWithId(&HSTRING::from(app)) else {
         return Vec::new();
     };
     let count = list.Size().unwrap_or(0);
