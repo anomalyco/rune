@@ -13,10 +13,21 @@ use crate::{
 use super::Uploads;
 use super::block_hash::{BLOCK, diff_shadow_with, diff_shadow_with_edges, same};
 use super::prefix::{
-    PrefixDecision, PrefixEnv, RejectReason, ShadowPrefixStamp, UploadPrefixProof,
-    check_release_boundary_guard, check_release_suffix_guard, next_patched_stream_gen,
-    prefix_at_layer_depth_zero, tail_layers_valid, validate_prefix_proof_with_mode,
+    MAX_UPLOAD_CLEAN_SPANS, PrefixDecision, PrefixEnv, RejectReason, ShadowPrefixStamp,
+    UploadCleanSpan, UploadPrefixProof, check_release_boundary_guard, check_release_suffix_guard,
+    next_patched_stream_gen, prefix_at_layer_depth_zero, tail_layers_valid,
+    validate_prefix_proof_with_mode,
 };
+
+fn admitted(prefix_len: usize, suffix_len: usize, guard_compared: u64) -> PrefixDecision {
+    PrefixDecision::Admitted {
+        prefix_len,
+        suffix_len,
+        clean_spans: [UploadCleanSpan::EMPTY; MAX_UPLOAD_CLEAN_SPANS],
+        span_count: 0,
+        guard_compared,
+    }
+}
 
 fn rect_inst(x: f32, y: f32, r: f32) -> Instance {
     Instance {
@@ -91,6 +102,8 @@ fn base_stamp(
         next_stream_gen: 12,
         prefix_len: 192,
         suffix_len: 0,
+        clean_spans: [UploadCleanSpan::EMPTY; MAX_UPLOAD_CLEAN_SPANS],
+        span_count: 0,
         prefix_has_layers: false,
         scale_bits: 2.0f32.to_bits(),
         paint_vp_bits: vp_bits,
@@ -262,11 +275,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
             &live,
             true,
         ),
-        PrefixDecision::Admitted {
-            prefix_len: 192,
-            suffix_len: 0,
-            guard_compared: 0,
-        }
+        admitted(192, 0, 0)
     );
 
     // 1. Non-UI upload or missing shadow baseline.
@@ -393,11 +402,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
                 &live,
                 true,
             ),
-            PrefixDecision::Admitted {
-                prefix_len: 192,
-                suffix_len: 0,
-                guard_compared: 0,
-            }
+            admitted(192, 0, 0)
         );
     }
     for mutate in [
@@ -627,11 +632,7 @@ fn validate_prefix_proof_admits_balanced_layered_prefixes_and_rejects_half_open_
             &live,
             true,
         ),
-        PrefixDecision::Admitted {
-            prefix_len: 192,
-            suffix_len: 0,
-            guard_compared: 0,
-        }
+        admitted(192, 0, 0)
     );
     assert_eq!(
         validate_prefix_proof_with_mode(
@@ -644,11 +645,7 @@ fn validate_prefix_proof_admits_balanced_layered_prefixes_and_rejects_half_open_
             &live,
             false,
         ),
-        PrefixDecision::Admitted {
-            prefix_len: 192,
-            suffix_len: 0,
-            guard_compared: 3,
-        }
+        admitted(192, 0, 3)
     );
 
     // 2. Half-open layer straddling `prefix_len` fails closed to `LayerOrEffectActive`.
@@ -725,11 +722,7 @@ fn validate_prefix_proof_admits_balanced_layered_prefixes_and_rejects_half_open_
             &live,
             true,
         ),
-        PrefixDecision::Admitted {
-            prefix_len: 192,
-            suffix_len: 0,
-            guard_compared: 0,
-        }
+        admitted(192, 0, 0)
     );
     let mut prefix_custom = env;
     prefix_custom.first_custom_layer_draw = 16;
@@ -886,23 +879,9 @@ fn validate_prefix_proof_suffix_guard_verification_and_mismatch_fallback() {
     };
 
     // 1. Admits both prefix and suffix in strict and release modes (3 + 3 guard comparisons).
-    assert_eq!(
-        check(&proof, &env, &live, true),
-        PrefixDecision::Admitted {
-            prefix_len: 128,
-            suffix_len: 96,
-            guard_compared: 0
-        }
-    );
+    assert_eq!(check(&proof, &env, &live, true), admitted(128, 96, 0));
     let rel_dec = check(&proof, &env, &live, false);
-    assert_eq!(
-        rel_dec,
-        PrefixDecision::Admitted {
-            prefix_len: 128,
-            suffix_len: 96,
-            guard_compared: 6
-        }
-    );
+    assert_eq!(rel_dec, admitted(128, 96, 6));
     let mut uploads = Uploads::default();
     uploads.record_prefix_upload_stats(rel_dec, live.len(), 32, 1, 1, 1);
     assert_eq!(uploads.prefix_stats.skipped_prefix_instances, 224);

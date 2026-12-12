@@ -37,7 +37,7 @@ fn prev_inh_cold_of<'a>(k: &'a PaintKeep, h: &Inh) -> &'a InhCold {
 
 /// Bit-for-bit equality check on the full inherited state (`Inh` + `InhCold` + optional
 /// `sticky_frame`) exported by container node `i` (previously `o`) to its children.
-fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> bool {
+pub(super) fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> bool {
     #[cfg(test)]
     rt.paint
         .fast
@@ -149,7 +149,7 @@ fn debug_assert_certified_slice(
 }
 
 impl RuntimeCore {
-    pub(super) fn compute_certified_upload_prefix(&self) -> (usize, usize, u64, bool) {
+    pub(super) fn compute_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
         let t = &self.paint.fast.upload_prefix;
         let k = &self.paint.keep;
         let tree_order = self.paint.fast.last_build_tree_order;
@@ -163,13 +163,13 @@ impl RuntimeCore {
             || k.instances.len() != t.prev_len
             || !self.cert_frame_preconditions()
         {
-            return (0, 0, 0, false);
+            return spans::CertifiedUploadRanges::EMPTY;
         }
         #[cfg(debug_assertions)]
         if k.check_mismatches != t.check_mismatches_before
             || k.verify_mismatches != t.verify_mismatches_before
         {
-            return (0, 0, 0, false);
+            return spans::CertifiedUploadRanges::EMPTY;
         }
 
         let n = self.tree.nodes.len();
@@ -183,7 +183,7 @@ impl RuntimeCore {
                     || self.paint.order_first.len() != n + 1
                     || self.paint.order_next.len() != n))
         {
-            return (0, 0, 0, false);
+            return spans::CertifiedUploadRanges::EMPTY;
         }
 
         #[cfg(test)]
@@ -324,49 +324,102 @@ impl RuntimeCore {
             cur = Some(fc);
         }
 
+        let total_len = self.instances.len();
+        let shared_len = total_len.min(k.instances.len());
         let suffix_floor = frontier
             .max(custom_suffix_floor)
             .max(t.prev_loop_dirty_max_end);
-        let max_possible_suffix = self.instances.len().saturating_sub(suffix_floor);
-        let suffix_len =
-            if frontier.saturating_add(max_possible_suffix) >= MIN_UPLOAD_PREFIX_INSTANCES {
-                self.compute_certified_upload_suffix(n, tree_order, suffix_floor)
-            } else {
-                0
-            };
+        let max_possible_suffix = total_len.saturating_sub(suffix_floor);
+        let suffix_len = if total_len == k.instances.len()
+            && frontier.saturating_add(max_possible_suffix) >= MIN_UPLOAD_PREFIX_INSTANCES
+        {
+            self.compute_certified_upload_suffix(n, tree_order, suffix_floor)
+        } else {
+            0
+        };
 
-        if frontier.saturating_add(suffix_len) < MIN_UPLOAD_PREFIX_INSTANCES {
-            return (0, 0, proof_compared, false);
+        let suffix_start = total_len - suffix_len;
+        let interior_cap = if k.has_lifted {
+            k.recs
+                .first()
+                .map_or(0, |r| r.inst[1] as usize)
+                .min(shared_len)
+        } else {
+            shared_len
+        };
+        let win_end = suffix_start.min(interior_cap);
+        let (clean_spans, span_count, interior_has_layers) = self.collect_interior_clean_spans(
+            n,
+            tree_order,
+            frontier,
+            win_end,
+            (custom_limit_raw, custom_suffix_floor),
+            (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end),
+        );
+        prefix_has_layers |= interior_has_layers;
+
+        let ranges = spans::CertifiedUploadRanges {
+            prefix_len: frontier,
+            suffix_len,
+            clean_spans,
+            span_count,
+            proof_compared,
+            prefix_has_layers,
+        };
+        if ranges.total_clean_instances() < MIN_UPLOAD_PREFIX_INSTANCES {
+            return spans::CertifiedUploadRanges {
+                proof_compared,
+                ..spans::CertifiedUploadRanges::EMPTY
+            };
         }
 
         #[cfg(debug_assertions)]
         {
-            if frontier > 0 {
+            if ranges.prefix_len > 0 {
                 debug_assert_certified_slice(
                     "prefix",
                     &self.instances,
                     &k.instances,
                     0,
-                    frontier,
-                    Some(prefix_has_layers),
+                    ranges.prefix_len,
+                    Some(ranges.prefix_has_layers),
                 );
             }
-            if suffix_len > 0 {
-                let total = self.instances.len();
-                debug_assert_eq!(total, k.instances.len());
-                debug_assert!(frontier + suffix_len <= total);
+            for &sp in &ranges.clean_spans[..ranges.span_count as usize] {
+                debug_assert!(
+                    (sp.start as usize) >= ranges.prefix_len
+                        && (sp.end as usize) <= suffix_start.min(shared_len)
+                        && sp.start < sp.end,
+                    "clean span {:?} out of bounds (prefix={}, suffix={}, len={})",
+                    sp,
+                    ranges.prefix_len,
+                    ranges.suffix_len,
+                    total_len
+                );
+                debug_assert_certified_slice(
+                    "clean_span",
+                    &self.instances,
+                    &k.instances,
+                    sp.start as usize,
+                    sp.end as usize,
+                    Some(ranges.prefix_has_layers),
+                );
+            }
+            if ranges.suffix_len > 0 {
+                debug_assert_eq!(total_len, k.instances.len());
+                debug_assert!(ranges.prefix_len + ranges.suffix_len <= total_len);
                 debug_assert_certified_slice(
                     "suffix",
                     &self.instances,
                     &k.instances,
-                    total - suffix_len,
-                    total,
+                    total_len - ranges.suffix_len,
+                    total_len,
                     None,
                 );
             }
         }
 
-        (frontier, suffix_len, proof_compared, prefix_has_layers)
+        ranges
     }
 
     fn compute_certified_upload_suffix(
@@ -537,17 +590,56 @@ impl RuntimeCore {
                 return false;
             }
         }
-        if !k.prev_dot_cycles.is_empty()
-            && k.prev_dot_cycles
-                .iter()
-                .any(|kd| kd.node >= o && kd.node < was_end)
-        {
-            return false;
+        self.kept_dot_cycles_unchanged(i, end, o, was_end)
+    }
+
+    fn kept_dot_cycles_unchanged(&self, i: usize, end: usize, o: usize, was_end: usize) -> bool {
+        let k = &self.paint.keep;
+        if k.prev_dot_cycles.is_empty() && k.dot_cycles.is_empty() {
+            return true;
         }
-        if !k.dot_cycles.is_empty() && k.dot_cycles.iter().any(|kd| kd.node >= i && kd.node < end) {
-            return false;
+        let mut prev_it = k
+            .prev_dot_cycles
+            .iter()
+            .filter(|kd| kd.node >= o && kd.node < was_end);
+        let mut now_it = k
+            .dot_cycles
+            .iter()
+            .filter(|kd| kd.node >= i && kd.node < end);
+        loop {
+            match (prev_it.next(), now_it.next()) {
+                (None, None) => return true,
+                (Some(prev_kd), Some(now_kd)) => {
+                    if now_kd.node != i + (prev_kd.node - o) {
+                        return false;
+                    }
+                    match (&prev_kd.kind, &now_kd.kind) {
+                        (
+                            cycle::dot_cycle::KeptDotKind::Gpu(prev_g),
+                            cycle::dot_cycle::KeptDotKind::Gpu(now_g),
+                        ) => {
+                            if !prev_g.slot.same_painted_sample(
+                                &now_g.slot,
+                                self.clock,
+                                self.reduced_motion,
+                            ) {
+                                return false;
+                            }
+                        }
+                        (
+                            cycle::dot_cycle::KeptDotKind::Ca(prev_c),
+                            cycle::dot_cycle::KeptDotKind::Ca(now_c),
+                        ) => {
+                            if prev_c.after_instance != now_c.after_instance {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
         }
-        true
     }
 }
 

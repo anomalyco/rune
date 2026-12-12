@@ -70,7 +70,7 @@ pub fn classify_shadow_span(
     classify_shadow_span_counted(held, instances, span, scopes, outcome, &mut ignored)
 }
 
-pub(super) fn classify_shadow_span_counted(
+pub(in crate::upload) fn classify_shadow_span_counted(
     held: &[Instance],
     instances: &[Instance],
     span: std::ops::Range<usize>,

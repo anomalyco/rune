@@ -15,6 +15,8 @@ use super::*;
 
 #[path = "upload_prefix/certify.rs"]
 mod certify;
+#[path = "upload_prefix/spans.rs"]
+mod spans;
 
 /// Minimum instance count (and minimum combined skipped prefix + suffix) required to engage
 /// `PaintKeep` upload-prefix certification (`1` upload diff block = `64` instances).
@@ -129,9 +131,7 @@ impl RuntimeCore {
         &self,
         base: (u64, u64, usize),
         next_stream_gen: u64,
-        edges: (usize, usize),
-        prefix_has_layers: bool,
-        proof_compared_instances: u64,
+        ranges: spans::CertifiedUploadRanges,
         scale_bits: u32,
         paint_vp_bits: [u32; 2],
         text_emit_key: u64,
@@ -145,13 +145,15 @@ impl RuntimeCore {
             base_stream_gen: base.1,
             base_len: base.2,
             next_stream_gen,
-            prefix_len: edges.0,
-            suffix_len: edges.1,
-            prefix_has_layers,
+            prefix_len: ranges.prefix_len,
+            suffix_len: ranges.suffix_len,
+            clean_spans: ranges.clean_spans,
+            span_count: ranges.span_count,
+            prefix_has_layers: ranges.prefix_has_layers,
             scale_bits,
             paint_vp_bits,
             text_emit_key,
-            proof_compared_instances,
+            proof_compared_instances: ranges.proof_compared,
             strict_verify,
         }
     }
@@ -166,12 +168,17 @@ impl RuntimeCore {
         proof_compared_instances: u64,
     ) -> crate::render::UploadPrefixProof {
         let s = self.env.scale;
+        let ranges = spans::CertifiedUploadRanges {
+            prefix_len: edges.0,
+            suffix_len: edges.1,
+            prefix_has_layers,
+            proof_compared: proof_compared_instances,
+            ..spans::CertifiedUploadRanges::EMPTY
+        };
         self.make_upload_prefix_proof_with_meta(
             base,
             next_stream_gen,
-            edges,
-            prefix_has_layers,
-            proof_compared_instances,
+            ranges,
             s.to_bits(),
             [(self.viewport.0 * s).to_bits(), (self.viewport.1 * s).to_bits()],
             self.text.emit_key(),
@@ -326,7 +333,7 @@ impl RuntimeCore {
         let Some(pending) = t.pending_build else {
             return;
         };
-        let (prefix_len, suffix_len, compared, prefix_has_layers) = if pending.eligible
+        let ranges = if pending.eligible
             && pending.paint_count == self.paint_count()
             && pending.keep_frame == self.paint.keep.frame
             && pending.nodes_gen == self.tree.nodes_gen()
@@ -334,9 +341,9 @@ impl RuntimeCore {
         {
             self.compute_certified_upload_prefix()
         } else {
-            (0, 0, 0, false)
+            spans::CertifiedUploadRanges::EMPTY
         };
-        let base = if prefix_len > 0 || suffix_len > 0 {
+        let base = if ranges.has_clean_ranges() {
             (t.prev_paint, t.prev_stream_gen, t.prev_len)
         } else {
             (0, 0, 0)
@@ -344,9 +351,7 @@ impl RuntimeCore {
         let proof = self.make_upload_prefix_proof_with_meta(
             base,
             t.active_stream_gen,
-            (prefix_len, suffix_len),
-            prefix_has_layers,
-            compared,
+            ranges,
             pending.scale_bits,
             pending.paint_vp_bits,
             pending.text_emit_key,

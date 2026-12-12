@@ -4,10 +4,17 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{DeviceKey, Instance, Kind, Renderer};
+use crate::{DeviceKey, Instance, Renderer};
 
 use super::Uploads;
-use super::block_hash::same;
+
+mod spans;
+pub use spans::{
+    MAX_NORMALIZED_CLEAN_SPANS, MAX_UPLOAD_CLEAN_SPANS, UploadCleanSpan, UploadCleanSpans,
+    assert_prefix_matches_shadow, assert_span_matches_shadow, assert_suffix_matches_shadow,
+    check_release_boundary_guard, check_release_span_guard, check_release_suffix_guard,
+    prefix_at_layer_depth_zero, span_has_no_layers, tail_layers_valid,
+};
 
 const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 
@@ -25,7 +32,8 @@ pub fn next_patched_stream_gen() -> u64 {
     (1u64 << 63) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Certified proof from `PaintKeep` that leading `[0..prefix_len)` and optional trailing
+/// Certified proof from `PaintKeep` that leading `[0..prefix_len)`, optional interior
+/// same-offset `clean_spans[..span_count]`, and optional trailing
 /// `[new_len - suffix_len .. new_len)` instances match the prior UI stream bit-for-bit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadPrefixProof {
@@ -41,7 +49,13 @@ pub struct UploadPrefixProof {
     pub prefix_len: usize,
     /// Certified unchanged trailing `[new_len - suffix_len .. new_len)` count (`new_len == base_len`).
     pub suffix_len: usize,
-    /// Whether `[0..prefix_len)` may contain balanced `Kind::Layer..Kind::LayerEnd` scopes.
+    /// Certified unchanged same-offset interior spans (sorted, disjoint, strictly between
+    /// `prefix_len` and any trailing suffix; zero heap allocations).
+    pub clean_spans: [UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS],
+    /// Number of active entries in [`Self::clean_spans`] (`0..=MAX_UPLOAD_CLEAN_SPANS`).
+    pub span_count: u8,
+    /// Whether `[0..prefix_len)` or [`Self::clean_spans`] may contain balanced
+    /// `Kind::Layer..Kind::LayerEnd` scopes.
     pub prefix_has_layers: bool,
     /// Active scale (`f32::to_bits`).
     pub scale_bits: u32,
@@ -53,6 +67,30 @@ pub struct UploadPrefixProof {
     pub proof_compared_instances: u64,
     /// Force full bit-exact shadow assertion even outside debug builds.
     pub strict_verify: bool,
+}
+
+impl UploadPrefixProof {
+    /// Active interior clean spans slice (`0..=MAX_UPLOAD_CLEAN_SPANS`).
+    #[inline]
+    pub fn clean_spans(&self) -> &[UploadCleanSpan] {
+        let n = (self.span_count as usize).min(MAX_UPLOAD_CLEAN_SPANS);
+        &self.clean_spans[..n]
+    }
+
+    /// Whether this proof carries at least one non-empty leading prefix, interior span, or suffix.
+    #[inline]
+    pub const fn has_clean_ranges(&self) -> bool {
+        self.prefix_len > 0 || self.suffix_len > 0 || self.span_count > 0
+    }
+
+    /// Total certified unchanged instances across leading prefix, interior spans, and suffix.
+    #[inline]
+    pub fn total_clean_instances(&self) -> usize {
+        let interior: usize = self.clean_spans().iter().map(|s| s.len()).sum();
+        self.prefix_len
+            .saturating_add(self.suffix_len)
+            .saturating_add(interior)
+    }
 }
 
 /// Snapshot of renderer-owned buffer, device, atlas, image, surface, and layer epochs recorded
@@ -215,130 +253,14 @@ pub enum PrefixDecision {
     Admitted {
         prefix_len: usize,
         suffix_len: usize,
+        clean_spans: [UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS],
+        span_count: u8,
         guard_compared: u64,
     },
     Rejected {
         reason: RejectReason,
         guard_compared: u64,
     },
-}
-
-/// Returns `true` when the exclusive split boundary `prefix_len` lies outside every sorted,
-/// disjoint inclusive `(begin, end)` top-level layer scope (top-level layer depth `0`).
-#[inline]
-pub fn prefix_at_layer_depth_zero(scopes: &[(u32, u32)], prefix_len: usize) -> bool {
-    let p = u32::try_from(prefix_len).unwrap_or(u32::MAX);
-    let pos = scopes.partition_point(|&(_, end)| end < p);
-    scopes.get(pos).is_none_or(|&(begin, _)| begin >= p)
-}
-
-/// Returns `true` when `slice` has no `Effect`/`BackdropBlur` and balanced `Layer`/`LayerEnd` pairs.
-#[inline]
-pub fn tail_layers_valid(slice: &[Instance]) -> bool {
-    let mut depth = 0u32;
-    for inst in slice {
-        match inst.kind() {
-            Some(Kind::Layer) => depth += 1,
-            Some(Kind::LayerEnd) => {
-                let Some(next) = depth.checked_sub(1) else {
-                    return false;
-                };
-                depth = next;
-            }
-            Some(Kind::Effect | Kind::BackdropBlur) => return false,
-            _ => {}
-        }
-    }
-    depth == 0
-}
-
-#[cold]
-#[inline(never)]
-fn panic_range_shadow_mismatch(
-    label: &str,
-    instances: &[Instance],
-    held: &[Instance],
-    start: usize,
-    end: usize,
-) -> ! {
-    let bad = (start..end)
-        .find(|&idx| !same(&instances[idx..=idx], &held[idx..=idx]))
-        .unwrap_or(start);
-    panic!(
-        "rune-render: verified upload {label} mismatch at instance {bad}/{end}: \
-         live={:?} shadow={:?}",
-        instances[bad], held[bad]
-    );
-}
-
-/// Asserts `[0..prefix_len)` is bit-for-bit identical to `Baseline::Shadow`.
-#[inline]
-pub fn assert_prefix_matches_shadow(instances: &[Instance], held: &[Instance], prefix_len: usize) {
-    if prefix_len > 0 && !same(&instances[..prefix_len], &held[..prefix_len]) {
-        panic_range_shadow_mismatch("prefix", instances, held, 0, prefix_len);
-    }
-}
-
-/// Asserts `[len - suffix_len .. len)` is bit-for-bit identical to `Baseline::Shadow`.
-#[inline]
-pub fn assert_suffix_matches_shadow(instances: &[Instance], held: &[Instance], suffix_len: usize) {
-    let end = instances.len();
-    let start = end.saturating_sub(suffix_len);
-    if suffix_len > 0 && !same(&instances[start..end], &held[start..end]) {
-        panic_range_shadow_mismatch("suffix", instances, held, start, end);
-    }
-}
-
-#[inline]
-fn check_release_range_guard(
-    instances: &[Instance],
-    held: &[Instance],
-    start: usize,
-    len: usize,
-) -> (bool, u64) {
-    if len == 0 {
-        return (true, 0);
-    }
-    let pts = [start, start + len / 2, start + len - 1];
-    let mut compared = 0u64;
-    for (k, &idx) in pts.iter().enumerate() {
-        if pts[..k].contains(&idx) {
-            continue;
-        }
-        compared += 1;
-        if !same(&instances[idx..=idx], &held[idx..=idx]) {
-            return (false, compared);
-        }
-    }
-    (true, compared)
-}
-
-/// Cheap `O(1)` release boundary spot-check (`0`, `prefix_len / 2`, `prefix_len - 1`) returning
-/// `(all_matched, instances_compared)`.
-#[inline]
-pub fn check_release_boundary_guard(
-    instances: &[Instance],
-    held: &[Instance],
-    prefix_len: usize,
-) -> (bool, u64) {
-    check_release_range_guard(instances, held, 0, prefix_len)
-}
-
-/// Cheap `O(1)` release suffix spot-check (`start`, `start + suffix_len / 2`, `len - 1`)
-/// returning `(all_matched, instances_compared)`.
-#[inline]
-pub fn check_release_suffix_guard(
-    instances: &[Instance],
-    held: &[Instance],
-    suffix_len: usize,
-) -> (bool, u64) {
-    if suffix_len == 0 {
-        return (true, 0);
-    }
-    if instances.len() != held.len() || suffix_len > instances.len() {
-        return (false, 0);
-    }
-    check_release_range_guard(instances, held, instances.len() - suffix_len, suffix_len)
 }
 
 /// Validates `proof` fail-closed against `held`, `held_paint`, `shadow_stamp`, and `env`.
@@ -384,7 +306,7 @@ pub fn validate_prefix_proof_with_mode(
         reason,
         guard_compared: 0,
     };
-    let Some(proof) = proof.filter(|p| p.prefix_len > 0 || p.suffix_len > 0) else {
+    let Some(proof) = proof.filter(|p| p.has_clean_ranges()) else {
         return PrefixDecision::NoCandidate;
     };
     if !is_ui {
@@ -407,20 +329,18 @@ pub fn validate_prefix_proof_with_mode(
         || held_paint != Some(proof.base_paint)
         || stamp.stream_gen != proof.base_stream_gen
         || held.len() != proof.base_len
-        || proof.prefix_len > instances.len().min(held.len())
-        || (proof.suffix_len > 0
-            && (instances.len() != held.len()
-                || proof.prefix_len.saturating_add(proof.suffix_len) > instances.len()))
     {
         return rej(RejectReason::StreamOrPaintMismatch);
     }
-    let suffix_start = instances.len() - proof.suffix_len;
+    let Some(suffix_start) = spans::validate_clean_spans_bounds(proof, instances.len(), held.len())
+    else {
+        return rej(RejectReason::StreamOrPaintMismatch);
+    };
     if env.target_viewport != stamp.target_viewport
         || proof.paint_vp_bits != stamp.paint_vp_bits
         || proof.scale_bits != stamp.scale_bits
         || env.srgb_mode != stamp.srgb_mode
-        || env.first_custom_layer_draw < proof.prefix_len
-        || (proof.suffix_len > 0 && env.last_custom_layer_draw_end > suffix_start)
+        || !spans::clean_spans_clear_of_custom_draws(proof, env, suffix_start)
     {
         return rej(RejectReason::SurfaceOrEnvChanged);
     }
@@ -440,43 +360,31 @@ pub fn validate_prefix_proof_with_mode(
     let baseline_layered = !stamp.nonlayered || !env.baseline_nonlayered;
     let layer_ok = !stamp.has_effect_or_backdrop
         && !env.baseline_has_effect_or_backdrop
-        && (!baseline_layered
-            || baseline_top_scopes.is_some_and(|scopes| {
-                !scopes.is_empty()
-                    && prefix_at_layer_depth_zero(scopes, proof.prefix_len)
-                    && (proof.suffix_len == 0 || prefix_at_layer_depth_zero(scopes, suffix_start))
-                    && (proof.prefix_has_layers
-                        || scopes
-                            .first()
-                            .is_none_or(|&(begin, _)| (begin as usize) >= proof.prefix_len))
-            }))
-        && tail_layers_valid(&instances[proof.prefix_len..suffix_start]);
+        && spans::clean_spans_layers_valid(
+            proof,
+            instances,
+            baseline_layered,
+            baseline_top_scopes,
+            suffix_start,
+        );
     if !layer_ok {
         return rej(RejectReason::LayerOrEffectActive);
     }
-    let guard_compared = if full_assert {
-        assert_prefix_matches_shadow(instances, held, proof.prefix_len);
-        assert_suffix_matches_shadow(instances, held, proof.suffix_len);
-        0
-    } else {
-        let (p_ok, p_cmp) = check_release_boundary_guard(instances, held, proof.prefix_len);
-        let (ok, total_cmp) = if p_ok {
-            let (s_ok, s_cmp) = check_release_suffix_guard(instances, held, proof.suffix_len);
-            (s_ok, p_cmp + s_cmp)
-        } else {
-            (false, p_cmp)
+    let guard_compared =
+        match spans::verify_clean_spans_against_shadow(proof, instances, held, full_assert) {
+            Ok(cmp) => cmp,
+            Err(total_cmp) => {
+                return PrefixDecision::Rejected {
+                    reason: RejectReason::GuardMismatch,
+                    guard_compared: total_cmp,
+                };
+            }
         };
-        if !ok {
-            return PrefixDecision::Rejected {
-                reason: RejectReason::GuardMismatch,
-                guard_compared: total_cmp,
-            };
-        }
-        total_cmp
-    };
     PrefixDecision::Admitted {
         prefix_len: proof.prefix_len,
         suffix_len: proof.suffix_len,
+        clean_spans: proof.clean_spans,
+        span_count: proof.span_count,
         guard_compared,
     }
 }
@@ -516,10 +424,17 @@ impl Uploads {
             PrefixDecision::Admitted {
                 prefix_len,
                 suffix_len,
+                clean_spans,
+                span_count,
                 guard_compared,
             } => {
                 s.prefix_hits += 1;
-                ((prefix_len + suffix_len) as u64, guard_compared)
+                let interior: usize = clean_spans
+                    [..(span_count as usize).min(MAX_UPLOAD_CLEAN_SPANS)]
+                    .iter()
+                    .map(|sp| sp.len())
+                    .sum();
+                ((prefix_len + suffix_len + interior) as u64, guard_compared)
             }
             PrefixDecision::Rejected {
                 reason,

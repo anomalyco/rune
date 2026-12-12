@@ -37,7 +37,7 @@ pub use block_hash::{
 pub use head_control::PlainSubmitPinGuard;
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
-pub use prefix::{UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
+pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
 pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
 
@@ -656,9 +656,7 @@ impl Renderer {
                 .uploads
                 .next_prefix
                 .as_ref()
-                .is_some_and(|(p, expected)| {
-                    *expected == id && (p.prefix_len > 0 || p.suffix_len > 0)
-                });
+                .is_some_and(|(p, expected)| *expected == id && p.has_clean_ranges());
         let prefix_env = has_prefix_candidate.then(|| {
             self.build_prefix_env(
                 viewport,

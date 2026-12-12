@@ -69,15 +69,15 @@ pub struct Uploads {
     pub atlas_resets: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
-    /// Certified unchanged same-offset prefix proof paired with `(ptr, len)` for the next UI frame.
+    /// Certified unchanged same-offset prefix/span proof paired with `(ptr, len)` for the next UI frame.
     pub next_prefix: Option<(prefix::UploadPrefixProof, (usize, usize))>,
     /// Renderer-side epoch stamp recorded when the active UI `Baseline::Shadow` was installed.
     pub shadow_stamp: Option<prefix::ShadowPrefixStamp>,
-    /// Cumulative prefix-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
+    /// Cumulative prefix/span-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
     pub prefix_stats: prefix::UploadPrefixStats,
     /// Monotonic epoch identifying the active cumulative `prefix_stats` interval.
     pub stats_epoch: u64,
-    /// Force bit-for-bit `[0..prefix_len)` shadow assertions even outside `debug_assertions`.
+    /// Force bit-for-bit clean prefix/span/suffix shadow assertions even outside `debug_assertions`.
     pub strict_prefix_check: bool,
     /// The last `prepare` wrote only a loop-only frame's slots.
     pub patched: bool,
