@@ -1222,6 +1222,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (target === document.body || target === document.documentElement || target === document) return activeOwned;
         return false;
     };
+    const isPasteKeyChord = event => {
+        const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
+        return (chord && event.key?.toLowerCase?.() === 'v') || (event.shiftKey && event.key === 'Insert');
+    };
     const handleAppImePaste = event => {
         if (h.disposed || event.defaultPrevented || handledPastes.has(event)) return;
         if (!isAppImeField(h.field)) return;
@@ -1425,6 +1429,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // mirrored a11y `<button>` or `<p>`), browsers target that `paste` event at the selection's
     // container rather than the hidden textarea; catch those non-editable pastes on `a11y` and
     // `document` through the shared delivery path while leaving native inputs and other islands alone.
+    listen(a11y, 'keydown', event => {
+        if (h.disposed || h.syncing || h.autoscroll || event.isComposing || event.keyCode === 229) return;
+        if (!isAppImeField(h.field) || isEditableElement(rawTarget(event))) return;
+        if (isPasteKeyChord(event)) clearMiddlePasteSuppression(h);
+    });
     listen(a11y, 'paste', handleAppImePaste);
     listen(document, 'paste', handleAppImePaste);
     // Synchronous copy support for read-only `El::selectable` selections (`Edit › Copy` / ⌘C).
@@ -1877,9 +1886,6 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 if ((tag === 'BUTTON' || tag === 'A') && (event.key === 'Enter' || event.key === ' ') && !event.ctrlKey && !event.metaKey && !event.altKey) return;
                 const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
                 const nav = ['Escape', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
-                if (isAppImeField(h.field) && ((chord && event.key.toLowerCase() === 'v') || (event.shiftKey && event.key === 'Insert'))) {
-                    clearMiddlePasteSuppression(h);
-                }
                 if (!chord && !nav.includes(event.key)) return;
                 if (isAppImeField(h.field) && chord && event.key.toLowerCase() === 'v') return;
                 const browser = browserShortcut(event, false);

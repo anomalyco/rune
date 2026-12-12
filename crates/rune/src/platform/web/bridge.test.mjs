@@ -10968,6 +10968,27 @@ test('appIme paste targeting an a11y mirror button or text node delivers text, h
         assert.deepEqual(events, [{ kind: 'paste', text: 'after ctrl+v', html: '', image: false, files: [] }]);
         events.length = 0;
 
+        // Ordinary mode: Ctrl+V, Cmd+V, and Shift+Insert on a focused a11y mirror button also clear
+        // suppressMiddlePaste so the following paste event is not discarded.
+        for (const chordEv of [
+            { target: btn, key: 'v', code: 'KeyV', ctrlKey: true },
+            { target: btn, key: 'v', code: 'KeyV', metaKey: true },
+            { target: btn, key: 'Insert', code: 'Insert', shiftKey: true },
+        ]) {
+            doc.activeElement = btn;
+            bridge.syncAutoscroll(h, true);
+            bridge.syncAutoscroll(h, false);
+            assert.equal(h.suppressMiddlePaste, true);
+            assert.equal(dispatchKeydown(h.a11y, chordEv), false);
+            assert.equal(h.suppressMiddlePaste, false, `mirror keydown must clear suppressMiddlePaste for ${chordEv.key}`);
+            const { ev: mirrorAfter, isPrevented: mirrorAfterPrevented } = makePasteEvent(btn, `mirror-${chordEv.key}`);
+            h.a11y.dispatchEvent(mirrorAfter);
+            assert.equal(mirrorAfterPrevented(), true);
+            assert.deepEqual(events, [{ kind: 'paste', text: `mirror-${chordEv.key}`, html: '', image: false, files: [] }]);
+            events.length = 0;
+        }
+        doc.activeElement = h.textarea;
+
         // 7. Native host inputs, textareas, and contenteditable elements are never hijacked even while appIme is active.
         const hostInput = doc.createElement('input');
         const hostTextarea = doc.createElement('textarea');
@@ -11108,6 +11129,24 @@ test('appIme a11y mirror paste isolates embedded islands, supports page mode, an
         pageCtx.doc.dispatchEvent(pEv);
         assert.equal(pagePrevented, true);
         assert.deepEqual(pageCtx.events, [{ kind: 'paste', text: 'page-paste', html: '', image: false, files: [] }]);
+        pageCtx.events.length = 0;
+
+        // Page mode: Ctrl+V / Cmd+V on a focused a11y mirror button clears suppressMiddlePaste too.
+        pageCtx.doc.activeElement = pBtn;
+        bridge.syncAutoscroll(pageCtx.h, true);
+        bridge.syncAutoscroll(pageCtx.h, false);
+        assert.equal(pageCtx.h.suppressMiddlePaste, true);
+        assert.equal(dispatchKeydown(pageCtx.h.a11y, { target: pBtn, key: 'v', code: 'KeyV', metaKey: true }), false);
+        assert.equal(pageCtx.h.suppressMiddlePaste, false);
+        let pageAfterPrevented = false;
+        pageCtx.h.a11y.dispatchEvent({
+            type: 'paste',
+            target: pBtn,
+            clipboardData: { getData: m => (m === 'text/plain' ? 'page-after-cmd-v' : ''), items: [], files: [] },
+            preventDefault() { pageAfterPrevented = true; },
+        });
+        assert.equal(pageAfterPrevented, true);
+        assert.deepEqual(pageCtx.events, [{ kind: 'paste', text: 'page-after-cmd-v', html: '', image: false, files: [] }]);
     } finally {
         bridge.destroy(pageCtx.h);
     }
