@@ -43,8 +43,10 @@ impl crate::overlay::OverlayCore {
         #[cfg(not(target_os = "macos"))]
         {
             let monitor = self
-                .live_window()
-                .and_then(|w| w.current_monitor())
+                .pinned_monitor
+                .as_ref()
+                .and_then(|p| event_loop.available_monitors().find(|m| m == p))
+                .or_else(|| self.live_window().and_then(|w| w.current_monitor()))
                 .or_else(|| crate::overlay::placement::monitor(event_loop, &self.options.display));
             let scale = self
                 .live_window()
@@ -224,14 +226,16 @@ impl crate::overlay::OverlayCore {
                 {
                     let phys = crate::overlay::surface::overlay_rescale_size(next, scale, self.max_phys_dim());
                     if let Some(el) = event_loop && self.position_owner.is_managed() {
-                        if let Some(pos) = crate::overlay::placement::position_for_live_window(
+                        if let Some((pos, mon)) = crate::overlay::placement::position_for_live_window(
                             el,
                             &window,
                             self.at,
                             &self.options,
                             self.follow_pointer_sample(),
                             self.pointer_edge,
+                            self.pinned_monitor.as_ref(),
                         ) {
+                            self.pinned_monitor = Some(mon);
                             crate::platform::win32::set_window_rect(&window, (pos.x, pos.y), phys);
                             self.origin = Some(pos);
                             self.sync_origin(app.rt_mut(), &window);
@@ -311,15 +315,17 @@ impl crate::overlay::OverlayCore {
         let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) else { return };
         if let Some(el) = event_loop
             && self.position_owner.is_managed()
-            && let Some(pos) = crate::overlay::placement::position_for_live_window(
+            && let Some((pos, mon)) = crate::overlay::placement::position_for_live_window(
                 el,
                 &window,
                 self.at,
                 &self.options,
                 self.follow_pointer_sample(),
                 self.pointer_edge,
+                self.pinned_monitor.as_ref(),
             )
         {
+            self.pinned_monitor = Some(mon);
             self.origin = Some(pos);
             let scale = self.cpu.as_ref().map_or(1.0, |c| c.scale);
             app.rt_mut().set_window_pixels(Some((pos.x, pos.y)));

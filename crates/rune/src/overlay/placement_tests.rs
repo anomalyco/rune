@@ -542,3 +542,29 @@ fn pointer_edge_policy_windows_taskbar_work_area_vs_full_display_and_cross_monit
     assert_eq!(target_area_px_with_policy(follow, PointerEdgePolicy::Flip, (1920, 1080), Some((1920, 1032))), (1920, 1032));
     assert_eq!(target_area_px_with_policy(follow, PointerEdgePolicy::AllowOverflow, (1920, 1080), Some((1920, 1032))), (1920, 1080));
 }
+
+#[test]
+fn resolve_live_display_index_keeps_pinned_monitor_when_allow_overflow_crosses_into_monitor_two() {
+    let bounds = [[0.0, 0.0, 1000.0, 600.0], [1000.0, 0.0, 2000.0, 600.0]];
+
+    // AllowOverflow moved >50% of the window onto Monitor 2 (window_monitor == Some(1)) and the
+    // pointer moved to (1400, 250), but pinned == Some(0) with follow_pointer == false MUST keep Monitor 1.
+    assert_eq!(
+        resolve_live_display_index(&bounds, Some(0), None, true, false, true, Some(0), Some(1), Some((1400, 250)), || Some((1400, 250))),
+        Some(0),
+        "pinned monitor must win over window.current_monitor() when AllowOverflow crosses border",
+    );
+
+    // Enabling follow_pointer == true migrates to Monitor 2 as expected.
+    assert_eq!(
+        resolve_live_display_index(&bounds, Some(0), None, true, true, true, Some(0), Some(1), Some((1400, 250)), || Some((1400, 250))),
+        Some(1),
+    );
+
+    // If the pinned display index disappears on topology change, gracefully re-resolves surviving display.
+    let single = [[0.0, 0.0, 1000.0, 600.0]];
+    assert_eq!(
+        resolve_live_display_index(&single, Some(0), None, true, false, true, Some(1), Some(0), Some((200, 200)), || Some((200, 200))),
+        Some(0),
+    );
+}

@@ -74,3 +74,16 @@ fn follow_rect_in_appkit_screen_applies_flip_and_allow_overflow_policies() {
     );
     assert_eq!(adjacent, NSRect::new(NSPoint::new(1452.0, 604.0), card));
 }
+
+#[test]
+fn resolve_follow_screen_id_keeps_pinned_screen_when_allow_overflow_shifts_panel_screen() {
+    // AllowOverflow pushed >50% of the panel onto display 2 so panel.screen() reports 2,
+    // while pinned_screen is still 1 -> must stay pinned to display 1.
+    assert_eq!(resolve_follow_screen_id(&[1, 2], Some(1), Some(2)), Some(1));
+    // Once display 1 disconnects (topology change), falls back cleanly to panel's surviving screen.
+    assert_eq!(resolve_follow_screen_id(&[2], Some(1), Some(2)), Some(2));
+    // When no screen is pinned yet, adopts panel's current screen.
+    assert_eq!(resolve_follow_screen_id(&[1, 2], None, Some(2)), Some(2));
+    // Empty screen list returns None cleanly.
+    assert_eq!(resolve_follow_screen_id(&[], Some(1), Some(2)), None);
+}

@@ -30,6 +30,18 @@ pub(super) fn position_with_pointer(
     sampled: Option<(i32, i32)>,
     policy: crate::PointerEdgePolicy,
 ) -> Option<PhysicalPosition<i32>> {
+    position_with_pointer_resolved(event_loop, at, options, sampled, policy).map(|(pos, _)| pos)
+}
+
+/// Like [`position_with_pointer`], returning both the physical desktop origin and the resolved
+/// monitor handle so the caller can pin the display across subsequent `AllowOverflow` moves.
+pub(super) fn position_with_pointer_resolved(
+    event_loop: &ActiveEventLoop,
+    at: Placement,
+    options: &OverlayOptions,
+    sampled: Option<(i32, i32)>,
+    policy: crate::PointerEdgePolicy,
+) -> Option<(PhysicalPosition<i32>, winit::monitor::MonitorHandle)> {
     let monitor = monitor_at(event_loop, &options.display, sampled)?;
     let pointer = if options
         .placement
@@ -39,13 +51,14 @@ pub(super) fn position_with_pointer(
     } else {
         None
     };
-    Some(position_on_monitor(&monitor, at, options.placement, pointer, policy))
+    let pos = position_on_monitor(&monitor, at, options.placement, pointer, policy);
+    Some((pos, monitor))
 }
 
-/// Computes the physical desktop origin for an already-shown window, pinning a
-/// `DisplayTarget::UnderPointer` + `FollowPointer` overlay to `window.current_monitor()` when
-/// `options.follow_pointer` is `false` so moving onto another monitor pins against the nearest
-/// edge instead of migrating displays.
+/// Computes the physical desktop origin and resolved monitor for an already-shown window, pinning a
+/// `DisplayTarget::UnderPointer` pointer-anchored overlay to its originally resolved `pinned`
+/// monitor when `options.follow_pointer` is `false` (independent of `window.current_monitor()`,
+/// which shifts onto an adjacent monitor when `AllowOverflow` extends >50% past the border).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn position_for_live_window(
     event_loop: &ActiveEventLoop,
@@ -54,18 +67,24 @@ pub(super) fn position_for_live_window(
     options: &OverlayOptions,
     sampled: Option<(i32, i32)>,
     policy: crate::PointerEdgePolicy,
-) -> Option<PhysicalPosition<i32>> {
+    pinned: Option<&winit::monitor::MonitorHandle>,
+) -> Option<(PhysicalPosition<i32>, winit::monitor::MonitorHandle)> {
     if options.display == DisplayTarget::UnderPointer
         && !options.follow_pointer
         && options
             .placement
-            .is_some_and(OverlayPlacement::is_follow_pointer)
-        && let Some(monitor) = window.current_monitor()
+            .is_some_and(|p| p.pointer_offset().is_some())
     {
-        let pointer = sampled.or_else(|| sample_pointer(event_loop));
-        return Some(position_on_monitor(&monitor, at, options.placement, pointer, policy));
+        let monitor = pinned
+            .and_then(|p| event_loop.available_monitors().find(|m| m == p))
+            .or_else(|| window.current_monitor());
+        if let Some(monitor) = monitor {
+            let pointer = sampled.or_else(|| sample_pointer(event_loop));
+            let pos = position_on_monitor(&monitor, at, options.placement, pointer, policy);
+            return Some((pos, monitor));
+        }
     }
-    position_with_pointer(event_loop, at, options, sampled, policy)
+    position_with_pointer_resolved(event_loop, at, options, sampled, policy)
 }
 
 /// Places an overlay on a resolved `monitor` using an optional physical desktop `pointer`.
@@ -452,6 +471,34 @@ pub(crate) fn resolve_display_index(
         .flatten()
         .map(|(x, y)| (f64::from(x), f64::from(y)));
     crate::overlay::options::choose_display(bounds, primary, requested, pointer)
+}
+
+/// Pure display selection mirror of `position_for_live_window`: prefers `pinned` (while still in
+/// `bounds`) over `window_monitor` so `AllowOverflow` extending >50% onto an adjacent monitor
+/// never drifts onto that monitor while `follow_pointer == false`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_live_display_index(
+    bounds: &[[f64; 4]],
+    primary: Option<usize>,
+    requested: Option<usize>,
+    under_pointer: bool,
+    follow_pointer: bool,
+    pointer_anchored: bool,
+    pinned: Option<usize>,
+    window_monitor: Option<usize>,
+    sampled: Option<(i32, i32)>,
+    sample_fn: impl FnOnce() -> Option<(i32, i32)>,
+) -> Option<usize> {
+    if under_pointer && !follow_pointer && pointer_anchored {
+        if let Some(idx) = pinned.filter(|&i| i < bounds.len()) {
+            return Some(idx);
+        }
+        if let Some(idx) = window_monitor.filter(|&i| i < bounds.len()) {
+            return Some(idx);
+        }
+    }
+    resolve_display_index(bounds, primary, requested, under_pointer, sampled, sample_fn)
 }
 
 #[cfg(test)]

@@ -38,12 +38,8 @@ impl OverlayCore {
                     .suspend_during_file_dialog
                     .store(suspend_during_file_dialog, Ordering::Release);
             }
-            if q.pointer_edge.is_none() {
-                shared
-                    .pointer_edge
-                    .store(pointer_edge.to_u8(), Ordering::Release);
-            }
         }
+        shared.init_pointer_edge(pointer_edge);
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
         crate::platform::accent::watch();
@@ -128,6 +124,8 @@ impl OverlayCore {
             slot_wake: None,
             meter,
             refollow_away: None,
+            #[cfg(not(target_os = "macos"))]
+            pinned_monitor: None,
             last_pointer: None,
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,

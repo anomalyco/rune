@@ -494,3 +494,78 @@ fn pointer_edge_policy_headless_live_switch_zero_rebuilds_fit_resize_and_pinning
         "AllowOverflow with follow_pointer: false must pin to Display 1's edge + offset instead of drifting onto Display 2",
     );
 }
+
+#[test]
+fn allow_overflow_past_monitor_border_and_live_set_pointer_edge_stay_pinned_on_display_one() {
+    use crate::PointerEdgePolicy;
+
+    let script = json!({
+        "displays": [
+            { "id": 1, "name": "Primary", "frame": [0, 0, 1000, 600], "scale": 1.0, "primary": true },
+            { "id": 2, "name": "Right",   "frame": [1000, 0, 1000, 600], "scale": 1.0, "primary": false }
+        ],
+        "pointer": [200, 200],
+        "events": []
+    });
+    let mut desktop = VirtualDesktop::from_script(Some(&script), 1.0).unwrap();
+    let app_spec = AppSpec::new("host", (400.0, 300.0), || (), |_: &(), _| crate::el());
+
+    let spec = OverlaySpec::new("overflow-pin", (200.0, 100.0), badge_view)
+        .pointer_edge(PointerEdgePolicy::AllowOverflow)
+        .options(OverlayOptions {
+            display: DisplayTarget::UnderPointer,
+            follow_pointer: false,
+            placement: Some(OverlayPlacement::FollowPointer { offset: (16.0, 16.0) }),
+            input: OverlayInput::None,
+            ..Default::default()
+        });
+    let (host, handle) = OverlayHost::new(spec, 0u32, &app_spec, AppOverlayDefaults::default());
+    let mut ov = HeadlessOverlay::prepare(
+        host,
+        &Args::default(),
+        false,
+        true,
+        None,
+        1.0,
+        true,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+
+    // Open on Display 1 at (200, 200) -> [216, 216, 200, 100].
+    ov.drain(&desktop, 0.0);
+    assert_eq!(ov.frame(), [216.0, 216.0, 200.0, 100.0]);
+    let commits = ov.rt().stats.commits;
+
+    // Push pointer to (990, 200) near Display 1's right border: AllowOverflow places the entire
+    // 200x100 window at [1006, 216, 200, 100] (>50%, in fact 100%, inside Display 2's bounds).
+    desktop.pointer = Some((990.0, 200.0));
+    ov.drain(&desktop, 0.016);
+    assert_eq!(ov.frame(), [1006.0, 216.0, 200.0, 100.0]);
+
+    // Cursor now moves onto Display 2 at (1400, 250): must stay pinned to Display 1's right edge
+    // + offset [1016, 266, 200, 100] instead of drifting to Display 2 [1416, 266].
+    desktop.pointer = Some((1400.0, 250.0));
+    ov.drain(&desktop, 0.032);
+    assert_eq!(ov.frame(), [1016.0, 266.0, 200.0, 100.0]);
+
+    // Live set_pointer_edge(Flip) while cursor is STILL on Display 2 must stay pinned on Display 1
+    // ([800, 266, 200, 100]) rather than migrating onto Display 2, with 0 view rebuilds.
+    handle.set_pointer_edge(PointerEdgePolicy::Flip);
+    ov.drain(&desktop, 0.048);
+    assert_eq!(
+        ov.frame(),
+        [800.0, 266.0, 200.0, 100.0],
+        "live set_pointer_edge(Flip) must preserve Display 1 pin when follow_pointer is false",
+    );
+    assert_eq!(ov.rt().stats.commits, commits);
+
+    // Live set_pointer_edge(Clamp) and back to AllowOverflow while cursor stays on Display 2.
+    handle.set_pointer_edge(PointerEdgePolicy::Clamp);
+    ov.drain(&desktop, 0.064);
+    assert_eq!(ov.frame(), [800.0, 266.0, 200.0, 100.0]);
+    handle.set_pointer_edge(PointerEdgePolicy::AllowOverflow);
+    ov.drain(&desktop, 0.080);
+    assert_eq!(ov.frame(), [1016.0, 266.0, 200.0, 100.0]);
+    assert_eq!(ov.rt().stats.commits, commits);
+}

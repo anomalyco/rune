@@ -124,12 +124,7 @@ impl PendingWebOverlay {
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
             core.set_renderer_kind(crate::RendererKind::Cpu);
         }
-        {
-            let q = crate::sync::lock_unpoisoned(&shared.core.requests);
-            if q.pointer_edge.is_none() {
-                shared.core.pointer_edge.store(spec.pointer_edge.to_u8(), Ordering::Release);
-            }
-        }
+        shared.core.init_pointer_edge(spec.pointer_edge);
         Self(Box::new(TypedInCanvasOverlay {
             name: spec.name,
             shared,

@@ -413,6 +413,9 @@ impl OverlayCore {
         if options_changed {
             self.last_pointer = None;
         }
+        if options_changed || requests.follow_pointer == Some(true) {
+            self.clear_pinned_display();
+        }
         if requests.follow_pointer.is_some()
             || options_changed
             || policy_changed

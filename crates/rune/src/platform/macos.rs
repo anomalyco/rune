@@ -572,7 +572,8 @@ impl Panel {
     }
 
     pub fn place_sized(&self, at: crate::overlay::Placement, options: &OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
-        let Some(rect) = overlay_rect_on_sized(at, options, self.panel.screen().map(|s| screen_id(&s)), sizing, policy) else { return };
+        let Some((rect, sid)) = overlay_rect_on_sized(at, options, self.pinned_or_panel_screen(), sizing, policy) else { return };
+        self.record_pinned_screen(sid);
         if self.panel.frame() != rect {
             self.window.setFrame_display(rect, false);
             self.panel.setFrame_display(rect, true);
@@ -581,7 +582,7 @@ impl Panel {
     }
 
     pub fn screen_area(&self, _at: crate::overlay::Placement, options: &OverlayOptions) -> Option<(f32, f32)> {
-        geometry::overlay_screen_area_on(options, self.panel.screen().map(|s| screen_id(&s)))
+        geometry::overlay_screen_area_on(options, self.pinned_or_panel_screen())
     }
 
     /// Resizes the panel in place, keeping its top-left corner fixed (for a user-dragged overlay).

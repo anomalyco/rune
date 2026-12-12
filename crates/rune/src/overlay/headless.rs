@@ -191,6 +191,7 @@ pub(crate) struct HeadlessOverlay {
     display_id: u32,
     created_notified: bool,
     placement_dirty: bool,
+    retarget_display: bool,
     virtual_area: Option<(f32, f32)>,
     placed: Option<Value>,
 }
@@ -275,6 +276,7 @@ impl HeadlessOverlay {
             display_id: 1,
             created_notified: false,
             placement_dirty: true,
+            retarget_display: true,
             virtual_area,
             placed: None,
         };
@@ -366,7 +368,7 @@ impl HeadlessOverlay {
     /// Resolves and applies the overlay's global logical frame on `desktop` (or `virtual_area`
     /// when `--size` overrides the virtual display for a single-window overlay run).
     pub(crate) fn resolve_frame(&mut self, desktop: &VirtualDesktop, scale: f32) {
-        let pinned = (!self.placement_dirty
+        let pinned = (!self.retarget_display
             && self.placed.is_some()
             && !self.host.core.options.follow_pointer
             && self.host.core.options.display == DisplayTarget::UnderPointer)
@@ -410,6 +412,7 @@ impl HeadlessOverlay {
         self.display_id = display_id;
         self.frame = frame;
         self.placement_dirty = false;
+        self.retarget_display = false;
         let phys_origin = ((frame[0] * scale).round() as i32, (frame[1] * scale).round() as i32);
         {
             let rt = self.host.app.rt_mut();
@@ -438,6 +441,7 @@ impl HeadlessOverlay {
                     }
                     app_ref.driver(|rt, app| rt.set_live_visible(app, true));
                     self.placement_dirty = true;
+                    self.retarget_display = true;
                 }
                 PresenceEffect::InputStopped => {
                     self.host.core.presence = Presence::Hidden { release_at: None };
@@ -535,10 +539,14 @@ impl HeadlessOverlay {
             reply(None);
         }
         if let Some(input) = req.input { self.host.core.options.input = input; }
-        if let Some(follow) = req.follow_pointer { self.host.core.options.follow_pointer = follow; }
+        if let Some(follow) = req.follow_pointer {
+            self.host.core.options.follow_pointer = follow;
+            if follow { self.retarget_display = true; }
+        }
         if let Some(placement) = req.placement {
             self.host.core.options.placement = placement;
             self.placement_dirty = true;
+            self.retarget_display = true;
         }
         if let Some(policy) = req.pointer_edge {
             self.host.core.pointer_edge = policy;
@@ -547,8 +555,12 @@ impl HeadlessOverlay {
         if let Some(display) = req.display {
             self.host.core.options.display = display;
             self.placement_dirty = true;
+            self.retarget_display = true;
         }
-        if req.refollow { self.placement_dirty = true; }
+        if req.refollow {
+            self.placement_dirty = true;
+            self.retarget_display = true;
+        }
         if let Some(edge) = req.edge {
             self.host.core.at.edge = edge;
             self.placement_dirty = true;
@@ -679,10 +691,10 @@ fn resolve_display(
         .map(|d| [d.frame[0], d.frame[1], d.frame[0] + d.frame[2], d.frame[1] + d.frame[3]])
         .collect();
     let primary = desktop.displays.iter().position(|d| d.primary);
-    let requested = pinned
-        .and_then(|pid| desktop.displays.iter().position(|d| d.id == pid))
+    let pinned_idx = pinned.and_then(|pid| desktop.displays.iter().position(|d| d.id == pid));
+    let requested = pinned_idx
         .or_else(|| id.and_then(|id| desktop.displays.iter().position(|d| i64::from(d.id) == id)));
-    let pointer = desktop.pointer.filter(|_| pinned.is_none() && *target == DisplayTarget::UnderPointer);
+    let pointer = desktop.pointer.filter(|_| pinned_idx.is_none() && *target == DisplayTarget::UnderPointer);
     let idx = super::options::choose_display(&bounds, primary, requested, pointer).unwrap_or(0);
     let d = &desktop.displays[idx];
     let local_ptr = desktop.pointer.and_then(|(px, py)| {
