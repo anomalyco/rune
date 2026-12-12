@@ -700,6 +700,13 @@ pub(super) fn try_cluster_middle(
             || (w.geom_count >= 16 && w.geom_count.saturating_mul(8) >= w.other_count)
             || (!same_len && w.skipped_unchanged >= 16 && (w.geom_count > 0 || w.other_count > 0))
     };
+    let tight_glyph_only = !ctx.is_reordered
+        && !old_mid.is_empty()
+        && !new_mid.is_empty()
+        && w.other_count > w.geom_count.saturating_mul(8);
+    if !admit_geom && !tight_glyph_only {
+        return ClusterOutcome::Fallback;
+    }
     let area_limit = if admit_geom { ctx.max_area } else { GLYPH_CLUSTER_MAX_SHARE * ctx.max_area };
 
     let mut rects = Vec::with_capacity(RECTS.max(8));

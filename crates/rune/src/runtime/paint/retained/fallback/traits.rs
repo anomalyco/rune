@@ -177,12 +177,21 @@ impl RuntimeCore {
                         traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
                     } else if !node.hidden() {
                         let phase_ok = self.scroll.scrolls.get(&self.tree.nodes[root_idx].id).is_some_and(|st| {
-                            let drawn_y = match st.drawn {
-                                crate::runtime::PixelHold::Unseen => None,
-                                _ => Some(st.drawn.y()),
+                            let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
+                                self.env.scale
+                            } else {
+                                1.0
                             };
+                            let exact_f64 = st.offset + f64::from(st.slack.height());
+                            let (preview_drawn_y, _) =
+                                st.drawn.draw(exact_f64, st.offset, st.pinned(), scale);
                             matches!(
-                                self.sticky_top_phase_for_node(root_idx, j, st.offset, drawn_y),
+                                self.sticky_top_phase_for_node(
+                                    root_idx,
+                                    j,
+                                    st.offset,
+                                    Some(preview_drawn_y),
+                                ),
                                 Ok(
                                     crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { .. }
                                         | crate::runtime::scroll::sticky::StickyTopPhase::Pushed { .. }

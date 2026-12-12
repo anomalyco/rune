@@ -208,4 +208,58 @@ impl RuntimeCore {
         }
         false
     }
+
+    /// Returns `true` when any eligible pass-through scrollport fallback in `bridge.frame_captures`
+    /// was declined only because a Phase-A vertical `.sticky_top` descendant is currently clamped,
+    /// preserving pending `same_gesture_rearm` so a continuous scroll through `Clamped -> Pushed`
+    /// re-arms `PoseOnly` immediately once pushed.
+    pub(super) fn passthrough_scrollport_sticky_clamped(
+        &self,
+        bridge: &crate::present::PresentBridge,
+    ) -> bool {
+        if !self.tree.has_sticky {
+            return false;
+        }
+        for cap in &bridge.frame_captures {
+            let CapturedLayer::Fallback { id, traits, .. } = cap else {
+                continue;
+            };
+            if !traits.is_eligible() {
+                continue;
+            }
+            for (idx, node) in self.tree.nodes.iter().enumerate() {
+                let matches_id = node
+                    .cold
+                    .get()
+                    .and_then(|c| c.retained_layer.as_deref())
+                    .is_some_and(|s| s.id == *id);
+                if !matches_id || node.scroll.is_none() || !node.scroll_axes.y() || node.scroll_axes.x() {
+                    continue;
+                }
+                let Some(st) = self.scroll.scrolls.get(&node.id) else {
+                    continue;
+                };
+                let drawn_y = match st.drawn {
+                    crate::runtime::PixelHold::Unseen => None,
+                    _ => Some(st.drawn.y()),
+                };
+                for j in (idx + 1)..self.tree.nodes.len() {
+                    if !self.is_descendant_of(j, idx) {
+                        break;
+                    }
+                    let dn = &self.tree.nodes[j];
+                    if dn.sticky.is_none() || dn.hidden() {
+                        continue;
+                    }
+                    if matches!(
+                        self.sticky_top_phase_for_node(idx, j, st.offset, drawn_y),
+                        Ok(crate::runtime::scroll::sticky::StickyTopPhase::Clamped)
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }

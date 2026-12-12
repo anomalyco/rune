@@ -171,19 +171,48 @@ fn sticky_top_admits_pose_only_while_unstuck_or_pushed_and_exits_at_clamped_edge
         "crossing y_stick must request same-gesture re-arm"
     );
 
-    // While clamped (y = 110 in [90, 260]), PoseOnly must stay declined.
-    settle(&mut rt);
+    // While clamped (y = 110 in [90, 260]), PoseOnly must stay declined while preserving
+    // same-gesture re-arm across the clamped fallback commit.
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(
+        rt.present_layer_content(RetainedLayerId(1)).is_none(),
+        "clamped sticky_top header must route to fallback"
+    );
     assert!(
         rt.present_arm_pose_headless([240, 190]).is_err(),
         "actively clamped sticky_top header must fail closed"
     );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "same-gesture re-arm must survive clamped fallback frames"
+    );
 
-    // 3. Scrolling past y_push = 260 (110 -> 300) enters strictly pushed state: (260, +inf).
-    wheel_y(&mut rt, -190.0, GesturePhase::Began);
-    settle(&mut rt);
+    // 3. Continuing the SAME continuous scroll gesture directly past y_push = 260 (110 -> 300)
+    //    captures on the VERY FIRST pushed frame (using previewed current drawn_y, not stale
+    //    clamped st.drawn) and keeps same-gesture re-arm ready without a new gesture!
+    wheel_y(&mut rt, -190.0, GesturePhase::Moved);
+    let _ = rt.frame(1.0 / 120.0);
     let pushed = rt
         .present_layer_content(RetainedLayerId(1))
-        .expect("strictly pushed sticky_top scrollport must capture eligible retained content");
+        .expect("first pushed frame after direct jump from clamped must capture immediately");
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "same-gesture re-arm must remain pending into the first pushed capture"
+    );
+    assert!(
+        rt.core().wants_pending_pose_arm(),
+        "host must see pending same-gesture re-arm ready on the first pushed frame"
+    );
     let tb_push = pushed.painted_coverage.threshold_bounds;
     assert_eq!(tb_push.min_pt, 260.0);
     assert!(!tb_push.min_inclusive);
