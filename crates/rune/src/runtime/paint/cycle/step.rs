@@ -1,6 +1,7 @@
 //! Loop-only step execution (`RuntimeCore::loop_step`), parity verification (`loop_checked`),
 //! rotation/icon slot sampling, and wake re-arming split from `cycle.rs`.
 
+#[path = "step/tick.rs"]
 mod tick;
 
 use super::*;
