@@ -278,6 +278,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = false;
+            page.pending_adopt = false;
             page.deferred_gpu_only_releases.clear();
             page.pending.clear();
             page.dirty_rects.clear();
@@ -303,6 +304,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = false;
+            page.pending_adopt = false;
             page.deferred_gpu_only_releases.clear();
             page.pending.clear();
             page.dirty_rects.clear();
@@ -320,6 +322,7 @@ impl ImageAtlas {
             };
             page.full_upload = false;
             page.resized = false;
+            page.pending_adopt = false;
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -340,6 +343,7 @@ impl ImageAtlas {
         let pending = std::mem::take(&mut page.pending);
         page.full_upload = false;
         page.resized = false;
+        page.pending_adopt = false;
         page.dirty = None;
         page.dirty_rects.clear();
         page.dirty_overflow = false;
@@ -603,7 +607,9 @@ impl ImageAtlas {
     pub fn invalidate(&mut self) {
         self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
         self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
-        self.dirty_whole = true;
+        if self.pages.iter().any(ImagePage::is_active) || !self.dirty_pages.is_empty() {
+            self.dirty_whole = true;
+        }
         for page in &mut self.pages {
             if page.is_active() {
                 page.full_upload = true;

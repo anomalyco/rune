@@ -551,3 +551,177 @@ fn gpu_opaque_rect_symmetric_diff_matches_whole_render_byte_for_byte() {
         }
     }
 }
+
+#[test]
+fn gpu_scroll_blit_photo_grid_with_dirty_tile_matches_whole_render_byte_for_byte() {
+    use crate::pixels::{ImageAtlas, Pixels};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (320u32, 240u32);
+    let clear = [0.05, 0.06, 0.08, 1.0];
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let mut fresh_atlas = Atlas::new();
+    let target = offscreen_copy_dst(&gpu, size, "gpu-scroll-photo-inc");
+    let fresh_target = offscreen_copy_dst(&gpu, size, "gpu-scroll-photo-fresh");
+    let mut damage = Damage::default();
+    let ga = GlyphAtlas::of(&atlas);
+
+    // 48 distinct 16x16 thumbnails (4 cols x 12 rows), all packed on page 0.
+    let tiles: Vec<Pixels> = (0..48usize)
+        .map(|i| {
+            let r = 40u8.wrapping_add((i as u8).wrapping_mul(29));
+            let g = 60u8.wrapping_add((i as u8).wrapping_mul(47));
+            let b = 80u8.wrapping_add((i as u8).wrapping_mul(61));
+            Pixels::from_rgba(16, 16, [r, g, b, 255].repeat(16 * 16))
+        })
+        .collect();
+    let mut images = ImageAtlas::default();
+    let mut fresh_images = ImageAtlas::default();
+    let mut placements = Vec::with_capacity(tiles.len());
+    for px in &tiles {
+        let p = images.place(px, [72.0, 40.0]).expect("place photo tile");
+        let fp = fresh_images.place(px, [72.0, 40.0]).expect("place fresh photo tile");
+        assert_eq!(p, fp, "mirror atlases must place identically");
+        placements.push(p);
+    }
+    images.end_frame();
+    fresh_images.end_frame();
+
+    let build_grid = |scroll_y: f32| -> Vec<Instance> {
+        let vp_clip = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        let mut out = Vec::new();
+        for row in 0..12usize {
+            let y = row as f32 * 44.0 - scroll_y;
+            if y + 44.0 <= 0.0 || y >= size.1 as f32 {
+                continue;
+            }
+            for col in 0..4usize {
+                let idx = row * 4 + col;
+                let p = placements[idx];
+                out.push(Instance {
+                    rect: [8.0 + col as f32 * 78.0, y + 2.0, 72.0, 40.0],
+                    fill: [1.0, 1.0, 1.0, 1.0],
+                    params: [p.page as f32, crate::render::KIND_IMAGE, 0.0, 0.0],
+                    uv: p.rect.map(|v| v as f32),
+                    clip: vp_clip,
+                    ..Instance::zeroed()
+                });
+            }
+        }
+        out
+    };
+
+    // Steps 0..=3 scroll the pure image grid to prime and run live GPU `ScrollBlit`; step 4
+    // scrolls again while simultaneously replacing thumbnail `(row=3, col=1)` inside `dst_rect`.
+    let offsets = [0.0f32, 16.0, 32.0, 48.0, 64.0];
+    let target_tile_idx = 3 * 4 + 1;
+    let mut verified_dirty_scroll_blit = false;
+
+    for (step, &scroll_y) in offsets.iter().enumerate() {
+        if step == 4 {
+            tiles[target_tile_idx].set(16, 16, [250, 240, 20, 255].repeat(16 * 16));
+            assert!(images.try_refresh_shown_in_place().is_some());
+            assert!(fresh_images.try_refresh_shown_in_place().is_some());
+        }
+        let dirty = images.dirty_images();
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+        fresh.upload_images(&gpu.device, &gpu.queue, &mut fresh_images);
+
+        let instances = build_grid(scroll_y);
+        renderer.next_instances(step as u64 + 1, None, &instances);
+        let planned = damage.plan_with_images_and_whole(
+            renderer.last_instances(),
+            &instances,
+            size,
+            clear,
+            1,
+            ga,
+            [0.0; 2],
+            !dirty.is_whole(),
+            false,
+            dirty.as_rects(),
+        );
+        renderer.set_fade_stops([0.0; 2]);
+        let mut armed_scroll = None;
+        match planned.plan {
+            Plan::ScrollBlit { blit, draw, .. } => {
+                if step == 4 {
+                    // Row 3 col 1 at `scroll_y = 64.0`: `x = 86..158`, `y = 70..110`.
+                    let tile_rect = [86u32, 70, 158, 110];
+                    assert!(
+                        blit.dst_x <= tile_rect[0]
+                            && blit.dst_y <= tile_rect[1]
+                            && blit.dst_x + blit.width >= tile_rect[2]
+                            && blit.dst_y + blit.height >= tile_rect[3],
+                        "updated tile {tile_rect:?} must lie inside blit dst_rect {blit:?}",
+                    );
+                    assert!(
+                        draw.iter().any(|&[x, y, w, h]| {
+                            x <= tile_rect[0]
+                                && y <= tile_rect[1]
+                                && x + w >= tile_rect[2]
+                                && y + h >= tile_rect[3]
+                        }),
+                        "updated tile {tile_rect:?} must be covered by scroll draw={draw:?}",
+                    );
+                }
+                assert!(
+                    renderer.arm_damage_scroll_culled(
+                        &gpu.device,
+                        &gpu.queue,
+                        &instances,
+                        blit,
+                        &draw,
+                        clear,
+                        size,
+                        OFFSCREEN_FORMAT,
+                        true,
+                    ),
+                    "step {step}: expected arm_damage_scroll_culled to succeed",
+                );
+                armed_scroll = Some(blit);
+            }
+            Plan::Part { draw, .. } => {
+                renderer.arm_damage_culled(
+                    &gpu.device,
+                    &gpu.queue,
+                    &instances,
+                    &draw,
+                    clear,
+                    size,
+                    OFFSCREEN_FORMAT,
+                    true,
+                );
+            }
+            Plan::All(_) => {
+                assert_eq!(step, 0, "only initial frame should plan All");
+            }
+        }
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, clear);
+        let ran_blit = lock(&renderer.damage).last_scroll_blit.get();
+        let drawn = renderer.damage_drawn();
+        target.copy(&mut encoder);
+        renderer.submit(&gpu.queue, encoder);
+        let got = target.read(&gpu.device);
+
+        let want = render_whole(&gpu, &mut fresh, &mut fresh_atlas, &fresh_target, &instances, clear);
+        assert_eq!(
+            got, want,
+            "step {step} (scroll_y={scroll_y}, drawn={drawn:?}, blit={ran_blit:?}) photo grid must match whole render byte-for-byte",
+        );
+
+        if step == 4 {
+            assert_eq!(drawn, Ok(KeptDraw::Partial), "step 4 dirty-tile scroll must draw Partial");
+            let blit = ran_blit.expect("step 4 must execute GPU ScrollBlit");
+            assert_eq!(Some(blit), armed_scroll);
+            assert_eq!(blit.delta(), (0, -16));
+            verified_dirty_scroll_blit = true;
+        }
+    }
+    assert!(verified_dirty_scroll_blit);
+}

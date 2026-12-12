@@ -67,10 +67,15 @@ impl ImageAtlas {
             if !page.is_active() {
                 return DirtyImages::Whole;
             }
-            if page.dirty.is_none() {
+            if page.dirty.is_none() && !page.pending_adopt {
                 continue;
             }
-            if page.full_upload || page.resized || page.dirty_overflow || page.dirty_rects.is_empty() {
+            if page.pending_adopt
+                || page.full_upload
+                || page.resized
+                || page.dirty_overflow
+                || page.dirty_rects.is_empty()
+            {
                 if page.width == 0 || page.height == 0 {
                     return DirtyImages::Whole;
                 }

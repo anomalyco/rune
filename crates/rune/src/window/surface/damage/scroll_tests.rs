@@ -548,3 +548,150 @@ fn scroll_blit_unions_dirty_image_tiles_and_fails_closed_on_whole_or_large_dirty
         planned_whole.plan,
     );
 }
+
+#[test]
+fn repeated_identical_placeholder_images_do_not_misdetect_scroll_shift() {
+    let size = (1080u32, 1920u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let atlas = GlyphAtlas::default();
+    let vp_clip = [0.0, 0.0, 1080.0, 1920.0];
+
+    // 1. Pure repeated-placeholder grid (32 identical tiles sharing page 0 `[0, 0, 64, 64]`)
+    //    scrolling by 48 px (< half the 240 px row pitch) detects exact `(0, -48)`.
+    let build_placeholders = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = Vec::new();
+        for row in 0..10usize {
+            let y = row as f32 * 240.0 - scroll_y;
+            if y + 240.0 <= 0.0 || y >= 1920.0 {
+                continue;
+            }
+            for col in 0..4usize {
+                out.push(image_tile(
+                    24.0 + col as f32 * 260.0,
+                    y + 4.0,
+                    252.0,
+                    232.0,
+                    0.0,
+                    [0.0, 0.0, 64.0, 64.0],
+                    vp_clip,
+                ));
+            }
+        }
+        out
+    };
+    let p0 = build_placeholders(0.0);
+    let p1 = build_placeholders(48.0);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &p0, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::ScrollBlit { blit, .. } =
+        dmg.plan_with(Some(&p0), &p1, size, clear, 1, atlas, [0.0; 2], true, false)
+    else {
+        panic!("repeated placeholder grid scrolling 48 px must emit Plan::ScrollBlit");
+    };
+    assert_eq!(blit.delta(), (0, -48));
+
+    // 2. Mixed grid: 24 identical placeholders + 12 unique thumbnails scrolling by 140 px (> half
+    //    the 240 px pitch, where identical placeholders alone could vote for +100). Any plan
+    //    returned must either fall back to `Plan::All` or cover every unique tile whose shifted
+    //    source pixel does not match in `draw` (never misblitting unique tiles).
+    let build_mixed = |scroll_y: f32| -> (Vec<Instance>, Vec<[u32; 4]>) {
+        let mut out = Vec::new();
+        let mut unique_rects = Vec::new();
+        for row in 0..12usize {
+            let y = row as f32 * 240.0 - scroll_y;
+            if y + 240.0 <= 0.0 || y >= 1920.0 {
+                continue;
+            }
+            for col in 0..4usize {
+                let x = 24.0 + col as f32 * 260.0;
+                let is_unique = row < 3;
+                let uv = if is_unique {
+                    let id = row * 4 + col + 1;
+                    [(id % 8) as f32 * 64.0, (id / 8) as f32 * 64.0 + 64.0, 64.0, 64.0]
+                } else {
+                    [0.0, 0.0, 64.0, 64.0]
+                };
+                out.push(image_tile(x, y + 4.0, 252.0, 232.0, 0.0, uv, vp_clip));
+                if is_unique {
+                    let y0 = (y + 4.0).max(0.0).min(1920.0) as u32;
+                    let y1 = (y + 236.0).max(0.0).min(1920.0) as u32;
+                    if y1 > y0 {
+                        unique_rects.push([x as u32, y0, (x + 252.0) as u32, y1]);
+                    }
+                }
+            }
+        }
+        (out, unique_rects)
+    };
+    let (m0, _) = build_mixed(0.0);
+    let (m1, unique_m1) = build_mixed(140.0);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &m0, size, clear, 1, atlas, [0.0; 2], true, false);
+    match dmg.plan_with(Some(&m0), &m1, size, clear, 1, atlas, [0.0; 2], true, false) {
+        Plan::All(_) => {}
+        Plan::ScrollBlit { blit, draw, .. } => {
+            if blit.delta() != (0, -140) {
+                for ur in &unique_m1 {
+                    assert!(
+                        draw.iter().any(|&[x, y, w, h]| rect_contains([x, y, x + w, y + h], *ur)),
+                        "alternate placeholder shift {:?} must still mark unique tile {ur:?} dirty in draw={draw:?}",
+                        blit.delta(),
+                    );
+                }
+            }
+        }
+        other => panic!("unexpected plan for large mixed placeholder scroll: {other:?}"),
+    }
+
+    // 3. Over-cap (`> MAX_VOTE_BUCKET` = 70 identical placeholder badges sharing `x = 24`) alongside
+    //    12 unique thumbnails spanning the viewport: oversized placeholder bucket is skipped in
+    //    O(N), and unique thumbnails cleanly vote for the exact `(0, -48)` shift covering the
+    //    entire viewport including all 70 placeholders.
+    let build_overcap = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = Vec::new();
+        // 70 identical 16x16 placeholder badges sharing `x = 24` (`70 > MAX_VOTE_BUCKET`).
+        for i in 0..70usize {
+            out.push(image_tile(
+                24.0,
+                120.0 + i as f32 * 24.0 - scroll_y,
+                16.0,
+                16.0,
+                0.0,
+                [0.0, 0.0, 64.0, 64.0],
+                vp_clip,
+            ));
+        }
+        // 12 unique loaded thumbnails spanning top and bottom of the viewport (`x = 24..1056`,
+        // `y = 48..1840`) so `vote_rect` covers all 70 placeholders cleanly.
+        for i in 0..12usize {
+            let col = i % 4;
+            let y_base = if i < 4 {
+                48.0
+            } else if i < 8 {
+                900.0
+            } else {
+                1720.0
+            };
+            out.push(image_tile(
+                24.0 + col as f32 * 260.0,
+                y_base - scroll_y,
+                252.0,
+                120.0,
+                1.0,
+                [(i % 4) as f32 * 128.0, (i / 4) as f32 * 128.0, 128.0, 128.0],
+                vp_clip,
+            ));
+        }
+        out
+    };
+    let oc0 = build_overcap(0.0);
+    let oc1 = build_overcap(48.0);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &oc0, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::ScrollBlit { blit, .. } =
+        dmg.plan_with(Some(&oc0), &oc1, size, clear, 1, atlas, [0.0; 2], true, false)
+    else {
+        panic!("over-cap identical placeholders + unique thumbnails must emit Plan::ScrollBlit");
+    };
+    assert_eq!(blit.delta(), (0, -48));
+}

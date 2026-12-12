@@ -39,6 +39,7 @@ impl ImageAtlas {
         for index in self.dirty_pages.drain(..) {
             if let Some(page) = self.pages.get_mut(index) {
                 page.dirty_queued = false;
+                page.pending_adopt = false;
                 out.push(index);
             }
         }

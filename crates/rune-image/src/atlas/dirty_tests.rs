@@ -103,3 +103,174 @@ fn new_and_grown_active_pages_emit_page_scoped_dirty_rects() {
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
 }
+
+#[test]
+fn empty_atlas_invalidate_stays_none_and_clear_resets_after_drain() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+
+    // Invalidating or clearing an already-empty atlas must never trap empty views on `Whole`.
+    atlas.invalidate();
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+    assert!(!atlas.clear());
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+
+    // Clearing a non-empty atlas reports `Whole` once, then clears back to `None` once drained.
+    let px = make_px(32, 32, [40, 120, 200, 255]);
+    let _ = atlas.place(&px, [32.0, 32.0]).expect("place");
+    drain_dirty(&mut atlas);
+    assert!(atlas.clear());
+    assert_eq!(atlas.dirty_images(), DirtyImages::Whole);
+    drain_dirty(&mut atlas);
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+}
+
+#[test]
+fn pre_uploaded_standalone_and_block_replacements_emit_page_scoped_dirty_rects() {
+    use crate::ColorGamut;
+    use crate::blocks::{BlockFormat, BlockPageMeta};
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+
+    // 1. Pre-uploaded standalone RGBA8 page: creation and in-place replacement (same page/size/UV,
+    //    `page.dirty == None`) must both emit a page-scoped `DirtyAtlasRect`.
+    let px_standalone = make_px(256, 128, [20, 180, 90, 255]);
+    let (placed1, _, _) = atlas
+        .place_standalone_image(
+            &px_standalone,
+            [256, 128],
+            1,
+            0,
+            256,
+            128,
+            4096,
+            1,
+            10,
+            ColorGamut::Srgb,
+            None,
+            true,
+        )
+        .expect("place pre-uploaded standalone gen 1");
+    let sp = placed1.page;
+    assert!(atlas.pages[sp].dirty.is_none());
+    assert_eq!(
+        atlas.dirty_images(),
+        DirtyImages::Rects(vec![DirtyAtlasRect {
+            page: sp,
+            rect: [0, 0, 256, 128],
+            slot: [0, 0, 256, 128],
+        }]),
+        "initial pre-uploaded standalone page must emit a page-scoped DirtyAtlasRect",
+    );
+    atlas.mark_standalone_page_uploaded(sp);
+    drain_dirty(&mut atlas);
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+
+    let (placed2, _, _) = atlas
+        .place_standalone_image(
+            &px_standalone,
+            [256, 128],
+            1,
+            0,
+            256,
+            128,
+            4096,
+            2,
+            11,
+            ColorGamut::Srgb,
+            None,
+            true,
+        )
+        .expect("replace pre-uploaded standalone gen 2");
+    assert_eq!(placed2.page, sp, "in-place replacement reuses same page index");
+    assert!(atlas.pages[sp].dirty.is_none());
+    assert_eq!(
+        atlas.dirty_images(),
+        DirtyImages::Rects(vec![DirtyAtlasRect {
+            page: sp,
+            rect: [0, 0, 256, 128],
+            slot: [0, 0, 256, 128],
+        }]),
+        "in-place pre-uploaded standalone replacement must emit a page-scoped DirtyAtlasRect",
+    );
+    atlas.mark_standalone_page_uploaded(sp);
+    drain_dirty(&mut atlas);
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+
+    // 2. Pre-uploaded block-compressed head page: in-place replacement with `page.dirty == None`
+    //    must likewise emit a page-scoped `DirtyAtlasRect`.
+    let px_block = make_px(256, 128, [200, 50, 120, 255]);
+    let block_meta = |generation: u64, gpu_alloc_id: u64| BlockPageMeta {
+        source_id: px_block.id,
+        base_size: [256, 128],
+        mip_level: 0,
+        mip_count: 1,
+        format: BlockFormat::Bc7,
+        srgb: true,
+        premultiplied: true,
+        gamut: ColorGamut::Srgb,
+        level_bytes: 32_768,
+        total_block_bytes: 32_768,
+        generation,
+        gpu_alloc_id,
+        max_alloc: 64 * 1024 * 1024,
+    };
+    let (bp1, _, _) = atlas
+        .place_budgeted_block_head_slot(
+            &px_block,
+            0,
+            256,
+            128,
+            4096,
+            1,
+            block_meta(1, 20),
+            ColorGamut::Srgb,
+            None,
+            true,
+        )
+        .expect("place pre-uploaded block gen 1");
+    let bp = bp1.page;
+    assert_eq!(
+        atlas.dirty_images(),
+        DirtyImages::Rects(vec![DirtyAtlasRect {
+            page: bp,
+            rect: [0, 0, 256, 128],
+            slot: [0, 0, 256, 128],
+        }]),
+        "initial pre-uploaded block page must emit a page-scoped DirtyAtlasRect",
+    );
+    atlas.mark_block_page_uploaded(bp);
+    drain_dirty(&mut atlas);
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+
+    let (bp2, _, _) = atlas
+        .place_budgeted_block_head_slot(
+            &px_block,
+            0,
+            256,
+            128,
+            4096,
+            2,
+            block_meta(2, 21),
+            ColorGamut::Srgb,
+            None,
+            true,
+        )
+        .expect("replace pre-uploaded block gen 2");
+    assert_eq!(bp2.page, bp, "in-place block replacement reuses same page index");
+    assert!(atlas.pages[bp].dirty.is_none());
+    assert_eq!(
+        atlas.dirty_images(),
+        DirtyImages::Rects(vec![DirtyAtlasRect {
+            page: bp,
+            rect: [0, 0, 256, 128],
+            slot: [0, 0, 256, 128],
+        }]),
+        "in-place pre-uploaded block replacement must emit a page-scoped DirtyAtlasRect",
+    );
+    atlas.mark_block_page_uploaded(bp);
+    drain_dirty(&mut atlas);
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+}
