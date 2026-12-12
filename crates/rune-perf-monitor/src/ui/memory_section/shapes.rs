@@ -62,31 +62,15 @@ impl QuantizedPrimaryMemory {
     }
 }
 
-#[inline]
-fn quantized_gauge_key(bytes: u64) -> u64 {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        (3u64 << 56) | ((b / GIB * 100.0).round_ties_even() as u64)
-    } else if b >= MIB {
-        (2u64 << 56) | ((b / MIB * 10.0).round_ties_even() as u64)
-    } else if b >= KIB {
-        (1u64 << 56) | ((b / KIB).round() as u64)
-    } else {
-        bytes
-    }
-}
-
-/// Hashes host byte gauges by displayed string bucket (zero heap allocation for `<= 8` gauges).
+/// Hashes host byte gauges by exact formatted [`crate::ui::format_bytes_gauge`] output
+/// (zero heap allocation for `<= 8` gauges).
 pub(crate) fn hash_displayed_gauges(gauges: &[PerfByteGauge<'_>]) -> u64 {
     if gauges.len() <= 8 {
         let mut buf = [PerfByteGauge::new("", 0); 8];
         for (dst, g) in buf.iter_mut().zip(gauges) {
             *dst = PerfByteGauge {
                 name: g.name,
-                bytes: quantized_gauge_key(g.bytes),
+                bytes: format_bytes_gauge_key(g.bytes),
                 detail: g.detail,
             };
         }
@@ -96,7 +80,7 @@ pub(crate) fn hash_displayed_gauges(gauges: &[PerfByteGauge<'_>]) -> u64 {
             .iter()
             .map(|g| PerfByteGauge {
                 name: g.name,
-                bytes: quantized_gauge_key(g.bytes),
+                bytes: format_bytes_gauge_key(g.bytes),
                 detail: g.detail,
             })
             .collect();

@@ -153,7 +153,8 @@ fn quantized_stage_and_memory_key_helpers_collapse_monotonic_and_sub_display_noi
         .with_share_pct(42.4)];
     assert_eq!(quantize_top_spans(&spans_a), quantize_top_spans(&spans_b));
     assert_ne!(quantize_top_spans(&spans_b), quantize_top_spans(&spans_c));
-    let (small_q, small_len) = quantize_top_spans(&[PerfSpanEntry::new("poll.tick", 40)]);
+    let small_span = [PerfSpanEntry::new("poll.tick", 40)];
+    let (small_q, small_len) = quantize_top_spans(&small_span);
     assert_eq!(small_len, 1);
     assert_eq!(small_q[0].duration_us, 40);
 
