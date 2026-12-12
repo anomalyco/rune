@@ -25,6 +25,10 @@ pub trait ScrollChromeDriver: 'static {
     /// Runs the canonical scrollbar follow transition during normal / fallback frames.
     fn on_normal_scroll(&self, at: crate::ScrollPos, scrolled: bool, instant: bool, now: f64);
 
+    /// Reproject geometry only after a same-frame anchor correction. No new input,
+    /// reveal, or observer event. Returns whether live geometry was published.
+    fn project_kept_scroll(&self, _at: crate::ScrollPos) -> bool { false }
+
     /// Snapshots certified vertical native scrollbar parameters if eligible for `PoseOnly` at `now`
     /// (`None` if hidden with no slot, pulsing, gliding, pressed, or non-native).
     fn snapshot_vertical_native(&self, now: f64) -> Option<VerticalNativeBarSnapshot>;

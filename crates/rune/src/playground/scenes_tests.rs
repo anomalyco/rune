@@ -41,8 +41,7 @@ fn run_for(rt: &mut Runtime<Real>, secs: f64) {
 #[test]
 fn choosing_a_scene_runs_its_r_trigger() {
     let mut rt = runtime_with(count_up(), Some(Some("Still".into())), false);
-    rt.frame(DT);
-    assert_eq!(shows(&rt, "count"), "count 1", "it ran as the scene opened, headless included");
+    assert_eq!(shows(&rt, "count"), "count 1", "the replay seeds frame zero");
     run_for(&mut rt, 0.6);
     assert_eq!(shows(&rt, "count"), "count 2", "and its steps follow on the clock");
     letter(&mut rt, "j");
@@ -54,8 +53,7 @@ fn choosing_a_scene_runs_its_r_trigger() {
 #[test]
 fn a_story_runs_its_r_trigger_when_its_state_is_made_not_when_it_comes_back() {
     let mut rt = runtime(Some(Some("Fade".into())));
-    rt.frame(DT);
-    assert_eq!(shows(&rt, "fade"), "[\"start\"]");
+    assert_eq!(shows(&rt, "fade"), "[\"start\"]", "the replay seeds frame zero");
     run_for(&mut rt, 1.0);
     assert_eq!(shows(&rt, "fade"), "[\"start\", \"half\", \"end\"]");
     letter(&mut rt, "j");

@@ -929,3 +929,68 @@ fn streaming_table_passes_motion_gate_at_120hz() {
         .collect();
     assert!(bad.is_empty(), "streaming table triggered motion_gate findings: {bad:#?}");
 }
+#[test]
+fn finishing_a_wide_cell_rewraps_at_the_moving_boundary() {
+    check_wrapped_cell(false);
+    check_wrapped_cell(true);
+}
+
+fn check_wrapped_cell(scroll_wide: bool) {
+    let mut rt = new_rt(StreamDoc {
+        src: "| Key | Value |\n|---|---|\n| a | short |\n| b | one two three four five six seven eight nine ten".into(),
+        style: MarkdownStyle::neutral(true).text_width(580.0).table_full_width(false),
+        width: 580.0,
+        streaming: true,
+        streaming_motion: true,
+        scroll_wide,
+    }, 1.0);
+    let cell = |rt: &Runtime<StreamDoc>| by_suffix(rt, "/r1/c1");
+    let rows = |rt: &Runtime<StreamDoc>| {
+        let [x, y, w, h] = cell(rt).rect;
+        let mut lines = Vec::<f32>::new();
+        for glyph in rt.instances.iter().filter(|g| g.params[1] == rune::render::KIND_GLYPH) {
+            let [gx, gy, _, gh] = glyph.rect;
+            if gx >= x && gx < x + w && gy >= y && gy + gh <= y + h
+                && !lines.iter().any(|&top| (top - gy).abs() < 8.0)
+            {
+                lines.push(gy);
+            }
+        }
+        lines.len()
+    };
+    let old = cell(&rt).rect;
+    assert!(rows(&rt) >= 3, "fixture must wrap: {old:?}");
+    push_chunk(&mut rt, " |\n");
+    rt.frame(1.0 / 120.0);
+    let first = cell(&rt);
+    assert!(first.target[2] > old[2] + 100.0 && first.target[3] < old[3] - 20.0);
+    assert!(first.rect[3] > old[3] - 10.0, "clip jumped: {old:?} -> {:?}", first.rect);
+    assert!(first.visible[3] > old[3] - 10.0 && rows(&rt) >= 3, "lost wrapped ink: {:?}", first.visible);
+    for _ in 0..100 { rt.frame(1.0 / 120.0); }
+    assert_eq!(rows(&rt), 1);
+    assert!((cell(&rt).rect[3] - first.target[3]).abs() < 0.1);
+}
+
+#[test]
+fn closing_a_cell_and_ending_the_stream_keeps_its_word_fade() {
+    fn view(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+        col().w(580.0).child(Markdown::new(s.0.as_str()).streaming(s.1)
+            .streaming_motion(true).reveal(0.25).render(&MarkdownStyle::neutral(true)))
+    }
+    let src = "| Key | Value |\n|---|---|\n| a | short |\n| b | one";
+    let mut rt = Runtime::new((src.to_owned(), true), view, (600.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.0.push_str(" two three four five six seven eight nine"));
+    rt.frame(0.01);
+    let cell = |rt: &Runtime<(String, bool)>| by_suffix(rt, "/r1/c1/#0");
+    let before = cell(&rt);
+    assert!(before.revealing);
+    rt.update(|s, tx| { s.0.push_str(" |\n"); tx.instant(); });
+    rt.frame(0.01);
+    assert!(cell(&rt).revealing && cell(&rt).rect[2] < cell(&rt).target[2]);
+    rt.update(|s, tx| { s.1 = false; tx.instant(); });
+    rt.frame(0.01);
+    assert!(cell(&rt).revealing && cell(&rt).path == before.path);
+    for _ in 0..120 { rt.frame(0.01); }
+    assert!(!cell(&rt).revealing && !rt.animating);
+}

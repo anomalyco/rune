@@ -333,6 +333,8 @@ impl RuntimeCore {
         self.paint
             .record_moved(self.scene.paint_changed().iter().copied());
         let filled_text = self.fill_text();
+        self.wrap_presented_text();
+        self.project_shape_links();
         if filled_text {
             animating = true;
             sources |= AnimSource::TEXT_FILL;
@@ -390,6 +392,12 @@ impl RuntimeCore {
         for _ in 0..3 {
             if !self.follow_keeps() {
                 break;
+            }
+            if self.project_kept_chrome() {
+                let took = self.take_live_wake();
+                self.latch_live(took);
+                self.scene.present();
+                self.paint.record_moved(self.scene.paint_changed().iter().copied());
             }
             // Preserve `PaintKeep` reuse across same-frame scroll compensation when the frame was
             // not forced fresh (`off_once`) and the prior pass did not mutate interaction tracks or

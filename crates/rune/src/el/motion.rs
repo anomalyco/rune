@@ -291,6 +291,14 @@ impl MotionBlur {
 }
 
 impl El {
+    /// Spring this element's full frame inside a growth row. Wrapped text follows
+    /// the presented width while its enclosing clip changes height.
+    #[doc(hidden)]
+    pub fn reflow_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().reflow_motion = true;
+        self.animate_layout().animated_changes().frame_motion(anim)
+    }
+
     fn set_motion(&mut self, s: Spring, authored_instant: bool) {
         self.cold_mut().motion = Some(s);
         if authored_instant || self.vis.instant_motion {

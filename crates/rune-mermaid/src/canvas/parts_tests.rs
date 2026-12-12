@@ -117,3 +117,43 @@ fn a_streaming_diagram_glides_inside_a_growth_row() {
     let mid = find(&rt, "n:B").rect;
     assert!((mid[1] - before[1]).abs() < (after[1] - before[1]).abs() - 1.0, "B glides, never jumps: {before:?} {mid:?} {after:?}");
 }
+
+#[test]
+fn wide_branch_keeps_label_and_arrow_on_the_fitted_node() {
+    fn diagram(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+        let mut paint = DiagramStyle::neutral(true).min_scale(0.35);
+        paint.max_width = 320.0;
+        paint.line = rune::Color::srgb(0x00ff00);
+        col().key("stack").w_full().growth(rune::GrowthSpec::default())
+            .child(col().key("reply").w_full().streaming(true)
+                .children(render_streaming(&s.0, &paint, Hover::Edges, paint.text)))
+    }
+
+    let mut rt = Runtime::new((TWO.to_owned(), true), diagram, (360.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let before = find(&rt, "n:C").unwrap().rect;
+    rt.update(|s, tx| {
+        tx.instant();
+        s.0.push_str("  B --> D[A much wider branch of the diagram]\n  B --> E[Another branch]\n");
+    });
+    let mut mid = false;
+    for tick in 0..100 {
+        rt.frame(1.0 / 120.0);
+        let [x, y, w, h] = find(&rt, "n:C").unwrap().rect;
+        let label = find(&rt, "n:C.t0").unwrap();
+        let [lx, ly, lw, lh] = label.rect;
+        assert!((lx + lw * 0.5 - x - w * 0.5).abs() < 2.0
+            && (ly + lh * 0.5 - y - h * 0.5).abs() < 2.0, "tick {tick}: label {:?}", label.rect);
+        assert!((h / before[3] - label.scale).abs() < 0.025, "tick {tick}: h={h}, scale={}", label.scale);
+        mid |= label.scale < 0.97 && label.scale > 0.85;
+        // The green arrowhead is real painted ink. Its tip must still meet
+        // the top of C even while the other two edges are drawing in.
+        let gap = rt.instances.iter()
+            .filter(|i| i.params[1] == rune::render::KIND_TRIANGLE && i.fill[1] > 0.9 && i.fill[0] < 0.1)
+            .flat_map(|i| [[i.radii[0], i.radii[1]], [i.radii[2], i.radii[3]], [i.uv[0], i.uv[1]]])
+            .filter(|[px, _]| (x..=x + w).contains(px))
+            .map(|[_, py]| (py - y).abs()).fold(f32::INFINITY, f32::min);
+        assert!(gap < 5.0, "tick {tick}: tip gap {gap}, node {:?}", [x, y, w, h]);
+    }
+    assert!(mid && find(&rt, "n:C").unwrap().rect[3] < before[3] * 0.85);
+}

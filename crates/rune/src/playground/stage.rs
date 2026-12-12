@@ -163,6 +163,24 @@ pub(super) struct Staged<X> {
 }
 
 impl<X> Staged<X> {
+    /// Seed the first view with the replay's time-zero state. Deliver its transaction
+    /// and key presses through the normal poll, once the stage has a tree to target.
+    pub(super) fn start(state: X, replay: Option<&Trigger<X>>, now: f64) -> Self
+    where X: 'static {
+        let mut stage = Self::new(state);
+        if let Some(replay) = replay {
+            let mut tx = Tx { clock: now, ..Tx::default() };
+            let mut pressed = Vec::new();
+            stage.script.push((now, replay.queued()));
+            stage.run(now, &mut tx, &mut pressed);
+            stage.script.insert(0, (now, Box::new(move |_, play| {
+                crate::runtime::action::merge(play.tx, tx);
+                play.pressed.extend(pressed);
+            })));
+        }
+        stage
+    }
+
     pub(super) fn new(state: X) -> Self {
         Staged { state, script: Vec::new() }
     }

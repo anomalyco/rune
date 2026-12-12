@@ -96,6 +96,7 @@ enum ShapeSource {
 }
 
 pub(crate) struct ShapeBuilder {
+    pub(crate) link: Option<Box<ShapeLink>>,
     source: ShapeSource,
     /// Last revision observed by a main-window paint pass (`Live` for passive, `Live` or `Hold`
     /// for active).
@@ -115,10 +116,35 @@ impl std::fmt::Debug for ShapeBuilder {
     }
 }
 
+/// Relative frames of two keyed siblings, sampled together before paint.
+pub(crate) struct ShapeLink {
+    pub(crate) keys: [String; 2],
+    frames: Rc<Cell<Option<[[f32; 4]; 2]>>>,
+    rev: Rc<Cell<u64>>,
+}
+
+impl ShapeLink {
+    pub(crate) fn update(&self, frames: Option<[[f32; 4]; 2]>) {
+        if self.frames.replace(frames) != frames {
+            self.rev.set(self.rev.get().wrapping_add(1));
+        }
+    }
+}
+
 impl ShapeBuilder {
+    pub(crate) fn between(keys: [String; 2], build: impl Fn(Option<[[f32; 4]; 2]>, Shape) -> Shape + 'static) -> Self {
+        let rev = Rc::new(Cell::new(0));
+        let frames = Rc::new(Cell::new(None));
+        let sample = frames.clone();
+        let mut out = Self::new_rev(rev.clone(), move |_, _, shape| build(sample.get(), shape));
+        out.link = Some(Box::new(ShapeLink { keys, frames, rev }));
+        out
+    }
+
     fn from_source(source: ShapeSource) -> Self {
         Self {
             source,
+            link: None,
             last_painted_rev: Cell::new(None),
             frame_rev: Cell::new(None),
             resolved_rev: Cell::new(None),
@@ -147,6 +173,10 @@ impl ShapeBuilder {
     pub(crate) fn retained_bytes(&self) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         let mut bytes = std::mem::size_of::<Self>();
+        if let Some(link) = &self.link {
+            bytes += std::mem::size_of::<ShapeLink>() + link.keys.iter().map(String::capacity).sum::<usize>()
+                + rc_hdr + std::mem::size_of_val(link.frames.as_ref());
+        }
         match &self.source {
             ShapeSource::Static(_) | ShapeSource::LiveRev { .. } => {}
             ShapeSource::PassiveRev { .. } => {

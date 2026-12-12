@@ -172,7 +172,11 @@ fn a_fold_past_the_window_moves_only_what_shows() {
     let jump = hs.iter().position(|&(_, h)| h > 900.0).unwrap();
     assert!(hs[jump - 1].1 > 898.0 && hs[jump].1 == 3040.0, "{:?}", &hs[jump - 2..=jump]);
     assert!(at(&hs, FOLD.duration) > 900.0 - 18.0, "{}", at(&hs, FOLD.duration));
-    assert!(hs[jump].0 < 0.3, "lands in the spring's own time: {}", hs[jump].0);
+    // The visible edge follows the same spring as a row ending exactly there.
+    // Landing the hidden tail costs at most one more sample.
+    let (_, visible) = fold(40.0, 900.0, 0.5);
+    let settled = visible.iter().position(|&(_, h)| h == 900.0).unwrap();
+    assert!(jump <= settled + 1, "hidden tail delayed handoff: {jump} vs {settled}");
 }
 
 #[test]
@@ -791,7 +795,7 @@ fn mount_boost_smoothsteps_and_shrinking_rewrap_ramps_accel_with_j_brake() {
 fn stage_eps_uses_settle_when_aim_equals_target_without_final_frame_pop() {
     let fold = Spring::new(0.20, 0.0);
     // 1. Direct threshold checks: when `aim == target` with `Lift::None`, `rem = 0.5` (< 1.0,
-    //    > SETTLE) must NOT snap early; when `aim < target`, off-screen handoff still uses 1.0 pt.
+    //    > SETTLE) must NOT snap early; the visible edge waits too when the target is beyond it.
     for stage in [Stage::StopAt(395.0), Stage::RideTo(395.0)] {
         let mut g = GrowTrack::settled(394.5);
         g.set_kind(false, false, Some((FoldGlide { spring: fold, feather: None }, f32::INFINITY)));
@@ -811,8 +815,8 @@ fn stage_eps_uses_settle_when_aim_equals_target_without_final_frame_pop() {
     assert_eq!(offscreen.stage, Stage::StopAt(300.0));
     offscreen.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
     assert!(
-        !offscreen.staged() && (offscreen.h - 395.0).abs() <= 1e-4,
-        "off-screen StopAt(300) < target(395) still hands off at rem < 1.0 (h={})",
+        offscreen.staged() && offscreen.h < 300.0,
+        "StopAt(300) handed off with half a point still visible (h={})",
         offscreen.h,
     );
 
@@ -879,4 +883,13 @@ fn large_coordinate_staged_fold_converges_without_f32_stall() {
         );
         assert!((g.h - 65_002.0).abs() <= 1e-4 && g.v == 0.0, "expected settled 65_002.0, got h={} v={}", g.h, g.v);
     }
+}
+
+#[test]
+fn lower_edge_finishes_the_visible_fraction_before_cutting_the_hidden_tail() {
+    let (t, samples) = fold(300.0, 1311.0, 1.0);
+    assert_eq!(t.h, 1311.0);
+    let last_visible = samples.iter().rev().find(|(_, h)| *h < 900.0).unwrap().1;
+    assert!(900.0 - last_visible < 0.1, "landed early at {last_visible}");
+    assert!(samples.iter().all(|(_, h)| *h <= 900.0 || *h == 1311.0));
 }

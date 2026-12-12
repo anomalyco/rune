@@ -210,6 +210,19 @@ impl RuntimeCore {
                 if let Some(&i) = self.tree.node_index.get(&id) { self.paint.row_dy[i] += dy; }
             }
         }
+        // The height spring may finish before the presence fade. The row has left
+        // stack.order (including its gap), but its retained paint must stay clipped.
+        for id in self.scene.exiting() {
+            if let Some(&i) = self.tree.node_index.get(id)
+                && self.tree.nodes[i].parent().is_some_and(|p| self.motion.stacks.contains_key(&self.tree.nodes[p].id))
+                && self.tree.nodes[i].in_flow()
+                && !self.motion.grows.contains_key(id)
+            {
+                self.paint.ensure_growth_rows(n_nodes);
+                self.paint.row_h[i] = 0.0;
+                self.paint.row_mask[i] = 0.0;
+            }
+        }
         for id in emptied {
             if let Some(g) = self.motion.grows.get_mut(&id) { g.forget_folded(); }
         }

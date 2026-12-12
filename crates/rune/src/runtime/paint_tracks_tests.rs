@@ -221,7 +221,7 @@ fn fold_limit_uses_old_nodes_index_when_node_index_shifted() {
     let old_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("target")).unwrap();
     let target_id = rt.tree.nodes[old_idx].id;
     let mut finder = Finder::default();
-    let expected = rt.core().fold_limit(target_id, old_idx, &mut finder);
+    let expected = rt.core().fold_limit(target_id, old_idx, false, &mut finder);
     assert!(expected.is_finite(), "drawn target has finite fold_limit: {expected}");
 
     // Simulate the mid-apply state where `node_index` points to a shifted index (> old_nodes.len())
@@ -229,7 +229,7 @@ fn fold_limit_uses_old_nodes_index_when_node_index_shifted() {
     let shifted_hint = rt.tree.nodes.len() + 5;
     rt.tree.node_index.insert(target_id, shifted_hint);
     let mut finder2 = Finder::default();
-    let actual = rt.core().fold_limit(target_id, shifted_hint, &mut finder2);
+    let actual = rt.core().fold_limit(target_id, shifted_hint, false, &mut finder2);
     assert_eq!(actual, expected, "fold_limit must look up old_nodes, not shifted new node_index");
 }
 

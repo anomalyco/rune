@@ -453,6 +453,28 @@ pub(in crate::runtime) fn lay_out_text_in_place(text: &mut TextSystem, n: &mut N
     lay_out_text_inner(text, n, tables, w, scale, false);
 }
 
+impl RuntimeCore {
+    /// Re-break only moving labels, without displacing siblings or filling the
+    /// shared layout cache with intermediate widths. Restore the canonical break
+    /// on the final sample, including a spring interrupted by a settle.
+    pub(in crate::runtime) fn wrap_presented_text(&mut self) {
+        self.motion.reflow_widths.retain(|&id, last| {
+            let Some(&i) = self.tree.node_index.get(&id) else { return false };
+            let n = &mut self.tree.nodes[i];
+            if !n.text().is_some_and(|t| t.wrap) { return false; }
+            let moving = self.scene.store().is_animating(id, prop::FRAME);
+            let w = if moving { self.scene.get(id, prop::FRAME).map_or(n.local.w, |f| f.w) } else { n.local.w };
+            if w != *last {
+                let ins = self.tree.tables.node_inset(n);
+                let width = (w - ins[0] - ins[2]).max(0.0);
+                lay_out_text_inner(&mut self.text, n, &self.tree.tables, width, self.env.scale, moving);
+                *last = w;
+            }
+            moving
+        });
+    }
+}
+
 /// Lays a wrapped, truncated, or line-clamped `live_text` node out at its existing content
 /// width without inserting per-tick layouts or elisions into the shared commit caches.
 pub(in crate::runtime) fn lay_out_live_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, scale: f32) {

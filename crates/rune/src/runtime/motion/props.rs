@@ -144,6 +144,7 @@ pub(in crate::runtime) fn set_group_rest(
     motion: Option<Anim>,
     spring: Spring,
     quiet: bool,
+    keep_active: bool,
 ) -> bool {
     let store = scene.store();
     let had = store.has(id, P_GROUP_REST);
@@ -151,6 +152,9 @@ pub(in crate::runtime) fn set_group_rest(
     let quiet = quiet || matches!(motion.curve, rune_motion::Curve::Instant);
     let settled = !store.is_animating(id, P_GROUP_REST) && store.get(id, P_GROUP_REST) == Some(1.0);
     let to = group.map_or(1.0, |g| g[0]);
+    if keep_active && store.is_animating(id, P_GROUP_REST) && store.target(id, P_GROUP_REST) == Some(to) {
+        return group.is_none();
+    }
     if group.is_none() && (!had || quiet || settled) {
         if had { scene.store_mut().remove(id, P_GROUP_REST); }
         return false;

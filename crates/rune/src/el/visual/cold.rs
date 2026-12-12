@@ -243,6 +243,8 @@ pub struct VisualRare {
     pub(crate) paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
     pub(crate) motion_snaps: bool,
+    /// Spring both axes inside a growth row and wrap text at the presented width.
+    pub(crate) reflow_motion: bool,
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
     pub(crate) hairline: bool,
@@ -475,6 +477,7 @@ impl Empty for VisualRare {
         blend_mode: crate::blend_mode::BlendMode::Normal,
         paint_contain: None,
         motion_snaps: false,
+        reflow_motion: false,
         hairline: false,
         no_offset_snap: false,
         growth_card: None,

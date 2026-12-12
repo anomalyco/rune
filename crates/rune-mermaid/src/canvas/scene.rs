@@ -6,6 +6,13 @@ use super::model::{Kind, Piece};
 use super::{CARD_PAD, Label, Scene, TITLE_GAP, room, title_font};
 use crate::DiagramStyle;
 
+mod edge;
+
+fn fitted(e: El, streaming: bool) -> El {
+    const FIT: rune::Spring = rune::Spring::new(0.24, 0.0);
+    if streaming { e.reflow_motion(FIT).offset_motion(FIT).scale_motion(FIT) } else { e }
+}
+
 type Marks<'a> = Option<&'a dyn Fn(&str) -> Vec<TextHighlight>>;
 
 fn marked(el: El, key: &str, marks: Marks<'_>) -> El {
@@ -160,9 +167,16 @@ impl Scene {
             .absolute(0.0, 0.0)
             .size(self.size[0], self.size[1])
             .transition(Transition::none());
+        let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
+            .filter(|p| streaming && p.kind == Some(Kind::Node))
+            .map(|p| (p.key.as_str(), p)).collect();
         for p in &self.pieces {
             // Shapes and lines draw what the labels and the figure's description say.
-            body = body.child(p.el(streaming, scale).a11y_hidden());
+            let mut piece = p.el(streaming, scale);
+            if streaming && p.kind == Some(Kind::Edge) {
+                piece = edge::linked(piece, p, &nodes, scale);
+            }
+            body = body.child(fitted(piece, streaming).a11y_hidden());
         }
         let label = |l: &Label, color: Color| {
             // A point of slack so rounding never breaks a measured line.
@@ -191,7 +205,7 @@ impl Scene {
             if streaming && delay > 0.0 {
                 t = t.enter_delay(delay);
             }
-            body = body.child(t);
+            body = body.child(fitted(t, streaming));
         }
         // Over the labels, so a lit label's backing covers the one it lights. Unlit until
         // hovered, so they never animate in and their drawing moves at once. One a streaming
