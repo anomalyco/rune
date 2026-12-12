@@ -165,8 +165,13 @@ fn disjoint_leaf_bounds(inst: &Instance) -> Option<[f32; 4]> {
     if !is_direct_leaf_kind(kind) {
         return None;
     }
-    // Rotated glyphs (`params[0]` radians) fail closed.
-    if kind == Kind::Glyph && inst.params[0] != 0.0 {
+    // Rotated glyphs (`params[0]` radians) and LCD subpixel glyphs (which isolated layers
+    // rasterize grayscale while the window pass uses dual-source RGB/BGR coverage) fail closed.
+    if kind == Kind::Glyph
+        && (inst.params[0] != 0.0
+            || inst.radii[0] > shader_consts::FLAG_ON_THRESHOLD
+            || inst.is_lcd_glyph())
+    {
         return None;
     }
     if !inst.rect.iter().all(|v| v.is_finite()) || inst.rect[2] < 0.0 || inst.rect[3] < 0.0 {
@@ -234,8 +239,7 @@ fn try_fold_disjoint_layer(
         || scope.params[2] != 0.0
         || scope.params[3] != 0.0
         || scope.fade[3] != 0
-        || !scope.fill[3].is_finite()
-        || !(0.0..=1.0).contains(&scope.fill[3])
+        || scope.fill[3] != 1.0
         || !scope.clip.iter().all(|v| v.is_finite())
     {
         return false;
@@ -271,7 +275,6 @@ fn try_fold_disjoint_layer(
         }
         bounds[idx] = b;
     }
-    let opacity = scope.fill[3];
     for (c, &clip) in instances[start + 1..start + 1 + primitives]
         .iter_mut()
         .zip(&clips[..primitives])
@@ -280,7 +283,6 @@ fn try_fold_disjoint_layer(
         if scope_has_fade {
             c.fade = scope.fade;
         }
-        c.scale_opacity(opacity);
     }
     instances.remove(start);
     if marks.len() > start {
@@ -290,8 +292,8 @@ fn try_fold_disjoint_layer(
 }
 
 /// Close a runtime scope, folding empty, single-draw, or small (`2..=8`) pairwise-disjoint pure
-/// clip/fade/opacity leaf groups back into the direct path. Only the trailing scope records move,
-/// so video insertions before this scope keep their indices.
+/// opaque (`opacity == 1.0`) clip/fade non-LCD leaf groups back into the direct path. Only the
+/// trailing scope records move, so video insertions before this scope keep their indices.
 pub fn end_layer(
     instances: &mut Vec<Instance>,
     surfaces: &mut [PaintSurfaceDraw],

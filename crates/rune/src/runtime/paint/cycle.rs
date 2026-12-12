@@ -584,6 +584,14 @@ impl CyclePaint {
     /// primitive(s) (`render::end_layer`), removing the marker and shifting every recorded slot
     /// after `start` down by one (and scaling its opacity by `opacity`).
     pub(in crate::runtime) fn layer_folded(&mut self, start: usize, opacity: f32) {
+        self.layer_folded_scope(start, false, opacity);
+    }
+
+    /// Like [`Self::layer_folded`], additionally declining geometry-changing loop/scroll slots
+    /// (`rotations`, `icons`, `slides`, `scrolls`) when `multi` (`2..=8` folded leaf primitives)
+    /// holds so subsequent frames re-run `end_layer`'s disjointness & rotation checks instead of
+    /// mutating geometry in place.
+    pub(in crate::runtime) fn layer_folded_scope(&mut self, start: usize, multi: bool, opacity: f32) {
         for slot in self.slots.iter_mut().rev() {
             match &mut slot.kind {
                 SlotKind::Rect { at, .. } if *at > start => {
@@ -612,13 +620,32 @@ impl CyclePaint {
         for slot in self.track_slots.iter_mut().rev() {
             slot.layer_folded(start, opacity);
         }
-        for slot in self.rotations.iter_mut().rev() {
-            if slot.at <= start { break; }
-            slot.at -= 1;
-        }
-        for slot in self.icons.iter_mut().rev() {
-            if slot.at <= start { break; }
-            slot.at -= 1;
+        if multi {
+            let hit_rot = self.rotations.iter().any(|s| s.at > start);
+            let hit_icon = self.icons.iter().any(|s| s.at > start);
+            let hit_slide = self.slides.iter().enumerate().any(|(k, sl)| {
+                sl.instances.start > start || (self.open != Some(k) && sl.instances.end > start)
+            });
+            let hit_scroll = self.scrolls.iter().any(|sl| sl.inst.end > start);
+            if hit_rot { self.rotations.retain(|s| s.at <= start); }
+            if hit_icon { self.icons.retain(|s| s.at <= start); }
+            if hit_scroll { self.scrolls.retain(|sl| sl.inst.end <= start); }
+            if hit_rot || hit_icon || hit_slide || hit_scroll {
+                self.mixed = true;
+            }
+        } else {
+            for slot in self.rotations.iter_mut().rev() {
+                if slot.at <= start { break; }
+                slot.at -= 1;
+            }
+            for slot in self.icons.iter_mut().rev() {
+                if slot.at <= start { break; }
+                slot.at -= 1;
+            }
+            for sl in &mut self.scrolls {
+                if sl.inst.start > start { sl.inst.start -= 1; }
+                if sl.inst.end > start { sl.inst.end -= 1; }
+            }
         }
         if let Some(cp) = self.caret_pulse.as_mut() {
             if !cp.rects.is_empty() && cp.rects.iter().all(|&(at, _)| at > start) {
@@ -643,10 +670,6 @@ impl CyclePaint {
             if self.open != Some(k) && sl.instances.end > start {
                 sl.instances.end -= 1;
             }
-        }
-        for sl in &mut self.scrolls {
-            if sl.inst.start > start { sl.inst.start -= 1; }
-            if sl.inst.end > start { sl.inst.end -= 1; }
         }
     }
 

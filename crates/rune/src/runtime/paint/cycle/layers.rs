@@ -82,7 +82,7 @@ impl paint_state::PaintState {
         } else if is_track {
             self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if folded {
-            self.keep.cycles.layer_folded(start, opacity);
+            self.keep.cycles.layer_folded_scope(start, primitives > 1, opacity);
         }
         folded
     }
