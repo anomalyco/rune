@@ -359,13 +359,17 @@ fn prestep_upgrades_copy_src_and_cancels_pending_downgrade_in_single_acquire() {
 #[test]
 fn prestep_post_step_timeout_and_outdated_preserve_dirty_commit_without_double_step() {
     for miss in [Missed::Timeout, Missed::Outdated] {
+        // 1. Direct dirty non-animated UI commit: single step and single poll (no covered_wake double-step).
         let start = crate::time::now();
         let mut surface = MockPreStepSurface::new(start);
         let initial_instances = surface.settle_initial();
         surface.rt.state.polls = 0;
 
-        surface.rt.key(KeyEvent::from(Key::Enter));
-        assert!(surface.rt.core().has_pending_input());
+        surface.rt.update(|s, tx| {
+            s.show_badge = true;
+            tx.instant();
+        });
+        assert!(surface.rt.core().commit.dirty);
 
         surface.acquires = VecDeque::from([Acquire::Missed(miss)]);
         let missed = run_embed_frame(&mut surface);
@@ -373,6 +377,11 @@ fn prestep_post_step_timeout_and_outdated_preserve_dirty_commit_without_double_s
         assert!(
             missed.animating,
             "post-step {miss:?} must keep animating so the committed non-animated UI presents on the next tick"
+        );
+        assert_eq!(
+            surface.log.iter().filter(|e| e.as_str() == "step").count(),
+            1,
+            "post-step {miss:?} must enter with_driver only once (no covered_wake re-entry)"
         );
         assert_eq!(surface.rt.state.polls, 1, "post-step {miss:?} must not double-step poll");
         assert!(!surface.rt.core().commit.dirty);
@@ -387,6 +396,38 @@ fn prestep_post_step_timeout_and_outdated_preserve_dirty_commit_without_double_s
         assert!(presented.drew && !presented.animating, "next Ready tick must present and settle");
         assert_eq!(surface.health, EmbedSurfaceHealth::Ready);
         assert_eq!(surface.presented_instances, vec![initial_instances, committed_instances]);
+
+        // 2. Queued input key handler: single step_runtime() pass (initial poll + in-step handler
+        //    follow-up poll = 2) with zero covered_wake re-entry on post-step miss.
+        let mut key_surface = MockPreStepSurface::new(start);
+        let key_initial = key_surface.settle_initial();
+        key_surface.rt.state.polls = 0;
+
+        key_surface.rt.key(KeyEvent::from(Key::Enter));
+        assert!(key_surface.rt.core().has_pending_input());
+
+        key_surface.acquires = VecDeque::from([Acquire::Missed(miss)]);
+        let key_missed = run_embed_frame(&mut key_surface);
+        assert!(!key_missed.drew && key_missed.animating);
+        assert_eq!(
+            key_surface.log.iter().filter(|e| e.as_str() == "step").count(),
+            1,
+            "post-step {miss:?} with queued input must enter with_driver only once"
+        );
+        assert_eq!(
+            key_surface.rt.state.polls, 2,
+            "single step runs initial poll + on_key follow-up poll, without a covered_wake 3rd poll"
+        );
+        assert_eq!(key_surface.health, EmbedSurfaceHealth::Retrying { failures: 1 });
+
+        let key_committed = key_surface.rt.core().instances.len();
+        assert!(key_committed > key_initial);
+
+        key_surface.acquires = VecDeque::from([Acquire::Ready(2)]);
+        let key_presented = run_embed_frame(&mut key_surface);
+        assert!(key_presented.drew && !key_presented.animating);
+        assert_eq!(key_surface.health, EmbedSurfaceHealth::Ready);
+        assert_eq!(key_surface.presented_instances, vec![key_initial, key_committed]);
     }
 }
 
