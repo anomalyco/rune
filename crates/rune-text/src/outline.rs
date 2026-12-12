@@ -159,8 +159,9 @@ pub(crate) fn extract(font: &skrifa::FontRef<'_>, id: u64, index: u32, coords: &
     })
 }
 
-/// Like [`extract`], writing the built texels into caller-provided `out_texels` so repeated
-/// glyph re-extractions reuse one `Vec<[u32; 4]>` buffer without cloning or reallocating.
+/// Like [`extract`], writing the built texels directly into caller-provided `out_texels` via
+/// [`build::build_into`] so repeated glyph re-extractions reuse one `Vec<[u32; 4]>` buffer
+/// without allocating a temporary texel vector or cloning.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_into(
     font: &skrifa::FontRef<'_>,
@@ -172,10 +173,13 @@ pub(crate) fn extract_into(
     hinting: Hinting,
     out_texels: &mut Vec<[u32; 4]>,
 ) -> Option<ExtractedMeta> {
-    let built = extract(font, id, index, coords, glyph, skew, hinting)?;
-    out_texels.clear();
-    out_texels.extend_from_slice(&built.texels);
-    Some(ExtractedMeta { bbox: built.bbox, upem: built.upem })
+    let upem = font.head().ok()?.units_per_em();
+    let lean = if skew == 0 { 0.0 } else { (skew as f64).to_radians().tan() };
+    EXTRACT_SCRATCH.with_borrow_mut(|scratch| {
+        let unit = extract_commands_into(font, id, index, coords, glyph, upem, hinting, &mut scratch.commands, &mut scratch.location)?;
+        let bbox = build::build_into(scratch.commands.iter().copied(), unit, lean, out_texels)?;
+        Some(ExtractedMeta { bbox, upem: upem as f32 })
+    })
 }
 
 /// Runs `f` with a thread-local reusable `Vec<[u32; 4]>` scratch buffer for zero-alloc glyph

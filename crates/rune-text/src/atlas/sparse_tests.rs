@@ -792,3 +792,47 @@ fn coalesced_sparse_uploads_batch_shelf_strips_without_clobbering_gaps_and_keep_
     assert_eq!(atlas.sparse.slab.as_ptr(), slab_ptr, "slab reused with zero realloc");
     assert_eq!(atlas.sparse.entries.as_ptr(), entries_ptr, "entries reused with zero realloc");
 }
+
+#[test]
+fn oversized_sparse_mask_splits_into_256kib_row_bands_and_trim_frees_empty_cpu_slots() {
+    let mut atlas = Atlas::new();
+    // Record a CPU slot before switching to Gpu, then evict so `cpu_slots` is empty with capacity.
+    assert!(atlas.put(8, 8, &[5u8; 64], 0, 0).is_some());
+    atlas.evict_page(0);
+    assert!(atlas.sparse.cpu_slots.is_empty() && atlas.sparse.cpu_slots.capacity() > 0);
+    let res_before = atlas.sparse.residency_bytes();
+    assert_eq!(res_before.3, res_before.0, "empty sparse page with empty cpu_slots is 100% evictable");
+    atlas.trim_unused();
+    assert_eq!(atlas.sparse.cpu_slots.capacity(), 0, "trim_unused frees empty cpu_slots capacity");
+    assert_eq!(atlas.sparse.heap_bytes(), 0);
+
+    // A single 1024x1024 mask (1026x1026 with 1-px gutters > 256 KiB) must stream in <= 256 KiB bands.
+    atlas.set_backing(AtlasBacking::Gpu);
+    let mut mask = vec![0u8; 1024 * 1024];
+    for row in 0..1024usize {
+        mask[row * 1024] = ((row % 251) + 1) as u8;
+        mask[row * 1024 + 1023] = (((row + 7) % 251) + 1) as u8;
+    }
+    let g = atlas.put(1024, 1024, &mask, 0, 0).expect("1024x1024 placed");
+    let mut scratch = Vec::new();
+    let mut gpu_fb = vec![99u8; (ATLAS_SIZE * 1030) as usize];
+    let mut bands = Vec::new();
+    atlas.drain_sparse_uploads(0, false, &mut scratch, |x, y, w, h, bytes| {
+        assert!(bytes.len() <= 256 * 1024, "each band must stay <= 256 KiB (got {})", bytes.len());
+        bands.push((x, y, w, h));
+        apply_rect(&mut gpu_fb, x, y, w, h, bytes);
+    });
+    assert!(bands.len() >= 4, "1026x1026 mask must split across multiple <= 256 KiB row bands");
+    assert!(scratch.capacity() <= 256 * 1024, "scratch must never allocate past 256 KiB cap");
+    let (gx, gy) = (u32::from(g.x) as usize, u32::from(g.y) as usize);
+    // Verify top/bottom/side gutters are zeroed and interior rows match byte-for-byte.
+    assert_eq!(gpu_fb[(gy - 1) * ATLAS_SIZE as usize + gx], 0);
+    assert_eq!(gpu_fb[(gy + 1024) * ATLAS_SIZE as usize + gx], 0);
+    for row in [0usize, 1, 255, 512, 1023] {
+        let base = (gy + row) * ATLAS_SIZE as usize + gx;
+        assert_eq!(gpu_fb[base - 1], 0, "left gutter row {row}");
+        assert_eq!(gpu_fb[base], ((row % 251) + 1) as u8, "first pixel row {row}");
+        assert_eq!(gpu_fb[base + 1023], (((row + 7) % 251) + 1) as u8, "last pixel row {row}");
+        assert_eq!(gpu_fb[base + 1024], 0, "right gutter row {row}");
+    }
+}

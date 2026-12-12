@@ -323,3 +323,62 @@ test('rasterizeBatch packs multiple glyphs onto one canvas strip with a single g
         else delete globalThis.OffscreenCanvas;
     }
 });
+
+test('rasterizeBatch isolates glyphs wider than 2048px into solo strips and shrinks canvas back', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const stripDims = [];
+    const canvas = { width: 64, height: 64 };
+    const draws = [];
+    const ctx = {
+        canvas,
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        fillStyle: '',
+        measureText(text) {
+            const w = text === 'WIDE' ? 2400 : 12;
+            return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 3 };
+        },
+        clearRect() { draws.length = 0; },
+        fillText(text, x, y) { draws.push({ text, x, y }); },
+        getImageData(_x, _y, w, h) {
+            stripDims.push([w, h, draws.map((d) => d.text)]);
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (const d of draws) {
+                const px = Math.max(0, Math.min(w - 1, Math.floor(d.x)));
+                const off = px * 4;
+                data[off] = 255; data[off + 1] = 255; data[off + 2] = 255; data[off + 3] = 220;
+            }
+            return { data };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen {
+                getContext() { return ctx; }
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        const texts = 'AWIDEB';
+        const textEnds = new Uint32Array([1, 5, 6]);
+        const phases = new Float64Array([0, 0, 0]);
+        const packed = rasterizeBatch('400 14px system-ui, sans-serif', false, '', texts, textEnds, phases);
+        assert.equal(stripDims.length, 3, 'wide glyph splits into dedicated solo strip between A and B');
+        assert.deepEqual(stripDims[0][2], ['A']);
+        assert.deepEqual(stripDims[1][2], ['WIDE']);
+        assert.ok(stripDims[1][0] > 2048);
+        assert.deepEqual(stripDims[2][2], ['B']);
+        assert.ok(canvas.width <= 2048, 'oversized canvas width shrinks back after solo strip');
+        assert.ok(packed.length > 60);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});

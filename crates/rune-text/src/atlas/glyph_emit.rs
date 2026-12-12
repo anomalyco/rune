@@ -515,46 +515,41 @@ impl TextSystem {
     /// (`platform_face::rasterize_batch`) so multi-glyph runs pay one `getImageData` instead of N.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(super) fn prewarm_platform_glyphs(&mut self, face: &Face, k: f32, reqs: &[(u32, f32)]) {
+        const MAX_BATCH_GLYPHS: usize = 128;
+        const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
         if reqs.len() < 2 {
             return;
         }
         let size = face.size * k;
+        let est_glyph_bytes = ((size.ceil().max(1.0) as usize + 4).saturating_pow(2)).saturating_mul(4);
+        let max_per_chunk = (MAX_BATCH_BYTES / est_glyph_bytes.max(1)).clamp(1, MAX_BATCH_GLYPHS);
         let size_bits = size.to_bits();
         let font_id = face.font.data.id();
         let font_index = face.font.index;
+        let mut seen: FxHashSet<GlyphKey> = FxHashSet::default();
         let mut keys: Vec<GlyphKey> = Vec::new();
         let mut batch: Vec<(u32, f32, f32)> = Vec::new();
         for &(glyph, x) in reqs {
             let quarters = (x * 4.0).round();
             let fx = (quarters / 4.0).floor();
             let phase = ((quarters - fx * 4.0) as u8).min(3);
-            let key = GlyphKey::new(
-                font_id,
-                font_index,
-                glyph & GlyphKey::MAX_GLYPH,
-                size_bits,
-                u64::from(glyph >> 24),
-                phase,
-                0,
-                0,
-                0,
-                0,
-                false,
-            );
-            if self.color_glyphs.contains_key(&key)
-                || self.atlas.map.contains_key(&key)
-                || keys.contains(&key)
-            {
+            let key = GlyphKey::new(font_id, font_index, glyph & GlyphKey::MAX_GLYPH, size_bits, u64::from(glyph >> 24), phase, 0, 0, 0, 0, false);
+            if self.color_glyphs.contains_key(&key) || self.atlas.map.contains_key(&key) || !seen.insert(key) {
                 continue;
             }
             keys.push(key);
             batch.push((glyph, size, f32::from(phase) / 4.0));
+            if batch.len() >= max_per_chunk {
+                for (k, img) in keys.drain(..).zip(crate::fonts::platform_face::rasterize_batch(&batch)) {
+                    let _ = self.store_platform_image(k, img);
+                }
+                batch.clear();
+            }
         }
-        if batch.len() < 2 {
-            return;
-        }
-        for (key, img) in keys.into_iter().zip(crate::fonts::platform_face::rasterize_batch(&batch)) {
-            let _ = self.store_platform_image(key, img);
+        if batch.len() >= 2 {
+            for (k, img) in keys.into_iter().zip(crate::fonts::platform_face::rasterize_batch(&batch)) {
+                let _ = self.store_platform_image(k, img);
+            }
         }
     }
 

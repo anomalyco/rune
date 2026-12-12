@@ -214,6 +214,9 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let mut plans: Vec<UnitPlan> = Vec::with_capacity(run.units.len());
     let mut spans: Vec<u32> = Vec::with_capacity(run.units.len() * 3);
     let mut prefix_ends: Vec<u32> = Vec::with_capacity(run.graphemes.len());
+    // Run-local map of every whitespace width needed by this run so clearing the shared
+    // `SPACE_CACHE` at `MAX_SPACE_CACHE_ENTRIES` can never drop widths mid-run.
+    let mut run_spaces: HashMap<&str, f32> = HashMap::new();
     let mut uncached_spaces: Vec<(usize, usize, usize)> = Vec::new();
     let mut seen_uncached: Vec<&str> = Vec::new();
 
@@ -262,8 +265,14 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
                 let s_from = graphemes[i] as usize;
                 let s_to = end_of(first + i + 1, run.graphemes).min(end);
                 let space = &run.text[s_from..s_to];
-                let cached = bucket.is_some_and(|b| b.contains_key(space));
-                if !cached && !seen_uncached.contains(&space) {
+                if run_spaces.contains_key(space) {
+                    continue;
+                }
+                if let Some(&width) = bucket.and_then(|b| b.get(space)) {
+                    run_spaces.insert(space, width);
+                    continue;
+                }
+                if !seen_uncached.contains(&space) {
                     let u16_start = utf16_at(s_from, &mut byte_cursor, &mut utf16_cursor);
                     let u16_end = utf16_at(s_to, &mut byte_cursor, &mut utf16_cursor);
                     let u16_len = u16_end.saturating_sub(u16_start);
@@ -285,6 +294,10 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     };
 
     if !uncached_spaces.is_empty() {
+        for &(s_from, s_to, out_idx) in &uncached_spaces {
+            let width = measured.get(out_idx).copied().unwrap_or(0.0) as f32;
+            run_spaces.insert(&run.text[s_from..s_to], width);
+        }
         SPACE_CACHE.with_borrow_mut(|cache| {
             cache.sync_generation(current_gen);
             for &(s_from, s_to, out_idx) in &uncached_spaces {
@@ -329,13 +342,7 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         for i in plan.inked..graphemes.len() {
             let space = &run.text
                 [graphemes[i] as usize..end_of(plan.first + i + 1, run.graphemes).min(plan.end)];
-            let width = SPACE_CACHE.with_borrow(|cache| {
-                cache
-                    .by_font
-                    .get(&font_key)
-                    .and_then(|b| b.get(space).copied())
-                    .unwrap_or(0.0)
-            });
+            let width = run_spaces.get(space).copied().unwrap_or(0.0);
             out.push(PlatformGlyph { id: BLANK, advance: width, x_offset: 0.0 });
         }
     }

@@ -152,15 +152,18 @@ fn desktop_lcd_keeps_three_steady_pages_and_evicts_coldest_page() {
     for p in 0..3 {
         atlas.shelf_mut(p).full = true;
     }
-    // Frame ends: page 0 (UI chrome) has high live texels, page 1 is cold (0 live), page 2 warm.
+    // Frame ends: keep combined live texels below half a page (2,097,152) so `needed == 3`
+    // triggers steady-state eviction, with page 0 hottest, page 2 warm, and page 1 coldest (0).
     atlas.begin_frame(0);
-    atlas.touch(0, 1_500_000);
-    atlas.touch(2, 800_000);
+    atlas.touch(0, 1_200_000);
+    atlas.touch(2, 600_000);
+    let resets_before = atlas.resets();
     let gen0 = atlas.page_gen(0);
     let gen1 = atlas.page_gen(1);
     let gen2 = atlas.page_gen(2);
 
     atlas.begin_frame(0);
+    assert_eq!(atlas.resets(), resets_before + 1, "steady-state eviction must run");
     assert_eq!(atlas.page_count(), MAX_STEADY_PAGES_LCD, "desktop LCD retains 3 steady pages");
     assert_eq!(atlas.page_gen(0), gen0, "hot page 0 UI chrome survives eviction");
     assert_ne!(atlas.page_gen(1), gen1, "coldest page 1 is chosen as eviction victim");

@@ -6,8 +6,9 @@ let context = null;
 // The state last set: setting a font costs a parse each time.
 let last = '';
 
-// Maximum horizontal strip width packed per `getImageData` readback in `rasterizeBatch`.
+// Maximum horizontal strip width and decoded RGBA byte budget per `getImageData` readback.
 const STRIP_MAX_W = 2048;
+const STRIP_MAX_BYTES = 2 * 1024 * 1024;
 
 function createCanvas2d() {
     if (typeof globalThis.OffscreenCanvas === 'function') {
@@ -150,17 +151,34 @@ export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
         items[i] = { slice, phase, left, top, w: valid ? w : 0, h: valid ? h : 0, gx: 0, color: false, data: null };
     }
 
-    // Partition valid glyphs into horizontal strips bounded by `STRIP_MAX_W`.
+    // Partition valid glyphs into horizontal strips bounded by `STRIP_MAX_W` and
+    // `STRIP_MAX_BYTES`. Glyphs wider than `STRIP_MAX_W` (up to 4096 px) get a dedicated solo strip.
     const strips = [];
     let cur = [], stripW = 0, stripH = 0;
     let maxStripW = 0, maxStripH = 0;
+    const pushStrip = (stripItems, w, h) => {
+        strips.push({ items: stripItems, w, h });
+        if (w > maxStripW) maxStripW = w;
+        if (h > maxStripH) maxStripH = h;
+    };
     for (let i = 0; i < count; i++) {
         const it = items[i];
         if (it.w === 0) continue;
-        if (cur.length > 0 && stripW + it.w > STRIP_MAX_W) {
-            strips.push({ items: cur, w: stripW, h: stripH });
-            if (stripW > maxStripW) maxStripW = stripW;
-            if (stripH > maxStripH) maxStripH = stripH;
+        if (it.w > STRIP_MAX_W) {
+            if (cur.length > 0) {
+                pushStrip(cur, stripW, stripH);
+                cur = [];
+                stripW = 0;
+                stripH = 0;
+            }
+            it.gx = 0;
+            pushStrip([it], it.w, it.h);
+            continue;
+        }
+        const nextW = stripW + it.w;
+        const nextH = it.h > stripH ? it.h : stripH;
+        if (cur.length > 0 && (nextW > STRIP_MAX_W || nextW * nextH * 4 > STRIP_MAX_BYTES)) {
+            pushStrip(cur, stripW, stripH);
             cur = [];
             stripW = 0;
             stripH = 0;
@@ -171,9 +189,7 @@ export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
         if (it.h > stripH) stripH = it.h;
     }
     if (cur.length > 0) {
-        strips.push({ items: cur, w: stripW, h: stripH });
-        if (stripW > maxStripW) maxStripW = stripW;
-        if (stripH > maxStripH) maxStripH = stripH;
+        pushStrip(cur, stripW, stripH);
     }
 
     if (maxStripW > 0 && maxStripH > 0) {
@@ -242,6 +258,11 @@ export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
                 }
                 it.data = payload;
             }
+        }
+        if (canvas.width > STRIP_MAX_W || canvas.height > STRIP_MAX_W) {
+            canvas.width = Math.min(canvas.width, STRIP_MAX_W);
+            canvas.height = Math.min(canvas.height, STRIP_MAX_W);
+            last = '';
         }
     }
 

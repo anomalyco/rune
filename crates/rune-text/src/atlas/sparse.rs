@@ -132,11 +132,18 @@ impl SparsePage {
             .saturating_add(self.cpu_slots.len().saturating_mul(size_of::<CpuSlot>()))) as u64;
         let used = used.min(allocated);
         let evictable = if self.entries.is_empty() {
-            allocated.saturating_sub(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64)
+            if self.cpu_slots.is_empty() {
+                allocated
+            } else {
+                allocated.saturating_sub(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64)
+            }
         } else {
             let mut ev = 0u64;
             if self.pending.is_empty() {
                 ev = ev.saturating_add(self.pending.capacity().saturating_mul(size_of::<u32>()) as u64);
+            }
+            if self.cpu_slots.is_empty() {
+                ev = ev.saturating_add(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64);
             }
             let slab_keep = self.slab.len().saturating_mul(2).max(4096);
             if self.slab.capacity() > slab_keep {
@@ -431,10 +438,16 @@ impl SparsePage {
             if self.slab.capacity() > 0 { self.slab = Vec::new(); }
             if self.pending.capacity() > 0 { self.pending = Vec::new(); }
             if self.index.capacity() > 0 { self.index = Default::default(); }
+            if self.cpu_slots.is_empty() && self.cpu_slots.capacity() > 0 {
+                self.cpu_slots = Vec::new();
+            }
             return;
         }
         if self.pending.is_empty() && self.pending.capacity() > 0 {
             self.pending = Vec::new();
+        }
+        if self.cpu_slots.is_empty() && self.cpu_slots.capacity() > 0 {
+            self.cpu_slots = Vec::new();
         }
         let slab_keep = self.slab.len().saturating_mul(2).max(4096);
         if self.slab.capacity() > slab_keep {
@@ -479,14 +492,46 @@ fn emit_batch(
     slab: &[u8],
     scratch: &mut Vec<u8>,
     upload: &mut impl FnMut(u32, u32, u32, u32, &[u8]),
-    entries: impl Iterator<Item = SparseEntry>,
+    mut entries: impl Iterator<Item = SparseEntry>,
 ) {
     let (bx0, by0, bx1, by1) = batch;
     let (bw, bh) = (bx1 - bx0, by1 - by0);
-    let total = (bw as usize) * (bh as usize);
+    let bw_u = bw as usize;
+    let total = bw_u * (bh as usize);
+    if total > SPARSE_BATCH_MAX_BYTES {
+        // Multi-entry batches are already bounded by `can_coalesce`; only a single oversized
+        // mask exceeds `SPARSE_BATCH_MAX_BYTES`. Split it into `<= 256 KiB` row bands so
+        // `scratch` never spikes above the cap.
+        let Some(entry) = entries.next() else { return };
+        debug_assert!(entries.next().is_none());
+        let (ix, iy) = entry.inner_origin();
+        let dx = (u32::from(ix) - bx0) as usize;
+        let iy_u32 = u32::from(iy);
+        let (w_u, h_u32) = (usize::from(entry.w), u32::from(entry.h));
+        let src = entry.slice(slab);
+        let band_rows = (SPARSE_BATCH_MAX_BYTES / bw_u.max(1)).max(1) as u32;
+        let mut band_y = 0u32;
+        while band_y < bh {
+            let rows = band_rows.min(bh - band_y);
+            let band_bytes = bw_u * (rows as usize);
+            scratch.clear();
+            scratch.resize(band_bytes, 0);
+            for r in 0..rows {
+                let gy = by0 + band_y + r;
+                if gy >= iy_u32 && gy < iy_u32 + h_u32 {
+                    let src_row = (gy - iy_u32) as usize;
+                    let dst = (r as usize) * bw_u + dx;
+                    scratch[dst..dst + w_u]
+                        .copy_from_slice(&src[src_row * w_u..(src_row + 1) * w_u]);
+                }
+            }
+            upload(bx0, by0 + band_y, bw, rows, &scratch[..band_bytes]);
+            band_y += rows;
+        }
+        return;
+    }
     scratch.clear();
     scratch.resize(total, 0);
-    let bw_u = bw as usize;
     for entry in entries {
         let (ix, iy) = entry.inner_origin();
         let dx = (u32::from(ix) - bx0) as usize;

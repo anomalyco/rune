@@ -898,8 +898,12 @@ fn evicting_one_page_preserves_cached_glyphs_on_surviving_pages() {
     ts.set_glyph_inks(Color::WHITE, &[]);
     let all = f32::NEG_INFINITY..f32::INFINITY;
 
+    let page_of = |q: &[u32; 9]| f32::from_bits(q[5]) as u32 / ATLAS_SIZE;
+
     let layout_p0 = ts.layout_rich("Chrome Label 0", &[], TextStyle::new(15.0, 400.0), 1.0, None);
-    let _ = cached(&mut ts, &layout_p0, [0.0, 0.0], 1.0, false, all.clone());
+    let before_p0 = cached(&mut ts, &layout_p0, [0.0, 0.0], 1.0, false, all.clone());
+    assert!(!before_p0.is_empty(), "layout_p0 must emit glyphs");
+    assert!(before_p0.iter().all(|q| page_of(q) == 0), "layout_p0 must live on page 0");
     assert_eq!(ts.atlas.page_count(), 1);
 
     // Fill the remainder of page 0 so the next distinct layout lands on page 1.
@@ -911,10 +915,14 @@ fn evicting_one_page_preserves_cached_glyphs_on_surviving_pages() {
         ts.glyphs("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", TextStyle::new(220.0 + step as f32 * 2.0, 400.0), 1.0, [0.0, 0.0], &mut filler);
     }
     assert_eq!(ts.atlas.page_count(), 2);
+    // Mark page 0's shelf full so small glyphs in `layout_p1` never pack into page 0's tail.
+    ts.atlas.shelf_mut(0).full = true;
+    ts.atlas.shelf_mut(0).y = ATLAS_SIZE;
 
     let layout_p1 = ts.layout_rich("Surviving Page One", &[], TextStyle::new(19.0, 600.0), 1.0, None);
     let before_p1 = cached(&mut ts, &layout_p1, [0.0, 0.0], 1.0, false, all.clone());
-    assert!(before_p1.iter().all(|q| (q[5] as u32 / ATLAS_SIZE) == 1), "layout_p1 must live on page 1");
+    assert!(!before_p1.is_empty(), "layout_p1 must emit glyphs");
+    assert!(before_p1.iter().all(|q| page_of(q) == 1), "layout_p1 must live on page 1");
 
     // Evict page 0 only: page 1 stays intact.
     ts.begin_frame();
