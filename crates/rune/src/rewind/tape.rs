@@ -13,7 +13,8 @@ use std::mem::size_of;
 
 use crate::runtime::HashMap;
 
-pub(crate) use self::name::{RecEvent, RecState, TapeName};
+pub(crate) use self::name::{RecEvent, RecState, TapeName, stable_element_key};
+use self::name::{retain_by_mask, shrink_deque_slack, shrink_vec_slack, vec_bytes, viewport_bits};
 pub(crate) use self::ring::{DeltaRing, FrameClock, Mark};
 
 /// An element's presented state, quantized: x, y, w, h in hundredths of a point and opacity in
@@ -41,43 +42,6 @@ fn next_compact_at(live: usize) -> usize {
 
 /// Rust-heap capacity held by live [`Rewind`](super::Rewind) tapes.
 pub(crate) static REWIND_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.rewind");
-
-#[inline]
-fn viewport_bits(viewport: (f32, f32)) -> (u32, u32) {
-    (viewport.0.to_bits(), viewport.1.to_bits())
-}
-
-fn retain_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
-    let mut i = 0usize;
-    vec.retain(|_| {
-        let kept = keep[i];
-        i += 1;
-        kept
-    });
-}
-
-fn shrink_vec_slack<T>(vec: &mut Vec<T>, floor: usize) {
-    let len = vec.len();
-    let trigger = len.saturating_add(len / 2).max(floor);
-    if vec.capacity() > trigger {
-        let target = len.saturating_add(len / 4).max(floor);
-        vec.shrink_to(target);
-    }
-}
-
-fn shrink_deque_slack<T>(deque: &mut VecDeque<T>, floor: usize) {
-    let len = deque.len();
-    let trigger = len.saturating_add(len / 2).max(floor);
-    if deque.capacity() > trigger {
-        let target = len.saturating_add(len / 4).max(floor);
-        deque.shrink_to(target);
-    }
-}
-
-#[inline]
-fn vec_bytes<T>(vec: &Vec<T>) -> usize {
-    vec.capacity().saturating_mul(size_of::<T>())
-}
 
 pub(crate) fn quantize(rect: [f32; 4], opacity: f32) -> Q {
     let q = |v: f32, k: f32| (v * k).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
@@ -217,23 +181,26 @@ impl Tape {
         static_name: Option<&'static str>,
         dynamic_name: impl FnOnce() -> String,
     ) {
-        self.sample_tagged_with(node, q, secure, static_name, || {
+        self.sample_tagged_with(node, node, q, secure, static_name, || {
             TapeName::from_dyn(dynamic_name())
         });
     }
 
-    /// Borrowed `&str` counterpart to [`Self::sample_tagged`], interning dynamic keys/paths into
+    /// Borrowed `&str` counterpart to [`Self::sample_tagged`], keyed by stable element `key`
+    /// (hashed path or empty-path `NodeId` fallback) while keeping `node_ids` synced to the latest
+    /// runtime `node_id` for `.runecap` capture unification, and interning dynamic keys/paths into
     /// an exact-fit `Box<str>` in one allocation without an intermediate `String`.
     #[inline]
     pub(crate) fn sample_tagged_str<'a>(
         &mut self,
-        node: u64,
+        key: u64,
+        node_id: u64,
         q: Q,
         secure: bool,
         static_name: Option<&'static str>,
         dynamic_name: impl FnOnce() -> &'a str,
     ) {
-        self.sample_tagged_with(node, q, secure, static_name, || {
+        self.sample_tagged_with(key, node_id, q, secure, static_name, || {
             TapeName::from_str(dynamic_name())
         });
     }
@@ -241,14 +208,21 @@ impl Tape {
     #[inline]
     fn sample_tagged_with(
         &mut self,
-        node: u64,
+        key: u64,
+        node_id: u64,
         q: Q,
         secure: bool,
         static_name: Option<&'static str>,
         make_dyn: impl FnOnce() -> TapeName,
     ) {
-        let (id, existed) = match self.ids.entry(node) {
-            std::collections::hash_map::Entry::Occupied(entry) => (*entry.get(), true),
+        let (id, existed) = match self.ids.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let id = *entry.get();
+                if self.seen[id as usize] != self.serial {
+                    self.node_ids[id as usize] = node_id;
+                }
+                (id, true)
+            }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 // Always keep secure nodes anonymous (neither dynamic keys nor static trace names).
                 let (name, is_static) = if secure {
@@ -269,7 +243,7 @@ impl Tape {
                 let id = self.names.len() as u32;
                 self.name_bytes = self.name_bytes.saturating_add(name.len() as u64);
                 self.name_heap_bytes = self.name_heap_bytes.saturating_add(name.heap_bytes());
-                self.node_ids.push(node);
+                self.node_ids.push(node_id);
                 self.names.push(name);
                 self.static_names.push(is_static);
                 entry.insert(id);
@@ -288,8 +262,8 @@ impl Tape {
     /// Clears and zeroizes an already-interned element's name when it transitions to secure,
     /// even on frames where the node is not drawn or no longer carries a key or trace name.
     #[inline]
-    pub(crate) fn scrub_node_name(&mut self, node: u64) {
-        if let Some(&id) = self.ids.get(&node) {
+    pub(crate) fn scrub_node_name(&mut self, key: u64) {
+        if let Some(&id) = self.ids.get(&key) {
             self.scrub_name(id);
             self.sync_gauge();
         }
@@ -416,10 +390,10 @@ impl Tape {
         }
         debug_assert!(
             (0..deltas.len()).all(|a| (a + 1..deltas.len()).all(|b| deltas[a].0 != deltas[b].0)),
-            "record_slot_deltas expects deduplicated node IDs"
+            "record_slot_deltas expects deduplicated stable keys"
         );
-        for &(node, _, _) in deltas {
-            let Some(&id) = self.ids.get(&node) else {
+        for &(key, _, _) in deltas {
+            let Some(&id) = self.ids.get(&key) else {
                 return false;
             };
             if self.seen[id as usize] != self.serial {
@@ -428,8 +402,8 @@ impl Tape {
         }
         self.viewport = viewport;
         let start = self.ring.len();
-        for &(node, q, secure) in deltas {
-            let id = self.ids[&node];
+        for &(key, q, secure) in deltas {
+            let id = self.ids[&key];
             if secure {
                 self.scrub_name(id);
             }
@@ -519,16 +493,7 @@ impl Tape {
         self.sync_gauge();
     }
 
-    /// A window at rest: forgets the elements nothing kept refers to now and gives back the space
-    /// the ring and element tables grew to.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn rest(&mut self) {
-        if self.rec.is_paused() || self.open.is_some() {
-            return;
-        }
-        self.compact_with_min_dead(1);
-        self.compact_at = next_compact_at(self.names.len());
-        self.last_trim_scan = (0, 0);
+    fn shrink_tables_to_fit(&mut self) {
         self.ids.shrink_to_fit();
         self.ring.shrink_to_fit();
         self.clock.shrink_to_fit();
@@ -541,6 +506,33 @@ impl Tape {
         self.last.shrink_to_fit();
         self.seen.shrink_to_fit();
         self.base.shrink_to_fit();
+    }
+
+    fn reclaim_for_budget(&mut self) {
+        if self.compact_with_min_dead(1) {
+            self.compact_at = next_compact_at(self.names.len());
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            {
+                self.last_trim_scan = (0, 0);
+            }
+        }
+        self.shrink_slack();
+        if self.heap_bytes() > self.max_bytes {
+            self.shrink_tables_to_fit();
+        }
+    }
+
+    /// A window at rest: forgets the elements nothing kept refers to now and gives back the space
+    /// the ring and element tables grew to.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn rest(&mut self) {
+        if self.rec.is_paused() || self.open.is_some() {
+            return;
+        }
+        self.compact_with_min_dead(1);
+        self.compact_at = next_compact_at(self.names.len());
+        self.last_trim_scan = (0, 0);
+        self.shrink_tables_to_fit();
         self.sync_gauge();
     }
 
@@ -643,14 +635,53 @@ impl Tape {
     }
 
     fn evict(&mut self, now: f64) {
+        // 1. Drop frames outside the retention time window first.
         while self.frames.len() > 1 {
             let front_t = self.clock.base_t;
             let expired = now.is_finite()
                 && (!front_t.is_finite() || front_t > now + 1e-5 || now - front_t > self.window);
-            if !expired && self.bytes() <= self.max_bytes {
+            if !expired {
                 break;
             }
             self.evict_front_frame();
+        }
+        if self.heap_bytes() <= self.max_bytes {
+            return;
+        }
+
+        // 2. Reclaim already-dead IDs and slack capacities before discarding in-window frames.
+        self.reclaim_for_budget();
+        if self.heap_bytes() <= self.max_bytes {
+            return;
+        }
+
+        // 3. Evict oldest frames until physical `heap_bytes()` fits within `max_bytes`, always
+        //    keeping at least one frame (and never looping when `frames` is empty).
+        let mut evicted_any = false;
+        let mut base_freed = 0usize;
+        let mut frames_cap = self.frames.capacity();
+        while self.frames.len() > 1 && self.heap_bytes() > self.max_bytes {
+            let prev_live_base = self.live_base_count;
+            self.evict_front_frame();
+            evicted_any = true;
+            base_freed =
+                base_freed.saturating_add(prev_live_base.saturating_sub(self.live_base_count));
+            let compact_batch = (self.names.len() / 8).max(64);
+            if base_freed >= compact_batch {
+                base_freed = 0;
+                self.reclaim_for_budget();
+                frames_cap = self.frames.capacity();
+            } else if self.frames.len().saturating_mul(2) < frames_cap {
+                self.frames.shrink_to_fit();
+                self.clock.shrink_to_fit();
+                self.ring.shrink_to_fit();
+                frames_cap = self.frames.capacity();
+            }
+        }
+
+        // 4. Final compaction/shrink pass if evicted frames freed dead IDs or left table slack.
+        if evicted_any && self.heap_bytes() > self.max_bytes {
+            self.reclaim_for_budget();
         }
     }
 

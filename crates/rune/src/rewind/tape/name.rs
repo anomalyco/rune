@@ -1,8 +1,78 @@
 //! Interned element names ([`TapeName`]) and explicit recording-sync state machine ([`RecState`]).
 
+use std::collections::VecDeque;
 use std::mem::size_of;
 
 use zeroize::Zeroize;
+
+/// Domain-separator high bit: clear (`0`) for path-hashed stable keys and set (`1`) for
+/// empty-path `NodeId` fallback keys so a raw `NodeId` can never collide with a path hash.
+const NODE_ID_KEY_BIT: u64 = 1u64 << 63;
+
+/// Deterministic 64-bit FNV-1a + SplitMix64 finalizer over `bytes`.
+#[inline]
+fn hash_path_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Deterministic 64-bit stable element key for [`Tape`](super::Tape): hashes `path` when
+/// non-empty (bit 63 = `0`) so remounted/unparked subtrees that receive a fresh transient
+/// `NodeId` reuse their existing tape slot and interned name; falls back to `node_id` tagged
+/// with `1 << 63` (bit 63 = `1`) only when `path` is empty.
+#[inline]
+pub(crate) fn stable_element_key(path: &str, node_id: u64) -> u64 {
+    if path.is_empty() {
+        NODE_ID_KEY_BIT | node_id
+    } else {
+        hash_path_64(path.as_bytes()) & !NODE_ID_KEY_BIT
+    }
+}
+
+#[inline]
+pub(super) fn viewport_bits(viewport: (f32, f32)) -> (u32, u32) {
+    (viewport.0.to_bits(), viewport.1.to_bits())
+}
+
+pub(super) fn retain_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
+    let mut i = 0usize;
+    vec.retain(|_| {
+        let kept = keep[i];
+        i += 1;
+        kept
+    });
+}
+
+pub(super) fn shrink_vec_slack<T>(vec: &mut Vec<T>, floor: usize) {
+    let len = vec.len();
+    let trigger = len.saturating_add(len / 2).max(floor);
+    if vec.capacity() > trigger {
+        let target = len.saturating_add(len / 4).max(floor);
+        vec.shrink_to(target);
+    }
+}
+
+pub(super) fn shrink_deque_slack<T>(deque: &mut VecDeque<T>, floor: usize) {
+    let len = deque.len();
+    let trigger = len.saturating_add(len / 2).max(floor);
+    if deque.capacity() > trigger {
+        let target = len.saturating_add(len / 4).max(floor);
+        deque.shrink_to(target);
+    }
+}
+
+#[inline]
+pub(super) fn vec_bytes<T>(vec: &Vec<T>) -> usize {
+    vec.capacity().saturating_mul(size_of::<T>())
+}
 
 /// Interned element name on a [`Tape`] or [`Clip`](super::Clip).
 ///

@@ -219,7 +219,6 @@ impl FrameClock {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_to_fit(&mut self) {
         self.anchors.shrink_to_fit();
     }
@@ -372,8 +371,7 @@ impl DeltaRing {
         }
     }
 
-    /// Shrinks the chunk descriptor `VecDeque` to fit when the window is at rest.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Shrinks the chunk descriptor `VecDeque` to fit when reclaiming budget or at rest.
     pub(crate) fn shrink_to_fit(&mut self) {
         self.chunks.shrink_to_fit();
     }

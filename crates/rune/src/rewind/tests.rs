@@ -149,7 +149,7 @@ fn the_ring_keeps_only_its_window_and_rebuilds_old_frames() {
 
 #[test]
 fn the_ring_stays_within_its_byte_budget() {
-    let budget = 4096;
+    let budget = 20 * 1024;
     let mut rt = app(Rewind::new().max_bytes(budget));
     record(&mut rt);
     for k in 0..400 {
@@ -157,11 +157,17 @@ fn the_ring_stays_within_its_byte_budget() {
         rt.frame(1.0 / 60.0);
     }
     assert!(
+        rt.state.rewind.heap_bytes() <= budget,
+        "{} heap bytes",
+        rt.state.rewind.heap_bytes()
+    );
+    assert!(
         rt.state.rewind.bytes() <= budget,
         "{} bytes",
         rt.state.rewind.bytes()
     );
     assert!(rt.state.rewind.frames() > 10);
+    assert!(rt.state.rewind.frames() < 400);
 }
 
 #[test]
@@ -651,10 +657,13 @@ fn tape_name_static_is_zero_alloc_and_dynamic_is_exact_fit() {
 }
 
 #[test]
-fn default_rewind_budget_is_8_mib_and_releases_burst_chunks() {
-    assert_eq!(Rewind::DEFAULT_MAX_BYTES, 8 << 20);
-    assert_eq!(Rewind::new().lock().max_bytes, 8 << 20);
-    assert_eq!(Rewind::new_privacy_safe().lock().max_bytes, 8 << 20);
+fn default_rewind_budget_is_2_mib_30s_and_releases_burst_chunks() {
+    assert_eq!(Rewind::DEFAULT_MAX_BYTES, 2 << 20);
+    assert_eq!(Rewind::DEFAULT_WINDOW_SECS, 30.0);
+    assert_eq!(Rewind::new().lock().max_bytes, 2 << 20);
+    assert_eq!(Rewind::new().lock().window, 30.0);
+    assert_eq!(Rewind::new_privacy_safe().lock().max_bytes, 2 << 20);
+    assert_eq!(Rewind::new_privacy_safe().lock().window, 30.0);
 
     // Simulate a multi-chunk burst frame that temporarily exceeds a tight 4 KiB budget, followed
     // by steady frames and `record_unchanged` fast-path frames: eviction must bound `bytes()` and
@@ -711,9 +720,9 @@ fn default_rewind_budget_is_8_mib_and_releases_burst_chunks() {
 
 #[test]
 fn steady_full_ring_bounds_segmented_chunks_without_power_of_two_jumps() {
-    let budget = 8192usize;
+    let budget = 40 * 1024usize;
     let mut t = tape::Tape::new(60.0, budget);
-    for frame in 0..160u32 {
+    for frame in 0..320u32 {
         t.begin(frame as f64 * (1.0 / 60.0), (400.0, 300.0));
         for i in 0..16u64 {
             let x = (frame as f32) + (i as f32) * 10.0;
@@ -731,10 +740,15 @@ fn steady_full_ring_bounds_segmented_chunks_without_power_of_two_jumps() {
         t.end_for(1);
         if frame >= 20 {
             assert!(t.frames.len() > 1);
+            assert!(
+                t.heap_bytes() <= budget,
+                "heap_bytes {} > budget {budget}",
+                t.heap_bytes()
+            );
             assert!(t.bytes() <= budget, "bytes {} > budget {budget}", t.bytes());
             assert!(
                 t.ring.chunk_count() <= 2,
-                "frame {frame}: 8 KiB budget must stay within 2 segmented 16 KiB chunks, got {}",
+                "frame {frame}: 40 KiB physical budget must stay within 2 segmented 16 KiB chunks, got {}",
                 t.ring.chunk_count()
             );
         }
@@ -754,12 +768,12 @@ fn tape_name_from_str_and_sample_tagged_str_intern_single_alloc_and_scrub() {
     let q = tape::quantize([4.0, 8.0, 64.0, 20.0], 1.0);
     let mut t = tape::Tape::new(60.0, 1 << 20);
     t.begin(0.0, (320.0, 200.0));
-    t.sample_tagged_str(1, q, false, Some("static_badge"), || {
+    t.sample_tagged_str(1, 1, q, false, Some("static_badge"), || {
         panic!("static_name must not evaluate dynamic_name")
     });
-    t.sample_tagged_str(2, q, false, None, || "borrowed-dyn-key");
-    t.sample_tagged_str(3, q, false, None, || "");
-    t.sample_tagged_str(4, q, true, Some("secret_static"), || {
+    t.sample_tagged_str(2, 2, q, false, None, || "borrowed-dyn-key");
+    t.sample_tagged_str(3, 3, q, false, None, || "");
+    t.sample_tagged_str(4, 4, q, true, Some("secret_static"), || {
         panic!("secure must not evaluate dynamic_name")
     });
     t.end_for(1);
@@ -777,10 +791,10 @@ fn tape_name_from_str_and_sample_tagged_str_intern_single_alloc_and_scrub() {
 
     // Already-interned nodes skip `dynamic_name` on subsequent frames and scrub on `secure = true`.
     t.begin(1.0 / 60.0, (320.0, 200.0));
-    t.sample_tagged_str(2, q, false, None, || {
+    t.sample_tagged_str(2, 2, q, false, None, || {
         panic!("already-interned node must not re-evaluate dynamic_name")
     });
-    t.sample_tagged_str(2, q, true, None, || {
+    t.sample_tagged_str(2, 2, q, true, None, || {
         panic!("secure transition must not evaluate dynamic_name")
     });
     t.end_for(1);

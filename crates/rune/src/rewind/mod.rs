@@ -1,9 +1,9 @@
-//! Rewind: an opt-in recorder of the last minute of what a window presented, and a scrubber to
+//! Rewind: an opt-in recorder of the last 30 seconds of what a window presented, and a scrubber to
 //! step back through it and hand a stretch to someone.
 //!
 //! Attach a [`Rewind`] with [`Tx::record_rewind`](crate::Tx::record_rewind) and every presented
 //! frame records the rect and opacity of each keyed or trace-named element that changed, delta
-//! encoded, in a ring that keeps the last 60 seconds (or less, within a byte budget). Nothing is
+//! encoded, in a ring that keeps the last 30 seconds (or less, within a physical byte budget). Nothing is
 //! attached by default, and then a frame does nothing more than check for it.
 //!
 //! [`Rewind::freeze`] pauses recording and hands back a [`Clip`]: any frame's elements, what
@@ -43,6 +43,8 @@ mod tape;
 mod track;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod fast_tests;
 #[cfg(test)]
 mod ring_tests;
@@ -53,7 +55,7 @@ pub use bundle::Bundle;
 pub use clip::{Change, Clip, Shot};
 pub use scrub::{Keyed, Scrub, Sent};
 
-pub(crate) use tape::{Q, quantize};
+pub(crate) use tape::{Q, quantize, stable_element_key};
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -74,16 +76,25 @@ impl std::fmt::Debug for Rewind {
 }
 
 impl Rewind {
-    /// Default byte budget for a live recording (`8 MiB`).
-    pub const DEFAULT_MAX_BYTES: usize = 8 << 20;
+    /// Default physical Rust-heap byte budget for a live recording (`2 MiB`).
+    pub const DEFAULT_MAX_BYTES: usize = 2 << 20;
 
-    /// Keeps the last 60 seconds, within 8 MiB.
+    /// Default retention window in seconds (`30.0 s`).
+    pub const DEFAULT_WINDOW_SECS: f64 = 30.0;
+
+    /// Keeps the last 30 seconds, within 2 MiB of physical heap.
     pub fn new() -> Self {
-        Rewind { tape: Arc::new(Mutex::new(tape::Tape::new(60.0, Self::DEFAULT_MAX_BYTES))) }
+        Rewind {
+            tape: Arc::new(Mutex::new(tape::Tape::new(
+                Self::DEFAULT_WINDOW_SECS,
+                Self::DEFAULT_MAX_BYTES,
+            ))),
+        }
     }
 
-    /// Keeps the last 60 seconds within 8 MiB, suppressing dynamic keys, paths, and secure
-    /// element names at ingestion time (only compile-time `El::trace_name` labels are stored).
+    /// Keeps the last 30 seconds within 2 MiB of physical heap, suppressing dynamic keys, paths,
+    /// and secure element names at ingestion time (only compile-time `El::trace_name` labels are
+    /// stored).
     pub fn new_privacy_safe() -> Self {
         Self::new().privacy_safe(true)
     }
@@ -111,7 +122,7 @@ impl Rewind {
         self
     }
 
-    /// Drop the oldest frames once the recording holds more than `bytes`.
+    /// Drop the oldest frames once the recording's physical heap exceeds `bytes`.
     pub fn max_bytes(self, bytes: usize) -> Self {
         self.lock().max_bytes = bytes;
         self
