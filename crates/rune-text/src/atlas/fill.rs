@@ -350,15 +350,27 @@ impl Atlas {
         self.fills.iter().any(|q| !q.is_empty())
     }
 
-    /// Flushes any queued CPU-only fills (currently `COVERAGE_LCD_BGR`, which GPU `FillPass` does
-    /// not render) into their atlas pages and marks touched pages dirty for upload. Returns `true`
-    /// when any mask was flushed.
+    /// Flushes queued CPU-only fills (`COVERAGE_LCD_BGR`, which GPU `FillPass` does not render)
+    /// into their atlas pages and marks touched pages dirty for upload. Returns `true` when any
+    /// mask was flushed.
     #[doc(hidden)]
     pub fn flush_cpu_only_fills(&mut self) -> bool {
+        self.flush_fills_on_cpu(false)
+    }
+
+    /// Flushes all queued `Residency::Pending` Windfoil fills on the CPU (via `outline::fill_mask`
+    /// -> `write_cpu_fill`) so software GPU adapters (`DeviceType::Cpu`, e.g. Windows WARP) upload
+    /// CPU-rasterized masks and bypass GPU `FillPass` completely.
+    #[doc(hidden)]
+    pub fn flush_all_fills_on_cpu(&mut self) -> bool {
+        self.flush_fills_on_cpu(true)
+    }
+
+    fn flush_fills_on_cpu(&mut self, all: bool) -> bool {
         if !self.has_pending_fills() {
             return false;
         }
-        let mut cpu_bgr = Vec::new();
+        let mut cpu_filled = Vec::new();
         let mut evicted = Vec::new();
         let (fills, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
         for (page, keys) in fills.iter_mut().enumerate() {
@@ -367,50 +379,39 @@ impl Atlas {
             }
             keys.retain(|&key| {
                 let Some(entry) = map.get_mut(&key) else {
-                    return true;
+                    return !all;
                 };
                 if let Residency::Pending(g, fill) = *entry
                     && usize::from(g.page) == page
-                    && fill.is_lcd_bgr()
+                    && (all || fill.is_lcd_bgr())
                 {
                     if !outlines.has_cpu_record(fill.record, fill.hint) {
-                        // Unbacked CPU-only BGR fill cannot run on GPU `FillPass`: evict so the
-                        // next frame re-extracts the outline cleanly instead of blocking compaction.
                         evicted.push(key);
                         return false;
                     }
-                    let rect = [
-                        u32::from(g.x),
-                        u32::from(g.y),
-                        u32::from(g.w),
-                        u32::from(g.h),
-                    ];
+                    let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
                     let mut bytes = Vec::with_capacity(g.texels() as usize);
-                    crate::outline::fill_mask(
-                        outlines,
-                        &fill,
-                        [rect[0], rect[1]],
-                        rect[2],
-                        rect[3],
-                        &mut bytes,
-                    );
+                    crate::outline::fill_mask(outlines, &fill, [rect[0], rect[1]], rect[2], rect[3], &mut bytes);
                     for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
-                    cpu_bgr.push((page, rect, bytes));
+                    cpu_filled.push((page, rect, bytes));
                     false
                 } else {
-                    true
+                    !all
                 }
             });
         }
-        if cpu_bgr.is_empty() && evicted.is_empty() {
+        if cpu_filled.is_empty() && evicted.is_empty() {
+            if !self.has_pending_fills() {
+                self.fills.clear();
+            }
             return false;
         }
-        for &(page, ..) in &cpu_bgr {
+        for &(page, ..) in &cpu_filled {
             self.dec_gpu_only(page);
         }
         self.evict_pending_fills(evicted);
-        let flushed = !cpu_bgr.is_empty();
-        for (page, rect, bytes) in cpu_bgr {
+        let flushed = !cpu_filled.is_empty();
+        for (page, rect, bytes) in cpu_filled {
             self.write_cpu_fill(page, rect, &bytes);
         }
         if !self.has_pending_fills() {

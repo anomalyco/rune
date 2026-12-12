@@ -74,14 +74,15 @@ pub(crate) enum PrepareResult<P> {
 pub(crate) enum IdleHandover {
     /// Not due yet or suppressed (`CpuFirst::Only`).
     Skip,
-    /// Only software adapters exist under `CpuFirst::Auto` + `Policy::Automatic`: transition to
-    /// `GpuJob::SoftwareDeferred` with zero device, swapchain, or shader work.
+    /// Only software adapters exist under `CpuFirst::Auto`/`CpuFirst::Gpu` +
+    /// `Policy::Automatic`: transition to `GpuJob::SoftwareDeferred` with zero device, swapchain,
+    /// or shader work.
     DeferSoftware,
     /// Start background GPU handover; when `defer_software` is true, a fallback to
     /// `DeviceType::Cpu` inside `prepare` drops cleanly into `GpuJob::SoftwareDeferred`.
-    /// When `direct_warp_hwnd` is true, only software adapters were confirmed by DXGI under
-    /// `CpuFirst::Gpu` + `Policy::Automatic`, so `prepare` skips DirectComposition and starts
-    /// directly on a plain HWND WARP swap chain unless overridden.
+    /// When `direct_warp_hwnd` is true (e.g. mid-session hard `NeedsGpu` escalation from
+    /// `SoftwareDeferred`), `prepare` skips DirectComposition and starts directly on a plain HWND
+    /// WARP swap chain unless overridden.
     Start { defer_software: bool, direct_warp_hwnd: bool },
 }
 
@@ -113,8 +114,9 @@ pub(crate) enum CpuLastFrame {
 }
 
 /// Pure idle-handover policy for Windows `CpuFirst` modes and adapter fallback policies.
-/// `CpuFirst::Gpu` starts background handover immediately with `defer_software: false`,
-/// skipping DirectComposition on confirmed software-only DXGI hosts under `Policy::Automatic`.
+/// Both `CpuFirst::Auto` and `CpuFirst::Gpu` stay off software adapters (`DeviceType::Cpu` / WARP)
+/// under `Policy::Automatic`, while `Policy::Pinned` (`WGPU_ADAPTER_NAME`) and hard `NeedsGpu`
+/// escalation still permit software GPU handover.
 pub(crate) fn idle_handover_action(
     mode: CpuFirst,
     policy: Policy,
@@ -124,19 +126,11 @@ pub(crate) fn idle_handover_action(
     if !mode.gpu_owed(ready_and_due) {
         return IdleHandover::Skip;
     }
-    if policy == Policy::Automatic {
-        if mode == CpuFirst::Auto {
-            if probe_hardware_dxgi() == Some(false) {
-                return IdleHandover::DeferSoftware;
-            }
-            return IdleHandover::Start { defer_software: true, direct_warp_hwnd: false };
+    if policy == Policy::Automatic && matches!(mode, CpuFirst::Auto | CpuFirst::Gpu) {
+        if probe_hardware_dxgi() == Some(false) {
+            return IdleHandover::DeferSoftware;
         }
-        if mode == CpuFirst::Gpu {
-            return IdleHandover::Start {
-                defer_software: false,
-                direct_warp_hwnd: probe_hardware_dxgi() == Some(false),
-            };
-        }
+        return IdleHandover::Start { defer_software: true, direct_warp_hwnd: false };
     }
     IdleHandover::Start { defer_software: false, direct_warp_hwnd: false }
 }
@@ -227,7 +221,7 @@ pub(crate) const fn should_count_drift(shown_copied: bool, last_frame: CpuLastFr
 
 /// Pure Windows `NeedsGpu` decision sharing [`CpuFirst::needs_gpu_policy`] and running the
 /// zero-device DXGI hardware pre-check when a cosmetic modifier arrives while `GpuJob::Waiting`
-/// under `CpuFirst::Auto` + `Policy::Automatic`.
+/// under `CpuFirst::Auto`/`CpuFirst::Gpu` + `Policy::Automatic`.
 pub(crate) fn win32_needs_gpu_decision(
     mode: CpuFirst,
     policy: Policy,
@@ -238,7 +232,7 @@ pub(crate) fn win32_needs_gpu_decision(
 ) -> Win32NeedsGpuDecision {
     let defer_software_now = reason.is_cosmetic_modifier()
         && matches!(gpu_state, CpuGpuState::Waiting)
-        && mode == CpuFirst::Auto
+        && matches!(mode, CpuFirst::Auto | CpuFirst::Gpu)
         && policy == Policy::Automatic
         && probe_hardware_dxgi() == Some(false);
     let effective_state = if defer_software_now {

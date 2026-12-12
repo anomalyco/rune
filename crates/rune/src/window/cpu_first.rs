@@ -118,14 +118,16 @@ pub enum CpuFirst {
     /// `WGPU_ADAPTER_NAME`.
     #[default]
     Auto,
-    /// Open opaque windows on the CPU renderer while no GPU exists yet, then always hand over to
-    /// the GPU in the background once it is ready—including software/fallback GPU adapters (Windows
-    /// WARP, Linux Mesa lavapipe/llvmpipe, and browser software WebGPU/WebGL2).
+    /// Open opaque windows on the CPU renderer while no GPU exists yet, then hand over to a
+    /// hardware GPU in the background once it is ready (and on full-window web pages, accept
+    /// browser WebGPU/WebGL2 once ready).
     ///
-    /// Unlike [`CpuFirst::Off`], startup never blocks on synchronous GPU initialization and stays
-    /// alive gracefully on `CpuPainter` (or the web 2D canvas) if no GPU device can be created at
-    /// all. Unlike [`CpuFirst::Auto`], software-only adapters are never deferred at idle and a live
-    /// software GPU in the shared pool is reused by subsequent opaque windows.
+    /// On Windows and Linux under `Policy::Automatic` (`WGPU_ADAPTER_NAME` unset), software GPU
+    /// adapters (`wgpu::DeviceType::Cpu`: Windows WARP, Linux Mesa `lavapipe`/`llvmpipe`) defer
+    /// at idle just like [`CpuFirst::Auto`] so opaque windows stay on crisp `CpuPainter`, while
+    /// `Policy::Pinned` (`WGPU_ADAPTER_NAME`), transparent windows without CPU alpha support, and
+    /// hard `NeedsGpu` surfaces (`NativeSurface`, `ElementShader`, `LayerMask`, `Effect`,
+    /// `SlugText`) still hand over cleanly.
     Gpu,
     /// Open opaque windows on the CPU renderer and do not start background GPU handover on idle.
     ///
@@ -190,12 +192,11 @@ impl CpuFirst {
     /// Pure desktop rule for whether a window opens on the CPU renderer given its adapter policy
     /// and any live GPU currently held in the event loop's shared pool.
     ///
-    /// Under `CpuFirst::Auto` + `Policy::Automatic`, a live software GPU (`DeviceType::Cpu`: WARP
-    /// on Windows, lavapipe/llvmpipe on Linux) held in `gpu_pool` (created by a transparent
-    /// window, overlay, or earlier `NeedsGpu` window) does not pull a second opaque window onto
-    /// the software GPU. Under `CpuFirst::Gpu`, a live pooled software GPU is reused since the
-    /// caller wants GPU rendering. Hardware pool GPUs, pinned adapters, transparent windows,
-    /// `CpuFirst::Off`, and `CpuFirst::Only` follow [`Self::opens_on_cpu`].
+    /// Under `CpuFirst::Auto` or `CpuFirst::Gpu` with `Policy::Automatic`, a live software GPU
+    /// (`DeviceType::Cpu`: WARP on Windows, lavapipe/llvmpipe on Linux) held in `gpu_pool`
+    /// (created by a transparent window, overlay, or earlier `NeedsGpu` window) does not pull a
+    /// second opaque window onto the software GPU. Hardware pool GPUs, pinned adapters,
+    /// transparent windows, `CpuFirst::Off`, and `CpuFirst::Only` follow [`Self::opens_on_cpu`].
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
     pub(crate) const fn opens_on_cpu_with_pool(
@@ -206,7 +207,11 @@ impl CpuFirst {
         pool_gpu: Option<wgpu::DeviceType>,
     ) -> bool {
         let live_pool_gpu = match (self, policy, pool_gpu) {
-            (Self::Auto, crate::gpu::fallback::Policy::Automatic, Some(wgpu::DeviceType::Cpu)) => false,
+            (
+                Self::Auto | Self::Gpu,
+                crate::gpu::fallback::Policy::Automatic,
+                Some(wgpu::DeviceType::Cpu),
+            ) => false,
             (_, _, Some(_)) => true,
             (_, _, None) => false,
         };
@@ -348,7 +353,7 @@ impl CpuFirst {
                     NeedsGpuPaint::KeepPreviousFrame
                 };
                 let escalation = if cosmetic
-                    && matches!(self, Self::Auto)
+                    && matches!(self, Self::Auto | Self::Gpu)
                     && matches!(policy, Policy::Automatic)
                 {
                     NeedsGpuEscalation::ProbeHardwareOnly

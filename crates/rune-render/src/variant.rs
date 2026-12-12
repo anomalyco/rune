@@ -393,6 +393,9 @@ impl Renderer {
     /// first draws, so the first frame's glyph masks are queued for the GPU fill rather than
     /// filled on the CPU. `prepare` tells it again every frame.
     pub fn attach_text(&self, atlas: &mut Atlas) {
+        if self.is_software_adapter {
+            atlas.ensure_cpu_outlines();
+        }
         atlas
             .outlines
             .set_support(self.effective_outline_support(self.uploads.retain_cpu_for_handover));

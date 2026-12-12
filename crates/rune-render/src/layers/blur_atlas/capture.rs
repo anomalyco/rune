@@ -275,8 +275,13 @@ impl Renderer {
                         *cur_bind = BatchBind::Image(raw.params[0] as usize);
                         *cur_bind
                     }
-                    Some(Kind::Glyph) if (raw.params[2] as usize) > 0 => {
-                        *cur_bind = BatchBind::Glyph(raw.params[2] as usize - 1);
+                    Some(Kind::Glyph) => {
+                        let g = raw.params[2] as usize;
+                        if g > 0 {
+                            *cur_bind = BatchBind::Glyph(g - 1);
+                        } else if matches!(*cur_bind, BatchBind::Glyph(_)) {
+                            *cur_bind = BatchBind::Image(0);
+                        }
                         *cur_bind
                     }
                     _ => *cur_bind,

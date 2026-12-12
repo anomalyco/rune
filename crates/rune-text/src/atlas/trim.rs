@@ -177,7 +177,8 @@ impl Atlas {
     ///   textures and 4 MiB CPU shadows release immediately.
     /// - Resets `Use::Idle` `page 0` when `used_rows >= 1024`, live density is `< 12.5%`, and
     ///   zero dirty rows, pending fills, or external writes exist.
-    pub(crate) fn reclaim_idle_pages(&mut self) {
+    pub(crate) fn reclaim_idle_pages(&mut self) -> bool {
+        let mut reclaimed = false;
         for p in 1..self.page_count() {
             let s = self.shelf(p);
             if s.used == super::shelf::Use::Idle
@@ -185,6 +186,7 @@ impl Atlas {
                 && !self.page_busy_for_reclaim(p)
             {
                 self.evict_page(p);
+                reclaimed = true;
             }
         }
         let mut popped = false;
@@ -202,6 +204,7 @@ impl Atlas {
                 self.fills.truncate(self.page_count());
             }
             popped = true;
+            reclaimed = true;
         }
         let used_rows = self.page_used_rows(0);
         let live = u64::from(self.shelf.live_texels.max(self.shelf.last_active_live_texels()));
@@ -213,9 +216,11 @@ impl Atlas {
             && !self.page_busy_for_reclaim(0)
         {
             self.evict_page(0);
+            reclaimed = true;
         } else if popped {
             self.sync_gauge();
         }
+        reclaimed
     }
 
     /// Shrinks post-eviction glyph atlas CPU shadow buffers, lookup tables, fill queues, and the

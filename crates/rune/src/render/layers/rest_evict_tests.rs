@@ -286,7 +286,10 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
         rt.core().text.atlas.backing(),
         crate::text::AtlasBacking::Gpu
     );
-    if !cfg!(target_vendor = "apple") && rt.core().text.atlas.outlines.has_records() {
+    if !cfg!(target_vendor = "apple")
+        && !renderer.core.is_software_adapter()
+        && rt.core().text.atlas.outlines.has_records()
+    {
         assert_eq!(
             rt.core().text.atlas.outlines.backing(),
             crate::text::OutlineBacking::Gpu
@@ -359,4 +362,87 @@ fn shrink_empty_glyph_atlas_reclaims_grown_page0_and_overflow_pages_and_reupload
     assert_eq!(renderer.uploads.atlas_resets, text_sys.atlas.resets());
     assert!(renderer.atlas.height() > ATLAS_START_ROWS);
     assert!(renderer.atlas_pages.is_empty());
+}
+
+/// A rectangle-only isolated opacity layer immediately following an overflow-page glyph (`page >= 1`)
+/// must reset its batch binding instead of inheriting `BatchBind::Glyph(page)` (which the layer has
+/// no glyph bind group for), rendering the rectangle cleanly with zero panic and zero missing rects.
+#[test]
+fn rect_only_isolated_layer_after_overflow_glyph_renders_without_missing_page_panic() {
+    static BIG_ICON: crate::text::Icon = crate::text::Icon {
+        name: "overflow-layer-boundary-icon",
+        view: 24.0,
+        body: r#"<rect x="2" y="2" width="20" height="20" fill="currentColor"/>"#,
+    };
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else {
+        return;
+    };
+    let size = (64, 64);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let out = Offscreen::new(&gpu.device, size.0, size.1);
+    let mut text = crate::text::TextSystem::default();
+    assert!(text.icon_quad(&BIG_ICON, 1030, [0.0, 0.0]).is_some());
+    let overflow = text.icon_quad(&BIG_ICON, 1031, [0.0, 0.0]).expect("overflow icon");
+    assert_eq!(overflow.atlas_page(), 1, "expected overflow glyph on atlas page 1");
+    let [ux, uy] = overflow.atlas_uv();
+
+    let overflow_glyph = Instance {
+        rect: [2.0, 2.0, 8.0, 8.0],
+        radii: [0.0; 4],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        border: [0.0; 4],
+        params: [0.0, KIND_GLYPH, 1.0, 1.0],
+        uv: [ux, uy, 8.0, 8.0],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let layer_open = Instance::begin_layer(
+        [16.0, 16.0, 32.0, 32.0],
+        NO_CLIP,
+        LayerSpec {
+            opacity: 0.8,
+            ..LayerSpec::default()
+        },
+    );
+    let rect_in_layer = Instance {
+        rect: [16.0, 16.0, 32.0, 32.0],
+        radii: [0.0; 4],
+        fill: [1.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let instances = [overflow_glyph, layer_open, rect_in_layer, Instance::end_layer()];
+
+    renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, size);
+    assert_eq!(renderer.layer_stats().targets, 1, "expected isolated layer target");
+    // Entering `Kind::Layer` after an overflow glyph must break `BatchBind::Glyph(0)` back to base.
+    assert!(
+        renderer
+            .image_batches
+            .iter()
+            .any(|(r, b)| r.contains(&2) && *b == rune_render::BatchBind::Image(0)),
+        "rect-only isolated layer must not inherit BatchBind::Glyph(0): {:?}",
+        renderer.image_batches,
+    );
+
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut encoder);
+    renderer.draw(&mut encoder, &out.view, [0.0, 0.0, 0.0, 1.0]);
+    out.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+
+    if gpu.backend() != wgpu::Backend::Noop {
+        let px = out.read(&gpu.device);
+        let center = ((32 * size.0 + 32) * 4) as usize;
+        // OFFSCREEN_FORMAT is Rgba8Unorm: [R, G, B, A]; red rect at 0.8 opacity over black has R > 150.
+        assert!(
+            px[center] > 150 && px[center + 2] < 20,
+            "rect-only isolated layer after overflow glyph must render visible red pixels, got RGBA={:?}",
+            &px[center..center + 4],
+        );
+    }
 }

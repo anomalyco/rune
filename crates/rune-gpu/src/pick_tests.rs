@@ -173,17 +173,40 @@ fn dxgi_hardware_classifier_excludes_flagged_software_and_headless_warp() {
     assert!(is_hardware_dxgi_adapter(0x8086, 0x56A0, false));
     assert!(is_hardware_dxgi_adapter(0x1AB8, 0x4005, false));
 
-    // Flagged WARP, headless non-software WARP (0x1414:0x008C), and any other software-flagged
-    // adapter are excluded.
+    // Flagged WARP, headless non-software WARP (0x1414:0x008C), any software-flagged adapter, and
+    // Intel Haswell (Gen7.5) iGPUs rejected by wgpu-hal DXGI enumeration are excluded.
     assert!(!is_hardware_dxgi_adapter(WARP_VENDOR_ID, WARP_DEVICE_ID, true));
     assert!(!is_hardware_dxgi_adapter(WARP_VENDOR_ID, WARP_DEVICE_ID, false));
     assert!(!is_hardware_dxgi_adapter(0x1234, 0x5678, true));
+    for hsw in [0x0412, 0x0416, 0x0A16, 0x0D26] {
+        assert!(!is_hardware_dxgi_adapter(crate::present_policy::INTEL_VENDOR_ID, hsw, false));
+    }
+    // Newer Intel GPUs (Skylake+, Iris Xe, Arc) and non-Intel GPUs sharing a Haswell device ID
+    // remain hardware candidates.
+    assert!(is_hardware_dxgi_adapter(crate::present_policy::INTEL_VENDOR_ID, 0x1912, false));
+    assert!(is_hardware_dxgi_adapter(crate::present_policy::INTEL_VENDOR_ID, 0x9A49, false));
+    assert!(is_hardware_dxgi_adapter(0x10DE, 0x0412, false));
 
     // Adapter list classification:
     assert!(!has_hardware_dxgi_in(&[]));
     assert!(!has_hardware_dxgi_in(&[(WARP_VENDOR_ID, WARP_DEVICE_ID, true)]));
     assert!(!has_hardware_dxgi_in(&[
         (WARP_VENDOR_ID, WARP_DEVICE_ID, false),
+        (WARP_VENDOR_ID, WARP_DEVICE_ID, true),
+    ]));
+    // Haswell-only + WARP host reports no usable DX12 hardware adapter; dual-GPU Haswell Optimus
+    // laptop with a discrete NVIDIA/AMD GPU reports hardware so DXGI selects the discrete GPU.
+    assert!(!has_hardware_dxgi_in(&[
+        (crate::present_policy::INTEL_VENDOR_ID, 0x0412, false),
+        (WARP_VENDOR_ID, WARP_DEVICE_ID, true),
+    ]));
+    assert!(!has_hardware_dxgi_in(&[
+        (crate::present_policy::INTEL_VENDOR_ID, 0x0416, false),
+        (WARP_VENDOR_ID, WARP_DEVICE_ID, true),
+    ]));
+    assert!(has_hardware_dxgi_in(&[
+        (crate::present_policy::INTEL_VENDOR_ID, 0x0416, false),
+        (0x10DE, 0x2C05, false),
         (WARP_VENDOR_ID, WARP_DEVICE_ID, true),
     ]));
     assert!(has_hardware_dxgi_in(&[
