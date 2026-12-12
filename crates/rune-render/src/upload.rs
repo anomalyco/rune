@@ -471,6 +471,7 @@ impl Renderer {
             atlas_overwrote,
             glyph_dropped_or_replaced,
             atlas_changed,
+            existing_atlas_changed,
             pre_pages,
         } = self.sync_glyph_atlas_pages(
             device,
@@ -503,13 +504,13 @@ impl Renderer {
         }
         let atlas_rebound = atlas_reset
             || atlas_evicted
-            || atlas_changed
+            || existing_atlas_changed
             || glyph_dropped_or_replaced
             || atlas_overwrote
             || self.layers.binding_generation() != bindings_before;
         if atlas_rebound {
             self.layers.bump_atlas_structural_gen();
-        } else if atlas_mutated || outlines_mutated || fills_mutated {
+        } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
         Self::release_cpu_outlines(atlas, retain_cpu);

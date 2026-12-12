@@ -42,6 +42,17 @@ impl PresentBridge {
             .or_else(|| self.prev_contents.get(&id))
     }
 
+    /// Recomputes the aggregate pinned glyph-atlas page mask from live `contents` after an
+    /// in-place `loop_step` icon-slot mirror updates `content.glyph_pages_mask`.
+    #[inline]
+    pub fn refresh_glyph_pages(&mut self) {
+        let mut mask = 0u32;
+        for content in &self.contents {
+            mask |= content.glyph_pages_mask;
+        }
+        self.glyph_pages = mask;
+    }
+
     /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
     #[inline]
     pub fn alloc_content_key(&mut self) -> LayerContentKey {
@@ -134,8 +145,18 @@ impl PresentBridge {
                 }
             }
         }
-        for old in self.contents.drain(..) {
-            if eligible.iter().any(|(s, _)| s.id == old.layer_id) {
+        let replaced_same_owner = self.contents.len() == 1
+            && eligible.len() == 1
+            && self.contents[0].painted_coverage.fixed_viewport_box
+            && eligible[0].1.painted_coverage.fixed_viewport_box;
+        for (owner_slot, old) in self.contents.drain(..).enumerate() {
+            let still_eligible = eligible.iter().any(|(s, _)| s.id == old.layer_id);
+            let same_root_replaced = eligible.iter().any(|(_, c)| c.root_node == old.root_node);
+            let displaced_timeline = owner_slot == 0
+                && (replaced_same_owner
+                    || (old.painted_coverage.fixed_viewport_box
+                        && !next_fallback_poses.contains_key(&old.layer_id)));
+            if still_eligible || same_root_replaced || displaced_timeline {
                 self.capture_pool.recycle_content(old);
             } else {
                 self.prev_contents.insert(old.layer_id, old);
@@ -280,12 +301,14 @@ impl PresentBridge {
             let _ = self.layer_generation_for(id, true);
         }
 
-        for (id, _, reason, _, _) in fallbacks {
-            push_feedback_bounded(
-                &mut self.local_feedback,
-                PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
-                MAX_FEEDBACK_QUEUE,
-            );
+        for (id, traits, reason, _, _) in fallbacks {
+            if !traits.is_eligible() {
+                push_feedback_bounded(
+                    &mut self.local_feedback,
+                    PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
+                    MAX_FEEDBACK_QUEUE,
+                );
+            }
         }
 
         let snap = SceneSnapshot::new(

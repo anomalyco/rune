@@ -15,6 +15,8 @@ use super::*;
 
 #[path = "upload_prefix/certify.rs"]
 mod certify;
+#[path = "upload_prefix/retained.rs"]
+mod retained;
 #[path = "upload_prefix/spans.rs"]
 mod spans;
 
@@ -49,6 +51,9 @@ pub(in crate::runtime) struct UploadPrefixTracker {
     pub(in crate::runtime) prev_paint: u64,
     pub(in crate::runtime) prev_stream_gen: u64,
     pub(in crate::runtime) prev_len: usize,
+    pub(in crate::runtime) prev_keep_len: usize,
+    pub(super) retained_prev: Option<retained::PrevRetainedUpload>,
+    pub(super) active_retained_single: Option<retained::PrevSingleRetainedLayer>,
     pub(in crate::runtime) loop_dirty_min_inst: usize,
     pub(in crate::runtime) loop_dirty_max_end: usize,
     pub(in crate::runtime) prev_loop_dirty_min: usize,
@@ -75,6 +80,9 @@ impl Default for UploadPrefixTracker {
             prev_paint: 0,
             prev_stream_gen: 0,
             prev_len: 0,
+            prev_keep_len: 0,
+            retained_prev: None,
+            active_retained_single: None,
             loop_dirty_min_inst: usize::MAX,
             loop_dirty_max_end: 0,
             prev_loop_dirty_min: usize::MAX,
@@ -109,6 +117,9 @@ impl UploadPrefixTracker {
         self.prev_paint = 0;
         self.prev_stream_gen = 0;
         self.prev_len = 0;
+        self.prev_keep_len = 0;
+        self.retained_prev = None;
+        self.active_retained_single = None;
         self.loop_dirty_min_inst = usize::MAX;
         self.loop_dirty_max_end = 0;
         self.prev_loop_dirty_min = usize::MAX;
@@ -191,9 +202,8 @@ impl RuntimeCore {
             && self.motion.flying.is_empty()
             && self.motion.flights().is_empty()
             && self.paint.paint_rank.is_none()
-            && !self.paint.has_active_retained_layers()
             && !self.paint.has_busy_retained_layers()
-            && self.paint.eligible_retained_capture_count() == 0
+            && !self.paint.has_manual_retained_layers()
             && !self.paint.has_compositor_markers
             && !self.paint.keep.has_marks
             && crate::app_drag::peek_global().is_none()
@@ -208,14 +218,16 @@ impl RuntimeCore {
             && k.verify_mismatches == t.verify_mismatches_before;
         #[cfg(not(debug_assertions))]
         let debug_clean = true;
+        let retained_mode = self.paint.has_active_retained_layers() || t.retained_prev.is_some();
         t.prev_stream_gen != 0
-            && k.unshifted_kept > 0
+            && (retained_mode || k.unshifted_kept > 0)
             && self.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES
-            && k.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES
+            && t.prev_len >= MIN_UPLOAD_PREFIX_INSTANCES
+            && (retained_mode || k.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES)
             && k.on
             && k.recording
             && !k.off_once
-            && k.instances.len() == t.prev_len
+            && k.instances.len() == t.prev_keep_len
             && debug_clean
             && self.cert_frame_preconditions()
     }
@@ -261,15 +273,18 @@ impl RuntimeCore {
     /// `self.instances` into `PaintKeep::instances` and advances `cycles.paint`.
     #[inline]
     pub(in crate::runtime) fn begin_upload_prefix_frame(&mut self) {
-        let (prev_paint, cur_len) = (self.paint_count(), self.instances.len());
+        let (prev_paint, keep_len) = (self.paint_count(), self.instances.len());
         let t = &mut self.paint.fast.upload_prefix;
+        let gpu_len = t.retained_prev.map_or(keep_len, |r| r.comp_len);
         t.prev_paint = prev_paint;
-        t.prev_stream_gen = if t.active_stream_gen != 0 && t.active_len == cur_len {
+        t.prev_stream_gen = if t.active_stream_gen != 0 && t.active_len == gpu_len {
             t.active_stream_gen
         } else {
             0
         };
-        t.prev_len = cur_len;
+        t.prev_len = gpu_len;
+        t.prev_keep_len = keep_len;
+        t.active_retained_single = None;
         t.prev_loop_dirty_min = t.loop_dirty_min_inst;
         t.prev_loop_dirty_max_end = t.loop_dirty_max_end;
         t.loop_dirty_min_inst = usize::MAX;
@@ -339,7 +354,13 @@ impl RuntimeCore {
             && pending.nodes_gen == self.tree.nodes_gen()
             && self.cert_frame_preconditions()
         {
-            self.compute_certified_upload_prefix()
+            if self.paint.has_active_retained_layers() {
+                self.compute_retained_certified_upload_prefix()
+            } else if t.retained_prev.is_none() {
+                self.compute_certified_upload_prefix()
+            } else {
+                spans::CertifiedUploadRanges::EMPTY
+            }
         } else {
             spans::CertifiedUploadRanges::EMPTY
         };
@@ -369,7 +390,7 @@ impl RuntimeCore {
         let mut sync_failed = false;
         if let Some(bridge) = self.paint.present.as_deref_mut()
             && bridge.has_active_layers()
-            && !bridge.sync_base_instances_from_composited(&self.instances, patched)
+            && !Self::sync_retained_loop_patches(bridge, &self.instances, patched)
         {
             self.paint.keep.off_once = true;
             sync_failed = true;

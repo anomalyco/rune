@@ -236,19 +236,23 @@ impl<S: 'static> App<S> {
         /// App::new(spec).reveal_fps(30.0).run();
         /// ```
         reveal_fps(fps: f32) => runtime.reveal_fps = RuntimeConfig::<S>::normalize_reveal_fps(fps);
-        /// Cap the swap chain's frame latency on desktop platforms — macOS, Windows, and desktop
-        /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady
-        /// default `2` across all refresh rates, with explicit `.frame_latency(1)` opt-in for
-        /// auxiliary or rarely-presenting surfaces). On Wayland frame-callback-paced surfaces with
-        /// vsync enabled, explicit `.frame_latency(1)` also pairs with `PresentMode::Fifo` instead
-        /// of `Mailbox` so Vulkan drivers keep the minimum swapchain image count. Ignored on
-        /// mobile and the web.
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces). On Apple platforms (`CAMetalLayer` on macOS and iOS),
+        /// `.frame_latency(1)` sets `maximumDrawableCount = 2` instead of `3`, saving one
+        /// full-resolution drawable (~12 MB at 3× on iOS) and persisting across resize, scale or
+        /// orientation changes, foreground resume, and surface reattach. On Wayland
+        /// frame-callback-paced surfaces with vsync enabled, explicit `.frame_latency(1)` also
+        /// pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan drivers keep the minimum
+        /// swapchain image count. Ignored on Android and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating window it is the right trade. Applied when the surface is created (and on
-        /// GPU surface reattach) rather than changed live (changing `CAMetalLayer.maximumDrawableCount`
-        /// while visible forces a synchronous reconfigure and can reallocate drawables or drop a frame).
+        /// animating window or iOS view it is the right trade. Applied when the surface is created
+        /// (and on GPU surface reattach) rather than changed live (changing
+        /// `CAMetalLayer.maximumDrawableCount` while visible forces a synchronous reconfigure and
+        /// can reallocate drawables or drop a frame).
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};

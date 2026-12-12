@@ -6,7 +6,7 @@ use smol_str::SmolStr;
 use std::cell::OnceCell;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{KeyboardEvent, MouseEvent, PointerEvent, WheelEvent};
+use web_sys::{HtmlCanvasElement, KeyboardEvent, MouseEvent, PointerEvent, WheelEvent};
 
 use super::Engine;
 
@@ -97,6 +97,39 @@ pub fn mouse_position(event: &MouseEvent) -> LogicalPosition<f64> {
     LogicalPosition { x: event.offset_x(), y: event.offset_y() }
 }
 
+pub fn mouse_client_position(event: &MouseEvent) -> LogicalPosition<f64> {
+    #[wasm_bindgen]
+    extern "C" {
+        type MouseEventClientExt;
+
+        #[wasm_bindgen(method, getter, js_name = clientX)]
+        fn client_x(this: &MouseEventClientExt) -> f64;
+
+        #[wasm_bindgen(method, getter, js_name = clientY)]
+        fn client_y(this: &MouseEventClientExt) -> f64;
+    }
+
+    let event: &MouseEventClientExt = event.unchecked_ref();
+
+    LogicalPosition { x: event.client_x(), y: event.client_y() }
+}
+
+pub fn canvas_origin(canvas: &HtmlCanvasElement) -> LogicalPosition<f64> {
+    let rect = canvas.get_bounding_client_rect();
+    LogicalPosition {
+        x: rect.left() + f64::from(canvas.client_left()),
+        y: rect.top() + f64::from(canvas.client_top()),
+    }
+}
+
+pub fn mouse_position_in_origin(
+    event: &MouseEvent,
+    origin: LogicalPosition<f64>,
+) -> LogicalPosition<f64> {
+    let client = mouse_client_position(event);
+    LogicalPosition { x: client.x - origin.x, y: client.y - origin.y }
+}
+
 // TODO: Remove this when Firefox supports correct movement values in coalesced events and browsers
 // have agreed on what coordinate space `movementX/Y` is using.
 // See <https://bugzilla.mozilla.org/show_bug.cgi?id=1753724>.
@@ -113,7 +146,7 @@ impl MouseDelta {
             Some(Engine::Chromium) => Self::Chromium,
             // Firefox has wrong movement values in coalesced events.
             Some(Engine::Gecko) if has_coalesced_events_support(event) => Self::Gecko {
-                old_position: mouse_position(event),
+                old_position: mouse_client_position(event),
                 old_delta: LogicalPosition::new(
                     event.movement_x() as f64,
                     event.movement_y() as f64,
@@ -129,7 +162,7 @@ impl MouseDelta {
                 PhysicalPosition::new(event.movement_x(), event.movement_y()).into()
             },
             MouseDelta::Gecko { old_position, old_delta } => {
-                let new_position = mouse_position(event);
+                let new_position = mouse_client_position(event);
                 let x = new_position.x - old_position.x + old_delta.x;
                 let y = new_position.y - old_position.y + old_delta.y;
                 *old_position = new_position;
@@ -266,14 +299,16 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
 pub fn pointer_move_event(event: PointerEvent) -> impl Iterator<Item = PointerEvent> {
     // make a single iterator depending on the availability of coalesced events
     if has_coalesced_events_support(&event) {
-        None.into_iter().chain(
-            Some(event.get_coalesced_events().into_iter().map(PointerEvent::unchecked_from_js))
-                .into_iter()
-                .flatten(),
-        )
-    } else {
-        Some(event).into_iter().chain(None.into_iter().flatten())
+        let coalesced = event.get_coalesced_events();
+        if coalesced.length() > 0 {
+            return None.into_iter().chain(
+                Some(coalesced.into_iter().map(PointerEvent::unchecked_from_js))
+                    .into_iter()
+                    .flatten(),
+            );
+        }
     }
+    Some(event).into_iter().chain(None.into_iter().flatten())
 }
 
 // TODO: Remove when Safari supports `getCoalescedEvents`.

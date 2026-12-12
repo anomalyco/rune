@@ -335,6 +335,9 @@ impl RuntimeCore {
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.trim_unused();
+        }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
     }
@@ -357,6 +360,9 @@ impl RuntimeCore {
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.trim_unused();
+        }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
     }

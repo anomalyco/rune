@@ -150,6 +150,34 @@ pub fn clip_faded_instance_to_outer_rect(
     if cut == shifted_clip {
         return None;
     }
+    // Non-scope primitives whose vertex-shader quad lies wholly outside or wholly inside
+    // `outer_clip_px` never need an enclosing `Kind::Layer` wrapper even when their shared
+    // rounded or faded clip rect straddles `outer_clip_px`.
+    if !matches!(inst.kind(), Some(Kind::Layer))
+        && let Some([qx0, qy0, qx1, qy1]) = inst.quad_bounds()
+    {
+        if qx1 <= outer_clip_px[0]
+            || qx0 >= outer_clip_px[2]
+            || qy1 <= outer_clip_px[1]
+            || qy0 >= outer_clip_px[3]
+        {
+            inst.clip = [
+                outer_clip_px[0],
+                outer_clip_px[1],
+                outer_clip_px[0],
+                outer_clip_px[1],
+            ];
+            inst.fade = [0; 4];
+            return None;
+        }
+        if qx0 >= outer_clip_px[0]
+            && qy0 >= outer_clip_px[1]
+            && qx1 <= outer_clip_px[2]
+            && qy1 <= outer_clip_px[3]
+        {
+            return None;
+        }
+    }
     if inst.fade[3] != 0 {
         return Some(cut);
     }

@@ -49,15 +49,21 @@ impl PresentBridge {
                     self.bump_target_generation(r.target);
                 }
                 let generation = self.layer_generation_for(id, true);
-                let desc = RetainedLayerDesc::new(id, generation, old.base_bounds, old.base_clip)
-                    .with_traits(traits);
-                patch = patch.with_structural(StructuralOp::Insert {
-                    layer: Box::new(desc),
-                    index: None,
-                });
+                if traits.is_eligible() {
+                    let _ = generation;
+                    patch = patch.with_structural(StructuralOp::Remove { id });
+                } else {
+                    let desc =
+                        RetainedLayerDesc::new(id, generation, old.base_bounds, old.base_clip)
+                            .with_traits(traits);
+                    patch = patch.with_structural(StructuralOp::Insert {
+                        layer: Box::new(desc),
+                        index: None,
+                    });
+                }
                 handled_removed.push(id);
                 ops_added = true;
-            } else {
+            } else if !traits.is_eligible() {
                 push_feedback_bounded(
                     &mut self.local_feedback,
                     PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),

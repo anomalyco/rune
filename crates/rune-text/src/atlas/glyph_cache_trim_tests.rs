@@ -448,3 +448,291 @@ fn idle_rest_224_to_225_to_224_cycle_does_not_thrash_entries_table() {
     );
     drop(held);
 }
+
+#[test]
+fn atlas_gpu_only_counts_track_inserts_fills_evictions_and_skip_clean_pages_in_o1() {
+    use crate::atlas::fill::Fill;
+    use crate::atlas::{ATLAS_SIZE, Atlas, GlyphKey};
+
+    let key = |g: u32| GlyphKey::new(1, 0, g, 16f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    let fill = |rec: u32| Fill {
+        record: rec,
+        hint: 0,
+        scale: 1.0,
+        radius: 0.0,
+        pen: [0.0; 2],
+        coverage: 0,
+    };
+
+    let mut atlas = Atlas::new();
+    atlas.outlines = crate::outline::OutlineStore::from_texels(vec![[0; 4], [1, 0, 0, 0]]);
+    assert_eq!(atlas.gpu_only_count(0), 0);
+    assert_eq!(atlas.gpu_only_count(1), 0);
+    assert!(!atlas.has_gpu_masks_on_page(0));
+
+    // Place a CPU mask on page 0 and a GPU fill on page 1 (by filling page 0 first with a large
+    // CPU mask so the GPU fill lands on page 1).
+    let big = vec![5u8; 1500 * 1500];
+    let _cpu0 = atlas.put(1500, 1500, &big, 0, 0).expect("page 0 CPU mask");
+    assert_eq!(atlas.gpu_only_count(0), 0);
+
+    let g1 = atlas
+        .reserve(key(1), 1200, 1200, 0, 0, fill(1))
+        .expect("page 1 GPU fill");
+    assert_eq!(g1.page, 1);
+    assert_eq!(atlas.gpu_only_count(0), 0);
+    assert_eq!(atlas.gpu_only_count(1), 1);
+    assert!(!atlas.has_gpu_masks_on_page(0));
+    assert_eq!(atlas.take_fills().len(), 1);
+    assert_eq!(atlas.gpu_only_count(1), 1);
+
+    // `rows_uploaded` on clean page 0 skips in O(1) without touching page 1's GPU fill.
+    atlas.rows_uploaded(0, (0, ATLAS_SIZE));
+    assert!(!atlas.has_pending_fills());
+    assert_eq!(atlas.gpu_only_count(1), 1);
+
+    // `rows_uploaded` on page 1 re-queues page 1's fill, then `take_cpu_fills` converts it to
+    // CPU-uploaded and decrements `gpu_only_count(1)` back to 0.
+    atlas.rows_uploaded(1, (0, ATLAS_SIZE));
+    assert!(atlas.has_pending_fills());
+    assert_eq!(atlas.take_cpu_fills().len(), 1);
+    assert_eq!(atlas.gpu_only_count(1), 0);
+    assert!(!atlas.outline_fills);
+
+    // Reserve on page 0 and verify `evict_page(0)` and `release_masks()` clear counts cleanly.
+    atlas.evict_page(0);
+    let g0 = atlas
+        .reserve(key(2), 16, 16, 0, 0, fill(1))
+        .expect("page 0 GPU fill");
+    assert_eq!(g0.page, 0);
+    assert_eq!(atlas.gpu_only_count(0), 1);
+    atlas.evict_page(0);
+    assert_eq!(atlas.gpu_only_count(0), 0);
+    assert!(!atlas.outline_fills);
+
+    atlas.reserve(key(3), 16, 16, 0, 0, fill(1)).expect("page 0 fill");
+    assert_eq!(atlas.gpu_only_count(0), 1);
+    atlas.release_masks();
+    assert_eq!(atlas.gpu_only_count(0), 0);
+    assert!(!atlas.outline_fills);
+}
+
+#[test]
+fn cold_trim_and_rest_reclaim_idle_overflow_pages_and_sparse_tall_page0() {
+    use crate::atlas::ATLAS_SIZE;
+
+    // 1. Trailing `Use::Idle` overflow pages are evicted and popped on ColdTrim while active
+    //    pages stay intact.
+    let mut ts = TextSystem::default();
+    let big = vec![9u8; 1500 * 1500];
+    let small = vec![3u8; 32 * 32];
+    let s0 = ts.atlas.put(32, 32, &small, 0, 0).expect("page 0 chrome");
+    assert_eq!(s0.page, 0);
+    assert!(ts.atlas.put(1500, 1500, &big, 0, 0).is_some());
+    assert!(ts.atlas.put(1500, 1500, &big, 0, 0).is_some());
+    assert!(ts.atlas.page_count() >= 2, "expected overflow page 1");
+    for p in 0..ts.atlas.page_count() {
+        let _ = ts.atlas.take_dirty_rect(p);
+    }
+
+    // Frame 1: page 1 is `LastFrame` (not idle yet) -> ColdTrim keeps it.
+    ts.begin_frame();
+    ts.touch_quad(0, 32 * 32);
+    ts.trim_after_view_close();
+    assert!(
+        ts.atlas.page_count() >= 2,
+        "LastFrame overflow page must survive ColdTrim"
+    );
+
+    // Frame 2: page 1 transitions to `Use::Idle` while page 0 stays `ThisFrame` -> ColdTrim
+    // evicts & pops page 1 while preserving page 0's generation and chrome mask.
+    let gen0_before = ts.atlas.page_epoch(0);
+    let global_before = ts.atlas.global_clock();
+    ts.begin_frame();
+    ts.touch_quad(0, 32 * 32);
+    let bytes_before = ts.atlas.cpu_bytes();
+    ts.trim_after_view_close();
+    assert_eq!(
+        ts.atlas.page_count(),
+        1,
+        "Use::Idle overflow page 1 must be evicted and popped on ColdTrim"
+    );
+    assert_eq!(
+        ts.atlas.page_epoch(0),
+        gen0_before,
+        "active page 0 must keep its generation across page-1 reclaim"
+    );
+    assert_eq!(
+        ts.atlas.global_clock(),
+        global_before,
+        "single-page overflow reclaim must not advance global_clock"
+    );
+    assert!(
+        ts.atlas.cpu_bytes() < bytes_before,
+        "popping idle overflow page must reclaim CPU bytes ({bytes_before} -> {})",
+        ts.atlas.cpu_bytes()
+    );
+
+    // 2. `Use::Idle` page 0 with `used_rows >= 1024`, live density `< 12.5%`, and zero dirty/pending
+    //    fills resets and frees its 4 MiB CPU buffer on `rest()` (`GiveBackUnused`).
+    let mut ts0 = TextSystem::default();
+    let tall_strip = vec![4u8; 16 * 1200];
+    let g = ts0.atlas.put(16, 1200, &tall_strip, 0, 0).expect("tall sparse page 0");
+    assert_eq!(g.page, 0);
+    assert!(ts0.atlas.page_used_rows(0) >= 1024);
+    // Dirty rows still pending -> must NOT reclaim yet.
+    ts0.begin_frame();
+    ts0.begin_frame();
+    ts0.rest();
+    assert!(
+        ts0.atlas.page_used_rows(0) >= 1024,
+        "dirty page 0 must not reset before upload"
+    );
+
+    // Drain dirty rows: now `Use::Idle`, `used_rows >= 1024`, live density = 0 < 12.5% -> resets!
+    let _ = ts0.atlas.take_dirty_rect(0);
+    assert!(ts0.atlas.cpu_bytes() >= (1024 * ATLAS_SIZE) as usize);
+    ts0.rest();
+    assert_eq!(
+        ts0.atlas.page_used_rows(0),
+        0,
+        "idle sparse tall page 0 must reset on rest()"
+    );
+    assert_eq!(
+        ts0.atlas.cpu_bytes(),
+        0,
+        "reset page 0 must free its CPU buffer on rest()"
+    );
+}
+
+#[test]
+fn evict_to_and_rest_pin_mounted_rc_layouts_without_touch_kept_layouts() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0);
+
+    // Commit 0: hold one layout Rc (mounted node) while dropping 300 large unheld layouts.
+    let kept = text.layout_rich(
+        "Mounted layout pinned solely by Rc::strong_count > 1 across commits and rest",
+        &[],
+        style,
+        1.0,
+        Some(280.0),
+    );
+    let kept_ptr = Rc::as_ptr(&kept);
+    let big_body = "alpha beta gamma delta epsilon zeta eta theta iota kappa ".repeat(40);
+    for i in 0..300 {
+        drop(text.layout_rich(&format!("{i:03} {big_body}"), &[], style, 1.0, Some(320.0)));
+    }
+    text.end_commit();
+
+    // Advance several commits WITHOUT calling `touch_kept_layouts()`: `evict_to` must preserve
+    // `kept` even when stale bytes exceed `STALE_BYTES`.
+    for c in 0..4 {
+        drop(text.layout_rich(&format!("transient commit {c} {big_body}"), &[], style, 1.0, Some(320.0)));
+        text.end_commit();
+    }
+
+    // Idle `rest()` also preserves `kept` while dropping unheld stale layouts.
+    text.rest();
+    let shaped_before = text.shaped;
+    drop(kept);
+    let reused = text.layout_rich(
+        "Mounted layout pinned solely by Rc::strong_count > 1 across commits and rest",
+        &[],
+        style,
+        1.0,
+        Some(140.0),
+    );
+    assert_eq!(
+        text.shaped, shaped_before,
+        "pinned mounted layout must survive end_commit() and rest() without touch_kept_layouts()"
+    );
+    assert_eq!(
+        Rc::as_ptr(&reused),
+        kept_ptr,
+        "post-rest resize must re-break the pinned layout Rc in place"
+    );
+}
+
+#[test]
+fn emit_key_alpha_atlas_ignores_color_epoch_and_single_page_eviction() {
+    let mut ts = TextSystem::default();
+    let alpha0 = ts.emit_key_alpha_atlas();
+    let global0 = ts.emit_key_global();
+    let full0 = ts.emit_key();
+
+    // Bumping `color_epoch` changes `emit_key()` and `emit_key_global()`, but NOT
+    // `emit_key_alpha_atlas()` (TextQuads never caches colour emoji glyphs).
+    ts.color_epoch = ts.color_epoch.wrapping_add(1);
+    assert_ne!(ts.emit_key(), full0);
+    assert_ne!(ts.emit_key_global(), global0);
+    assert_eq!(ts.emit_key_alpha_atlas(), alpha0);
+
+    // Single-page eviction changes `emit_key()` (`atlas.clock`) and that page's epoch,
+    // while keeping `emit_key_alpha_atlas()` stable so other pages' TextQuads stay warm.
+    let gen0_before = ts.atlas.page_epoch(0);
+    ts.atlas.evict_page(0);
+    assert_ne!(ts.atlas.page_epoch(0), gen0_before);
+    assert_eq!(ts.emit_key_alpha_atlas(), alpha0);
+
+    // Global `release_masks()` advances `global_clock()` and invalidates `emit_key_alpha_atlas()`.
+    ts.release_masks();
+    assert_ne!(ts.emit_key_alpha_atlas(), alpha0);
+}
+
+#[test]
+fn dense_idle_page0_is_preserved_while_sparse_tall_idle_page0_is_compacted() {
+    use crate::atlas::ATLAS_SIZE;
+
+    // 1. Densely populated idle page 0 (>= 12.5% live density on its last active frame) must NOT
+    //    be evicted or reset when going idle on `rest()` or `trim_after_view_close()`.
+    let mut dense = TextSystem::default();
+    let block = vec![7u8; 1000 * 1100]; // 1,100,000 texels on ~1102 rows (~48.7% >= 12.5%)
+    let g = dense
+        .atlas
+        .put(1000, 1100, &block, 0, 0)
+        .expect("dense page 0 block");
+    assert_eq!(g.page, 0);
+    assert!(dense.atlas.page_used_rows(0) >= 1024);
+    let _ = dense.atlas.take_dirty_rect(0);
+    let gen0_before = dense.atlas.page_epoch(0);
+
+    // Two quiet frames transition page 0 to `Use::Idle` while retaining `last_active_live_texels`.
+    dense.begin_frame();
+    dense.begin_frame();
+    dense.trim_after_view_close();
+    assert_eq!(
+        dense.atlas.page_epoch(0),
+        gen0_before,
+        "dense idle page 0 (>= 12.5% density) must survive ColdTrim"
+    );
+    assert!(dense.atlas.page_used_rows(0) >= 1024);
+
+    dense.rest();
+    assert_eq!(
+        dense.atlas.page_epoch(0),
+        gen0_before,
+        "dense idle page 0 (>= 12.5% density) must survive idle rest()"
+    );
+    assert!(dense.atlas.cpu_bytes() >= (1024 * ATLAS_SIZE) as usize);
+
+    // 2. If a subsequent active frame touches only a tiny chrome strip (< 12.5% of the tall page)
+    //    and then goes idle, `last_active_live_texels` drops below 12.5% and `rest()` compacts it.
+    let chrome = vec![3u8; 32 * 32];
+    let c = dense
+        .atlas
+        .put(32, 32, &chrome, 0, 0)
+        .expect("small chrome mask on tall page 0");
+    assert_eq!(c.page, 0);
+    let _ = dense.atlas.take_dirty_rect(0);
+    dense.begin_frame(); // active frame ends with live_texels == 32*32 -> last_active = 1024
+    dense.begin_frame(); // now Use::Idle with last_active_live_texels == 1024 (< 12.5%)
+    dense.rest();
+    assert_ne!(
+        dense.atlas.page_epoch(0),
+        gen0_before,
+        "sparse tall idle page 0 (< 12.5% last active density) must reset on rest()"
+    );
+    assert_eq!(dense.atlas.page_used_rows(0), 0);
+    assert_eq!(dense.atlas.cpu_bytes(), 0);
+}

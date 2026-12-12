@@ -39,6 +39,9 @@ impl RuntimeCore {
                 None
             }
         };
+        let root_scroll_axes = self.tree.nodes[root_idx]
+            .scroll
+            .map(|_| self.tree.nodes[root_idx].scroll_axes);
         let mut seen_vlists = 0usize;
         let app_ime = self.edit.app_ime_composing();
         let n_nodes = self.tree.nodes.len();
@@ -61,7 +64,19 @@ impl RuntimeCore {
                         .scene
                         .presented(node.id)
                         .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4]));
-            if root_non_rect_clip || !node.vis.cutouts.is_empty() || node.scroll_edges.fade != 0.0 {
+            let same_scroll_axis = node.scroll.is_some()
+                && match root_scroll_axes {
+                    Some(axes) => {
+                        (axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y())
+                    }
+                    None => true,
+                };
+            // Allow orthogonal content-local scroll-edge fades on inner scrollers (e.g. horizontal
+            // `.scroll_x().scroll_edge_fade(...)` Markdown code blocks and tables inside a vertical
+            // retained layer): their horizontal fade edges translate cleanly with vertical `PoseOnly`.
+            let blocking_scroll_fade = node.scroll_edges.fade != 0.0
+                && (j == root_idx || node.scroll.is_none() || same_scroll_axis);
+            if root_non_rect_clip || !node.vis.cutouts.is_empty() || blocking_scroll_fade {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
             if (j > root_idx && node.vis_flags.raise()) || (j == root_idx && node.vis_flags.cache())
@@ -79,7 +94,7 @@ impl RuntimeCore {
             }
             if allowed_vlist_idx.is_some()
                 && j > root_idx
-                && (node.scroll.is_some() || self.is_exiting(node.id))
+                && (same_scroll_axis || self.is_exiting(node.id))
             {
                 pose_blocked = true;
             }
@@ -105,6 +120,21 @@ impl RuntimeCore {
             if let Some(h) = node.handlers.get() {
                 let obs_blocks = if j == root_idx && node.scroll.is_some() {
                     has_blocking_viewport_root_observer(h)
+                } else if j > root_idx && node.scroll.is_some() && !same_scroll_axis {
+                    // An orthogonal-axis inner scroller (e.g. horizontal `.scroll_x()` code block
+                    // or Markdown table with an overlay horizontal scrollbar) never changes its
+                    // own scroll offset during outer vertical `PoseOnly` scrolling; still reject
+                    // geometry/visibility/caret observers that depend on outer scroll position.
+                    h.on_intersection.is_some()
+                        || h.on_visible.is_some()
+                        || h.on_drawn_layout.is_some()
+                        || h.drawn_rect
+                            .as_ref()
+                            .is_some_and(|l| l.source.has_active_subscribers())
+                        || h.reveal_caret.is_some()
+                        || h.on_visible_rows.is_some()
+                        || h.on_fully_visible_rows.is_some()
+                        || h.on_visible_rows_detail.is_some()
                 } else {
                     has_non_visible_rows_observer(h)
                         || (allowed_vlist_idx != Some(j) && h.on_visible_rows.is_some())

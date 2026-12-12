@@ -655,6 +655,7 @@ fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThre
             true,
             WideColorBlend::Linear,
             WideColorDepth::Compact,
+            None,
         )
     }
     .expect("wide-color compact LayerHost");

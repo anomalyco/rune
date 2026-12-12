@@ -84,10 +84,11 @@ impl state::PaintState {
         if (!fits_mono && !fits_tiled) || text.atlas.missed() != ac.atlas_missed {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
+            let primitives = before - start - 1;
             let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
             if instances.len() < before {
-                self.keep.cycles.layer_folded(start, opacity);
+                self.keep.cycles.layer_folded(start, primitives, opacity);
                 self.shift_selection_rect_indices_signed(start + 1, -1);
             }
             return;

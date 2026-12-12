@@ -194,14 +194,18 @@ impl PointerHandler {
                 }
 
                 // pointer move event
+                // Sample the canvas padding-box origin once per outer `pointermove` and derive
+                // coalesced coordinates from `clientX/clientY`, avoiding per-sample `offsetX/Y`
+                // layout hit-tests and WebKit/Gecko undispatched-event offset jumps.
                 let scale = super::scale_factor(&window);
+                let origin = event::canvas_origin(&canvas);
                 match event.pointer_type().as_str() {
                     "touch" => touch_handler(
                         modifiers,
                         id,
                         &mut event::pointer_move_event(event).map(|event| {
                             (
-                                event::mouse_position(&event).to_physical(scale),
+                                event::mouse_position_in_origin(&event, origin).to_physical(scale),
                                 Force::Normalized(event.pressure() as f64),
                             )
                         }),
@@ -209,8 +213,9 @@ impl PointerHandler {
                     _ => mouse_handler(
                         modifiers,
                         id,
-                        &mut event::pointer_move_event(event)
-                            .map(|event| event::mouse_position(&event).to_physical(scale)),
+                        &mut event::pointer_move_event(event).map(|event| {
+                            event::mouse_position_in_origin(&event, origin).to_physical(scale)
+                        }),
                     ),
                 };
             }));

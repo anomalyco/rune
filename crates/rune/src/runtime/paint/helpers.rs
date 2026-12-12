@@ -300,6 +300,103 @@ pub(in crate::runtime) fn own_paints(n: &Node) -> usize {
     ].into_iter().filter(|&b| b).count()
 }
 
+impl RuntimeCore {
+    /// How many separate things node `i` actively paints on this frame (live or animating fill,
+    /// border, gradient, shape, grid/dot-cycle, image, shadows, words, or glyph effects).
+    /// Unlike static [`own_paints`], configured-but-inert `hover_fill`/`hover_border`,
+    /// `press_fill`/`press_border`, and `group_fill`/`group_border` are counted only while their
+    /// interaction track is active (`> 0.0`) or color-animating, avoiding unnecessary
+    /// `soft_fade_isolate` offscreen layers on resting interactive rows.
+    pub(in crate::runtime) fn live_own_paints(&self, i: usize, pinh_group: f32) -> usize {
+        let n = &self.tree.nodes[i];
+        let v = &n.vis;
+        let store = self.scene.store();
+        let focus_flat = n.focus.flat_within && self.focus_within(i);
+        let hov_v = if !focus_flat
+            && (v.tracks_hover_paint() || store.is_animating(n.id, P_HOVER_C))
+        {
+            self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let prs_v = if v.tracks_press() || store.is_animating(n.id, P_PRESS_C) {
+            self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (group_fill, group_border) =
+            v.cold.get().map_or((None, None), |c| (c.group_fill, c.group_border));
+        let grp_v = if group_fill.is_some() || group_border.is_some() {
+            group_paint_lit(
+                &self.scene,
+                self.kbd.focus.keyboard(),
+                self.kbd.focus.path(),
+                n,
+                pinh_group,
+            )
+        } else {
+            0.0
+        };
+        let focus_ring = (n.focus.fill.is_some() || n.focus.border.is_some())
+            && self.focus_ring_visible(i);
+        let default_ring_for_i = (self.kbd.focus.keyboard() && self.focused_index() == Some(i))
+            .then(|| self.default_ring_owner())
+            .flatten();
+        let active_focus_ring = self.node_focus_ring(i, default_ring_for_i);
+        let has_outline = active_focus_ring
+            .or(v.outline)
+            .is_some_and(|ol| {
+                let a = if active_focus_ring.is_some() {
+                    ol.color.a
+                } else {
+                    self.color(n.id, P_OUTLINE, ol.color).a
+                };
+                ol.width > 0.0 && a > 0.0
+            })
+            || store.is_animating(n.id, P_OUTLINE);
+        let has_fill = v.fill.a > 0.0
+            || n.material.is_some()
+            || store.is_animating(n.id, P_FILL)
+            || (n.focus.highlight.is_some_and(|c| c.a > 0.0) && self.highlight_visible(i))
+            || (focus_ring && n.focus.fill.is_some_and(|c| c.a > 0.0))
+            || (hov_v > 0.0
+                && (v.hover_fill.is_some_and(|c| c.a > 0.0)
+                    || v.hover().a > 0.0
+                    || store.is_animating(n.id, P_HOVER_C)))
+            || (prs_v > 0.0
+                && (v.press_fill.is_some_and(|c| c.a > 0.0)
+                    || v.press().a > 0.0
+                    || store.is_animating(n.id, P_PRESS_C)))
+            || (grp_v > 0.0 && group_fill.is_some_and(|c| c.a > 0.0));
+        let has_border = v.border_width() > 0.0
+            && (v.border().a > 0.0
+                || v.border_bottom.is_some()
+                || store.is_animating(n.id, P_BORDER)
+                || (store.has(n.id, P_BORDER_BOTTOM)
+                    && store.is_animating(n.id, P_BORDER_BOTTOM))
+                || (focus_ring && n.focus.border.is_some_and(|c| c.a > 0.0))
+                || (hov_v > 0.0 && v.hover_border.is_some_and(|c| c.a > 0.0))
+                || (prs_v > 0.0 && v.press_border.is_some_and(|c| c.a > 0.0))
+                || (grp_v > 0.0 && group_border.is_some_and(|c| c.a > 0.0)));
+        [
+            has_fill,
+            has_border,
+            has_outline,
+            v.gradient.is_some() || v.radial.is_some() || v.has_surface(),
+            v.has_shape(),
+            v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),
+            v.pixels.is_some() || v.cold.get().is_some_and(|c| c.web_image.is_some()),
+            v.icon.is_some(),
+            !v.shadows.is_empty(),
+            n.text().is_some(),
+            n.text_spec().is_some_and(TextSpec::has_glyph_effects),
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count()
+    }
+}
+
 /// Whether `rect` (edges) lies a pixel or more inside the rounded rectangle `mask` (edges) with
 /// corner `radii` `[tl, tr, br, bl]`, so that rounding the mask's corners can't touch it. The
 /// inscribed radius-`e = corner_extent(radius)` circular corner lies inside both circular corners

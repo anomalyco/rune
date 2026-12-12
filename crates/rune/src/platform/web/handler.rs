@@ -290,6 +290,7 @@ impl ApplicationHandler<Wake> for Browser {
                             if r.app.covered_wake() || r.app.rt().needs_commit() {
                                 r.note_covered_dirty();
                             }
+                            let _ = r.note_covered_trim_wake(Instant::now());
                             r.commit_requests(window);
                             should_end = r.app.rt_mut().shell_request.take().is_some();
                         } else {
@@ -491,6 +492,7 @@ impl ApplicationHandler<Wake> for Browser {
                                 if r.app.covered_wake() || in_canvas_changed || r.app.rt().needs_commit() {
                                     r.note_covered_dirty();
                                 }
+                                let _ = r.note_covered_trim_wake(Instant::now());
                                 r.commit_requests(window);
                                 should_end |= r.app.rt_mut().shell_request.take().is_some();
                             } else {
@@ -528,21 +530,17 @@ impl ApplicationHandler<Wake> for Browser {
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if let WindowEvent::Occluded(occluded) = event {
             self.occluded = occluded;
-            let needs_redraw = if let Some(r) = &mut *self.running.borrow_mut() {
-                let had_deferred = r.frame_cap.deferred();
-                if occluded {
-                    r.frame_cap.clear_deferred();
-                } else {
-                    r.frame_cap.reset_timing();
-                }
-                let reveal_redraw = r.note_occluded(occluded);
-                if occluded && had_deferred {
-                    r.note_covered_dirty();
-                }
-                reveal_redraw
+            let (needs_redraw, should_end) = if let Some(window) = self.window.as_ref()
+                && let Some(r) = &mut *self.running.borrow_mut()
+            {
+                r.handle_occluded(occluded, !self.shared.is_visible(), window)
             } else {
-                false
+                (false, false)
             };
+            if should_end {
+                self.retire_primary_or_end(event_loop);
+                return;
+            }
             if needs_redraw {
                 self.request_primary_redraw();
             }
@@ -623,6 +621,7 @@ impl ApplicationHandler<Wake> for Browser {
         crate::task::pump();
         let mut earliest: Option<Instant> = None;
         let mut needs_redraw = false;
+        let mut should_end = false;
         {
             let running = self.running.try_borrow_mut();
             if let Ok(mut running) = running
@@ -630,43 +629,60 @@ impl ApplicationHandler<Wake> for Browser {
             {
                 let now = Instant::now();
                 let hidden = !self.shared.is_visible();
-                let rest_redraw = if !web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
+                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
+                let rest_redraw = if !covered {
+                    r.reset_covered_trim();
                     r.step_rest(crate::window::RestEvent::Woke { now })
                 } else {
+                    if let Some(window) = self.window.as_ref() {
+                        should_end |= r.flush_pending_unseen_rest(window);
+                        if !should_end && r.step_covered_trim_tick(now) {
+                            r.commit_requests(window);
+                            should_end |= r.app.rt_mut().shell_request.take().is_some();
+                        }
+                    }
                     false
                 };
-                if rest_redraw && self.window.is_some() {
+                if rest_redraw && !should_end && self.window.is_some() {
                     r.note_redraw_requested();
                     needs_redraw = true;
                 }
-                let rt = r.app.rt();
-                let wall_start = rt.wall_start.unwrap();
-                let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
-                let action = web_math::raf_wake::plan_canvas_wake_with_cap(
-                    r.raf_wake,
-                    hidden,
-                    r.suspended,
-                    r.merged_wake_deadline(),
-                    r.frame_cap_deadline_s(now),
-                    r.rest_wake_deadline_s(now),
-                    r.frame_cap_next_allowed_s(now),
-                    elapsed,
-                    rt.polled_at(),
-                );
-                match action {
-                    web_math::raf_wake::CanvasWakeAction::WaitOnly => {}
-                    web_math::raf_wake::CanvasWakeAction::RequestRedraw => {
-                        if self.window.is_some() {
-                            let _ = r.frame_cap.take_due(now);
-                            r.note_redraw_requested();
-                            needs_redraw = true;
+                if !should_end {
+                    let rt = r.app.rt();
+                    let wall_start = rt.wall_start.unwrap();
+                    let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
+                    let wake_deadline = if covered { r.covered_wake_deadline() } else { r.merged_wake_deadline() };
+                    let action = web_math::raf_wake::plan_canvas_wake_with_cap(
+                        r.raf_wake,
+                        hidden,
+                        r.suspended,
+                        wake_deadline,
+                        r.frame_cap_deadline_s(now),
+                        r.rest_wake_deadline_s(now),
+                        r.covered_trim_deadline_s(),
+                        r.frame_cap_next_allowed_s(now),
+                        elapsed,
+                        rt.polled_at(),
+                    );
+                    match action {
+                        web_math::raf_wake::CanvasWakeAction::WaitOnly => {}
+                        web_math::raf_wake::CanvasWakeAction::RequestRedraw => {
+                            if self.window.is_some() {
+                                let _ = r.frame_cap.take_due(now);
+                                r.note_redraw_requested();
+                                needs_redraw = true;
+                            }
                         }
-                    }
-                    web_math::raf_wake::CanvasWakeAction::WaitUntil(target) => {
-                        earliest = Some(wall_start + Duration::from_secs_f64(target.max(0.0)));
+                        web_math::raf_wake::CanvasWakeAction::WaitUntil(target) => {
+                            earliest = Some(wall_start + Duration::from_secs_f64(target.max(0.0)));
+                        }
                     }
                 }
             }
+        }
+        if should_end {
+            self.retire_primary_or_end(event_loop);
+            return;
         }
         if needs_redraw && let Some(window) = &self.window { window.request_redraw(); }
         if let Some(at) = self.islands.earliest_deadline()
@@ -688,18 +704,34 @@ impl ApplicationHandler<Wake> for Browser {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.terminal.failed() { return; }
         if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
-            let covered = self.running.borrow().as_ref().is_some_and(|r| {
-                web_math::raf_wake::web_timer_wake_covered(r.raf_wake, !self.shared.is_visible(), r.suspended)
+            let now = Instant::now();
+            let (covered, primary_due) = self.running.borrow().as_ref().map_or((false, false), |r| {
+                let covered = web_math::raf_wake::web_timer_wake_covered(
+                    r.raf_wake,
+                    !self.shared.is_visible(),
+                    r.suspended,
+                );
+                (covered, covered && r.covered_primary_timer_due(now))
             });
             if covered {
-                self.covered_wake(event_loop);
-                if let Some(r) = &mut *self.running.borrow_mut()
-                    && (r.app.rt().needs_commit() || r.app.rt().live_pending())
+                if primary_due {
+                    self.covered_wake(event_loop);
+                    if event_loop.exiting() {
+                        return;
+                    }
+                }
+                let should_end = if let Some(window) = self.window.as_ref()
+                    && let Some(r) = &mut *self.running.borrow_mut()
                 {
-                    r.note_covered_dirty();
+                    r.finish_covered_timer_wake(window, now, primary_due)
+                } else {
+                    false
+                };
+                if should_end {
+                    self.retire_primary_or_end(event_loop);
+                    return;
                 }
             } else {
-                let now = Instant::now();
                 let should_end = if let Some(window) = self.window.as_ref()
                     && let Some(r) = &mut *self.running.borrow_mut()
                 {

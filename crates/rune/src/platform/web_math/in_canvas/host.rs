@@ -56,6 +56,7 @@ pub(crate) struct InCanvasManager {
     pub(super) cascade: u32,
     pub(super) dirty_composite: bool,
     pub(super) had_visible_last_draw: bool,
+    pub(super) pending_hidden_slots: Vec<usize>,
     pub(super) waker: Waker,
     pub(super) live_waker: Waker,
 }
@@ -101,6 +102,7 @@ impl InCanvasManager {
             cascade: 0,
             dirty_composite: false,
             had_visible_last_draw: false,
+            pending_hidden_slots: Vec::new(),
             waker,
             live_waker,
         }
@@ -127,6 +129,10 @@ impl InCanvasManager {
     #[inline]
     pub(crate) fn needs_composite_redraw(&self) -> bool {
         self.dirty_composite || self.has_visible() || self.had_visible_last_draw
+    }
+
+    pub(crate) fn take_hidden_slots(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.pending_hidden_slots)
     }
 
     #[inline]
@@ -450,7 +456,12 @@ impl InCanvasManager {
         }
         self.z_order.retain(|&s| s != idx);
         self.dirty_composite = true;
-        self.fallback_focus_after_hide(idx)
+        let focus_changed = self.fallback_focus_after_hide(idx);
+        let outcome = self.step_rest_slot(idx, crate::window::RestEvent::Unseen);
+        if !outcome.actions.is_empty() {
+            self.pending_hidden_slots.push(idx);
+        }
+        focus_changed
     }
 
     pub(super) fn close_window_slot(&mut self, idx: usize, user_requested: bool, removed: &mut Vec<usize>) -> bool {
@@ -726,6 +737,7 @@ impl InCanvasManager {
         self.pointer_capture = None;
         self.close_hovered = None;
         self.z_order.clear();
+        self.pending_hidden_slots.clear();
         for slot in self.slots.iter_mut() {
             match slot.take() {
                 Some(Slot::Window(mut w)) => {
