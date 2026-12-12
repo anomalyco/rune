@@ -405,7 +405,7 @@ impl RuntimeCore {
         let y_driven = scroll_driven || (n.scroll.is_some() && (st.pinned() || giving_y) && stack_moving);
         let target_y_end = hold_corr_y && giving_y && !st.pinned();
         let reflow_only_y =
-            !y_driven && !hand_y && !stack_moving && self.scene.store().active_len() == 0;
+            !y_driven && !hand_y && !user_hand_y && !stack_moving && self.scene.store().active_len() == 0;
         (y_driven, reflow_only_y, hold_corr_y, target_y_end)
     }
 
@@ -482,6 +482,7 @@ impl RuntimeCore {
             && let Some(st) = self.scroll.scrolls.get(&id)
         {
             let (y_driven, reflow_only_y, hold_corr_y, target_y_end) = self.scroll_rigid_motion_y(i, st);
+            let direct_y = n.scroll.is_some() && st.user_hand_moving();
             let target_raw_y = if target_y_end
                 && let Some(drawn_now) = scroll_drawn_y
             {
@@ -511,10 +512,11 @@ impl RuntimeCore {
             let x_driven = n.scroll_axes.x()
                 && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
             let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
-            let (corr, gliding) = self.paint.pixel_snap.rigid_glide_targeted(
+            let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
                 id,
                 raw,
                 [x_driven, y_driven],
+                [false, direct_y],
                 [false, reflow_only_y],
                 [false, hold_corr_y],
                 [None, target_raw_y],

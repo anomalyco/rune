@@ -36,8 +36,9 @@ enum RigidPhase {
         /// so late retargets with small remaining travel converge cleanly before landing).
         release_px: f32,
         /// Whether this moving phase ran under `hold_corr` (growth / pinned tail / `give_way`
-        /// tracking) so its final settling delta lands directly at `Rest` when the held
-        /// correction already matches `round(raw) - raw`.
+        /// tracking) so its final settling delta without a new motion/direct-scroll driver lands
+        /// directly at `Rest` (matching phase) or enters `Settling` from `tr.corr` (off-phase)
+        /// instead of starting a new direct-scroll glide.
         held: bool,
     },
     Settling {
@@ -132,6 +133,26 @@ impl Glides {
         id: NodeId,
         raw: [f32; 2],
         moving_hint: [bool; 2],
+        reflow_only: [bool; 2],
+        hold_corr: [bool; 2],
+        target_raw: [Option<f32>; 2],
+        wake_direct: bool,
+    ) -> ([f32; 2], [bool; 2]) {
+        self.rigid_glide_scroll(id, raw, moving_hint, [false; 2], reflow_only, hold_corr, target_raw, wake_direct)
+    }
+
+    /// Like [`Self::rigid_glide_targeted`], also accepting `direct_hint[a]` for untracked direct
+    /// user scrolling (e.g. non-notched wheel or trackpad deltas where `moving_hint[a]` stays
+    /// `false` so `snap_rigid` still snaps discrete notches and `wake_direct` still wakes
+    /// settling, while a direct user scroll interrupting a held growth axis keeps gliding even
+    /// when it lands on the same pixel grid phase).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn rigid_glide_scroll(
+        &mut self,
+        id: NodeId,
+        raw: [f32; 2],
+        moving_hint: [bool; 2],
+        direct_hint: [bool; 2],
         reflow_only: [bool; 2],
         hold_corr: [bool; 2],
         target_raw: [Option<f32>; 2],
@@ -256,11 +277,11 @@ impl Glides {
                 tr.corr[a] = rc;
                 continue;
             }
-            let held_matched_rest = !moving_hint[a]
+            let held_stopping = !moving_hint[a]
                 && !hold_corr[a]
-                && matches!(tr.phase[a], RigidPhase::Moving { held: true, .. })
-                && (rc - tr.corr[a]).abs() < RIGID_EPS;
-            if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a] && !held_matched_rest) {
+                && !direct_hint[a]
+                && matches!(tr.phase[a], RigidPhase::Moving { held: true, .. });
+            if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a] && !held_stopping) {
                 let target_span = if hold_corr[a] {
                     target_raw[a]
                         .filter(|v| v.is_finite())
