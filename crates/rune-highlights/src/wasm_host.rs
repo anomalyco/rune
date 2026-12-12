@@ -687,10 +687,10 @@ impl Wasm {
         };
         let out_ptr = u32::from_le_bytes([out_hdr[0], out_hdr[1], out_hdr[2], out_hdr[3]]) as usize;
         let out_len = u32::from_le_bytes([out_hdr[4], out_hdr[5], out_hdr[6], out_hdr[7]]) as usize;
-        match read_guest_into(self.id, &mut self.aux_buf, out_ptr, out_len) {
-            Some(bytes) => bytes,
-            None => self.trap_poisoned(),
+        if read_guest_into(self.id, &mut self.aux_buf, out_ptr, out_len).is_none() {
+            self.trap_poisoned();
         }
+        &self.aux_buf[..out_len]
     }
 
     pub(crate) fn live_stage(&mut self, a0: i32) -> i32 { self.call1_i32(|i| &i.live_stage, a0) }
