@@ -241,3 +241,208 @@ fn give_way_final_step_clears_just_finished_give_for_subsequent_stationary_ancho
         "subsequent stationary compensation after give_way cleared must shift SnapPhase (1.2 pt @ 1.25x = 1.5 px): {phase_after_final_give} -> {phase_after_stationary}"
     );
 }
+
+#[test]
+fn rigid_glide_held_axis_lands_at_rest_while_preserving_direct_scroll() {
+    // 1. Direct scroll on the orthogonal axis (X) while a held Y growth track finishes on its
+    //    matching pixel phase: Y lands directly at Rest while X glides and schedules easing.
+    let id_x = NodeId(107);
+    let mut g = Glides::default();
+    g.begin_frame(0.0, [800.0, 600.0]);
+    let (_, gl0) = g.rigid_glide_with(id_x, [0.0, -2427.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl0, [false, false]);
+
+    g.begin_frame(1.0 / 60.0, [800.0, 600.0]);
+    let (c1, gl1) = g.rigid_glide_with(id_x, [0.0, -1592.5], [false, true], [false, false], [false, true], true);
+    assert_eq!(gl1, [false, true]);
+    assert!((c1[1] - 0.5).abs() < 1e-4);
+
+    g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
+    let (c2, gl2) = g.rigid_glide_with(id_x, [0.0, -1380.25], [false, true], [false, false], [false, true], true);
+    assert_eq!(gl2, [false, true]);
+    assert!((c2[1] - 0.5).abs() < 1e-4);
+
+    g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
+    let (c3, gl3) = g.rigid_glide_with(id_x, [12.35, -1167.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl3, [true, false], "direct scroll on X must glide while held Y lands at Rest");
+    assert_eq!(c3, [0.0, 0.0]);
+    assert!(g.easing(), "off-grid direct scroll on X must still schedule easing");
+
+    g.begin_frame(4.0 / 60.0, [800.0, 600.0]);
+    let (_, gl4) = g.rigid_glide_with(id_x, [12.35, -1167.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl4, [true, false], "X enters Settling while Y remains at Rest");
+    assert!(g.easing());
+
+    g.begin_frame(4.0 / 60.0 + super::RIGID_SETTLE + 0.01, [800.0, 600.0]);
+    let (_, gl5) = g.rigid_glide_with(id_x, [12.35, -1167.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl5, [false, false]);
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id_x));
+
+    // 2. Genuine matching-phase user scroll interrupting a held +0.5 px axis (-10.5 -> -9.5 px)
+    //    must keep gliding both when driven by moving_hint (glided wheel/momentum) and when driven
+    //    by direct_hint (non-notched direct wheel / trackpad input with wake_direct scheduling settle).
+    for use_direct_hint in [false, true] {
+        let id_user = NodeId(if use_direct_hint { 112 } else { 108 });
+        g.begin_frame(1.0, [800.0, 600.0]);
+        let _ = g.rigid_glide_scroll(
+            id_user,
+            [0.0, -10.5],
+            [false, false],
+            [false, false],
+            [false, false],
+            [false, false],
+            [None, None],
+            true,
+        );
+        g.begin_frame(1.0 + 1.0 / 60.0, [800.0, 600.0]);
+        let (ch, glh) = g.rigid_glide_scroll(
+            id_user,
+            [0.0, -10.5],
+            [false, true],
+            [false, false],
+            [false, false],
+            [false, true],
+            [None, None],
+            true,
+        );
+        assert_eq!(glh, [false, true]);
+        assert!((ch[1] - 0.5).abs() < 1e-4);
+
+        g.begin_frame(1.0 + 2.0 / 60.0, [800.0, 600.0]);
+        let (c_scroll, gl_scroll) = g.rigid_glide_scroll(
+            id_user,
+            [0.0, -9.5],
+            [false, !use_direct_hint],
+            [false, use_direct_hint],
+            [false, false],
+            [false, false],
+            [None, None],
+            true,
+        );
+        assert_eq!(gl_scroll, [false, true], "matching-phase user scroll after held move must stay gliding (direct={use_direct_hint})");
+        assert_eq!(c_scroll[1], 0.0, "1 px user scroll releases held +0.5 px correction");
+        if use_direct_hint {
+            assert!(g.easing(), "direct user scroll interruption must wake settling");
+        }
+    }
+
+    // 3. Mismatched (off-phase) held growth completion with no user scroll driver must enter
+    //    Settling cleanly from the held correction (+0.5 px) instead of dropping to 0.0 px.
+    let id_mismatch = NodeId(113);
+    g.begin_frame(1.5, [800.0, 600.0]);
+    let _ = g.rigid_glide_with(id_mismatch, [0.0, -2427.5], [false, false], [false, false], [false, false], true);
+    g.begin_frame(1.5 + 1.0 / 60.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_with(id_mismatch, [0.0, -1592.5], [false, true], [false, false], [false, true], true);
+    g.begin_frame(1.5 + 2.0 / 60.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_with(id_mismatch, [0.0, -1380.25], [false, true], [false, false], [false, true], true);
+    g.begin_frame(1.5 + 3.0 / 60.0, [800.0, 600.0]);
+    let (cm, glm) = g.rigid_glide_with(id_mismatch, [0.0, -1167.25], [false, false], [false, false], [false, false], true);
+    assert_eq!(glm, [false, true], "off-phase held completion must enter Settling");
+    assert!((cm[1] - 0.5).abs() < 1e-4, "off-phase held completion must settle from held +0.5 px, not drop to 0.0: {cm:?}");
+    assert!(g.easing(), "Settling must schedule follow-up frames");
+
+    g.begin_frame(1.5 + 3.0 / 60.0 + super::RIGID_SETTLE * 0.5, [800.0, 600.0]);
+    let (cm_mid, glm_mid) = g.rigid_glide_with(id_mismatch, [0.0, -1167.25], [false, false], [false, false], [false, false], true);
+    assert_eq!(glm_mid, [false, true]);
+    assert!((cm_mid[1] - 0.375).abs() < 0.02, "mid-settle must smoothstep from +0.5 toward +0.25: {cm_mid:?}");
+    assert!(g.easing());
+
+    g.begin_frame(1.5 + 3.0 / 60.0 + super::RIGID_SETTLE + 0.01, [800.0, 600.0]);
+    let (_, glm_end) = g.rigid_glide_with(id_mismatch, [0.0, -1167.25], [false, false], [false, false], [false, false], true);
+    assert_eq!(glm_end, [false, false]);
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id_mismatch));
+
+    // 4. Held move starting and ending on integer pixels (corr == 0.0) also lands directly at Rest.
+    let id_zero = NodeId(109);
+    g.begin_frame(2.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_with(id_zero, [0.0, -2427.0], [false, false], [false, false], [false, false], true);
+    g.begin_frame(2.0 + 1.0 / 60.0, [800.0, 600.0]);
+    let (cz1, glz1) = g.rigid_glide_with(id_zero, [0.0, -1592.25], [false, true], [false, false], [false, true], true);
+    assert_eq!(glz1, [false, true]);
+    assert_eq!(cz1[1], 0.0);
+    g.begin_frame(2.0 + 2.0 / 60.0, [800.0, 600.0]);
+    let (_, glz2) = g.rigid_glide_with(id_zero, [0.0, -1167.0], [false, false], [false, false], [false, false], true);
+    assert_eq!(glz2, [false, false], "held integer-phase axis must land at Rest on final step");
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id_zero));
+
+    // 5. Non-held direct scroll crossing an exact integer pixel (rc == corr == 0.0) stays gliding.
+    let id_direct = NodeId(110);
+    g.begin_frame(3.0, [800.0, 600.0]);
+    let _ = g.rigid_glide(id_direct, [0.0, 0.0], [false, false], [false, false], true);
+    g.begin_frame(3.0 + 1.0 / 60.0, [800.0, 600.0]);
+    let (_, gld1) = g.rigid_glide(id_direct, [0.0, -0.5], [false, false], [false, false], true);
+    assert_eq!(gld1, [false, true]);
+    g.begin_frame(3.0 + 2.0 / 60.0, [800.0, 600.0]);
+    let (_, gld2) = g.rigid_glide(id_direct, [0.0, -1.0], [false, false], [false, false], true);
+    assert_eq!(gld2, [false, true], "non-held direct scroll must stay gliding across integer pixel");
+
+    // 6. Target-locked held motion whose final step lands with moving_hint -> false and
+    //    reflow_only == false (e.g. while another scene transition is active) lands directly at Rest.
+    let id_target = NodeId(111);
+    g.begin_frame(4.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_targeted(id_target, [0.0, -1592.5], [false, false], [false, false], [false, false], [None, None], true);
+    g.begin_frame(4.0 + 1.0 / 60.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_targeted(id_target, [0.0, -1592.5], [false, true], [false, false], [false, true], [None, Some(-1168.51)], true);
+    g.begin_frame(4.0 + 2.0 / 60.0, [800.0, 600.0]);
+    let (ct2, glt2) = g.rigid_glide_targeted(id_target, [0.0, -1380.25], [false, true], [false, false], [false, true], [None, Some(-1168.51)], true);
+    assert_eq!(glt2, [false, true]);
+    assert!((ct2[1] - (-0.49)).abs() < 1e-3);
+    g.begin_frame(4.0 + 3.0 / 60.0, [800.0, 600.0]);
+    let (_, glt3) = g.rigid_glide_targeted(id_target, [0.0, -1168.51], [false, false], [false, false], [false, false], [None, None], true);
+    assert_eq!(glt3, [false, false], "target-locked held final step must land at Rest even when reflow_only is false");
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id_target));
+}
+
+#[test]
+fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
+    #[derive(Clone, Copy)]
+    struct State {
+        open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut fold = col().key("fold").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0))
+            .child(row().key("hdr").w_full().h(28.0).fill(Color::WHITE).sticky_top(0.0).child(text("Header").color(Color::BLACK)));
+        if s.open {
+            fold = fold.child(el().key("body").w_full().h(600.0));
+        }
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([
+            el().key("before").w_full().h(502.0),
+            fold,
+            el().key("after").w_full().h(40.0),
+        ]);
+        col().key("scroll").size(300.0, 320.0).scroll(ScrollSpec::stick_bottom()).child(stack)
+    }
+
+    let mut rt = Runtime::new(State { open: true }, view, (300.0, 320.0), Env::new(true, 1.25));
+    rt.set_system_reduced_motion(false);
+    rt.set_wheel_glide(false);
+    rt.frame(0.0);
+    rt.pointer_move(150.0, 160.0);
+    rt.frame(1.0 / 60.0);
+
+    // Trigger a pinned fold collapse so scroll_id enters held RigidPhase::Moving (+0.50 px phase).
+    rt.update(|s, _| s.open = false);
+    rt.frame(1.0 / 60.0);
+
+    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    assert!(rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
+
+    // Interrupt with a non-notched direct wheel scroll of 80.0 pt (exact 100.0 px @ 1.25x,
+    // preserving the sub-pixel phase) while unpinning the viewport: direct_hint keeps it gliding.
+    rt.wheel(150.0, 160.0, 80.0);
+    rt.frame(1.0 / 60.0);
+    let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
+    assert!(!st.pinned(), "upward wheel delta must unpin stick_bottom");
+    assert!(st.user_hand_moving(), "direct wheel must mark user_hand_moving on that frame");
+    let (y_driven, reflow_only_y, hold_corr_y, _) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
+    assert!(!y_driven && !reflow_only_y && !hold_corr_y, "direct wheel clears hold_corr_y without setting y_driven");
+    assert!(
+        rt.core().paint.pixel_snap.has_active_rigid(scroll_id),
+        "matching-phase direct wheel interrupting held collapse must keep RigidGlide active"
+    );
+}
