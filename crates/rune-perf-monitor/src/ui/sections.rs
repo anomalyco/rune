@@ -1,6 +1,6 @@
-//! Column 1 (`Frame`) section shared by [`super::layout_full`]'s `BottomFull` and `RightFull`
-//! decks: refresh-anchored pace header, neutral renderer chip, recessed dashed-vsync histogram
-//! tray, and `p50 · p95 · p99.5` + icon controls footer.
+//! Column 1 (`Frame`) section and shared baseline-locked header/footer primitives reused across
+//! [`super::layout_full`], [`super::stage_section`], [`super::memory_section`], and
+//! [`super::layout_tape`].
 
 use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
 
@@ -16,6 +16,15 @@ use crate::ui::{
     h_rule, sep_dot,
 };
 use crate::{Activity, Capture};
+
+/// Horizontal gap between a section title (`Frame`, `Stages`, `Memory`) and its primary readout.
+pub(crate) const HEADER_LABEL_GAP: f32 = 6.0;
+
+/// Horizontal gap between a header's primary readout and inline note (`· 37%`, `· Wake`, `+0.4/s`).
+pub(crate) const HEADER_NOTE_GAP: f32 = 5.0;
+
+/// Horizontal gap between a footer or compact-tape label and its tabular value.
+pub(crate) const METRIC_PAIR_GAP: f32 = 4.0;
 
 #[inline]
 fn bin_key(bin: Option<BinMetrics>) -> Option<(u64, bool)> {
@@ -73,6 +82,7 @@ struct FrameColKey {
     renderer: rune::RendererKind,
     ceil_bits: u32,
     budget_bits: u32,
+    work_budget_bits: u64,
     p50: Option<(u64, bool)>,
     p95: Option<(u64, bool)>,
     p99: Option<(u64, bool)>,
@@ -81,6 +91,7 @@ struct FrameColKey {
     input_present: bool,
     input_key: u64,
     show_input: bool,
+    q_tier: u8,
 }
 
 /// No-wrap left-to-right text in `font` and `color`.
@@ -99,6 +110,96 @@ pub(crate) fn right_cell(w: f32, child: El) -> El {
         .items_center()
         .shrink_by(0.0)
         .child(child)
+}
+
+/// Uniform `25 pt` section header chrome shared across `Frame`, `Stages`, and `Memory`.
+pub(crate) fn section_header(
+    key: impl Into<String>,
+    left_cluster: El,
+    right_controls: Option<El>,
+    trailing_reserve: f32,
+) -> El {
+    let mut header = row()
+        .key(key.into())
+        .w_full()
+        .h(25.0)
+        .px(12.0)
+        .items_center()
+        .justify_between()
+        .gap(6.0)
+        .shrink_by(0.0)
+        .child(left_cluster);
+    if right_controls.is_some() || trailing_reserve > 0.0 {
+        let mut right = row().gap(4.0).items_center().shrink_by(0.0);
+        if let Some(ctrl) = right_controls {
+            right = right.child(ctrl);
+        }
+        if trailing_reserve > 0.0 {
+            right = right.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
+        }
+        header = header.child(right);
+    }
+    header
+}
+
+/// Baseline-locked Tier 1 left header cluster (`Title` + `readout`) shared across all three
+/// sections so `Frame`, `Stages`, and `Memory` lock to the exact same baseline Y.
+pub(crate) fn header_left_cluster(
+    key: impl Into<String>,
+    title: Option<&'static str>,
+    readout: Option<El>,
+    theme: &PerfTheme,
+) -> El {
+    let mut cluster = row()
+        .key(key.into())
+        .gap(HEADER_LABEL_GAP)
+        .items_baseline()
+        .shrink()
+        .min_w(0.0)
+        .clip_soft(0.0);
+    if let Some(t) = title {
+        cluster = cluster.child(ltr(t, typo::HEADER_LABEL, theme.text_muted).shrink_by(0.0));
+    }
+    if let Some(r) = readout {
+        cluster = cluster.child(r);
+    }
+    cluster
+}
+
+/// Baseline-locked Tier 2 label/value pair (`11.0 pt / lh 14.0`) shared across all three footers
+/// and `BottomTape`.
+pub(crate) fn metric_pair(
+    key: impl Into<String>,
+    label: &'static str,
+    value: impl rune::IntoTextStr,
+    value_color: Color,
+    theme: &PerfTheme,
+) -> El {
+    row()
+        .key(key.into())
+        .gap(METRIC_PAIR_GAP)
+        .items_baseline()
+        .shrink_by(0.0)
+        .child(ltr(label, typo::META, theme.text_faint))
+        .child(ltr(value, typo::META_MED, value_color))
+}
+
+/// Concise multi-line hover tooltip for frame work quantiles and input-to-frame latency.
+pub(crate) fn format_quantiles_tooltip(
+    p50: &str,
+    p95: &str,
+    p99: &str,
+    p995: &str,
+    max: &str,
+    input_ms: Option<f64>,
+) -> String {
+    let in_tip = match input_ms {
+        Some(v) => format!("{} ms", format_1(Some(v))),
+        None => "—".to_owned(),
+    };
+    format!(
+        "Frame work & input latency\np50 {p50} ms · p95 {p95} ms\np99 {p99} ms · p99.5 {p995} ms\nMax {max} ms · Input {in_tip}"
+    )
 }
 
 pub(crate) fn render_frame_section<S: 'static>(
@@ -132,7 +233,18 @@ pub(crate) fn render_frame_section<S: 'static>(
         .input_to_frame_p95_ms
         .filter(|v| v.is_finite())
         .or_else(|| w.latest_input_ms.filter(|v| v.is_finite()));
-    let show_input = !stacked && inner_w >= 310.0 && input_ms.is_some();
+    // Footer controls take 64 pt + 6 pt gap = 70 pt; shed quantiles explicitly before clipping.
+    let q_avail = (inner_w - 70.0).max(0.0);
+    let q_tier: u8 = if q_avail >= 178.0 {
+        3
+    } else if q_avail >= 112.0 {
+        2
+    } else if q_avail >= 52.0 {
+        1
+    } else {
+        0
+    };
+    let show_input = !stacked && q_tier == 3 && inner_w >= 310.0 && input_ms.is_some();
     let (p50_k, p95_k, p99_k, p995_k) = (
         bin_key(l.p50),
         bin_key(l.p95),
@@ -142,6 +254,8 @@ pub(crate) fn render_frame_section<S: 'static>(
     let max_key = format_1_key(l.max_ms);
     let input_key = format_1_key(input_ms);
     let vsync_bits = f64_canon_bits(vsync_ms);
+    let work_budget_ms = l.budget_ms;
+    let work_budget_bits = f64_canon_bits(work_budget_ms);
 
     let frame_ver = FrameColKey {
         theme: *theme,
@@ -165,6 +279,7 @@ pub(crate) fn render_frame_section<S: 'static>(
         renderer: ctx.renderer_kind,
         ceil_bits: f32_canon_bits(ceil),
         budget_bits: f32_canon_bits(ctx.budget_ms),
+        work_budget_bits,
         p50: p50_k,
         p95: p95_k,
         p99: p99_k,
@@ -173,50 +288,42 @@ pub(crate) fn render_frame_section<S: 'static>(
         input_present: input_ms.is_some(),
         input_key,
         show_input,
+        q_tier,
     };
 
     rune::memo(frame_key, frame_ver, || {
-        // Header (25 pt): `Frame` + contiguous pace cluster left; neutral `[GPU]`/`[CPU]` chip right.
-        let show_title = !stacked || (inner_w - trailing_reserve) >= 135.0;
-        let show_notes = (inner_w - trailing_reserve) >= 165.0;
-        let mut hdr_left = row()
-            .gap(7.0)
-            .items_center()
-            .shrink()
-            .min_w(0.0)
-            .clip_soft(0.0);
-        if show_title {
-            hdr_left = hdr_left.child(ltr("Frame", typo::SECTION_TITLE, theme.text_muted));
-        }
-        hdr_left = hdr_left.child(render_pace_cluster(
-            key_prefix, ctx.pace, w.activity, l.breaches, w.capture, theme, stacked, show_notes,
-        ));
-
-        let mut hdr_right =
-            row()
-                .gap(4.0)
-                .items_center()
-                .shrink_by(0.0)
-                .child(render_renderer_chip(
-                    &[key_prefix, "-renderer"].concat(),
-                    ctx.renderer_kind,
-                    theme,
-                ));
-        if trailing_reserve > 0.0 {
-            hdr_right = hdr_right.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
-        }
-
-        let header = row()
-            .key([key_prefix, "-hdr"].concat())
-            .w_full()
-            .h(25.0)
-            .px(12.0)
-            .items_center()
-            .justify_between()
-            .gap(6.0)
-            .shrink_by(0.0)
-            .child(hdr_left)
-            .child(hdr_right);
+        // Header (25 pt): `Frame` + baseline-locked pace cluster left; neutral `[GPU]`/`[CPU]` chip right.
+        let hdr_left_avail = (inner_w - trailing_reserve - 40.0).max(0.0);
+        let show_title = !stacked || hdr_left_avail >= 96.0;
+        let show_notes = hdr_left_avail >= 150.0;
+        let pace_cluster = render_pace_cluster(
+            key_prefix,
+            ctx.pace,
+            work_budget_ms,
+            w.activity,
+            l.breaches,
+            w.capture,
+            theme,
+            false,
+            show_notes,
+        );
+        let hdr_left = header_left_cluster(
+            [key_prefix, "-fhdr-l"].concat(),
+            show_title.then_some("Frame"),
+            Some(pace_cluster),
+            theme,
+        );
+        let hdr_right = render_renderer_chip(
+            &[key_prefix, "-renderer"].concat(),
+            ctx.renderer_kind,
+            theme,
+        );
+        let header = section_header(
+            [key_prefix, "-hdr"].concat(),
+            hdr_left,
+            Some(hdr_right),
+            trailing_reserve,
+        );
 
         // Body: clean recessed Histogram tray (ZERO dot grid, horizontal dashed vsync line, subtle top-right vsync cap).
         let hist_ver = (
@@ -226,6 +333,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             f32_canon_bits(ceil),
             f32_canon_bits(ctx.budget_ms),
             format_1_key(Some(vsync_ms)),
+            format_1_key(Some(work_budget_ms)),
             ctx.pace.target_hz,
             exact_tray_h as i32,
             *theme,
@@ -274,11 +382,25 @@ pub(crate) fn render_frame_section<S: 'static>(
             chart_tray(tray_key, theme, 5.0, 3.0, chart_box)
                 .w_full()
                 .h(exact_tray_h)
-                .help(format!(
-                    "Frame work time vs {} ms vsync ({} Hz) · bars above vsync highlighted",
-                    format_1(Some(vsync_ms)),
-                    ctx.pace.target_hz,
-                ))
+                .help({
+                    let distinct_wb = work_budget_ms.is_finite()
+                        && work_budget_ms > 0.0
+                        && (work_budget_ms - vsync_ms).abs() >= 0.05;
+                    if distinct_wb {
+                        format!(
+                            "Frame work histogram\nVsync: {} ms ({} Hz) · Work budget: {} ms\nBars above vsync highlighted",
+                            format_1(Some(vsync_ms)),
+                            ctx.pace.target_hz,
+                            format_1(Some(work_budget_ms)),
+                        )
+                    } else {
+                        format!(
+                            "Frame work histogram\nVsync budget: {} ms ({} Hz)\nBars above budget highlighted",
+                            format_1(Some(vsync_ms)),
+                            ctx.pace.target_hz,
+                        )
+                    }
+                })
                 .help_delay(0.0)
                 .help_side(Side::Top)
         });
@@ -306,6 +428,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             input_key,
             vsync_bits,
             show_input,
+            q_tier,
             *theme,
         );
         let quantiles = rune::memo(qfoot_key, q_ver, || {
@@ -314,22 +437,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             let p99_s = format_bin_short(l.p99, vsync_ms);
             let p995_s = format_bin_short(l.p995, vsync_ms);
             let max_s = format_1(l.max_ms);
-            let in_tip = match input_ms {
-                Some(v) => format!("{} ms", format_1(Some(v))),
-                None => "—".to_owned(),
-            };
-            let tip = format!(
-                "Frame work & input latency · p50 {p50_s} ms · p95 {p95_s} ms · p99 {p99_s} ms · p99.5 {p995_s} ms · Max {max_s} ms · Input {in_tip}"
-            );
-            let pair = |key: String, lbl: &'static str, val: String, val_color: Color| {
-                row()
-                    .key(key)
-                    .gap(3.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .child(ltr(lbl, typo::MICRO, theme.text_faint))
-                    .child(ltr(val, typo::META_MED, val_color))
-            };
+            let tip = format_quantiles_tooltip(&p50_s, &p95_s, &p99_s, &p995_s, &max_s, input_ms);
             let mut q = row()
                 .key(qfoot_key)
                 .gap(5.0)
@@ -339,35 +447,53 @@ pub(crate) fn render_frame_section<S: 'static>(
                 .clip_soft(0.0)
                 .help(tip)
                 .help_delay(0.0)
-                .help_side(Side::Top)
-                .child(pair(
-                    [key_prefix, "-p50"].concat(),
-                    "p50",
-                    p50_s,
-                    theme.text_chrome,
-                ))
-                .child(sep_dot(&[key_prefix, "-qs1"].concat(), theme))
-                .child(pair(
+                .help_side(Side::Top);
+            if q_tier >= 2 {
+                q = q
+                    .child(metric_pair(
+                        [key_prefix, "-p50"].concat(),
+                        "p50",
+                        p50_s,
+                        theme.text_chrome,
+                        theme,
+                    ))
+                    .child(sep_dot(&[key_prefix, "-qs1"].concat(), theme))
+                    .child(metric_pair(
+                        [key_prefix, "-p95"].concat(),
+                        "p95",
+                        p95_s,
+                        theme.text_chrome,
+                        theme,
+                    ));
+                if q_tier >= 3 {
+                    q = q
+                        .child(sep_dot(&[key_prefix, "-qs2"].concat(), theme))
+                        .child(metric_pair(
+                            [key_prefix, "-p995"].concat(),
+                            "p99.5",
+                            p995_s,
+                            theme.text_chrome,
+                            theme,
+                        ));
+                }
+            } else if q_tier == 1 {
+                q = q.child(metric_pair(
                     [key_prefix, "-p95"].concat(),
                     "p95",
                     p95_s,
                     theme.text_chrome,
-                ))
-                .child(sep_dot(&[key_prefix, "-qs2"].concat(), theme))
-                .child(pair(
-                    [key_prefix, "-p995"].concat(),
-                    "p99.5",
-                    p995_s,
-                    theme.text_chrome,
+                    theme,
                 ));
+            }
             if show_input && let Some(v) = input_ms {
                 q = q
                     .child(sep_dot(&[key_prefix, "-qs3"].concat(), theme))
-                    .child(pair(
+                    .child(metric_pair(
                         [key_prefix, "-qin"].concat(),
                         "In",
                         format_1(Some(v)),
                         theme.text_muted,
+                        theme,
                     ));
             }
             q
