@@ -126,7 +126,7 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
     ) -> Plan {
-        self.plan_with_images_and_whole_prefix_scroll_inline(
+        self.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
             prev,
             instances,
             size,
@@ -136,6 +136,7 @@ impl Damage {
             fade_stops,
             in_place,
             whole_frames(),
+            &[],
             &[],
             skip_prefix,
             allow_scroll,
@@ -161,7 +162,43 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
     ) -> InlineImagePlan {
-        self.plan_with_images_and_whole_prefix_scroll_inline(
+        self.plan_with_images_and_surfaces_inline(
+            prev,
+            instances,
+            size,
+            clear,
+            swap,
+            atlas,
+            fade_stops,
+            in_place,
+            dirty_images,
+            &[],
+            skip_prefix,
+            allow_scroll,
+        )
+    }
+
+    /// Like [`Self::plan_with_images_inline`], also merging localized native-surface dirty
+    /// rectangles (`[x0, y0, x1, y1]` in device pixels) when a non-punched `NativeSurface`
+    /// advances, moves, or closes while keeping stationary `NativeSurface`s at zero damage.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn plan_with_images_and_surfaces_inline(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        dirty_images: &[DirtyAtlasRect],
+        surface_rects: &[[u32; 4]],
+        skip_prefix: usize,
+        allow_scroll: bool,
+    ) -> InlineImagePlan {
+        self.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
             prev,
             instances,
             size,
@@ -172,6 +209,7 @@ impl Damage {
             in_place,
             whole_frames(),
             dirty_images,
+            surface_rects,
             skip_prefix,
             allow_scroll,
         )
@@ -351,6 +389,40 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
     ) -> InlineImagePlan {
+        self.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
+            prev,
+            instances,
+            size,
+            clear,
+            swap,
+            atlas,
+            fade_stops,
+            in_place,
+            whole_frames,
+            dirty_images,
+            &[],
+            skip_prefix,
+            allow_scroll,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_with_images_surfaces_and_whole_prefix_scroll_inline(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        whole_frames: bool,
+        dirty_images: &[DirtyAtlasRect],
+        surface_rects: &[[u32; 4]],
+        skip_prefix: usize,
+        allow_scroll: bool,
+    ) -> InlineImagePlan {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.synthetic_present = false;
@@ -440,12 +512,30 @@ impl Damage {
                     }
                     other => (other, why),
                 };
+                let (now, why) = match now {
+                    InlineArea::Rects(existing) if !surface_rects.is_empty() => {
+                        let (merged, merged_why) = images::merge_image_rects(
+                            existing.to_vec(),
+                            surface_rects.to_vec(),
+                            size,
+                            &mut seen,
+                        );
+                        let reason = if merged_why == "most of it changed" {
+                            "most of it changed"
+                        } else {
+                            "surface rects"
+                        };
+                        (InlineArea::from_area(merged), reason)
+                    }
+                    other => (other, why),
+                };
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let inplace_atlas = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
                     if allow_scroll
                         && matches!(now, InlineArea::All | InlineArea::Many)
                         && dirty_images.is_empty()
+                        && surface_rects.is_empty()
                         && !inplace_atlas
                         && why != "glyph atlas"
                     {

@@ -6,13 +6,14 @@ use super::android;
 use super::linux;
 #[cfg(target_os = "macos")]
 use super::macos;
+use super::release;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use super::web;
 #[cfg(target_os = "windows")]
 use super::windows;
-use super::release;
 pub use rune_image::{ColorInfo, Matrix, Transfer};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -58,6 +59,35 @@ impl Format {
     }
 }
 
+/// Optional sub-frame dirty-rectangle metadata attached to a [`ByteFrame`] via builder methods
+/// while preserving `ByteFrame`'s 5-field exhaustive struct literal layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ByteFrameDirty {
+    pub(crate) dirty_rects: Option<Arc<[[u32; 4]]>>,
+    pub(crate) predecessor_frame_id: Option<u64>,
+}
+
+impl ByteFrameDirty {
+    #[inline]
+    pub(crate) fn is_none(&self) -> bool {
+        self.dirty_rects.is_none() && self.predecessor_frame_id.is_none()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ByteFrameMetaKey {
+    plane0_addr: usize,
+    plane0_len: usize,
+    width: u32,
+    height: u32,
+    format: Format,
+}
+
+const MAX_BYTE_FRAME_META: usize = 64;
+
+static BYTE_FRAME_META: Mutex<VecDeque<(ByteFrameMetaKey, ByteFrameDirty)>> =
+    Mutex::new(VecDeque::new());
+
 /// Immutable packed planes. Biplanar 4:2:0 (NV12/P010) plane 0 is Y, plane 1 is interleaved CbCr.
 pub struct ByteFrame {
     pub width: u32,
@@ -65,6 +95,118 @@ pub struct ByteFrame {
     pub format: Format,
     pub color: ColorInfo,
     pub planes: [Vec<u8>; 2],
+}
+
+impl ByteFrame {
+    /// Creates a packed CPU frame with no incremental dirty-rectangle metadata attached.
+    #[inline]
+    pub const fn new(
+        width: u32,
+        height: u32,
+        format: Format,
+        color: ColorInfo,
+        planes: [Vec<u8>; 2],
+    ) -> Self {
+        Self {
+            width,
+            height,
+            format,
+            color,
+            planes,
+        }
+    }
+
+    /// Attaches changed buffer-space sub-rectangles (`[x, y, width, height]` in coded pixels)
+    /// relative to [`Self::with_predecessor_frame_id`] so sequential same-dimension uploads write
+    /// only the modified regions.
+    #[inline]
+    pub fn with_dirty_rects(self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+        self.with_optional_dirty_rects(Some(dirty_rects.into()))
+    }
+
+    /// Sets or clears optional changed buffer-space sub-rectangles (`[x, y, width, height]`).
+    pub fn with_optional_dirty_rects(mut self, dirty_rects: Option<Arc<[[u32; 4]]>>) -> Self {
+        self.update_dirty_meta(|meta| meta.dirty_rects = dirty_rects);
+        self
+    }
+
+    /// Names the `frame_id` whose pixels `planes` incrementally updates over [`Self::dirty_rects`].
+    #[inline]
+    pub fn with_predecessor_frame_id(self, predecessor_frame_id: u64) -> Self {
+        self.with_optional_predecessor_frame_id(Some(predecessor_frame_id))
+    }
+
+    /// Sets or clears the predecessor `frame_id` for incremental sub-rectangle uploads.
+    pub fn with_optional_predecessor_frame_id(mut self, predecessor_frame_id: Option<u64>) -> Self {
+        self.update_dirty_meta(|meta| meta.predecessor_frame_id = predecessor_frame_id);
+        self
+    }
+
+    /// Changed buffer-space sub-rectangles (`[x, y, width, height]`), when attached.
+    pub fn dirty_rects(&self) -> Option<Arc<[[u32; 4]]>> {
+        self.peek_dirty_meta().and_then(|m| m.dirty_rects)
+    }
+
+    /// Predecessor `frame_id` for incremental sub-rectangle uploads, when attached.
+    pub fn predecessor_frame_id(&self) -> Option<u64> {
+        self.peek_dirty_meta().and_then(|m| m.predecessor_frame_id)
+    }
+
+    fn meta_key(&self) -> Option<ByteFrameMetaKey> {
+        if self.planes[0].capacity() == 0 {
+            return None;
+        }
+        Some(ByteFrameMetaKey {
+            plane0_addr: self.planes[0].as_ptr().addr(),
+            plane0_len: self.planes[0].len(),
+            width: self.width,
+            height: self.height,
+            format: self.format,
+        })
+    }
+
+    fn update_dirty_meta(&mut self, f: impl FnOnce(&mut ByteFrameDirty)) {
+        if self.planes[0].capacity() == 0 {
+            self.planes[0].reserve(1);
+        }
+        let Some(key) = self.meta_key() else {
+            return;
+        };
+        let mut guard = BYTE_FRAME_META.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            f(&mut guard[pos].1);
+            if guard[pos].1.is_none() {
+                guard.remove(pos);
+            }
+            return;
+        }
+        let mut meta = ByteFrameDirty::default();
+        f(&mut meta);
+        if meta.is_none() {
+            return;
+        }
+        if guard.len() >= MAX_BYTE_FRAME_META {
+            guard.pop_front();
+        }
+        guard.push_back((key, meta));
+    }
+
+    fn peek_dirty_meta(&self) -> Option<ByteFrameDirty> {
+        let key = self.meta_key()?;
+        let guard = BYTE_FRAME_META.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, m)| m.clone())
+    }
+
+    pub(crate) fn take_dirty_meta(&self) -> Option<ByteFrameDirty> {
+        let key = self.meta_key()?;
+        let mut guard = BYTE_FRAME_META.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard.iter().rposition(|(k, _)| *k == key)?;
+        guard.remove(pos).map(|(_, m)| m)
+    }
 }
 
 /// A browser `<video>` element whose current decoded frame is copied into a pooled `Rgba8Unorm`

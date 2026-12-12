@@ -2,21 +2,116 @@
 
 use crate::*;
 
+/// Frame-level native-surface damage summary computed after [`Renderer::prepare_surfaces`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SurfaceDamagePlan {
+    /// Zero native surfaces changed, appeared, disappeared, or require hole punching.
+    Unchanged,
+    /// Non-punched native surface(s) changed within in-place scopes (`[x0, y0, x1, y1]` each).
+    Rects(Vec<[u32; 4]>),
+    /// Punched surface, pending surface pipeline build, global surface blend change, or a changed
+    /// surface enclosed by a non-in-place (`blur`/`turn`/`shader`/`mask`/`El::cache`) layer.
+    Whole,
+}
+
+#[cfg(feature = "media")]
+#[inline]
+fn layer_is_plain_in_place(inst: &Instance) -> bool {
+    inst.params[2].is_finite()
+        && inst.params[2] <= 0.0
+        && inst.border[1].is_finite()
+        && inst.border[1] == 0.0
+        && inst.params[3] == 0.0
+        && !inst.is_affine_layer()
+        && !inst.is_perspective_layer()
+        && inst.clip.iter().all(|v| !v.is_nan())
+}
+
+#[cfg(feature = "media")]
+fn changed_surfaces_in_plain_scopes(instances: &[Instance], changed_befores: &[u32]) -> bool {
+    if changed_befores.is_empty() {
+        return true;
+    }
+    let mut depth = 0usize;
+    let mut unsafe_depth: Option<usize> = None;
+    let mut cursor = 0usize;
+    for (idx, inst) in instances.iter().enumerate() {
+        let pos = idx as u32;
+        while let Some(&b) = changed_befores.get(cursor) {
+            if b > pos {
+                break;
+            }
+            if b == pos && unsafe_depth.is_some() {
+                return false;
+            }
+            cursor += 1;
+        }
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if unsafe_depth.is_none() && !layer_is_plain_in_place(inst) {
+                    unsafe_depth = Some(depth);
+                }
+                depth += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                let Some(next_depth) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next_depth;
+                if unsafe_depth == Some(depth) {
+                    unsafe_depth = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    while let Some(&b) = changed_befores.get(cursor) {
+        if b > instances.len() as u32 || unsafe_depth.is_some() {
+            return false;
+        }
+        cursor += 1;
+    }
+    true
+}
+
 impl Renderer {
+    /// Trims idle platform copy pools and standby `ByteFrame` ring slots on native-surface caches.
+    pub fn trim_unused_surfaces(&mut self) {
+        #[cfg(feature = "media")]
+        {
+            if let Some(s) = &mut self.surfaces {
+                s.trim_unused();
+            }
+            if let Some(importer) = &mut self.surface_importer {
+                importer.trim_unused();
+            }
+        }
+    }
     #[inline]
     pub(crate) fn has_active_surfaces(&self) -> bool {
         #[cfg(feature = "media")]
-        { self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) }
+        {
+            self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing())
+        }
         #[cfg(not(feature = "media"))]
-        { false }
+        {
+            false
+        }
     }
 
     #[inline]
     pub(crate) fn has_any_surfaces(&self) -> bool {
         #[cfg(feature = "media")]
-        { self.surfaces.as_ref().is_some_and(|s| s.len() > 0) }
+        {
+            self.surfaces.as_ref().is_some_and(|s| s.len() > 0)
+        }
         #[cfg(not(feature = "media"))]
-        { false }
+        {
+            false
+        }
     }
 
     /// A window's or overlay's first native surface: its renderer's pipelines (the window's own
@@ -25,8 +120,15 @@ impl Renderer {
     /// so the next frame draws it). Until then `prepare_surfaces` draws no surface: a clip that's
     /// opening has no picture yet anyway. Without this call, `prepare_surfaces` compiles in place.
     #[cfg(feature = "media")]
-    pub fn build_surfaces(&mut self, device: &wgpu::Device, draws: &[rune_media::native_surface::SurfaceDraw], done: impl FnOnce() + Send + 'static) {
-        if draws.is_empty() || self.surfaces.is_some() || self.surfaces_building.is_some() { return; }
+    pub fn build_surfaces(
+        &mut self,
+        device: &wgpu::Device,
+        draws: &[rune_media::native_surface::SurfaceDraw],
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        if draws.is_empty() || self.surfaces.is_some() || self.surfaces_building.is_some() {
+            return;
+        }
         let mut extra = Vec::new();
         for &(format, _) in &self.extra {
             if format != self.format && !extra.contains(&format) {
@@ -46,21 +148,34 @@ impl Renderer {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn surfaces_pending(&self) -> bool {
         #[cfg(feature = "media")]
-        { self.surfaces.is_none() && self.surfaces_building.is_some() }
+        {
+            self.surfaces.is_none() && self.surfaces_building.is_some()
+        }
         #[cfg(not(feature = "media"))]
-        { false }
+        {
+            false
+        }
     }
 
     /// Whether any custom `El::shader` pipeline for a visible element is still compiling off the
     /// UI thread, so the frame drew unshaded and must not settle `Presented` until the wake fires.
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
+        allow(dead_code)
+    )]
     pub fn element_shaders_pending(&self) -> bool {
-        self.layers.element_shaders.as_ref().is_some_and(crate::element_shader::Cache::checking)
+        self.layers
+            .element_shaders
+            .as_ref()
+            .is_some_and(crate::element_shader::Cache::checking)
     }
 
     /// Whether any background pipeline compilation (native surfaces or custom `El::shader`) caused
     /// this frame to draw a fallback and must keep `Presented` invalidated until redraw.
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
+        allow(dead_code)
+    )]
     pub fn async_pipelines_pending(&self) -> bool {
         self.surfaces_pending() || self.element_shaders_pending()
     }
@@ -70,7 +185,9 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     pub fn set_punched_surfaces(&mut self, keys: Vec<usize>) {
         #[cfg(feature = "media")]
-        if let Some(s) = &mut self.surfaces { s.set_punched(keys); }
+        if let Some(s) = &mut self.surfaces {
+            s.set_punched(keys);
+        }
         #[cfg(not(feature = "media"))]
         let _ = keys;
     }
@@ -78,7 +195,9 @@ impl Renderer {
     /// The punch pipeline has compiled (`set_punched_surfaces`).
     #[cfg(all(target_os = "windows", feature = "media"))]
     pub fn surface_punch_ready(&mut self) -> bool {
-        self.surfaces.as_mut().is_some_and(rune_media::native_surface::SurfaceRenderer::punch_ready)
+        self.surfaces
+            .as_mut()
+            .is_some_and(rune_media::native_surface::SurfaceRenderer::punch_ready)
     }
 
     /// Whether the last frame drew surface `key` inside an isolated layer; None when it didn't
@@ -89,15 +208,27 @@ impl Renderer {
     }
 
     #[cfg(feature = "media")]
-    pub fn prepare_surfaces(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: &[rune_media::native_surface::SurfaceDraw], viewport: (u32,u32)) {
+    pub fn prepare_surfaces(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        draws: &[rune_media::native_surface::SurfaceDraw],
+        viewport: (u32, u32),
+    ) {
         let built = match &self.surfaces_building {
             Some(building) => rune_media::native_surface::SurfaceRenderer::finish(device, building),
             None => None,
         };
-        if built.is_some() { self.surfaces_building = None; }
-        if self.surfaces.is_none() && self.surfaces_building.is_some() { return; }
+        if built.is_some() {
+            self.surfaces_building = None;
+        }
+        if self.surfaces.is_none() && self.surfaces_building.is_some() {
+            return;
+        }
         if (!draws.is_empty() || built.is_some()) && self.surfaces.is_none() {
-            let mut surfaces = built.unwrap_or_else(|| rune_media::native_surface::SurfaceRenderer::new(device, self.format));
+            let mut surfaces = built.unwrap_or_else(|| {
+                rune_media::native_surface::SurfaceRenderer::new(device, self.format)
+            });
             if let Some(importer) = self.surface_importer.take() {
                 surfaces.adopt_importer(importer);
             }
@@ -123,18 +254,105 @@ impl Renderer {
         let layer_fmt = self.layer_format();
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
-            if self.layers.additive.is_some() { s.add_plus_lighter(device, layer_fmt); }
-            s.prepare(device,queue,draws,viewport);
+            if self.layers.additive.is_some() {
+                s.add_plus_lighter(device, layer_fmt);
+            }
+            s.prepare(device, queue, draws, viewport);
+            self.invalidate_layers_for_changed_surfaces();
         } else if let Some(importer) = &mut self.surface_importer {
             importer.prune_stale();
         }
-        if !draws.is_empty() { self.layers.invalidate_all_render_reuse(); }
         let occ_before = self.uploads.occlusion.heap_bytes();
         self.uploads.occlusion.sync_surfaces(self.surfaces.as_ref());
         if self.uploads.occlusion.heap_bytes() != occ_before {
             self.uploads.sync_gauge();
         }
-        if self.layers.targets.iter().any(Option::is_some) { self.position_layer_surfaces(queue); }
+        if self.layers.targets.iter().any(Option::is_some) {
+            self.position_layer_surfaces(queue);
+        }
+    }
+
+    #[cfg(feature = "media")]
+    fn invalidate_layers_for_changed_surfaces(&mut self) {
+        let Some(s) = &self.surfaces else {
+            return;
+        };
+        let changed = s.changed_before_instances();
+        if changed.is_empty() {
+            return;
+        }
+        let mut invalidate_ba = false;
+        let mut invalidate_sfb = false;
+        let mut invalidate_ds = false;
+        for (idx, l) in self.layers.plan.iter().enumerate() {
+            if changed.iter().any(|&b| b > l.begin && b <= l.end) {
+                if let Some(t) = self.layers.targets.get_mut(idx).and_then(Option::as_mut) {
+                    t.invalidate_render_reuse();
+                }
+                invalidate_ba |= l.blur_atlas || l.blur > 0.0;
+                invalidate_sfb |= l.scroll_fade_blur.is_some();
+                invalidate_ds |= l.drop_shadow.is_some();
+            }
+        }
+        if invalidate_ba {
+            self.layers.blur_atlas.invalidate_render_reuse();
+        }
+        if invalidate_sfb {
+            self.layers.scroll_fade_blur.invalidate_render_reuse();
+        }
+        if invalidate_ds {
+            self.layers.drop_shadow.invalidate_render_reuse();
+        }
+    }
+
+    /// Computes localized screen-space damage rectangles for any native surfaces that changed on
+    /// this frame, returning [`SurfaceDamagePlan::Unchanged`] when all surfaces are stationary.
+    pub fn plan_surface_damage(
+        &self,
+        instances: &[Instance],
+        size: (u32, u32),
+    ) -> SurfaceDamagePlan {
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = (instances, size);
+            SurfaceDamagePlan::Unchanged
+        }
+        #[cfg(feature = "media")]
+        {
+            if self.surfaces_pending() {
+                return SurfaceDamagePlan::Whole;
+            }
+            let Some(s) = &self.surfaces else {
+                return SurfaceDamagePlan::Unchanged;
+            };
+            if s.blocks_in_place() {
+                return SurfaceDamagePlan::Whole;
+            }
+            let active = s.active_damage_rects();
+            let removed = s.removed_damage_rects();
+            let changed = s.changed_before_instances();
+            if active.is_empty() && removed.is_empty() && changed.is_empty() {
+                return SurfaceDamagePlan::Unchanged;
+            }
+            if self.uploads.has_layers && !changed_surfaces_in_plain_scopes(instances, changed) {
+                return SurfaceDamagePlan::Whole;
+            }
+            let mut rects = Vec::with_capacity(active.len() + removed.len());
+            for &r in active.iter().chain(removed.iter()) {
+                let x0 = r[0].min(size.0);
+                let y0 = r[1].min(size.1);
+                let x1 = r[2].min(size.0);
+                let y1 = r[3].min(size.1);
+                if x1 > x0 && y1 > y0 {
+                    rects.push([x0, y0, x1, y1]);
+                }
+            }
+            if rects.is_empty() {
+                SurfaceDamagePlan::Unchanged
+            } else {
+                SurfaceDamagePlan::Rects(rects)
+            }
+        }
     }
 
     /// Imports `surface`'s current frame onto `device` as `wgpu::Texture` plane(s), reusing this
@@ -175,7 +393,10 @@ impl Renderer {
         );
         self.uploads.has_layers = self.uploads.first_layer.is_some();
         self.uploads.batched = true;
-        #[cfg(any(test, feature = "test-hooks"))] { self.uploads.batch_runs += 1; }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.uploads.batch_runs += 1;
+        }
     }
 
     /// Incrementally rebatches `instances[first_changed..]` while preserving `kinds`, `effects`,
@@ -193,9 +414,11 @@ impl Renderer {
         );
         self.uploads.has_layers = self.uploads.first_layer.is_some();
         self.uploads.batched = true;
-        #[cfg(any(test, feature = "test-hooks"))] { self.uploads.batch_runs += 1; }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.uploads.batch_runs += 1;
+        }
     }
-
 }
 
 /// Populates `kinds`, `image_batches`, `effects`, and `first_layer` for all of `instances`.
@@ -210,7 +433,16 @@ pub(crate) fn batch_tables(
     kinds.clear();
     effects.clear();
     *first_layer = None;
-    batch_tables_tail(kinds, image_batches, effects, first_layer, 0, instances, 0, BatchBind::Image(0));
+    batch_tables_tail(
+        kinds,
+        image_batches,
+        effects,
+        first_layer,
+        0,
+        instances,
+        0,
+        BatchBind::Image(0),
+    );
 }
 
 /// Incrementally updates `kinds`, `image_batches`, `effects`, and `first_layer` from
@@ -231,7 +463,9 @@ pub(crate) fn batch_tables_from(
         || first_changed > prev_len
         || first_changed > instances.len()
         || kinds.len() != prev_len
-        || image_batches.last().is_none_or(|(r, _)| r.end as usize != prev_len)
+        || image_batches
+            .last()
+            .is_none_or(|(r, _)| r.end as usize != prev_len)
     {
         batch_tables(kinds, image_batches, effects, first_layer, instances);
         return false;
@@ -251,7 +485,16 @@ pub(crate) fn batch_tables_from(
     let keep_effects = effects.partition_point(|&(at, _)| (at as usize) < first_changed);
     effects.truncate(keep_effects);
     *first_layer = first_layer.filter(|&at| (at as usize) < first_changed);
-    batch_tables_tail(kinds, image_batches, effects, first_layer, first_changed, instances, start, bind);
+    batch_tables_tail(
+        kinds,
+        image_batches,
+        effects,
+        first_layer,
+        first_changed,
+        instances,
+        start,
+        bind,
+    );
     true
 }
 
@@ -269,10 +512,19 @@ fn batch_tables_tail(
     kinds.extend(instances[from..].iter().map(RunKind::of));
     for (offset, instance) in instances[from..].iter().enumerate() {
         let i = from + offset;
-        let Some(kind) = instance.kind() else { continue };
+        let Some(kind) = instance.kind() else {
+            continue;
+        };
         let next_bind = match kind {
-            Kind::Rect | Kind::Shadow | Kind::Inset | Kind::Gradient | Kind::Segment
-            | Kind::Triangle | Kind::LayerEnd | Kind::Dashed | Kind::Radial => continue,
+            Kind::Rect
+            | Kind::Shadow
+            | Kind::Inset
+            | Kind::Gradient
+            | Kind::Segment
+            | Kind::Triangle
+            | Kind::LayerEnd
+            | Kind::Dashed
+            | Kind::Radial => continue,
             Kind::Layer => {
                 if first_layer.is_none() {
                     *first_layer = Some(i as u32);
@@ -296,8 +548,12 @@ fn batch_tables_tail(
                 }
             }
         };
-        if let Some(next) = next_bind && next != bind {
-            if start < i as u32 { image_batches.push((start..i as u32, bind)); }
+        if let Some(next) = next_bind
+            && next != bind
+        {
+            if start < i as u32 {
+                image_batches.push((start..i as u32, bind));
+            }
             start = i as u32;
             bind = next;
         }
@@ -306,3 +562,7 @@ fn batch_tables_tail(
         image_batches.push((start..instances.len() as u32, bind));
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "media"))]
+#[path = "surfaces_tests.rs"]
+mod tests;

@@ -231,9 +231,9 @@ pub(in crate::window::host) fn on_gpu_submit_aborted(host: &mut Host) {
 }
 
 /// Stages per-frame draw calls, render passes, damage percentage, cumulative damage counters,
-/// completed timestamps, and adapter/swapchain metadata after a successful present.
-/// Actual `FrameObservation` delivery happens immediately after `frame_scope.end()` in
-/// [`deliver_post_frame_telemetry`].
+/// and adapter/swapchain metadata after a successful present.
+/// Timestamp mapping, non-blocking poll, and `FrameObservation` delivery happen immediately
+/// after `frame_scope.end()` in [`deliver_post_frame_telemetry`].
 pub(in crate::window::host) fn on_gpu_frame_presented(
     host: &mut Host,
     present_rect: Option<&[[i32; 4]]>,
@@ -243,7 +243,6 @@ pub(in crate::window::host) fn on_gpu_frame_presented(
     let Some((gate_epoch, _seq)) = host.frame_reports.obs_fast_path_target() else {
         return;
     };
-    poll_and_stash_gpu_times(host);
     let Some((_, renderer)) = host.gpu.as_ref() else {
         return;
     };
@@ -295,11 +294,21 @@ pub(in crate::window::host) fn deliver_post_frame_telemetry(
     encoded: Option<Instant>,
 ) {
     let Some((_gate_epoch, current_seq)) = host.frame_reports.obs_fast_path_target() else {
+        if let Some((_, renderer)) = host.gpu.as_mut() {
+            renderer.release_gpu_timer();
+        }
         if let Some(t) = host.gpu_telemetry.as_deref_mut() {
             t.clear_pending();
         }
         return;
     };
+    if let Some((gpu, renderer)) = host.gpu.as_mut() {
+        if encoded.is_some() {
+            renderer.finish_gpu_timer_submit(&gpu.queue);
+        } else {
+            renderer.abort_gpu_timer();
+        }
+    }
     poll_and_stash_gpu_times(host);
     let Some(telemetry) = host.gpu_telemetry.as_deref_mut() else {
         return;

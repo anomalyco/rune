@@ -83,11 +83,13 @@ pub(super) fn emit_fast_paths_with_damage_if_observed(
 impl WindowFrame<'_> {
     pub(super) fn settle_window_frame(&mut self, submitted: Instant, info: &StepInfo) {
         if self.host.poll_gpu_loss() {
+            gpu_telemetry::on_gpu_submit_aborted(self.host);
             return;
         }
         let now = self.state.now.unwrap_or(submitted);
         if self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
             self.state.frame_scope.end();
+            gpu_telemetry::on_gpu_submit_aborted(self.host);
             #[cfg(target_os = "windows")]
             self.host
                 .on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
@@ -409,6 +411,9 @@ impl WindowFrame<'_> {
         } else {
             l.coast_pacing();
             self.host.meter.set_pacing(l.pacing_state(false));
+            if let Some((_, renderer)) = self.host.gpu.as_mut() {
+                renderer.core.trim_unused_surfaces();
+            }
         }
         self.state
             .profile

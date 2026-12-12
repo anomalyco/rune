@@ -397,11 +397,19 @@ pub(super) fn prepare_window_render(
             unreachable!("window and gpu live across frame");
         };
         let rt = host.app.rt();
+        let surface_damage = renderer.core.plan_surface_damage(&rt.instances, size);
+        let (surface_whole, surface_rects): (bool, &[[u32; 4]]) = match &surface_damage {
+            rune_render::upload::surfaces::SurfaceDamagePlan::Unchanged => (false, &[]),
+            rune_render::upload::surfaces::SurfaceDamagePlan::Rects(r) => (false, r.as_slice()),
+            rune_render::upload::surfaces::SurfaceDamagePlan::Whole => (true, &[]),
+        };
         let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
         let whole = if l.alpha.is_some() {
             Some("alpha")
         } else if dirty_images.is_whole() {
             Some("image")
+        } else if surface_whole {
+            Some("surface")
         } else if host.app.compositor_draws_own() && !host.app.compositor_partial_frames() {
             Some("compositor")
         } else {
@@ -441,7 +449,9 @@ pub(super) fn prepare_window_render(
         });
         let armed = looped
             .map(Vec::as_slice)
-            .filter(|_| whole.is_none() && loop_ok && dirty_images.is_none())
+            .filter(|_| {
+                whole.is_none() && loop_ok && dirty_images.is_none() && surface_rects.is_empty()
+            })
             .and_then(|p| {
                 match renderer.core.arm_loop_inline_damage(
                     &gpu.device,
@@ -470,7 +480,7 @@ pub(super) fn prepare_window_render(
             let allow_scroll = copy_dst
                 && !host.app.has_compositor()
                 && crate::render::scroll_blit_fits(size, l.config.format);
-            let planned = l.damage.plan_with_images_inline(
+            let planned = l.damage.plan_with_images_and_surfaces_inline(
                 renderer.last_instances(),
                 &rt.instances,
                 size,
@@ -480,6 +490,7 @@ pub(super) fn prepare_window_render(
                 fade_stops,
                 whole.is_none(),
                 dirty_images.as_rects(),
+                surface_rects,
                 skip_prefix,
                 allow_scroll,
             );

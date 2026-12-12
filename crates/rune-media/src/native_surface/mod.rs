@@ -61,7 +61,10 @@ mod types;
 mod vk_sync_fd;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub mod web;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(all(
+    test,
+    not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))
+))]
 #[path = "web/state.rs"]
 mod web_state;
 #[cfg(test)]
@@ -76,9 +79,9 @@ pub mod windows;
 
 #[cfg(test)]
 pub(crate) use draw::NO_CLIP;
-pub use draw::{SURFACE_FLAG_INVERT, SurfaceDraw};
 #[doc(hidden)]
 pub use draw::SurfaceStamp;
+pub use draw::{SURFACE_FLAG_INVERT, SurfaceDraw};
 pub use fence::{FenceWaitMode, ProducerFence};
 pub use gpu_frame::{GpuFrame, GpuFrameContract, GpuFrameHandle};
 pub(crate) use hdr::sanitize_peak_nits;
@@ -107,7 +110,7 @@ pub use types::Frame;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(crate) use types::WebVideoFrame;
 pub use types::{ByteFrame, ColorInfo, Format, Matrix, Orient, Transfer};
-pub(crate) use types::{Source, validate_orient};
+pub(crate) use types::{ByteFrameDirty, Source, validate_orient};
 
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +142,7 @@ pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
 
 struct State {
     latest: Option<Arc<Frame>>,
+    latest_byte_dirty: Option<ByteFrameDirty>,
     revision: u64,
     waker: Option<rune_core::Waker>,
     observer: Option<FrameObserver>,
@@ -155,6 +159,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             latest: None,
+            latest_byte_dirty: None,
             revision: next_revision(),
             waker: None,
             observer: None,
@@ -249,15 +254,16 @@ impl NativeSurface {
     }
 
     pub fn clear(&self) {
-        let (old, wake) = {
+        let (old, old_dirty, wake) = {
             let mut s = self.state();
             let old = s.latest.take();
+            let old_dirty = s.latest_byte_dirty.take();
             if old.is_some() {
                 s.revision = next_revision();
             }
-            (old, s.waker.clone())
+            (old, old_dirty, s.waker.clone())
         };
-        drop(old);
+        drop((old, old_dirty));
         if let Some(wake) = wake {
             wake();
         }
@@ -341,16 +347,20 @@ impl NativeSurface {
             return Err("video plane length does not match dimensions".into());
         }
         let (format, color) = (frame.format, frame.color);
-        self.replace(Frame::from_source(
-            frame_id,
-            Source::Bytes(frame),
-            size,
-            format,
-            color,
-            hdr_peak_nits,
-            orient,
-            crate::frame::FrameStorageKind::Cpu,
-        ));
+        let dirty = frame.take_dirty_meta();
+        self.replace_with_dirty(
+            Frame::from_source(
+                frame_id,
+                Source::Bytes(frame),
+                size,
+                format,
+                color,
+                hdr_peak_nits,
+                orient,
+                crate::frame::FrameStorageKind::Cpu,
+            ),
+            dirty,
+        );
         Ok(())
     }
 
@@ -510,22 +520,42 @@ impl NativeSurface {
     }
 
     fn replace(&self, frame: Frame) {
-        self.replace_arc(Arc::new(frame));
+        self.replace_with_dirty(frame, None);
     }
 
-    pub(crate) fn replace_arc(&self, frame: Arc<Frame>) {
-        if let Some(wake) = self.publish_arc(frame) {
+    fn replace_with_dirty(&self, frame: Frame, dirty: Option<ByteFrameDirty>) {
+        if let Some(wake) = self.publish_arc_with_dirty(Arc::new(frame), dirty) {
             wake();
         }
     }
 
+    pub(crate) fn replace_arc(&self, frame: Arc<Frame>) {
+        let dirty = match &frame.source {
+            Source::Bytes(b) => b.take_dirty_meta(),
+            _ => None,
+        };
+        if let Some(wake) = self.publish_arc_with_dirty(frame, dirty) {
+            wake();
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     fn publish_arc(&self, frame: Arc<Frame>) -> Option<rune_core::Waker> {
-        let (old, wake) = {
+        self.publish_arc_with_dirty(frame, None)
+    }
+
+    fn publish_arc_with_dirty(
+        &self,
+        frame: Arc<Frame>,
+        dirty: Option<ByteFrameDirty>,
+    ) -> Option<rune_core::Waker> {
+        let (old, old_dirty, wake) = {
             let mut s = self.state();
             s.revision = next_revision();
-            (s.latest.replace(frame), s.waker.clone())
+            let old_dirty = std::mem::replace(&mut s.latest_byte_dirty, dirty);
+            (s.latest.replace(frame), old_dirty, s.waker.clone())
         };
-        drop(old); // CoreVideo release never runs under the mailbox lock.
+        drop((old, old_dirty)); // CoreVideo release never runs under the mailbox lock.
         wake
     }
 
@@ -534,18 +564,26 @@ impl NativeSurface {
         self.state().latest.clone()
     }
 
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
-    ))]
-    fn latest_mirrored(&self) -> Option<(Arc<Frame>, bool)> {
-        let s = self.state();
-        s.latest.clone().map(|f| (f, s.mirrored))
-    }
-
     pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
         let s = self.state();
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
+    }
+
+    #[cfg_attr(
+        all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(feature = "web-video")
+        ),
+        allow(dead_code)
+    )]
+    pub(crate) fn latest_draw_snapshot(
+        &self,
+    ) -> Option<(Arc<Frame>, bool, u64, Option<ByteFrameDirty>)> {
+        let s = self.state();
+        s.latest
+            .clone()
+            .map(|f| (f, s.mirrored, s.revision, s.latest_byte_dirty.clone()))
     }
 
     pub(crate) fn set_error(&self, error: Option<String>) {
@@ -587,6 +625,28 @@ impl NativeSurface {
         };
         if let Some(f) = observer {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(timing))).ok();
+        }
+    }
+
+    #[cfg(any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+    ))]
+    fn report_unobserved_submit(&self, frame_id: u64, submitted_at: Instant) {
+        let mut s = self.state();
+        s.submitted += 1;
+        s.completed += 1;
+        if s.timing
+            .as_ref()
+            .is_none_or(|old| old.submitted_at <= submitted_at)
+        {
+            s.timing = Some(FrameTiming {
+                frame_id,
+                submitted_at,
+                completed_at: Some(submitted_at),
+                gpu_start_seconds: None,
+                gpu_end_seconds: None,
+            });
         }
     }
 }
