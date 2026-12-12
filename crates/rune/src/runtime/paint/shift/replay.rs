@@ -146,7 +146,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
     let has_sticky = rt.tree.has_sticky;
-    let (mut last_cold, mut last_clip, mut layer_end, mut self_contain_end) = ((0u32, 0u32), (0u16, 0u16), 0usize, 0usize);
+    let (mut last_cold, mut last_clip, mut last_sticky, mut layer_end, mut self_contain_end) = ((0u32, 0u32), (0u16, 0u16), (0u16, 0u16), 0usize, 0usize);
     for d in 0..len {
         if has_layer && (k.prev_shift[o + d].flags & SELF_LAYER) != 0 {
             layer_end = layer_end.max((k.prev[o + d].end as usize).saturating_sub(o));
@@ -263,8 +263,14 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
         rt.paint.inh_scratch[idx] = h;
 
         if has_sticky {
-            let sf = k.sticky_frame[old_idx];
-            rt.scroll.sticky_frame.set(idx, [sf[0], sf[1], sf[2] + plan.ddy, sf[3] + plan.ddy, sf[4], sf[5], sf[6] + plan.ddx, sf[7] + plan.ddx]);
+            rt.scroll.sticky_frame.copy_shifted_one(
+                idx,
+                old_idx,
+                &k.sticky_frame,
+                plan.ddx,
+                plan.ddy,
+                &mut last_sticky,
+            );
         }
     }
     if plan.mode == ShiftMode::Visible && plan.recompute_drawn_y {

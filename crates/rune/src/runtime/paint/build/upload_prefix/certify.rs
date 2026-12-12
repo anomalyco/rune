@@ -87,7 +87,7 @@ pub(super) fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> boo
 }
 
 #[inline]
-fn has_layer_or_effect_inst(slice: &[Instance]) -> bool {
+pub(super) fn has_layer_or_effect_inst(slice: &[Instance]) -> bool {
     slice.iter().any(|inst| {
         matches!(
             inst.kind(),
@@ -192,137 +192,8 @@ impl RuntimeCore {
         let (custom_limit_raw, custom_suffix_floor) =
             self.custom_layer_draw_bounds(self.instances.len().min(k.instances.len()));
         let custom_limit = custom_limit_raw.min(t.prev_loop_dirty_min);
-        let is_lifted_root = |idx: usize| -> bool {
-            self.tree.nodes[idx].vis_flags.raise()
-                || (tree_order && self.paint.is_lifted_anchor(idx))
-        };
-
-        let (mut frontier, mut proof_compared, mut prefix_has_layers) = (0usize, 0u64, false);
-        let mut cur = self.first_paint_child(tree_order, None, n);
-        let mut verified_parent: Option<usize> = None;
-        let mut steps = 0usize;
-
-        while let Some(i) = cur {
-            if steps >= n || frontier >= custom_limit {
-                break;
-            }
-            steps += 1;
-            if (self.tree.has_above && self.tree.nodes[i].above.is_some())
-                || (k.has_lifted && is_lifted_root(i))
-            {
-                break;
-            }
-            let o_raw = k.old[i];
-            if o_raw == NONE {
-                break;
-            }
-            let o = o_raw as usize;
-            let (Some(&was), Some(&was_shift)) = (k.prev.get(o), k.prev_shift.get(o)) else {
-                break;
-            };
-            let (now, now_shift) = (k.recs[i], k.shift[i]);
-            if now.inst[0] as usize != frontier || was.inst[0] as usize != frontier {
-                break;
-            }
-            if let Some(p) = self.tree.nodes[i].parent()
-                && verified_parent != Some(p)
-            {
-                let po = k.old[p];
-                if po == NONE || !exported_inh_exact_eq(self, p, po as usize) {
-                    break;
-                }
-                verified_parent = Some(p);
-            }
-            let (end, was_end) = (now.end as usize, was.end as usize);
-            if end <= i || end > n || was_end <= o || was_end > k.prev.len() {
-                break;
-            }
-
-            if self.subtree_is_unshifted_keep_copy(i, o_raw, custom_limit) {
-                if (now_shift.flags & shift::HAS_LAYER) != 0 {
-                    prefix_has_layers = true;
-                }
-                frontier = now.inst[1] as usize;
-                cur = if tree_order {
-                    let mut u = i;
-                    loop {
-                        let sib = self.paint.order_next[u];
-                        if sib != NONE {
-                            break Some(sib as usize);
-                        }
-                        let Some(parent) = self.tree.nodes[u].parent() else {
-                            break None;
-                        };
-                        let po = k.old[parent];
-                        if po == NONE
-                            || k.recs[parent].inst[1] as usize != frontier
-                            || k.prev
-                                .get(po as usize)
-                                .is_none_or(|pr| pr.inst[1] as usize != frontier)
-                        {
-                            break None;
-                        }
-                        u = parent;
-                    }
-                } else {
-                    (end < n).then_some(end)
-                };
-                continue;
-            }
-
-            let Some(fc) = self.first_paint_child(tree_order, Some(i), n) else {
-                break;
-            };
-            if k.has_lifted && is_lifted_root(fc) {
-                break;
-            }
-            let co_raw = k.old[fc];
-            if co_raw == NONE {
-                break;
-            }
-            let co = co_raw as usize;
-            let Some(&was_child) = k.prev.get(co) else {
-                break;
-            };
-            if was_child.up == 0
-                || co < was_child.up as usize
-                || co - was_child.up as usize != o
-                || k.recs[fc].end as usize <= fc
-                || (now_shift.flags & shift::SELF_LAYER) != 0
-                || (was_shift.flags & shift::SELF_LAYER) != 0
-                || !exported_inh_exact_eq(self, i, o)
-            {
-                break;
-            }
-            let (child_inst0, was_child_inst0) =
-                (k.recs[fc].inst[0] as usize, was_child.inst[0] as usize);
-            if child_inst0 != was_child_inst0
-                || child_inst0 < frontier
-                || child_inst0 > custom_limit
-            {
-                break;
-            }
-            let own_len = child_inst0 - frontier;
-            if own_len > MAX_ANCESTOR_BOX_INSTANCES {
-                break;
-            }
-            if own_len > 0 {
-                let (cur_own, prev_own) = (
-                    &self.instances[frontier..child_inst0],
-                    &k.instances[frontier..child_inst0],
-                );
-                if has_layer_or_effect_inst(cur_own) || has_layer_or_effect_inst(prev_own) {
-                    break;
-                }
-                proof_compared += own_len as u64;
-                if !crate::render::upload::same(cur_own, prev_own) {
-                    break;
-                }
-            }
-            verified_parent = Some(i);
-            frontier = child_inst0;
-            cur = Some(fc);
-        }
+        let (frontier, mut proof_compared, mut prefix_has_layers) =
+            self.certify_prefix_spine(n, tree_order, custom_limit, &self.instances);
 
         let total_len = self.instances.len();
         let shared_len = total_len.min(k.instances.len());
@@ -330,13 +201,20 @@ impl RuntimeCore {
             .max(custom_suffix_floor)
             .max(t.prev_loop_dirty_max_end);
         let max_possible_suffix = total_len.saturating_sub(suffix_floor);
-        let suffix_len = if total_len == k.instances.len()
+        let (suffix_len, suffix_has_layers) = if total_len == k.instances.len()
             && frontier.saturating_add(max_possible_suffix) >= MIN_UPLOAD_PREFIX_INSTANCES
         {
-            self.compute_certified_upload_suffix(n, tree_order, suffix_floor)
+            self.compute_certified_upload_suffix_in(
+                n,
+                tree_order,
+                suffix_floor,
+                total_len,
+                &mut proof_compared,
+            )
         } else {
-            0
+            (0, false)
         };
+        prefix_has_layers |= suffix_has_layers;
 
         let suffix_start = total_len - suffix_len;
         let interior_cap = if k.has_lifted {
@@ -423,18 +301,27 @@ impl RuntimeCore {
         ranges
     }
 
-    fn compute_certified_upload_suffix(
+
+    pub(super) fn compute_certified_upload_suffix_in(
         &self,
         n: usize,
         tree_order: bool,
         suffix_floor: usize,
-    ) -> usize {
+        base_len: usize,
+        proof_compared: &mut u64,
+    ) -> (usize, bool) {
         let k = &self.paint.keep;
-        let total_len = self.instances.len();
-        if k.has_lifted || total_len != k.instances.len() || suffix_floor >= total_len {
-            return 0;
+        if k.has_lifted || base_len != k.instances.len() || suffix_floor >= base_len {
+            return (0, false);
         }
-        let mut suffix_frontier = total_len;
+        let live = self
+            .paint
+            .present
+            .as_deref()
+            .filter(|b| b.has_base_stream())
+            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
+        let mut suffix_frontier = base_len;
+        let mut suffix_has_layers = false;
         let mut parent: Option<usize> = None;
         let mut first_child = self.first_paint_child(tree_order, None, n);
 
@@ -444,32 +331,45 @@ impl RuntimeCore {
             }
             let parent_end = parent.map_or(n, |p| k.recs[p].end as usize);
             let mut child = first_child;
-            let (mut last_dirty, mut tail_ok_start, mut tail_ok_end, mut sib_steps) =
-                (None, None, 0usize, 0usize);
+            let (mut last_dirty, mut tail_ok_start, mut tail_ok_end, mut tail_has_layers, mut sib_steps) =
+                (None, None, 0usize, false, 0usize);
 
             while let Some(c) = child {
                 if sib_steps >= n {
-                    return total_len - suffix_frontier;
+                    return (base_len - suffix_frontier, suffix_has_layers);
                 }
                 sib_steps += 1;
                 let now = k.recs[c];
                 let end = now.end as usize;
                 let next_child = self.next_paint_sibling(tree_order, c, end, parent_end);
-                let clean = (now.inst[0] as usize) >= suffix_floor
+                let bounds_ok = (now.inst[0] as usize) >= suffix_floor
                     && (now.inst[1] as usize) <= suffix_frontier
                     && tail_ok_start.is_none_or(|_| (now.inst[0] as usize) == tail_ok_end)
                     && !(self.tree.has_above && self.tree.nodes[c].above.is_some())
                     && end > c
                     && end <= n
-                    && k.old[c] != NONE
-                    && self.subtree_is_unshifted_keep_copy(c, k.old[c], suffix_frontier);
+                    && k.old[c] != NONE;
+                let mut child_has_layers = (k.shift[c].flags & shift::HAS_LAYER) != 0;
+                let clean = bounds_ok
+                    && (self.subtree_is_unshifted_keep_copy(c, k.old[c], suffix_frontier)
+                        || self.clean_self_layer_sibling(
+                            c,
+                            k.old[c] as usize,
+                            n,
+                            tree_order,
+                            live,
+                            proof_compared,
+                            &mut child_has_layers,
+                        ));
                 if clean {
                     if tail_ok_start.is_none() {
                         tail_ok_start = Some(now.inst[0] as usize);
                     }
                     tail_ok_end = now.inst[1] as usize;
+                    tail_has_layers |= child_has_layers;
                 } else {
-                    (last_dirty, tail_ok_start, tail_ok_end) = (Some(c), None, 0);
+                    (last_dirty, tail_ok_start, tail_ok_end, tail_has_layers) =
+                        (Some(c), None, 0, false);
                 }
                 child = next_child;
             }
@@ -479,6 +379,7 @@ impl RuntimeCore {
                     break;
                 }
                 suffix_frontier = ts;
+                suffix_has_layers |= tail_has_layers;
             }
             let Some(d) = last_dirty else {
                 break;
@@ -500,7 +401,9 @@ impl RuntimeCore {
             else {
                 break;
             };
-            if (k.recs[d].inst[1] as usize) != suffix_frontier
+            if k.recs[d].capture_slot != 0
+                || was_d.capture_slot != 0
+                || (k.recs[d].inst[1] as usize) != suffix_frontier
                 || (was_d.inst[1] as usize) != suffix_frontier
                 || (k.shift[d].flags & shift::SELF_LAYER) != 0
                 || (was_d_shift.flags & shift::SELF_LAYER) != 0
@@ -512,7 +415,79 @@ impl RuntimeCore {
             first_child = Some(next_first_child);
         }
 
-        total_len - suffix_frontier
+        (base_len - suffix_frontier, suffix_has_layers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clean_self_layer_sibling(
+        &self,
+        c: usize,
+        co: usize,
+        n: usize,
+        tree_order: bool,
+        live: &[Instance],
+        proof_compared: &mut u64,
+        has_layers: &mut bool,
+    ) -> bool {
+        let k = &self.paint.keep;
+        let (Some(&was), Some(&was_shift)) = (k.prev.get(co), k.prev_shift.get(co)) else {
+            return false;
+        };
+        let now = k.recs[c];
+        if now.capture_slot != 0
+            || was.capture_slot != 0
+            || (k.shift[c].flags & shift::SELF_LAYER) == 0
+            || (was_shift.flags & shift::SELF_LAYER) == 0
+            || now.inst != was.inst
+            || !exported_inh_exact_eq(self, c, co)
+        {
+            return false;
+        }
+        let Some(fc) = self.first_paint_child(tree_order, Some(c), n) else {
+            return false;
+        };
+        let Some((opened_layers, open_cmp)) = self.self_layer_descent_ok(c, co, fc, tree_order)
+        else {
+            return false;
+        };
+        let now_end = now.inst[1] as usize;
+        let child_limit = now_end.saturating_sub(opened_layers);
+        let mut pos = k.recs[fc].inst[0] as usize;
+        let parent_end = now.end as usize;
+        let mut ch = Some(fc);
+        let mut steps = 0usize;
+        while let Some(u) = ch {
+            if steps >= n {
+                return false;
+            }
+            steps += 1;
+            let rec = k.recs[u];
+            let u_end = rec.end as usize;
+            if (rec.inst[0] as usize) != pos
+                || (self.tree.has_above && self.tree.nodes[u].above.is_some())
+                || k.old[u] == NONE
+                || !self.subtree_is_unshifted_keep_copy(u, k.old[u], child_limit)
+            {
+                return false;
+            }
+            pos = rec.inst[1] as usize;
+            ch = self.next_paint_sibling(tree_order, u, u_end, parent_end);
+        }
+        if pos != child_limit {
+            return false;
+        }
+        let (Some(cur_close), Some(prev_close)) = (
+            live.get(child_limit..now_end),
+            k.instances.get(child_limit..now_end),
+        ) else {
+            return false;
+        };
+        if !crate::render::upload::same(cur_close, prev_close) {
+            return false;
+        }
+        *proof_compared += open_cmp + opened_layers as u64;
+        *has_layers = true;
+        true
     }
 
     /// Whether `SELF_LAYER` container node `i` (previously `o`) is a balanced, pointwise in-place
@@ -529,6 +504,12 @@ impl RuntimeCore {
         tree_order: bool,
     ) -> Option<(usize, u64)> {
         let k = &self.paint.keep;
+        let live = self
+            .paint
+            .present
+            .as_deref()
+            .filter(|b| b.has_base_stream())
+            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
         let (now, was) = (k.recs[i], k.prev[o]);
         let (open_start, was_open_start) = (now.inst[0] as usize, was.inst[0] as usize);
         let (now_end, was_end) = (now.inst[1] as usize, was.inst[1] as usize);
@@ -536,7 +517,7 @@ impl RuntimeCore {
         if open_start != was_open_start
             || child_inst0 <= open_start
             || child_inst0 > now_end
-            || now_end > self.instances.len()
+            || now_end > live.len()
             || was_end > k.instances.len()
             || child_inst0 > was_end
         {
@@ -566,7 +547,7 @@ impl RuntimeCore {
         if open_len > MAX_ANCESTOR_BOX_INSTANCES {
             return None;
         }
-        let cur_open = &self.instances[open_start..child_inst0];
+        let cur_open = &live[open_start..child_inst0];
         let prev_open = &k.instances[open_start..child_inst0];
         let mut opened_layers = 0usize;
         for inst in cur_open {
@@ -600,7 +581,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        if !self.instances[now_end - opened_layers..now_end]
+        if !live[now_end - opened_layers..now_end]
             .iter()
             .all(|q| q.kind() == Some(crate::render::Kind::LayerEnd))
             || !k.instances[was_end - opened_layers..was_end]

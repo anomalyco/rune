@@ -374,7 +374,20 @@ pub(super) fn plan(
         return None;
     }
     if rt.tree.has_sticky && rt.scroll.holding() {
-        return None;
+        let i_end = k.end[i] as usize;
+        let touches_hold = rt.scroll.requests.keeps().any(|keep| {
+            let Some(hold) = &keep.hold else {
+                return false;
+            };
+            let Some(h_idx) = rt.tree.index_of_path(&hold.path) else {
+                return true;
+            };
+            let h_end = k.end.get(h_idx).copied().unwrap_or(h_idx as u32 + 1) as usize;
+            (i <= h_idx && h_idx < i_end) || (h_idx <= i && i < h_end)
+        });
+        if touches_hold {
+            return None;
+        }
     }
     let old_h = k.inh[o];
     let old_cold = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);

@@ -26,13 +26,14 @@ pub(super) fn current_epoch() -> u32 { EPOCH.load(Ordering::Relaxed) }
 
 const NONE: u32 = u32::MAX;
 
-/// Per-node bitflags packed into `PaintKeep::scan_flags` (`6 Vec<bool> -> 1 Vec<u8>`).
+/// Per-node bitflags packed into `PaintKeep::scan_flags` (`7 Vec<bool> -> 1 Vec<u8>`).
 pub(in crate::runtime::paint) const SCAN_MOVED: u8 = 1 << 0;
 pub(in crate::runtime::paint) const SCAN_CLEAN: u8 = 1 << 1;
 pub(in crate::runtime::paint) const SCAN_FITS: u8 = 1 << 2;
 pub(in crate::runtime::paint) const SCAN_RANGED: u8 = 1 << 3;
 pub(in crate::runtime::paint) const SCAN_KEEP: u8 = 1 << 4;
 pub(in crate::runtime::paint) const SCAN_LIFTED_EXCL: u8 = 1 << 5;
+pub(in crate::runtime::paint) const SCAN_DYNAMIC_EXCL: u8 = 1 << 6;
 
 /// `PaintRec::flags` bits.
 const REC_FLAG_FITS: u8 = 1 << 0;
@@ -549,7 +550,7 @@ impl RuntimeCore {
             k.open.clear();
         }
         k.own_at.clear(); reserve_twin_headroom(&mut k.own_at, n, 64);
-        let scan_ctx = scan::ScanCtx::new(self, has_ranged);
+        let scan_ctx = scan::prepare_scan_ctx(self);
         for i in 0..n {
             let parent = self.tree.nodes[i].parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);

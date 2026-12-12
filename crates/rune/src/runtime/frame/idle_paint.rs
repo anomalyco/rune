@@ -80,6 +80,65 @@ impl RuntimeCore {
         }
     }
 
+    /// Whether all active `scroll.requests.keeps()` are strictly passive and unchanged since the
+    /// painted frame, so skipping `build()` (and `follow_keeps()` / `finish_keeps()`) is
+    /// indistinguishable from running them. Fails closed if any reveal is active, any keep target
+    /// moved by `>= 1/64 pt`, any fold-hold flag or scroll motion is active, or `finish_keeps()`
+    /// would prune the keep on this frame.
+    fn scroll_keeps_passive_and_unchanged(&self) -> bool {
+        if !self.scroll.requests.has_keeps() {
+            return true;
+        }
+        if !self.scroll.requests.glide_reveal_is_idle()
+            || self.scroll.requests.reveals().next().is_some()
+            || self.paint.drawn.len() != self.tree.nodes.len()
+        {
+            return false;
+        }
+        for keep in self.scroll.requests.keeps() {
+            if let Some(hold) = &keep.hold
+                && (hold.just_finished_give
+                    || hold.just_finished_shut
+                    || self.fold_header_giving(&hold.path)
+                    || self.fold_header_shut(&hold.path))
+            {
+                return false;
+            }
+            let Some(i) = self.live_index(&keep.path) else {
+                return false;
+            };
+            let Some(s) = self
+                .viewport_of(i)
+                .filter(|&s| self.tree.nodes[s].path == keep.viewport)
+            else {
+                return false;
+            };
+            let scale = self.paint.drawn_scale_at(s);
+            if scale <= 1e-4 {
+                return false;
+            }
+            let delta = (self.paint.drawn[i][1] - self.paint.drawn[s][1]) / scale - keep.was;
+            if !delta.is_finite() || delta.abs() >= 1.0 / 64.0 {
+                return false;
+            }
+            let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[s].id) else {
+                return false;
+            };
+            if st.moving()
+                || st.direct()
+                || st.coast() != 0.0
+                || st.held
+                || st.nudge.due().is_some()
+                || st.slack.moving()
+                || st.slack.height() == 0.0
+                || st.slack.hold_wake_at().is_some_and(|at| at <= self.t)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Universal preconditions shared by zero-patch idle skips and quiet loop/icon/caret patching.
     fn idle_paint_base_eligible(&self, allow_slide_moved: bool, allow_caret_pulse: bool) -> bool {
         let interaction_active = self.pointer.pos.is_some()
@@ -118,7 +177,7 @@ impl RuntimeCore {
             && !self.paint.drawn_rect_wrote
             && (allow_caret_pulse || !self.edit.caret_blink.is_pulsing())
             && !self.edit.app_ime_composing()
-            && !self.scroll.requests.has_keeps()
+            && self.scroll_keeps_passive_and_unchanged()
             && (!interaction_active || !self.pointer.hover_dirty)
             && !self.pointer.hover_held()
             && !self.pointer.any_button_down()
@@ -281,6 +340,23 @@ impl RuntimeCore {
             scroll_mix = scroll_mix.wrapping_add(sh.finish());
         }
         h.write_u64(scroll_mix);
+        for keep in self.scroll.requests.keeps() {
+            h.write_u8(1);
+            keep.path.hash(&mut h);
+            keep.viewport.hash(&mut h);
+            h.write_u32(keep.was.to_bits());
+            keep.explicit.hash(&mut h);
+            if let Some(hold) = &keep.hold {
+                h.write_u8(1);
+                hold.path.hash(&mut h);
+                h.write_u32(hold.inset.to_bits());
+                hold.just_finished_give.hash(&mut h);
+                hold.just_finished_shut.hash(&mut h);
+            } else {
+                h.write_u8(0);
+            }
+        }
+        h.write_u8(0);
 
         let caret_blink_stamp = self.compute_caret_blink_stamp();
         let active_shape_hash = self.active_shape_hash(false);

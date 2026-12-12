@@ -26,6 +26,52 @@ const MAX_ANCESTOR_BOX_INSTANCES: usize = 8;
 /// stationary retained layer to certify `[0..total)`.
 const MAX_DIRECT_SUFFIX_COMPARE: usize = 256;
 
+/// Maximum nested balanced in-place `SELF_LAYER` containers descended along the prefix spine.
+const MAX_SPINE_SELF_LAYERS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct OpenSelfLayer {
+    node: usize,
+    node_end: usize,
+    opened_layers: usize,
+    now_end_inst: usize,
+    was_end_inst: usize,
+}
+
+impl OpenSelfLayer {
+    const EMPTY: Self = Self {
+        node: 0,
+        node_end: 0,
+        opened_layers: 0,
+        now_end_inst: 0,
+        was_end_inst: 0,
+    };
+}
+
+#[inline]
+fn try_close_open_self_layer(
+    live: &[Instance],
+    prev: &[Instance],
+    ol: OpenSelfLayer,
+    frontier: usize,
+    walk_limit: usize,
+) -> Option<(usize, u64)> {
+    if ol.now_end_inst != ol.was_end_inst
+        || ol.now_end_inst > walk_limit
+        || frontier != ol.now_end_inst.saturating_sub(ol.opened_layers)
+    {
+        return None;
+    }
+    let (cur_close, prev_close) = (
+        live.get(frontier..ol.now_end_inst)?,
+        prev.get(frontier..ol.now_end_inst)?,
+    );
+    if !crate::render::upload::same(cur_close, prev_close) {
+        return None;
+    }
+    Some((ol.now_end_inst, ol.opened_layers as u64))
+}
+
 /// Snapshot of a single stationary `Direct` retained layer from the previous frame's composited
 /// stream, used to advance certified upload prefixes past an unchanged reused layer.
 #[derive(Clone, Copy)]
@@ -37,6 +83,7 @@ pub(super) struct PrevSingleRetainedLayer {
     z_slot: usize,
     inserted: usize,
     outer_clip_bits: [u32; 4],
+    bounds_px_bits: [u32; 4],
     dx_bits: u32,
     dy_bits: u32,
     has_layers: bool,
@@ -106,6 +153,19 @@ fn single_retained_sig_for_frame(
     }
     let outer_clip =
         rune_present::composite::sample_outer_clip_px(sample, frame.viewport, frame.dpi_scale)?;
+    let s = if frame.dpi_scale.is_finite() && frame.dpi_scale > 0.0 {
+        frame.dpi_scale
+    } else {
+        1.0
+    };
+    // Match `rune_present::composite::sample_bounds_px` (for `!sample.has_active_motion`), so any
+    // synthesized outer `Direct` wrapper `Kind::Layer` rect change invalidates certification.
+    let bounds_px = [
+        (sample.screen_bounds.x * s).round(),
+        (sample.screen_bounds.y * s).round(),
+        (sample.screen_bounds.w * s).round(),
+        (sample.screen_bounds.h * s).round(),
+    ];
     let (dx_px, dy_px) = sample_translation_px(sample, content, frame.dpi_scale);
     let end = entry.z_slot.checked_add(entry.inserted)?;
     let slice = composited.get(entry.z_slot..end)?;
@@ -121,6 +181,7 @@ fn single_retained_sig_for_frame(
         z_slot: entry.z_slot,
         inserted: entry.inserted,
         outer_clip_bits: outer_clip.map(f32::to_bits),
+        bounds_px_bits: bounds_px.map(f32::to_bits),
         dx_bits: dx_px.to_bits(),
         dy_bits: dy_px.to_bits(),
         has_layers,
@@ -250,17 +311,262 @@ impl RuntimeCore {
             .min(k.instances.len())
             .min(self.instances.len());
 
-        let (custom_limit_raw, _) =
-            self.custom_layer_draw_bounds(self.instances.len().min(t.prev_len));
+        let total_len = self.instances.len();
+        let shared_len = total_len.min(t.prev_len);
+        let (custom_limit_raw, custom_suffix_floor) = self.custom_layer_draw_bounds(shared_len);
         let custom_limit = custom_limit_raw.min(t.prev_loop_dirty_min);
         let walk_limit = base_prefix_cap.min(custom_limit);
 
+        let (mut frontier, mut proof_compared, mut prefix_has_layers) =
+            self.certify_prefix_spine(n, tree_order, walk_limit, &bridge.base_instances);
+
+        let single_info = t.retained_prev.and_then(|prev| {
+            let prev_s = prev.single?;
+            let cur_s = t.active_retained_single?;
+            if bridge.last_composited_frame_id() != Some(cur_s.frame_id)
+                || cur_s.z_slot != prev_s.z_slot
+                || cur_s.inserted != prev_s.inserted
+            {
+                return None;
+            }
+            let unchanged = cur_s.layer_id == prev_s.layer_id
+                && cur_s.content_key == prev_s.content_key
+                && cur_s.content_hash == prev_s.content_hash
+                && cur_s.outer_clip_bits == prev_s.outer_clip_bits
+                && cur_s.bounds_px_bits == prev_s.bounds_px_bits
+                && cur_s.dx_bits == prev_s.dx_bits
+                && cur_s.dy_bits == prev_s.dy_bits
+                && !cur_s.has_effects
+                && !prev_s.has_effects;
+            let ret_start = cur_s.z_slot;
+            let ret_end = cur_s.z_slot.checked_add(cur_s.inserted)?;
+            let at_depth_zero = bridge
+                .contents
+                .first()
+                .and_then(|c| self.tree.node_index.get(&c.root_node).copied())
+                .is_some_and(|mut idx| {
+                    while let Some(p) = self.tree.nodes[idx].parent() {
+                        if (k.shift[p].flags & shift::SELF_LAYER) != 0 {
+                            return false;
+                        }
+                        idx = p;
+                    }
+                    true
+                });
+            let clear_custom = ret_end <= custom_limit_raw || ret_start >= custom_suffix_floor;
+            let clear_loop = t.prev_loop_dirty_min >= t.prev_loop_dirty_max_end
+                || ret_end <= t.prev_loop_dirty_min
+                || ret_start >= t.prev_loop_dirty_max_end;
+            Some((
+                prev,
+                cur_s,
+                unchanged,
+                at_depth_zero,
+                clear_custom && clear_loop,
+            ))
+        });
+
+        // If `[0..z_slot)` is clean and the single stationary `Direct` retained layer at `z_slot`
+        // is unchanged and balanced at depth 0, advance `frontier` past the retained slice.
+        if let Some((_, cur_s, true, true, true)) = single_info
+            && frontier == cur_s.z_slot
+            && cur_s.z_slot + cur_s.inserted <= custom_limit
+        {
+            frontier = cur_s.z_slot + cur_s.inserted;
+            prefix_has_layers |= cur_s.has_layers;
+        }
+
+        // Certify trailing base suffix (and merge an unchanged single retained layer into the
+        // suffix when an early dirty node stopped `frontier` before `z_slot` and the tail is clean).
+        let mut suffix_len = 0usize;
+        if let Some((prev, cur_s, single_unchanged, ret_at_depth_zero, ret_clear)) = single_info
+            && !k.has_lifted
+            && total_len == prev.comp_len
+            && bridge.base_instances.len() == prev.base_len
+        {
+            let base_len = bridge.base_instances.len();
+            let ret_start = cur_s.z_slot;
+            let ret_end = ret_start + cur_s.inserted;
+            let tail_len = base_len.saturating_sub(ret_start);
+            let tail_floor_comp = frontier
+                .max(ret_end)
+                .max(custom_suffix_floor)
+                .max(t.prev_loop_dirty_max_end);
+            let mut tail_suffix_len = 0usize;
+            let mut tail_has_layers = false;
+            if tail_len > 0
+                && tail_len <= MAX_DIRECT_SUFFIX_COMPARE
+                && tail_floor_comp <= ret_end
+                && ret_start + tail_len <= k.instances.len()
+            {
+                let cur_tail = &bridge.base_instances[ret_start..];
+                let prev_tail = &k.instances[ret_start..];
+                let (hl_c, he_c, bal_c) = classify_layer_and_effect(cur_tail);
+                let (_, he_p, bal_p) = classify_layer_and_effect(prev_tail);
+                if !he_c && !he_p && bal_c && bal_p {
+                    proof_compared += tail_len as u64;
+                    if crate::render::upload::same(cur_tail, prev_tail) {
+                        tail_suffix_len = tail_len;
+                        tail_has_layers = hl_c;
+                    }
+                }
+            }
+            if tail_suffix_len == 0 && tail_len > 0 && tail_floor_comp < total_len {
+                let base_suffix_floor = tail_floor_comp
+                    .saturating_sub(cur_s.inserted)
+                    .max(ret_start);
+                (tail_suffix_len, tail_has_layers) = self.compute_certified_upload_suffix_in(
+                    n,
+                    tree_order,
+                    base_suffix_floor,
+                    base_len,
+                    &mut proof_compared,
+                );
+            }
+            if frontier == ret_end && tail_suffix_len == tail_len && tail_len > 0 {
+                frontier = total_len;
+                prefix_has_layers |= tail_has_layers;
+            } else if single_unchanged
+                && frontier < ret_start
+                && ret_at_depth_zero
+                && ret_clear
+                && tail_suffix_len == tail_len
+                && ret_start >= custom_suffix_floor
+                && ret_start >= t.prev_loop_dirty_max_end
+            {
+                suffix_len = cur_s.inserted + tail_suffix_len;
+                prefix_has_layers |= cur_s.has_layers | tail_has_layers;
+            } else if tail_suffix_len > 0 {
+                suffix_len = tail_suffix_len;
+                prefix_has_layers |= tail_has_layers;
+            }
+        }
+
+        // Collect interior same-offset clean spans in the leading base window `[frontier..walk_limit)`
+        // and admit an unchanged stationary `Direct` retained slice `[z_slot..z_slot + inserted)` as
+        // an interior clean span when an early dirty node prevented `frontier` from reaching `z_slot`.
+        let suffix_start = total_len - suffix_len;
+        let base_interior_cap = if k.has_lifted {
+            k.recs
+                .first()
+                .map_or(0, |r| r.inst[1] as usize)
+                .min(walk_limit)
+        } else {
+            walk_limit
+        };
+        let base_win_end = suffix_start.min(shared_len).min(base_interior_cap);
+        let (mut clean_spans, mut span_count, interior_has_layers) = self
+            .collect_interior_clean_spans(
+                n,
+                tree_order,
+                frontier,
+                base_win_end,
+                (custom_limit_raw, custom_suffix_floor),
+                (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end),
+                &mut proof_compared,
+            );
+        prefix_has_layers |= interior_has_layers;
+
+        if let Some((_, cur_s, true, true, true)) = single_info {
+            let ret_start = cur_s.z_slot;
+            let ret_end = ret_start + cur_s.inserted;
+            if frontier < ret_start
+                && ret_end <= suffix_start.min(shared_len)
+                && cur_s.inserted >= spans::MIN_CLEAN_SPAN_INSTANCES
+                && ret_end <= u32::MAX as usize
+            {
+                let span = crate::render::upload::prefix::UploadCleanSpan::new(
+                    ret_start as u32,
+                    ret_end as u32,
+                );
+                let count = span_count as usize;
+                if count < spans::MAX_INTERIOR_CLEAN_SPANS {
+                    clean_spans[count] = span;
+                    span_count += 1;
+                    prefix_has_layers |= cur_s.has_layers;
+                } else {
+                    let mut min_idx = 0usize;
+                    let mut min_len = clean_spans[0].len();
+                    for (idx, sp) in clean_spans.iter().enumerate().skip(1) {
+                        if sp.len() < min_len {
+                            min_idx = idx;
+                            min_len = sp.len();
+                        }
+                    }
+                    if span.len() > min_len {
+                        clean_spans[min_idx] = span;
+                        clean_spans.sort_unstable_by_key(|s| s.start);
+                        prefix_has_layers |= cur_s.has_layers;
+                    }
+                }
+            }
+        }
+
+        let ranges = spans::CertifiedUploadRanges {
+            prefix_len: frontier,
+            suffix_len,
+            clean_spans,
+            span_count,
+            proof_compared,
+            prefix_has_layers,
+        };
+        if ranges.total_clean_instances() < MIN_UPLOAD_PREFIX_INSTANCES {
+            return spans::CertifiedUploadRanges {
+                proof_compared,
+                ..spans::CertifiedUploadRanges::EMPTY
+            };
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let check = |label: &str, s: usize, e: usize| {
+                let (saw_layer, saw_effect, balanced) =
+                    classify_layer_and_effect(&self.instances[s..e]);
+                debug_assert!(
+                    balanced && !saw_effect,
+                    "retained certified upload {label} [{s}..{e}) unbalanced or had effect"
+                );
+                debug_assert!(
+                    !saw_layer || ranges.prefix_has_layers,
+                    "retained certified upload {label} [{s}..{e}) missing prefix_has_layers"
+                );
+            };
+            if ranges.prefix_len > 0 {
+                check("prefix", 0, ranges.prefix_len);
+            }
+            for &sp in &ranges.clean_spans[..ranges.span_count as usize] {
+                let (s, e) = (sp.start as usize, sp.end as usize);
+                debug_assert!(s >= ranges.prefix_len && e <= suffix_start.min(shared_len) && s < e);
+                check("clean_span", s, e);
+            }
+            if ranges.suffix_len > 0 {
+                check("suffix", suffix_start, total_len);
+            }
+        }
+
+        ranges
+    }
+
+    /// Walks the leading paint spine inside `[0..walk_limit)` over base-stream buffer `live`,
+    /// descending through balanced in-place `SELF_LAYER` containers via [`Self::self_layer_descent_ok`]
+    /// and committing only at `layer_depth == 0` so `[0..prefix_len)` stays balanced.
+    pub(super) fn certify_prefix_spine(
+        &self,
+        n: usize,
+        tree_order: bool,
+        walk_limit: usize,
+        live: &[Instance],
+    ) -> (usize, u64, bool) {
+        let k = &self.paint.keep;
         let is_lifted_root = |idx: usize| -> bool {
             self.tree.nodes[idx].vis_flags.raise()
                 || (tree_order && self.paint.is_lifted_anchor(idx))
         };
 
-        let (mut frontier, mut proof_compared, mut prefix_has_layers) = (0usize, 0u64, false);
+        let (mut frontier, mut proof_compared, mut pending_has_layers) = (0usize, 0u64, false);
+        let (mut depth0_frontier, mut depth0_has_layers) = (0usize, false);
+        let mut open_layers = [OpenSelfLayer::EMPTY; MAX_SPINE_SELF_LAYERS];
+        let mut open_depth = 0usize;
         let mut cur = self.first_paint_child(tree_order, None, n);
         let mut verified_parent: Option<usize> = None;
         let mut steps = 0usize;
@@ -307,9 +613,13 @@ impl RuntimeCore {
 
             if self.subtree_is_unshifted_keep_copy(i, o_raw, walk_limit) {
                 if (now_shift.flags & shift::HAS_LAYER) != 0 {
-                    prefix_has_layers = true;
+                    pending_has_layers = true;
                 }
                 frontier = now.inst[1] as usize;
+                if open_depth == 0 {
+                    depth0_frontier = frontier;
+                    depth0_has_layers |= pending_has_layers;
+                }
                 cur = if tree_order {
                     let mut u = i;
                     loop {
@@ -320,19 +630,63 @@ impl RuntimeCore {
                         let Some(parent) = self.tree.nodes[u].parent() else {
                             break None;
                         };
-                        let po = k.old[parent];
-                        if po == NONE
-                            || k.recs[parent].inst[1] as usize != frontier
-                            || k.prev
-                                .get(po as usize)
-                                .is_none_or(|pr| pr.inst[1] as usize != frontier)
-                        {
-                            break None;
+                        if open_depth > 0 && open_layers[open_depth - 1].node == parent {
+                            let ol = open_layers[open_depth - 1];
+                            let Some((nf, cmp)) = try_close_open_self_layer(
+                                live,
+                                &k.instances,
+                                ol,
+                                frontier,
+                                walk_limit,
+                            ) else {
+                                break None;
+                            };
+                            frontier = nf;
+                            proof_compared += cmp;
+                            open_depth -= 1;
+                            if open_depth == 0 {
+                                depth0_frontier = frontier;
+                                depth0_has_layers |= pending_has_layers;
+                            }
+                        } else {
+                            let po = k.old[parent];
+                            if po == NONE
+                                || k.recs[parent].inst[1] as usize != frontier
+                                || k.prev
+                                    .get(po as usize)
+                                    .is_none_or(|pr| pr.inst[1] as usize != frontier)
+                            {
+                                break None;
+                            }
                         }
                         u = parent;
                     }
                 } else {
-                    (end < n).then_some(end)
+                    let next_cur = (end < n).then_some(end);
+                    let mut close_ok = true;
+                    while open_depth > 0
+                        && next_cur.is_none_or(|nc| nc >= open_layers[open_depth - 1].node_end)
+                    {
+                        let ol = open_layers[open_depth - 1];
+                        let Some((nf, cmp)) = try_close_open_self_layer(
+                            live,
+                            &k.instances,
+                            ol,
+                            frontier,
+                            walk_limit,
+                        ) else {
+                            close_ok = false;
+                            break;
+                        };
+                        frontier = nf;
+                        proof_compared += cmp;
+                        open_depth -= 1;
+                        if open_depth == 0 {
+                            depth0_frontier = frontier;
+                            depth0_has_layers |= pending_has_layers;
+                        }
+                    }
+                    close_ok.then_some(next_cur).flatten()
                 };
                 continue;
             }
@@ -357,8 +711,6 @@ impl RuntimeCore {
                 || k.recs[fc].end as usize <= fc
                 || k.recs[fc].capture_slot != 0
                 || was_child.capture_slot != 0
-                || (now_shift.flags & shift::SELF_LAYER) != 0
-                || (was_shift.flags & shift::SELF_LAYER) != 0
                 || !certify::exported_inh_exact_eq(self, i, o)
             {
                 break;
@@ -369,18 +721,50 @@ impl RuntimeCore {
             {
                 break;
             }
+            let now_self_layer = (now_shift.flags & shift::SELF_LAYER) != 0;
+            let was_self_layer = (was_shift.flags & shift::SELF_LAYER) != 0;
+            if now_self_layer || was_self_layer {
+                if !now_self_layer
+                    || !was_self_layer
+                    || open_depth >= MAX_SPINE_SELF_LAYERS
+                    || now.inst[1] != was.inst[1]
+                    || (now.inst[1] as usize) > walk_limit
+                {
+                    break;
+                }
+                let Some((opened_layers, cmp)) = self.self_layer_descent_ok(i, o, fc, tree_order)
+                else {
+                    break;
+                };
+                open_layers[open_depth] = OpenSelfLayer {
+                    node: i,
+                    node_end: end,
+                    opened_layers,
+                    now_end_inst: now.inst[1] as usize,
+                    was_end_inst: was.inst[1] as usize,
+                };
+                open_depth += 1;
+                proof_compared += cmp;
+                pending_has_layers = true;
+                verified_parent = Some(i);
+                frontier = child_inst0;
+                cur = Some(fc);
+                continue;
+            }
             let own_len = child_inst0 - frontier;
             if own_len > MAX_ANCESTOR_BOX_INSTANCES {
                 break;
             }
             if own_len > 0 {
-                let (cur_own, prev_own) = (
-                    &self.instances[frontier..child_inst0],
-                    &k.instances[frontier..child_inst0],
-                );
-                let (hl_c, he_c, _) = classify_layer_and_effect(cur_own);
-                let (hl_p, he_p, _) = classify_layer_and_effect(prev_own);
-                if hl_c || he_c || hl_p || he_p {
+                let (Some(cur_own), Some(prev_own)) = (
+                    live.get(frontier..child_inst0),
+                    k.instances.get(frontier..child_inst0),
+                ) else {
+                    break;
+                };
+                if certify::has_layer_or_effect_inst(cur_own)
+                    || certify::has_layer_or_effect_inst(prev_own)
+                {
                     break;
                 }
                 proof_compared += own_len as u64;
@@ -390,83 +774,13 @@ impl RuntimeCore {
             }
             verified_parent = Some(i);
             frontier = child_inst0;
+            if open_depth == 0 {
+                depth0_frontier = frontier;
+                depth0_has_layers |= pending_has_layers;
+            }
             cur = Some(fc);
         }
 
-        // If the entire base prefix `[0..z_slot)` is clean and the single stationary `Direct`
-        // retained layer at `z_slot` reused its `Arc<Vec<Instance>>` (`key` match) with an
-        // identical sampled pose/clip, advance `frontier` past the entire retained slice (and
-        // across any small unchanged trailing base suffix up to `[0..total)`).
-        if let Some(prev) = t.retained_prev
-            && let Some(prev_s) = prev.single
-            && frontier == prev_s.z_slot
-            && let Some(cur_s) = t.active_retained_single
-            && bridge.last_composited_frame_id() == Some(cur_s.frame_id)
-            && cur_s.layer_id == prev_s.layer_id
-            && cur_s.content_key == prev_s.content_key
-            && cur_s.content_hash == prev_s.content_hash
-            && cur_s.z_slot == prev_s.z_slot
-            && cur_s.inserted == prev_s.inserted
-            && cur_s.outer_clip_bits == prev_s.outer_clip_bits
-            && cur_s.dx_bits == prev_s.dx_bits
-            && cur_s.dy_bits == prev_s.dy_bits
-            && !cur_s.has_effects
-            && !prev_s.has_effects
-            && cur_s.z_slot.saturating_add(cur_s.inserted) <= custom_limit
-        {
-            frontier = cur_s.z_slot + cur_s.inserted;
-            prefix_has_layers |= cur_s.has_layers;
-
-            let total_len = self.instances.len();
-            let base_tail_start = cur_s.z_slot;
-            let tail_len = bridge.base_instances.len().saturating_sub(base_tail_start);
-            if total_len == prev.comp_len
-                && bridge.base_instances.len() == prev.base_len
-                && total_len <= custom_limit
-                && tail_len > 0
-                && tail_len <= MAX_DIRECT_SUFFIX_COMPARE
-                && base_tail_start + tail_len <= k.instances.len()
-            {
-                let cur_tail = &bridge.base_instances[base_tail_start..];
-                let prev_tail = &k.instances[base_tail_start..];
-                let (hl_c, he_c, bal_c) = classify_layer_and_effect(cur_tail);
-                let (_, he_p, bal_p) = classify_layer_and_effect(prev_tail);
-                if !he_c && !he_p && bal_c && bal_p {
-                    proof_compared += tail_len as u64;
-                    if crate::render::upload::same(cur_tail, prev_tail) {
-                        frontier = total_len;
-                        prefix_has_layers |= hl_c;
-                    }
-                }
-            }
-        }
-
-        if frontier < MIN_UPLOAD_PREFIX_INSTANCES {
-            return spans::CertifiedUploadRanges {
-                proof_compared,
-                ..spans::CertifiedUploadRanges::EMPTY
-            };
-        }
-
-        #[cfg(debug_assertions)]
-        {
-            let (saw_layer, saw_effect, balanced) =
-                classify_layer_and_effect(&self.instances[..frontier]);
-            debug_assert!(
-                balanced && !saw_effect,
-                "retained certified upload prefix [0..{frontier}) unbalanced or had effect"
-            );
-            debug_assert!(
-                !saw_layer || prefix_has_layers,
-                "retained certified upload prefix [0..{frontier}) missing prefix_has_layers"
-            );
-        }
-
-        spans::CertifiedUploadRanges {
-            prefix_len: frontier,
-            proof_compared,
-            prefix_has_layers,
-            ..spans::CertifiedUploadRanges::EMPTY
-        }
+        (depth0_frontier, proof_compared, depth0_has_layers)
     }
 }

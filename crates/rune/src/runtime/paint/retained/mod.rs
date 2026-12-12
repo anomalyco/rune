@@ -546,14 +546,10 @@ impl RuntimeCore {
     /// Finalizes the open retained capture right after its own inner `Kind::Layer` scopes closed
     /// and right before any enclosing ancestor `Kind::Layer` closes.
     pub(in crate::runtime::paint) fn close_open_retained_capture(&mut self) {
-        let Some(cap) = self
-            .paint
-            .present
-            .as_deref_mut()
-            .and_then(|p| p.open_capture.take())
-        else {
+        let Some(cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
             return;
         };
+        self.close_retained_capture_slide(&cap);
         let mut traits = cap.early_traits;
         if let Some(reason) = cap.early_fallback {
             if cap.cycles_active {
