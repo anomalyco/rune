@@ -1,0 +1,1 @@
+- Fixed `Scene::rest` reporting motion when the unquantized target and presented rectangles snap to the same 1/64 device-pixel grid cell on the last presented pixel scale, keeping `Scene::exact_rest` unquantized.
