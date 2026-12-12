@@ -4193,13 +4193,59 @@ function clearMirrorSelection(h) {
     h.mirrorSel = false;
 }
 
+const FOCUS_CELL_ROLES = new Set(['gridcell', 'cell', 'columnheader', 'rowheader']);
+const FOCUS_REQUIRED_CONTAINER = Object.freeze({
+    listitem: 'list',
+    option: 'listbox',
+    treeitem: 'tree',
+    tab: 'tablist',
+    menuitem: 'menu',
+    menuitemcheckbox: 'menu',
+    menuitemradio: 'menu',
+    row: 'grid',
+    gridcell: 'grid',
+    cell: 'table',
+    columnheader: 'grid',
+    rowheader: 'grid',
+});
+
 function clearFocusProxy(el) {
     for (const a of [...el.attributes]) {
         if (a.name === 'role' || a.name.startsWith('aria-') || a.name === 'data-rune-selection') {
             el.removeAttribute(a.name);
         }
     }
+    el.setAttribute('aria-hidden', 'true');
     el.textContent = '';
+}
+
+function resetFocusWrapper(el) {
+    if (!el) return;
+    for (const a of [...el.attributes]) {
+        if (a.name.startsWith('aria-')) el.removeAttribute(a.name);
+    }
+    el.setAttribute('role', 'none');
+}
+
+function syncFocusWrappers(h, f) {
+    resetFocusWrapper(h.focusContainer);
+    resetFocusWrapper(h.focusRow);
+    if (!f) return;
+    const isCell = FOCUS_CELL_ROLES.has(f.o);
+    const containerRole = f.co || FOCUS_REQUIRED_CONTAINER[f.o] || null;
+    if (containerRole) {
+        h.focusContainer.setAttribute('role', containerRole);
+        if (f.cl) h.focusContainer.setAttribute('aria-label', f.cl);
+        if (f.cms) h.focusContainer.setAttribute('aria-multiselectable', 'true');
+        if (f.cor) h.focusContainer.setAttribute('aria-orientation', f.cor);
+        if (f.crc !== undefined) h.focusContainer.setAttribute('aria-rowcount', String(f.crc));
+        if (f.ccc !== undefined) h.focusContainer.setAttribute('aria-colcount', String(f.ccc));
+    }
+    if (isCell) {
+        h.focusRow.setAttribute('role', 'row');
+        const rowIndex = f.rri ?? f.ri;
+        if (rowIndex !== undefined) h.focusRow.setAttribute('aria-rowindex', String(rowIndex));
+    }
 }
 
 function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
@@ -4228,11 +4274,22 @@ export function focusA11y(h, json) {
     if (h.disposed || h.page) return;
     const f = json ? JSON.parse(json) : null;
     if (!h.focusProxies) {
+        const container = document.createElement('div');
+        container.setAttribute('data-rune-focus-container', '');
+        container.setAttribute('role', 'none');
+        const row = document.createElement('div');
+        row.setAttribute('data-rune-focus-row', '');
+        row.setAttribute('role', 'none');
+        container.append(row);
+        h.canvas.append(container);
+        h.focusContainer = container;
+        h.focusRow = row;
         h.focusProxies = [0, 1].map(n => {
             const el = document.createElement('div');
             el.id = `rune-focus-${h.instanceId}-${n}`;
             el.tabIndex = -1;
-            h.canvas.append(el);
+            el.setAttribute('aria-hidden', 'true');
+            row.append(el);
             return el;
         });
         h.focusTurn = 0;
@@ -4250,6 +4307,7 @@ export function focusA11y(h, json) {
         h.canvas.removeAttribute('aria-activedescendant');
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
+        syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
         syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
@@ -4264,6 +4322,7 @@ export function focusA11y(h, json) {
         h.canvas.removeAttribute('aria-activedescendant');
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
+        syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         if (h.automation && activeAutoTextbox(h)) {
             syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
@@ -4290,10 +4349,12 @@ export function focusA11y(h, json) {
     } else if (activeText.getAttribute(h.testIdAttr) !== null) {
         activeText.removeAttribute(h.testIdAttr);
     }
+    syncFocusWrappers(h, f);
     clearFocusProxy(h.focusProxies[h.focusTurn]);
     h.focusTurn ^= 1;
     const el = h.focusProxies[h.focusTurn];
     clearFocusProxy(el);
+    el.removeAttribute('aria-hidden');
     el.setAttribute('role', f.o);
     el.setAttribute('aria-label', f.t ?? '');
     if (f.d) el.setAttribute('aria-description', f.d);
@@ -5809,6 +5870,14 @@ export function destroy(h) {
     if (h.focusProxies) {
         for (const p of h.focusProxies) p.remove();
         h.focusProxies = null;
+    }
+    if (h.focusRow) {
+        h.focusRow.remove();
+        h.focusRow = null;
+    }
+    if (h.focusContainer) {
+        h.focusContainer.remove();
+        h.focusContainer = null;
     }
     h.canvas.removeAttribute('aria-activedescendant');
     if (h.addedRole) {

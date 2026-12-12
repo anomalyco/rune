@@ -10,6 +10,90 @@ use super::text::{clean_slice_for, link_description};
 use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range};
 use crate::a11y::roles;
 
+#[derive(Clone, Copy)]
+struct FocusContainer {
+    node: usize,
+    ak_role: accesskit::Role,
+    aria_role: &'static str,
+}
+
+fn is_cell_focus_role(focus_role: &str) -> bool {
+    matches!(focus_role, "gridcell" | "cell" | "columnheader" | "rowheader")
+}
+
+fn is_context_owned_focus_role(focus_role: &str) -> bool {
+    matches!(
+        focus_role,
+        "listitem"
+            | "option"
+            | "treeitem"
+            | "tab"
+            | "menuitem"
+            | "menuitemcheckbox"
+            | "menuitemradio"
+            | "radio"
+            | "article"
+            | "row"
+            | "gridcell"
+            | "cell"
+            | "columnheader"
+            | "rowheader"
+    )
+}
+
+fn focus_container_role_for(
+    focus_role: &str,
+    ancestor_role: accesskit::Role,
+) -> Option<&'static str> {
+    use accesskit::Role;
+    match (focus_role, ancestor_role) {
+        ("listitem", Role::List) => Some("list"),
+        ("option", Role::ListBox) => Some("listbox"),
+        ("treeitem", Role::Tree) => Some("tree"),
+        ("tab", Role::TabList) => Some("tablist"),
+        ("menuitem" | "menuitemcheckbox" | "menuitemradio", Role::Menu) => Some("menu"),
+        ("menuitem" | "menuitemcheckbox" | "menuitemradio", Role::MenuBar) => Some("menubar"),
+        ("radio", Role::RadioGroup) => Some("radiogroup"),
+        ("article", Role::Feed) => Some("feed"),
+        ("row" | "gridcell" | "cell" | "columnheader" | "rowheader", Role::Grid) => Some("grid"),
+        ("row" | "gridcell" | "cell" | "columnheader" | "rowheader", Role::Table) => Some("table"),
+        ("row" | "gridcell" | "cell" | "columnheader" | "rowheader", Role::TreeGrid) => {
+            Some("treegrid")
+        }
+        _ => None,
+    }
+}
+
+fn is_focus_container_boundary(role: accesskit::Role) -> bool {
+    use accesskit::Role;
+    matches!(
+        role,
+        Role::Dialog | Role::AlertDialog | Role::Window | Role::Document
+    )
+}
+
+fn is_nested_set_container(role: accesskit::Role) -> bool {
+    use accesskit::Role;
+    matches!(
+        role,
+        Role::List
+            | Role::ListBox
+            | Role::Tree
+            | Role::TabList
+            | Role::Menu
+            | Role::MenuBar
+            | Role::RadioGroup
+            | Role::Feed
+            | Role::Grid
+            | Role::Table
+            | Role::TreeGrid
+            | Role::Dialog
+            | Role::AlertDialog
+            | Role::Window
+            | Role::Document
+    )
+}
+
 impl RuntimeCore {
     /// An app's focus, for the canvas's focus proxy (`focusA11y` in `bridge.js`): the page keeps
     /// the browser's focus on the canvas (keys go there) or its text field, so without this a
@@ -98,7 +182,16 @@ impl RuntimeCore {
             return Value::Object(o);
         }
         let role = self.a11y_role(i);
-        let focus_role = role.map_or("group", roles::focus_role);
+        let base_focus_role = role.map_or("group", roles::focus_role);
+        let (container, row_ancestor) = self.resolve_focus_container(i, base_focus_role);
+        let focus_role = if role == Some(accesskit::Role::Cell)
+            && container
+                .is_some_and(|c| matches!(c.ak_role, accesskit::Role::Grid | accesskit::Role::TreeGrid))
+        {
+            "gridcell"
+        } else {
+            base_focus_role
+        };
         let mut o = serde_json::Map::new();
         o.insert("o".into(), json!(focus_role));
         let desc = self.descendant_label(i, self.subtree_end(i));
@@ -123,7 +216,40 @@ impl RuntimeCore {
             .any(|j| self.tree.nodes[j].is_secure());
         if let Some(s) = selected { o.insert("s".into(), json!(s)); }
         if !in_secure && let Some(open) = n.a11y.expanded { o.insert("x".into(), json!(open)); }
-        if let Some((pos, size)) = self.mirror_set_pos(i) {
+        if let Some(c) = container {
+            o.insert("co".into(), json!(c.aria_role));
+            let c_secure = std::iter::successors(Some(c.node), |&j| self.tree.nodes[j].parent())
+                .any(|j| self.tree.nodes[j].is_secure());
+            if !c_secure {
+                if let Some(label) = self
+                    .mirror_name_with_help(c.node, None)
+                    .0
+                    .filter(|s| !s.is_empty())
+                {
+                    o.insert("cl".into(), json!(label));
+                }
+                let c_aria = self.mirror_aria(c.node);
+                if c_aria.multiselectable() { o.insert("cms".into(), json!(true)); }
+                if let Some(or) = c_aria.orientation { o.insert("cor".into(), json!(or.as_aria())); }
+                if let Some(rc) = c_aria.row_count { o.insert("crc".into(), json!(rc)); }
+                if let Some(cc) = c_aria.column_count { o.insert("ccc".into(), json!(cc)); }
+            }
+        }
+        if let Some(r) = row_ancestor
+            && let Some(ri) = self.tree.nodes[r]
+                .a11y
+                .more
+                .as_deref()
+                .and_then(|m| m.row_index)
+        {
+            o.insert("rri".into(), json!(ri));
+        }
+        let set_pos = self.mirror_set_pos(i).or_else(|| {
+            let role = role?;
+            let c = container?;
+            self.non_virtual_set_pos(i, role, focus_role, c)
+        });
+        if let Some((pos, size)) = set_pos {
             o.insert("n".into(), match size {
                 Some(n) => json!([pos, n]),
                 None => json!([pos, -1]),
@@ -164,6 +290,177 @@ impl RuntimeCore {
         if let Some(cs) = aria.column_span { o.insert("cs".into(), json!(cs.get())); }
         self.web_attach_caret_selection(i, &mut o);
         Value::Object(o)
+    }
+
+    fn resolve_focus_container(
+        &self,
+        i: usize,
+        focus_role: &str,
+    ) -> (Option<FocusContainer>, Option<usize>) {
+        if !is_context_owned_focus_role(focus_role) {
+            return (None, None);
+        }
+        let is_cell = is_cell_focus_role(focus_role);
+        let mut row_ancestor = None;
+        for p in std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent())
+        {
+            let Some(anc_role) = self.a11y_role(p) else { continue; };
+            if is_cell && row_ancestor.is_none() && anc_role == accesskit::Role::Row {
+                row_ancestor = Some(p);
+                continue;
+            }
+            if let Some(aria_role) = focus_container_role_for(focus_role, anc_role) {
+                return (
+                    Some(FocusContainer {
+                        node: p,
+                        ak_role: anc_role,
+                        aria_role,
+                    }),
+                    row_ancestor,
+                );
+            }
+            if is_focus_container_boundary(anc_role) {
+                break;
+            }
+        }
+        (None, row_ancestor)
+    }
+
+    fn is_semantic_tree_group(&self, p: usize, p_role: Option<accesskit::Role>) -> bool {
+        if !matches!(p_role, None | Some(accesskit::Role::Group)) {
+            return false;
+        }
+        let n = &self.tree.nodes[p];
+        n.role() == "group"
+            && (n.a11y.explicit_group
+                || n.a11y.expanded.is_some()
+                || n.label.as_deref().is_some_and(|l| !l.trim().is_empty())
+                || n.a11y
+                    .more
+                    .as_deref()
+                    .and_then(|m| m.labelled_by.as_deref())
+                    .is_some_and(|k| !k.trim().is_empty()))
+    }
+
+    fn is_semantic_tree_branch(&self, p: usize) -> bool {
+        let p_role = self.a11y_role(p);
+        p_role == Some(accesskit::Role::TreeItem) || self.is_semantic_tree_group(p, p_role)
+    }
+
+    fn focus_node_pruned(&self, j: usize) -> bool {
+        let n = &self.tree.nodes[j];
+        n.inert()
+            || n.hidden()
+            || self.subtree_exiting(j)
+            || n.vis.opacity <= 0.01
+            || n.a11y.hidden
+            || n.is_moved_stub()
+            || !self.scene.contains(n.id)
+            || (n.is_secure() && n.input.is_none())
+    }
+
+    fn non_virtual_set_pos(
+        &self,
+        i: usize,
+        role: accesskit::Role,
+        focus_role: &str,
+        container: FocusContainer,
+    ) -> Option<(usize, Option<usize>)> {
+        if !roles::ordered_set(container.ak_role)
+            || !roles::ordered_set_item_in(role, container.ak_role)
+        {
+            return None;
+        }
+        // Virtual containers compute set position and total through `mirror_set_pos` (including
+        // `virtual_row_set_pos` filtering and unknown total `-1`); never fall back to counting
+        // only the mounted viewport slice.
+        let mut cur = self.tree.nodes[i].parent();
+        while let Some(p) = cur {
+            if self.semantic_view().contains_virtual(&self.tree.nodes[p].path) {
+                return None;
+            }
+            if p == container.node {
+                break;
+            }
+            cur = self.tree.nodes[p].parent();
+        }
+
+        let target_level = self.tree.nodes[i].a11y.level;
+        // For unlevelled nested `treeitem`s, scope peer counting to the nearest intentional
+        // semantic branch (`El::role("group")`, labelled/expanded group, or enclosing `treeitem`),
+        // ignoring ordinary keyed layout wrappers (`col().key(...)`).
+        let scope_root = if target_level.is_none() && focus_role == "treeitem" {
+            std::iter::successors(self.tree.nodes[i].parent(), |&p| {
+                (p != container.node)
+                    .then(|| self.tree.nodes[p].parent())
+                    .flatten()
+            })
+            .find(|&p| p != container.node && self.is_semantic_tree_branch(p))
+            .unwrap_or(container.node)
+        } else {
+            container.node
+        };
+
+        let end = self.subtree_end(scope_root);
+        let mut pos = 0usize;
+        let mut count = 0usize;
+        let mut found = false;
+        let mut j = scope_root + 1;
+        while j < end {
+            if self.focus_node_pruned(j) {
+                j = self.subtree_end(j).min(end);
+                continue;
+            }
+            let j_role = self.a11y_role(j);
+            if target_level.is_none()
+                && focus_role == "treeitem"
+                && self.is_semantic_tree_group(j, j_role)
+            {
+                j = self.subtree_end(j).min(end);
+                continue;
+            }
+            if let Some(j_role) = j_role {
+                if is_nested_set_container(j_role) {
+                    j = self.subtree_end(j).min(end);
+                    continue;
+                }
+                let j_focus_role = roles::focus_role(j_role);
+                if roles::ordered_set_item_in(j_role, container.ak_role)
+                    && focus_container_role_for(j_focus_role, container.ak_role).is_some()
+                {
+                    if let Some(lvl) = target_level {
+                        let j_lvl = self.tree.nodes[j].a11y.level.unwrap_or(1);
+                        if j_lvl < lvl {
+                            if found {
+                                break;
+                            }
+                            count = 0;
+                        } else if j_lvl == lvl {
+                            count += 1;
+                            if j == i {
+                                found = true;
+                                pos = count;
+                            }
+                        }
+                        if focus_role == "treeitem" {
+                            j += 1;
+                        } else {
+                            j = self.subtree_end(j).min(end);
+                        }
+                        continue;
+                    }
+                    count += 1;
+                    if j == i {
+                        found = true;
+                        pos = count;
+                    }
+                    j = self.subtree_end(j).min(end);
+                    continue;
+                }
+            }
+            j += 1;
+        }
+        (found && count > 0).then_some((pos, Some(count)))
     }
 
     fn web_attach_caret_selection(&self, host: usize, o: &mut serde_json::Map<String, Value>) {

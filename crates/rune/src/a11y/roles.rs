@@ -289,10 +289,10 @@ const fn ak_meta(role: Role) -> AkRoleMeta {
         Role::MenuItemRadio => D.focus("menuitemradio").leaf().content_name(),
         Role::Row => D.focus("row").content_name().selectable(),
         Role::GridCell => D.focus("gridcell").content_name().selectable(),
-        Role::Cell => D.focus("gridcell").content_name(),
-        Role::ColumnHeader | Role::RowHeader | Role::Tooltip | Role::Status | Role::Alert => {
-            D.content_name()
-        }
+        Role::Cell => D.focus("cell").content_name(),
+        Role::ColumnHeader => D.focus("columnheader").content_name(),
+        Role::RowHeader => D.focus("rowheader").content_name(),
+        Role::Tooltip | Role::Status | Role::Alert => D.content_name(),
         Role::Heading => D.focus("heading").content_name(),
         Role::TextInput
         | Role::MultilineTextInput
