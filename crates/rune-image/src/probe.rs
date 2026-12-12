@@ -68,7 +68,9 @@ pub struct RasterInfo {
 ///
 /// Validates encoded dimensions against the source limits in `limits` (`max_source_side`,
 /// `max_source_pixels`, and `max_source_alloc`, each inheriting the corresponding output limit
-/// when unset). Supports PNG (including APNG), JPEG, WebP, GIF, BMP, ICO/CUR, AVIF, JPEG XL,
+/// when unset, except that setting `max_source_pixels` without tightening `max_alloc` or setting
+/// `max_source_alloc` lifts the default 256 MiB allocation cap to match streaming and DCT-scaled
+/// decoders). Supports PNG (including APNG), JPEG, WebP, GIF, BMP, ICO/CUR, AVIF, JPEG XL,
 /// OpenEXR, and KTX2; returns an error for malformed, truncated, oversized, zero-sized, or
 /// unsupported headers (including SVG). Use [`probe_raster_with_format`] when you also need the
 /// detected [`RasterFormat`].
@@ -99,7 +101,9 @@ pub fn probe_raster(bytes: &[u8], limits: ImageLimits) -> Result<RasterInfo, Ima
 ///
 /// Enforces the exact same header validation and source limits as [`probe_raster`]
 /// (`max_source_side`, `max_source_pixels`, and `max_source_alloc`, each inheriting the
-/// corresponding output limit when unset) and returns the same [`ImageError`] on malformed,
+/// corresponding output limit when unset, except that setting `max_source_pixels` without
+/// tightening `max_alloc` or setting `max_source_alloc` lifts the default 256 MiB allocation cap
+/// to match streaming and DCT-scaled decoders) and returns the same [`ImageError`] on malformed,
 /// truncated, oversized, zero-sized, or unsupported inputs (including SVG). Supports PNG
 /// (including APNG as [`RasterFormat::Png`]), JPEG, WebP (including animated WebP as
 /// [`RasterFormat::Webp`]), GIF, BMP, ICO/CUR (as [`RasterFormat::Ico`]), AVIF (stills and `avis`
