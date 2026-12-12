@@ -637,19 +637,33 @@ fn two_finger_tap_cancels_press_in_both_lift_orders_preserves_textbox_and_ignore
     assert!(rt.state.field.focused && (rt.state.field.anchor, rt.state.field.focus) == saved_sel);
     assert!(!rt.touching());
 
-    // 2. Two-finger tap on button: reverse lift order (finger 1 then finger 2).
+    // 2. Reverse lift order (finger 1 lifts while finger 2 stays down): state drains remaining
+    //    contacts, suppresses web activation on final lift, and ignores a 3rd finger landing
+    //    while finger 2 is still on the glass.
     rt.state.pressing.clear();
     rt.touch(20, TouchPhase::Started, bx, by, 0.2);
     rt.frame(1.0 / 60.0);
     rt.touch(21, TouchPhase::Started, bx + 20.0, by, 0.21);
     rt.frame(1.0 / 60.0);
+    assert!(rt.core().touch_suppresses_activation());
     rt.touch(20, TouchPhase::Ended, bx, by, 0.22);
-    rt.touch(21, TouchPhase::Ended, bx + 20.0, by, 0.23);
+    assert!(rt.touching(), "finger 2 is still down in TouchState::Draining");
+    assert!(rt.core().touch_suppresses_activation(), "Draining keeps web activation suppressed");
+    // Landing a 3rd finger while finger 2 is still down must not start a fresh press or hold.
+    rt.touch(22, TouchPhase::Started, bx + 40.0, by, 0.225);
+    rt.frame(LONG_PRESS + 0.1);
+    assert_eq!(rt.state.taps, 0);
+    assert_eq!(rt.state.pressing, [true, false], "3rd finger during Draining starts no press");
+    rt.touch(21, TouchPhase::Ended, bx + 20.0, by, 0.85);
+    assert!(rt.touching(), "finger 3 is still down until final lift");
+    assert!(rt.core().touch_suppresses_activation(), "final lift must suppress web DOM activation");
+    rt.touch(22, TouchPhase::Ended, bx + 40.0, by, 0.86);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.taps, 0);
     assert_eq!(rt.state.pressing, [true, false]);
     assert!(rt.state.field.focused && (rt.state.field.anchor, rt.state.field.focus) == saved_sel);
     assert!(!rt.touching());
+    assert!(!rt.core().touch_suppresses_activation());
 
     // 3. Two-finger tap over the focused textbox (both orders) and over empty background: no blur/caret shift.
     for (base_id, (tx, ty), lift_first_first) in [
@@ -850,4 +864,84 @@ fn two_finger_swipe_scrolls_vertical_and_horizontal_lists_without_tap_selection_
     assert_eq!(rt_bar.take_titlebar_action(), None);
     assert_eq!(rt_bar.take_window_menu(), None);
     assert!(!rt_bar.touching());
+}
+
+#[test]
+fn declined_raw_on_touch_second_finger_at_hold_deadline_cancels_menu_while_claimed_coexists() {
+    #[derive(Default)]
+    struct RawHoldState {
+        claim_pad: bool,
+        taps: usize,
+        secondary: usize,
+        pressing: Vec<bool>,
+        raw_seen: Vec<(u64, TouchPhase)>,
+    }
+    fn raw_hold_view(s: &RawHoldState, _: &mut Cx<RawHoldState>) -> El {
+        let claim = s.claim_pad;
+        col()
+            .size(300.0, 200.0)
+            .child(
+                el().key("btn")
+                    .size(200.0, 80.0)
+                    .on_press(|s: &mut RawHoldState| s.taps += 1)
+                    .on_secondary_press(|s: &mut RawHoldState, _, _| s.secondary += 1)
+                    .on_pressing_change(|s: &mut RawHoldState, on, _| s.pressing.push(on)),
+            )
+            .child(
+                el().key("pad")
+                    .size(200.0, 80.0)
+                    .on_touch(move |s: &mut RawHoldState, ev: crate::TouchEvent, _| {
+                        s.raw_seen.push((ev.id, ev.phase));
+                        claim
+                    }),
+            )
+    }
+
+    // 1. Declining on_touch second finger arrives right before the hold deadline frame:
+    //    must defer fire_touch_hold until raw dispatch runs so finger 2 cancels finger 1's hold.
+    let mut rt = Runtime::new(RawHoldState::default(), raw_hold_view, (300.0, 200.0), Env::default());
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Started, 80.0, 40.0, 0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true]);
+    assert!(rt.pointer.touch.hold_deadline().is_some());
+
+    // Finger 2 lands on declining on_touch pad (queued in frame.queue); next frame crosses LONG_PRESS.
+    rt.touch(2, TouchPhase::Started, 80.0, 120.0, 0.49);
+    rt.frame(LONG_PRESS + 0.05);
+    assert_eq!(rt.state.secondary, 0, "declined raw second finger must cancel pending hold before menu fires");
+    assert_eq!(rt.state.taps, 0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::MultiPending { scroll: None }));
+    assert!(!rt.core().touch_in_menu());
+    assert_eq!(rt.state.raw_seen, [(2, TouchPhase::Started)]);
+
+    // Reverse lift order drains finger 2 cleanly with zero tap.
+    rt.touch(1, TouchPhase::Ended, 80.0, 40.0, 0.6);
+    assert!(rt.touching() && rt.core().touch_suppresses_activation());
+    rt.touch(2, TouchPhase::Ended, 80.0, 120.0, 0.61);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.taps, rt.state.secondary), (0, 0));
+    assert!(!rt.touching());
+
+    // 2. Claiming on_touch pad on finger 2 right at the hold deadline still lets finger 1's
+    //    long-press context menu fire on that same frame.
+    let mut rt_claim = Runtime::new(
+        RawHoldState { claim_pad: true, ..Default::default() },
+        raw_hold_view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    rt_claim.frame(0.0);
+    rt_claim.touch(1, TouchPhase::Started, 80.0, 40.0, 0.0);
+    rt_claim.frame(0.0);
+    rt_claim.touch(2, TouchPhase::Started, 80.0, 120.0, 0.49);
+    rt_claim.frame(LONG_PRESS + 0.05);
+    assert_eq!(rt_claim.state.secondary, 1, "claimed raw on_touch finger must not block unrelated long-press");
+    assert!(rt_claim.core().touch_in_menu());
+    rt_claim.touch(1, TouchPhase::Ended, 80.0, 40.0, 0.6);
+    rt_claim.touch(2, TouchPhase::Ended, 80.0, 120.0, 0.61);
+    rt_claim.frame(1.0 / 60.0);
+    assert_eq!(rt_claim.state.taps, 0);
+    assert!(!rt_claim.touching());
 }

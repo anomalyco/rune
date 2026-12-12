@@ -202,6 +202,17 @@ impl RawTouches {
 }
 
 impl RuntimeCore {
+    /// Whether `frame.queue` currently holds an undispatched raw touch event (`Action::Touch`),
+    /// so built-in touch hold timers wait until raw `on_touch` decisions run in the same frame.
+    #[inline]
+    pub(in crate::runtime) fn has_queued_raw_touch(&self) -> bool {
+        if !self.pointer.touch.raw.maybe_queued { return false; }
+        let epoch = self.pointer.touch.raw.epoch;
+        self.frame.queue.iter().any(|a| {
+            matches!(a, Action::Touch(RawTouchAction::Event(ev)) if ev.epoch == epoch)
+        })
+    }
+
     fn has_pending_raw_touch(&mut self) -> bool {
         if !self.pointer.touch.raw.maybe_queued { return false; }
         let epoch = self.pointer.touch.raw.epoch;
