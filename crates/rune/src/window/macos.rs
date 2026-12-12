@@ -193,6 +193,9 @@ mod live {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
+            let miniaturize_observer = self
+                .native_handle
+                .attach_macos_minimized(&window, panel.is_some());
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.
                 pacing: None,
@@ -221,6 +224,7 @@ mod live {
                 mode: SurfaceMode::Cpu(cpu),
                 _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
                 _drop: drop_target,
+                _miniaturize: miniaturize_observer,
             };
             let init = CpuWinInit {
                 size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

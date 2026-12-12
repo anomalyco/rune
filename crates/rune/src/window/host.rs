@@ -390,10 +390,11 @@ impl Host {
         self.resize_sync.effective().is_enabled()
     }
 
-    /// Publishes what `AppHandle::is_visible` reports.
+    /// Publishes what `AppHandle::is_visible` and `is_minimized` report.
     pub(in crate::window) fn publish(&self) {
         let visible = self.life.shown() && self.win.is_some();
         self.shared.set_visible(visible);
+        self.native_handle.set_shown(visible);
     }
 
     /// Whether this host currently holds a parked `(Arc<Gpu>, Renderer)` ready for reopen.

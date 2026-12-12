@@ -234,6 +234,7 @@ impl Host {
         }
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
         self.native_handle.native.ready.store(false, Ordering::Release);
+        self.native_handle.clear_minimized_state();
         self.native_handle.native.number.store(0, Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
         self.native_handle.set_transient_outcome(None);
@@ -317,6 +318,7 @@ impl Host {
         self.idle_inhibit.release();
         self.recover_wake.disconnect();
         self.life.hide(crate::platform::reopen::stamp);
+        self.native_handle.set_shown(false);
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
         self.land_opacity();

@@ -130,6 +130,18 @@ pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
     hwnd(window).is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) != 0 })
 }
 
+/// Whether `window`'s native Win32 handle is currently minimized (`IsIconic != 0`).
+/// Safe to call from any thread: queries Win32 directly without dispatching to the UI thread.
+#[allow(unsafe_code)]
+pub(crate) fn is_minimized(window: &winit::window::Window) -> Option<bool> {
+    let hwnd = hwnd(window)?;
+    if !is_live_hwnd(hwnd) {
+        return None;
+    }
+    // SAFETY: `IsIconic` is a thread-safe, read-only Win32 query on a live `HWND`.
+    Some(unsafe { IsIconic(hwnd) != 0 })
+}
+
 /// Brings a visible `window` to the top of its z-order band without activating it or stealing
 /// keyboard focus (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
 #[allow(unsafe_code)]

@@ -210,6 +210,100 @@ pub(crate) fn is_panel(window: &winit::window::Window) -> bool {
     ns_window(window).is_some_and(|w| is_panel_object(&w))
 }
 
+/// Queries `NSWindow.isMiniaturized` directly when called on the AppKit main thread.
+///
+/// Returns `Some(Some(minimized))` on the main thread when the window has a live `NSWindow`,
+/// `Some(None)` on the main thread when the content view is detached from any `NSWindow`, and
+/// `None` off the main thread so callers can read the atomic observer cache without blocking on
+/// `maybe_wait_on_main`.
+pub(crate) fn is_minimized_on_main(window: &winit::window::Window) -> Option<Option<bool>> {
+    let _mtm = MainThreadMarker::new()?;
+    Some(ns_window(window).map(|ns| ns.isMiniaturized()))
+}
+
+#[allow(unsafe_code)]
+fn add_miniaturize_observer(
+    center: &objc2_foundation::NSNotificationCenter,
+    name: &objc2_foundation::NSNotificationName,
+    object: &objc2::runtime::AnyObject,
+    minimized: bool,
+    on_change: &std::sync::Arc<dyn Fn(bool) + Send + Sync>,
+) -> Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>> {
+    let cb = std::sync::Arc::clone(on_change);
+    let block = block2::RcBlock::new(
+        move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+            drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cb(minimized);
+            })));
+        },
+    );
+    // SAFETY: `object` is a live Objective-C object valid during registration; `block`
+    // captures only a `Send + Sync` `Arc` callback; the returned token is removed in `Drop`.
+    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), Some(object), None, &block) }
+}
+
+/// Per-window AppKit observer keeping an atomic minimized cache synchronized via
+/// `NSWindowDidMiniaturizeNotification` and `NSWindowDidDeminiaturizeNotification`.
+///
+/// Stored on `window::surface::Native` so its tokens unregister before the `NSWindow` drops.
+#[allow(unsafe_code)]
+pub(crate) struct MiniaturizeObserver {
+    center: Retained<objc2_foundation::NSNotificationCenter>,
+    tokens: [Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>; 2],
+}
+
+#[allow(unsafe_code)]
+impl MiniaturizeObserver {
+    /// Installs miniaturize/deminiaturize observers for `window` on the default
+    /// `NSNotificationCenter`, invoking `on_change(true)` on miniaturize and `on_change(false)` on
+    /// deminiaturize. Returns `None` off the main thread or when `window` has no `NSWindow`.
+    pub(crate) fn new(
+        window: &winit::window::Window,
+        on_change: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Option<Self> {
+        let _mtm = MainThreadMarker::new()?;
+        let ns_win = ns_window(window)?;
+        let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+        let object: &objc2::runtime::AnyObject = &ns_win;
+        Some(Self::from_center(center, object, on_change))
+    }
+
+    /// Registers both observers on an explicit `NSNotificationCenter` (also callable from unit
+    /// tests with a local center and dummy `NSObject`).
+    pub(crate) fn from_center(
+        center: Retained<objc2_foundation::NSNotificationCenter>,
+        object: &objc2::runtime::AnyObject,
+        on_change: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Self {
+        use objc2_app_kit::{
+            NSWindowDidDeminiaturizeNotification, NSWindowDidMiniaturizeNotification,
+        };
+        // SAFETY: AppKit exports immutable, process-lifetime notification names.
+        let (did_miniaturize, did_deminiaturize) = unsafe {
+            (
+                NSWindowDidMiniaturizeNotification,
+                NSWindowDidDeminiaturizeNotification,
+            )
+        };
+        let tokens = [
+            add_miniaturize_observer(&center, did_miniaturize, object, true, &on_change),
+            add_miniaturize_observer(&center, did_deminiaturize, object, false, &on_change),
+        ];
+        Self { center, tokens }
+    }
+}
+
+#[allow(unsafe_code)]
+impl Drop for MiniaturizeObserver {
+    fn drop(&mut self) {
+        for token in &self.tokens {
+            // SAFETY: each `token` was returned by `self.center`'s
+            // `addObserverForName:object:queue:usingBlock:` and is removed once here.
+            unsafe { self.center.removeObserver((**token).as_ref()) };
+        }
+    }
+}
+
 /// Whether key-value observing (or another runtime subclass that hides itself from `-class`)
 /// sits on `object`. Placing a Rune per-instance subclass above KVO's crashes Foundation when
 /// an observer is removed.

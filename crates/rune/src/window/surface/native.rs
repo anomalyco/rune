@@ -61,6 +61,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) _spot: crate::platform::macos::traffic_lights::Spot,
     /// Forgets the window's drag-destination state.
     pub(in crate::window) _drop: Option<crate::platform::macos::drop::DropTarget>,
+    /// Keeps `NativeWindow::minimized` synchronized via AppKit miniaturize notifications.
+    pub(in crate::window) _miniaturize: Option<crate::platform::macos::MiniaturizeObserver>,
 }
 
 /// Whether a frame may presume the window on screen before AppKit says so: `Host::try_create`'s

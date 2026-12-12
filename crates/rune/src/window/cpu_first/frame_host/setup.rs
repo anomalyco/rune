@@ -45,6 +45,7 @@ pub(in crate::window) fn install_cpu_win(
     host.idle = true;
     host.app.set_live_visible(init.visible);
     *crate::sync::lock_unpoisoned(&host.native_handle.native.window) = Arc::downgrade(&window);
+    host.native_handle.set_shown(init.visible);
     #[cfg(target_os = "linux")]
     if let Some(app_id) = host.app_id.as_deref() {
         crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);

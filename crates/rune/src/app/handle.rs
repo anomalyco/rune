@@ -125,6 +125,15 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn is_visible(&self) -> bool { self.shared.core.is_visible() }
 
+    /// Whether the window is currently minimized.
+    ///
+    /// Returns `Some(true)` when the window is shown and minimized, `Some(false)` when it is shown
+    /// and not minimized, and `None` before the window is created, while hidden or closed, or on
+    /// backends that cannot reliably report minimized state (Wayland, web, mobile, and headless).
+    /// Safe to call from any thread.
+    #[inline]
+    pub fn is_minimized(&self) -> Option<bool> { self.shared.core.is_minimized() }
+
     /// Why the window couldn't be created last time (no display, no GPU adapter or device),
     /// until a later creation succeeds. Needs `keep_running` or `windowless` to stay alive.
     #[inline]

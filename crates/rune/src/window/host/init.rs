@@ -564,6 +564,7 @@ impl Host {
         );
         let file_dialog = crate::file_dialog::Presenter::new(waker.clone())
             .with_virtual_dialogs(virtual_file_dialogs);
+        shared.set_native_window(Some(Arc::downgrade(&native_handle.native)));
         native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "windows")]
         {
