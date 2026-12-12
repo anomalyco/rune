@@ -233,6 +233,7 @@ impl ImagePage {
             full_upload,
             resized: false,
             gpu_uploaded,
+            pending_adopt: shared_tail.is_some(),
             dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),

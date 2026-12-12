@@ -169,24 +169,7 @@ impl Glides {
         if self.settled || self.reduced_motion || self.cpu_integer_rigid {
             // Always record the previous painted `rigid` even at rest so starting motion across
             // a half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) never jumps 1 px.
-            self.rigid_tracks
-                .entry(id)
-                .and_modify(|tr| {
-                    tr.last_raw = raw;
-                    tr.corr = rest_corr;
-                    tr.phase = [RigidPhase::Rest; 2];
-                    tr.seen = frame;
-                    tr.snapped = [false; 2];
-                    tr.snapped_y_frame = None;
-                })
-                .or_insert(RigidTrack {
-                    last_raw: raw,
-                    corr: rest_corr,
-                    phase: [RigidPhase::Rest; 2],
-                    seen: frame,
-                    snapped: [false; 2],
-                    snapped_y_frame: None,
-                });
+            self.rest_rigid(id, raw);
             return ([0.0; 2], [false; 2]);
         }
         let Some(tr) = self.rigid_tracks.get_mut(&id) else {
@@ -430,6 +413,33 @@ impl Glides {
     pub(in crate::runtime) fn snap_rigid(&mut self, id: NodeId) {
         self.snap_rigid_x(id);
         self.snap_rigid_y(id);
+    }
+
+    /// Records `raw` at `RigidPhase::Rest` on both axes with zero settling/easing wakeups so
+    /// rigid translations snap to whole physical pixels (`round(raw)`) while keeping `last_raw`
+    /// synced for clean transitions back to continuous glides.
+    #[inline]
+    pub(in crate::runtime) fn rest_rigid(&mut self, id: NodeId, raw: [f32; 2]) {
+        let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
+        let frame = self.frame;
+        self.rigid_tracks
+            .entry(id)
+            .and_modify(|tr| {
+                tr.last_raw = raw;
+                tr.corr = rest_corr;
+                tr.phase = [RigidPhase::Rest; 2];
+                tr.seen = frame;
+                tr.snapped = [false; 2];
+                tr.snapped_y_frame = None;
+            })
+            .or_insert(RigidTrack {
+                last_raw: raw,
+                corr: rest_corr,
+                phase: [RigidPhase::Rest; 2],
+                seen: frame,
+                snapped: [false; 2],
+                snapped_y_frame: None,
+            });
     }
 
     /// Keeps `id`'s recorded raw rigid position synced across `loop_step` fast-path scroll ticks

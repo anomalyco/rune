@@ -32,6 +32,9 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let uploader_key: Option<u64> = None;
         if images.pages.is_empty() && self.images.is_empty() {
+            let mut scratch = std::mem::take(&mut self.uploads.block_images.dirty_scratch);
+            images.take_dirty_pages(&mut scratch);
+            self.uploads.block_images.dirty_scratch = scratch;
             if !retain_cpu {
                 images.set_gpu_device_key(uploader_key);
                 images.release_cpu_pages();

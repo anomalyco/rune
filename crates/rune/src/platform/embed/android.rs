@@ -138,6 +138,7 @@ impl LayerHostCore {
         if acquired.replaced_gpu {
             let mut renderer = Renderer::try_new(&acquired.gpu.device, target_format)?;
             renderer.attach_gpu(&acquired.gpu);
+            rt.set_outline_gliding(acquired.gpu.outline_gliding());
             renderer.set_srgb_blend(effective_srgb_blend);
             if effective_srgb_blend != srgb_blend {
                 rt.set_srgb_blend(effective_srgb_blend);
@@ -152,6 +153,7 @@ impl LayerHostCore {
             if effective_srgb_blend != srgb_blend {
                 rt.set_srgb_blend(effective_srgb_blend);
             }
+            rt.set_outline_gliding(self.gpu.outline_gliding());
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         }
         self.wide_color_depth = wide_color_depth;

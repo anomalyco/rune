@@ -212,9 +212,11 @@ impl ImageAtlas {
                 page.full_upload = false;
                 page.dirty = None;
                 page.gpu_uploaded = true;
+                page.pending_adopt = true;
                 page.pending.clear();
             } else if let Some(data) = data {
                 page.full_upload = true;
+                page.pending_adopt = false;
                 page.queue_pending(PendingWrite {
                     x: 0,
                     y: 0,
@@ -362,6 +364,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = true;
+            page.pending_adopt = false;
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -389,6 +392,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = true;
+            page.pending_adopt = false;
             page.dirty_rects.clear();
             page.dirty_overflow = false;
         }
