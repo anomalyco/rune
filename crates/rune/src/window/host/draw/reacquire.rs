@@ -319,6 +319,11 @@ impl WindowFrame<'_> {
         drawable: wgpu::SurfaceTexture,
         info: &mut StepInfo,
     ) -> RenderPrep<PreparedWindowFrame> {
+        #[cfg(feature = "media")]
+        Presented::capture_surface_revisions(
+            self.host.app.rt(),
+            &mut self.state.pre_prepare_surface_revs,
+        );
         let prep = prepare_window_render(
             self.host,
             drawable,

@@ -23,6 +23,7 @@ const SAFE_PAD: f32 = 3.0;
 
 /// Unshifted painted baselines retained only on non-power-of-two scales so multi-tick shifts stay
 /// free of cumulative `f32` / `grid` rounding drift.
+#[derive(Default)]
 struct PaintedScrollBase {
     v_inh: [f32; 4],
     drawn: Vec<[f32; 2]>,
@@ -81,6 +82,22 @@ impl ScrollSlot {
             vb(&b.drawn) + vb(&b.inh) + b.sticky_frame.retained_bytes()
                 + vb(&b.hits) + vb(&b.wheel) + vb(&b.overlay) + vb(&b.help) + vb(&b.drop) + vb(&b.group_rects)
         }) + vb(&self.base_clip_ids) + vb(&self.base_cold_ids)
+    }
+
+    pub(super) fn clear_for_reuse(&mut self) {
+        if let Some(b) = self.painted_base.as_mut() {
+            b.drawn.clear(); b.inh.clear(); b.sticky_frame.clear(); b.hits.clear(); b.wheel.clear();
+            b.overlay.clear(); b.help.clear(); b.drop.clear(); b.group_rects.clear();
+        }
+        self.base_clip_ids.clear(); self.base_cold_ids.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn pool_caps(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+        let (dc, ic, hc, gc, dp) = self.painted_base.as_ref().map_or((0, 0, 0, 0, 0), |b| {
+            (b.drawn.capacity(), b.inh.capacity(), b.hits.capacity(), b.group_rects.capacity(), b.drawn.as_ptr().addr())
+        });
+        (dc, ic, hc, gc, self.base_clip_ids.capacity(), self.base_cold_ids.capacity(), dp)
     }
 }
 
@@ -182,47 +199,29 @@ impl RuntimeCore {
         content_w - f64::from(view[2] - view[0])
     }
 
-    /// Node indices whose drawn geometry an external `El::above` / `El::anchored` overlay depends
-    /// on (either as its anchor target or as its `El::anchored_in` boundary).
+    /// Node indices whose drawn geometry an external `El::above` / `El::anchored` overlay depends on.
     fn collect_above_dep_targets(&self) -> Vec<usize> {
-        let nodes = &self.tree.nodes;
-        let key_index = self.tree.key_index_for(nodes, self.commit.commit_gen());
+        let (nodes, key_index) = (&self.tree.nodes, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()));
         let exiting = |idx: usize| self.subtree_exiting(idx);
         let mut deps = Vec::new();
         let mut push_overlay = |ov: usize| {
             let Some(a) = nodes[ov].above.as_ref() else { return };
-            if !a.backdrop
-                && let Some(j) = crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting)
-            {
+            if !a.backdrop && let Some(j) = crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting) {
                 deps.push(j);
             }
-            if nodes[ov].above_boundary.is_some()
-                && let Some(b) = crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting)
-            {
+            if nodes[ov].above_boundary.is_some() && let Some(b) = crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting) {
                 deps.push(b);
             }
         };
         if let Some(indices) = self.tree.fresh_input_indices() {
-            for &ov in &indices.above_overlays {
-                push_overlay(ov);
-            }
-            // `above_overlays` omits `El::anchored_backdrop` nodes; a backdrop still depends on
-            // its `El::anchored_in` boundary when set, and every resolved overlay is tracked in
-            // `last_anchor_targets`.
+            for &ov in &indices.above_overlays { push_overlay(ov); }
             for id in self.paint.last_anchor_targets.keys() {
-                if let Some(&ov) = self.tree.node_index.get(id)
-                    && nodes[ov].above.as_ref().is_some_and(|a| a.backdrop)
-                    && nodes[ov].above_boundary.is_some()
-                {
+                if let Some(&ov) = self.tree.node_index.get(id) && nodes[ov].above.as_ref().is_some_and(|a| a.backdrop) && nodes[ov].above_boundary.is_some() {
                     push_overlay(ov);
                 }
             }
         } else {
-            for (ov, m) in nodes.iter().enumerate() {
-                if m.above.is_some() {
-                    push_overlay(ov);
-                }
-            }
+            for (ov, m) in nodes.iter().enumerate() { if m.above.is_some() { push_overlay(ov); } }
         }
         deps
     }
@@ -240,11 +239,12 @@ impl RuntimeCore {
         if lists.scrolls.is_empty() { return; }
         let s = self.env.scale;
         let pow2 = is_pow2_scale(s);
+        let (mut recorded, mut pool) = (std::mem::take(&mut self.paint.keep.cycles.scrolls), std::mem::take(&mut self.paint.keep.cycles.scroll_pool));
+        recorded.clear();
         let k = &self.paint.keep;
         let store = self.scene.store();
         let has_active_tracks = store.active_len() > 0;
         let mut above_deps: Option<Vec<usize>> = None;
-        let mut recorded = Vec::new();
         for &v in &lists.scrolls {
             let vn = &self.tree.nodes[v];
             let Some(sp) = vn.scroll else { continue };
@@ -403,39 +403,7 @@ impl RuntimeCore {
             }
             if !ok { continue; }
             let to_range = |sp: Option<(u32, u32)>| sp.map_or(0..0, |(a, b)| a as usize..b as usize);
-            let hits_r = to_range(hs);
-            let wheel_r = to_range(ws);
-            let overlay_r = to_range(os);
-            let help_r = to_range(hls);
-            let drop_r = to_range(ds);
-            let painted_base = (!pow2).then(|| {
-                let mut group_rects = Vec::new();
-                if (agg_flags & INNER_HOVER) != 0 {
-                    for j in v + 1..end {
-                        let m = &self.tree.nodes[j];
-                        if m.vis.tracks_hover_paint() || m.vis_flags.hover_group() {
-                            group_rects.push((j, self.paint.inh_cold_of(&self.paint.inh_scratch[j]).group_rect));
-                        }
-                    }
-                }
-                let sticky_frame = if self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len() {
-                    self.scroll.sticky_frame.slice_clone(v + 1..end)
-                } else {
-                    inh::StickyFrameTable::new()
-                };
-                PaintedScrollBase {
-                    v_inh: [vinh.dx, vinh.dy, vinh.rigid[0], vinh.rigid[1]],
-                    drawn: self.paint.drawn[v + 1..end].iter().map(|d| [d[0], d[1]]).collect(),
-                    inh: self.paint.inh_scratch[v + 1..end].iter().map(|h| [h.dx, h.dy, h.rigid[0], h.rigid[1]]).collect(),
-                    sticky_frame,
-                    hits: self.hit.hits[hits_r.clone()].iter().map(|&(_, r)| r).collect(),
-                    wheel: self.hit.wheel_hits[wheel_r.clone()].iter().map(|&(_, r)| r).collect(),
-                    overlay: self.hit.overlay_hits[overlay_r.clone()].to_vec(),
-                    help: self.hit.help_hits[help_r.clone()].iter().map(|&(_, r, _, _)| r).collect(),
-                    drop: self.hit.drop_hits[drop_r.clone()].iter().map(|&(_, r, _)| r).collect(),
-                    group_rects,
-                }
-            });
+            let (hits_r, wheel_r, overlay_r, help_r, drop_r) = (to_range(hs), to_range(ws), to_range(os), to_range(hls), to_range(ds));
             let has_inner_or_layer = (agg_flags & (INNER_CLIP | HAS_LAYER)) != 0;
             if (has_inner_or_layer
                 && (self.paint.inh_clips.len().saturating_add(end - v) >= inh::CLIP_OVERFLOW as usize
@@ -446,6 +414,39 @@ impl RuntimeCore {
             {
                 continue;
             }
+            let (mut painted_base, mut base_clip_ids, mut base_cold_ids) = pool.pop().map_or_else(
+                || (None, Vec::new(), Vec::new()),
+                |sl| (sl.painted_base, sl.base_clip_ids, sl.base_cold_ids),
+            );
+            if !pow2 {
+                let mut b = painted_base.unwrap_or_default();
+                b.v_inh = [vinh.dx, vinh.dy, vinh.rigid[0], vinh.rigid[1]];
+                b.drawn.clear(); b.drawn.extend(self.paint.drawn[v + 1..end].iter().map(|d| [d[0], d[1]]));
+                b.inh.clear(); b.inh.extend(self.paint.inh_scratch[v + 1..end].iter().map(|h| [h.dx, h.dy, h.rigid[0], h.rigid[1]]));
+                if self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len() {
+                    if b.sticky_frame.retained_bytes() == 0 { b.sticky_frame = self.scroll.sticky_frame.slice_clone(v + 1..end); }
+                    else { b.sticky_frame.prepare_reusing_ancestors(end - (v + 1), None); b.sticky_frame.copy_range_from(0, v + 1, end - (v + 1), &self.scroll.sticky_frame); }
+                } else { b.sticky_frame.clear(); }
+                b.hits.clear(); b.hits.extend(self.hit.hits[hits_r.clone()].iter().map(|&(_, r)| r));
+                b.wheel.clear(); b.wheel.extend(self.hit.wheel_hits[wheel_r.clone()].iter().map(|&(_, r)| r));
+                b.overlay.clear(); b.overlay.extend_from_slice(&self.hit.overlay_hits[overlay_r.clone()]);
+                b.help.clear(); b.help.extend(self.hit.help_hits[help_r.clone()].iter().map(|&(_, r, _, _)| r));
+                b.drop.clear(); b.drop.extend(self.hit.drop_hits[drop_r.clone()].iter().map(|&(_, r, _)| r));
+                b.group_rects.clear();
+                if (agg_flags & INNER_HOVER) != 0 {
+                    for j in v + 1..end {
+                        let m = &self.tree.nodes[j];
+                        if m.vis.tracks_hover_paint() || m.vis_flags.hover_group() {
+                            b.group_rects.push((j, self.paint.inh_cold_of(&self.paint.inh_scratch[j]).group_rect));
+                        }
+                    }
+                }
+                painted_base = Some(b);
+            } else { painted_base = None; }
+            base_clip_ids.clear();
+            if has_inner_or_layer { base_clip_ids.extend(self.paint.inh_scratch[v + 1..end].iter().map(|h| h.clip_id)); }
+            base_cold_ids.clear();
+            if (agg_flags & (INNER_ROUND | INNER_HOVER)) != 0 { base_cold_ids.extend(self.paint.inh_scratch[v + 1..end].iter().map(|h| h.cold)); }
             let check_inst = self.instances[inst_range.clone()].iter().enumerate()
                 .find(|(_, q)| q.params[1] != KIND_LAYER_END)
                 .map(|(off, q)| (inst_range.start + off, q.params[1], q.rect));
@@ -462,14 +463,12 @@ impl RuntimeCore {
                     effective_coord(vinh.rigid[1], vcold.snap_phase, s, vcold.rigid_gliding[1]),
                 ],
                 rigid_gliding: vcold.rigid_gliding,
-                check_inst, painted_base,
-                base_clip_ids: if has_inner_or_layer { self.paint.inh_scratch[v + 1..end].iter().map(|h| h.clip_id).collect() } else { Vec::new() },
-                base_cold_ids: if (agg_flags & (INNER_ROUND | INNER_HOVER)) != 0 { self.paint.inh_scratch[v + 1..end].iter().map(|h| h.cold).collect() } else { Vec::new() },
-                invalidated_keep: false,
+                check_inst, painted_base, base_clip_ids, base_cold_ids, invalidated_keep: false,
             });
         }
         let cyc = &mut self.paint.keep.cycles;
         cyc.scrolls = recorded;
+        cyc.scroll_pool = pool;
         cyc.scroll_base_inh_clips_len = self.paint.inh_clips.len();
         cyc.scroll_base_inh_cold_len = self.paint.inh_cold.len();
         cyc.scroll_base_sticky_frames_len = self.scroll.sticky_frame.frames_len();

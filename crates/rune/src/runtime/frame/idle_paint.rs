@@ -59,6 +59,27 @@ impl IdlePaintStamp {
 }
 
 impl RuntimeCore {
+    /// Whether any mounted `NativeSurface` carries a pull-driven video player
+    /// (`video().is_some()`). Push-driven surfaces (such as embedded browser/office views) never
+    /// run `pull_video` during `RuntimeCore::build`: their latest frame is latched later in
+    /// `SurfaceRenderer::prepare`, while `Presented` compares `SurfaceStamp::revision` so newly
+    /// pushed frames still present.
+    #[inline]
+    pub(crate) fn has_pull_video_surface(&self) -> bool {
+        #[cfg(feature = "media")]
+        {
+            if !self.paint.fast.had_any_surface && self.surfaces.is_empty() {
+                return false;
+            }
+            self.surfaces.iter().any(|s| s.surface.video().is_some())
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = self.paint.fast.had_any_surface;
+            false
+        }
+    }
+
     /// Universal preconditions shared by zero-patch idle skips and quiet loop/icon patching.
     fn idle_paint_base_eligible(&self, allow_slide_moved: bool) -> bool {
         let interaction_active = self.pointer.pos.is_some()
@@ -87,8 +108,7 @@ impl RuntimeCore {
             && !self.scene.store().running()
             && self.scene.exiting().is_empty()
             && !self.text_fill_due()
-            && !self.paint.fast.had_any_surface
-            && self.surfaces.is_empty()
+            && !self.has_pull_video_surface()
             && !self.paint.fast.had_unkeepable_image
             && !self.paint.fast.image_resume_pending
             && !self.paint.fast.last_build_interaction
@@ -173,6 +193,7 @@ impl RuntimeCore {
             self.text.font_smoothing(),
             self.host.page.is_some(),
             self.images.animated_images_paused(),
+            self.host.system_invert_colors,
         )
             .hash(&mut h);
         let (page_win_top, page_win_h) = self.page_window();

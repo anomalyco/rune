@@ -394,6 +394,8 @@ struct FrameState {
     urgent_admitted: bool,
     quiet_origin: Option<crate::window::surface::QuietOrigin>,
     post_acquire_live_checked: bool,
+    #[cfg(feature = "media")]
+    pre_prepare_surface_revs: Vec<u64>,
     #[cfg(any(
         target_os = "windows",
         all(
