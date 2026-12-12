@@ -269,23 +269,23 @@ fn scoped_quit_reports_request_and_quitting_and_restores_on_drop_or_panic() {
 
 #[test]
 fn fast_exit_sequence_hides_before_last_by_default_and_after_last_when_deferred() {
-    let mut normal = Vec::new();
+    let normal = std::cell::RefCell::new(Vec::new());
     process::run_fast_exit_sequence(
         false,
-        || normal.push("hide"),
-        || normal.push("teardown"),
-        || normal.push("last"),
+        || normal.borrow_mut().push("hide"),
+        || normal.borrow_mut().push("teardown"),
+        || normal.borrow_mut().push("last"),
     );
-    assert_eq!(normal, vec!["hide", "teardown", "last"]);
+    assert_eq!(*normal.borrow(), vec!["hide", "teardown", "last"]);
 
-    let mut handoff = Vec::new();
+    let handoff = std::cell::RefCell::new(Vec::new());
     process::run_fast_exit_sequence(
         true,
-        || handoff.push("hide"),
-        || handoff.push("teardown"),
-        || handoff.push("last"),
+        || handoff.borrow_mut().push("hide"),
+        || handoff.borrow_mut().push("teardown"),
+        || handoff.borrow_mut().push("last"),
     );
-    assert_eq!(handoff, vec!["teardown", "last", "hide"]);
+    assert_eq!(*handoff.borrow(), vec!["teardown", "last", "hide"]);
 }
 
 #[cfg(target_os = "macos")]
