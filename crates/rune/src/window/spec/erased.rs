@@ -337,16 +337,22 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         crate::platform::android::stack::PageEntry::from_spec(spec, handle, secondary)
     }
     #[cfg(target_arch = "wasm32")]
-    fn has_canvas_id(&self) -> bool { self.spec.app.canvas_id.is_some() }
+    fn has_canvas_id(&self) -> bool { self.spec.app.has_web_canvas() }
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
         let Erased { mut spec, .. } = *self;
-        let Some(canvas_id) = spec.app.canvas_id.clone() else {
-            return Err("web extra windows without canvas_id must open in-canvas".into());
+        let Some(target) = crate::platform::web::CanvasTarget::from_app(&mut spec.app) else {
+            return Err("web extra windows without canvas_id or canvas must open in-canvas".into());
         };
         spec.app.window_options = spec.options;
-        let control = crate::app::IslandControl::new(canvas_id.clone());
-        crate::platform::web::pending_island_from_app(canvas_id, spec.key, spec.app, control, false)
+        let display_id = target.display_canvas_id();
+        let control = crate::app::IslandControl::new(display_id);
+        let window_key = if spec.key.trim().is_empty() {
+            crate::platform::web_math::islands::window_key_for_island("", control.id())
+        } else {
+            spec.key
+        };
+        crate::platform::web::pending_island_from_app(target, window_key, spec.app, control, false)
     }
     #[cfg(any(target_arch = "wasm32", test))]
     fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {

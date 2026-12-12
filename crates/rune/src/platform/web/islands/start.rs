@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use wasm_bindgen::JsCast;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::platform::web::{WindowAttributesExtWebSys, WindowExtWebSys};
 use winit::window::Window;
@@ -30,27 +29,32 @@ impl IslandManager {
                 continue;
             }
             let extra = std::mem::take(&mut pending.extra_windows);
-            if let Err(err) = self.registry.borrow_mut().register(pending.id, &pending.canvas_id) {
+            let shared_reservations = std::mem::take(&mut pending.initial_shared_targets);
+            if let Err(err) = self.registry.borrow_mut().register_target(pending.id, pending.registry_canvas_id.as_deref()) {
                 error(&err, None, true, false);
                 pending.control.mark_mounted(false);
                 continue;
             }
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-                self.registry.borrow_mut().unregister(pending.id);
-                continue;
+            let resolved = match pending.canvas.take() {
+                Some(c) if c.is_connected() => Ok(c),
+                Some(c) => Err(super::super::canvas::disconnected_error(&c.id())),
+                None => pending.target.resolve(),
             };
-            let Some(el) = doc.get_element_by_id(&pending.canvas_id) else {
-                error(&format!("canvas #{} not found in document", pending.canvas_id), None, true, false);
+            let canvas = match resolved {
+                Ok(canvas) => canvas,
+                Err(err) => {
+                    error(&err, None, true, false);
+                    self.registry.borrow_mut().unregister(pending.id);
+                    pending.control.mark_mounted(false);
+                    continue;
+                }
+            };
+            if let Err(err) = self.elements.borrow_mut().register(pending.id, canvas.clone()) {
+                error(&err, None, true, false);
                 self.registry.borrow_mut().unregister(pending.id);
                 pending.control.mark_mounted(false);
                 continue;
-            };
-            let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
-                error(&format!("element #{} is not a <canvas>", pending.canvas_id), None, true, false);
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.mark_mounted(false);
-                continue;
-            };
+            }
             let mut borrowed = page::Borrowed::default();
             borrowed.canvas(&canvas);
             let attrs = Window::default_attributes()
@@ -64,6 +68,7 @@ impl IslandManager {
                 Err(e) => {
                     error(&e.to_string(), Some(&canvas), true, false);
                     borrowed.give_back();
+                    self.elements.borrow_mut().unregister(pending.id);
                     self.registry.borrow_mut().unregister(pending.id);
                     pending.control.mark_mounted(false);
                     continue;
@@ -184,9 +189,13 @@ impl IslandManager {
                 lost: Rc::default(),
                 _panic_target: panic_target,
             });
-            for sub in extra {
-                if let Err(err) = self.enqueue(sub) {
+            let slot_id = self.slots.last().expect("pushed island slot").id;
+            self.reserve_shared(slot_id, shared_reservations);
+            if !extra.is_empty() {
+                if let Err(err) = self.enqueue_batch(extra) {
                     error(&err, None, true, false);
+                } else {
+                    proxy.send_event(Wake::Islands).ok();
                 }
             }
         }
@@ -200,6 +209,7 @@ impl IslandManager {
         shared_webgpu: &mut Option<crate::render::Gpu>,
     ) {
         let mut failed_ids = Vec::new();
+        let mut started_ids = Vec::new();
         let mut spawned_sub_islands = Vec::new();
         for slot in &mut self.slots {
             if slot.running.borrow().is_some() || slot.pending.is_none() {
@@ -285,6 +295,7 @@ impl IslandManager {
             app.install_state_notify(Box::new(move |group_id| {
                 sync_proxy.send_event(Wake::SyncGroup(group_id)).ok();
             }));
+            started_ids.push(slot.id);
             spawned_sub_islands.extend(app.take_queued_web_islands());
             if fit_height {
                 let w = (size.width as f32 / scale).max(1.0);
@@ -384,6 +395,9 @@ impl IslandManager {
         }
         for id in failed_ids {
             self.unmount_island(id);
+        }
+        for id in started_ids {
+            self.release_shared(id);
         }
         if !spawned_sub_islands.is_empty() {
             for sub in spawned_sub_islands {

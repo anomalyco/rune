@@ -1,5 +1,5 @@
 //! Pending web island specs (`PendingIsland`), builders from `App<S>` / `WebIsland<S>`,
-//! and the public `rune::web::mount_island` entry point.
+//! and the public `rune::web::mount_island` / `rune::web::mount_canvas` entry points.
 
 use std::sync::Arc;
 
@@ -7,13 +7,16 @@ use crate::app::{IslandControl, IslandHandle, OnWindow, SharedCore, WebIsland};
 use crate::{App, Env};
 
 use super::super::app::{SharedWebApp, StartFn, StartedWebApp, TypedWebApp};
-use super::super::web_math::islands::{IslandRegistry, SharedIslandRuntime};
+use super::super::canvas::{self, CanvasTarget};
 use super::super::page;
+use super::super::web_math::islands::{SharedIslandRuntime, window_key_for_island};
 
-/// Deferred island waiting to bind its `<canvas id="…">` onto the running browser event loop.
+/// Deferred island waiting to bind its `<canvas>` onto the running browser event loop.
 pub(crate) struct PendingIsland {
     pub(super) id: u64,
-    pub(super) canvas_id: String,
+    pub(super) target: CanvasTarget,
+    pub(in crate::platform::web) canvas: Option<web_sys::HtmlCanvasElement>,
+    pub(in crate::platform::web) registry_canvas_id: Option<String>,
     pub(super) window_key: String,
     pub(super) title: &'static str,
     pub(super) size: (f32, f32),
@@ -37,7 +40,8 @@ pub(crate) struct PendingIsland {
     pub(super) independent_quit_unmounts: bool,
     pub(super) control: Arc<IslandControl>,
     pub(super) compositor_features: wgpu::Features,
-    pub(super) extra_windows: Vec<PendingIsland>,
+    pub(in crate::platform::web) extra_windows: Vec<PendingIsland>,
+    pub(in crate::platform::web) initial_shared_targets: Vec<canvas::SharedTarget>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
     start: StartFn,
@@ -56,15 +60,28 @@ impl PendingIsland {
     }
 }
 
-/// Converts an independent `App<S>` into a `PendingIsland` bound to `canvas_id`.
+/// Converts an independent `App<S>` into a `PendingIsland`, synchronously resolving its `target`
+/// `<canvas>` (and any initial `app.windows` targeting canvases).
 pub(crate) fn pending_from_app<S: 'static>(
-    canvas_id: String,
+    target: CanvasTarget,
+    window_key: String,
+    app: App<S>,
+    control: Arc<IslandControl>,
+    independent_quit_unmounts: bool,
+) -> Result<PendingIsland, String> {
+    let canvas = target.resolve()?;
+    pending_from_app_resolved(target, canvas, window_key, app, control, independent_quit_unmounts)
+}
+
+/// Converts an independent `App<S>` into a `PendingIsland` using an already-resolved `<canvas>`.
+pub(in crate::platform::web) fn pending_from_app_resolved<S: 'static>(
+    target: CanvasTarget,
+    canvas: web_sys::HtmlCanvasElement,
     window_key: String,
     mut app: App<S>,
     control: Arc<IslandControl>,
     independent_quit_unmounts: bool,
 ) -> Result<PendingIsland, String> {
-    IslandRegistry::validate_canvas_id(&canvas_id)?;
     let shared_islands_unsupported = !app.web_islands.is_empty()
         && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
     if !app.web_overlays.is_empty() {
@@ -79,6 +96,14 @@ pub(crate) fn pending_from_app<S: 'static>(
     for window in raw_windows {
         extra_windows.push(window.into_web_island()?);
     }
+    let initial_shared_targets = canvas::resolve_initial_shared_islands(&mut app.web_islands)?;
+    let registry_canvas_id = target.registry_canvas_id().map(str::to_owned);
+    canvas::check_batch_duplicates(
+        registry_canvas_id.as_deref(),
+        Some(&canvas),
+        &initial_shared_targets,
+        &extra_windows,
+    )?;
     let automation = super::super::app::resolve_web_automation(app.web_automation);
     let title = app.spec.title;
     let size = app.spec.size;
@@ -99,10 +124,11 @@ pub(crate) fn pending_from_app<S: 'static>(
     let shared = app.shared.core.clone();
     let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
     #[cfg(debug_assertions)]
-    let dev_state_key = app
-        .dev_state
-        .is_some()
-        .then(|| super::super::dev_state::storage_key(title, Some(&canvas_id)));
+    let dev_state_key = app.dev_state.is_some().then(|| {
+        let id = target.display_canvas_id();
+        let key = if id.trim().is_empty() { window_key.as_str() } else { id.as_str() };
+        super::super::dev_state::storage_key(title, Some(key))
+    });
     #[cfg(debug_assertions)]
     let restore_key = dev_state_key.clone();
     let start = TypedWebApp::build_start(
@@ -115,7 +141,9 @@ pub(crate) fn pending_from_app<S: 'static>(
     );
     Ok(PendingIsland {
         id: control.id(),
-        canvas_id,
+        target,
+        canvas: Some(canvas),
+        registry_canvas_id,
         window_key,
         title,
         size,
@@ -139,6 +167,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         control,
         compositor_features,
         extra_windows,
+        initial_shared_targets,
         #[cfg(debug_assertions)]
         dev_state_key,
         start,
@@ -153,7 +182,22 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     shared: Arc<SharedCore>,
 ) -> PendingIsland {
     let (state, defaults) = parent.sibling_blueprint();
-    let canvas_id = island.canvas_id.clone();
+    let (target, canvas, registry_canvas_id) = if island.by_element {
+        match island.canvas.take().and_then(crate::app::WebCanvas::into_inner) {
+            Some(el) => (CanvasTarget::Element(el.clone()), Some(el), None),
+            None => (CanvasTarget::ById(island.canvas_id.clone()), None, None),
+        }
+    } else {
+        let pre_resolved = island.canvas.take().and_then(crate::app::WebCanvas::into_inner);
+        (
+            CanvasTarget::ById(island.canvas_id.clone()),
+            pre_resolved,
+            Some(island.canvas_id.clone()),
+        )
+    };
+    let display_id = target.display_canvas_id();
+    let window_key = window_key_for_island(&display_id, handle.inner.id());
+    let start_window_key = window_key.clone();
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
@@ -165,7 +209,15 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let shared_for_app = shared.clone();
     let spec_fonts = defaults.fonts;
     let start: StartFn = Box::new(move |_fonts, viewport, env, wake, live_wake| {
-        let sibling = SharedIslandRuntime::new_sibling(state, defaults, &island, viewport, env, live_wake);
+        let sibling = SharedIslandRuntime::new_sibling(
+            state,
+            defaults,
+            &island,
+            &start_window_key,
+            viewport,
+            env,
+            live_wake,
+        );
         let dummy_shared = Arc::new(crate::app::Shared::<()>::default());
         let menus = crate::native_menu::MenuGuard::attach(&dummy_shared, false);
         let shortcuts = crate::shortcuts::Guard::attach(&dummy_shared, wake, false, false);
@@ -184,8 +236,10 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     });
     PendingIsland {
         id: handle.inner.id(),
-        canvas_id: canvas_id.clone(),
-        window_key: canvas_id,
+        target,
+        canvas,
+        registry_canvas_id,
+        window_key,
         title: "",
         size,
         fit_height,
@@ -208,34 +262,30 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         control: handle.inner,
         compositor_features: wgpu::Features::empty(),
         extra_windows: Vec::new(),
+        initial_shared_targets: Vec::new(),
         #[cfg(debug_assertions)]
         dev_state_key: None,
         start,
     }
 }
 
-/// Mounts an independent Rune island into `<canvas id="canvas_id">` on the current web page.
-///
-/// Shares the page's single winit event loop (and WebGPU device when active) with any already
-/// running Rune app or sibling islands. Returns an [`crate::AppHandle<S>`] for driving updates
-/// and an [`IslandHandle`] whose [`IslandHandle::unmount`] tears down only this island without
-/// affecting sibling islands.
-pub fn mount_island<S: 'static>(
-    canvas_id: impl Into<String>,
+fn mount_target<S: 'static>(
+    target: CanvasTarget,
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
     super::super::panic_hook::install();
     super::super::segmenter::install();
-    let canvas_id = canvas_id.into();
-    IslandRegistry::validate_canvas_id(&canvas_id)?;
+    let display_id = target.display_canvas_id();
     let app_handle = app.handle();
-    let island_handle = IslandHandle::new(canvas_id.clone());
-    app.canvas_id = Some(canvas_id.clone());
+    let island_handle = IslandHandle::new(display_id.clone());
+    let window_key = window_key_for_island(&display_id, island_handle.inner.id());
+    app.canvas_id = None;
+    app.canvas = None;
     app.full_viewport = false;
     app.web_document = false;
     let pending = pending_from_app(
-        canvas_id.clone(),
-        canvas_id,
+        target,
+        window_key,
         app,
         island_handle.inner.clone(),
         true,
@@ -250,4 +300,30 @@ pub fn mount_island<S: 'static>(
             Ok((app_handle, island_handle))
         }
     }
+}
+
+/// Mounts an independent Rune island into `<canvas id="canvas_id">` on the current web page (or a
+/// uniquely matching `<canvas id="canvas_id">` inside an open `ShadowRoot`).
+///
+/// Resolves and validates the target `<canvas>` synchronously, returning `Err` immediately when
+/// the element is missing, not a `<canvas>`, disconnected, ambiguous across open shadow roots, or
+/// already mounted. Shares the page's single winit event loop (and WebGPU device when active) with
+/// any already running Rune app or sibling islands.
+pub fn mount_island<S: 'static>(
+    canvas_id: impl Into<String>,
+    app: App<S>,
+) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
+    mount_target(CanvasTarget::ById(canvas_id.into()), app)
+}
+
+/// Mounts an independent Rune island directly onto a live `<canvas>` DOM element.
+///
+/// Works inside open or closed `ShadowRoot`s, with canvases that have no HTML `id`, and when
+/// multiple Web Components share the same local `id`. Validates synchronously that `canvas` is
+/// connected and not already mounted before attaching onto the shared browser event loop.
+pub fn mount_canvas<S: 'static>(
+    canvas: web_sys::HtmlCanvasElement,
+    app: App<S>,
+) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
+    mount_target(CanvasTarget::Element(canvas), app)
 }

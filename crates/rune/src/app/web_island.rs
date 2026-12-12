@@ -77,10 +77,75 @@ impl IslandControl {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+static NEXT_WEB_CANVAS_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static WEB_CANVASES: std::cell::RefCell<Vec<(u64, web_sys::HtmlCanvasElement)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Main-thread token for a `web_sys::HtmlCanvasElement` so [`WebIsland`] stays `Send + Sync`
+/// (including under `wasm32` with `target_feature = "atomics"`) without any `unsafe` impls.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct WebCanvas(u64);
+
+#[cfg(target_arch = "wasm32")]
+impl WebCanvas {
+    pub(crate) fn new(canvas: web_sys::HtmlCanvasElement) -> Self {
+        let id = NEXT_WEB_CANVAS_ID.fetch_add(1, Ordering::Relaxed);
+        WEB_CANVASES.with(|slot| slot.borrow_mut().push((id, canvas)));
+        Self(id)
+    }
+
+    pub(crate) fn clone_element(&self) -> Option<web_sys::HtmlCanvasElement> {
+        if self.0 == 0 {
+            return None;
+        }
+        WEB_CANVASES.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|(id, _)| *id == self.0)
+                .map(|(_, canvas)| canvas.clone())
+        })
+    }
+
+    pub(crate) fn into_inner(mut self) -> Option<web_sys::HtmlCanvasElement> {
+        let id = std::mem::replace(&mut self.0, 0);
+        if id == 0 {
+            return None;
+        }
+        WEB_CANVASES.with(|slot| {
+            let mut list = slot.borrow_mut();
+            list.iter()
+                .position(|(k, _)| *k == id)
+                .map(|pos| list.swap_remove(pos).1)
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebCanvas {
+    fn drop(&mut self) {
+        let id = std::mem::replace(&mut self.0, 0);
+        if id == 0 {
+            return;
+        }
+        WEB_CANVASES.with(|slot| {
+            let mut list = slot.borrow_mut();
+            if let Some(pos) = list.iter().position(|(k, _)| *k == id) {
+                list.swap_remove(pos);
+            }
+        });
+    }
+}
+
 /// Handle to a web island mounted into a `<canvas>` element on the DOM page.
 ///
 /// Returned by [`crate::App::web_island`], [`crate::App::web_island_with`],
-/// [`crate::AppHandle::mount_web_island`], and (on `wasm32`) `rune::web::mount_island`.
+/// [`crate::AppHandle::mount_web_island`], and (on `wasm32`) `rune::web::mount_island` /
+/// `rune::web::mount_canvas`.
 /// Calling [`IslandHandle::unmount`] tears down only this island—releasing its DOM listeners,
 /// `ResizeObserver`, animation wakes, canvas surface, and `[data-rune-a11y]` mirror—without
 /// affecting sibling islands mounted on the same page.
@@ -144,6 +209,10 @@ impl IslandHandle {
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub struct WebIsland<S> {
     pub(crate) canvas_id: String,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) canvas: Option<WebCanvas>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) by_element: bool,
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
     pub(crate) size: (f32, f32),
     pub(crate) fit_content_height: bool,
@@ -161,6 +230,34 @@ impl<S: 'static> WebIsland<S> {
     pub fn new(canvas_id: impl Into<String>, view: fn(&S, &mut Cx<S>) -> El) -> Self {
         Self {
             canvas_id: canvas_id.into(),
+            #[cfg(target_arch = "wasm32")]
+            canvas: None,
+            #[cfg(target_arch = "wasm32")]
+            by_element: false,
+            view,
+            size: (640.0, 480.0),
+            fit_content_height: false,
+            transparent: false,
+            click_through_empty: false,
+            preserve_host_focus: false,
+            on_key: None,
+            on_focus: None,
+            on_ready: None,
+        }
+    }
+
+    /// Creates an inline web island that renders `view` directly into `canvas` while sharing state
+    /// `S` with its owning [`crate::App<S>`].
+    ///
+    /// Works with canvases inside closed `ShadowRoot`s, canvases without an HTML `id`, and
+    /// multiple Web Components reusing the same local `id`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn from_canvas(canvas: web_sys::HtmlCanvasElement, view: fn(&S, &mut Cx<S>) -> El) -> Self {
+        let canvas_id = canvas.id();
+        Self {
+            canvas_id,
+            canvas: Some(WebCanvas::new(canvas)),
+            by_element: true,
             view,
             size: (640.0, 480.0),
             fit_content_height: false,

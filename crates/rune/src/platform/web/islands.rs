@@ -16,6 +16,7 @@ use winit::window::{Window, WindowId};
 use crate::app::{IslandControl, SharedCore};
 use crate::time::Instant;
 
+use super::canvas::{self, MountedCanvases};
 use super::web_math::islands::IslandRegistry;
 use super::{Running, Wake, error, error_with_options, frame, gpu, health, page, web_math};
 
@@ -23,9 +24,9 @@ mod control;
 mod pending;
 mod start;
 
-pub use pending::mount_island;
+pub use pending::{mount_canvas, mount_island};
 pub(crate) use pending::{PendingIsland, pending_from_app};
-pub(super) use pending::pending_from_shared;
+pub(super) use pending::{pending_from_app_resolved, pending_from_shared};
 
 /// Shares an already-acquired WebGPU device with another `<canvas>` by creating a new
 /// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue.
@@ -130,30 +131,145 @@ impl IslandSlot {
     }
 }
 
+type ReservedShared = Vec<(u64, Option<String>, web_sys::HtmlCanvasElement)>;
+
+fn target_conflicts_with_live(
+    registry: &IslandRegistry,
+    elements: &MountedCanvases,
+    queued: &[PendingIsland],
+    reserved: &ReservedShared,
+    target: canvas::TargetRef<'_>,
+) -> Result<(), String> {
+    if let Some(id) = target.registry_id {
+        IslandRegistry::validate_canvas_id(id)?;
+        let mut dup = registry.has_canvas(id)
+            || reserved.iter().any(|(_, rid, _)| rid.as_deref() == Some(id));
+        if !dup {
+            for pending in queued {
+                let _ = canvas::visit_island_tree(pending, &mut |existing| {
+                    if existing.registry_id == Some(id) {
+                        dup = true;
+                    }
+                    Ok(())
+                });
+                if dup {
+                    break;
+                }
+            }
+        }
+        if dup {
+            return Err(format!("canvas #{id} is already mounted by a Rune island"));
+        }
+    }
+    if let Some(el) = target.canvas {
+        let mut dup = elements.has(el) || reserved.iter().any(|(_, _, c)| c == el);
+        if !dup {
+            for pending in queued {
+                let _ = canvas::visit_island_tree(pending, &mut |existing| {
+                    if existing.canvas.is_some_and(|c| c == el) {
+                        dup = true;
+                    }
+                    Ok(())
+                });
+                if dup {
+                    break;
+                }
+            }
+        }
+        if dup {
+            return Err(canvas::already_mounted_canvas(el));
+        }
+    }
+    Ok(())
+}
+
+fn check_enqueue_conflict(
+    registry: &IslandRegistry,
+    elements: &MountedCanvases,
+    queued: &[PendingIsland],
+    reserved: &ReservedShared,
+    island: &PendingIsland,
+) -> Result<(), String> {
+    canvas::check_batch_duplicates(None, None, &[], std::slice::from_ref(island))?;
+    canvas::visit_island_tree(island, &mut |target| {
+        target_conflicts_with_live(registry, elements, queued, reserved, target)
+    })
+}
+
 /// Manages all mounted web canvas islands sharing `Browser`'s event loop.
 pub(super) struct IslandManager {
     pub(super) registry: Rc<RefCell<IslandRegistry>>,
+    pub(super) elements: Rc<RefCell<MountedCanvases>>,
+    pub(super) reserved_shared: Rc<RefCell<ReservedShared>>,
     pub(super) queued: Rc<RefCell<Vec<PendingIsland>>>,
     slots: Vec<IslandSlot>,
 }
 
 impl IslandManager {
-    pub(super) fn new(primary_canvas: Option<String>, primary_alive: bool, primary_inline: bool) -> Self {
+    pub(super) fn new(
+        primary_canvas: Option<String>,
+        primary_element: Option<web_sys::HtmlCanvasElement>,
+        primary_alive: bool,
+        primary_inline: bool,
+    ) -> Self {
         Self {
             registry: Rc::new(RefCell::new(IslandRegistry::new(primary_canvas, primary_alive, primary_inline))),
+            elements: Rc::new(RefCell::new(MountedCanvases::new(primary_element))),
+            reserved_shared: Rc::new(RefCell::new(Vec::new())),
             queued: Rc::new(RefCell::new(Vec::new())),
             slots: Vec::new(),
         }
     }
 
-    pub(super) fn enqueue(&self, island: PendingIsland) -> Result<(), String> {
-        IslandRegistry::validate_canvas_id(&island.canvas_id)?;
-        let dup = self.registry.borrow().has_canvas(&island.canvas_id)
-            || self.queued.borrow().iter().any(|p| p.canvas_id == island.canvas_id);
-        if dup {
-            return Err(format!("canvas #{} is already mounted by a Rune island", island.canvas_id));
+    /// Reserves initial shared-state `WebIsland` canvases owned by `owner` (`0` for primary,
+    /// `slot.id` for an island) until `start_app` / `try_start_ready` enqueues them or teardown
+    /// rolls them back.
+    pub(super) fn reserve_shared(&self, owner: u64, targets: Vec<canvas::SharedTarget>) {
+        if targets.is_empty() {
+            return;
         }
+        let mut reserved = self.reserved_shared.borrow_mut();
+        for (registry_id, canvas) in targets {
+            reserved.push((owner, registry_id, canvas));
+        }
+    }
+
+    /// Releases every startup shared-island reservation owned by `owner`.
+    pub(super) fn release_shared(&self, owner: u64) {
+        self.reserved_shared.borrow_mut().retain(|(o, _, _)| *o != owner);
+    }
+
+    pub(super) fn enqueue(&self, island: PendingIsland) -> Result<(), String> {
+        check_enqueue_conflict(
+            &self.registry.borrow(),
+            &self.elements.borrow(),
+            &self.queued.borrow(),
+            &self.reserved_shared.borrow(),
+            &island,
+        )?;
         self.queued.borrow_mut().push(island);
+        Ok(())
+    }
+
+    /// Validates an entire batch of incoming islands against live/queued/reserved targets and each
+    /// other before enqueuing any of them; leaves `queued` untouched if any target conflicts.
+    pub(super) fn enqueue_batch(&self, islands: Vec<PendingIsland>) -> Result<(), String> {
+        if islands.is_empty() {
+            return Ok(());
+        }
+        canvas::check_batch_duplicates(None, None, &[], &islands)?;
+        {
+            let registry = self.registry.borrow();
+            let elements = self.elements.borrow();
+            let queued = self.queued.borrow();
+            let reserved = self.reserved_shared.borrow();
+            for island in &islands {
+                canvas::visit_island_tree(island, &mut |target| {
+                    target_conflicts_with_live(&registry, &elements, &queued, &reserved, target)
+                })?;
+            }
+        }
+        self.queued.borrow_mut().extend(islands);
         Ok(())
     }
 
@@ -169,33 +285,46 @@ impl IslandManager {
         self.registry.borrow().should_exit_loop() && self.queued.borrow().is_empty()
     }
 
-    /// Registers this manager on `page` so dynamic `mount_island` calls and sibling inline
-    /// `App::canvas_id` apps attach onto this live event loop.
+    /// Registers this manager on `page` so dynamic `mount_island` / `mount_canvas` calls and
+    /// sibling inline `App::canvas_id` / `App::canvas` apps attach onto this live event loop.
     pub(super) fn install_page_host(&self, proxy: &EventLoopProxy<Wake>) {
         let queued = self.queued.clone();
         let registry = self.registry.clone();
+        let elements = self.elements.clone();
+        let reserved = self.reserved_shared.clone();
         let wake_proxy = proxy.clone();
         let check_registry = self.registry.clone();
+        let check_elements = self.elements.clone();
         let check_queued = self.queued.clone();
+        let check_reserved = self.reserved_shared.clone();
         page::set_host(
             Box::new(move |island| {
-                IslandRegistry::validate_canvas_id(&island.canvas_id)?;
-                let dup = registry.borrow().has_canvas(&island.canvas_id)
-                    || queued.borrow().iter().any(|p| p.canvas_id == island.canvas_id);
-                if dup {
-                    return Err(format!("canvas #{} is already mounted by a Rune island", island.canvas_id));
-                }
+                check_enqueue_conflict(
+                    &registry.borrow(),
+                    &elements.borrow(),
+                    &queued.borrow(),
+                    &reserved.borrow(),
+                    &island,
+                )?;
                 queued.borrow_mut().push(island);
                 wake_proxy.send_event(Wake::Islands).ok();
                 Ok(())
             }),
-            Box::new(move |canvas_id, embedded, document| {
-                if let Some(id) = canvas_id
-                    && check_queued.borrow().iter().any(|p| p.canvas_id == id)
-                {
-                    return Err(format!("canvas #{id} is already mounted by a Rune island"));
+            Box::new(move |canvas_id, el, embedded, document| {
+                target_conflicts_with_live(
+                    &check_registry.borrow(),
+                    &check_elements.borrow(),
+                    &check_queued.borrow(),
+                    &check_reserved.borrow(),
+                    canvas::TargetRef { registry_id: canvas_id, canvas: el },
+                )?;
+                if let Some(id) = canvas_id {
+                    check_registry.borrow().can_attach_inline_app(Some(id), embedded, document)
+                } else if el.is_some() {
+                    Ok(check_registry.borrow().can_attach_inline_element(embedded, document))
+                } else {
+                    Ok(false)
                 }
-                check_registry.borrow().can_attach_inline_app(canvas_id, embedded, document)
             }),
         );
     }
@@ -223,6 +352,8 @@ impl IslandManager {
         if let Some(pos) = self.slots.iter().position(|s| s.id == id) {
             let slot = self.slots.swap_remove(pos);
             self.registry.borrow_mut().unregister(slot.id);
+            self.elements.borrow_mut().unregister(slot.id);
+            self.release_shared(slot.id);
             slot.close();
         }
     }
@@ -429,7 +560,10 @@ impl IslandManager {
         self.queued.borrow_mut().clear();
         for slot in std::mem::take(&mut self.slots) {
             self.registry.borrow_mut().unregister(slot.id);
+            self.elements.borrow_mut().unregister(slot.id);
             slot.close();
         }
+        self.elements.borrow_mut().clear();
+        self.reserved_shared.borrow_mut().clear();
     }
 }

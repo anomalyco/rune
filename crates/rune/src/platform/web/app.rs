@@ -33,6 +33,7 @@ pub(super) struct PendingApp {
     pub(super) title: &'static str,
     pub(super) size: (f32, f32),
     pub(super) canvas_id: Option<String>,
+    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) embedded: bool,
     pub(super) document: bool,
     pub(super) fit_height: bool,
@@ -56,6 +57,7 @@ pub(super) struct PendingApp {
     pub(super) compositor_features: wgpu::Features,
     pub(super) shared: Arc<SharedCore>,
     pub(super) initial_windows: Vec<super::islands::PendingIsland>,
+    pub(super) initial_shared_targets: Vec<super::canvas::SharedTarget>,
     pub(super) initial_in_canvas: Vec<crate::AnyWindowSpec>,
     pub(super) initial_overlays: Vec<super::web_math::in_canvas::PendingWebOverlay>,
     pub(super) overlay_defaults: super::web_math::in_canvas::WebOverlayDefaults,
@@ -423,7 +425,11 @@ impl<S: 'static> TypedWebApp<S> {
         })
     }
 
-    pub(super) fn pending(mut app: App<S>) -> Result<PendingApp, String> {
+    pub(super) fn pending(
+        mut app: App<S>,
+        target: Option<super::canvas::CanvasTarget>,
+        canvas: Option<web_sys::HtmlCanvasElement>,
+    ) -> Result<PendingApp, String> {
         let shared_islands_unsupported = !app.web_islands.is_empty()
             && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
         PendingApp::check(
@@ -442,12 +448,21 @@ impl<S: 'static> TypedWebApp<S> {
                 initial_in_canvas.push(window);
             }
         }
+        let initial_shared_targets = super::canvas::resolve_initial_shared_islands(&mut app.web_islands)?;
+        let canvas_id = target
+            .as_ref()
+            .and_then(|t| t.registry_canvas_id().map(str::to_owned));
+        super::canvas::check_batch_duplicates(
+            canvas_id.as_deref(),
+            canvas.as_ref(),
+            &initial_shared_targets,
+            &initial_windows,
+        )?;
         let document = app.web_document;
         let automation = resolve_web_automation(app.web_automation);
-        let embedded = app.web_inline() && !document;
+        let embedded = target.is_some() && (app.fit_content_height || !app.full_viewport) && !document;
         let title = app.spec.title;
         let size = app.spec.size;
-        let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
         let transparent = app.window_options.transparent;
         let click_through_empty = app.click_through_empty;
@@ -468,10 +483,11 @@ impl<S: 'static> TypedWebApp<S> {
         let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
         let shared = app.shared.core.clone();
         #[cfg(debug_assertions)]
-        let dev_state_key = app
-            .dev_state
-            .is_some()
-            .then(|| super::dev_state::storage_key(title, canvas_id.as_deref()));
+        let dev_state_key = app.dev_state.is_some().then(|| {
+            let display_id = target.as_ref().map(super::canvas::CanvasTarget::display_canvas_id);
+            let id_ref = display_id.as_deref().filter(|id| !id.trim().is_empty());
+            super::dev_state::storage_key(title, id_ref)
+        });
         #[cfg(debug_assertions)]
         let restore_key = dev_state_key.clone();
         let start = Self::build_start(
@@ -486,6 +502,7 @@ impl<S: 'static> TypedWebApp<S> {
             title,
             size,
             canvas_id,
+            canvas,
             embedded,
             document,
             fit_height,
@@ -508,6 +525,7 @@ impl<S: 'static> TypedWebApp<S> {
             compositor_features,
             shared,
             initial_windows,
+            initial_shared_targets,
             initial_in_canvas,
             initial_overlays,
             overlay_defaults,
