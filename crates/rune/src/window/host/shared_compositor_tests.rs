@@ -694,8 +694,13 @@ fn drive_compositor_frame<S: 'static>(
             crate::frame::host_step::sync_effect_slices(renderer, rt);
             let paint = rt.paint_buffers_mut();
             renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
-            let has_shadow = renderer.core.held_instances(rt.paint_count(), rt.instances.len()).is_some();
-            rt.frame.set_default_ui_prepared(true, has_shadow);
+            if renderer.core.held_instances(rt.paint_count(), rt.instances.len()).is_some() {
+                let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+                rt.frame.latch_default_ui_prepared(
+                    renderer.core.prepare_seq(), size, clear, renderer.fade_stops(),
+                    renderer.srgb_blend(), rt.paint_count(), rt.instances.len(),
+                );
+            }
         }
     }
     {
@@ -734,7 +739,7 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
     let size = (320u32, 240u32);
 
     #[derive(Clone, Copy)]
-    enum CompAction { DrawUi, SkipDrawUi, PrepareThenDrawUi, FrameScaledThenDrawUi, PaintFrameScaledThenDrawUi }
+    enum CompAction { DrawUi, SkipDrawUi, PrepareThenDrawUi, DirectUiPrepareThenDrawUi, MutateSizeThenDrawUi, FrameScaledThenDrawUi, PaintFrameScaledThenDrawUi }
     struct SceneState { scroll_y: f32, badge_on: bool }
 
     fn scene_view(s: &SceneState, _: &mut Cx<SceneState>) -> El {
@@ -758,13 +763,21 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
                 CompAction::DrawUi => f.draw_ui(),
                 CompAction::SkipDrawUi => {}
                 CompAction::PrepareThenDrawUi => { f.prepare_ui(); f.draw_ui(); }
+                CompAction::DirectUiPrepareThenDrawUi => {
+                    let paint = f.rt.paint_buffers_mut();
+                    f.ui.prepare(f.device, f.queue, paint.atlas, paint.instances, f.size);
+                    f.draw_ui();
+                }
+                CompAction::MutateSizeThenDrawUi => { f.size = (160, 120); f.draw_ui(); }
                 CompAction::FrameScaledThenDrawUi => {
-                    let _ = f.draw_ui_at_scale(&self.scaled.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Clear(wgpu::Color::BLACK), 1.0);
+                    f.draw_ui_at_scale(&self.scaled.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Clear(wgpu::Color::BLACK), 1.0)
+                        .expect("draw_ui_at_scale");
                     f.draw_ui();
                 }
                 CompAction::PaintFrameScaledThenDrawUi => {
                     let mut pf = f.paint_frame();
-                    let _ = pf.draw_ui_at_scale(&self.scaled.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Clear(wgpu::Color::BLACK), 1.0);
+                    pf.draw_ui_at_scale(&self.scaled.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Clear(wgpu::Color::BLACK), 1.0)
+                        .expect("paint_frame draw_ui_at_scale");
                     pf.draw_ui();
                 }
             }
@@ -838,12 +851,18 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
     app.rt.update(|s, tx| { s.badge_on = !s.badge_on; tx.instant(); });
     let _ = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[2], size, preserving);
     assert!(!app.rt().frame.default_ui_prepared());
-    for (idx, act) in [(9usize, CompAction::PrepareThenDrawUi), (10, CompAction::FrameScaledThenDrawUi), (11, CompAction::PaintFrameScaledThenDrawUi)] {
+    for (idx, act) in [
+        (9usize, CompAction::PrepareThenDrawUi), (10, CompAction::DirectUiPrepareThenDrawUi),
+        (11, CompAction::MutateSizeThenDrawUi), (12, CompAction::FrameScaledThenDrawUi), (13, CompAction::PaintFrameScaledThenDrawUi),
+    ] {
         *action.lock().unwrap() = act;
         app.rt.update(|s, tx| { s.badge_on = !s.badge_on; tx.instant(); });
         let before = renderer.core.uploads.prefix_stats.frames_total;
-        let _ = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[idx % 3], size, preserving);
-        assert!(renderer.core.uploads.prefix_stats.frames_total - before >= 2, "custom upload/scaled draw must clear latch");
+        let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[idx % 3], size, preserving);
+        assert!(renderer.core.uploads.prefix_stats.frames_total - before >= 2, "step {idx}: must fail closed");
+        if matches!(act, CompAction::MutateSizeThenDrawUi) {
+            assert_eq!(out.drawn, Err("not armed"), "mutated f.size must disarm stale armed damage");
+        }
     }
 }
 

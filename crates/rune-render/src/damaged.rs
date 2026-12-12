@@ -416,9 +416,9 @@ impl Renderer {
     }
 
     /// Disarms any pending partial-damage rectangles before encoding a forced whole-frame draw
-    /// (such as Win32 drag-resize into a shared target) without advancing `RetainedState::Behind`
-    /// frame expiry — the completed frame still reports once via [`Self::damage_drawn`].
-    #[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+    /// (such as Win32 drag-resize into a shared target or a compositor target/clear mismatch)
+    /// without advancing `RetainedState::Behind` frame expiry — the completed frame still reports
+    /// once via [`Self::damage_drawn`].
     pub fn disarm_damage(&self) {
         let mut d = lock(&self.damage);
         d.armed.clear();

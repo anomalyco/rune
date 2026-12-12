@@ -396,13 +396,11 @@ pub(super) fn collect_gap_pairs(
     }
     let mut old_cands = [(0usize, 0u64); MAX_GAP_CANDIDATES];
     let mut old_n = 0usize;
-    let new_gap_hashes = &new_hashes[new_gap.clone()];
-    let old_gap_hashes = &old_hashes[old_gap.clone()];
     for i in old_gap {
         let h = old_hashes[i];
         if counts[&h].0 == 1
             && is_flat_opaque_rect(&old[i])
-            && !new_gap_hashes.contains(&h)
+            && !new_hashes.contains(&h)
             && !out.iter().any(|p| p.old_hash == h)
             && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
         {
@@ -422,7 +420,7 @@ pub(super) fn collect_gap_pairs(
         let h = new_hashes[j];
         if counts[&h].0 == -1
             && is_flat_opaque_rect(&new[j])
-            && !old_gap_hashes.contains(&h)
+            && !old_hashes.contains(&h)
             && !out.iter().any(|p| p.new_hash == h)
             && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
         {

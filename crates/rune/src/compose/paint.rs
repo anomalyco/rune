@@ -6,7 +6,7 @@ use super::Frame;
 use crate::frame::stage::{FrameStage, StageGuard};
 use crate::render::pose::{PoseArmInput, StagedPoseOp};
 use crate::render::{Instance, Renderer};
-use crate::runtime::RuntimeCore;
+use crate::runtime::{PreparedUiConsume, RuntimeCore};
 
 /// Reconciled default UI render pass shared by [`Frame::draw_ui`] and host `draw_ui`: consumes any
 /// staged one-shot retained pose operation (validating content revision and single-layer identity
@@ -32,9 +32,24 @@ pub(crate) fn draw_default_ui(
         .core
         .held_instances(rt.paint_count(), rt.instances.len())
         .is_some();
-    if rt.frame.take_default_ui_prepared(shadow_matches) {
-        renderer.draw(encoder, target, clear);
-        return;
+    match rt.frame.take_default_ui_prepared(
+        renderer.core.prepare_seq(),
+        size,
+        clear,
+        renderer.fade_stops(),
+        renderer.srgb_blend(),
+        rt.paint_count(),
+        rt.instances.len(),
+        shadow_matches,
+    ) {
+        PreparedUiConsume::Ready => {
+            renderer.draw(encoder, target, clear);
+            return;
+        }
+        PreparedUiConsume::TargetMismatch => {
+            renderer.core.disarm_damage();
+        }
+        PreparedUiConsume::NotPrepared | PreparedUiConsume::UploadChanged => {}
     }
     {
         let _upload = StageGuard::enter(FrameStage::Upload);

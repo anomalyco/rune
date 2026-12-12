@@ -25,6 +25,34 @@ fn sorted_count(sorted: &[(u64, usize)], h: u64) -> usize {
     sorted[lo..].iter().take_while(|&&(x, _)| x == h).count()
 }
 
+/// Returns `true` when `needle` does not appear byte-identically at any unchanged index outside
+/// `diffs` (matching `diff.rs`'s middle-slice uniqueness guard `!new_hashes.contains(&h)` /
+/// `!old_hashes.contains(&h)` so duplicate unchanged instances stay in exact parity).
+fn absent_outside_diffs(slice: &[Instance], diffs: &[usize], needle: &Instance) -> bool {
+    let needle_bytes = bytemuck::bytes_of(needle);
+    let mut cursor = 0usize;
+    for &d in diffs {
+        for inst in &slice[cursor..d] {
+            if inst.params[1] == needle.params[1]
+                && inst.rect == needle.rect
+                && bytemuck::bytes_of(inst) == needle_bytes
+            {
+                return false;
+            }
+        }
+        cursor = d + 1;
+    }
+    for inst in &slice[cursor..] {
+        if inst.params[1] == needle.params[1]
+            && inst.rect == needle.rect
+            && bytemuck::bytes_of(inst) == needle_bytes
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Pairs unique (`+1` / `-1`) same-style opaque `Kind::Rect` instances within one contiguous run
 /// of mismatched indices (`diffs[run_start..run_end]`), enforcing strictly increasing
 /// `(old_idx, new_idx)` painter order to mirror `flat_rect::collect_gap_pairs`.
@@ -55,6 +83,7 @@ fn collect_run_pairs(
             if is_unique_old(h)
                 && !out.iter().any(|p| p.old_hash == h)
                 && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
+                && absent_outside_diffs(old, diffs, &old[idx])
             {
                 old_cands[old_n] = (idx, h);
                 old_n += 1;
@@ -65,6 +94,7 @@ fn collect_run_pairs(
             if is_unique_new(h)
                 && !out.iter().any(|p| p.new_hash == h)
                 && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
+                && absent_outside_diffs(new, diffs, &new[idx])
             {
                 new_cands[new_n] = (idx, h);
                 new_n += 1;

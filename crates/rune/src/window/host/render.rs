@@ -590,11 +590,25 @@ pub(super) fn prepare_window_render(
         if invalidated {
             rt.invalidate();
         }
-        let has_shadow = renderer
-            .core
-            .held_instances(rt.paint_count(), rt.instances.len())
-            .is_some();
-        rt.frame.set_default_ui_prepared(!invalidated, has_shadow);
+        let has_shadow = !invalidated
+            && renderer
+                .core
+                .held_instances(rt.paint_count(), rt.instances.len())
+                .is_some();
+        if has_shadow {
+            let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+            rt.frame.latch_default_ui_prepared(
+                renderer.core.prepare_seq(),
+                size,
+                clear,
+                renderer.fade_stops(),
+                renderer.srgb_blend(),
+                rt.paint_count(),
+                rt.instances.len(),
+            );
+        } else {
+            rt.frame.clear_default_ui_prepared();
+        }
         !invalidated
     } else {
         false
