@@ -255,7 +255,7 @@ pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 pub use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
     OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, OverlaySupport, WaylandSurface,
+    OverlayPlacement, OverlaySupport, PointerEdgePolicy, WaylandSurface,
 };
 pub use overlay::sizing::ContentSizing;
 pub use overlay::wayland_layer::{ExclusiveZone, WaylandLayer};

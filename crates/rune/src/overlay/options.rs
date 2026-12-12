@@ -215,6 +215,51 @@ impl OverlayPlacement {
     }
 }
 
+/// How a pointer-anchored overlay ([`OverlayPlacement::FollowPointer`] or
+/// [`OverlayPlacement::AtPointer`]) behaves when its preferred offset position crosses a display
+/// edge.
+///
+/// Configured via [`OverlaySpec::pointer_edge`] and updated live via
+/// [`OverlayHandle::set_pointer_edge`](crate::OverlayHandle::set_pointer_edge). Ignored by
+/// non-pointer placements (`Edge`, `Rect`, `FullScreen`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PointerEdgePolicy {
+    /// Keep the entire overlay inside the display's usable bounds (work area on Windows), sliding
+    /// it inward along any overflowing axis (the default).
+    #[default]
+    Clamp,
+    /// Try the preferred side (`pointer + offset`) on each axis independently; if that overflows
+    /// the display's usable bounds (work area on Windows), mirror that axis to the opposite side
+    /// (`pointer - offset - size`), falling back to clamping when neither side fits.
+    Flip,
+    /// Preserve exact 1:1 `pointer + offset` alignment right up to all four display edges
+    /// (including over the Windows taskbar) so the overlay may partially extend past the monitor
+    /// boundary. Clamps the pointer coordinate itself to the display's bounds so overlays pinned
+    /// to a fixed display do not drift onto adjacent monitors.
+    AllowOverflow,
+}
+
+impl PointerEdgePolicy {
+    #[inline]
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::Clamp => 0,
+            Self::Flip => 1,
+            Self::AllowOverflow => 2,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Flip,
+            2 => Self::AllowOverflow,
+            _ => Self::Clamp,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverlayLevel {
     #[default]
@@ -409,6 +454,7 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) suspend_during_file_dialog: bool,
     pub(crate) release_after: Option<std::time::Duration>,
     pub(crate) renderer: crate::RendererKind,
+    pub(crate) pointer_edge: PointerEdgePolicy,
     pub(crate) sizing: crate::ContentSizing,
     pub(crate) min_size: Option<(f32, f32)>,
     pub(crate) max_size: Option<(f32, f32)>,
@@ -558,9 +604,37 @@ impl OverlayCapabilities {
     }
 }
 
-/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
-/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
-pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
+#[inline]
+fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: PointerEdgePolicy) -> f32 {
+    match policy {
+        PointerEdgePolicy::Clamp => (p + d).clamp(0.0, max_pos),
+        PointerEdgePolicy::Flip => {
+            let primary = p + d;
+            if primary >= 0.0 && primary + len <= area_len {
+                primary
+            } else {
+                let flipped = p - d - len;
+                if flipped >= 0.0 && flipped + len <= area_len {
+                    flipped
+                } else {
+                    primary.clamp(0.0, max_pos)
+                }
+            }
+        }
+        PointerEdgePolicy::AllowOverflow => p.clamp(0.0, area_len) + d,
+    }
+}
+
+/// Places an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`
+/// according to `policy`. Falls back to centering inside `area` when `pointer` is absent or
+/// non-finite.
+pub(crate) fn place_at_pointer(
+    size: (f32, f32),
+    offset: (f32, f32),
+    pointer: Option<(f32, f32)>,
+    area: (f32, f32),
+    policy: PointerEdgePolicy,
+) -> (f32, f32) {
     let w = if size.0.is_finite() { size.0.max(1.0) } else { 1.0 };
     let h = if size.1.is_finite() { size.1.max(1.0) } else { 1.0 };
     let aw = if area.0.is_finite() && area.0 > 0.0 { area.0 } else { 0.0 };
@@ -571,21 +645,37 @@ pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Op
         Some((px, py)) if px.is_finite() && py.is_finite() => {
             let dx = if offset.0.is_finite() { offset.0 } else { 0.0 };
             let dy = if offset.1.is_finite() { offset.1 } else { 0.0 };
-            ((px + dx).clamp(0.0, max_x), (py + dy).clamp(0.0, max_y))
+            (
+                place_axis(px, dx, w, aw, max_x, policy),
+                place_axis(py, dy, h, ah, max_y, policy),
+            )
         }
         _ => (max_x / 2.0, max_y / 2.0),
     }
 }
 
+/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
+/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
+    place_at_pointer(size, offset, pointer, area, PointerEdgePolicy::Clamp)
+}
+
 /// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
-/// for `OverlayPlacement::AtPointer`.
-pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32), pointer: Option<(f32, f32)>) -> [f32; 4] {
+/// and `policy` for `OverlayPlacement::AtPointer` / `OverlayPlacement::FollowPointer`.
+pub(crate) fn local_rect_with_pointer_policy(
+    at: crate::overlay::Placement,
+    placement: Option<OverlayPlacement>,
+    area: (f32, f32),
+    pointer: Option<(f32, f32)>,
+    policy: PointerEdgePolicy,
+) -> [f32; 4] {
     let (edge, margin, align, inset) = match placement {
         Some(OverlayPlacement::FullScreen) => return [0.0, 0.0, area.0, area.1],
         Some(OverlayPlacement::Rect { x, y, width, height }) => return [x, y, width.max(1.0), height.max(1.0)],
         Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
             let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
-            let (x, y) = clamp_at_pointer((w, h), offset, pointer, area);
+            let (x, y) = place_at_pointer((w, h), offset, pointer, area, policy);
             return [x, y, w, h];
         }
         Some(OverlayPlacement::Edge { edge, margin, align, inset }) => (edge, margin, align, inset),
@@ -611,6 +701,12 @@ pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: 
         ),
     };
     [x, y, w, h]
+}
+
+/// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
+/// for `OverlayPlacement::AtPointer` / `OverlayPlacement::FollowPointer` with `PointerEdgePolicy::Clamp`.
+pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32), pointer: Option<(f32, f32)>) -> [f32; 4] {
+    local_rect_with_pointer_policy(at, placement, area, pointer, PointerEdgePolicy::Clamp)
 }
 
 /// Bounds in logical points, local to a display. Also shared by native placement tests.

@@ -267,24 +267,26 @@ fn contains_appkit_rect(r: NSRect, pointer: NSPoint) -> bool {
 }
 
 /// Computes the AppKit bottom-up `NSRect` for a `FollowPointer` overlay of logical `size`
-/// clamped inside `screen_frame` for an event-time AppKit screen pointer `pt`. Projects points
-/// from adjacent screens into `screen_frame` before clamping so crossing monitors pins smoothly
-/// against the nearest edge instead of centering.
+/// inside `screen_frame` for an event-time AppKit screen pointer `pt` under `policy`. Projects
+/// points from adjacent screens into `screen_frame` before applying `policy` so crossing monitors
+/// pins smoothly against the nearest edge instead of centering.
 pub(super) fn follow_rect_in_appkit_screen(
     screen_frame: NSRect,
     size: NSSize,
     offset: (f32, f32),
     pt: NSPoint,
+    policy: crate::PointerEdgePolicy,
 ) -> NSRect {
     let local = (
         (pt.x - screen_frame.origin.x) as f32,
         (screen_frame.origin.y + screen_frame.size.height - pt.y) as f32,
     );
-    let (lx, ly) = crate::overlay::options::clamp_at_pointer(
+    let (lx, ly) = crate::overlay::options::place_at_pointer(
         (size.width as f32, size.height as f32),
         offset,
         Some(local),
         (screen_frame.size.width as f32, screen_frame.size.height as f32),
+        policy,
     );
     NSRect::new(
         NSPoint::new(
@@ -337,11 +339,11 @@ pub(super) fn overlay_screen_area_on(options: &OverlayOptions, previous: Option<
 }
 
 pub(super) fn overlay_rect_on(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>) -> Option<NSRect> {
-    overlay_rect_on_sized(at, options, previous, crate::ContentSizing::Fixed)
+    overlay_rect_on_sized(at, options, previous, crate::ContentSizing::Fixed, crate::PointerEdgePolicy::Clamp)
 }
 
-pub(super) fn overlay_rect_on_sized(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>, sizing: crate::ContentSizing) -> Option<NSRect> {
-    overlay_rect_on_sized_with(at, options, previous, sizing, false)
+pub(super) fn overlay_rect_on_sized(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) -> Option<NSRect> {
+    overlay_rect_on_sized_with(at, options, previous, sizing, false, policy)
 }
 
 pub(super) fn overlay_rect_on_sized_with(
@@ -350,6 +352,7 @@ pub(super) fn overlay_rect_on_sized_with(
     previous: Option<u32>,
     sizing: crate::ContentSizing,
     prefer_previous: bool,
+    policy: crate::PointerEdgePolicy,
 ) -> Option<NSRect> {
     let frame = target_screen(options, previous, prefer_previous)?.frame();
     let pointer = match options.placement {
@@ -369,12 +372,13 @@ pub(super) fn overlay_rect_on_sized_with(
         }
         _ => None,
     };
-    let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer(
+    let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer_with_policy(
         at,
         options.placement,
         (frame.size.width as f32, frame.size.height as f32),
         sizing,
         pointer,
+        policy,
     );
     Some(NSRect::new(NSPoint::new(frame.origin.x + x as f64, frame.origin.y + frame.size.height - (y + h) as f64), NSSize::new(w as f64, h as f64)))
 }

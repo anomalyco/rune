@@ -442,7 +442,7 @@ impl AnyHost for OverlayHost {
                 if size != core.at.size {
                     core.resized(app, _event_loop);
                 } else if let Some(panel) = &core.panel {
-                    panel.place_sized(core.at, &core.options, core.sizing.mode);
+                    panel.place_sized(core.at, &core.options, core.sizing.mode, core.pointer_edge);
                 }
                 core.sync_live_origin(app.rt_mut());
             } else if core.position_owner.is_managed()
@@ -452,7 +452,7 @@ impl AnyHost for OverlayHost {
                 if !origin_moved
                     && let Some(panel) = &core.panel
                 {
-                    panel.place_follow(core.at, &core.options, core.sizing.mode);
+                    panel.place_follow(core.at, &core.options, core.sizing.mode, core.pointer_edge);
                 }
                 core.sync_live_origin(app.rt_mut());
             } else if origin_moved {

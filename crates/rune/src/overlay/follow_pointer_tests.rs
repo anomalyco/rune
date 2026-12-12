@@ -352,3 +352,145 @@ fn headless_follow_pointer_tracks_clamps_across_displays_migrates_and_centers_wh
     );
     assert_eq!(desktop.place(&req_follow, (100.0, 40.0)), desktop.place(&req_at, (100.0, 40.0)));
 }
+
+#[test]
+fn pointer_edge_policy_headless_live_switch_zero_rebuilds_fit_resize_and_pinning() {
+    use crate::PointerEdgePolicy;
+
+    fn fit_card(wide: &bool, _: &mut Cx<bool>) -> El {
+        let (w, h) = if *wide { (260.0, 120.0) } else { (120.0, 40.0) };
+        crate::el().key("card").size(w, h)
+    }
+
+    let script = json!({
+        "displays": [
+            { "id": 1, "name": "Primary", "frame": [0, 0, 1000, 600], "scale": 1.0, "primary": true },
+            { "id": 2, "name": "Right",   "frame": [1000, 0, 1000, 600], "scale": 1.0, "primary": false }
+        ],
+        "pointer": [900, 540],
+        "events": []
+    });
+    let mut desktop = VirtualDesktop::from_script(Some(&script), 1.0).unwrap();
+    let app_spec = AppSpec::new("host", (400.0, 300.0), || (), |_: &(), _| crate::el());
+
+    // 1. Live `set_pointer_edge` on a Fixed + OverlayInput::None overlay moves with 0 view rebuilds.
+    let fixed_spec = OverlaySpec::new("indicator", (120.0, 40.0), badge_view)
+        .pointer_edge(PointerEdgePolicy::Clamp)
+        .options(OverlayOptions {
+            display: DisplayTarget::Primary,
+            follow_pointer: false,
+            placement: Some(OverlayPlacement::FollowPointer { offset: (16.0, 16.0) }),
+            input: OverlayInput::None,
+            ..Default::default()
+        });
+    let (fixed_host, fixed_handle) =
+        OverlayHost::new(fixed_spec, 0u32, &app_spec, AppOverlayDefaults::default());
+    assert_eq!(fixed_handle.pointer_edge(), PointerEdgePolicy::Clamp);
+    let mut fixed = HeadlessOverlay::prepare(
+        fixed_host,
+        &Args::default(),
+        false,
+        true,
+        None,
+        1.0,
+        true,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    fixed.drain(&desktop, 0.0);
+    // Clamped at bottom-right: (1000 - 120 = 880, 540 + 16 = 556 fits since 556 + 40 = 596 <= 600).
+    assert_eq!(fixed.frame(), [880.0, 556.0, 120.0, 40.0]);
+    let commits_before = fixed.rt().stats.commits;
+
+    // Switch live to Flip: X flips to 900 - 16 - 120 = 764, Y stays 556; 0 view rebuilds.
+    fixed_handle.set_pointer_edge(PointerEdgePolicy::Flip);
+    assert_eq!(fixed_handle.pointer_edge(), PointerEdgePolicy::Flip);
+    fixed.drain(&desktop, 0.016);
+    assert_eq!(fixed.frame(), [764.0, 556.0, 120.0, 40.0]);
+    assert_eq!(fixed.rt().stats.commits, commits_before, "live Flip switch must cause 0 view rebuilds");
+
+    // Switch live to AllowOverflow: preserves 1:1 pointer + offset (916, 556) even past right edge; 0 rebuilds.
+    fixed_handle.set_pointer_edge(PointerEdgePolicy::AllowOverflow);
+    assert_eq!(fixed_handle.pointer_edge(), PointerEdgePolicy::AllowOverflow);
+    fixed.drain(&desktop, 0.032);
+    assert_eq!(fixed.frame(), [916.0, 556.0, 120.0, 40.0]);
+    assert_eq!(fixed.rt().stats.commits, commits_before, "live AllowOverflow switch must cause 0 view rebuilds");
+
+    // Pointer crosses onto Display 2 while follow_pointer: false -> stays pinned to Primary's edge + offset (1016, 216).
+    desktop.pointer = Some((1500.0, 200.0));
+    fixed.drain(&desktop, 0.048);
+    assert_eq!(fixed.frame(), [1016.0, 216.0, 120.0, 40.0]);
+    assert_eq!(fixed.rt().stats.commits, commits_before, "AllowOverflow tracking must stay at 0 rebuilds");
+
+    // 2. ContentSizing::Fit + Flip re-evaluates flip when content grows at the same pointer position.
+    desktop.pointer = Some((820.0, 460.0));
+    let fit_spec = OverlaySpec::new("fit-card", (120.0, 40.0), fit_card)
+        .sizing(ContentSizing::Fit)
+        .pointer_edge(PointerEdgePolicy::Flip)
+        .options(OverlayOptions {
+            display: DisplayTarget::Primary,
+            follow_pointer: false,
+            placement: Some(OverlayPlacement::FollowPointer { offset: (16.0, 16.0) }),
+            input: OverlayInput::None,
+            ..Default::default()
+        });
+    let (fit_host, fit_handle) =
+        OverlayHost::new(fit_spec, false, &app_spec, AppOverlayDefaults::default());
+    assert_eq!(fit_handle.pointer_edge(), PointerEdgePolicy::Flip);
+    let mut fit_ov = HeadlessOverlay::prepare(
+        fit_host,
+        &Args::default(),
+        false,
+        true,
+        None,
+        1.0,
+        true,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+
+    // Compact (120x40) at (820, 460) + (16, 16) = (836, 476): fits directly (956 <= 1000, 516 <= 600).
+    fit_ov.drain(&desktop, 0.064);
+    assert_eq!(fit_ov.frame(), [836.0, 476.0, 120.0, 40.0]);
+
+    // Grow to (260x120) at the same pointer (820, 460): primary (836 + 260 = 1096 > 1000) overflows X
+    // while Y (476 + 120 = 596 <= 600) still fits -> flips X to 820 - 16 - 260 = 544, keeps Y = 476!
+    fit_handle.update(|wide, _| *wide = true);
+    fit_ov.drain(&desktop, 0.08);
+    assert_eq!(fit_ov.frame(), [544.0, 476.0, 260.0, 120.0]);
+
+    // 3. UnderPointer + follow_pointer: false + AllowOverflow stays pinned to Display 1 when cursor moves to Display 2.
+    desktop.pointer = Some((150.0, 100.0));
+    let pinned_spec = OverlaySpec::new("pinned-overflow", (100.0, 40.0), badge_view)
+        .pointer_edge(PointerEdgePolicy::AllowOverflow)
+        .options(OverlayOptions {
+            display: DisplayTarget::UnderPointer,
+            follow_pointer: false,
+            placement: Some(OverlayPlacement::FollowPointer { offset: (10.0, 10.0) }),
+            input: OverlayInput::None,
+            ..Default::default()
+        });
+    let (pinned_host, _) =
+        OverlayHost::new(pinned_spec, 0u32, &app_spec, AppOverlayDefaults::default());
+    let mut pinned = HeadlessOverlay::prepare(
+        pinned_host,
+        &Args::default(),
+        false,
+        true,
+        None,
+        1.0,
+        true,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    pinned.drain(&desktop, 0.1);
+    assert_eq!(pinned.frame(), [160.0, 110.0, 100.0, 40.0]);
+
+    desktop.pointer = Some((1350.0, 200.0));
+    pinned.drain(&desktop, 0.116);
+    assert_eq!(
+        pinned.frame(),
+        [1010.0, 210.0, 100.0, 40.0],
+        "AllowOverflow with follow_pointer: false must pin to Display 1's edge + offset instead of drifting onto Display 2",
+    );
+}

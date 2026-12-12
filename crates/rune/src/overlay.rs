@@ -366,6 +366,7 @@ pub(in crate::overlay) struct OverlayCore {
     presence: Presence,
     animate_reveal: bool, // `OverlaySpec::animate_reveal`
     options: OverlayOptions,
+    pub(in crate::overlay) pointer_edge: crate::PointerEdgePolicy,
     canvas_size: (f32, f32),
     name: &'static str,
     at: Placement,

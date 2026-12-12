@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use crate::el::Tx;
 use crate::overlay::{
     Availability, KeyRequest, OverlayHandle, OverlaySpec, Placement, Shared, Visibility,
-    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer},
+    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer_policy},
 };
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::text::TextSystem;
@@ -124,11 +124,18 @@ impl PendingWebOverlay {
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
             core.set_renderer_kind(crate::RendererKind::Cpu);
         }
+        {
+            let q = crate::sync::lock_unpoisoned(&shared.core.requests);
+            if q.pointer_edge.is_none() {
+                shared.core.pointer_edge.store(spec.pointer_edge.to_u8(), Ordering::Release);
+            }
+        }
         Self(Box::new(TypedInCanvasOverlay {
             name: spec.name,
             shared,
             at,
             options: spec.options,
+            pointer_edge: spec.pointer_edge,
             interactive: spec.interactive,
             level,
             keys,
@@ -199,6 +206,7 @@ struct TypedInCanvasOverlay<T: 'static> {
     shared: Arc<Shared<T>>,
     at: Placement,
     options: OverlayOptions,
+    pointer_edge: crate::PointerEdgePolicy,
     interactive: bool,
     level: OverlayLevel,
     keys: KeyPolicy,
@@ -216,7 +224,13 @@ struct TypedInCanvasOverlay<T: 'static> {
 
 impl<T: 'static> TypedInCanvasOverlay<T> {
     fn sync_rect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool {
-        let next = local_rect_with_pointer(self.at, self.options.placement, canvas, pointer);
+        let next = local_rect_with_pointer_policy(
+            self.at,
+            self.options.placement,
+            canvas,
+            pointer,
+            self.pointer_edge,
+        );
         let next = [next[0], next[1], sanitize_dim(next[2]), sanitize_dim(next[3])];
         let moved = self.rect != next;
         self.rect = next;
@@ -356,6 +370,10 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         }
         if let Some(placement) = req.placement {
             self.options.placement = placement;
+            geometry_dirty = true;
+        }
+        if let Some(policy) = req.pointer_edge {
+            self.pointer_edge = policy;
             geometry_dirty = true;
         }
         if let Some(edge) = req.edge {

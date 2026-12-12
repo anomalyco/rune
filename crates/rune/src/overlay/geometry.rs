@@ -242,6 +242,7 @@ impl OverlayCore {
         if let Some(panel) = &self.panel {
             let track = crate::platform::macos::FollowTrack::from_options(
                 &self.options,
+                self.pointer_edge,
                 self.position_owner.is_managed(),
             );
             panel.set_follow_mode(mode, track);
@@ -274,7 +275,7 @@ impl OverlayCore {
     ) -> Option<winit::dpi::PhysicalPosition<i32>> {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {
-            panel.place_sized(self.at, &self.options, self.sizing.mode);
+            panel.place_sized(self.at, &self.options, self.sizing.mode, self.pointer_edge);
             return None;
         }
         let sampled = self.follow_pointer_sample();
@@ -285,9 +286,16 @@ impl OverlayCore {
                 self.at,
                 &self.options,
                 sampled,
+                self.pointer_edge,
             )
         } else {
-            placement::position_with_pointer(event_loop, self.at, &self.options, sampled)
+            placement::position_with_pointer(
+                event_loop,
+                self.at,
+                &self.options,
+                sampled,
+                self.pointer_edge,
+            )
         };
         if let Some(p) = pos {
             window.set_outer_position(p);
@@ -540,6 +548,7 @@ impl OverlayCore {
             self.at,
             &self.options,
             Some(point),
+            self.pointer_edge,
         ) else {
             return;
         };

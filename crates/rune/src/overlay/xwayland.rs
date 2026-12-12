@@ -15,6 +15,7 @@ impl OverlayCore {
             self.name,
             self.at,
             &self.options,
+            self.pointer_edge,
             self.effective_sizing_mode(),
             input,
             wake,
@@ -64,7 +65,7 @@ impl OverlayCore {
         let mode = self.effective_sizing_mode();
         let Some((actual, scale, configured_px, live_scale)) = (match self.surface.live_mut() {
             Some(Live { backing: Backing::Xwayland(surface), config, scale: live_scale, .. }) => {
-                surface.place(self.at, &self.options, mode, event_loop);
+                surface.place(self.at, &self.options, self.pointer_edge, mode, event_loop);
                 Some((surface.logical_size(), surface.scale(), (config.width, config.height), *live_scale))
             }
             _ => None,

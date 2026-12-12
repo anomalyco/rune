@@ -2,7 +2,7 @@ use crate::OverlayPlacement;
 
 use super::{DEFAULT_MAX_PHYS_DIM, layout_limits, resolve_content_size, size_changed};
 #[cfg(target_os = "windows")]
-use super::target_area_px;
+use super::target_area_px_with_policy;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 use super::{WaylandContentResize, plan_wayland_content_resize};
 
@@ -56,8 +56,9 @@ impl crate::overlay::OverlayCore {
                 #[cfg(target_os = "windows")]
                 {
                     let s = m.scale_factor() as f32;
-                    let px = target_area_px(
+                    let px = target_area_px_with_policy(
                         self.options.placement,
+                        self.pointer_edge,
                         (m.size().width, m.size().height),
                         crate::platform::win32::work_area(&m).map(|(_, size)| size),
                     );
@@ -206,7 +207,7 @@ impl crate::overlay::OverlayCore {
                 #[cfg(target_os = "macos")]
                 if let Some(panel) = &self.panel {
                     if self.position_owner.is_managed() {
-                        panel.place_sized_live(self.at, &self.options, self.sizing.mode);
+                        panel.place_sized_live(self.at, &self.options, self.sizing.mode, self.pointer_edge);
                     } else {
                         panel.resize(self.at.size);
                     }
@@ -229,6 +230,7 @@ impl crate::overlay::OverlayCore {
                             self.at,
                             &self.options,
                             self.follow_pointer_sample(),
+                            self.pointer_edge,
                         ) {
                             crate::platform::win32::set_window_rect(&window, (pos.x, pos.y), phys);
                             self.origin = Some(pos);
@@ -315,6 +317,7 @@ impl crate::overlay::OverlayCore {
                 self.at,
                 &self.options,
                 self.follow_pointer_sample(),
+                self.pointer_edge,
             )
         {
             self.origin = Some(pos);

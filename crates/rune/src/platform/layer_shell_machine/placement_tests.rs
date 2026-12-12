@@ -341,3 +341,58 @@ fn span_insets_apply_independent_signed_margins_on_all_four_edges_and_fall_back_
     );
     assert_eq!(rect.margins, (20, 0, 0, 10));
 }
+
+#[test]
+fn pointer_edge_policy_flip_and_allow_overflow_with_and_without_output_area() {
+    use crate::PointerEdgePolicy;
+
+    let at = spec((200.0, 100.0));
+    let area = Some((1000.0, 600.0));
+    let layer = WaylandLayerConfig::default();
+
+    for placement in [
+        Some(OverlayPlacement::AtPointer { offset: (16.0, 16.0) }),
+        Some(OverlayPlacement::FollowPointer { offset: (16.0, 16.0) }),
+    ] {
+        // Near bottom-right corner (900, 540):
+        // Clamp -> (800, 500)
+        let clamped = compute_with_policy(at, placement, layer, area, Some((900.0, 540.0)), PointerEdgePolicy::Clamp);
+        assert_eq!(clamped.margins, (500, 0, 0, 800));
+        assert_eq!(clamped.origin, Some((800.0, 500.0)));
+
+        // Flip -> mirrors both axes: (900 - 16 - 200, 540 - 16 - 100) = (684, 424)
+        let flipped = compute_with_policy(at, placement, layer, area, Some((900.0, 540.0)), PointerEdgePolicy::Flip);
+        assert_eq!(flipped.margins, (424, 0, 0, 684));
+        assert_eq!(flipped.origin, Some((684.0, 424.0)));
+
+        // AllowOverflow -> preserves 1:1 pointer + offset = (916, 556)
+        let overflow = compute_with_policy(at, placement, layer, area, Some((900.0, 540.0)), PointerEdgePolicy::AllowOverflow);
+        assert_eq!(overflow.margins, (556, 0, 0, 916));
+        assert_eq!(overflow.origin, Some((916.0, 556.0)));
+    }
+
+    // Without output_area (None):
+    // Negative offset (-220, -40) at pointer (100, 20): primary = (-120, -20).
+    let neg_place = Some(OverlayPlacement::AtPointer { offset: (-220.0, -40.0) });
+
+    // Clamp floors at 0.
+    let no_area_clamp = compute_with_policy(at, neg_place, layer, None, Some((100.0, 20.0)), PointerEdgePolicy::Clamp);
+    assert_eq!(no_area_clamp.margins, (0, 0, 0, 0));
+
+    // Flip mirrors X (< 0) to 100 - (-220) - 200 = 120 (>= 0), while Y flips to 20 - (-40) - 100 = -40 (< 0) -> falls back to 0.
+    let no_area_flip = compute_with_policy(at, neg_place, layer, None, Some((100.0, 20.0)), PointerEdgePolicy::Flip);
+    assert_eq!(no_area_flip.margins, (0, 0, 0, 120));
+    assert_eq!(no_area_flip.origin, Some((120.0, 0.0)));
+
+    // AllowOverflow keeps signed negative margins (-120, -20).
+    let no_area_overflow = compute_with_policy(at, neg_place, layer, None, Some((100.0, 20.0)), PointerEdgePolicy::AllowOverflow);
+    assert_eq!(no_area_overflow.margins, (-20, 0, 0, -120));
+    assert_eq!(no_area_overflow.origin, Some((-120.0, -20.0)));
+
+    // Unknown pointer still centers with empty anchors under every policy.
+    for policy in [PointerEdgePolicy::Clamp, PointerEdgePolicy::Flip, PointerEdgePolicy::AllowOverflow] {
+        let centered = compute_with_policy(at, neg_place, layer, area, None, policy);
+        assert_eq!(centered.anchor, LayerAnchor::NONE);
+        assert_eq!(centered.margins, (0, 0, 0, 0));
+    }
+}

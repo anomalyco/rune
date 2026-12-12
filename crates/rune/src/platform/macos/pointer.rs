@@ -12,15 +12,21 @@ use super::{Panel, cursor::set_ns_cursor, geometry::{contains_pointer, follow_re
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FollowTrack {
     pub offset: (f32, f32),
+    pub policy: crate::PointerEdgePolicy,
     pub cross_display: bool,
     pub managed: bool,
 }
 
 impl FollowTrack {
-    pub(crate) fn from_options(options: &crate::OverlayOptions, managed: bool) -> Option<Self> {
+    pub(crate) fn from_options(
+        options: &crate::OverlayOptions,
+        policy: crate::PointerEdgePolicy,
+        managed: bool,
+    ) -> Option<Self> {
         match options.placement {
             Some(crate::OverlayPlacement::FollowPointer { offset }) => Some(Self {
                 offset,
+                policy,
                 cross_display: options.follow_pointer
                     && options.display == crate::DisplayTarget::UnderPointer,
                 managed,
@@ -227,6 +233,7 @@ impl PointerState {
             current_frame.size,
             track.offset,
             pt,
+            track.policy,
         );
         if current_frame != next_frame {
             window.setFrame_display(next_frame, false);
@@ -318,7 +325,7 @@ impl Panel {
     }
     pub fn take_origin_dirty(&self) -> bool { self.pointer.origin_dirty.replace(false) }
     pub fn take_display_changed(&self) -> bool { self.pointer.display_changed.replace(false) }
-    pub fn place_follow(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing) {
+    pub fn place_follow(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
         let prefer_previous = !options.follow_pointer;
         let Some(rect) = overlay_rect_on_sized_with(
             at,
@@ -326,6 +333,7 @@ impl Panel {
             self.panel.screen().map(|s| screen_id(&s)),
             sizing,
             prefer_previous,
+            policy,
         ) else { return };
         if self.panel.frame() != rect {
             self.window.setFrame_display(rect, false);
@@ -333,7 +341,7 @@ impl Panel {
             if self.presence.get().visible() { self.pointer.observe(&self.panel, self.wake.as_ref()); }
         }
     }
-    pub fn place_sized_live(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing) {
+    pub fn place_sized_live(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
         let prefer_previous = self.presence.get().visible()
             && !options.follow_pointer
             && options.placement.is_some_and(crate::OverlayPlacement::is_follow_pointer);
@@ -343,6 +351,7 @@ impl Panel {
             self.panel.screen().map(|s| screen_id(&s)),
             sizing,
             prefer_previous,
+            policy,
         ) else { return };
         if self.panel.frame() != rect {
             self.window.setFrame_display(rect, false);

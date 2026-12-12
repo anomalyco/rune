@@ -420,3 +420,125 @@ fn resolve_display_index_keeps_fixed_targets_pinned_and_skips_redundant_sampler(
     );
     assert_eq!(sampled_calls, 1);
 }
+
+#[test]
+fn pointer_edge_policy_covers_all_policies_four_corners_offsets_and_oversized_fallback() {
+    use crate::PointerEdgePolicy;
+    use crate::overlay::options::place_at_pointer;
+
+    let area = (1000.0, 600.0);
+    let size = (200.0, 100.0);
+
+    // Absent or non-finite pointer centers under all three policies.
+    for policy in [PointerEdgePolicy::Clamp, PointerEdgePolicy::Flip, PointerEdgePolicy::AllowOverflow] {
+        assert_eq!(place_at_pointer(size, (16.0, 16.0), None, area, policy), (400.0, 250.0));
+        assert_eq!(
+            place_at_pointer(size, (16.0, 16.0), Some((f32::NAN, 100.0)), area, policy),
+            (400.0, 250.0),
+        );
+    }
+
+    // Positive offset (+16, +16) near all 4 corners:
+    // Top-left (10, 10): fits directly for all policies -> (26, 26).
+    for policy in [PointerEdgePolicy::Clamp, PointerEdgePolicy::Flip, PointerEdgePolicy::AllowOverflow] {
+        assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((10.0, 10.0)), area, policy), (26.0, 26.0));
+    }
+    // Top-right (900, 10): X overflows, Y fits.
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((900.0, 10.0)), area, PointerEdgePolicy::Clamp), (800.0, 26.0));
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((900.0, 10.0)), area, PointerEdgePolicy::Flip), (684.0, 26.0));
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((900.0, 10.0)), area, PointerEdgePolicy::AllowOverflow), (916.0, 26.0));
+    // Bottom-left (10, 540): X fits, Y overflows.
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((10.0, 540.0)), area, PointerEdgePolicy::Clamp), (26.0, 500.0));
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((10.0, 540.0)), area, PointerEdgePolicy::Flip), (26.0, 424.0));
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((10.0, 540.0)), area, PointerEdgePolicy::AllowOverflow), (26.0, 556.0));
+    // Bottom-right (900, 540): both axes overflow.
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((900.0, 540.0)), area, PointerEdgePolicy::Clamp), (800.0, 500.0));
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((900.0, 540.0)), area, PointerEdgePolicy::Flip), (684.0, 424.0));
+    assert_eq!(place_at_pointer(size, (16.0, 16.0), Some((900.0, 540.0)), area, PointerEdgePolicy::AllowOverflow), (916.0, 556.0));
+
+    // Zero offset (0, 0) near bottom-right: Flip places overlay flush to the left/above pointer.
+    assert_eq!(place_at_pointer(size, (0.0, 0.0), Some((900.0, 550.0)), area, PointerEdgePolicy::Flip), (700.0, 450.0));
+    assert_eq!(place_at_pointer(size, (0.0, 0.0), Some((900.0, 550.0)), area, PointerEdgePolicy::AllowOverflow), (900.0, 550.0));
+
+    // Negative offset (-216, -116) near top-left (100, 60): Flip mirrors symmetrically to (116, 76);
+    // AllowOverflow keeps exact (-116, -56).
+    assert_eq!(place_at_pointer(size, (-216.0, -116.0), Some((100.0, 60.0)), area, PointerEdgePolicy::Clamp), (0.0, 0.0));
+    assert_eq!(place_at_pointer(size, (-216.0, -116.0), Some((100.0, 60.0)), area, PointerEdgePolicy::Flip), (116.0, 76.0));
+    assert_eq!(place_at_pointer(size, (-216.0, -116.0), Some((100.0, 60.0)), area, PointerEdgePolicy::AllowOverflow), (-116.0, -56.0));
+
+    // Centered negative offset (-100, -50) near top-left (20, 20): neither primary nor flipped fits,
+    // so Flip falls back to clamping at (0, 0), while AllowOverflow stays at (-80, -30).
+    assert_eq!(place_at_pointer(size, (-100.0, -50.0), Some((20.0, 20.0)), area, PointerEdgePolicy::Flip), (0.0, 0.0));
+    assert_eq!(place_at_pointer(size, (-100.0, -50.0), Some((20.0, 20.0)), area, PointerEdgePolicy::AllowOverflow), (-80.0, -30.0));
+
+    // Oversized overlay (> area) falls back cleanly to (0, 0) under Clamp and Flip.
+    let huge = (1400.0, 900.0);
+    assert_eq!(place_at_pointer(huge, (12.0, 12.0), Some((500.0, 300.0)), area, PointerEdgePolicy::Clamp), (0.0, 0.0));
+    assert_eq!(place_at_pointer(huge, (12.0, 12.0), Some((500.0, 300.0)), area, PointerEdgePolicy::Flip), (0.0, 0.0));
+    assert_eq!(place_at_pointer(huge, (12.0, 12.0), Some((500.0, 300.0)), area, PointerEdgePolicy::AllowOverflow), (512.0, 312.0));
+}
+
+#[test]
+fn pointer_edge_policy_windows_taskbar_work_area_vs_full_display_and_cross_monitor_pinning() {
+    use crate::PointerEdgePolicy;
+    use crate::overlay::sizing::target_area_px_with_policy;
+
+    // 1x monitor with a 48 px bottom taskbar: display = 1920x1080, work_area = 1920x1032.
+    let display = ((0, 0), (1920, 1080));
+    let work = ((0, 0), (1920, 1032));
+    let at = spec(ScreenEdge::Top, 0.0, Align::Start, 0.0, (200.0, 100.0));
+    let follow = Some(OverlayPlacement::FollowPointer { offset: (10.0, 12.0) });
+    let at_ptr = Some(OverlayPlacement::AtPointer { offset: (10.0, 12.0) });
+
+    // Pointer near bottom above taskbar at (500, 960):
+    // primary_y = 972 -> bottom 1072 > 1032 (work_area), so:
+    // - Clamp clamps inside work_area: y = 1032 - 100 = 932
+    // - Flip flips cleanly ABOVE the taskbar: y = 960 - 12 - 100 = 848
+    // - AllowOverflow tracks 1:1 into taskbar region: y = 972
+    for placement in [follow, at_ptr] {
+        assert_eq!(
+            position_in_with_pointer_policy(display, work, 1.0, at, placement, Some((500, 960)), PointerEdgePolicy::Clamp),
+            PhysicalPosition::new(510, 932),
+        );
+        assert_eq!(
+            position_in_with_pointer_policy(display, work, 1.0, at, placement, Some((500, 960)), PointerEdgePolicy::Flip),
+            PhysicalPosition::new(510, 848),
+        );
+        assert_eq!(
+            position_in_with_pointer_policy(display, work, 1.0, at, placement, Some((500, 960)), PointerEdgePolicy::AllowOverflow),
+            PhysicalPosition::new(510, 972),
+        );
+    }
+
+    // Pointer directly ON the bottom taskbar at (500, 1060):
+    // AllowOverflow uses full display bounds (1920x1080) so it tracks 1:1 right over the taskbar.
+    assert_eq!(
+        position_in_with_pointer_policy(display, work, 1.0, at, follow, Some((500, 1060)), PointerEdgePolicy::AllowOverflow),
+        PhysicalPosition::new(510, 1072),
+    );
+    assert_eq!(
+        position_in_with_pointer_policy(display, work, 1.0, at, at_ptr, Some((500, 1060)), PointerEdgePolicy::AllowOverflow),
+        PhysicalPosition::new(510, 1072),
+    );
+
+    // Multi-monitor FollowPointer pinning when cursor crosses onto Monitor 2 (x = 2400, y = 300):
+    // - Clamp & Flip pin to right edge of work_area (1920 - 200 = 1720)
+    // - AllowOverflow clamps pointer to Monitor 1's right edge (1920) + offset (10) = 1930, never drifting to 2410!
+    assert_eq!(
+        position_in_with_pointer_policy(display, work, 1.0, at, follow, Some((2400, 300)), PointerEdgePolicy::Clamp),
+        PhysicalPosition::new(1720, 312),
+    );
+    assert_eq!(
+        position_in_with_pointer_policy(display, work, 1.0, at, follow, Some((2400, 300)), PointerEdgePolicy::Flip),
+        PhysicalPosition::new(1720, 312),
+    );
+    assert_eq!(
+        position_in_with_pointer_policy(display, work, 1.0, at, follow, Some((2400, 300)), PointerEdgePolicy::AllowOverflow),
+        PhysicalPosition::new(1930, 312),
+    );
+
+    // Windows ContentSizing target area respects work_area for Clamp/Flip and full display for AllowOverflow.
+    assert_eq!(target_area_px_with_policy(follow, PointerEdgePolicy::Clamp, (1920, 1080), Some((1920, 1032))), (1920, 1032));
+    assert_eq!(target_area_px_with_policy(follow, PointerEdgePolicy::Flip, (1920, 1080), Some((1920, 1032))), (1920, 1032));
+    assert_eq!(target_area_px_with_policy(follow, PointerEdgePolicy::AllowOverflow, (1920, 1080), Some((1920, 1032))), (1920, 1080));
+}

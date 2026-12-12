@@ -12,6 +12,7 @@ impl OverlayCore {
         at: Placement,
         interactive: bool,
         options: OverlayOptions,
+        pointer_edge: crate::PointerEdgePolicy,
         on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
         macos_level: Option<isize>,
         macos_color_space: crate::MacColorSpace,
@@ -37,6 +38,11 @@ impl OverlayCore {
                     .suspend_during_file_dialog
                     .store(suspend_during_file_dialog, Ordering::Release);
             }
+            if q.pointer_edge.is_none() {
+                shared
+                    .pointer_edge
+                    .store(pointer_edge.to_u8(), Ordering::Release);
+            }
         }
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
@@ -57,6 +63,7 @@ impl OverlayCore {
             presence: Presence::default(),
             animate_reveal,
             options,
+            pointer_edge,
             canvas_size: at.size,
             name,
             at,
