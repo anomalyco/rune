@@ -536,6 +536,14 @@ impl RuntimeCore {
             if self.commit.panic.caught_in_frame() { break; }
         }
     }
+
+    /// Whether a touch gesture has crossed slop into active pan, drag, edge-swipe, selection drag,
+    /// or two-finger pinch/pan (false while a finger is still pending within `TOUCH_SLOP`).
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn touch_gesture_active(&self) -> bool {
+        self.pointer.touch.state.is_active_gesture() || self.pointer.drags_open > 0
+    }
 }
 
 #[cfg(test)]
