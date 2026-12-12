@@ -26,6 +26,8 @@ use std::time::Duration;
 /// `task_role_t` of `<mach/task_policy.h>`.
 pub(super) const TASK_FOREGROUND_APPLICATION: i32 = 1;
 pub(super) const TASK_DEFAULT_APPLICATION: i32 = 7;
+/// `QOS_CLASS_USER_INTERACTIVE` of `<sys/qos.h>`.
+pub(super) const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 const TASK_CATEGORY_POLICY: u32 = 1;
 /// `AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS` of `<bsm/audit_session.h>`.
 const HAS_GRAPHIC_ACCESS: u64 = 0x0010;
@@ -84,25 +86,45 @@ impl Beside {
 /// `RUNE_LAUNCH_PARALLEL` opts bundled `.app` launches back into the parallel path unless
 /// `RUNE_LAUNCH_PLAIN` is set.
 pub(crate) fn begin(takes_activation: bool, warm_launch: bool) -> Result<Beside, String> {
-    // Stay on the main thread by default (and always for bare executables, windowless/accessory
-    // launches, `RUNE_LAUNCH_PLAIN`, or non-graphic sessions like ssh/daemons): racing
-    // `NSApplication.shared` with background CoreGraphics/AppKit calls and `task_policy_set`
-    // can permanently break Dock communication on macOS 27 (generic icons on bare executables and
-    // "Application Not Responding" with missing `applicationDockMenu:` items on bundled `.app`
-    // apps), and eager SF Symbols / CoreText warm-up threads waste memory on windowless launches.
     let plain_env = std::env::var_os("RUNE_LAUNCH_PLAIN").is_some();
     let parallel_env = std::env::var_os("RUNE_LAUNCH_PARALLEL").is_some();
-    if !super::launch_policy::should_parallel_launch_for(
+    begin_with(
         crate::relaunch::bundled(),
+        takes_activation,
+        warm_launch,
+        plain_env,
+        parallel_env,
+    )
+}
+
+pub(super) fn begin_with(
+    is_bundled: bool,
+    takes_activation: bool,
+    warm_launch: bool,
+    plain_env: bool,
+    parallel_env: bool,
+) -> Result<Beside, String> {
+    // Always promote bundled activating launches onto Apple Silicon P-cores synchronously on the
+    // main thread before `NSApplication.shared`, even when off-thread warm-up is disabled: this
+    // makes zero AppKit or SkyLight calls, and `settle()` demotes the role 1 s later if the app
+    // stayed inactive (`open -g`, `open -j`, or focus taken elsewhere).
+    if super::launch_policy::should_promote_foreground(is_bundled, takes_activation) {
+        promote_foreground();
+    }
+    // Stay on the main thread by default (and always for bare executables, windowless/accessory
+    // launches, `RUNE_LAUNCH_PLAIN`, or non-graphic sessions like ssh/daemons): racing
+    // `NSApplication.shared` with background CoreGraphics/AppKit calls can permanently break
+    // Dock communication on macOS 27 (generic icons on bare executables and "Application Not
+    // Responding" with missing `applicationDockMenu:` items on bundled `.app` apps), and eager
+    // SF Symbols / CoreText warm-up threads waste memory on windowless launches.
+    if !super::launch_policy::should_parallel_launch_for(
+        is_bundled,
         plain_env,
         parallel_env,
         warm_launch,
     ) || !graphic_session()
     {
         return if window_server_session() { Ok(Beside { session: None }) } else { Err(NO_SESSION.into()) };
-    }
-    if raises(role(), takes_activation) && set_role(TASK_FOREGROUND_APPLICATION) {
-        RAISED_FROM.store(TASK_DEFAULT_APPLICATION, Ordering::Release);
     }
     let (found, session) = mpsc::channel();
     let asked = std::thread::Builder::new().name("rune-launch-session".into()).spawn(move || {
@@ -255,9 +277,20 @@ fn symbol_image() {
     });
 }
 
-/// The threads' waits are the main thread's: they run at its priority.
+/// Promotes the launching task and current (main) thread onto Apple Silicon performance cores
+/// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) synchronously on the main
+/// thread, without touching AppKit or SkyLight. Records `TASK_DEFAULT_APPLICATION` in
+/// `RAISED_FROM` when the role was raised so [`settle`] gives it back 1 s later if the app
+/// stayed inactive.
+pub(super) fn promote_foreground() {
+    interactive();
+    if raises(role(), true) && set_role(TASK_FOREGROUND_APPLICATION) {
+        RAISED_FROM.store(TASK_DEFAULT_APPLICATION, Ordering::Release);
+    }
+}
+
+/// Runs the calling thread at user-interactive QoS.
 fn interactive() {
-    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
     // SAFETY: sets the calling thread's own QoS class.
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
 }

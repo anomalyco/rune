@@ -266,3 +266,20 @@ fn scoped_quit_reports_request_and_quitting_and_restores_on_drop_or_panic() {
     assert_eq!(quit_reason(), None);
     assert!(!session_ending());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn order_out_own_windows_is_safe_off_main_and_without_nsapp() {
+    // Off the main thread: always a no-op (guarded by `MainThreadMarker::new()`).
+    std::thread::spawn(super::mac::order_out_own_windows)
+        .join()
+        .expect("off-main order_out_own_windows must not panic");
+
+    // On the main thread (if this test runs on it): must never initialize `NSApp` when nil.
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let had_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
+        super::mac::order_out_own_windows();
+        let has_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
+        assert_eq!(had_app, has_app, "order_out_own_windows must not initialize NSApplication");
+    }
+}
