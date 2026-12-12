@@ -19,7 +19,7 @@ use objc2_foundation::{
     NSArray, NSDictionary, NSInteger, NSNumber, NSOrthography, NSRange, NSString,
     NSTextCheckingResult, NSTextCheckingType, NSUserDefaults,
 };
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashSet as HashSet;
 
 /// AppKit's `NSSpellChecker` must be initialized on the main thread; async XPC checking is
 /// handled natively via `requestCheckingOfString:...`, not a Rust background thread.
@@ -98,7 +98,7 @@ fn preserved_prefix_ranges(last_text: &str, last_ranges: &[(usize, usize)], text
 }
 
 /// Drains completed async AppKit spell-check replies into the caller's `checked` cache.
-pub(super) fn drain_async(generation: u64, checked: &mut HashMap<u64, Rc<[(usize, usize)]>>) {
+pub(super) fn drain_async(generation: u64, checked: &mut super::CheckedCache) {
     if !ASYNC_HAS_DONE.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -114,9 +114,7 @@ pub(super) fn drain_async(generation: u64, checked: &mut HashMap<u64, Rc<[(usize
         for (item_gen, key, ranges) in done {
             st.in_flight.remove(&key);
             if item_gen == generation {
-                if checked.len() > 256 {
-                    checked.clear();
-                }
+                checked.clear_overflow();
                 let rc: Rc<[(usize, usize)]> = Rc::from(ranges);
                 st.last_had_marks = !rc.is_empty();
                 st.last_ranges = Rc::clone(&rc);
@@ -124,6 +122,7 @@ pub(super) fn drain_async(generation: u64, checked: &mut HashMap<u64, Rc<[(usize
             }
         }
     });
+    checked.sync_gauge();
 }
 
 /// Schedules a non-blocking AppKit XPC spell check for `text` and immediately returns any

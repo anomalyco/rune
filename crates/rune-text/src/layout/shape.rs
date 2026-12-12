@@ -591,6 +591,8 @@ impl TextSystem {
         if let Some(shared) = shared {
             *self.layout_cx = shared;
             super::shaper_gauge::sync_shaper_gauge();
+        } else {
+            super::shaper_gauge::sync_shaper_gauge_if_changed();
         }
         l
     }
