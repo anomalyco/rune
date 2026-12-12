@@ -10,7 +10,7 @@ use crate::ui::observer::{
     PerfProcessFeed, SelfDraw, WakeSlot, active_budget_ms, extract_published_host_spans,
 };
 use crate::ui::ring::{CeilEvent, base_ceil_for_budget, step_ceil};
-use crate::ui::snapshot::project_snapshot_with_origin;
+use crate::ui::snapshot::project_live_snapshot_with_origin;
 use crate::{Capture, Control};
 
 use super::{PanelPollOutcome, PerfPanelState};
@@ -224,7 +224,7 @@ impl PerfPanelState {
                     };
                     let (snap, next_fp, next_spans, raw_gen) = {
                         let core = self.observer.core.borrow();
-                        let s = project_snapshot_with_origin(
+                        let s = project_live_snapshot_with_origin(
                             &core.monitor,
                             now,
                             core.origin,

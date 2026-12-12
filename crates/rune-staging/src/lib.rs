@@ -444,6 +444,37 @@ impl Staging {
     pub fn lost(&self) -> u64 { self.shared.atomics.lost.load(Ordering::Relaxed) }
 
     pub fn stats(&self) -> Stats { self.lock().stats }
+
+    /// Approximate Rust CPU-heap bytes owned by this staging ring's bookkeeping containers
+    /// (`StagingShared`, `StagingAtomics`, `ReturnedQueue`, and chunk/pending vector capacities).
+    /// Strictly excludes GPU backing buffer sizes (`wgpu::Buffer::size()`, tracked in `GpuLogical`).
+    pub fn cpu_heap_bytes(&self) -> usize {
+        let inner = {
+            let s = self.lock();
+            let chunks = (s.active.capacity() + s.free.capacity() + s.oversized_free.capacity())
+                .saturating_mul(std::mem::size_of::<Chunk>());
+            let pending = s
+                .pending
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Pending>());
+            chunks.saturating_add(pending)
+        };
+        let returned = self
+            .shared
+            .returned
+            .chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |v| {
+                v.capacity().saturating_mul(std::mem::size_of::<Chunk>())
+            });
+        std::mem::size_of::<StagingShared>()
+            .saturating_add(std::mem::size_of::<StagingAtomics>())
+            .saturating_add(std::mem::size_of::<ReturnedQueue>())
+            .saturating_add(inner)
+            .saturating_add(returned)
+    }
 }
 
 impl Inner {
@@ -717,5 +748,31 @@ impl Inner {
         self.encode(&mut encoder, atomics, returned, retired);
         self.queue.submit([encoder.finish()]);
         self.stats.submits += 1;
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cpu_heap_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_heap_bytes_tracks_bookkeeping_separately_from_gpu_logical_chunks() {
+        let Some((device, queue)) = crate::tests::gpu() else { return };
+        let staging = Staging::new(&device, &queue);
+        let base = staging.cpu_heap_bytes();
+        assert!(base > 0 && base < CHUNK as usize);
+        let dst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cpu_heap_bytes dst"),
+            size: 4096,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for i in 0..16u64 {
+            staging.write_buffer(&dst, i * 64, &[0x5Au8; 64]);
+        }
+        let after = staging.cpu_heap_bytes();
+        assert!(after > base && after < CHUNK as usize);
+        assert!(staging.residency().allocated_bytes >= CHUNK);
+        crate::tests::flush_and_wait(&device, &queue, &staging);
     }
 }

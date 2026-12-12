@@ -7,7 +7,10 @@ mod spare;
 use super::plan::Disposition;
 use super::*;
 use crate::pipelines::cache::ShaderEffect;
-pub use spare::{SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_BYTES, WARM_SPARE_TARGETS, warm_spare_bytes};
+pub use spare::{
+    LAYERS_CPU_GAUGE, SPARE_TRIM_GRACE_FRAMES, STAGING_CPU_GAUGE, WARM_SPARE_BYTES,
+    WARM_SPARE_TARGETS, warm_spare_bytes,
+};
 
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
 const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
@@ -118,6 +121,7 @@ impl Renderer {
             self.layers.spare.clear();
             self.layers.slabs.clear();
         }
+        self.sync_layers_and_staging_gauges();
     }
 
     /// Clears `cache` identity tags on all live and retained layer targets while keeping their GPU
@@ -184,6 +188,7 @@ impl Renderer {
         self.backdrop_blur = None;
         self.effect_warm.shader_changed();
         self.breakers.reset_all();
+        self.sync_layers_and_staging_gauges();
     }
 
     /// With `alloc-sites` (a measuring build), the heap dump's `rune-gpu` section lists what this
@@ -528,6 +533,7 @@ impl Renderer {
         self.drop_shader_modules();
         #[cfg(not(target_arch = "wasm32"))]
         self.release_pipeline_cache();
+        self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
         released_damage
@@ -665,6 +671,7 @@ impl Renderer {
         self.reap_lcd_workers();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_compact_glyph_workers();
+        self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
@@ -673,6 +680,7 @@ impl Renderer {
     /// frame's uploads would make new ones).
     pub fn trim_uploads(&self) {
         self.uploads.trim();
+        self.sync_layers_and_staging_gauges();
     }
 
     /// Whether any recyclable oversized upload chunks are in flight on the GPU.

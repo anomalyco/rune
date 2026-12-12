@@ -445,3 +445,351 @@ impl El {
         self
     }
 }
+
+#[inline]
+fn rc_closure_bytes<T: ?Sized>(rc: &Rc<T>) -> usize {
+    (2 * std::mem::size_of::<usize>()).saturating_add(std::mem::size_of_val(&**rc))
+}
+
+#[inline]
+fn opt_rc_closure_bytes<T: ?Sized>(opt: &Option<Rc<T>>) -> usize {
+    opt.as_ref().map_or(0, rc_closure_bytes)
+}
+
+impl Handlers {
+    /// Dynamic heap bytes of inline hot `Rc<dyn Fn...>` closures directly on [`Handlers`]
+    /// (excluding [`Handlers::rare`], which may be shared independently via `Cold<HandlersRare>`).
+    ///
+    /// Intended for `procwatch::Gauge::heap` accounting when `procwatch::gauges_enabled()` is true.
+    pub(crate) fn inline_closure_heap_bytes(&self) -> usize {
+        opt_rc_closure_bytes(&self.on_press)
+            .saturating_add(opt_rc_closure_bytes(&self.on_secondary_press))
+            .saturating_add(opt_rc_closure_bytes(&self.on_hover))
+            .saturating_add(opt_rc_closure_bytes(&self.on_hover_change))
+    }
+
+    /// Number of populated `Rc<dyn Fn...>` closure slots across inline [`Handlers`] and
+    /// [`Handlers::rare`], matching the closure slots estimated by `seal_memo_el`.
+    pub(crate) fn closure_count(&self) -> usize {
+        let inline = usize::from(self.on_press.is_some())
+            + usize::from(self.on_secondary_press.is_some())
+            + usize::from(self.on_hover.is_some())
+            + usize::from(self.on_hover_change.is_some());
+        inline.saturating_add(self.rare.get().map_or(0, HandlersRare::closure_count))
+    }
+
+    /// Dynamic heap bytes of all `Rc<dyn Fn...>` closures held by [`Handlers`] (including
+    /// [`Handlers::rare`] when present), computed via `std::mem::size_of_val(&**rc)` plus each
+    /// `Rc` strong/weak control header. Call only when `procwatch::gauges_enabled()` is true.
+    pub(crate) fn closure_heap_bytes(&self) -> usize {
+        self.inline_closure_heap_bytes()
+            .saturating_add(self.rare.get().map_or(0, HandlersRare::closure_heap_bytes))
+    }
+}
+
+impl HandlersRare {
+    /// Number of populated `Rc<dyn Fn...>` closure slots inside [`HandlersRare`].
+    pub(crate) fn closure_count(&self) -> usize {
+        let mut count = usize::from(self.on_a11y_action.is_some())
+            + usize::from(self.on_magic_tap.is_some())
+            + usize::from(self.on_paste.is_some())
+            + usize::from(self.on_window_focus.is_some())
+            + usize::from(self.on_spellcheck.is_some())
+            + usize::from(self.on_spellcheck_languages.is_some())
+            + usize::from(self.on_escape.is_some())
+            + usize::from(self.on_back_gesture.is_some())
+            + usize::from(self.key_layer.is_some())
+            + usize::from(self.key_layer_up.is_some())
+            + usize::from(self.menu_bar_key.is_some())
+            + usize::from(self.menu_shortcut.is_some())
+            + usize::from(self.menu_shortcut_fallback.is_some())
+            + usize::from(self.on_double_press.is_some())
+            + usize::from(self.on_middle_press.is_some())
+            + usize::from(self.on_any_press.is_some())
+            + usize::from(self.on_pressing_change.is_some())
+            + usize::from(self.on_focus_change.is_some())
+            + usize::from(self.on_focus_within_change.is_some())
+            + usize::from(self.on_pointer_move.is_some())
+            + usize::from(self.pointer_lock.is_some())
+            + usize::from(self.on_drag.is_some())
+            + usize::from(self.drag_out.is_some())
+            + usize::from(self.on_drag_start.is_some())
+            + usize::from(self.on_drag_end.is_some())
+            + usize::from(self.on_at_bottom.is_some())
+            + usize::from(self.on_scroll_snap.is_some())
+            + usize::from(self.on_growth_settled.is_some())
+            + usize::from(self.on_anim_complete.is_some())
+            + usize::from(self.on_far_from_bottom.is_some())
+            + usize::from(self.on_near_top.is_some())
+            + usize::from(self.on_visible_rows.is_some())
+            + usize::from(self.on_fully_visible_rows.is_some())
+            + usize::from(self.on_visible_rows_detail.is_some())
+            + usize::from(self.on_layout.is_some())
+            + usize::from(self.on_screen_layout.is_some())
+            + usize::from(self.on_drawn_layout.is_some())
+            + usize::from(self.on_visible.is_some())
+            + usize::from(self.on_mount.is_some())
+            + usize::from(self.on_scroll_offset.is_some())
+            + usize::from(self.selection_copy.is_some())
+            + usize::from(self.selection_copy_html.is_some())
+            + usize::from(self.virtual_document_copy.is_some())
+            + usize::from(self.on_selection_change.is_some());
+        if let Some(m) = &self.modal {
+            count += usize::from(m.dismiss.is_some());
+        }
+        if let Some(acts) = self.custom_a11y_actions.as_deref() {
+            count += acts.len();
+        }
+        if let Some(mp) = self.modified_presses.as_deref() {
+            count += mp.len();
+        }
+        if let Some(g) = self.gestures.as_deref() {
+            count += usize::from(g.wheel.is_some())
+                + usize::from(g.magnify.is_some())
+                + usize::from(g.rotate.is_some())
+                + usize::from(g.smart_magnify.is_some())
+                + usize::from(g.button.is_some())
+                + usize::from(g.touch.is_some())
+                + if g.gesture_arena.is_some() { 2 } else { 0 };
+        }
+        if let Some(e) = self.edge_drags.as_deref() {
+            count += e.0.iter().filter(|slot| slot.is_some()).count();
+        }
+        if let Some(lp) = self.long_press.as_deref() {
+            count += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
+        }
+        if self.system_context_menu.is_some() {
+            count += 2;
+        }
+        if let Some(k) = self.keymap.as_deref() {
+            count += k.actions.len();
+        }
+        if let Some(d) = self.drop.as_deref() {
+            count += usize::from(d.on_drop.is_some())
+                + usize::from(d.on_drop_handles.is_some())
+                + usize::from(d.on_drop_text.is_some())
+                + usize::from(d.accepts.is_some())
+                + usize::from(d.accepts_drag.is_some())
+                + usize::from(d.feedback.is_some())
+                + usize::from(d.on_hover.is_some())
+                + usize::from(d.on_reject.is_some())
+                + usize::from(d.on_reject_handles.is_some())
+                + usize::from(d.on_reject_hover.is_some())
+                + usize::from(d.on_move.is_some())
+                + usize::from(d.on_hover_within.is_some())
+                + usize::from(d.on_move_within.is_some());
+        }
+        if let Some(ad) = self.app_drag.as_deref() {
+            count += usize::from(ad.payload.is_some())
+                + usize::from(ad.preview_el.is_some())
+                + usize::from(ad.on_start.is_some())
+                + usize::from(ad.on_end.is_some());
+        }
+        if let Some(ad) = self.app_drop.as_deref() {
+            count += usize::from(ad.accepts.is_some())
+                + usize::from(ad.on_hover.is_some())
+                + match &ad.drops {
+                    crate::app_drag::PayloadDropSlot::None => 0,
+                    crate::app_drag::PayloadDropSlot::Untyped(_)
+                    | crate::app_drag::PayloadDropSlot::TypedOne(_, _) => 1,
+                    crate::app_drag::PayloadDropSlot::TypedMany(list) => list.len(),
+                };
+        }
+        if self.on_intersection.is_some() {
+            count += 1;
+        }
+        count
+    }
+
+    /// Dynamic heap bytes of all `Rc<dyn Fn...>` closures held inside [`HandlersRare`].
+    pub(crate) fn closure_heap_bytes(&self) -> usize {
+        let mut bytes = opt_rc_closure_bytes(&self.on_a11y_action)
+            .saturating_add(opt_rc_closure_bytes(&self.on_magic_tap))
+            .saturating_add(opt_rc_closure_bytes(&self.on_window_focus))
+            .saturating_add(opt_rc_closure_bytes(&self.on_spellcheck_languages))
+            .saturating_add(opt_rc_closure_bytes(&self.on_escape))
+            .saturating_add(opt_rc_closure_bytes(&self.on_back_gesture))
+            .saturating_add(opt_rc_closure_bytes(&self.key_layer))
+            .saturating_add(opt_rc_closure_bytes(&self.key_layer_up))
+            .saturating_add(opt_rc_closure_bytes(&self.menu_bar_key))
+            .saturating_add(opt_rc_closure_bytes(&self.menu_shortcut))
+            .saturating_add(opt_rc_closure_bytes(&self.menu_shortcut_fallback))
+            .saturating_add(opt_rc_closure_bytes(&self.on_double_press))
+            .saturating_add(opt_rc_closure_bytes(&self.on_middle_press))
+            .saturating_add(opt_rc_closure_bytes(&self.on_any_press))
+            .saturating_add(opt_rc_closure_bytes(&self.on_pressing_change))
+            .saturating_add(opt_rc_closure_bytes(&self.on_focus_change))
+            .saturating_add(opt_rc_closure_bytes(&self.on_focus_within_change))
+            .saturating_add(opt_rc_closure_bytes(&self.on_pointer_move))
+            .saturating_add(opt_rc_closure_bytes(&self.pointer_lock))
+            .saturating_add(opt_rc_closure_bytes(&self.on_drag))
+            .saturating_add(opt_rc_closure_bytes(&self.drag_out))
+            .saturating_add(opt_rc_closure_bytes(&self.on_drag_start))
+            .saturating_add(opt_rc_closure_bytes(&self.on_drag_end))
+            .saturating_add(opt_rc_closure_bytes(&self.on_at_bottom))
+            .saturating_add(opt_rc_closure_bytes(&self.on_scroll_snap))
+            .saturating_add(opt_rc_closure_bytes(&self.on_growth_settled))
+            .saturating_add(opt_rc_closure_bytes(&self.on_anim_complete))
+            .saturating_add(opt_rc_closure_bytes(&self.on_visible_rows))
+            .saturating_add(opt_rc_closure_bytes(&self.on_fully_visible_rows))
+            .saturating_add(opt_rc_closure_bytes(&self.on_visible_rows_detail))
+            .saturating_add(opt_rc_closure_bytes(&self.on_layout))
+            .saturating_add(opt_rc_closure_bytes(&self.on_screen_layout))
+            .saturating_add(opt_rc_closure_bytes(&self.on_drawn_layout))
+            .saturating_add(opt_rc_closure_bytes(&self.on_visible))
+            .saturating_add(opt_rc_closure_bytes(&self.on_mount))
+            .saturating_add(opt_rc_closure_bytes(&self.on_scroll_offset))
+            .saturating_add(opt_rc_closure_bytes(&self.selection_copy))
+            .saturating_add(opt_rc_closure_bytes(&self.selection_copy_html))
+            .saturating_add(opt_rc_closure_bytes(&self.on_selection_change));
+        if let Some(p) = &self.on_paste {
+            bytes = bytes.saturating_add(rc_closure_bytes(&p.call));
+        }
+        if let Some((_, f)) = &self.on_spellcheck {
+            bytes = bytes.saturating_add(rc_closure_bytes(f));
+        }
+        if let Some((_, _, f)) = &self.on_far_from_bottom {
+            bytes = bytes.saturating_add(rc_closure_bytes(f));
+        }
+        if let Some((_, f)) = &self.on_near_top {
+            bytes = bytes.saturating_add(rc_closure_bytes(f));
+        }
+        if let Some(v) = &self.virtual_document_copy {
+            bytes = bytes.saturating_add(rc_closure_bytes(&v.call));
+        }
+        if let Some(m) = &self.modal {
+            bytes = bytes.saturating_add(opt_rc_closure_bytes(&m.dismiss));
+        }
+        if let Some(acts) = self.custom_a11y_actions.as_deref() {
+            for a in acts {
+                bytes = bytes.saturating_add(rc_closure_bytes(&a.handler));
+            }
+        }
+        if let Some(mp) = self.modified_presses.as_deref() {
+            for m in mp {
+                bytes = bytes.saturating_add(rc_closure_bytes(&m.handler));
+            }
+        }
+        if let Some(g) = self.gestures.as_deref() {
+            bytes = bytes
+                .saturating_add(opt_rc_closure_bytes(&g.wheel))
+                .saturating_add(opt_rc_closure_bytes(&g.magnify))
+                .saturating_add(opt_rc_closure_bytes(&g.rotate))
+                .saturating_add(opt_rc_closure_bytes(&g.smart_magnify))
+                .saturating_add(opt_rc_closure_bytes(&g.button))
+                .saturating_add(opt_rc_closure_bytes(&g.touch));
+            if let Some(arena) = g.gesture_arena.as_deref() {
+                bytes = bytes
+                    .saturating_add(rc_closure_bytes(&arena.setup))
+                    .saturating_add(rc_closure_bytes(&arena.handler));
+            }
+        }
+        if let Some(e) = self.edge_drags.as_deref() {
+            for slot in &e.0 {
+                if let Some((_, f)) = slot {
+                    bytes = bytes.saturating_add(rc_closure_bytes(f));
+                }
+            }
+        }
+        if let Some(lp) = self.long_press.as_deref() {
+            bytes = bytes
+                .saturating_add(opt_rc_closure_bytes(&lp.on_press))
+                .saturating_add(opt_rc_closure_bytes(&lp.on_drag));
+        }
+        if let Some(scm) = self.system_context_menu.as_deref() {
+            bytes = bytes
+                .saturating_add(rc_closure_bytes(&scm.build))
+                .saturating_add(rc_closure_bytes(&scm.on_action));
+        }
+        if let Some(k) = self.keymap.as_deref() {
+            for a in &k.actions {
+                bytes = bytes.saturating_add(rc_closure_bytes(&a.handler));
+            }
+        }
+        if let Some(d) = self.drop.as_deref() {
+            bytes = bytes
+                .saturating_add(opt_rc_closure_bytes(&d.on_drop))
+                .saturating_add(opt_rc_closure_bytes(&d.on_drop_handles))
+                .saturating_add(opt_rc_closure_bytes(&d.on_drop_text))
+                .saturating_add(opt_rc_closure_bytes(&d.accepts))
+                .saturating_add(opt_rc_closure_bytes(&d.accepts_drag))
+                .saturating_add(opt_rc_closure_bytes(&d.feedback))
+                .saturating_add(opt_rc_closure_bytes(&d.on_hover))
+                .saturating_add(opt_rc_closure_bytes(&d.on_reject))
+                .saturating_add(opt_rc_closure_bytes(&d.on_reject_handles))
+                .saturating_add(opt_rc_closure_bytes(&d.on_reject_hover))
+                .saturating_add(opt_rc_closure_bytes(&d.on_move))
+                .saturating_add(opt_rc_closure_bytes(&d.on_hover_within))
+                .saturating_add(opt_rc_closure_bytes(&d.on_move_within));
+        }
+        if let Some(ad) = self.app_drag.as_deref() {
+            bytes = bytes
+                .saturating_add(opt_rc_closure_bytes(&ad.payload))
+                .saturating_add(opt_rc_closure_bytes(&ad.preview_el))
+                .saturating_add(opt_rc_closure_bytes(&ad.on_start))
+                .saturating_add(opt_rc_closure_bytes(&ad.on_end));
+        }
+        if let Some(ad) = self.app_drop.as_deref() {
+            bytes = bytes
+                .saturating_add(opt_rc_closure_bytes(&ad.accepts))
+                .saturating_add(opt_rc_closure_bytes(&ad.on_hover));
+            match &ad.drops {
+                crate::app_drag::PayloadDropSlot::None => {}
+                crate::app_drag::PayloadDropSlot::Untyped(f)
+                | crate::app_drag::PayloadDropSlot::TypedOne(_, f) => {
+                    bytes = bytes.saturating_add(rc_closure_bytes(f));
+                }
+                crate::app_drag::PayloadDropSlot::TypedMany(list) => {
+                    for (_, f) in list {
+                        bytes = bytes.saturating_add(rc_closure_bytes(f));
+                    }
+                }
+            }
+        }
+        if let Some(obs) = self.on_intersection.as_deref() {
+            bytes = bytes.saturating_add(rc_closure_bytes(&obs.handler));
+        }
+        bytes
+    }
+}
+
+#[cfg(test)]
+mod closure_heap_tests {
+    use super::*;
+
+    #[test]
+    fn handlers_closure_heap_bytes_reflects_captured_closure_size() {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let plain = crate::el();
+        assert!(plain.handlers.get().is_none());
+
+        let small_el = crate::el().on_press(|_: &mut ()| {});
+        let small = small_el.handlers.get().unwrap();
+        assert_eq!(small.closure_count(), 1);
+        assert_eq!(small.closure_heap_bytes(), rc_hdr);
+
+        let payload = [42u8; 256];
+        let big_el = crate::el()
+            .on_press(move |_: &mut ()| {
+                std::hint::black_box(payload);
+            })
+            .on_double_press(move |_: &mut ()| {
+                std::hint::black_box(payload);
+            })
+            .on_paste(move |_: &mut (), _: &str, _: &mut Tx| {
+                std::hint::black_box(payload);
+            });
+        let big = big_el.handlers.get().unwrap();
+        assert_eq!(big.closure_count(), 3);
+        assert!(
+            big.inline_closure_heap_bytes() >= rc_hdr + 256,
+            "inline on_press capture must be measured: {}",
+            big.inline_closure_heap_bytes(),
+        );
+        assert!(
+            big.closure_heap_bytes() >= 3 * (rc_hdr + 256),
+            "inline + rare closure captures must be measured: {}",
+            big.closure_heap_bytes(),
+        );
+    }
+}

@@ -275,7 +275,7 @@ pub fn project_window_metrics(
     revision: u64,
     ceil_ms: f32,
 ) -> WindowMetrics {
-    project_window_metrics_inner(monitor, at, monitor.epoch(), revision, ceil_ms)
+    project_window_metrics_inner(monitor, at, monitor.epoch(), revision, ceil_ms, false)
 }
 
 /// Projects a [`WindowMonitor`] at monotonic instant `at` into an immutable [`WindowMetrics`],
@@ -287,7 +287,7 @@ pub fn project_window_metrics_with_origin(
     revision: u64,
     ceil_ms: f32,
 ) -> WindowMetrics {
-    project_window_metrics_inner(monitor, at, Some(origin), revision, ceil_ms)
+    project_window_metrics_inner(monitor, at, Some(origin), revision, ceil_ms, false)
 }
 
 fn project_window_metrics_inner(
@@ -296,15 +296,27 @@ fn project_window_metrics_inner(
     origin: Option<Instant>,
     revision: u64,
     ceil_ms: f32,
+    omit_live_frames: bool,
 ) -> WindowMetrics {
     let snap = monitor.snapshot(at);
     let cfg = monitor.config_ref();
     let lat = snap.latency();
-    let frames: Vec<FramePoint> = snap
-        .frames()
-        .map(|s| project_frame_point(s, origin))
-        .collect();
-    let latest_input_ms = frames.iter().rev().find_map(|f| f.input_to_frame_ms);
+    let capture = snap.capture();
+    let (frames, latest_input_ms) = if omit_live_frames && capture == Capture::Live {
+        let latest = snap
+            .frames()
+            .filter_map(|s| s.input_to_frame)
+            .last()
+            .map(dur_ms);
+        (Vec::new(), latest)
+    } else {
+        let frames: Vec<FramePoint> = snap
+            .frames()
+            .map(|s| project_frame_point(s, origin))
+            .collect();
+        let latest = frames.iter().rev().find_map(|f| f.input_to_frame_ms);
+        (frames, latest)
+    };
     let cache_sum = snap.cache_summary();
     let budget_ms = dur_ms(lat.budget());
     let resolved_ceil = if ceil_ms.is_finite() && ceil_ms >= budget_ms as f32 {
@@ -314,7 +326,7 @@ fn project_window_metrics_inner(
     };
     WindowMetrics {
         revision,
-        capture: snap.capture(),
+        capture,
         readiness: snap.readiness(),
         activity: snap.activity(),
         latency: LatencyMetrics {
@@ -378,5 +390,93 @@ pub fn project_snapshot_with_origin(
     PanelSnapshot {
         window: project_window_metrics_with_origin(monitor, at, origin, win_revision, ceil_ms),
         process,
+    }
+}
+
+/// Projects both window metrics and process metrics using a shared monotonic `origin`, omitting
+/// [`WindowMetrics::frames`] while `monitor` is in [`Capture::Live`] (where passive
+/// `El::shape_with_rev` bar charts read `LiveRing` directly) while still computing exact
+/// `latest_input_ms` and populating full `frames` on [`Capture::Frozen`] (and armed captures).
+pub fn project_live_snapshot_with_origin(
+    monitor: &WindowMonitor,
+    at: Instant,
+    origin: Instant,
+    win_revision: u64,
+    ceil_ms: f32,
+    process: ProcessMetrics,
+) -> PanelSnapshot {
+    PanelSnapshot {
+        window: project_window_metrics_inner(
+            monitor,
+            at,
+            Some(origin),
+            win_revision,
+            ceil_ms,
+            true,
+        ),
+        process,
+    }
+}
+
+#[cfg(test)]
+mod live_snapshot_tests {
+    use rune::FrameOutcome;
+
+    use super::*;
+    use crate::{Control, MonitorConfig};
+
+    #[test]
+    fn project_live_snapshot_omits_frames_when_live_and_populates_when_frozen() {
+        let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+        mon.set_visible(true);
+        let origin = rune::time::now();
+        let t1 = origin + Duration::from_millis(100);
+        let t2 = origin + Duration::from_millis(200);
+        let t3 = origin + Duration::from_millis(300);
+
+        mon.observe_encoded_parts(
+            t1,
+            1,
+            FrameOutcome::Drawn,
+            Some(2.0),
+            Some(0.5),
+            Some(Duration::from_micros(4_200)),
+            None,
+        );
+        mon.observe_encoded_parts(
+            t2,
+            2,
+            FrameOutcome::Drawn,
+            Some(2.5),
+            Some(0.5),
+            Some(Duration::from_micros(7_800)),
+            None,
+        );
+        mon.observe_encoded_parts(t3, 3, FrameOutcome::Drawn, Some(1.5), Some(0.5), None, None);
+
+        // Live projection skips cloning the frame ring while preserving exact latest_input_ms.
+        let live =
+            project_live_snapshot_with_origin(&mon, t3, origin, 1, 16.0, ProcessMetrics::default());
+        assert_eq!(live.window.capture, Capture::Live);
+        assert!(live.window.frames.is_empty());
+        assert_eq!(live.window.frames.capacity(), 0);
+        assert!(live.window.has_frames());
+        assert!((live.window.latest_input_ms.unwrap() - 7.8).abs() < 1e-6);
+
+        // Backwards-compatible `project_snapshot_with_origin` still emits full frames while live.
+        let compat =
+            project_snapshot_with_origin(&mon, t3, origin, 1, 16.0, ProcessMetrics::default());
+        assert_eq!(compat.window.frames.len(), 3);
+        assert_eq!(compat.window.latest_input_ms, live.window.latest_input_ms);
+
+        // Freezing populates full `WindowMetrics::frames` with launch-origin timestamps.
+        mon.control(Control::Freeze, t3);
+        let frozen =
+            project_live_snapshot_with_origin(&mon, t3, origin, 2, 16.0, ProcessMetrics::default());
+        assert_eq!(frozen.window.capture, Capture::Frozen);
+        assert_eq!(frozen.window.frames.len(), 3);
+        assert!((frozen.window.frames[0].at_ms - 100.0).abs() < 1e-3);
+        assert!((frozen.window.frames[2].at_ms - 300.0).abs() < 1e-3);
+        assert!((frozen.window.latest_input_ms.unwrap() - 7.8).abs() < 1e-6);
     }
 }
