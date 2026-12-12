@@ -133,6 +133,11 @@ exr = ["rune-image/exr"]
 # system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
 # headers required. Off, HEIF/HEIC bytes resolve to `Image::error`. No effect on web.
 heif = ["rune-image/heif"]
+# Platform text-to-speech synthesis (`rune::speech`): AVSpeechSynthesizer on macOS/iOS,
+# SAPI 5 on Windows, pure-Rust SSIP (`speech-dispatcher`) on Linux, Web Speech API on
+# browser `wasm32`, and deterministic `FakeSpeech` everywhere. Off by default so apps
+# that do not synthesize speech pay zero compile and link overhead.
+speech = ["dep:rune-speech"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
@@ -215,6 +220,7 @@ rune-paint = { workspace = true }
 rune-present = { workspace = true }
 rune-preview = { workspace = true }
 rune-render = { workspace = true }
+rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }

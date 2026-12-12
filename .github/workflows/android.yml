@@ -56,8 +56,8 @@ jobs:
       - name: Check rune, rune-kit, and rune-notify
         run: >-
           cargo check --target ${{ matrix.target }}
-          -p rune -p rune-headless -p rune-kit -p rune-notify -p android-gallery -p android-hello
-          --features rune/embedded-fonts,rune/accessibility,rune/tooling,rune/segmenter-dictionaries,rune/svg,rune/avif,rune-kit/markdown,rune-kit/mermaid
+          -p rune -p rune-headless -p rune-kit -p rune-notify -p rune-speech -p android-gallery -p android-hello
+          --features rune/embedded-fonts,rune/accessibility,rune/tooling,rune/segmenter-dictionaries,rune/speech,rune/svg,rune/avif,rune-kit/markdown,rune-kit/mermaid
 
   apk:
     runs-on: ubuntu-latest
