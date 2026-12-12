@@ -212,15 +212,16 @@ impl<S: 'static> Shared<S> {
         self.core.wake();
     }
 
+    /// Whether any dynamically mounted shared-state web islands wait to be drained.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn has_web_islands(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.web_islands).is_empty()
+    }
+
     /// Drains queued shared-state web islands requested through `AppHandle::mount_web_island`.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn take_web_islands(&self) -> Vec<(WebIsland<S>, IslandHandle)> {
-        std::mem::take(
-            &mut *self
-                .web_islands
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_islands))
     }
 
     /// Whether any typed updates, `App::on_open_args`, or `App::on_spotlight_open` payloads wait

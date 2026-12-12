@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 
 use crate::app::{OnWindow, Shared, SharedCore};
 use crate::compose::Compositor;
@@ -65,17 +65,8 @@ pub(super) struct PendingApp {
 }
 
 impl PendingApp {
-    pub(super) fn check(
-        unsupported_window_mode: bool,
-        shared_islands_unsupported: bool,
-    ) -> Result<(), String> {
-        if unsupported_window_mode {
-            return Err("web does not support windowless apps or native window hooks".into());
-        }
-        if shared_islands_unsupported {
-            return Err("web shared-state islands do not support custom compositors, on_frame_drawn, or playground".into());
-        }
-        Ok(())
+    pub(super) fn check<S: 'static>(app: &mut App<S>) -> Result<(), String> {
+        super::web_math::islands::check_pending_web_app(app)
     }
 
     pub(super) fn start(self, fonts: Vec<Vec<u8>>, viewport: (f32, f32), env: Env, wake: Waker, live_wake: Waker) -> StartedWebApp {
@@ -336,6 +327,7 @@ pub(super) struct TypedWebApp<S: 'static> {
     compositor: Option<Box<dyn Compositor<S>>>,
     on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
     on_quit: Option<fn(&mut S, &mut crate::Tx)>,
+    unsupported_islands_reason: &'static str,
     #[cfg(debug_assertions)]
     dev_state: Option<crate::app::DevState<S>>,
 }
@@ -348,7 +340,8 @@ impl<S: 'static> TypedWebApp<S> {
         keep_awake: bool,
         #[cfg(debug_assertions)] restore_key: Option<String>,
     ) -> StartFn {
-        let use_shared = app.compositor.is_none() && app.on_frame_drawn.is_none() && app.playground.is_none();
+        let use_shared = super::web_math::islands::app_uses_shared_islands(&app);
+        let unsupported_islands_reason = super::web_math::islands::unsupported_islands_reason(&app);
         let initial_shared = std::mem::take(&mut app.web_islands);
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let families = app.spec.families;
@@ -400,6 +393,7 @@ impl<S: 'static> TypedWebApp<S> {
                     rt: shared_rt,
                     shared_core,
                     initial_shared,
+                    on_frame_drawn,
                 })
             } else {
                 Box::new(TypedWebApp {
@@ -408,6 +402,7 @@ impl<S: 'static> TypedWebApp<S> {
                     compositor,
                     on_frame_drawn,
                     on_quit,
+                    unsupported_islands_reason,
                     #[cfg(debug_assertions)]
                     dev_state,
                 })
@@ -424,12 +419,7 @@ impl<S: 'static> TypedWebApp<S> {
     }
 
     pub(super) fn pending(mut app: App<S>) -> Result<PendingApp, String> {
-        let shared_islands_unsupported = !app.web_islands.is_empty()
-            && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
-        PendingApp::check(
-            !app.open || app.on_window.is_some() || app.on_window_released.is_some(),
-            shared_islands_unsupported,
-        )?;
+        PendingApp::check(&mut app)?;
         let overlay_defaults = app.web_overlay_defaults();
         let initial_overlays = std::mem::take(&mut app.web_overlays);
         let raw_windows = std::mem::take(&mut app.windows);
@@ -580,6 +570,21 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         clipboard.paste_event(&mut self.rt, content, image.map(pasted_image_fn));
     }
 
+    fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> {
+        super::web_math::islands::reject_queued_web_islands(
+            &self.shared,
+            self.unsupported_islands_reason,
+            |canvas_id, msg| {
+                let target_canvas = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.get_element_by_id(canvas_id))
+                    .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+                super::error(msg, target_canvas.as_ref(), true, false);
+            },
+        );
+        Vec::new()
+    }
+
     fn run_on_quit(&mut self) {
         let Some(f) = self.on_quit else { return };
         crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
@@ -599,6 +604,7 @@ pub(super) struct SharedWebApp<S: 'static> {
     pub(super) rt: super::web_math::islands::SharedIslandRuntime<S>,
     pub(super) shared_core: Arc<SharedCore>,
     pub(super) initial_shared: Vec<(crate::WebIsland<S>, crate::IslandHandle)>,
+    pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
 }
 
 impl<S: 'static> WebApp for SharedWebApp<S> {
@@ -615,7 +621,11 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     fn compositor_draws_own(&self) -> bool { false }
     fn render_compositor(&mut self, _args: CompositorFrame<'_>) -> bool { false }
     fn release_compositor_gpu(&mut self) {}
-    fn inspect_frame(&mut self) {}
+    fn inspect_frame(&mut self) {
+        if let Some(hook) = self.on_frame_drawn.as_mut() {
+            self.rt.with_runtime_temporarily(|rt| hook(rt));
+        }
+    }
     fn paste_event(&mut self, clipboard: &crate::clipboard::Client, content: crate::ClipboardContent, image: Option<&JsValue>) {
         clipboard.paste_event_core(self.rt.rt_mut(), content, image.map(pasted_image_fn));
     }

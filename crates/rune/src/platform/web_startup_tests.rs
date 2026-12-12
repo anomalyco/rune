@@ -721,3 +721,66 @@ fn gpu_startup_needs_gpu_starts_immediately_from_idle_and_bypasses_quiet_wait() 
     );
     assert_eq!(state, GpuStartup::Done);
 }
+
+#[test]
+fn web_app_with_on_frame_drawn_uses_shared_islands_and_preserves_main_window_key() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use crate::{App, AppSpec, Cx, El, Env, WebIsland, el};
+    use crate::platform::web_math::islands::{
+        SharedIslandDefaults, SharedIslandRuntime, app_uses_shared_islands, check_pending_web_app,
+    };
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+    let mut app = App::new(AppSpec::new(
+        "web-shared-hook",
+        (160.0, 80.0),
+        || 3u32,
+        |s: &u32, _: &mut Cx<u32>| -> El { el().key(format!("primary-{s}")).size(60.0, 30.0) },
+    ))
+    .on_frame_drawn(move |rt| {
+        sink.borrow_mut().push((rt.window_key().map(str::to_owned), rt.state));
+    });
+    let pre_island = app.handle().mount_web_island(WebIsland::new("side", |s: &u32, _| {
+        el().key(format!("side-{s}")).size(60.0, 30.0)
+    }));
+
+    assert!(app_uses_shared_islands(&app));
+    assert!(check_pending_web_app(&mut app).is_ok());
+    assert_eq!(pre_island.mount_error(), None);
+
+    let wake: crate::Waker = Arc::new(|| {});
+    let (mut rt, shared, _, mut on_frame_drawn, spec_fonts) = start_web_runtime(
+        app,
+        (160.0, 80.0),
+        Env::default(),
+        wake.clone(),
+        wake,
+    );
+    rt.core_mut().set_window_key(Some("main"));
+    let defaults = SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+    };
+    let mut primary = SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    assert_eq!(primary.take_queued_islands().len(), 1);
+    primary.with_driver(&mut |core, driver| {
+        core.frame(driver, 0.0);
+    });
+    primary.with_runtime_temporarily(|rt| {
+        on_frame_drawn.as_mut().expect("on_frame_drawn preserved")(rt);
+    });
+    assert_eq!(*seen.borrow(), vec![(Some("main".into()), 3)]);
+}

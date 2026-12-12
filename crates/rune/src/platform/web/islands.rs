@@ -81,6 +81,7 @@ struct IslandSlot {
 
 impl IslandSlot {
     fn fail_gpu_init(&mut self, message: &str, mut on_gpu_fallback: Option<crate::app::OnGpuFallback>) {
+        self.control.fail(message);
         let canvas = self.window.canvas();
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
@@ -147,11 +148,16 @@ impl IslandManager {
     }
 
     pub(super) fn enqueue(&self, island: PendingIsland) -> Result<(), String> {
-        IslandRegistry::validate_canvas_id(&island.canvas_id)?;
+        if let Err(err) = IslandRegistry::validate_canvas_id(&island.canvas_id) {
+            island.control.fail(err.clone());
+            return Err(err);
+        }
         let dup = self.registry.borrow().has_canvas(&island.canvas_id)
             || self.queued.borrow().iter().any(|p| p.canvas_id == island.canvas_id);
         if dup {
-            return Err(format!("canvas #{} is already mounted by a Rune island", island.canvas_id));
+            let err = format!("canvas #{} is already mounted by a Rune island", island.canvas_id);
+            island.control.fail(err.clone());
+            return Err(err);
         }
         self.queued.borrow_mut().push(island);
         Ok(())
@@ -179,11 +185,16 @@ impl IslandManager {
         let check_queued = self.queued.clone();
         page::set_host(
             Box::new(move |island| {
-                IslandRegistry::validate_canvas_id(&island.canvas_id)?;
+                if let Err(err) = IslandRegistry::validate_canvas_id(&island.canvas_id) {
+                    island.control.fail(err.clone());
+                    return Err(err);
+                }
                 let dup = registry.borrow().has_canvas(&island.canvas_id)
                     || queued.borrow().iter().any(|p| p.canvas_id == island.canvas_id);
                 if dup {
-                    return Err(format!("canvas #{} is already mounted by a Rune island", island.canvas_id));
+                    let err = format!("canvas #{} is already mounted by a Rune island", island.canvas_id);
+                    island.control.fail(err.clone());
+                    return Err(err);
                 }
                 queued.borrow_mut().push(island);
                 wake_proxy.send_event(Wake::Islands).ok();
