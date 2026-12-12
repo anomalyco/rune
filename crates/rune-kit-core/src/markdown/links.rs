@@ -312,15 +312,26 @@ fn find_link_url(links: &[(usize, usize, String)], a: usize, b: usize) -> Option
     links.get(idx).filter(|l| (l.0, l.1) == (a, b)).map(|l| l.2.as_str())
 }
 
+/// Whether any link in sorted, disjoint `links` overlaps byte range `a..b` (`O(log M)`).
+#[inline]
+pub(super) fn links_overlap(links: &[(usize, usize, String)], a: usize, b: usize) -> bool {
+    if links.is_empty() {
+        return false;
+    }
+    let idx = links.partition_point(|l| l.0 < b);
+    idx > 0 && a < links[idx - 1].1
+}
+
 /// Whether link `a..b` is an autolinked URL inside an inline code span (not a
 /// [`Markdown::code_link`] and not an enclosing outer link like `` [`code`](url) ``).
+#[inline]
 pub(super) fn is_inline_code_autolink(
-    inl: &Inline,
+    code_spans: &link_icon::CodeSpans,
     a: usize,
     b: usize,
     code_ranges: &[(usize, usize)],
 ) -> bool {
-    link_icon::is_in_code_span(inl, a, b) && code_ranges.binary_search(&(a, b)).is_err()
+    code_spans.contains(a, b) && code_ranges.binary_search(&(a, b)).is_err()
 }
 
 impl Renderer<'_> {
@@ -341,8 +352,7 @@ impl Renderer<'_> {
                 .iter()
                 .filter(|&&(a, b, st)| {
                     let (a, b) = (a as usize, b as usize);
-                    matches!(st, Style::Code)
-                        && !inl.links.iter().any(|&(la, lb, _)| la < b && a < lb)
+                    matches!(st, Style::Code) && !links_overlap(&inl.links, a, b)
                 })
                 .filter_map(|&(a, b, _)| {
                     let (a, b) = (a as usize, b as usize);
@@ -418,6 +428,7 @@ impl Renderer<'_> {
         b: usize,
         inl: &Inline,
         code_ranges: &[(usize, usize)],
+        code_spans: &link_icon::CodeSpans,
     ) -> Span {
         if let Some(color) = self.code_link_color_in(a, b, code_ranges, &inl.links) {
             return Span { color: Some(color), ..Span::new(a, b) };
@@ -426,7 +437,7 @@ impl Renderer<'_> {
         let url = find_link_url(&inl.links, a, b);
         if let Some((own, _)) = self.link_look.as_ref().and_then(|look| url.and_then(|u| look(u))) {
             Span { start: a as u32, end: b as u32, ..own }
-        } else if is_inline_code_autolink(inl, a, b, code_ranges) {
+        } else if is_inline_code_autolink(code_spans, a, b, code_ranges) {
             Span::new(a, b)
         } else {
             Span { color: Some(s.accent), underline: Some(s.link_underline), ..Span::new(a, b) }
@@ -525,6 +536,7 @@ impl Renderer<'_> {
             None => LinkPaint::new().underline(self.s.accent),
         };
         let help = |url: &str| self.link_help.as_ref().and_then(|(f, _)| f(url)).unwrap_or_default();
+        let code_spans = link_icon::CodeSpans::from_inline(inl);
         let hover_at = |a: usize, b: usize, url: &str| {
             if is_link_pill(link_pills, a, b) {
                 return LinkPaint::new();
@@ -535,7 +547,7 @@ impl Renderer<'_> {
             if let Some((_, paint)) = self.link_look.as_ref().and_then(|f| f(url)) {
                 return paint;
             }
-            if is_inline_code_autolink(inl, a, b, code_ranges) {
+            if is_inline_code_autolink(&code_spans, a, b, code_ranges) {
                 let c = self.s.link_hover.unwrap_or(self.s.accent);
                 return LinkPaint::new().color(c).underline(c);
             }

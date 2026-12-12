@@ -595,7 +595,11 @@ fn autolink_code_rejects_placeholders_ellipses_unsafe_schemes_bare_www_and_block
         "`https://$HOST/api`",
         "``https://example.com/`cmd` ``",
         "`https://example.com/...`",
+        "`https://example.com/...,`",
+        "`https://example.com/...;`",
+        "`(https://example.com/...),`",
         "`https://example.com/…`",
+        "`https://example.com/…,`",
         "`(https://example.com/...)`",
         "`http://...`",
         "`https://*.example.com`",
@@ -603,6 +607,10 @@ fn autolink_code_rejects_placeholders_ellipses_unsafe_schemes_bare_www_and_block
         "`http://[placeholder]/api`",
         "`http://[::1]:<port>`",
         "`http://[::1]:`",
+        "`http://[::1]:,`",
+        "`(http://[::1]:)`",
+        "`http://localhost:`",
+        "`https://example.com:`",
         "`foohttps://example.com`",
         "`my_http://example.com`",
         "`https://`",
@@ -691,6 +699,18 @@ fn autolink_code_streaming_char_by_char_parity_and_dialect_cache_isolation() {
     let full_stream = parse_streaming_with(src, code_on).0;
     let full_static = parse_doc_with(src, code_on).0;
     assert_eq!(full_stream, full_static, "finished stream equals non-streaming parse");
+
+    // Ordinary prose autolinking stays 100% unchanged for bracketed IPv6 when `autolink_code` is off.
+    for prose_ipv6 in ["Visit http://[::1] now.", "Visit http://[::1]:3000/api now."] {
+        assert!(
+            para_links_with(prose_ipv6, Dialect::default()).is_empty(),
+            "prose autolink must remain unchanged for {prose_ipv6:?}"
+        );
+        assert!(
+            para_links_with(prose_ipv6, code_on).is_empty(),
+            "prose IPv6 outside backticks stays plain even with autolink_code(true): {prose_ipv6:?}"
+        );
+    }
 
     // Cache isolates `autolink_code(false)` vs `autolink_code(true)` on identical source.
     let ((off_blocks, ..), _) = doc_cached_with_meta(src, code_off);

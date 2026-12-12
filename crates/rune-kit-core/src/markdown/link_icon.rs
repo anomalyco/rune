@@ -22,13 +22,44 @@ pub static GITHUB: Icon = Icon {
 /// What an app draws before an external link: the site's favicon, once it has it.
 pub(super) type FaviconWire = (Rc<dyn Fn(&str) -> Option<Pixels>>, std::any::TypeId);
 
-/// Whether byte range `a..b` lies within an inline code span of `inl` (such as an autolinked
-/// inline-code URL or a [`Markdown::code_link`], as opposed to an enclosing outer link like
-/// `` [`code`](url) ``).
-pub(super) fn is_in_code_span(inl: &Inline, a: usize, b: usize) -> bool {
-    inl.spans
-        .iter()
-        .any(|&(ca, cb, st)| st == Style::Code && (ca as usize) <= a && b <= (cb as usize))
+/// Sorted `(start, end)` byte ranges of every [`Style::Code`] span in an [`Inline`].
+///
+/// Built once per [`Inline`] when links are present (allocating nothing when there are no code
+/// spans), giving `O(log K)` containment checks (and `O(1)` when empty) instead of scanning all
+/// spans for every link.
+pub(super) struct CodeSpans(Vec<(usize, usize)>);
+
+impl CodeSpans {
+    pub(super) const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(super) fn from_inline(inl: &Inline) -> Self {
+        if inl.links.is_empty() {
+            return Self(Vec::new());
+        }
+        let mut ranges: Vec<(usize, usize)> = inl
+            .spans
+            .iter()
+            .filter_map(|&(a, b, st)| (st == Style::Code).then_some((a as usize, b as usize)))
+            .collect();
+        if !ranges.is_sorted_by_key(|&(a, b)| (a, b)) {
+            ranges.sort_unstable();
+        }
+        Self(ranges)
+    }
+
+    /// Whether byte range `a..b` lies within an inline code span (such as an autolinked
+    /// inline-code URL or a [`Markdown::code_link`], as opposed to an enclosing outer link like
+    /// `` [`code`](url) ``).
+    #[inline]
+    pub(super) fn contains(&self, a: usize, b: usize) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let idx = self.0.partition_point(|&(ca, _)| ca <= a);
+        idx > 0 && b <= self.0[idx - 1].1
+    }
 }
 
 /// The host of an `http` or `https` URL, borrowed without its user, port or path.
@@ -81,13 +112,16 @@ impl Renderer<'_> {
         inl: &Inline,
         link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
     ) -> bool {
-        self.s.link_icon.is_some()
-            && inl.links.iter().any(|(a, b, url)| {
-                !is_in_code_span(inl, *a, *b)
-                    && !links::is_link_pill(link_pills, *a, *b)
-                    && link_host(url).is_some()
-                    && inl.text.get(*a..*b).is_some_and(|t| !t.trim().is_empty())
-            })
+        if self.s.link_icon.is_none() || inl.links.is_empty() {
+            return false;
+        }
+        let code_spans = CodeSpans::from_inline(inl);
+        inl.links.iter().any(|(a, b, url)| {
+            !code_spans.contains(*a, *b)
+                && !links::is_link_pill(link_pills, *a, *b)
+                && link_host(url).is_some()
+                && inl.text.get(*a..*b).is_some_and(|t| !t.trim().is_empty())
+        })
     }
 
     /// `e`, the text of `inl`, with an icon before each of its links to a web page.
@@ -98,8 +132,12 @@ impl Renderer<'_> {
         link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
     ) -> El {
         let Some([size, gap]) = self.s.link_icon else { return e };
+        if inl.links.is_empty() {
+            return e;
+        }
+        let code_spans = CodeSpans::from_inline(inl);
         for (a, b, url) in &inl.links {
-            if is_in_code_span(inl, *a, *b) || links::is_link_pill(link_pills, *a, *b) {
+            if code_spans.contains(*a, *b) || links::is_link_pill(link_pills, *a, *b) {
                 continue;
             }
             let Some(host) = link_host(url) else { continue };

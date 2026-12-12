@@ -193,10 +193,15 @@ impl Renderer<'_> {
         if has_links {
             self.hash_link_keys(h);
             let per_url = self.has_unkeyed_link_url_callbacks();
+            let code_spans = if per_url {
+                link_icon::CodeSpans::from_inline(&resolved)
+            } else {
+                link_icon::CodeSpans::empty()
+            };
             for (a, b, url) in &resolved.links {
                 self.code_link_color_in(*a, *b, &code_ranges, &resolved.links).hash(h);
                 if per_url {
-                    self.hash_link_url(url, !link_icon::is_in_code_span(&resolved, *a, *b), h);
+                    self.hash_link_url(url, !code_spans.contains(*a, *b), h);
                 }
             }
         }

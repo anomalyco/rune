@@ -307,6 +307,7 @@ impl Renderer<'_> {
         let mut links: Vec<Span> = if inl.links.is_empty() {
             Vec::new()
         } else {
+            let code_spans = link_icon::CodeSpans::from_inline(inl);
             inl.spans
                 .iter()
                 .filter(|s| matches!(s.2, Style::Link))
@@ -315,7 +316,7 @@ impl Renderer<'_> {
                     if links::is_link_pill(link_pills, a, b) {
                         Span::new(a, b)
                     } else {
-                        self.link_span_in(a, b, inl, code_ranges)
+                        self.link_span_in(a, b, inl, code_ranges, &code_spans)
                     }
                 })
                 .collect()

@@ -39,13 +39,21 @@ pub(super) fn autolink_inline(
     }
 
     if autolink_code && has_scheme {
-        let hard_excluded: Vec<(usize, usize)> = inl
+        let mut hard_excluded: Vec<(usize, usize)> = inl
             .spans
             .iter()
             .filter(|(_, _, st)| matches!(st, Style::Link | Style::Math))
             .map(|&(a, b, _)| (a as usize, b as usize))
             .chain(image_ranges.iter().copied())
             .collect();
+        hard_excluded.sort_unstable_by_key(|&(a, _)| a);
+        let mut merged_ex: Vec<(usize, usize)> = Vec::with_capacity(hard_excluded.len());
+        for (ea, eb) in hard_excluded {
+            match merged_ex.last_mut() {
+                Some(last) if ea <= last.1 => last.1 = last.1.max(eb),
+                _ => merged_ex.push((ea, eb)),
+            }
+        }
 
         for &(a32, b32, st) in &inl.spans {
             if st != Style::Code {
@@ -55,7 +63,8 @@ pub(super) fn autolink_inline(
             if a >= b || b > inl.text.len() {
                 continue;
             }
-            if hard_excluded.iter().any(|&(ea, eb)| ea < b && a < eb) {
+            let idx = merged_ex.partition_point(|&(ea, _)| ea < b);
+            if idx > 0 && a < merged_ex[idx - 1].1 {
                 continue;
             }
             if inl.text[a..b].contains("://") {
@@ -272,7 +281,7 @@ fn scan_code_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(u
         trim_code_url(text, i, prefix_len, &mut end);
         let matched = &text[i..end];
         if !matched.bytes().any(|b| matches!(b, b'{' | b'}' | b'$' | b'`'))
-            && valid_autolink_domain(&matched[prefix_len..], false)
+            && valid_code_autolink_domain(&matched[prefix_len..])
         {
             out.push((i, end, matched.to_owned()));
             i = end.max(i + prefix_len);
@@ -295,16 +304,19 @@ fn has_code_url_placeholder_suffix(raw_slice: &str, after_raw: &str) -> bool {
             return true;
         }
     }
-    // Reject omission ellipses (`...` or Unicode `…`) at the end of the pre-trim URL token.
+    // Reject omission ellipses (`...` or Unicode `…`) at the end of the pre-trim URL token,
+    // even when followed by trailing punctuation or closing delimiters (e.g. `https://example.com/...,`).
     if after_raw.starts_with('\u{2026}') {
         return true;
     }
-    let core = raw_slice.trim_end_matches([')', ']', '}', '\'', '"']);
+    let core = raw_slice.trim_end_matches([',', ';', ':', '!', '?', '\'', '"', ')', ']', '}']);
     core.ends_with("...")
 }
 
 /// Trims trailing sentence/code delimiters (`.`, `,`, `;`, `:`, `!`, `?`, `'`, `"`, and
-/// unbalanced `)`, `]`, `}`) from a candidate URL inside an inline code span.
+/// unbalanced `)`, `]`, `}`) from a candidate URL inside an inline code span, preserving a
+/// colon directly on the authority host so empty ports (`http://[::1]:`, `http://localhost:`)
+/// fail domain validation.
 fn trim_code_url(text: &str, start: usize, prefix_len: usize, end: &mut usize) {
     loop {
         let slice = &text[start..*end];
@@ -312,7 +324,15 @@ fn trim_code_url(text: &str, start: usize, prefix_len: usize, end: &mut usize) {
             break;
         }
         let Some(last) = slice.chars().next_back() else { break };
-        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"') {
+        if last == ':' {
+            let body_before_colon = &slice[prefix_len..slice.len() - 1];
+            if !body_before_colon.contains(['/', '?', '#']) {
+                break;
+            }
+            *end -= 1;
+            continue;
+        }
+        if matches!(last, '.' | ',' | ';' | '!' | '?' | '\'' | '"') {
             *end -= last.len_utf8();
             continue;
         }
@@ -335,11 +355,13 @@ fn trim_code_url(text: &str, start: usize, prefix_len: usize, end: &mut usize) {
     }
 }
 
-/// Validates the authority/domain portion of a bare URL after `https://`, `http://`, or `www.`.
-fn valid_autolink_domain(after_prefix: &str, is_www: bool) -> bool {
+/// Validates the authority/domain portion of an inline-code HTTP(S) URL, extending
+/// [`valid_autolink_domain`] with valid bracketed IPv6 literals (`[::1]`, `[2001:db8::1]:8080`)
+/// while leaving ordinary prose autolinking unchanged.
+fn valid_code_autolink_domain(after_prefix: &str) -> bool {
     let host_end = after_prefix.find(['/', '?', '#']).unwrap_or(after_prefix.len());
-    let mut host = &after_prefix[..host_end];
-    if !is_www && host.starts_with('[') {
+    let host = &after_prefix[..host_end];
+    if host.starts_with('[') {
         let Some(close) = host.find(']') else {
             return false;
         };
@@ -355,6 +377,13 @@ fn valid_autolink_domain(after_prefix: &str, is_www: bool) -> bool {
         }
         return inner.parse::<std::net::Ipv6Addr>().is_ok();
     }
+    valid_autolink_domain(after_prefix, false)
+}
+
+/// Validates the authority/domain portion of a bare URL after `https://`, `http://`, or `www.`.
+fn valid_autolink_domain(after_prefix: &str, is_www: bool) -> bool {
+    let host_end = after_prefix.find(['/', '?', '#']).unwrap_or(after_prefix.len());
+    let mut host = &after_prefix[..host_end];
     if let Some((h, port)) = host.rsplit_once(':')
         && !port.is_empty()
         && port.bytes().all(|b| b.is_ascii_digit())

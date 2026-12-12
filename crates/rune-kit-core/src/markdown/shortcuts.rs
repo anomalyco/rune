@@ -211,7 +211,7 @@ impl Renderer<'_> {
                 continue;
             }
             let (a, b) = (a32 as usize, b32 as usize);
-            if resolved.links.iter().any(|&(la, lb, _)| la < b && a < lb) {
+            if links::links_overlap(&resolved.links, a, b) {
                 continue;
             }
             let lead_pad = resolved

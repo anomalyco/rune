@@ -273,8 +273,13 @@ impl Renderer<'_> {
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
                 let in_outer_or_code_link = |a: usize, b: usize| {
-                    code_ranges.binary_search(&(a, b)).is_ok()
-                        || resolved.links.iter().any(|l| l.0 <= a && b <= l.1 && (l.0 < a || b < l.1))
+                    code_ranges.binary_search(&(a, b)).is_ok() || {
+                        let idx = resolved.links.partition_point(|l| l.0 <= a);
+                        idx > 0 && {
+                            let l = &resolved.links[idx - 1];
+                            b <= l.1 && (l.0 < a || b < l.1)
+                        }
+                    }
                 };
                 let open_end = resolved.spans.iter().any(|c| {
                     let (a, b) = (c.0 as usize, c.1 as usize);
