@@ -154,6 +154,13 @@ struct DiagramPathInner {
 #[derive(Clone, Debug)]
 pub struct DiagramPathSpec(Arc<DiagramPathInner>);
 
+impl DiagramPathSpec {
+    pub(super) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<DiagramPathInner>()
+            .saturating_add(self.0.commands.capacity().saturating_mul(std::mem::size_of::<PathCommand>()))
+    }
+}
+
 impl PartialEq for DiagramPathSpec {
     fn eq(&self, other: &Self) -> bool {
         if Arc::ptr_eq(&self.0, &other.0) {

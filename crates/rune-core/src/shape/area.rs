@@ -73,6 +73,20 @@ impl Area {
         self.0.tris.is_empty()
     }
 
+    pub(super) fn retained_bytes(&self) -> usize {
+        let inner = &*self.0;
+        let contours_inner: usize = inner
+            .contours
+            .iter()
+            .map(|c| c.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()))
+            .sum();
+        std::mem::size_of::<Inner>()
+            .saturating_add(inner.contours.capacity().saturating_mul(std::mem::size_of::<Vec<[f32; 2]>>()))
+            .saturating_add(contours_inner)
+            .saturating_add(inner.verts.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()))
+            .saturating_add(inner.tris.capacity().saturating_mul(std::mem::size_of::<Triangle>()))
+    }
+
     /// `[min_x, min_y, max_x, max_y]` of its contours, or `None` when it has none.
     pub fn bounds(&self) -> Option<[f32; 4]> {
         self.0.bounds

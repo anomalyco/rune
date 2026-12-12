@@ -172,6 +172,11 @@ impl StrokeStyle {
     #[inline]
     pub fn is_dashed(&self) -> bool { !self.dash_array.is_empty() }
 
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.dash_array.capacity().saturating_mul(std::mem::size_of::<f32>())
+    }
+
     /// Advances `dash_offset` forward by `delta` wrapped modulo the pattern period so
     /// [`Shape::trimmed`] keeps dashes pinned along the original path.
     pub(super) fn advance_dash_offset(&mut self, delta: f32) {

@@ -434,6 +434,57 @@ impl Shape {
 
     pub fn is_empty(&self) -> bool { self.ops.is_empty() }
 
+    /// Approximate heap bytes owned by this [`Shape`] (`ops` backing storage plus per-op point,
+    /// contour, area, diagram, stroke-style, and gradient-stop buffers; excludes `size_of::<Self>()`).
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        let vec_bytes = |cap: usize, elem: usize| cap.saturating_mul(elem);
+        let contours_bytes = |contours: &Vec<Vec<[f32; 2]>>| -> usize {
+            let inner: usize = contours
+                .iter()
+                .map(|c| vec_bytes(c.capacity(), std::mem::size_of::<[f32; 2]>()))
+                .sum();
+            vec_bytes(contours.capacity(), std::mem::size_of::<Vec<[f32; 2]>>()).saturating_add(inner)
+        };
+        let mut bytes = vec_bytes(self.ops.capacity(), std::mem::size_of::<Op>());
+        for op in &self.ops {
+            let op_bytes = match op {
+                Op::Stroke { points, .. } | Op::Fill { points, .. } => {
+                    vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
+                }
+                Op::StrokeStyled { points, style, .. } => {
+                    vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
+                        .saturating_add(std::mem::size_of::<StrokeStyle>())
+                        .saturating_add(style.heap_bytes())
+                }
+                Op::FillCompound { contours, .. } => contours_bytes(contours),
+                Op::FillArea { area, .. } => area.retained_bytes(),
+                Op::FillDiagram { spec, budget, .. } => {
+                    spec.retained_bytes()
+                        .saturating_add(if budget.is_some() { std::mem::size_of::<PathBudget>() } else { 0 })
+                }
+                Op::Tris { points, colors } => {
+                    vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
+                        .saturating_add(vec_bytes(colors.capacity(), std::mem::size_of::<Color>()))
+                }
+                Op::FillGradient { points, gradient } => {
+                    vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
+                        .saturating_add(gradient.heap_bytes())
+                }
+                Op::FillCompoundGradient { contours, gradient, .. } => {
+                    contours_bytes(contours).saturating_add(gradient.heap_bytes())
+                }
+                Op::FillAreaGradient { area, gradient } => {
+                    area.retained_bytes().saturating_add(gradient.heap_bytes())
+                }
+                Op::RectGradient { gradient, .. } => gradient.heap_bytes(),
+                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } => 0,
+            };
+            bytes = bytes.saturating_add(op_bytes);
+        }
+        bytes
+    }
+
     /// Whether it draws more than one piece, so two can overlap: a stroke of two or more
     /// segments (they meet at a joint), or more than one stroke or fill. Faded, overlapping
     /// pieces blend twice where they meet, so a fade paints such a shape through a layer.
