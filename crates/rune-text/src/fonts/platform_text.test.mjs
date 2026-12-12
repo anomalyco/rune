@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import {
     _resetCanvasForTests,
     measurePrefixes,
+    measureRun,
     rasterize,
+    rasterizeBatch,
 } from './platform_text.js';
 
 function makeMockCanvas2d({ charWidth = 8, colorPixel = null, empty = false, huge = false } = {}) {
@@ -197,5 +199,127 @@ test('rasterize falls back from missing OffscreenCanvas to document canvas and e
         else delete globalThis.OffscreenCanvas;
         if (origDoc) Object.defineProperty(globalThis, 'document', origDoc);
         else delete globalThis.document;
+    }
+});
+
+test('measureRun batches multiple words and spaces into one call matching measurePrefixes', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const mock = makeMockCanvas2d({ charWidth: 6.25 });
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen {
+                getContext() { return mock.ctx; }
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        const text = 'hello world';
+        // Span 0: "hello" [0..5], 5 prefixes; Span 1: " " [5..6], 1 prefix; Span 2: "world" [6..11], 5 prefixes.
+        const spans = new Uint32Array([0, 5, 5, 5, 6, 1, 6, 11, 5]);
+        const ends = new Uint32Array([1, 2, 3, 4, 5, 1, 1, 2, 3, 4, 5]);
+        const widths = measureRun('400 14px system-ui, sans-serif', text, false, 'en', spans, ends);
+        assert.deepEqual(
+            Array.from(widths),
+            [6.25, 12.5, 18.75, 25, 31.25, 6.25, 6.25, 12.5, 18.75, 25, 31.25],
+        );
+        assert.equal(mock.calls.filter((c) => c.op === 'measure').length, 11);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('rasterizeBatch packs multiple glyphs onto one canvas strip with a single getImageData readback', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    let readbacks = 0;
+    const canvas = { width: 64, height: 64 };
+    const draws = [];
+    const ctx = {
+        canvas,
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        fillStyle: '',
+        measureText(text) {
+            if (text === 'HUGE') {
+                return { width: 5000, actualBoundingBoxLeft: 0, actualBoundingBoxRight: 5000, actualBoundingBoxAscent: 12, actualBoundingBoxDescent: 4 };
+            }
+            const w = text === '🔥' ? 16 : 8;
+            return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 3 };
+        },
+        clearRect() { draws.length = 0; },
+        fillText(text, x, y) { draws.push({ text, x, y }); },
+        getImageData(_x, _y, w, h) {
+            readbacks += 1;
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (const d of draws) {
+                const px = Math.max(0, Math.min(w - 1, Math.floor(d.x)));
+                const off = px * 4;
+                if (d.text === '🔥') {
+                    data[off] = 255; data[off + 1] = 100; data[off + 2] = 0; data[off + 3] = 128;
+                } else if (d.text === 'A') {
+                    data[off] = 255; data[off + 1] = 255; data[off + 2] = 255; data[off + 3] = 210;
+                } else if (d.text === 'B') {
+                    data[off] = 255; data[off + 1] = 255; data[off + 2] = 255; data[off + 3] = 175;
+                }
+            }
+            return { data };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen {
+                getContext() { return ctx; }
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        // Mix mono ('A'), colour emoji ('🔥' = 2 UTF-16 units), oversized ('HUGE'), empty (' '), mono ('B').
+        const texts = 'A🔥HUGE B';
+        const textEnds = new Uint32Array([1, 3, 7, 8, 9]);
+        const phases = new Float64Array([0.0, 0.25, 0.0, 0.0, 0.5]);
+        const packed = rasterizeBatch('400 14px system-ui, sans-serif', false, '', texts, textEnds, phases);
+        assert.equal(readbacks, 1, 'entire strip must complete in one getImageData call');
+
+        const view = new DataView(packed.buffer);
+        const records = [];
+        let off = 0;
+        for (let i = 0; i < 5; i++) {
+            const w = view.getInt32(off, true);
+            const h = view.getInt32(off + 4, true);
+            const left = view.getInt32(off + 8, true);
+            const top = view.getInt32(off + 12, true);
+            const color = view.getInt32(off + 16, true);
+            off += 20;
+            const len = w > 0 && h > 0 ? w * h * (color ? 4 : 1) : 0;
+            records.push({ w, h, left, top, color, data: packed.slice(off, off + len) });
+            off += len;
+        }
+        assert.equal(off, packed.length);
+        // 'A' monochrome coverage
+        assert.equal(records[0].color, 0);
+        assert.ok(records[0].w > 0 && records[0].data.includes(210));
+        // '🔥' colour premultiplied RGBA
+        assert.equal(records[1].color, 1);
+        assert.ok(records[1].w > 0 && records[1].data.includes(Math.floor((255 * 128 + 127) / 255)));
+        // 'HUGE' rejected -> empty
+        assert.equal(records[2].w, 0);
+        // ' ' blank -> empty
+        assert.equal(records[3].w, 0);
+        // 'B' monochrome coverage
+        assert.equal(records[4].color, 0);
+        assert.ok(records[4].w > 0 && records[4].data.includes(175));
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
     }
 });

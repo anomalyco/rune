@@ -889,3 +889,42 @@ fn soft_trim_evicts_old_cache_only_entries_keeps_mounted_and_owned_and_shrinks_s
     }
     drop((mounted, owned_mounted, mounted_slack));
 }
+
+/// Evicting page 0 invalidates only cached glyphs on page 0 while preserving 100% of cached
+/// placements on surviving page 1 with zero re-rasterization or `UNKNOWN` resets.
+#[test]
+fn evicting_one_page_preserves_cached_glyphs_on_surviving_pages() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    let layout_p0 = ts.layout_rich("Chrome Label 0", &[], TextStyle::new(15.0, 400.0), 1.0, None);
+    let _ = cached(&mut ts, &layout_p0, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(ts.atlas.page_count(), 1);
+
+    // Fill the remainder of page 0 so the next distinct layout lands on page 1.
+    let mut filler = Vec::new();
+    for step in 0..200u32 {
+        if ts.atlas.page_count() >= 2 {
+            break;
+        }
+        ts.glyphs("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", TextStyle::new(220.0 + step as f32 * 2.0, 400.0), 1.0, [0.0, 0.0], &mut filler);
+    }
+    assert_eq!(ts.atlas.page_count(), 2);
+
+    let layout_p1 = ts.layout_rich("Surviving Page One", &[], TextStyle::new(19.0, 600.0), 1.0, None);
+    let before_p1 = cached(&mut ts, &layout_p1, [0.0, 0.0], 1.0, false, all.clone());
+    assert!(before_p1.iter().all(|q| (q[5] as u32 / ATLAS_SIZE) == 1), "layout_p1 must live on page 1");
+
+    // Evict page 0 only: page 1 stays intact.
+    ts.begin_frame();
+    ts.atlas.evict_page(0);
+    let rasterized_before = ts.atlas.rasterized();
+    let after_p1 = cached(&mut ts, &layout_p1, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(after_p1, before_p1, "surviving page 1 replay must stay bit-identical");
+    assert_eq!(ts.atlas.rasterized(), rasterized_before, "surviving page 1 must not re-rasterize");
+
+    // Paragraph on evicted page 0 cleanly re-resolves and matches direct walk.
+    let after_p0 = cached(&mut ts, &layout_p0, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(after_p0, direct(&mut ts, &layout_p0, [0.0, 0.0], 1.0, false, all));
+}

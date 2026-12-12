@@ -155,8 +155,10 @@ pub(in crate::runtime) struct PaintKeep {
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.
     pub(in crate::runtime) frame: u64,
     painted: u64,
-    /// `(atlas.clock, atlas.resets, text_epoch, outlines.generation)` at `keep_begin` to catch mid-frame evictions.
+    /// Global `(global_clock, 0, text_epoch, outlines.generation)` stamp for mid-frame invalidations.
     atlas_stamp: (u64, u64, u64, u64),
+    /// Per-page glyph atlas generation tracker for scoped eviction invalidation.
+    page_track: pages::PageTrack,
     /// Whether this frame recorded or copied any translation-only Windfoil outline glyphs.
     pub(super) has_outlines: bool,
     /// Whether the previous frame kept Windfoil outline glyphs (pins `OutlineStore` across frames).
@@ -373,6 +375,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn keep_swap(&mut self) {
         let had_markers = self.paint.has_compositor_markers;
         let k = &mut self.paint.keep;
+        k.page_track.swap(&self.text.atlas);
         k.has_marks = had_markers;
         k.prev_has_outlines = k.has_outlines;
         k.has_outlines = false;
@@ -438,37 +441,6 @@ impl RuntimeCore {
         k.base_cache = None;
     }
 
-    /// Resets current-frame `PaintKeep` recording buffers before a same-frame fresh fallback retry
-    /// without swapping away the previous frame's kept buffers.
-    pub(in crate::runtime) fn keep_reset_retry(&mut self) {
-        let k = &mut self.paint.keep;
-        k.has_outlines = false;
-        k.cycles.begin(self.commit.commits);
-        k.recs.clear();
-        k.recs.resize(self.tree.nodes.len(), PaintRec::default());
-        k.shift.clear();
-        k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
-        k.rec_extras.clear();
-        k.pages.clear();
-        k.images.clear();
-        k.dot_cycles.clear();
-        k.open.clear();
-        k.open_starts.clear();
-        k.has_lifted = false;
-        k.in_lifted = false;
-        k.retained.clear_cur();
-        k.clip_remap.fill(0);
-        k.cold_remap.fill(0);
-        k.sticky_remap.fill(0);
-        k.cur_nodes_gen = None;
-        k.cur_max_id = 0;
-        k.hi = 0;
-        k.kept = 0;
-        k.unshifted_kept = 0;
-        k.base_cache = None;
-        k.off_once = true;
-    }
-
     /// Whether this paint copies what it can, from the window's shared state, and if so which
     /// of its subtrees are as last paint left them.
     pub(in crate::runtime) fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
@@ -488,7 +460,7 @@ impl RuntimeCore {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[self.env.scale]);
             bits(&mut h, &vp);
-            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.host.system_invert_colors, self.env.system_dark, self.text.emit_key(), self.tree.has_sticky, tree_order).hash(&mut h);
+            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.host.system_invert_colors, self.env.system_dark, self.text.emit_key_global(), self.tree.has_sticky, tree_order).hash(&mut h);
             let ring = self.default_focus_ring();
             bits(&mut h, &[ring.width, ring.offset, ring.color.r, ring.color.g, ring.color.b, ring.color.a]);
             h.finish()
@@ -499,6 +471,7 @@ impl RuntimeCore {
         let is_snap = self.paint.is_snapshot();
         let atlas_stamp = self.keep_atlas_stamp();
         let k = &mut self.paint.keep;
+        let evicted_pages = k.page_track.begin(&self.text.atlas);
         (k.recording, k.has_lifted, k.in_lifted, k.atlas_stamp) = (!flying && !is_snap, has_lifted, false, atlas_stamp);
         let prev_hits_ok = k.prev.first().is_some_and(|r| {
             r.capture_slot != super::retained::keep::BASE_CAPTURE_SLOT || {
@@ -603,6 +576,7 @@ impl RuntimeCore {
                 let r = &k.prev[o as usize];
                 let up = parent.map_or(0, |p| (i - p) as u32);
                 r.epoch == self.tree.nodes[i].epoch && r.own == own
+                    && !pages::rec_touches_mask(r, &k.prev_rec_extras, &k.prev_pages, evicted_pages)
                     && if same_topo {
                         r.up == up
                     } else {
@@ -663,7 +637,7 @@ impl RuntimeCore {
 
     #[inline]
     fn keep_atlas_stamp(&self) -> (u64, u64, u64, u64) {
-        (self.text.atlas.clock(), self.text.atlas.resets(), self.text.text_epoch(), self.text.atlas.outlines.generation())
+        (self.text.atlas.global_clock(), 0, self.text.text_epoch(), self.text.atlas.outlines.generation())
     }
     #[inline]
     fn is_lifted_root(&self, i: usize) -> bool { self.tree.nodes[i].vis_flags.raise() || self.paint.is_lifted_anchor(i) }
@@ -684,7 +658,15 @@ impl RuntimeCore {
             k.recs[i].set_fits((k.scan_flags[i] & SCAN_FITS) != 0);
             return;
         }
-        self.paint.keep.node_missed = self.text.atlas.missed();
+        let k = &mut self.paint.keep;
+        if k.page_track.has_mid_frame_reset(&self.text.atlas) {
+            if k.on {
+                k.page_track.sync_mid_frame(&self.text.atlas, &k.prev, &k.prev_rec_extras, &k.prev_pages, &k.old, &mut k.scan_flags);
+            } else {
+                k.page_track.sync_recording(&self.text.atlas);
+            }
+        }
+        k.node_missed = self.text.atlas.missed();
         let (own, keep) = scan::own_and_keep(self, i);
         let (keep, capture_slot) = self.retained_keep_open_state(i, keep);
         let starts = OpenRanges {
@@ -722,6 +704,7 @@ impl RuntimeCore {
 
 mod close;
 mod copy;
+mod pages;
 #[path = "cycle.rs"]
 pub(super) mod cycle;
 #[path = "keep_scan.rs"]

@@ -158,6 +158,7 @@ impl Atlas {
             self.dirty,
             &mut self.shelf.evicted,
         );
+        self.shelf.trim_unused();
         self.sparse.trim_unused();
         for page in &mut self.pages {
             shrink_page_data(
@@ -166,6 +167,7 @@ impl Atlas {
                 page.dirty,
                 &mut page.shelf.evicted,
             );
+            page.shelf.trim_unused();
             page.sparse.trim_unused();
         }
         shrink_map(&mut self.map, 64);

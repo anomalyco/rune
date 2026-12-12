@@ -134,20 +134,22 @@ impl Snapshot {
                     hint_map.insert(old_hint, new_hint);
                 }
             }
-            for (old_rec, key) in rebuild.records {
-                let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
-                let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), key.index) else { continue };
-                let coords: &[i16] = rebuild
-                    .coords
-                    .get(&(key.font, key.index, key.coords))
-                    .map_or(&[], |c| c.as_ref());
-                let hinting = outline::Hinting::from_key(key.hinted);
-                if let outline::Found::Outline(g) = local.glyph(key, || {
-                    outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)
-                }) {
-                    rec_map.insert(old_rec, g.record);
+            outline::with_texel_scratch(|texel_scratch| {
+                for (old_rec, key) in rebuild.records {
+                    let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
+                    let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), key.index) else { continue };
+                    let coords: &[i16] = rebuild
+                        .coords
+                        .get(&(key.font, key.index, key.coords))
+                        .map_or(&[], |c| c.as_ref());
+                    let hinting = outline::Hinting::from_key(key.hinted);
+                    if let outline::Found::Outline(g) = local.glyph_with(key, texel_scratch, |buf| {
+                        outline::extract_into(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting, buf)
+                    }) {
+                        rec_map.insert(old_rec, g.record);
+                    }
                 }
-            }
+            });
             let mut idx_map = Vec::with_capacity(self.fills.len());
             for (orig_idx, q) in self.fills.iter().enumerate() {
                 let Some(&record) = rec_map.get(&q.fill.record) else { continue };

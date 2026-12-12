@@ -136,3 +136,33 @@ fn direct_and_cached_layouts_share_slot_accounting() {
         ts.begin_frame();
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_lcd_keeps_three_steady_pages_and_evicts_coldest_page() {
+    let mut atlas = Atlas::new();
+    atlas.lcd = true;
+    // Fill 3 pages (each slot > half a page so each opens a distinct page and marks it full).
+    let g0 = reserve(&mut atlas, 1, 1500);
+    let g1 = reserve(&mut atlas, 2, 1500);
+    let g2 = reserve(&mut atlas, 3, 1500);
+    assert_eq!((g0.page, g1.page, g2.page), (0, 1, 2));
+    assert_eq!(atlas.page_count(), MAX_STEADY_PAGES_LCD);
+    // Mark all 3 shelves full.
+    for p in 0..3 {
+        atlas.shelf_mut(p).full = true;
+    }
+    // Frame ends: page 0 (UI chrome) has high live texels, page 1 is cold (0 live), page 2 warm.
+    atlas.begin_frame(0);
+    atlas.touch(0, 1_500_000);
+    atlas.touch(2, 800_000);
+    let gen0 = atlas.page_gen(0);
+    let gen1 = atlas.page_gen(1);
+    let gen2 = atlas.page_gen(2);
+
+    atlas.begin_frame(0);
+    assert_eq!(atlas.page_count(), MAX_STEADY_PAGES_LCD, "desktop LCD retains 3 steady pages");
+    assert_eq!(atlas.page_gen(0), gen0, "hot page 0 UI chrome survives eviction");
+    assert_ne!(atlas.page_gen(1), gen1, "coldest page 1 is chosen as eviction victim");
+    assert_eq!(atlas.page_gen(2), gen2, "warm page 2 survives eviction");
+}
