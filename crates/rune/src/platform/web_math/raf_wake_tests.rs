@@ -187,3 +187,40 @@ fn multi_island_deadlines_are_never_starved_by_primary_armed_raf() {
         "idle island timer must still arm ControlFlow::WaitUntil while primary is rAF-armed"
     );
 }
+
+#[test]
+fn occluded_canvas_app_wake_runs_covered_while_visible_and_resumes_redraw_when_unoccluded() {
+    let mut state = WebRafState::Idle;
+    assert!(
+        !web_canvas_wake_covered(state, false, false),
+        "visible, unoccluded, non-suspended idle canvas should request rAF redraw"
+    );
+
+    let _ = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
+    assert_eq!(state, WebRafState::Armed);
+    assert!(!web_canvas_wake_covered(state, false, false));
+
+    // Offscreen / occluded canvas while document is still visible (!hidden) and non-suspended:
+    // browsers may pause rAF, so Wake::App and shared-state syncs must run covered_wake()
+    // immediately instead of stalling on request_redraw().
+    assert!(step_web_raf(&mut state, WebRafEvent::Occluded(true)).is_empty());
+    assert_eq!(state, WebRafState::Occluded);
+    assert!(
+        web_canvas_wake_covered(state, false, false),
+        "WebRafState::Occluded must treat canvas wake as covered even when visible and not suspended"
+    );
+
+    // Restoring visibility via Occluded(false) transitions back to Idle so wakes resume rAF redraws.
+    assert!(step_web_raf(&mut state, WebRafEvent::Occluded(false)).is_empty());
+    assert_eq!(state, WebRafState::Idle);
+    assert!(
+        !web_canvas_wake_covered(state, false, false),
+        "unoccluding canvas restores Idle and resumes normal rAF redraws"
+    );
+
+    // Hidden or suspended canvases always deliver wakes via covered_wake().
+    assert!(web_canvas_wake_covered(WebRafState::Idle, true, false));
+    assert!(web_canvas_wake_covered(WebRafState::Idle, false, true));
+    assert!(web_canvas_wake_covered(WebRafState::Armed, true, false));
+    assert!(web_canvas_wake_covered(WebRafState::Armed, false, true));
+}

@@ -375,7 +375,7 @@ impl<S: 'static> TypedWebApp<S> {
             rt.core_mut().host.web_automation = automation;
             let menus = crate::native_menu::MenuGuard::attach(&shared, false);
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
-            let boxed: Box<dyn WebApp> = if use_shared {
+            let mut boxed: Box<dyn WebApp> = if use_shared {
                 let shared_core = shared.core.clone();
                 let defaults = super::web_math::islands::SharedIslandDefaults {
                     fonts: spec_fonts,
@@ -411,6 +411,18 @@ impl<S: 'static> TypedWebApp<S> {
                     dev_state,
                 })
             };
+            // Drain updates queued before launch (matching native `Host::resume::drain_startup`)
+            // so initial state `S` and `Tx::wake_after` / `Tx::wake_at` deadlines land before
+            // Frame 0 commits for both primary web apps and web islands.
+            {
+                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                super::super::web_math::drain_web_startup_updates(
+                    &shortcuts,
+                    &mut *boxed,
+                    |app| app.drain_updates(),
+                    |app| app.rt_mut().schedule_pending_wakes(),
+                );
+            }
             StartedWebApp {
                 app: boxed,
                 menus,
@@ -523,12 +535,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn drain_updates(&mut self) -> bool {
-        let updates = self.shared.take_updates();
-        let had_updates = !updates.is_empty();
-        for update in updates {
-            self.rt.update_if(update);
-        }
-        had_updates
+        super::super::web_math::drain_runtime_updates(&mut self.rt, &self.shared)
     }
 
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {

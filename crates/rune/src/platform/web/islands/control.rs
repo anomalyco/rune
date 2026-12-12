@@ -87,7 +87,11 @@ impl IslandManager {
                         if !had_updates {
                             r.app.rt_mut().invalidate();
                         }
-                        if web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended) {
+                        if web_math::raf_wake::web_canvas_wake_covered(
+                            r.raf_wake,
+                            !slot.shared.is_visible(),
+                            r.suspended,
+                        ) {
                             r.app.covered_wake();
                             r.commit_requests(&slot.window);
                             if r.app.rt_mut().shell_request.take().is_some() {
@@ -121,7 +125,11 @@ impl IslandManager {
                 && r.app.sync_shared_state()
             {
                 r.frame_touch.mark_full();
-                if web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended) {
+                if web_math::raf_wake::web_canvas_wake_covered(
+                    r.raf_wake,
+                    !slot.shared.is_visible(),
+                    r.suspended,
+                ) {
                     r.app.covered_wake();
                     r.commit_requests(&slot.window);
                 } else {

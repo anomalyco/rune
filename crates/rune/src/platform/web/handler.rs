@@ -384,10 +384,14 @@ impl ApplicationHandler<Wake> for Browser {
                         should_end = true;
                     }
                     if !had_updates && !in_canvas_changed { r.app.rt_mut().invalidate(); }
-                    if web_math::web_wake_covered(!self.shared.is_visible(), r.suspended) {
+                    if web_math::raf_wake::web_canvas_wake_covered(
+                        r.raf_wake,
+                        !self.shared.is_visible(),
+                        r.suspended,
+                    ) {
                         r.app.covered_wake();
                         r.commit_requests(window);
-                        should_end = r.app.rt_mut().shell_request.take().is_some();
+                        should_end |= r.app.rt_mut().shell_request.take().is_some();
                     } else {
                         needs_redraw = true;
                     }

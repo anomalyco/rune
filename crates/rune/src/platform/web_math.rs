@@ -573,6 +573,41 @@ pub(crate) fn start_web_runtime<S: 'static>(
     }
 }
 
+/// Drains all queued `AppHandle::update` / `update_if` closures from `shared` into `rt`,
+/// returning whether any updates were present.
+pub(crate) fn drain_runtime_updates<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> bool {
+    let updates = shared.take_updates();
+    let had_updates = !updates.is_empty();
+    for update in updates {
+        rt.update_if(update);
+    }
+    had_updates
+}
+
+/// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on
+/// `target` under `shortcuts.receiving()`, then latches any pending `Tx::wake_after` /
+/// `Tx::wake_at` deadlines onto the runtime clock so they arm `ControlFlow::WaitUntil` before
+/// Frame 0 commits (matching native `Host::resume`'s `drain_startup`).
+pub(crate) fn drain_web_startup_updates<T: ?Sized>(
+    shortcuts: &crate::shortcuts::Guard,
+    target: &mut T,
+    drain_updates: impl FnOnce(&mut T) -> bool,
+    schedule_pending_wakes: impl FnOnce(&mut T),
+) -> bool {
+    shortcuts.drain();
+    let had_updates = {
+        let _receiving = shortcuts.receiving();
+        drain_updates(target)
+    };
+    if had_updates {
+        schedule_pending_wakes(target);
+    }
+    had_updates
+}
+
 /// Chooses the web touch hold policy from whether the browser dispatches live touch
 /// `contextmenu` while the finger is still down (Android, Linux, ChromeOS) versus deferring it
 /// to lift or omitting it (Windows, iOS/iPadOS, macOS).

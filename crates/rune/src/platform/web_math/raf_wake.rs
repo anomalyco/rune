@@ -49,6 +49,17 @@ pub(crate) fn web_timer_wake_covered(raf: WebRafState, hidden: bool, suspended: 
     super::web_wake_covered(hidden, suspended) || raf == WebRafState::Occluded
 }
 
+/// Whether a canvas wake (`Wake::App`, shared-state sync, or due timer) should run
+/// `covered_wake()` directly instead of calling `request_redraw()`.
+///
+/// True when hidden, suspended, or [`WebRafState::Occluded`] (where browsers may pause or
+/// throttle `requestAnimationFrame`), so app updates and timers never stall waiting for a
+/// suppressed rAF callback.
+#[inline]
+pub(crate) fn web_canvas_wake_covered(raf: WebRafState, hidden: bool, suspended: bool) -> bool {
+    web_timer_wake_covered(raf, hidden, suspended)
+}
+
 /// Inputs driving [`step_web_raf`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebRafEvent {

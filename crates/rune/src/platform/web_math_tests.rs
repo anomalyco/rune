@@ -551,3 +551,126 @@ fn start_web_runtime_honors_window_options_transparent() {
     assert!(via_builder.core().transparent, "App::transparent(true) propagates to web runtime");
     assert_eq!(via_builder.clear_color(), [0.0; 4], "App::transparent(true) clears to transparent black");
 }
+
+#[test]
+fn drain_web_startup_updates_applies_pre_start_state_and_latches_wake_after_before_frame_0() {
+    #[derive(Default)]
+    struct StartupState {
+        count: u32,
+        checked: bool,
+    }
+
+    let wake: crate::Waker = std::sync::Arc::new(|| {});
+    let make_app = || {
+        let spec = crate::AppSpec::new(
+            "Startup",
+            (320.0, 200.0),
+            StartupState::default,
+            |s, _| crate::el().w_full().h_full().child(crate::text(format!("count={}", s.count))),
+        );
+        crate::App::new(spec)
+    };
+
+    // 1. Plain Runtime<S> path (primary web app or independent island).
+    let app = make_app();
+    let handle = app.handle();
+    handle.update(|s, _| {
+        s.count += 3;
+    });
+    handle.update_if(|s, tx| {
+        s.checked = true;
+        tx.wake_after(std::time::Duration::from_millis(250));
+        false
+    });
+
+    let (mut rt, shared, _, _, _) = start_web_runtime(
+        app,
+        (320.0, 200.0),
+        crate::Env::new(true, 1.0),
+        wake.clone(),
+        wake.clone(),
+    );
+    let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.clone(), true, false);
+    assert_eq!(rt.state.count, 0, "pre-start updates wait until startup drain");
+    assert_eq!(rt.wake_deadline(), None);
+
+    let had = drain_web_startup_updates(
+        &shortcuts,
+        &mut rt,
+        |rt| drain_runtime_updates(rt, &shared),
+        |rt| rt.core_mut().schedule_pending_wakes(),
+    );
+    assert!(had, "startup drain must report queued pre-start updates");
+    assert_eq!(rt.state.count, 3, "pre-start AppHandle::update applies to initial state S before Frame 0");
+    assert!(rt.state.checked, "pre-start AppHandle::update_if(false) applies before Frame 0");
+    let due = rt
+        .wake_deadline()
+        .expect("pre-start Tx::wake_after must latch onto wake_deadline before Frame 0");
+    assert!((due - 0.25).abs() < 1e-6, "expected 0.25s deadline before Frame 0, got {due}");
+
+    assert!(
+        !drain_web_startup_updates(
+            &shortcuts,
+            &mut rt,
+            |rt| drain_runtime_updates(rt, &shared),
+            |rt| rt.core_mut().schedule_pending_wakes(),
+        ),
+        "second startup drain is a no-op once pre-start updates are consumed"
+    );
+
+    // Frame 0 renders with the pre-start state and keeps the future deadline armed.
+    rt.frame(0.0);
+    assert_eq!(rt.state.count, 3);
+    assert_eq!(rt.wake_deadline(), Some(due));
+
+    // 2. SharedIslandRuntime<S> path (primary app with shared web islands).
+    let shared_app = make_app();
+    let shared_handle = shared_app.handle();
+    shared_handle.update(|s, _| {
+        s.count += 7;
+    });
+    shared_handle.update_if(|s, tx| {
+        s.checked = true;
+        tx.wake_after(std::time::Duration::from_millis(400));
+        false
+    });
+
+    let (rt, shared, _, _, spec_fonts) = start_web_runtime(
+        shared_app,
+        (320.0, 200.0),
+        crate::Env::new(true, 1.0),
+        wake.clone(),
+        wake.clone(),
+    );
+    let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, true, false);
+    let defaults = islands::SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+    };
+    let mut primary = islands::SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    let had_shared = drain_web_startup_updates(
+        &shortcuts,
+        &mut primary,
+        |rt| rt.drain_updates(),
+        |rt| rt.rt_mut().schedule_pending_wakes(),
+    );
+    assert!(had_shared);
+    let (count, checked) = primary.with_runtime_temporarily(|rt| (rt.state.count, rt.state.checked));
+    assert_eq!(count, 7);
+    assert!(checked);
+    let shared_due = primary
+        .rt()
+        .wake_deadline()
+        .expect("shared island pre-start Tx::wake_after must latch before Frame 0");
+    assert!((shared_due - 0.4).abs() < 1e-6, "expected 0.4s deadline, got {shared_due}");
+}
