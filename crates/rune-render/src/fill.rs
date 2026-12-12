@@ -251,17 +251,22 @@ impl FillPass {
     }
 
     /// Logical GPU `(allocated_bytes, used_bytes, allocations)` of this fill pass's buffers.
-    /// Reports `0` used bytes when idle (`last_fill_instances == 0`).
+    /// Reports `0` used bytes when idle (`last_fill_instances == 0`), and counts only the
+    /// logical projection payload (`projection_slots × 16 B = 64 B`) rather than alignment padding
+    /// when active.
     pub fn buffer_residency_usage(&self) -> (u64, u64, u32) {
         let (pb, pc, ib, ic) = self.buffer_breakdown();
         let alloc = pb.saturating_add(ib);
         let used = if self.last_fill_instances == 0 {
             0
         } else {
+            let proj_used = (self.projection_slots as u64)
+                .saturating_mul(FILL_PROJECTION_BYTES)
+                .min(pb);
             let inst_used = (self.last_fill_instances as u64)
                 .saturating_mul(std::mem::size_of::<Instance>() as u64)
                 .min(ib);
-            pb.saturating_add(inst_used).min(alloc)
+            proj_used.saturating_add(inst_used).min(alloc)
         };
         (alloc, used, pc.saturating_add(ic))
     }
@@ -682,6 +687,7 @@ impl Renderer {
     pub fn encode_fills(&self, encoder: &mut wgpu::CommandEncoder) {
         let Some(pending) = self.fills.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let variant::Uber::Windfoil { fill, .. } = &self.uber else { return };
+        rune_staging::track_encoder(encoder);
         let _glyph_atlas = rune_present::timing::stage::StageGuard::enter(rune_present::timing::stage::FrameStage::GlyphAtlas);
         let pages: Vec<(usize, &wgpu::Texture, std::ops::Range<u32>)> = pending.pages.iter().filter_map(|(page, range)| {
             let texture: Option<&wgpu::Texture> = if *page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| p.0.as_ref()) };

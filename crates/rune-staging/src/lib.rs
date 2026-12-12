@@ -617,7 +617,12 @@ impl Inner {
                         None => {
                             let alloc_size = CHUNK.max(size.next_power_of_two());
                             if alloc_size >= ring::CONSOLIDATE_MIN_CHUNK_BYTES {
-                                ring::evict_small_chunks(&mut self.free, retired);
+                                let has_large = self.free.iter().any(|c| c.buffer.size() >= ring::CONSOLIDATE_MIN_CHUNK_BYTES)
+                                    || self.active.iter().any(|c| {
+                                        let s = c.buffer.size();
+                                        s >= ring::CONSOLIDATE_MIN_CHUNK_BYTES && s <= KEEP_CHUNK_MAX
+                                    });
+                                ring::consolidate_small_chunks(&mut self.free, retired, usize::from(!has_large));
                             }
                             self.alloc_chunk("rune staging", alloc_size, true)
                         }

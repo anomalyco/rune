@@ -295,8 +295,10 @@ impl GrowBuffer {
 ///
 /// Preserves power-of-two doubling below [`GROW_GEOMETRIC_THRESHOLD_BYTES`] (`512 KiB`, and for
 /// cold jumps up to `1 MiB`). Once at/above `512 KiB` (or on jumps past `1 MiB`), grows
-/// geometrically by `1.5×` rounded up to clean `256`-item / `32 KiB` multiples so crossing `1 MiB`
-/// (`8,193`–`8,200` 128-byte instances) steps to `1.5 MiB` (`12,288`) instead of `2 MiB` (`16,384`).
+/// geometrically by `1.5×` rounded up to clean `256`-item / `32 KiB` multiples, capped at
+/// `count.next_power_of_two()` (and `u64::MAX / stride`) so growth never overshoots the previous
+/// power-of-two policy. Crossing `1 MiB` (`8,193`–`8,200` 128-byte instances) steps to `1.5 MiB`
+/// (`12,288`) instead of `2 MiB` (`16,384`).
 pub(crate) fn next_growth_capacity(cur_cap: usize, count: usize, stride: usize) -> usize {
     if stride == 0 || count == 0 {
         return count;
@@ -305,13 +307,18 @@ pub(crate) fn next_growth_capacity(cur_cap: usize, count: usize, stride: usize) 
         return count;
     };
     let stride_u64 = stride as u64;
+    let max_items = usize::try_from(u64::MAX / stride_u64).unwrap_or(usize::MAX);
+    if count >= max_items {
+        return count;
+    }
+    let cap_ceiling = pow2.min(max_items).max(count);
     let cur_bytes = (cur_cap as u64).saturating_mul(stride_u64);
     let pow2_bytes = (pow2 as u64).saturating_mul(stride_u64);
 
     if cur_bytes < GROW_GEOMETRIC_THRESHOLD_BYTES
         && pow2_bytes <= GROW_GEOMETRIC_THRESHOLD_BYTES.saturating_mul(2)
     {
-        return pow2;
+        return cap_ceiling;
     }
 
     let quantum = usize::try_from(GROW_MIN_BYTE_QUANTUM.div_ceil(stride_u64))
@@ -320,14 +327,14 @@ pub(crate) fn next_growth_capacity(cur_cap: usize, count: usize, stride: usize) 
         .checked_next_multiple_of(GROW_MIN_ITEM_QUANTUM)
         .unwrap_or(GROW_MIN_ITEM_QUANTUM);
 
-    if cur_bytes >= GROW_GEOMETRIC_THRESHOLD_BYTES {
+    let speculative = if cur_bytes >= GROW_GEOMETRIC_THRESHOLD_BYTES {
         let mut cap = cur_cap.max(1);
         while cap < count {
             let Some(next) = cap.checked_add((cap / 2).max(1)) else {
-                return count;
+                return cap_ceiling;
             };
             let Some(aligned) = next.checked_next_multiple_of(quantum) else {
-                return count;
+                return cap_ceiling;
             };
             cap = aligned.max(next);
         }
@@ -337,9 +344,11 @@ pub(crate) fn next_growth_capacity(cur_cap: usize, count: usize, stride: usize) 
         let mid = half
             .saturating_add(half / 2)
             .checked_next_multiple_of(quantum)
-            .unwrap_or(pow2);
-        if count <= mid { mid } else { pow2 }
-    }
+            .unwrap_or(cap_ceiling);
+        if count <= mid { mid } else { cap_ceiling }
+    };
+
+    speculative.min(cap_ceiling).max(count)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

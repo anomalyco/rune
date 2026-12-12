@@ -67,7 +67,8 @@ fn fill_pass_packs_projections_caches_views_shrinks_and_reports_zero_used_when_i
         return;
     };
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
-    if !renderer.select(&device, variant::Event::OutlinesWanted) {
+    let _ = renderer.select(&device, variant::Event::OutlinesWanted);
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
         return;
     }
     let _staging = renderer.uploads.staging(&device, &queue);
@@ -107,12 +108,18 @@ fn fill_pass_packs_projections_caches_views_shrinks_and_reports_zero_used_when_i
         assert!(fill.cache_page_view(0, &grown));
         assert!(!fill.cache_page_view(0, &grown));
 
-        // 4. Growing FillPass::instances for a 512-fill burst reports active used bytes.
+        // 4. Growing FillPass::instances for a 512-fill burst reports exact logical payload
+        //    bytes (64 B projection payload + 512 x 128 B instances), excluding uniform padding.
         assert!(fill.instances.ensure(&device, 512));
         fill.last_fill_instances = 512;
         assert!(fill.instances.capacity() >= 512);
         let (alloc_active, used_active, _) = fill.buffer_residency_usage();
-        assert!(used_active >= 512 * std::mem::size_of::<Instance>() as u64);
+        let expected_proj_payload = (fill_projection_slot_count() as u64) * FILL_PROJECTION_BYTES;
+        assert_eq!(expected_proj_payload, 64);
+        assert_eq!(
+            used_active,
+            expected_proj_payload + 512 * std::mem::size_of::<Instance>() as u64,
+        );
         assert!(used_active <= alloc_active);
 
         // 5. FillPass::shrink_if_oversized shrinks >= 4x burst back to the 64-instance (8 KiB) floor.

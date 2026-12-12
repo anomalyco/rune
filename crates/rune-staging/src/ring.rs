@@ -129,29 +129,47 @@ pub(crate) fn step(state: &mut State, event: Event) -> Option<Effect> {
     }
 }
 
-/// Evicts obsolete stepping-stone free chunks strictly smaller than
-/// [`CONSOLIDATE_MIN_CHUNK_BYTES`] (`< 512 KiB`, i.e. `128/256 KiB`) into `retired`.
-pub(crate) fn evict_small_chunks(free: &mut Vec<Chunk>, retired: &mut Vec<Chunk>) -> usize {
-    let before = free.len();
-    let mut i = 0;
-    while i < free.len() {
-        if free[i].buffer.size() < CONSOLIDATE_MIN_CHUNK_BYTES {
+/// Evicts excess stepping-stone free chunks strictly smaller than
+/// [`CONSOLIDATE_MIN_CHUNK_BYTES`] (`< 512 KiB`, i.e. `128/256 KiB`) into `retired`,
+/// preserving at most `max_small` (`0` or `1`) smallest companion chunk so alternating mixed
+/// frames (`[512 KiB, 4 KiB]` / `[512 KiB]`) avoid per-frame allocations while still converging
+/// to `1–2` chunks.
+pub(crate) fn consolidate_small_chunks(
+    free: &mut Vec<Chunk>,
+    retired: &mut Vec<Chunk>,
+    max_small: usize,
+) -> usize {
+    let keep_idx = if max_small > 0 {
+        free.iter()
+            .enumerate()
+            .filter(|(_, c)| c.buffer.size() < CONSOLIDATE_MIN_CHUNK_BYTES)
+            .min_by_key(|(_, c)| c.buffer.size())
+            .map(|(i, _)| i)
+    } else {
+        None
+    };
+    let mut evicted = 0usize;
+    let mut i = free.len();
+    while i > 0 {
+        i -= 1;
+        if free[i].buffer.size() < CONSOLIDATE_MIN_CHUNK_BYTES && Some(i) != keep_idx {
             retired.push(free.swap_remove(i));
-        } else {
-            i += 1;
+            evicted += 1;
         }
     }
-    before - free.len()
+    evicted
 }
 
 /// Inserts a returned normal (`<= KEEP_CHUNK_MAX`) chunk into `free`, enforcing `KEEP_CHUNKS`,
 /// `state.keep_chunk_max()`, and `state.keep_bytes()`.
 ///
-/// When accepting a `>= CONSOLIDATE_MIN_CHUNK_BYTES` (`>= 512 KiB`) chunk, evicts obsolete
-/// smaller `128/256 KiB` stepping-stone chunks so the ring converges to `1–2` chunks instead of
-/// multiplying per-frame `unmap()` / `map_buffer_on_submit` work. In `SmallActive` state
-/// (`ACTIVE_SMALL_KEEP_BYTES` / `SMALL_ACTIVE_CHUNK_MAX`), rejects `> 512 KiB` burst chunks up
-/// front before any eviction and evicts larger existing chunks when a smaller chunk returns.
+/// When accepting a `>= CONSOLIDATE_MIN_CHUNK_BYTES` (`>= 512 KiB`) chunk, consolidates obsolete
+/// `128/256 KiB` stepping-stone chunks (preserving at most one smallest companion chunk when this
+/// is the sole `>= 512 KiB` chunk, and evicting all small chunks once two `>= 512 KiB` chunks are
+/// resident) so the ring converges to `1–2` chunks without churning on alternating mixed frames.
+/// In `SmallActive` state (`ACTIVE_SMALL_KEEP_BYTES` / `SMALL_ACTIVE_CHUNK_MAX`), rejects
+/// `> 512 KiB` burst chunks up front before any eviction and evicts larger existing chunks when a
+/// smaller chunk returns.
 pub(crate) fn insert_free(free: &mut Vec<Chunk>, chunk: Chunk, state: State, retired: &mut Vec<Chunk>) {
     let size = chunk.buffer.size();
     let keep_bytes = state.keep_bytes();
@@ -160,7 +178,8 @@ pub(crate) fn insert_free(free: &mut Vec<Chunk>, chunk: Chunk, state: State, ret
         return;
     }
     if size >= CONSOLIDATE_MIN_CHUNK_BYTES {
-        evict_small_chunks(free, retired);
+        let has_large = free.iter().any(|c| c.buffer.size() >= CONSOLIDATE_MIN_CHUNK_BYTES);
+        consolidate_small_chunks(free, retired, usize::from(!has_large));
     }
     let mut kept: u64 = free.iter().map(|c| c.buffer.size()).sum();
     if (free.len() >= KEEP_CHUNKS || kept + size > keep_bytes)
