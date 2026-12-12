@@ -78,6 +78,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         crate::window::linux::handover::readback(l, gpu, &mut encoder, &frame)
     };
     let Some((gpu, renderer)) = host.gpu.as_mut() else {
+        crate::window::host::draw::gpu_telemetry::on_gpu_submit_aborted(host);
         if let Some(batch) = capture.take() {
             batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
                 host.frame_capture.send(id, res)
@@ -91,7 +92,6 @@ pub(in crate::window::host) fn submit_and_present_window(
         let _submit = StageGuard::enter(FrameStage::Submit);
         renderer.submit(&gpu.queue, encoder);
     }
-    renderer.finish_gpu_timer_submit(&gpu.queue);
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
     // either `Terminal` or `Recover`.

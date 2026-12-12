@@ -3,8 +3,9 @@
 //! them (and the retained frame's hazards) against the dirty rects.
 
 use super::{
-    ArmedPrefixState, BlurHazard, BlurPrefix, FrameRenderMode, check_hazards_for_rects, check_patched_slots, f32_bits,
-    f32x4_bits, max_blur_prefix_len, padded_edges_to_i32, prefix_matches_blurs,
+    ArmedPrefixState, BlurHazard, BlurPrefix, FrameRenderMode, check_hazards_for_rects,
+    check_patched_slots, f32_bits, f32x4_bits, max_blur_prefix_len, padded_edges_to_i32,
+    prefix_matches_blurs,
 };
 use crate::backdrop_blur;
 use crate::damaged::cull::{effect_pixel_bounds, rect_union, u32_rect_to_i32};
@@ -38,16 +39,66 @@ impl Renderer {
 
     /// Non-spatial blockers that always disallow retained partial redraw regardless of dirty rects.
     pub fn non_spatial_in_place(&self, slots: bool) -> Result<(), &'static str> {
-        let blocked_effect = self.effects.iter().any(|(_, i)| {
-            i.kind() != Some(Kind::BackdropBlur) && (!slots || i.params[0] != 0.0)
-        });
+        let blocked_effect = self
+            .effects
+            .iter()
+            .any(|(_, i)| i.kind() != Some(Kind::BackdropBlur) && (!slots || i.params[0] != 0.0));
         if blocked_effect {
             return Err("effect");
         }
-        if self.has_active_surfaces() {
+        #[cfg(feature = "media")]
+        if self.surfaces.as_ref().is_some_and(|s| s.blocks_in_place()) {
             return Err("surface");
         }
         Ok(())
+    }
+
+    fn check_surface_hazards_for_rects(
+        &self,
+        rects: &[[i32; 4]],
+        check_removed: bool,
+    ) -> Result<(), &'static str> {
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = (rects, check_removed);
+            Ok(())
+        }
+        #[cfg(feature = "media")]
+        {
+            let Some(s) = &self.surfaces else {
+                return Ok(());
+            };
+            let changed = s.changed_before_instances();
+            if !changed.is_empty() {
+                for l in &self.layers.plan {
+                    if !changed.iter().any(|&b| b > l.begin && b <= l.end) {
+                        continue;
+                    }
+                    if l.cache.is_some()
+                        || l.blur > 0.0
+                        || l.turn.is_some()
+                        || l.shader.is_some()
+                        || l.mask.is_some()
+                        || l.motion_blur.is_some()
+                        || l.scroll_fade_blur.is_some()
+                        || l.drop_shadow.is_some()
+                    {
+                        return Err("surface");
+                    }
+                }
+            }
+            let covered = |sr: &[u32; 4]| {
+                let r_i32 = [sr[0] as i32, sr[1] as i32, sr[2] as i32, sr[3] as i32];
+                r_i32[2] <= r_i32[0] || r_i32[3] <= r_i32[1] || super::rect_covers(rects, &r_i32)
+            };
+            if !s.active_damage_rects().iter().all(covered) {
+                return Err("surface");
+            }
+            if check_removed && !s.removed_damage_rects().iter().all(covered) {
+                return Err("surface");
+            }
+            Ok(())
+        }
     }
 
     /// Checks non-spatial blockers and `slots` against `instances` and active non-in-place layers.
@@ -87,7 +138,10 @@ impl Renderer {
             {
                 return Err("backdrop blur");
             }
-            let enclosing = self.layers.enclosing_layer_sig_for_instance(at).ok_or("backdrop blur")?;
+            let enclosing = self
+                .layers
+                .enclosing_layer_sig_for_instance(at)
+                .ok_or("backdrop blur")?;
             let Some(plan) = backdrop_blur::plan_region(inst, self.layers.viewport) else {
                 continue;
             };
@@ -97,7 +151,8 @@ impl Renderer {
                 (inst.rect[0] + inst.rect[2]).min(inst.clip[2]),
                 (inst.rect[1] + inst.rect[3]).min(inst.clip[3]),
             ];
-            let mut rect_bounds = padded_edges_to_i32(clipped_rect, 1.0, size).ok_or("backdrop blur")?;
+            let mut rect_bounds =
+                padded_edges_to_i32(clipped_rect, 1.0, size).ok_or("backdrop blur")?;
             let mut bounds = padded_edges_to_i32(plan.region, 1.0, size).ok_or("backdrop blur")?;
             bounds = rect_union(bounds, effect_pixel_bounds(inst, w, h));
             if let Some(layer_idx) = target {
@@ -113,7 +168,8 @@ impl Renderer {
                     .layers
                     .transform_edges_to_screen(layer_idx, plan.region, true)
                     .ok_or("backdrop blur")?;
-                let screen_bounds = padded_edges_to_i32(screen_edges, 1.0, size).ok_or("backdrop blur")?;
+                let screen_bounds =
+                    padded_edges_to_i32(screen_edges, 1.0, size).ok_or("backdrop blur")?;
                 bounds = rect_union(bounds, screen_bounds);
             }
             let mut instance_words = [0u32; INSTANCE_WORDS];
@@ -153,15 +209,27 @@ impl Renderer {
         first_changed: Option<usize>,
     ) -> Result<(), &'static str> {
         self.non_spatial_in_place(slots)?;
+        self.check_surface_hazards_for_rects(rects, true)?;
+        let surface_first = self.first_changed_surface_before();
+        let first_changed = match (first_changed, surface_first) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         let mut d = lock(&self.damage);
         let mut curr_blurs = std::mem::take(&mut d.hazard_scratch.blurs);
         let mode = self.hazard_render_mode(size, true, true);
-        let hint = BlurPrefix { first_changed, allow_seed_halo: false };
+        let hint = BlurPrefix {
+            first_changed,
+            allow_seed_halo: false,
+        };
         let prev = d.retained.as_current().map(|k| &k.hazards);
         let prev_pyramid = prev.map(|p| (p.pyramid_epoch, p.pyramid_dirty_from));
-        let res = self.collect_blur_hazards(size, prev_pyramid, &mut curr_blurs).and_then(|()| {
-            check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, rects, mode, hint)
-        });
+        let res = self
+            .collect_blur_hazards(size, prev_pyramid, &mut curr_blurs)
+            .and_then(|()| {
+                check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, rects, mode, hint)
+            });
         curr_blurs.clear();
         d.hazard_scratch.blurs = curr_blurs;
         d.sync_gauge();
@@ -199,53 +267,91 @@ impl Renderer {
         self.non_spatial_in_place(slots)?;
         let dst_size = (dst.width(), dst.height());
         let dst_copy_src = dst.usage().contains(wgpu::TextureUsages::COPY_SRC);
-        let mut count = d.armed.len().min(MAX_RECTS);
+        let armed_count = d.armed.len().min(MAX_RECTS);
+        let mut count = armed_count;
         let mut buf = [[0i32; 4]; MAX_RECTS + 2];
-        for (dst, &src) in buf[..count].iter_mut().zip(&d.armed[..count]) {
+        for (dst, &src) in buf[..armed_count].iter_mut().zip(&d.armed[..armed_count]) {
             *dst = u32_rect_to_i32(src);
         }
+        self.check_surface_hazards_for_rects(&buf[..armed_count], d.retained.is_current())?;
         if let Some(blit) = d.scroll_blit {
             buf[count] = blit.dst_rect_i32();
             buf[count + 1] = blit.src_rect_i32();
+            #[cfg(feature = "media")]
+            if self
+                .surfaces
+                .as_ref()
+                .is_some_and(|s| s.any_draw_overlaps_i32(&buf[count..count + 2]))
+            {
+                return Err("surface");
+            }
             count += 2;
         }
+        let surface_first = self.first_changed_surface_before();
         let mut scratch = std::mem::take(&mut d.hazard_scratch);
         let mode = self.hazard_render_mode(dst_size, dst_copy_src, d.scroll_blit.is_none());
         let mut verified_prefix = false;
-        let prev_pyramid = d.retained.as_current().map(|k| (k.hazards.pyramid_epoch, k.hazards.pyramid_dirty_from));
-        let res = self.collect_blur_hazards(dst_size, prev_pyramid, &mut scratch.blurs).and_then(|()| {
-            let prev = d.retained.as_current().map(|k| &k.hazards);
-            let hint = match (prev, scratch.state) {
-                (Some(p), ArmedPrefixState::Unchanged { common, count })
-                    if count == self.count && prefix_matches_blurs(&p.prefix, &scratch.blurs) =>
-                {
-                    verified_prefix = true;
-                    BlurPrefix { first_changed: Some(common), allow_seed_halo: false }
-                }
-                (Some(_), ArmedPrefixState::Changed { common, count })
-                    if count == self.count
-                        && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
-                {
-                    verified_prefix = true;
-                    BlurPrefix { first_changed: Some(common), allow_seed_halo: false }
-                }
-                (None, ArmedPrefixState::Seed { count })
-                    if count == self.count
-                        && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
-                {
-                    verified_prefix = true;
-                    BlurPrefix { first_changed: None, allow_seed_halo: true }
-                }
-                _ => BlurPrefix::NONE,
-            };
-            check_hazards_for_rects(prev, &scratch.blurs, &self.layers.hazards, &buf[..count], mode, hint)
+        let prev_pyramid = d.retained.as_current().map(|k| {
+            let dirty_from = surface_first.map_or(k.hazards.pyramid_dirty_from, |sf| {
+                k.hazards.pyramid_dirty_from.min(sf)
+            });
+            (k.hazards.pyramid_epoch, dirty_from)
         });
+        let res = self
+            .collect_blur_hazards(dst_size, prev_pyramid, &mut scratch.blurs)
+            .and_then(|()| {
+                let prev = d.retained.as_current().map(|k| &k.hazards);
+                let hint = match (prev, scratch.state) {
+                    (Some(p), ArmedPrefixState::Unchanged { common, count })
+                        if count == self.count
+                            && prefix_matches_blurs(&p.prefix, &scratch.blurs) =>
+                    {
+                        verified_prefix = true;
+                        let eff = surface_first.map_or(common, |sf| common.min(sf));
+                        BlurPrefix {
+                            first_changed: Some(eff),
+                            allow_seed_halo: false,
+                        }
+                    }
+                    (Some(_), ArmedPrefixState::Changed { common, count })
+                        if count == self.count
+                            && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
+                    {
+                        verified_prefix = true;
+                        let eff = surface_first.map_or(common, |sf| common.min(sf));
+                        BlurPrefix {
+                            first_changed: Some(eff),
+                            allow_seed_halo: false,
+                        }
+                    }
+                    (None, ArmedPrefixState::Seed { count })
+                        if count == self.count
+                            && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
+                    {
+                        verified_prefix = true;
+                        BlurPrefix {
+                            first_changed: surface_first,
+                            allow_seed_halo: surface_first.is_none(),
+                        }
+                    }
+                    _ => BlurPrefix::NONE,
+                };
+                check_hazards_for_rects(
+                    prev,
+                    &scratch.blurs,
+                    &self.layers.hazards,
+                    &buf[..count],
+                    mode,
+                    hint,
+                )
+            });
         if res.is_ok()
             && let Some((k, is_current)) = d.retained.as_allocated_mut()
         {
             let keep_len = max_blur_prefix_len(&scratch.blurs);
             if !is_current {
-                k.hazards.replace_from(&mut scratch.blurs, &self.layers.hazards.entries, mode);
+                k.hazards
+                    .replace_from(&mut scratch.blurs, &self.layers.hazards.entries, mode);
                 if verified_prefix {
                     std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
                     k.hazards.prefix.truncate(keep_len);
@@ -255,7 +361,12 @@ impl Renderer {
             } else {
                 if k.hazards.layers != self.layers.hazards.entries {
                     k.hazards.layers.clear();
-                    k.hazards.layers.extend_from_slice(&self.layers.hazards.entries);
+                    k.hazards
+                        .layers
+                        .extend_from_slice(&self.layers.hazards.entries);
+                }
+                if let Some(sf) = surface_first {
+                    k.hazards.pyramid_dirty_from = k.hazards.pyramid_dirty_from.min(sf);
                 }
                 if let ArmedPrefixState::Changed { common, .. } = scratch.state {
                     std::mem::swap(&mut k.hazards.blurs, &mut scratch.blurs);
@@ -272,6 +383,17 @@ impl Renderer {
                     k.hazards.pyramid_epoch = None;
                 }
             }
+        }
+        #[cfg(feature = "media")]
+        if res.is_ok()
+            && d.runs.is_some()
+            && self
+                .surfaces
+                .as_ref()
+                .is_some_and(|s| s.any_draw_overlaps_i32(&buf[..armed_count]))
+        {
+            let old_runs = d.runs.take();
+            d.scratch.stash_runs(old_runs);
         }
         scratch.blurs.clear();
         scratch.reset_armed();

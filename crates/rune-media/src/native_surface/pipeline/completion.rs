@@ -36,7 +36,12 @@ impl CompletionWake {
                 *state = Signal::Pending;
                 self.shared.condvar.notify_one();
             }
-            Signal::Polling { ref mut rewake } => *rewake = true,
+            Signal::Polling { ref mut rewake } => {
+                if !*rewake {
+                    *rewake = true;
+                    self.shared.condvar.notify_one();
+                }
+            }
             Signal::Pending | Signal::Stopped => {}
         }
     }
@@ -47,7 +52,11 @@ impl CompletionWake {
     pub(crate) fn wait_stopped(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         while *state != Signal::Stopped {
-            state = self.shared.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self
+                .shared
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -64,19 +73,33 @@ pub(crate) struct Parked<T> {
 
 impl<T> Default for Parked<T> {
     fn default() -> Self {
-        Self { waiting: Mutex::new(Vec::new()) }
+        Self {
+            waiting: Mutex::new(Vec::new()),
+        }
     }
 }
 
 impl<T> Parked<T> {
     pub(crate) fn park(&self, work: T) {
-        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push(work);
+        self.waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(work);
     }
 
     /// Hands everything parked to `submit`, in the order it was parked, unless `gate` says a
     /// surface is being configured. True when nothing is left parked.
-    pub(crate) fn flush(&self, gate: &rune_gpu::configure::Gate, submit: impl FnOnce(Vec<T>)) -> bool {
-        if self.waiting.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+    pub(crate) fn flush(
+        &self,
+        gate: &rune_gpu::configure::Gate,
+        submit: impl FnOnce(Vec<T>),
+    ) -> bool {
+        if self
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
             return true;
         }
         gate.try_submit(|| {
@@ -133,12 +156,18 @@ impl CompletionWorker {
         Self::spawn_with(move || {
             let submitted = resolves.submit();
             let status = rune_gpu::health::poll(&device, wgpu::PollType::Poll)?;
-            Ok(if submitted { status } else { wgpu::PollStatus::Poll })
+            Ok(if submitted {
+                status
+            } else {
+                wgpu::PollStatus::Poll
+            })
         })
     }
 
     pub(crate) fn spawn_with(
-        mut poll: impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed> + Send + 'static,
+        mut poll: impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>
+        + Send
+        + 'static,
     ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(Signal::Idle),
@@ -166,14 +195,12 @@ impl CompletionWorker {
         Self::from_spawn_result(shared, spawned)
     }
 
-    fn from_spawn_result(
-        shared: Arc<Shared>,
-        spawned: std::io::Result<JoinHandle<()>>,
-    ) -> Self {
+    fn from_spawn_result(shared: Arc<Shared>, spawned: std::io::Result<JoinHandle<()>>) -> Self {
         let thread = match spawned {
             Ok(thread) => Some(thread),
             Err(err) => {
-                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                static LOGGED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("rune: couldn't spawn video completion thread: {err}");
                 }
@@ -199,9 +226,19 @@ impl CompletionWorker {
     /// stopped).
     #[cfg(test)]
     pub(crate) fn wait_polling(&self) {
-        let mut state = self.wake.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self
+            .wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         while *state == Signal::Pending {
-            state = self.wake.shared.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self
+                .wake
+                .shared
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -210,7 +247,12 @@ impl CompletionWorker {
     /// itself (in which case it signals stop without self-joining).
     pub(crate) fn stop(&mut self) {
         {
-            let mut state = self.wake.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self
+                .wake
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *state = Signal::Stopped;
             self.wake.shared.condvar.notify_all();
         }
@@ -228,6 +270,52 @@ impl Drop for CompletionWorker {
     }
 }
 
+/// Explicit polling backoff tier while GPU work remains in flight (`1 ms -> 4 ms -> 8 ms`),
+/// avoiding continuous 1 kHz `device.poll(Poll)` lock contention on D3D12 while still retiring
+/// quick completions within 1 ms of a fresh wakeup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BackoffState {
+    #[default]
+    Fast1Ms,
+    Medium4Ms,
+    Slow8Ms,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackoffEvent {
+    /// Fresh wakeup from `Idle` or a `QueueEmpty` rewake boundary.
+    Reset,
+    /// `device.poll(Poll)` observed GPU work still in flight.
+    BusyPoll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackoffEffect {
+    None,
+    Sleep(Duration),
+}
+
+#[inline]
+pub(crate) fn step_backoff(state: &mut BackoffState, event: BackoffEvent) -> BackoffEffect {
+    match (*state, event) {
+        (_, BackoffEvent::Reset) => {
+            *state = BackoffState::Fast1Ms;
+            BackoffEffect::None
+        }
+        (BackoffState::Fast1Ms, BackoffEvent::BusyPoll) => {
+            *state = BackoffState::Medium4Ms;
+            BackoffEffect::Sleep(Duration::from_millis(1))
+        }
+        (BackoffState::Medium4Ms, BackoffEvent::BusyPoll) => {
+            *state = BackoffState::Slow8Ms;
+            BackoffEffect::Sleep(Duration::from_millis(4))
+        }
+        (BackoffState::Slow8Ms, BackoffEvent::BusyPoll) => {
+            BackoffEffect::Sleep(Duration::from_millis(8))
+        }
+    }
+}
+
 fn run_loop(
     shared: &Shared,
     poll: &mut impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
@@ -236,11 +324,15 @@ fn run_loop(
     // would keep that read lock and serialize queue.present's write lock behind GPU work.
     // Wakeups are coalesced; the final frame still completes after the window goes idle.
     // A lost device's work never finishes: the worker stops rather than poll it forever.
+    let mut backoff = BackoffState::default();
     loop {
         {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             while *state == Signal::Idle {
-                state = shared.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = shared
+                    .condvar
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
             }
             match *state {
                 Signal::Stopped => return,
@@ -251,13 +343,18 @@ fn run_loop(
                 Signal::Polling { .. } | Signal::Idle => unreachable!(),
             }
         }
+        let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
         loop {
             match poll() {
                 Ok(wgpu::PollStatus::QueueEmpty) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     match *state {
                         Signal::Stopped => return,
-                        Signal::Polling { rewake: true } => *state = Signal::Polling { rewake: false },
+                        Signal::Polling { rewake: true } => {
+                            *state = Signal::Polling { rewake: false };
+                            drop(state);
+                            let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
+                        }
                         Signal::Polling { rewake: false } => {
                             *state = Signal::Idle;
                             break;
@@ -266,19 +363,38 @@ fn run_loop(
                     }
                 }
                 Ok(_) => {
-                    let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if *state == Signal::Stopped {
-                        return;
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    match *state {
+                        Signal::Stopped => return,
+                        Signal::Polling { rewake: true } => {
+                            *state = Signal::Polling { rewake: false };
+                            drop(state);
+                            let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
+                            continue;
+                        }
+                        Signal::Polling { rewake: false } => {}
+                        Signal::Idle | Signal::Pending => unreachable!(),
                     }
+                    let BackoffEffect::Sleep(wait_for) =
+                        step_backoff(&mut backoff, BackoffEvent::BusyPoll)
+                    else {
+                        unreachable!()
+                    };
                     let (mut state, _) = shared
                         .condvar
-                        .wait_timeout_while(state, Duration::from_millis(1), |s| *s != Signal::Stopped)
+                        .wait_timeout_while(state, wait_for, |s| {
+                            matches!(s, Signal::Polling { rewake: false })
+                        })
                         .unwrap_or_else(|e| e.into_inner());
-                    if *state == Signal::Stopped {
-                        return;
-                    }
-                    if let Signal::Polling { rewake } = &mut *state {
-                        *rewake = false;
+                    match *state {
+                        Signal::Stopped => return,
+                        Signal::Polling { rewake: true } => {
+                            *state = Signal::Polling { rewake: false };
+                            drop(state);
+                            let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
+                        }
+                        Signal::Polling { rewake: false } => {}
+                        Signal::Idle | Signal::Pending => unreachable!(),
                     }
                 }
                 Err(_) => return,
@@ -341,7 +457,11 @@ impl<T> ReadStopProbe<T> {
     pub(crate) fn wait_stopping(&self) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         while matches!(*state, QueueState::Running(_)) {
-            state = self.0.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self
+                .0
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -350,7 +470,11 @@ impl<T> ReadStopProbe<T> {
     pub(crate) fn wait_stopped(&self) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         while !matches!(*state, QueueState::Stopped) {
-            state = self.0.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self
+                .0
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -385,7 +509,10 @@ impl<T: Send + 'static> ReadWorker<T> {
                 run_queue(&worker_shared, &mut run);
                 drop(run);
             })?;
-        Ok(Self { shared, thread: Some(thread) })
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
     }
 
     pub(crate) fn send(&self, item: T) -> Result<(), T> {
@@ -422,7 +549,9 @@ impl<T: Send + 'static> ReadWorker<T> {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let prev = match *state {
                 QueueState::Stopped => QueueState::Stopped,
-                QueueState::Running(_) | QueueState::Stopping => std::mem::replace(&mut *state, QueueState::Stopping),
+                QueueState::Running(_) | QueueState::Stopping => {
+                    std::mem::replace(&mut *state, QueueState::Stopping)
+                }
             };
             self.shared.condvar.notify_all();
             prev
@@ -453,15 +582,27 @@ impl ReadWorker<(wgpu::SubmissionIndex, OnRead)> {
         device: wgpu::Device,
         timeout: Duration,
     ) -> std::io::Result<Self> {
-        Self::spawn(name, move |(submission, f): (wgpu::SubmissionIndex, OnRead)| {
-            let done = rune_gpu::health::poll(
-                &device,
-                wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) },
-            );
-            let lost = matches!(done, Err(rune_gpu::health::PollFailed::Lost));
-            f(done.map(|_| ()).map_err(|e| format!("wait for the dmabuf copy: {e}")));
-            if lost { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-        })
+        Self::spawn(
+            name,
+            move |(submission, f): (wgpu::SubmissionIndex, OnRead)| {
+                let done = rune_gpu::health::poll(
+                    &device,
+                    wgpu::PollType::Wait {
+                        submission_index: Some(submission),
+                        timeout: Some(timeout),
+                    },
+                );
+                let lost = matches!(done, Err(rune_gpu::health::PollFailed::Lost));
+                f(done
+                    .map(|_| ())
+                    .map_err(|e| format!("wait for the dmabuf copy: {e}")));
+                if lost {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        )
     }
 }
 
@@ -477,7 +618,10 @@ fn run_queue<T>(shared: &ReadShared<T>, run: &mut impl FnMut(T) -> ControlFlow<(
                         if let Some(item) = queue.pop_front() {
                             break item;
                         }
-                        state = shared.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        state = shared
+                            .condvar
+                            .wait(state)
+                            .unwrap_or_else(|e| e.into_inner());
                     }
                 }
             }

@@ -1,18 +1,37 @@
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
 mod build;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod build_tests;
+mod byte_ring;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod byte_ring_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod completion;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
+mod damage;
 mod external_texture;
 #[cfg(test)]
 mod external_texture_tests;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
 mod frame;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod frame_tests;
 mod imported;
 mod importer;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
+mod submit;
 
 pub use external_texture::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, external_texture_descriptor,
@@ -22,25 +41,43 @@ pub(super) use imported::copy_slot_bytes;
 pub use importer::{ImportResidency, ImportedSurface, SurfaceImporter};
 
 use super::*;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
 use importer::Imported;
 use rune_core::Blend;
 
 /// The video pass's shader; on Windows its DX12 bytecode ships precompiled (`dxbc.rs`).
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
 pub(super) const WGSL: &str = include_str!("video.wgsl");
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(feature = "web-video")
+))]
 #[doc(hidden)]
 pub struct Building(std::convert::Infallible);
 
 /// Standalone pipeline, also used by Rune's renderer. Uninhabited on `wasm32` when the
 /// `web-video` feature is disabled, so `Option<SurfaceRenderer>` is zero-sized and `video.wgsl`
 /// is omitted from size-constrained web builds.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(feature = "web-video")
+))]
 pub struct SurfaceRenderer(std::convert::Infallible);
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(feature = "web-video")
+))]
 impl SurfaceRenderer {
     pub fn new(_: &wgpu::Device, _: wgpu::TextureFormat) -> Self {
         panic!("native surfaces are unsupported on web")
@@ -58,55 +95,164 @@ impl SurfaceRenderer {
     pub fn finish(_: &wgpu::Device, _: &Building) -> Option<Self> {
         None
     }
-    pub fn set_srgb_blend(&mut self, _: bool) { match self.0 {} }
-    pub fn srgb_blend(&self) -> bool { match self.0 {} }
-    pub fn set_edr_headroom(&mut self, _: f32) { match self.0 {} }
-    pub fn edr_headroom(&self) -> f32 { match self.0 {} }
+    pub fn set_srgb_blend(&mut self, _: bool) {
+        match self.0 {}
+    }
+    pub fn srgb_blend(&self) -> bool {
+        match self.0 {}
+    }
+    pub fn set_edr_headroom(&mut self, _: f32) {
+        match self.0 {}
+    }
+    pub fn edr_headroom(&self) -> f32 {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn set_staging(&mut self, _: rune_staging::Staging) { match self.0 {} }
+    pub fn set_staging(&mut self, _: rune_staging::Staging) {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn has_format(&self, _: wgpu::TextureFormat) -> bool { match self.0 {} }
+    pub fn has_format(&self, _: wgpu::TextureFormat) -> bool {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn ensure_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }
+    pub fn ensure_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn add_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) -> bool { match self.0 {} }
+    pub fn add_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) -> bool {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn add_plus_lighter(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }
-    pub fn surface_texture(&mut self, _: &wgpu::Queue, _: &NativeSurface) -> Result<Option<ImportedSurface>, String> { match self.0 {} }
+    pub fn add_plus_lighter(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) {
+        match self.0 {}
+    }
+    pub fn surface_texture(
+        &mut self,
+        _: &wgpu::Queue,
+        _: &NativeSurface,
+    ) -> Result<Option<ImportedSurface>, String> {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn adopt_importer(&mut self, _: SurfaceImporter) { match self.0 {} }
+    pub fn adopt_importer(&mut self, _: SurfaceImporter) {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn note_frame_submitted(&self) { match self.0 {} }
+    pub fn note_frame_submitted(&self) {
+        match self.0 {}
+    }
     /// Logical GPU residency snapshot for imported native-surface textures.
-    pub fn residency(&self) -> ImportResidency { match self.0 {} }
-    pub fn prepare(&mut self, _: &wgpu::Device, _: &wgpu::Queue, _: &[SurfaceDraw], _: (u32, u32)) { match self.0 {} }
-    pub fn len(&self) -> usize { match self.0 {} }
-    pub fn is_empty(&self) -> bool { match self.0 {} }
+    pub fn residency(&self) -> ImportResidency {
+        match self.0 {}
+    }
+    pub fn prepare(&mut self, _: &wgpu::Device, _: &wgpu::Queue, _: &[SurfaceDraw], _: (u32, u32)) {
+        match self.0 {}
+    }
+    pub fn len(&self) -> usize {
+        match self.0 {}
+    }
+    pub fn is_empty(&self) -> bool {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn draws_nothing(&self) -> bool { match self.0 {} }
-    pub fn timestamp_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> { match self.0 {} }
+    pub fn draws_nothing(&self) -> bool {
+        match self.0 {}
+    }
+    pub fn timestamp_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn draw_main(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat, _: Blend) { match self.0 {} }
+    pub fn draw_main(
+        &self,
+        _: &mut wgpu::RenderPass<'_>,
+        _: usize,
+        _: wgpu::TextureFormat,
+        _: Blend,
+    ) {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn draw_isolated(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat, _: Blend) { match self.0 {} }
-    pub fn before_instance(&self, _: usize) -> u32 { match self.0 {} }
+    pub fn draw_isolated(
+        &self,
+        _: &mut wgpu::RenderPass<'_>,
+        _: usize,
+        _: wgpu::TextureFormat,
+        _: Blend,
+    ) {
+        match self.0 {}
+    }
+    pub fn before_instance(&self, _: usize) -> u32 {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn target(&self, _: &wgpu::Queue, _: usize, _: [f32; 4]) { match self.0 {} }
-    pub fn draw(&self, _: &mut wgpu::RenderPass<'_>, _: usize) { match self.0 {} }
+    pub fn target(&self, _: &wgpu::Queue, _: usize, _: [f32; 4]) {
+        match self.0 {}
+    }
+    pub fn draw(&self, _: &mut wgpu::RenderPass<'_>, _: usize) {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn draw_format(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat) { match self.0 {} }
+    pub fn draw_format(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat) {
+        match self.0 {}
+    }
     #[doc(hidden)]
-    pub fn draw_blended(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat, _: Blend) { match self.0 {} }
-    pub fn encode_waits(&self, _: &mut wgpu::CommandEncoder) { match self.0 {} }
-    pub fn submit(&self, _: &wgpu::Queue, _: wgpu::CommandEncoder) -> wgpu::SubmissionIndex { match self.0 {} }
+    pub fn draw_blended(
+        &self,
+        _: &mut wgpu::RenderPass<'_>,
+        _: usize,
+        _: wgpu::TextureFormat,
+        _: Blend,
+    ) {
+        match self.0 {}
+    }
+    pub fn trim_unused(&mut self) {
+        match self.0 {}
+    }
+    #[doc(hidden)]
+    pub fn blocks_in_place(&self) -> bool {
+        match self.0 {}
+    }
+    #[doc(hidden)]
+    pub fn active_damage_rects(&self) -> &[[u32; 4]] {
+        match self.0 {}
+    }
+    #[doc(hidden)]
+    pub fn removed_damage_rects(&self) -> &[[u32; 4]] {
+        match self.0 {}
+    }
+    #[doc(hidden)]
+    pub fn changed_before_instances(&self) -> &[u32] {
+        match self.0 {}
+    }
+    #[doc(hidden)]
+    pub fn any_draw_overlaps_i32(&self, _: &[[i32; 4]]) -> bool {
+        match self.0 {}
+    }
+    #[doc(hidden)]
+    pub fn sync_enclosing_scopes(&mut self, _: &[(u64, bool)]) -> bool {
+        match self.0 {}
+    }
+    pub fn encode_waits(&self, _: &mut wgpu::CommandEncoder) {
+        match self.0 {}
+    }
+    pub fn submit(&self, _: &wgpu::Queue, _: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        match self.0 {}
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type BuiltPipelines = (wgpu::RenderPipeline, Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>);
+type BuiltPipelines = (
+    wgpu::RenderPipeline,
+    Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+);
 
 /// A renderer whose pipelines compile on a thread of their own (`SurfaceRenderer::build`),
 /// or synchronously on `wasm32` where OS threads are unavailable.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
 #[doc(hidden)]
 pub struct Building {
     format: wgpu::TextureFormat,
@@ -123,7 +269,22 @@ pub struct Building {
     punch: std::sync::Mutex<Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>>,
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
+#[derive(Default)]
+struct SurfaceExtras {
+    staging: Option<rune_staging::Staging>,
+    byte_rings: byte_ring::ByteRingPool,
+    damage: damage::SurfaceDamageTracker,
+    quiet_prepares: u32,
+}
+
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
 struct Prepared {
     drawn: std::sync::atomic::AtomicBool,
     #[cfg(target_os = "macos")]
@@ -179,7 +340,12 @@ impl TimingPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop()
-            .map(|start| Arc::new(TimingSlot { pool: self.clone(), start }))
+            .map(|start| {
+                Arc::new(TimingSlot {
+                    pool: self.clone(),
+                    start,
+                })
+            })
     }
 
     /// Acquires a pooled `(resolve, readback)` buffer pair of at least `size` bytes, creating
@@ -195,7 +361,8 @@ impl TimingPool {
             return buffers;
         }
         #[cfg(test)]
-        self.allocated_buffers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.allocated_buffers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let resolve = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video timestamps"),
             size,
@@ -233,13 +400,20 @@ struct TimingSlot {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for TimingSlot {
     fn drop(&mut self) {
-        self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.start);
+        self.pool
+            .free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.start);
     }
 }
 
 /// Standalone pipeline, also used by Rune's renderer. A frame must be submitted through `submit`
 /// for timing notifications; texture lifetimes are safe even with ordinary wgpu submission.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
 pub struct SurfaceRenderer {
     /// The queue timestamp resolves go to, held here so their callbacks hold it weakly.
     #[cfg(not(target_arch = "wasm32"))]
@@ -277,8 +451,9 @@ pub struct SurfaceRenderer {
     /// Applied on floating-point linear targets when tone-mapping `Transfer::Pq` and
     /// `Transfer::Hlg`; non-float and `srgb_blend` targets always tone-map to `1.0`.
     edr_headroom: f32,
-    /// The owning `Renderer`'s uploads, when it has one; queue writes otherwise.
-    staging: Option<rune_staging::Staging>,
+    /// Lazily boxed staging handle, 2-slot `ByteFrame` texture ring, and per-surface damage state.
+    /// Stored behind `Option<Box<_>>` so `SurfaceRenderer::with_pipeline` initializes `staging: None`.
+    staging: Option<Box<SurfaceExtras>>,
     #[cfg(test)]
     uniform_writes: std::sync::atomic::AtomicUsize,
 }
@@ -292,7 +467,10 @@ impl Drop for SurfaceRenderer {
     }
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video"
+))]
 impl SurfaceRenderer {
     /// Overrides whether video frames are output in sRGB-encoded space for blending (`true` by
     /// default for `Rgba8Unorm` and `Bgra8Unorm`; `false` by default for `*Srgb` and
@@ -332,12 +510,98 @@ impl SurfaceRenderer {
         self.edr_headroom
     }
 
+    #[inline]
+    fn extras_mut(&mut self) -> &mut SurfaceExtras {
+        self.staging.get_or_insert_with(Default::default)
+    }
+
+    #[inline]
+    fn staging_handle(&self) -> Option<&rune_staging::Staging> {
+        self.staging.as_deref().and_then(|e| e.staging.as_ref())
+    }
+
     #[doc(hidden)]
     pub fn set_staging(&mut self, staging: rune_staging::Staging) {
-        self.staging = Some(staging);
+        self.extras_mut().staging = Some(staging);
         for p in &mut self.draws {
-            p.uniform_cache.get_mut().unwrap_or_else(|e| e.into_inner()).invalidate();
+            p.uniform_cache
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate();
         }
+    }
+
+    /// Shrinks idle/unshown platform copy rings and standby `ByteFrame` texture slots down to 1,
+    /// evicting matching `Prepared::binds` entries so trimmed textures release from VRAM.
+    pub fn trim_unused(&mut self) {
+        let shown_keys: Vec<usize> = self.draws.iter().map(|p| p.surface.key()).collect();
+        let mut evicted = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.importer.trim_unused_with(
+            |key| shown_keys.contains(&key),
+            Some(&self.completion),
+            &mut evicted,
+        );
+        if let Some(extras) = self.staging.as_deref_mut() {
+            let current_gen = self.importer.current_frame_gen();
+            let importer = &self.importer;
+            extras.byte_rings.trim_unused(
+                current_gen,
+                |key| shown_keys.contains(&key),
+                |tex| importer.is_cached_texture(tex),
+                &mut evicted,
+            );
+        }
+        if !evicted.is_empty() {
+            for p in &mut self.draws {
+                p.binds.retain(|(tex, _, _)| !evicted.contains(&tex[0]));
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn blocks_in_place(&self) -> bool {
+        (self.draws.is_empty() && self.importer.has_pending_submit())
+            || self.draws.iter().any(|p| p.punch)
+            || self
+                .staging
+                .as_deref()
+                .is_some_and(|e| e.damage.force_whole())
+    }
+
+    #[doc(hidden)]
+    pub fn active_damage_rects(&self) -> &[[u32; 4]] {
+        self.staging
+            .as_deref()
+            .map_or(&[], |e| e.damage.active_rects())
+    }
+
+    #[doc(hidden)]
+    pub fn removed_damage_rects(&self) -> &[[u32; 4]] {
+        self.staging
+            .as_deref()
+            .map_or(&[], |e| e.damage.removed_rects())
+    }
+
+    #[doc(hidden)]
+    pub fn changed_before_instances(&self) -> &[u32] {
+        self.staging
+            .as_deref()
+            .map_or(&[], |e| e.damage.changed_befores())
+    }
+
+    #[doc(hidden)]
+    pub fn any_draw_overlaps_i32(&self, rects: &[[i32; 4]]) -> bool {
+        self.staging
+            .as_deref()
+            .is_some_and(|e| e.damage.any_draw_overlaps_i32(rects))
+    }
+
+    #[doc(hidden)]
+    pub fn sync_enclosing_scopes(&mut self, scopes: &[(u64, bool)]) -> bool {
+        self.staging
+            .as_deref_mut()
+            .is_none_or(|e| e.damage.sync_enclosing_scopes(scopes))
     }
 
     /// Imports `surface`'s current frame onto this renderer's GPU device, sharing the
@@ -350,34 +614,75 @@ impl SurfaceRenderer {
         queue: &wgpu::Queue,
         surface: &NativeSurface,
     ) -> Result<Option<ImportedSurface>, String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.importer.import_with(queue, surface, Some(&self.completion))
+        let mut retired = None;
+        let res = {
+            let extras = self.staging.get_or_insert_with(Default::default);
+            let staging = extras.staging.as_ref();
+            let byte_rings = &mut extras.byte_rings;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.importer.import_with_pool(
+                    queue,
+                    staging,
+                    byte_rings,
+                    &mut retired,
+                    surface,
+                    Some(&self.completion),
+                )
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.importer
+                    .import_with_pool(queue, staging, byte_rings, &mut retired, surface)
+            }
+        };
+        if let Some(retired_tex) = retired {
+            for p in &mut self.draws {
+                p.binds.retain(|(tex, _, _)| tex[0] != retired_tex);
+            }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.importer.import_with(queue, surface)
-        }
+        res
     }
 
     /// Transfers an existing per-device [`SurfaceImporter`] (from a compositor that sampled a
     /// surface before any `El::native_surface` built this renderer) so both paths share one cache.
     #[doc(hidden)]
-    pub fn adopt_importer(&mut self, #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut importer: SurfaceImporter) {
+    pub fn adopt_importer(
+        &mut self,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut importer: SurfaceImporter,
+    ) {
         #[cfg(not(target_arch = "wasm32"))]
         importer.stop_own_completion();
+        if let Some(extras) = self.staging.as_deref_mut() {
+            extras.byte_rings.clear();
+        }
         self.importer = importer;
     }
 
     /// Advances the importer's frame generation after a plain submission that bypassed [`Self::submit`].
     #[doc(hidden)]
     pub fn note_frame_submitted(&self) {
+        if let Some(extras) = self.staging.as_deref() {
+            extras.damage.mark_committed();
+        }
         self.importer.note_frame_submitted();
     }
 
     /// Logical GPU residency snapshot for imported native-surface textures and copy pools.
     pub fn residency(&self) -> ImportResidency {
-        self.importer.residency()
+        let mut out = self.importer.residency();
+        if let Some(extras) = self.staging.as_deref() {
+            let (bytes, slots) = extras.byte_rings.idle_residency();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
+            out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
+            out.allocations = out.allocations.saturating_add(slots);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn byte_ring_pool(&self) -> Option<&byte_ring::ByteRingPool> {
+        self.staging.as_deref().map(|e| &e.byte_rings)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -402,21 +707,23 @@ impl SurfaceRenderer {
 
     #[cfg(test)]
     pub(super) fn uniform_writes(&self) -> usize {
-        self.uniform_writes.load(std::sync::atomic::Ordering::Relaxed)
+        self.uniform_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn timing_buffer_allocations(&self) -> usize {
-        self.timing_pool
-            .as_ref()
-            .map_or(0, |p| p.allocated_buffers.load(std::sync::atomic::Ordering::Relaxed))
+        self.timing_pool.as_ref().map_or(0, |p| {
+            p.allocated_buffers
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn pooled_timing_buffers(&self) -> usize {
-        self.timing_pool
-            .as_ref()
-            .map_or(0, |p| p.buffers.lock().unwrap_or_else(|e| e.into_inner()).len())
+        self.timing_pool.as_ref().map_or(0, |p| {
+            p.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        })
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -425,10 +732,18 @@ impl SurfaceRenderer {
     }
 }
 
-pub(super) fn descriptor(width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::TextureDescriptor<'static> {
+pub(super) fn descriptor(
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureDescriptor<'static> {
     wgpu::TextureDescriptor {
         label: Some("video plane"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -440,7 +755,10 @@ pub(super) fn descriptor(width: u32, height: u32, format: wgpu::TextureFormat) -
 
 /// Whether `device` can allocate `R16Unorm` / `Rg16Unorm` textures for 10-bit P010 planes.
 pub(super) fn supports_16bit_unorm(device: &wgpu::Device) -> bool {
-    if device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+    if device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
         return true;
     }
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -448,33 +766,4 @@ pub(super) fn supports_16bit_unorm(device: &wgpu::Device) -> bool {
         return true;
     }
     false
-}
-
-pub(super) fn upload(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-    bytes: &[u8],
-) -> wgpu::Texture {
-    let mut desc = descriptor(width, height, format);
-    desc.usage |= wgpu::TextureUsages::COPY_DST;
-    let texture = device.create_texture(&desc);
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        bytes,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * format.block_copy_size(None).unwrap()),
-            rows_per_image: None,
-        },
-        desc.size,
-    );
-    texture
 }

@@ -1,0 +1,372 @@
+//! Plane format mapping, 4:2:0 dirty-rectangle alignment, texture creation, and staged / direct
+//! sub-rectangle uploads for [`super::ByteRingPool`].
+
+use super::super::super::{ByteFrame, ByteFrameDelta, Format};
+use super::super::descriptor;
+use super::FrameDelta;
+use std::collections::VecDeque;
+
+pub(super) enum UploadPlan<'a> {
+    None,
+    Full,
+    SubRects {
+        first: &'a [[u32; 4]],
+        second: &'a [[u32; 4]],
+        third: &'a [[u32; 4]],
+    },
+}
+
+#[inline]
+pub(in crate::native_surface::pipeline) fn byte_plane_formats(
+    format: Format,
+) -> ([wgpu::TextureFormat; 2], bool, bool) {
+    match format {
+        Format::Bgra => {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            {
+                (
+                    [
+                        wgpu::TextureFormat::Rgba8Unorm,
+                        wgpu::TextureFormat::Rgba8Unorm,
+                    ],
+                    false,
+                    true,
+                )
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+            {
+                (
+                    [
+                        wgpu::TextureFormat::Bgra8Unorm,
+                        wgpu::TextureFormat::Bgra8Unorm,
+                    ],
+                    false,
+                    false,
+                )
+            }
+        }
+        Format::Rgba16Float => (
+            [
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureFormat::Rgba16Float,
+            ],
+            false,
+            false,
+        ),
+        Format::Nv12Video | Format::Nv12Full => (
+            [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm],
+            true,
+            false,
+        ),
+        Format::P010Video | Format::P010Full => (
+            [
+                wgpu::TextureFormat::R16Unorm,
+                wgpu::TextureFormat::Rg16Unorm,
+            ],
+            true,
+            false,
+        ),
+    }
+}
+
+#[inline]
+pub(super) fn byte_slot_residency(textures: &[wgpu::Texture; 2]) -> (u64, u32) {
+    let tex_bytes = |t: &wgpu::Texture| {
+        let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
+        u64::from(t.width())
+            .saturating_mul(u64::from(t.height()))
+            .saturating_mul(bpp)
+    };
+    let b0 = tex_bytes(&textures[0]);
+    if textures[0] == textures[1] {
+        (b0, 1)
+    } else {
+        (b0.saturating_add(tex_bytes(&textures[1])), 2)
+    }
+}
+
+#[inline]
+pub(in crate::native_surface::pipeline) fn clamp_dirty_rect(
+    rect: [u32; 4],
+    width: u32,
+    height: u32,
+    biplanar: bool,
+) -> Option<[u32; 4]> {
+    let mut x0 = rect[0].min(width);
+    let mut y0 = rect[1].min(height);
+    let mut x1 = x0.saturating_add(rect[2]).min(width);
+    let mut y1 = y0.saturating_add(rect[3]).min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    if biplanar {
+        // Align 4:2:0 sub-uploads and screen damage outward to 2x2 macro-pixel boundaries so luma
+        // and shared chroma texels update coherently.
+        x0 &= !1;
+        y0 &= !1;
+        x1 = (x1.saturating_add(1) & !1).min(width);
+        y1 = (y1.saturating_add(1) & !1).min(height);
+    }
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+fn pack_sub_rows(
+    scratch: &mut Vec<u8>,
+    plane: &[u8],
+    full_row: usize,
+    sub_row: usize,
+    x_byte: usize,
+    y0: usize,
+    h: usize,
+) {
+    scratch.clear();
+    scratch.reserve(sub_row * h);
+    for row in 0..h {
+        let start = (y0 + row) * full_row + x_byte;
+        scratch.extend_from_slice(&plane[start..start + sub_row]);
+    }
+}
+
+fn queue_write_rect(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    [x, y, width, height]: [u32; 4],
+    data: &[u8],
+    offset: u64,
+    bytes_per_row: u32,
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_plane_rect(
+    queue: &wgpu::Queue,
+    staging: Option<&rune_staging::Staging>,
+    scratch: &mut Vec<u8>,
+    texture: &wgpu::Texture,
+    plane: &[u8],
+    plane_width: u32,
+    bpp: usize,
+    swizzle_bgra: bool,
+    rect: [u32; 4],
+) {
+    let [x0, y0, w, h] = rect;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (full_row, sub_row) = ((plane_width as usize) * bpp, (w as usize) * bpp);
+    let total_bytes = sub_row * (h as usize);
+    if swizzle_bgra {
+        pack_sub_rows(
+            scratch,
+            plane,
+            full_row,
+            sub_row,
+            (x0 as usize) * bpp,
+            y0 as usize,
+            h as usize,
+        );
+        for px in scratch.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        match staging {
+            Some(s) => s.write_texture_rect(texture, x0, y0, w, h, &scratch[..total_bytes]),
+            None => {
+                queue_write_rect(
+                    queue,
+                    texture,
+                    rect,
+                    &scratch[..total_bytes],
+                    0,
+                    sub_row as u32,
+                );
+            }
+        }
+        return;
+    }
+    if x0 == 0 && w == plane_width {
+        let start = (y0 as usize) * full_row;
+        let slice = &plane[start..start + total_bytes];
+        match staging {
+            Some(s) => s.write_texture_rect(texture, 0, y0, w, h, slice),
+            None => queue_write_rect(queue, texture, rect, slice, 0, full_row as u32),
+        }
+        return;
+    }
+    if let Some(s) = staging {
+        pack_sub_rows(
+            scratch,
+            plane,
+            full_row,
+            sub_row,
+            (x0 as usize) * bpp,
+            y0 as usize,
+            h as usize,
+        );
+        s.write_texture_rect(texture, x0, y0, w, h, &scratch[..total_bytes]);
+    } else {
+        let offset = ((y0 as usize) * full_row + (x0 as usize) * bpp) as u64;
+        queue_write_rect(queue, texture, rect, plane, offset, full_row as u32);
+    }
+}
+
+pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
+    queue: &wgpu::Queue,
+    staging: Option<&rune_staging::Staging>,
+    scratch: &mut Vec<u8>,
+    textures: &[wgpu::Texture; 2],
+    b: &ByteFrame,
+    swizzle_bgra: bool,
+    rect: [u32; 4],
+) -> u64 {
+    let biplanar = b.format.biplanar_bpc().is_some();
+    let Some([x0, y0, w, h]) = clamp_dirty_rect(rect, b.width, b.height, biplanar) else {
+        return 0;
+    };
+    if let Some(bpp) = b.format.packed_bpp() {
+        write_plane_rect(
+            queue,
+            staging,
+            scratch,
+            &textures[0],
+            &b.planes[0],
+            b.width,
+            bpp,
+            swizzle_bgra,
+            [x0, y0, w, h],
+        );
+    } else if let Some(bpc) = b.format.biplanar_bpc() {
+        write_plane_rect(
+            queue,
+            staging,
+            scratch,
+            &textures[0],
+            &b.planes[0],
+            b.width,
+            bpc,
+            false,
+            [x0, y0, w, h],
+        );
+        let (cw, ch) = (b.width / 2, b.height / 2);
+        let (cx0, cy0) = ((x0 / 2).min(cw), (y0 / 2).min(ch));
+        let (cx1, cy1) = (
+            x0.saturating_add(w).div_ceil(2).min(cw),
+            y0.saturating_add(h).div_ceil(2).min(ch),
+        );
+        if cx1 > cx0 && cy1 > cy0 {
+            write_plane_rect(
+                queue,
+                staging,
+                scratch,
+                &textures[1],
+                &b.planes[1],
+                cw,
+                bpc * 2,
+                false,
+                [cx0, cy0, cx1 - cx0, cy1 - cy0],
+            );
+        }
+    }
+    u64::from(w) * u64::from(h)
+}
+
+pub(in crate::native_surface::pipeline) fn create_byte_textures(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    formats: [wgpu::TextureFormat; 2],
+    biplanar: bool,
+) -> ([wgpu::Texture; 2], usize) {
+    let mut d0 = descriptor(width, height, formats[0]);
+    d0.usage |= wgpu::TextureUsages::COPY_DST;
+    let t0 = device.create_texture(&d0);
+    if biplanar {
+        let mut d1 = descriptor(width / 2, height / 2, formats[1]);
+        d1.usage |= wgpu::TextureUsages::COPY_DST;
+        ([t0, device.create_texture(&d1)], 2)
+    } else {
+        ([t0.clone(), t0], 1)
+    }
+}
+
+pub(super) fn plan_subrect_upload<'a>(
+    slot_frame_id: Option<u64>,
+    transitions: &'a VecDeque<FrameDelta>,
+    delta: Option<&'a ByteFrameDelta>,
+    frame_id: u64,
+    width: u32,
+    height: u32,
+    biplanar: bool,
+) -> UploadPlan<'a> {
+    let (Some(slot_id), Some(d)) = (slot_frame_id, delta) else {
+        return UploadPlan::Full;
+    };
+    let (Some(pred), Some(curr_rects)) = (d.predecessor_frame_id, d.dirty_rects.as_deref()) else {
+        return UploadPlan::Full;
+    };
+    if pred == frame_id {
+        return UploadPlan::Full;
+    }
+    let (first, second, third): (&[[u32; 4]], &[[u32; 4]], &[[u32; 4]]) = if slot_id == pred {
+        (curr_rects, &[], &[])
+    } else if let Some(t1) = transitions
+        .back()
+        .filter(|t| t.from_id == slot_id && t.to_id == pred)
+    {
+        (t1.rects.as_ref(), curr_rects, &[])
+    } else if transitions.len() >= 2
+        && let (Some(t0), Some(t1)) = (transitions.front(), transitions.back())
+        && t0.from_id == slot_id
+        && t0.to_id == t1.from_id
+        && t1.to_id == pred
+    {
+        (t0.rects.as_ref(), t1.rects.as_ref(), curr_rects)
+    } else {
+        return UploadPlan::Full;
+    };
+    if first
+        .len()
+        .saturating_add(second.len())
+        .saturating_add(third.len())
+        > 64
+    {
+        return UploadPlan::Full;
+    }
+    let mut clamped_texels = 0u64;
+    for &r in first.iter().chain(second.iter()).chain(third.iter()) {
+        if let Some([_, _, w, h]) = clamp_dirty_rect(r, width, height, biplanar) {
+            clamped_texels = clamped_texels.saturating_add(u64::from(w) * u64::from(h));
+        }
+    }
+    if clamped_texels == 0 {
+        return UploadPlan::None;
+    }
+    let full_texels = u64::from(width) * u64::from(height);
+    if clamped_texels.saturating_mul(4) >= full_texels.saturating_mul(3) {
+        UploadPlan::Full
+    } else {
+        UploadPlan::SubRects {
+            first,
+            second,
+            third,
+        }
+    }
+}
