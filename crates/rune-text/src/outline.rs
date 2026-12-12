@@ -395,6 +395,22 @@ pub(crate) fn trim_thread_scratch(idle_rest: bool) {
 }
 
 #[cfg(test)]
+fn skrifa_hinted(
+    font: &skrifa::FontRef<'_>,
+    id: u64,
+    index: u32,
+    coords: &[i16],
+    glyph: u16,
+    ppem: f32,
+    kind: HintKind,
+) -> Option<Vec<zeno::Command>> {
+    let mut commands = Vec::new();
+    let mut location = Vec::new();
+    skrifa_hinted_into(font, id, index, coords, glyph, ppem, kind, &mut commands, &mut location)?;
+    Some(commands)
+}
+
+#[cfg(test)]
 pub(super) fn hinters_len_for_test() -> usize {
     HINTERS.with_borrow(Vec::len)
 }
