@@ -28,6 +28,12 @@ const FENCE_LEN: usize = 8;
 /// frame it changes; a quiet spell must not throw away what a later failure holds).
 const FENCE_STALE: u64 = 4096;
 
+fn extends_lines(prev: &str, src: &str) -> bool {
+    !prev.is_empty()
+        && src.starts_with(prev)
+        && matches!(src.as_bytes().get(prev.len()), Some(b'\n' | b'\r'))
+}
+
 struct Slot {
     id: FenceId,
     style: DiagramStyle,
@@ -43,9 +49,8 @@ struct Slot {
     /// The layouts of `good_src`, for the next build to hold to. Kept from the last build that
     /// drew, so a failure never leaves half a layout for the next line to hold to.
     memory: Option<Rc<SteadyMemory>>,
-    /// The source `last_good` drew.
+    /// The source the last good drawing drew.
     good_src: Option<Box<str>>,
-    last_good: Option<Rc<Scene>>,
     bytes: usize,
     used: u64,
     commit: u64,
@@ -72,20 +77,19 @@ impl Slot {
             + self.src.len()
             + self.good_src.as_ref().map_or(0, |s| s.len())
             + self.result.as_ref().map_or(0, |s| scene_bytes(s))
-            + self.last_good.as_ref().map_or(0, |s| scene_bytes(s))
             + self.memory.as_ref().map_or(0, |m| m.heap_bytes());
     }
 }
 
 /// What the first look at a fence this frame asked for.
 enum Step {
-    /// The same complete lines, or ones whose only new bytes are an unfinished last line.
+    /// The same complete lines.
     Reuse(Result<Rc<Scene>, MermaidError>, bool),
     /// New complete lines: hold them to `prev`'s layouts when the source only appended, or lay
     /// them out afresh (already cached by [`growing_built`]) when this fence is new or rewritten.
     Build {
         prev: Option<Option<Rc<SteadyMemory>>>,
-        cached: bool,
+        good_memory: Option<Rc<SteadyMemory>>,
         good_src: Option<Box<str>>,
         last_good: Option<Rc<Scene>>,
     },
@@ -98,7 +102,6 @@ struct Kept {
     held: bool,
     memory: Option<Rc<SteadyMemory>>,
     good_src: Option<Box<str>>,
-    last_good: Option<Rc<Scene>>,
 }
 
 /// Every fence streaming in the view, by identity and configuration, kept a short while after
@@ -147,6 +150,18 @@ impl Fences {
             return (i, false);
         }
         self.slots.retain(|s| s.id != id);
+        while self.slots.len() >= FENCE_LEN {
+            let Some(oldest) = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.used)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            self.slots.swap_remove(oldest);
+        }
         self.slots.push(Slot {
             id,
             style: *style,
@@ -158,11 +173,11 @@ impl Fences {
             held: false,
             memory: None,
             good_src: None,
-            last_good: None,
             bytes: std::mem::size_of::<Slot>(),
             used,
             commit: now,
         });
+        self.sync_gauge();
         (self.slots.len() - 1, true)
     }
 
@@ -172,22 +187,20 @@ impl Fences {
             // Drawn for the first time this frame: nothing to compare against.
             return Step::Build {
                 prev: None,
-                cached: false,
+                good_memory: None,
                 good_src: None,
                 last_good: None,
             };
         }
-        if *slot.src == *src
-            || (src.starts_with(&*slot.src) && !src[slot.src.len()..].contains('\n'))
-        {
+        if *slot.src == *src {
             return Step::Reuse(slot.result.clone(), slot.held);
         }
-        let append = src.starts_with(&*slot.src);
+        let append = extends_lines(&slot.src, src);
         Step::Build {
             prev: append.then(|| slot.memory.clone()),
-            cached: !append,
+            good_memory: slot.memory.clone(),
             good_src: slot.good_src.clone(),
-            last_good: slot.last_good.clone(),
+            last_good: slot.result.as_ref().ok().cloned(),
         }
     }
 
@@ -200,7 +213,6 @@ impl Fences {
         slot.held = kept.held;
         slot.memory = kept.memory;
         slot.good_src = kept.good_src;
-        slot.last_good = kept.last_good;
         slot.recount();
         self.sync_gauge();
     }
@@ -224,8 +236,13 @@ impl Fences {
             };
             self.slots.swap_remove(oldest);
         }
-        if self.slots.capacity() > FENCE_LEN * 2 {
-            self.slots.shrink_to(FENCE_LEN * 2);
+        if self.slots.is_empty() {
+            self.slots.shrink_to_fit();
+        } else {
+            let cap = self.slots.len().saturating_mul(2).min(FENCE_LEN);
+            if self.slots.capacity() > cap {
+                self.slots.shrink_to(cap);
+            }
         }
         self.sync_gauge();
     }
@@ -245,7 +262,11 @@ impl Fences {
 }
 
 pub(crate) fn fences_slot() -> Rc<RefCell<Fences>> {
-    rune::runtime_slot_with_trim(Fences::default, None, Some(Fences::trim_unused_at))
+    rune::runtime_slot_with_trim(
+        Fences::default,
+        Some(Fences::trim_unused_at),
+        Some(Fences::trim_unused_at),
+    )
 }
 
 /// Draws `src` (a fence's complete lines) held to this fence's last build, reusing its last
@@ -257,9 +278,10 @@ pub(crate) fn growing_fence(
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
 ) -> (Result<Rc<Scene>, MermaidError>, bool) {
+    let src = src.trim_end_matches(['\r', '\n']);
     let font_epoch = rune::text::font_epoch();
     let web_gen = crate::web_ready_generation();
-    let (prev, cached, good_src, last_good) = {
+    let (prev, good_memory, good_src, last_good) = {
         let slot = fences_slot();
         let mut fences = slot.borrow_mut();
         let (i, created) = fences.touch(id, style, hover, font_epoch, web_gen);
@@ -267,24 +289,19 @@ pub(crate) fn growing_fence(
             Step::Reuse(result, held) => return (result, held),
             Step::Build {
                 prev,
-                cached,
+                good_memory,
                 good_src,
                 last_good,
-            } => (prev, cached, good_src, last_good),
+            } => (prev, good_memory, good_src, last_good),
         }
     };
-    // The layouts of the last build that drew, for the next line to hold to even when this one
-    // does not draw (a failed build's own layouts are half a diagram).
-    let good_memory = match &prev {
-        Some(memory) => memory.clone(),
-        None => None,
-    };
+    let pre = prev.is_some().then(|| Lookup::new(src, style, hover, true));
     let built = match prev {
         Some(prev) => build(src, style, hover, Some(prev)),
         None => growing_built(src, style, hover),
     };
-    if !cached {
-        cache_built(&Lookup::new(src, style, hover, true), &built);
+    if let Some(pre) = &pre {
+        cache_built(pre, &built);
     }
     #[cfg(test)]
     let built = match super::scenes::take_injected_failure() {
@@ -292,21 +309,16 @@ pub(crate) fn growing_fence(
         None => built,
     };
     let (result, memory) = built;
-    let (result, held, memory, good_src, last_good) = match result {
-        Ok(scene) => (
-            Ok(scene.clone()),
-            false,
-            memory,
-            Some(src.into()),
-            Some(scene),
-        ),
+    let (result, held, memory, good_src) = match result {
+        Ok(scene) => (Ok(scene), false, memory, Some(src.into())),
         Err(err) => match last_good {
             Some(good)
-                if err.recoverable() && good_src.as_deref().is_some_and(|g| src.starts_with(g)) =>
+                if err.recoverable()
+                    && good_src.as_deref().is_some_and(|g| extends_lines(g, src)) =>
             {
-                (Ok(good.clone()), true, good_memory, good_src, Some(good))
+                (Ok(good), true, good_memory, good_src)
             }
-            _ => (Err(err), false, None, None, None),
+            _ => (Err(err), false, None, None),
         },
     };
     // A build reads the app's fonts and the browser module it was given: tag the slot with what
@@ -316,7 +328,11 @@ pub(crate) fn growing_fence(
     if settled_epoch(font_epoch, post_epoch).is_some() && post_web == web_gen {
         let slot = fences_slot();
         let mut fences = slot.borrow_mut();
-        if let Some(i) = fences.slots.iter().position(|s| s.id == id) {
+        if let Some(i) = fences
+            .slots
+            .iter()
+            .position(|s| s.matches(id, style, hover, font_epoch, web_gen))
+        {
             fences.store(
                 i,
                 src,
@@ -325,7 +341,6 @@ pub(crate) fn growing_fence(
                     held,
                     memory,
                     good_src,
-                    last_good,
                 },
                 post_epoch,
                 post_web,
@@ -365,8 +380,24 @@ mod tests {
         let style = DiagramStyle::neutral(true);
         let head = "flowchart TD\n  A[Start] --> B[Next]\n";
         let (first, held) = growing_fence(id(), head, &style, None);
-        assert!(first.is_ok());
+        let scene = first.expect("first drawing");
         assert!(!held);
+        assert_eq!(
+            scenes_slot().borrow().len(),
+            2,
+            "cold 2-line fence caches header prefix and built scene"
+        );
+        {
+            let slot = fences_slot();
+            let fences = slot.borrow();
+            let s = &fences.slots[0];
+            let want = std::mem::size_of::<Slot>()
+                + s.src.len()
+                + s.good_src.as_ref().map_or(0, |g| g.len())
+                + scene_bytes(&scene)
+                + s.memory.as_ref().map_or(0, |m| m.heap_bytes());
+            assert_eq!(s.bytes, want, "slot bytes walk scene_bytes once");
+        }
         let first_builds = BUILDS.get();
         assert!(first_builds > 0, "a new fence lays its first lines out");
         let (again, held) = growing_fence(id(), head, &style, None);
@@ -383,20 +414,79 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_trailing_line_reuses_the_last_frontier() {
+    fn a_one_line_open_fence_after_empty_partial_line_draws_when_completed() {
         reset();
         let style = DiagramStyle::neutral(true);
-        let head = "flowchart TD\n  A --> B\n";
-        drop(growing_fence(id(), head, &style, None));
+        let (empty, held) = growing_fence(id(), "", &style, None);
+        assert_eq!(empty.err(), Some(MermaidError::Empty));
+        assert!(!held);
+
+        let (drawn, held) = growing_fence(id(), "flowchart TD; A --> B", &style, None);
+        let scene = drawn.expect("completed 1-line diagram must render instead of freezing on Empty");
+        assert!(!held);
+        assert!(scene.pieces.iter().any(|p| p.key == "n:A"));
+        assert!(scene.pieces.iter().any(|p| p.key == "n:B"));
+    }
+
+    #[test]
+    fn crlf_and_trailing_newline_frontiers_reuse_without_rebuilding() {
+        reset();
+        let style = DiagramStyle::neutral(true);
+        let base = "flowchart TD\r\n  A --> B";
+        let (first, held) = growing_fence(id(), base, &style, None);
+        assert!(first.is_ok() && !held);
         let builds = BUILDS.get();
-        for partial in ["  B", "  B -->", "  B --> C"] {
-            let (_, held) = growing_fence(id(), &format!("{head}{partial}"), &style, None);
-            assert!(!held);
+
+        for same in [
+            "flowchart TD\r\n  A --> B\r",
+            "flowchart TD\r\n  A --> B\r\n",
+            "flowchart TD\r\n  A --> B\n",
+        ] {
+            let (again, held) = growing_fence(id(), same, &style, None);
+            assert!(again.is_ok() && !held);
         }
         assert_eq!(
             BUILDS.get(),
             builds,
-            "an unfinished last line redraws the frontier"
+            "CRLF trailing \\r / \\r\\n frontier variations reuse without rebuilding"
+        );
+
+        let grown = "flowchart TD\r\n  A --> B\r\n  B --> C\r\n";
+        let (next, held) = growing_fence(id(), grown, &style, None);
+        assert!(next.is_ok() && !held);
+        assert_eq!(BUILDS.get(), builds + 1, "next CRLF line builds once");
+    }
+
+    #[test]
+    fn a_mid_line_rewrite_rebuilds_cleanly_and_never_holds_stale_prefix_drawing() {
+        reset();
+        let style = DiagramStyle::neutral(true);
+        let (first, held) = growing_fence(id(), "flowchart TD\n  A --> B", &style, None);
+        let first = first.expect("initial A --> B");
+        assert!(!held && first.pieces.iter().any(|p| p.key == "n:B"));
+
+        let (rewritten, held) = growing_fence(id(), "flowchart TD\n  A --> B_other", &style, None);
+        let rewritten = rewritten.expect("rewritten A --> B_other");
+        assert!(!held);
+        assert!(rewritten.pieces.iter().any(|p| p.key == "n:B_other"));
+        assert!(!rewritten.pieces.iter().any(|p| p.key == "n:B"));
+
+        // Reset to A --> B, then rewrite B -> B_other AND fail on a trailing line in one step:
+        // "flowchart TD\n  A --> B" is a byte prefix of "flowchart TD\n  A --> B_other\n...",
+        // NOT a line-boundary prefix, so the stale A --> B drawing must NOT be held.
+        reset();
+        let style = DiagramStyle::neutral(true).max_items(3);
+        let (ab, held) = growing_fence(id(), "flowchart TD\n  A --> B", &style, None);
+        assert!(ab.is_ok() && !held);
+        let (failed_rewrite, held) = growing_fence(
+            id(),
+            "flowchart TD\n  A --> B_other\n  B_other --> C",
+            &style,
+            None,
+        );
+        assert!(
+            failed_rewrite.is_err() && !held,
+            "mid-line rewrite followed by a failing line must not hold stale A --> B"
         );
     }
 
@@ -467,25 +557,64 @@ mod tests {
     }
 
     #[test]
-    fn forget_drops_the_fence_and_the_cache_is_bounded() {
+    fn insertion_bounds_slots_by_lru_and_rest_sweeps_stale_slots() {
         reset();
         let style = DiagramStyle::neutral(true);
-        for i in 0..(FENCE_LEN + 4) {
-            let id = FenceId {
-                document: 1,
-                index: i,
-                offset: 0,
-            };
-            drop(growing_fence(id, "flowchart TD\n  A --> B\n", &style, None));
+        let fence = |index: usize| FenceId {
+            document: 1,
+            index,
+            offset: 0,
+        };
+        for i in 0..FENCE_LEN {
+            drop(growing_fence(fence(i), "flowchart TD\n  A --> B\n", &style, None));
+        }
+        assert_eq!(fences_slot().borrow().count(), FENCE_LEN);
+
+        // Touch fence(0) so fence(1) becomes the LRU slot, then insert 4 more distinct fences.
+        drop(growing_fence(fence(0), "flowchart TD\n  A --> B\n", &style, None));
+        for i in FENCE_LEN..(FENCE_LEN + 4) {
+            drop(growing_fence(fence(i), "flowchart TD\n  A --> B\n", &style, None));
+            assert!(
+                fences_slot().borrow().count() <= FENCE_LEN,
+                "insertion must stay bounded at <= FENCE_LEN"
+            );
         }
         {
             let slot = fences_slot();
-            let mut fences = slot.borrow_mut();
-            assert_eq!(fences.count(), FENCE_LEN + 4, "bounding happens on trim");
-            fences.trim_unused_at(rune::runtime_commit_generation());
-            assert!(fences.count() <= FENCE_LEN);
+            let fences = slot.borrow();
+            assert_eq!(fences.count(), FENCE_LEN);
+            assert!(
+                fences.slots.iter().any(|s| s.id == fence(0)),
+                "recently touched fence(0) stays resident"
+            );
+            for evicted in 1..=4 {
+                assert!(
+                    fences.slots.iter().all(|s| s.id != fence(evicted)),
+                    "LRU fence({evicted}) must be evicted on insertion"
+                );
+            }
         }
-        forget_fence(id());
-        assert!(fences_slot().borrow().slots.iter().all(|s| s.id != id()));
+
+        // Idle rest / trim keeps fresh paused fences intact, sweeps > FENCE_STALE slots, and shrinks.
+        {
+            let slot = fences_slot();
+            let mut fences = slot.borrow_mut();
+            for s in &mut fences.slots {
+                s.commit = if s.id == fence(0) { 100 } else { 1 };
+            }
+            fences.trim_unused_at(1 + FENCE_STALE + 1);
+            assert_eq!(fences.count(), 1, "fresh paused fence stays intact while stale ones sweep");
+            assert_eq!(fences.slots[0].id, fence(0));
+            assert!(fences.slots.capacity() <= 2);
+        }
+
+        forget_fence(fence(0));
+        {
+            let slot = fences_slot();
+            let mut fences = slot.borrow_mut();
+            assert_eq!(fences.count(), 0);
+            fences.trim_unused_at(1 + FENCE_STALE + 1);
+            assert_eq!(fences.slots.capacity(), 0);
+        }
     }
 }

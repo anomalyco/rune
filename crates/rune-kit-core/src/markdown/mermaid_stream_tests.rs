@@ -34,11 +34,11 @@ fn doc(src: &str, motion: bool, max_items: usize) -> Doc {
     Doc { src: src.to_owned(), motion, max_items, streaming: true }
 }
 
-fn keys(rt: &Runtime<Doc>) -> Vec<String> {
+fn keys<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
     rt.elements().into_iter().filter(|e| !e.exiting).filter_map(|e| e.key).collect()
 }
 
-fn has(rt: &Runtime<Doc>, key: &str) -> bool {
+fn has<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     rt.elements().into_iter().any(|e| !e.exiting && e.key.as_deref() == Some(key))
 }
 
@@ -157,4 +157,126 @@ fn a_stream_that_ends_with_the_fence_open_draws_its_unfinished_last_line() {
     };
     assert!(!streamed(true), "a live open fence withholds its unfinished line");
     assert!(streamed(false), "an open fence at end of stream draws its unfinished last line");
+}
+
+#[test]
+fn a_one_line_open_fence_draws_once_its_first_line_completes_and_handles_crlf() {
+    let mut rt = Runtime::new(
+        doc("```mermaid\nflowchart TD; A", false, 400),
+        view,
+        (720.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!has(&rt, "card") && !has(&rt, "source"), "partial first line holds quiet room");
+
+    rt.update(|s, _| s.src.push_str(" --> B\n"));
+    rt.frame(1.0 / 120.0);
+    assert!(
+        has(&rt, "card") && has(&rt, "n:A") && has(&rt, "n:B"),
+        "completed 1-line open fence renders immediately: {:?}",
+        keys(&rt)
+    );
+
+    let mut crlf = Runtime::new(
+        doc("```mermaid\r\nflowchart TD\r\n  A --> B\r\n", false, 3),
+        view,
+        (720.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    crlf.frame(0.0);
+    assert!(has(&crlf, "n:A") && has(&crlf, "n:B"));
+    crlf.update(|s, _| s.src.push_str("  B --> C"));
+    crlf.frame(1.0 / 120.0);
+    assert!(has(&crlf, "n:A") && has(&crlf, "n:B") && !has(&crlf, "n:C"));
+}
+
+struct SettledAndLive {
+    intro: String,
+    live: String,
+    settled: String,
+}
+
+struct TwoLive {
+    a: String,
+    b: String,
+}
+
+#[test]
+fn unkeyed_sibling_markdown_documents_in_same_scope_never_clobber_or_cross_contaminate() {
+    // 1. Settled siblings (both cached plain-text before AND settled Mermaid after) alongside a
+    //    live streaming unkeyed sibling in the same (scope, row): the cached plain-text sibling
+    //    must keep advancing ordinal 0 on cache hits, and the settled Mermaid sibling's
+    //    `forget_fence` must never wipe the live streaming sibling's held drawing.
+    let view_mixed = |s: &SettledAndLive, _: &mut rune::Cx<SettledAndLive>| -> El {
+        let style = MarkdownStyle::neutral(true).diagram_max_items(3);
+        col()
+            .w(680.0)
+            .child(Markdown::new(s.intro.as_str()).render(&style))
+            .child(Markdown::new(s.live.as_str()).streaming(true).streaming_motion(false).render(&style))
+            .child(Markdown::new(s.settled.as_str()).render(&style))
+    };
+    let mut mixed = Runtime::new(
+        SettledAndLive {
+            intro: "# Notes\n\nCached plain sibling.\n".to_owned(),
+            live: "```mermaid\nflowchart TD\n  L1 --> L2\n".to_owned(),
+            settled: "```mermaid\nflowchart TD\n  S1 --> S2\n```\n".to_owned(),
+        },
+        view_mixed,
+        (720.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    mixed.frame(0.0);
+    assert!(has(&mixed, "n:L1") && has(&mixed, "n:L2") && has(&mixed, "n:S1") && has(&mixed, "n:S2"));
+    assert!(!has(&mixed, "source"));
+
+    mixed.update(|s, _| s.live.push_str("  L2 --> L3\n"));
+    mixed.frame(1.0 / 120.0);
+    assert!(
+        has(&mixed, "n:L1") && has(&mixed, "n:L2") && has(&mixed, "n:S1") && has(&mixed, "n:S2"),
+        "live unkeyed sibling holds L1->L2 despite cached plain sibling and settled Mermaid sibling: {:?}",
+        keys(&mixed)
+    );
+    assert!(!has(&mixed, "n:L3") && !has(&mixed, "source"));
+
+    // 2. Two live streaming unkeyed siblings in the same (scope, row): each keeps its own FenceId
+    //    and held drawing, and neither cross-contaminates or forgets the other.
+    let view_two = |s: &TwoLive, _: &mut rune::Cx<TwoLive>| -> El {
+        let style = MarkdownStyle::neutral(true).diagram_max_items(3);
+        col()
+            .w(680.0)
+            .child(Markdown::new(s.a.as_str()).streaming(true).streaming_motion(false).render(&style))
+            .child(Markdown::new(s.b.as_str()).streaming(true).streaming_motion(false).render(&style))
+    };
+    let mut two = Runtime::new(
+        TwoLive {
+            a: "```mermaid\nflowchart TD\n  A1 --> B1\n".to_owned(),
+            b: "```mermaid\nflowchart TD\n  X2 --> Y2\n".to_owned(),
+        },
+        view_two,
+        (720.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    two.frame(0.0);
+    assert!(has(&two, "n:A1") && has(&two, "n:B1") && has(&two, "n:X2") && has(&two, "n:Y2"));
+
+    // Both siblings hit the item limit on different diagrams: each holds its own drawing.
+    two.update(|s, _| {
+        s.a.push_str("  B1 --> C1\n");
+        s.b.push_str("  Y2 --> Z2\n");
+    });
+    two.frame(1.0 / 120.0);
+    assert!(
+        has(&two, "n:A1") && has(&two, "n:B1") && has(&two, "n:X2") && has(&two, "n:Y2"),
+        "both live unkeyed siblings hold their own distinct drawings: {:?}",
+        keys(&two)
+    );
+    assert!(!has(&two, "n:C1") && !has(&two, "n:Z2") && !has(&two, "source"));
+
+    // Closing sibling A forgets only sibling A (falling back to source), leaving sibling B held.
+    two.update(|s, _| s.a.push_str("```\n"));
+    two.frame(1.0 / 120.0);
+    assert!(has(&two, "source"), "closed failing sibling A falls back to source");
+    assert!(!has(&two, "n:A1") && !has(&two, "n:B1"), "sibling A no longer shows stale drawing");
+    assert!(has(&two, "n:X2") && has(&two, "n:Y2"), "sibling B keeps its own held drawing");
 }

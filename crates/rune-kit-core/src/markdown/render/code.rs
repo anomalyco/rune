@@ -332,7 +332,7 @@ impl Renderer<'_> {
     ) -> El {
         let open = source.is_some_and(|s| s.open);
         let live = self.streaming && open;
-        let lines = if live { &src[..source.map_or(src.len(), |s| s.coloured.min(src.len()))] } else { src };
+        let lines = if live { source.and_then(|s| src.get(..s.coloured)).unwrap_or(src) } else { src };
         let ctx = FenceContext {
             language: "mermaid",
             style: self.s,

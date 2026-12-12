@@ -644,6 +644,7 @@ impl Markdown {
             self.dialect,
             self.input_transform.as_ref(),
         );
+        let fence_doc = doc_id.or_else(render::view_doc_id);
         let can_cache = !self.streaming
             && self.stream_key.is_none()
             && self.on_link.is_none()
@@ -709,9 +710,9 @@ impl Markdown {
                     self.tentative,
                 ),
             ));
-            rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, settled_greedy_tail))
+            rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail))
         } else {
-            self.render_uncached(style, borrowed_src, doc_id, settled_greedy_tail)
+            self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail)
         };
         let root = if let Some(k) = root_key { root.key(k) } else { root };
         if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
@@ -722,6 +723,7 @@ impl Markdown {
         style: &MarkdownStyle,
         borrowed_src: Option<&str>,
         doc_id: Option<u64>,
+        fence_doc: Option<u64>,
         settled_greedy_tail: bool,
     ) -> El {
         #[cfg(test)]
@@ -736,7 +738,6 @@ impl Markdown {
             render::clear_streamed_greedy_doc(doc_id);
         }
         let trailing_last_line = RefCell::new(self.trailing_last_line.take());
-        let fence_doc = doc_id.or_else(render::view_doc_id);
         let r = Renderer {
             trailing_last_line,
             doc_id,

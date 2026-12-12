@@ -39,7 +39,7 @@ pub(super) struct Renderer<'a> {
     /// Stable per-document identity key for live runtime builds (never derived from raw source text alone).
     pub(super) doc_id: Option<u64>,
     /// What this draw's streaming Mermaid fences are held by between frames: [`Self::doc_id`], or
-    /// the mounted view's memo scope when the document is unkeyed.
+    /// the unkeyed document's occurrence in the mounted view's memo scope and virtual row.
     pub(super) fence_doc: Option<u64>,
     /// `Markdown::code_frame`, `Markdown::code_wrap` and `Markdown::wrap_code`, resolved once.
     pub(super) code_frame: Option<CodeWire>,
@@ -239,12 +239,51 @@ fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item:
 
 pub(super) use crate::syntax::hash_of;
 
-/// A document identity for a fence drawn by an unkeyed document: the mounted view and virtual
-/// row it draws in (stable frame to frame), since nothing else tells two fences apart between
-/// renders. `None` outside a live view build, where a drawing could not be held between frames
-/// anyway.
+#[derive(Default)]
+struct UnkeyedFenceDocs {
+    pass: u64,
+    counts: std::collections::HashMap<
+        (u64, u64),
+        u32,
+        std::hash::BuildHasherDefault<rune_motion::Fx>,
+    >,
+}
+
+fn rest_unkeyed_fence_docs(docs: &mut UnkeyedFenceDocs, _commit_gen: u64) {
+    docs.counts.clear();
+    if docs.counts.capacity() > 32 {
+        docs.counts.shrink_to(0);
+    }
+}
+
+fn unkeyed_fence_docs_slot() -> Rc<RefCell<UnkeyedFenceDocs>> {
+    rune::runtime_slot(UnkeyedFenceDocs::default, Some(rest_unkeyed_fence_docs))
+}
+
+/// A document identity for a fence drawn by an unkeyed document: the mounted view, virtual row,
+/// and per-pass occurrence ordinal it draws at (stable frame to frame), so unkeyed sibling
+/// documents never share a `FenceId`. `None` outside a live view build, where a drawing could not
+/// be held between frames anyway.
 pub(super) fn view_doc_id() -> Option<u64> {
-    rune::memo::build_scope().map(|(scope, row)| hash_of((scope, row)))
+    if rune::current_runtime_id() == 0 {
+        return None;
+    }
+    let (pass, scope, row) = rune::memo::build_scope_pass()?;
+    let slot = unkeyed_fence_docs_slot();
+    let mut docs = slot.borrow_mut();
+    if docs.pass != pass {
+        docs.pass = pass;
+        docs.counts.clear();
+        if docs.counts.capacity() > 32 {
+            docs.counts.shrink_to(32);
+        }
+    }
+    let ord = *docs
+        .counts
+        .entry((scope, row))
+        .and_modify(|n| *n = n.saturating_add(1))
+        .or_insert(0);
+    Some(hash_of((4u8, scope, row, ord)))
 }
 
 /// A renderer over `cfg` and `style` for tests: the per-draw state a real draw starts empty.
