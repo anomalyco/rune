@@ -191,6 +191,8 @@ pub(crate) struct MemoCache {
     pub(crate) flattened_siblings: crate::runtime::HashMap<crate::runtime::memo_reuse::SiblingSpanKey, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) parked: crate::runtime::memo_reuse::ParkedSubtrees,
     pub(crate) park_staging: Vec<crate::runtime::memo_reuse::ParkedFlatSubtree>,
+    pub(crate) park_staging_commit: Option<u64>,
+    pub(crate) committed_text_epoch: u64,
     pub(crate) pending_scratch: Vec<crate::runtime::memo_reuse::PendingFlat>,
     pub(crate) reused_scratch: Vec<crate::runtime::memo_reuse::ReusedSpan>,
     pub(crate) skip_scratch: Vec<crate::runtime::memo_reuse::CleanApplySpan>,
@@ -233,6 +235,7 @@ impl MemoCache {
         self.flattened_siblings.clear();
         self.parked.clear();
         self.park_staging.clear();
+        self.park_staging_commit = None;
         self.present_len = 0;
         self.last_since = 0;
         self.gauges.clear();
@@ -243,24 +246,7 @@ impl MemoCache {
     pub(crate) fn clear_parked(&mut self) {
         self.parked.clear();
         self.park_staging.clear();
-    }
-
-    /// Drops parked flattened subtrees whose owning `Built::id` is no longer present in
-    /// `self.entries` or `self.digest_entries`.
-    pub(crate) fn prune_parked(&mut self) {
-        if self.parked.is_empty() {
-            return;
-        }
-        self.live_ids_scratch.clear();
-        self.live_ids_scratch.extend(
-            self.entries
-                .values()
-                .chain(self.digest_entries.values())
-                .map(|e| e.built.id),
-        );
-        let live = &self.live_ids_scratch;
-        self.parked.retain_built_ids(|id| live.contains(&id));
-        self.live_ids_scratch.clear();
+        self.park_staging_commit = None;
     }
 
     #[inline]
@@ -358,7 +344,6 @@ impl MemoCache {
         }
         if self.entries.len() + self.digest_entries.len() < before {
             self.prune_flattened();
-            self.prune_parked();
             self.flattened_lists.clear();
             self.sync_gauges();
         }

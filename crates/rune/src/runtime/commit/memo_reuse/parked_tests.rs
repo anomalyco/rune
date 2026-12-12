@@ -1,9 +1,12 @@
 //! Parity, invalidation, LRU cap, and lifecycle tests for [`ParkedSubtrees`].
 
+#![forbid(unsafe_code)]
+
 use super::{MAX_PARKED_NODES, MAX_PARKED_SUBTREES, MIN_PARK_LEN};
 use crate::render::Instance;
 use crate::{
-    Color, Cx, El, Env, Runtime, Spring, TextEdit, TextStyle, col, el, memo, row, text, text_input,
+    Color, Cx, El, Env, RetainedRegion, Runtime, Spring, TextEdit, TextStyle, col, el, memo, row,
+    text, text_input,
 };
 
 fn maybe_memo(
@@ -23,8 +26,8 @@ fn maybe_memo(
 fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
-        memo_rt.tree.nodes.len(),
-        "{step}: live_count must equal tree.nodes.len()"
+        memo_rt.commit.memo.present_len,
+        "{step}: live_count must equal present_len (tree.nodes.len() - exiting_count)"
     );
     assert_eq!(
         memo_rt.tree.nodes.len(),
@@ -557,4 +560,351 @@ fn ineligible_small_and_input_subtrees_do_not_park() {
         },
     );
     assert_eq!(rt_m.commit.memo.parked.splice_count(), 0);
+}
+
+#[test]
+fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
+    let init = |use_memo| TabState {
+        use_memo,
+        active_tab: 0,
+        tab_outer_ver: 0,
+        tick: 0,
+        inert: false,
+    };
+    let mut rt_m = Runtime::new(init(true), tab_view, (480.0, 360.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(init(false), tab_view, (480.0, 360.0), Env::new(true, 1.0));
+    step_both(&mut rt_m, &mut rt_f, 0.0, "init-animated", |_| {});
+
+    // Animated switch Tab 0 -> Tab 1 (no `tx.instant()`): Tab 0 nodes enter `Exiting` in
+    // `tree.nodes[present_len..]` while `layout.live_count() == present_len` (zero parked Taffy
+    // slots) and Tab 0 still parks cleanly.
+    step_both(
+        &mut rt_m,
+        &mut rt_f,
+        1.0 / 60.0,
+        "animated-switch-tab-1",
+        |rt| {
+            rt.update(|s, _| s.active_tab = 1);
+        },
+    );
+    assert!(
+        rt_m.tree.nodes.len() > rt_m.commit.memo.present_len,
+        "animated unmount must retain exiting nodes in tree.nodes"
+    );
+    assert_eq!(rt_m.commit.memo.parked.len(), 1);
+
+    // Step two frames mid-exit, then rapidly switch back to Tab 0 before exits finish.
+    for f in 0..2 {
+        step_both(
+            &mut rt_m,
+            &mut rt_f,
+            1.0 / 60.0,
+            &format!("mid-exit-{f}"),
+            |_| {},
+        );
+    }
+    step_both(
+        &mut rt_m,
+        &mut rt_f,
+        1.0 / 60.0,
+        "rapid-remount-tab-0",
+        |rt| {
+            rt.update(|s, _| s.active_tab = 0);
+        },
+    );
+    assert_eq!(
+        rt_m.commit.memo.parked.splice_count(),
+        1,
+        "rapid remount mid-exit must warm-splice from ParkedSubtrees"
+    );
+    for f in 0..45 {
+        step_both(
+            &mut rt_m,
+            &mut rt_f,
+            1.0 / 60.0,
+            &format!("settle-{f}"),
+            |_| {},
+        );
+    }
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+}
+
+#[test]
+fn measurement_retry_preserves_parking_and_pass2_parked_splice() {
+    #[derive(Clone)]
+    struct RetryState {
+        use_memo: bool,
+        active_tab: usize,
+    }
+
+    fn retry_view(s: &RetryState, cx: &mut Cx<RetryState>) -> El {
+        // Changing `probe`'s height on tab switch forces `settle_layout_reads` to discard Pass 1
+        // and run Pass 2 within the same commit.
+        let probe_h = if s.active_tab == 0 { 24.0 } else { 44.0 };
+        let seen_h = cx.layout("probe").map_or(probe_h, |r| r[3]);
+        let tab = s.active_tab;
+        let body = maybe_memo(s.use_memo, format!("retry-tab-{tab}"), tab, || {
+            build_tab_body(tab, s.use_memo)
+        });
+        col().key("root").w_full().h_full().gap(4.0).children([
+            el().key("probe").size(160.0, probe_h).fill(Color::WHITE),
+            text(format!("seen_h={seen_h:.0}")).key("seen"),
+            body,
+        ])
+    }
+
+    let make = |use_memo| RetryState {
+        use_memo,
+        active_tab: 0,
+    };
+    let mut rt_m = Runtime::new(make(true), retry_view, (480.0, 360.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(make(false), retry_view, (480.0, 360.0), Env::new(true, 1.0));
+    step_both(&mut rt_m, &mut rt_f, 0.0, "retry-mount-tab-0", |_| {});
+
+    // Switch Tab 0 -> Tab 1 triggers Pass 1 -> Pass 2 retry; Tab 0 must STILL park.
+    step_both(
+        &mut rt_m,
+        &mut rt_f,
+        1.0 / 60.0,
+        "retry-switch-to-tab-1",
+        |rt| {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.active_tab = 1;
+            });
+        },
+    );
+    assert_eq!(
+        rt_m.commit.memo.parked.len(),
+        1,
+        "Pass 1 -> Pass 2 retry must preserve staged parked snapshot for Tab 0"
+    );
+
+    // Switch back Tab 1 -> Tab 0 also triggers Pass 1 -> Pass 2 retry; Pass 2 must STILL splice
+    // Tab 0 cleanly (giving >= 2 splices across Pass 1 + Pass 2) and park Tab 1.
+    step_both(
+        &mut rt_m,
+        &mut rt_f,
+        1.0 / 60.0,
+        "retry-remount-tab-0",
+        |rt| {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.active_tab = 0;
+            });
+        },
+    );
+    assert!(
+        rt_m.commit.memo.parked.splice_count() >= 2,
+        "Pass 2 retry must still warm-splice parked Tab 0 (got {})",
+        rt_m.commit.memo.parked.splice_count()
+    );
+    assert_eq!(
+        rt_m.commit.memo.parked.len(),
+        1,
+        "Tab 1 parked on retry switch"
+    );
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+}
+
+#[test]
+fn retained_sibling_range_parks_and_splices_across_tab_restore() {
+    #[derive(Clone)]
+    struct SibTabState {
+        use_memo: bool,
+        active_tab: usize,
+        status_step: u32,
+        status_region: RetainedRegion,
+    }
+
+    fn sib_tab_view(s: &SibTabState, _: &mut Cx<SibTabState>) -> El {
+        let body =
+            if s.active_tab == 0 {
+                maybe_memo(s.use_memo, "sib-tab-0", 0u32, || {
+                    let status =
+                        s.status_region
+                            .view("status", |st: &SibTabState, _| {
+                                row().key("status-inner").w_full().h(28.0).child(
+                                    text(format!("step={}", st.status_step)).key("status-lbl"),
+                                )
+                            })
+                            .w_full()
+                            .h(28.0);
+                    let mut rows = Vec::with_capacity(8);
+                    for i in 0..8 {
+                        rows.push(
+                            row()
+                                .key(format!("sib-row-{i}"))
+                                .w_full()
+                                .h(22.0)
+                                .children([
+                                    el().size(10.0, 10.0).fill(Color::WHITE).key("dot"),
+                                    text(format!("Sibling row {i}")).key("txt"),
+                                ]),
+                        );
+                    }
+                    let mut container = col().w_full().h(260.0).gap(2.0);
+                    for r in rows {
+                        container = container.child(r);
+                    }
+                    container.child(status).child(text("Footer").key("footer"))
+                })
+            } else {
+                maybe_memo(s.use_memo, "sib-tab-1", 1u32, || {
+                    col()
+                        .w_full()
+                        .h(260.0)
+                        .child(text("Other tab").key("other"))
+                })
+            };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let make = |use_memo| SibTabState {
+        use_memo,
+        active_tab: 0,
+        status_step: 1,
+        status_region: RetainedRegion::new(),
+    };
+    let mut rt_m = Runtime::new(
+        make(true),
+        sib_tab_view,
+        (480.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        make(false),
+        sib_tab_view,
+        (480.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    step_both(&mut rt_m, &mut rt_f, 0.0, "sib-mount-0", |_| {});
+
+    // Unmount Tab 0: its 24-node sibling range around `RetainedRegion` must park.
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "sib-switch-1", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 1;
+        });
+    });
+    assert_eq!(
+        rt_m.commit.memo.parked.len(),
+        1,
+        "retained-sibling span must park on unmount"
+    );
+
+    // Restore Tab 0: retained region is not in `mounted` from the previous commit, yet parked
+    // sibling splice must still fire and match a fresh build byte for byte.
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "sib-restore-0", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 0;
+            s.status_step = 2;
+        });
+    });
+    assert_eq!(
+        rt_m.commit.memo.parked.splice_count(),
+        1,
+        "restoring tab with RetainedRegion must warm-splice parked sibling range"
+    );
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+}
+
+#[test]
+fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
+    let mut rt = Runtime::new(
+        TabState {
+            use_memo: true,
+            active_tab: 0,
+            tab_outer_ver: 0,
+            tick: 0,
+            inert: false,
+        },
+        tab_view,
+        (480.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Park Tab 0, then verify `evict_memo_prefix` and direct `MemoCache::rest()` prune it.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active_tab = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo.parked.len(), 1);
+    let single_bytes = rt.commit.memo.parked.total_bytes();
+    assert!(single_bytes > 0);
+    rt.commit.evict_memo_prefix("tab-0");
+    assert_eq!(
+        rt.commit.memo.parked.len(),
+        0,
+        "evict_prefix prunes parked snapshot"
+    );
+
+    // Enforce tight byte budget: allows one tab, evicts oldest when second tab parks, and
+    // rejects snapshots exceeding the budget entirely.
+    rt.commit
+        .memo
+        .parked
+        .set_max_bytes_for_test(Some(single_bytes.saturating_add(256)));
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active_tab = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo.parked.len(), 1);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active_tab = 3;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.commit.memo.parked.len(),
+        1,
+        "byte budget must evict oldest parked subtree"
+    );
+    assert!(rt.commit.memo.parked.total_bytes() <= single_bytes.saturating_add(256));
+
+    // Direct `MemoCache::rest()` flushes parked subtrees even without calling `Runtime::rest()`.
+    rt.commit.memo.rest();
+    assert_eq!(rt.commit.memo.parked.len(), 0);
+    assert_eq!(rt.commit.memo.parked.total_bytes(), 0);
+    assert_eq!(rt.commit.memo.parked.lease_bytes(), 0);
+
+    // Oversized snapshot (> byte budget) is rejected outright.
+    rt.commit.memo.parked.set_max_bytes_for_test(Some(1));
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active_tab = 4;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.commit.memo.parked.len(),
+        0,
+        "oversized subtree must not park"
+    );
+    rt.commit.memo.parked.set_max_bytes_for_test(None);
+
+    // Font/text epoch drift coinciding with unmount must refuse to snapshot stale outgoing nodes.
+    let (orig_sans, orig_mono) = {
+        let (s, m) = rt.text.families();
+        (s.to_owned(), m.to_owned())
+    };
+    let next_sans = if orig_sans == "monospace" {
+        "sans-serif"
+    } else {
+        "monospace"
+    };
+    assert!(rt.core_mut().text.set_families(next_sans, &orig_mono));
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active_tab = 5;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.commit.memo.parked.len(),
+        0,
+        "stale outgoing text_epoch coinciding with unmount must not park"
+    );
 }

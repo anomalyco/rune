@@ -15,7 +15,7 @@ pub(in crate::runtime) use parked::stage_unmounted_for_park;
 pub(in crate::runtime) use same::same_root_el;
 pub(crate) use same::same_visual;
 pub(crate) use siblings::{FlatTarget, SiblingSpanKey};
-pub(in crate::runtime) use siblings::{attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
+pub(in crate::runtime) use siblings::{SiblingReuse, attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct InheritedFlatten {
@@ -368,16 +368,16 @@ pub(in crate::runtime) fn try_reuse_memo(
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
-) -> Option<SlotId> {
+) -> Option<(SlotId, bool)> {
     let built = el.memo_built()?;
     if !built.reusable || !same_root_el(el, built, false) {
         return None;
     }
     let (inherited, hover_within) = inherited_for(parent, nodes, ctx.tables, motion, in_row, scale, ctx.foreground);
     if let Some(flat) = ctx.committed.get(&built.id) {
-        return reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx);
+        return reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx).map(|slot| (slot, false));
     }
-    parked::try_splice_parked_memo(built, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
+    parked::try_splice_parked_memo(built, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx).map(|slot| (slot, true))
 }
 
 #[allow(clippy::too_many_arguments)]

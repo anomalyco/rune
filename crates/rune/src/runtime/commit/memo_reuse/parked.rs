@@ -1,10 +1,12 @@
 //! Bounded LRU cache of detached flattened subtrees ([`ParkedSubtrees`]) owned by [`MemoCache`].
 //!
 //! Outgoing Taffy slots are retired normally in `LayoutEngine::finish_flatten` so
-//! `CommitState::layout.live_count() == TreeState::nodes.len()` holds at every commit boundary.
-//! Before `finish_flatten` clears unvisited slots, eligible unmounted spans are snapshotted into
-//! self-contained [`ParkedFlatSubtree`] records and spliced linearly into `nodes`, `tables`, and
-//! `taffy` on a warm switch back to the same tab.
+//! `CommitState::layout.live_count() == present_len` (zero parked Taffy nodes retained) holds at
+//! every commit boundary. Before `finish_flatten` clears unvisited slots, eligible unmounted spans
+//! are snapshotted into self-contained [`ParkedFlatSubtree`] records and spliced linearly into
+//! `nodes`, `tables`, and `taffy` on a warm switch back to the same tab.
+
+#![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
 
@@ -22,6 +24,12 @@ pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 16;
 /// Upper bound on total nodes held across all parked flattened subtrees.
 pub(in crate::runtime) const MAX_PARKED_NODES: usize = 16_384;
 
+/// Upper bound on approximate Rust-heap backing bytes held across all parked flattened subtrees.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 8 << 20;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 2 << 20;
+
 /// Minimum subtree node count worth parking (tiny subtrees are cheaper to flatten directly).
 pub(in crate::runtime) const MIN_PARK_LEN: usize = 16;
 
@@ -37,7 +45,7 @@ enum ParkedAt {
     /// Stamped with a finite `RuntimeCore::now_clock()` reading (seconds).
     At(f64),
     /// Explicitly stamped with a non-finite reading (`NaN`/`±inf`): never age-expires
-    /// (still bounded by LRU cap, node cap, and `rest()`/`clear()`).
+    /// (still bounded by LRU cap, node cap, byte cap, and `rest()`/`clear()`).
     Unstamped,
 }
 
@@ -117,6 +125,8 @@ pub(crate) struct ParkedSubtrees {
     lease: procwatch::Lease,
     #[cfg(test)]
     splices: std::cell::Cell<usize>,
+    #[cfg(test)]
+    max_bytes_override: Option<usize>,
 }
 
 impl Default for ParkedSubtrees {
@@ -129,6 +139,8 @@ impl Default for ParkedSubtrees {
             lease: procwatch::Lease::empty(crate::memo::cold_gauge()),
             #[cfg(test)]
             splices: std::cell::Cell::new(0),
+            #[cfg(test)]
+            max_bytes_override: None,
         }
     }
 }
@@ -137,6 +149,15 @@ impl ParkedSubtrees {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    #[inline]
+    fn byte_budget(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.max_bytes_override {
+            return limit;
+        }
+        MAX_PARKED_BYTES
     }
 
     #[inline]
@@ -153,10 +174,11 @@ impl ParkedSubtrees {
     }
 
     /// Inserts `entry` at the back of the LRU deck, evicting oldest entries to enforce
-    /// `MAX_PARKED_SUBTREES` and `MAX_PARKED_NODES`.
+    /// `MAX_PARKED_SUBTREES`, `MAX_PARKED_NODES`, and `MAX_PARKED_BYTES`.
     pub(super) fn park(&mut self, entry: ParkedFlatSubtree) {
         let len = entry.nodes.len();
-        if !(MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&len) {
+        let max_bytes = self.byte_budget();
+        if !(MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&len) || entry.estimated_bytes > max_bytes {
             return;
         }
         if let Some(pos) = self.entries.iter().position(|e| e.key == entry.key)
@@ -167,7 +189,8 @@ impl ParkedSubtrees {
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= MAX_PARKED_SUBTREES
-                || self.total_nodes.saturating_add(len) > MAX_PARKED_NODES)
+                || self.total_nodes.saturating_add(len) > MAX_PARKED_NODES
+                || self.total_bytes.saturating_add(entry.estimated_bytes) > max_bytes)
         {
             if let Some(evicted) = self.entries.pop_front() {
                 self.total_nodes = self.total_nodes.saturating_sub(evicted.nodes.len());
@@ -311,6 +334,11 @@ impl ParkedSubtrees {
     }
 
     #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
     pub(crate) fn lease_bytes(&self) -> usize {
         self.lease.bytes()
     }
@@ -318,6 +346,11 @@ impl ParkedSubtrees {
     #[cfg(test)]
     pub(crate) fn splice_count(&self) -> usize {
         self.splices.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_bytes_for_test(&mut self, limit: Option<usize>) {
+        self.max_bytes_override = limit;
     }
 
     #[cfg(test)]

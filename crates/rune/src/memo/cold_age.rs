@@ -161,7 +161,6 @@ impl super::MemoCache {
             return 0;
         }
         self.prune_flattened();
-        self.prune_parked();
         self.sync_gauges();
         dropped.len()
     }

@@ -1,6 +1,8 @@
 //! Linear warm-remount splicing of [`ParkedFlatSubtree`] records back into `nodes`, `tables`,
 //! `path_ids`, and `LayoutEngine`.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 fn splice_parked_nodes(
@@ -147,11 +149,11 @@ pub(in crate::runtime::commit::memo_reuse) fn try_splice_parked_memo(
     {
         return None;
     }
-    // Every spliced `NodeId` must be absent from `taffy.by_key` so `sync_node` allocates fresh
-    // `SlotId`s that differ from the parent's `prev_children`, guaranteeing parent dirtying.
+    // Reject only paths already claimed earlier in this pass (allowing Pass 2 retries to splice
+    // slots left in `taffy.by_key` by a discarded Pass 1; callers propagate `dirty = true`).
     for pnode in parked.nodes.iter() {
         if let Some(&id) = ctx.path_ids.get(pnode.path.as_str())
-            && taffy.measure_hash(id.0).is_some()
+            && taffy.is_used_this_commit(id.0)
         {
             return None;
         }
@@ -195,7 +197,7 @@ pub(in crate::runtime::commit::memo_reuse) fn try_splice_parked_sibling_range(
     let mut found_roots = 0usize;
     for pnode in parked.nodes.iter() {
         if let Some(&id) = ctx.path_ids.get(pnode.path.as_str())
-            && taffy.measure_hash(id.0).is_some()
+            && taffy.is_used_this_commit(id.0)
         {
             return false;
         }

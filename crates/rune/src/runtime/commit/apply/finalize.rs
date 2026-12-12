@@ -2,6 +2,8 @@
 //! flattened/parked memo spans, syncing retained regions, pruning detached tables, and compacting
 //! the layout engine.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 pub(super) struct FinalizeApply {
@@ -267,6 +269,7 @@ impl RuntimeCore {
         );
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
+        self.commit.memo.committed_text_epoch = self.commit.text_epoch;
         self.commit.dirty = false;
         self.commit.relayout = false;
         self.clear_a11y_activation_build();

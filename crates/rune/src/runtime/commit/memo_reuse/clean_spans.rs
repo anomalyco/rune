@@ -3,6 +3,8 @@
 //! Identifies maximal contiguous sub-runs inside `same_path` [`ReusedSpan`]s whose per-node
 //! `apply` diff is a guaranteed no-op, plus outside-span visitors over `old_nodes`.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 /// A contiguous sub-range of `nodes` (`new_start .. new_start + len`, from `old_start`) whose
