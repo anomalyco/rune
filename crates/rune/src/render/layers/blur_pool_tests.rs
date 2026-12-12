@@ -656,6 +656,7 @@ fn cached_sharp_capture_skips_pass_0_across_presence_scale_opacity_sigma_animati
     let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT);
     let mut rt = Runtime::new(false, view, (280.0, 140.0), Env::new(true, 1.0));
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     rt.frame(0.0);
     rt.state = true;
     rt.invalidate();
@@ -722,6 +723,7 @@ fn cohort_presizing_allocates_once_on_frame_1_caps_slack_at_1_25x_and_releases_a
     let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT);
     let mut rt = Runtime::new(false, staggered_grid, (480.0, 480.0), Env::new(true, 1.0));
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     rt.frame(0.0);
     rt.state = true;
     rt.invalidate();

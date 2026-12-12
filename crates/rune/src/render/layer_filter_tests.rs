@@ -519,6 +519,7 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     use crate::pixels::{ImageAtlas, Pixels};
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 64, 48, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let bounds = [10.0, 10.0, 20.0, 16.0];
@@ -659,6 +660,7 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
 fn nested_static_blur_reuses_both_targets_and_invalidates_on_child_blur_change() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 64, 48, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let outer_bounds = [8.0, 6.0, 36.0, 24.0];

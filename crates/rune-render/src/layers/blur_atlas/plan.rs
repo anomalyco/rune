@@ -106,7 +106,9 @@ impl Renderer {
                 return;
             }
         }
-        if direct_max[0] > 0 && direct_max[1] > 0 {
+        let has_waiting_direct = page.cohort_slots.len() > page.tiles.len()
+            && page.cohort_slots.iter().any(|cs| cs.needs_direct_scratch);
+        if (direct_max[0] > 0 && direct_max[1] > 0) || has_waiting_direct {
             page.direct_extent = Some(if !page.cohort_slots.is_empty() {
                 page.size
             } else {
@@ -329,7 +331,7 @@ impl Renderer {
         let n_plan = self.layers.plan.len();
         let mut used_cohort = vec![false; cohort.len()];
         let mut inputs: Vec<PackInput> = Vec::with_capacity(active.len() + cohort.len());
-        let mut active_meta: Vec<(usize, [i32; 4], [i32; 4], Option<u64>)> =
+        let mut active_meta: Vec<(usize, [i32; 4], [i32; 4], Option<(u64, bool)>)> =
             Vec::with_capacity(active.len());
 
         for &(li, r) in active {
@@ -356,7 +358,7 @@ impl Renderer {
                     width: cs.rect[2] as u32,
                     height: cs.rect[3] as u32,
                 });
-                active_meta.push((li, cs.rect, r, Some(cs.node_id)));
+                active_meta.push((li, cs.rect, r, Some((cs.node_id, cs.needs_direct_scratch))));
             } else {
                 inputs.push(PackInput {
                     layer_index: li,
@@ -392,12 +394,13 @@ impl Renderer {
                         .find(|&&(li, ..)| li == t.layer_index)
                         .copied()
                         .unwrap();
-                    if let Some(nid) = node_id {
+                    if let Some((nid, needs_direct_scratch)) = node_id {
                         placements.push(CohortSlotPlacement {
                             node_id: nid,
                             rect: cap_rect,
                             atlas_pos: t.atlas_pos,
                             size: t.size,
+                            needs_direct_scratch,
                         });
                     }
                     real_tiles.push(PackedTile {
@@ -418,6 +421,7 @@ impl Renderer {
                         rect: cs.rect,
                         atlas_pos: t.atlas_pos,
                         size: t.size,
+                        needs_direct_scratch: cs.needs_direct_scratch,
                     });
                 }
             }

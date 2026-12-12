@@ -208,5 +208,6 @@ fn record_presence_blur_cohort_cold(
     cohort.push(BlurCohortSlot {
         node_id: nodes[i].id.0,
         rect: [e[0] as i32, e[1] as i32, w, h],
+        needs_direct_scratch: (max_blur_pt * eff_scale) > 1.33,
     });
 }

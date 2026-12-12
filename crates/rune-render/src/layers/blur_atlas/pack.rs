@@ -21,6 +21,9 @@ pub struct BlurCohortSlot {
     /// Resting padded bounding box `[x, y, w, h]` in device pixels (including child drop-shadow
     /// bleed and initial `ceil(3 * max_sigma_px)` blur halo).
     pub rect: [i32; 4],
+    /// True when the slot's initial presence sigma exceeds `SMALL_SIGMA_MAX` (needs Direct/Reduced
+    /// scratch when it wakes so staggered rows never drop and reallocate `ScratchPool::primary`).
+    pub needs_direct_scratch: bool,
 }
 
 /// Persistent placement of one cohort reservation inside a depth-0 atlas page.
@@ -30,6 +33,7 @@ pub struct CohortSlotPlacement {
     pub rect: [i32; 4],
     pub atlas_pos: [u32; 2],
     pub size: [u32; 2],
+    pub needs_direct_scratch: bool,
 }
 
 /// One eligible blurred layer submitted to the shelf packer.
