@@ -2,9 +2,10 @@
 //! polygons with holes under a [`FillRule`]), in the element's own points with the origin at its
 //! top-left corner. For waveforms, meters, sparklines and other drawing that changes every frame.
 //!
-//! Shapes render in the uber-quad pass without the glyph atlas: opaque solid butt/round strokes
-//! emit one capsule or box per segment (`KIND_SEGMENT`), while styled, square-capped, dashed, or
-//! translucent multi-segment strokes and fills triangulate into non-overlapping triangles
+//! Shapes render in the uber-quad pass without the glyph atlas: opaque butt/round solid and
+//! non-overlapping straight-dash strokes emit one capsule or box per segment (`KIND_SEGMENT`),
+//! while square-capped, corner-crossing dashed, or translucent multi-segment strokes and fills
+//! triangulate into non-overlapping triangles
 //! (`KIND_TRIANGLE`) whose true boundary edges are antialiased and whose interior edges are hard,
 //! avoiding seams and joint alpha double-blending. While an element's opacity is between 0 and 1,
 //! a multi-piece shape paints through a layer that takes it once.
@@ -35,7 +36,10 @@ pub use stroke::{
     StrokeStyle,
 };
 #[doc(hidden)]
-pub use stroke::{clear_stroke_scratch, expand_stroke, expand_stroke_into, trim_stroke_scratch};
+pub use stroke::{
+    clear_stroke_scratch, expand_opaque_dashed_stroke_into, expand_stroke, expand_stroke_into,
+    trim_stroke_scratch,
+};
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]

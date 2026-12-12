@@ -75,10 +75,10 @@ fn copy_bounded_vec<T: Copy>(dst: &mut Vec<T>, src: &[T], min_keep: usize) {
     dst.extend_from_slice(src);
 }
 
-struct PaintStrokeScratch {
-    local_px: Vec<[f32; 2]>,
-    verts: Vec<[f32; 2]>,
-    tris: Vec<([usize; 3], u32)>,
+pub(super) struct PaintStrokeScratch {
+    pub(super) local_px: Vec<[f32; 2]>,
+    pub(super) verts: Vec<[f32; 2]>,
+    pub(super) tris: Vec<([usize; 3], u32)>,
 }
 
 impl PaintStrokeScratch {
@@ -398,7 +398,7 @@ thread_local! {
     static STROKE_CACHE: RefCell<StrokeCache> = const { RefCell::new(StrokeCache::new()) };
 }
 
-fn with_paint_stroke_scratch<R>(f: impl FnOnce(&mut PaintStrokeScratch) -> R) -> R {
+pub(super) fn with_paint_stroke_scratch<R>(f: impl FnOnce(&mut PaintStrokeScratch) -> R) -> R {
     struct ScratchGuard<'a>(RefMut<'a, PaintStrokeScratch>);
     impl Drop for ScratchGuard<'_> {
         fn drop(&mut self) {
