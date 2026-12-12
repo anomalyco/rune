@@ -147,12 +147,11 @@ fn set_mode_round_trip_uses_alt_layout_and_preserves_exact_keys_rev_rows_and_key
     let s_keys = s.keys.clone();
     let s_file_rows = s.file_rows.clone();
     let s_hunk_rows = s.hunk_rows.clone();
-    let s_rows_ptr = s.rows.as_ptr();
-    let s_keys_ptr = s.keys.as_ptr();
     assert_ne!(s_rows.len(), u_rows.len());
     assert_eq!(s.visible_rows().start, s_file_rows[1] as usize);
 
-    // Split -> Unified (cache HIT: O(1) swap, restores exact keys_rev, rows, keys, indices).
+    // Split -> Unified (cache HIT: O(1) swap, restores exact keys_rev, rows, keys, indices,
+    // and shrinks Split's slack capacity once when stashed).
     s.set_mode(DiffMode::Unified);
     assert!(s.has_alt_layout(DiffMode::Split));
     assert_eq!(s.keys_rev(), u_rev);
@@ -163,20 +162,32 @@ fn set_mode_round_trip_uses_alt_layout_and_preserves_exact_keys_rev_rows_and_key
     assert_eq!(s.visible_rows().start, df1_unified);
     let u_rows_ptr = s.rows.as_ptr();
     let u_keys_ptr = s.keys.as_ptr();
+    let split_cached_bytes = s.alt_layout_allocated_bytes().expect("Split alt_layout bytes");
+    let expected_split_min = s_rows.len() * std::mem::size_of::<Row>()
+        + s_keys.len() * std::mem::size_of::<CompactDiffKey>()
+        + s_file_rows.len() * std::mem::size_of::<u32>()
+        + s_hunk_rows.len() * std::mem::size_of::<u32>();
+    assert_eq!(split_cached_bytes, expected_split_min, "stashed Split layout must shrink spare capacity");
 
-    // Unified -> Split (cache HIT: O(1) swap reusing the exact same Vec allocations!).
+    // Unified -> Split (cache HIT: O(1) swap; Split is now shrunk to exact capacity).
     s.set_mode(DiffMode::Split);
     assert!(s.has_alt_layout(DiffMode::Unified));
-    assert_eq!(s.rows.as_ptr(), s_rows_ptr);
-    assert_eq!(s.keys.as_ptr(), s_keys_ptr);
     assert_eq!(s.keys_rev(), s_rev);
     assert_eq!(s.rows, s_rows);
     assert_eq!(s.keys, s_keys);
     assert_eq!(s.file_rows, s_file_rows);
     assert_eq!(s.hunk_rows, s_hunk_rows);
     assert_eq!(s.visible_rows().start, s_file_rows[1] as usize);
+    let s_rows_ptr = s.rows.as_ptr();
+    let s_keys_ptr = s.keys.as_ptr();
 
-    // Split -> Unified again reuses the exact Unified Vec allocations.
+    // Subsequent Split <-> Unified toggles reuse the exact same Vec allocations with zero copies.
+    s.set_mode(DiffMode::Unified);
+    assert_eq!(s.rows.as_ptr(), u_rows_ptr);
+    assert_eq!(s.keys.as_ptr(), u_keys_ptr);
+    s.set_mode(DiffMode::Split);
+    assert_eq!(s.rows.as_ptr(), s_rows_ptr);
+    assert_eq!(s.keys.as_ptr(), s_keys_ptr);
     s.set_mode(DiffMode::Unified);
     assert_eq!(s.rows.as_ptr(), u_rows_ptr);
     assert_eq!(s.keys.as_ptr(), u_keys_ptr);
@@ -187,13 +198,17 @@ fn set_mode_round_trip_uses_alt_layout_and_preserves_exact_keys_rev_rows_and_key
     assert_eq!(s.rev(), rev_before);
     assert!(s.has_alt_layout(DiffMode::Split));
 
-    // clear_alt_layout and rest release the cached layout cleanly.
+    // clear_alt_layout, trim_chunks_to_visible, and rest release the cached layout cleanly.
     s.clear_alt_layout();
     assert!(!s.has_alt_layout(DiffMode::Split));
     s.set_mode(DiffMode::Split);
     assert!(s.has_alt_layout(DiffMode::Unified));
-    s.rest();
+    s.trim_chunks_to_visible();
     assert!(!s.has_alt_layout(DiffMode::Unified));
+    s.set_mode(DiffMode::Unified);
+    assert!(s.has_alt_layout(DiffMode::Split));
+    s.rest();
+    assert!(!s.has_alt_layout(DiffMode::Split));
 }
 
 #[test]
@@ -314,4 +329,64 @@ fn build_layout_presizes_est_rows_with_expanded_folds_and_gaps() {
     s.set_mode(DiffMode::Split);
     assert!(s.rows.capacity() >= s.rows.len());
     assert!(s.keys.capacity() >= s.keys.len());
+}
+
+#[test]
+fn edit_tail_with_collapsed_context_presizes_est_rows_without_reallocation() {
+    let mut s = DiffState::new(multi_hunk_diff());
+    assert!(s.start_edit(0, 10, DiffOptions::new()));
+    // Collapse context folds while still editing so `EditTail` rows are emitted past the last visible hunk.
+    s.set_gaps_expanded(false);
+    assert!(s.rows.iter().any(|r| matches!(r, Row::EditTail { .. })));
+    assert_eq!(s.rows.capacity(), s.rows.len());
+    assert_eq!(s.keys.capacity(), s.keys.len());
+}
+
+#[test]
+fn find_key_row_binary_search_matches_linear_scan_across_all_key_kinds() {
+    let dup_patch = concat!(
+        "diff --git a/dup.rs b/dup.rs\n",
+        "--- a/dup.rs\n",
+        "+++ b/dup.rs\n",
+        "@@ -1,2 +1,2 @@\n",
+        " let a = 1;\n",
+        "-old\n",
+        "+new\n",
+        "@@ -1,2 +1,2 @@\n",
+        " let a = 1;\n",
+        "-old2\n",
+        "+new2\n",
+        "diff --git a/bin.dat b/bin.dat\n",
+        "Binary files a/bin.dat and b/bin.dat differ\n",
+    );
+    let mut files = crate::diff::parse(dup_patch);
+    files.extend(multi_hunk_diff());
+    let mut s = DiffState::new(files);
+    // Partially expand both ends of a middle gap in monotonic file 2 so top Ctx, Gap, and bottom Ctx coexist.
+    s.expand(2, 1, Expand::Down);
+    s.expand(2, 1, Expand::Up);
+    assert!(s.is_file_monotonic(2));
+    assert!(s.is_file_monotonic(3));
+    assert!(!s.is_file_monotonic(0));
+    assert!(s.start_edit(3, 60, DiffOptions::new()));
+
+    for mode in [DiffMode::Unified, DiffMode::Split] {
+        s.set_mode(mode);
+        for (idx, &k) in s.keys.iter().enumerate() {
+            assert_eq!(s.find_key_row(k), Some(idx), "mode={mode:?} key={k} idx={idx}");
+        }
+        // Paired added line `df2.n61` (old 60 -> new 61 after the 2-line change at line 10)
+        // exists in Unified and is absent as a standalone key in Split.
+        let paired_new = CompactDiffKey::new(2, DiffKeyKind::New, 61, 0);
+        let linear = s.keys.iter().position(|&k| k == paired_new);
+        assert_eq!(s.find_key_row(paired_new), linear);
+        if mode == DiffMode::Unified {
+            assert!(linear.is_some());
+        } else {
+            assert_eq!(linear, None);
+        }
+        // Out-of-range file and missing gap return None.
+        assert_eq!(s.find_key_row(CompactDiffKey::new(99, DiffKeyKind::File, 0, 0)), None);
+        assert_eq!(s.find_key_row(CompactDiffKey::new(2, DiffKeyKind::Gap, 99, 0)), None);
+    }
 }

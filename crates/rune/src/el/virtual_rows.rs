@@ -316,6 +316,14 @@ impl RowSource {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn cow_key<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
+        match &self.key {
+            RowKeyFn::Cow(f) => f(state, index),
+            RowKeyFn::With(_) => panic!("expected Cow key source"),
+        }
+    }
+
     pub(crate) fn all_keys_match(
         &self,
         state: crate::states::StatesRef<'_>,
