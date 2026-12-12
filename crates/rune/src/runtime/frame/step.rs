@@ -142,7 +142,12 @@ impl RuntimeCore {
         self.fire_drag_edge_scroll();
         self.fire_autoscroll();
         self.fire_gesture_arena_clock(app);
-        self.fire_touch_hold(app);
+        // Defer touch-hold firing until queued `on_touch` contacts resolve in `run_action_queue`
+        // so a declined second finger cancels finger 1's pending hold instead of racing past it.
+        let deferred_touch_hold = self.has_queued_raw_touch();
+        if !deferred_touch_hold {
+            self.fire_touch_hold(app);
+        }
         self.fire_mouse_long_press();
         self.fire_keymap_timeout();
         self.fire_paste_timeout();
@@ -241,6 +246,26 @@ impl RuntimeCore {
             #[cfg(debug_assertions)]
             &mut ran_other,
         );
+        if deferred_touch_hold {
+            self.fire_touch_hold(app);
+            if !self.frame.queue.is_empty() {
+                let hold_queue = std::mem::take(&mut self.frame.queue);
+                self.run_action_queue(
+                    app,
+                    hold_queue,
+                    &mut tx,
+                    &mut ran,
+                    &mut ran_shared,
+                    &mut ran_layout,
+                    &mut why,
+                    &mut pointer_hover,
+                    &mut handler_ran,
+                    &mut drag_cancelled,
+                    #[cfg(debug_assertions)]
+                    &mut ran_other,
+                );
+            }
+        }
         // Once a frame, however often a drag moved the selection, and in time for this commit.
         for action in self.selection_changes(app) {
             #[cfg(debug_assertions)]

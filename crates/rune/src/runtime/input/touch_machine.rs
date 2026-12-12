@@ -57,8 +57,9 @@ pub(super) struct FlingBoost {
 pub(super) enum PanOrigin {
     /// Entered from `Mode::Pending`: `press_down` ran and must be released on lift.
     Pressed,
-    /// Entered from `Mode::Caught`: `press_down` was skipped, so lift emits `PointerLeave`
-    /// (never `PointerUp` or `note_button_up`) and applies `FlingBoost` on rapid same-axis flings.
+    /// Entered from `Mode::Caught` or `Mode::MultiPending`: no active press remains, so lift
+    /// emits `PointerLeave` (never `PointerUp` or `note_button_up`) and applies `FlingBoost` on
+    /// rapid same-axis flings when carried from `Mode::Caught`.
     Caught(Option<FlingBoost>),
 }
 
@@ -69,6 +70,40 @@ pub(super) struct Contact {
     pub(super) pos: (f32, f32),
 }
 
+const MAX_EXTRA_CONTACTS: usize = 12;
+
+/// Inline set of additional active touch finger IDs beyond the tracked primary finger so
+/// multi-touch suppression and `touching()` stay active until every finger lifts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ExtraContacts {
+    ids: [u64; MAX_EXTRA_CONTACTS],
+    len: u8,
+}
+
+impl ExtraContacts {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool { self.len == 0 }
+
+    #[inline]
+    pub(super) fn insert(&mut self, id: u64) {
+        let len = usize::from(self.len);
+        if self.ids[..len].contains(&id) || len >= MAX_EXTRA_CONTACTS { return; }
+        self.ids[len] = id;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, id: u64) -> bool {
+        let len = usize::from(self.len);
+        let Some(pos) = self.ids[..len].iter().position(|&x| x == id) else { return false };
+        let last = len - 1;
+        self.ids[pos] = self.ids[last];
+        self.ids[last] = 0;
+        self.len -= 1;
+        true
+    }
+}
+
 /// Phase of a single active finger.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
@@ -77,6 +112,11 @@ pub(super) enum Mode {
     /// `El::on_edge_drag` claimant for each physical edge whose zone the finger landed in;
     /// `tap_focus` records whether lifting as a tap should commit deferred focus and selection.
     Pending { scroll: Option<NodeId>, edge: super::edge_drag::EdgeCandidates, tap_focus: bool },
+    /// A second finger landed while `Mode::Pending` with no two-finger gesture handler under the
+    /// midpoint: single-finger press, tap, edge-swipe candidate, and long-press hold were
+    /// cancelled, while `scroll` stays alive so moving past `TOUCH_SLOP` still pans a scroll
+    /// viewport without firing a tap, context menu, drag claim, or text selection.
+    MultiPending { scroll: Option<NodeId> },
     /// Landed on an actively coasting or rebounding viewport and halted it without pressing the
     /// content underneath: lifting within `TOUCH_SLOP` settles the viewport with zero click or
     /// focus change, while moving past `TOUCH_SLOP` resolves edge swipes, perpendicular
@@ -117,7 +157,7 @@ impl Mode {
     /// The viewport the touch holds: the one it pans, caught, or while pending the one under it.
     pub(super) fn scroll(self) -> Option<NodeId> {
         match self {
-            Mode::Pending { scroll, .. } => scroll,
+            Mode::Pending { scroll, .. } | Mode::MultiPending { scroll } => scroll,
             Mode::Caught { caught_id, .. } => Some(caught_id),
             Mode::Pan { scroll, .. } => Some(scroll),
             Mode::WindowDragPending
@@ -139,7 +179,13 @@ impl Mode {
     /// Whether this touch called `press_down` (or started a paired primary drag via `ClaimDrag`),
     /// so exit/cancel must release or cancel primary button/press state rather than only leaving.
     pub(super) fn has_press(self) -> bool {
-        !matches!(self, Mode::Caught { .. } | Mode::Pan { origin: PanOrigin::Caught(_), .. } | Mode::Absorbed)
+        !matches!(
+            self,
+            Mode::MultiPending { .. }
+                | Mode::Caught { .. }
+                | Mode::Pan { origin: PanOrigin::Caught(_), .. }
+                | Mode::Absorbed
+        )
     }
 
     /// Whether a second finger landing may hand this touch off into a two-finger gesture.
@@ -164,6 +210,8 @@ pub(super) struct Finger {
     /// Rolling window of `(time, travel)` along the pan's axis (vertical until a pan picks horizontal).
     pub(super) vel: crate::runtime::scroll_trackpad::VelocityTrack,
     pub(super) mode: Mode,
+    /// Additional active finger IDs currently down alongside this primary finger.
+    pub(super) extra: ExtraContacts,
 }
 
 /// Whole touchscreen contact lifecycle, stepped by [`step_touch`].
@@ -178,6 +226,9 @@ pub(super) enum TouchState {
     /// emits no tap/drag/pan/fling on moves or release, and allows a returning second finger to
     /// begin a fresh two-finger gesture (pinch-ratcheting).
     PostPinch(Contact),
+    /// Extra finger(s) still down after the primary finger lifted first: keeps `touching()` and
+    /// `suppresses_activation()` true and absorbs further touches until every finger lifts.
+    Draining(ExtraContacts),
 }
 
 impl TouchState {
@@ -188,7 +239,7 @@ impl TouchState {
     pub(super) fn single(&self) -> Option<&Finger> {
         match self {
             Self::Single(f) => Some(f),
-            Self::Idle | Self::TwoFinger(_) | Self::PostPinch(_) => None,
+            Self::Idle | Self::TwoFinger(_) | Self::PostPinch(_) | Self::Draining(_) => None,
         }
     }
 
@@ -196,13 +247,14 @@ impl TouchState {
     pub(super) fn in_menu(&self) -> bool { matches!(self, Self::Single(f) if f.mode == Mode::Menu) }
 
     /// Whether lifting the current touch must suppress web DOM focus activation: a long-press
-    /// menu (`Mode::Menu`) or a touch that caught a coasting/rebounding viewport without pressing.
+    /// menu (`Mode::Menu`), a touch that caught a coasting/rebounding viewport without pressing, a
+    /// pending press cancelled by a second finger, or remaining fingers draining after multi-touch.
     #[inline]
     pub(super) fn suppresses_activation(&self) -> bool {
         matches!(
             self,
             Self::Single(f) if f.mode == Mode::Menu || !f.mode.has_press()
-        )
+        ) || matches!(self, Self::Draining(_) | Self::PostPinch(_))
     }
 
     #[inline]
@@ -213,7 +265,7 @@ impl TouchState {
             Self::Single(f) => step_single_end(f, f.pos, f.at, true),
             Self::TwoFinger(tf) => step_two_finger_end(tf, tf.first.id, tf.first.pos, true)
                 .map_or_else(Effects::none, |(_, e)| e),
-            Self::Idle | Self::PostPinch(_) => Effects::none(),
+            Self::Idle | Self::PostPinch(_) | Self::Draining(_) => Effects::none(),
         }
     }
 
@@ -224,19 +276,20 @@ impl TouchState {
         match *self {
             Self::Single(f) if f.id != id && f.mode.pinch_eligible() => Some(midpoint(f.pos, pos)),
             Self::PostPinch(c) if c.id != id => Some(midpoint(c.pos, pos)),
-            Self::Idle | Self::Single(_) | Self::TwoFinger(_) | Self::PostPinch(_) => None,
+            Self::Idle | Self::Single(_) | Self::TwoFinger(_) | Self::PostPinch(_) | Self::Draining(_) => None,
         }
     }
 
-    /// If a move of finger `id` to `pos` crosses `TOUCH_SLOP` out of `Mode::Pending` or
-    /// `Mode::Caught`, returns `(origin, horizontal_bias, vertical_scroll)` so the caller can
-    /// supply read-only `SlopResolution` facts to `TouchInput::Move`.
+    /// If a move of finger `id` to `pos` crosses `TOUCH_SLOP` out of `Mode::Pending`,
+    /// `Mode::MultiPending`, or `Mode::Caught`, returns `(origin, horizontal_bias, vertical_scroll)`
+    /// so the caller can supply read-only `SlopResolution` facts to `TouchInput::Move`.
     #[inline]
     pub(super) fn single_slop_query(&self, id: u64, pos: (f32, f32)) -> Option<((f32, f32), bool, Option<NodeId>)> {
         let Self::Single(f) = *self else { return None };
         if f.id != id { return None; }
         let (scroll, edge) = match f.mode {
             Mode::Pending { scroll, edge, .. } | Mode::Caught { scroll, edge, .. } => (scroll, edge),
+            Mode::MultiPending { scroll } => (scroll, [None; 4]),
             _ => return None,
         };
         let (dx, dy) = (pos.0 - f.origin.0, pos.1 - f.origin.1);
@@ -324,7 +377,16 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
     match (*state, input) {
         (TouchState::Idle, TouchInput::StartSingle { id, pos, time, mode }) => {
             let vel = crate::runtime::scroll_trackpad::VelocityTrack::new(time, 0.0);
-            *state = TouchState::Single(Finger { id, origin: pos, origin_time: time, pos, at: time, vel, mode });
+            *state = TouchState::Single(Finger {
+                id,
+                origin: pos,
+                origin_time: time,
+                pos,
+                at: time,
+                vel,
+                mode,
+                extra: ExtraContacts::default(),
+            });
             Effects::none()
         }
         (TouchState::Single(f), TouchInput::SecondDown { id, pos, targets })
@@ -337,10 +399,46 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             effects.push(if f.mode.has_press() { TouchEffect::CancelPointer } else { TouchEffect::PointerLeave });
             effects
         }
+        (TouchState::Single(mut f), TouchInput::SecondDown { id, targets, .. })
+            if f.id != id && (!f.mode.pinch_eligible() || !targets.any()) =>
+        {
+            f.extra.insert(id);
+            match f.mode {
+                Mode::Pending { scroll, .. } => {
+                    f.mode = Mode::MultiPending { scroll };
+                    *state = TouchState::Single(f);
+                    Effects::two(TouchEffect::CancelHold, TouchEffect::CancelPointer)
+                }
+                Mode::WindowDragPending => {
+                    f.mode = Mode::Absorbed;
+                    *state = TouchState::Single(f);
+                    let mut effects = Effects::two(TouchEffect::CancelHold, TouchEffect::ClearTitlebar);
+                    effects.push(TouchEffect::CancelPointer);
+                    effects
+                }
+                Mode::MultiPending { .. }
+                | Mode::Caught { .. }
+                | Mode::WindowDragging
+                | Mode::Drag
+                | Mode::Edge { .. }
+                | Mode::Cancelled
+                | Mode::Absorbed
+                | Mode::Pan { .. }
+                | Mode::Menu => {
+                    *state = TouchState::Single(f);
+                    Effects::none()
+                }
+            }
+        }
         (TouchState::PostPinch(c), TouchInput::SecondDown { id, pos, targets })
             if c.id != id && targets.any() =>
         {
             *state = TouchState::TwoFinger(TwoFinger::new(c, Contact { id, pos }, targets));
+            Effects::none()
+        }
+        (TouchState::Draining(mut extra), TouchInput::SecondDown { id, .. }) => {
+            extra.insert(id);
+            *state = TouchState::Draining(extra);
             Effects::none()
         }
         (TouchState::Single(mut f), TouchInput::Move { id, pos, time, slop }) if f.id == id => {
@@ -359,8 +457,14 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             effects
         }
         (TouchState::Single(f), TouchInput::End { id, pos, time, cancelled }) if f.id == id => {
-            *state = TouchState::Idle;
+            *state = if f.extra.is_empty() { TouchState::Idle } else { TouchState::Draining(f.extra) };
             step_single_end(f, pos, time, cancelled)
+        }
+        (TouchState::Single(mut f), TouchInput::End { id, .. }) if f.id != id => {
+            if f.extra.remove(id) {
+                *state = TouchState::Single(f);
+            }
+            Effects::none()
         }
         (TouchState::TwoFinger(tf), TouchInput::End { id, pos, cancelled, .. }) => {
             if let Some((remaining, effects)) = step_two_finger_end(tf, id, pos, cancelled) {
@@ -372,6 +476,11 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
         }
         (TouchState::PostPinch(c), TouchInput::End { id, .. }) if c.id == id => {
             *state = TouchState::Idle;
+            Effects::none()
+        }
+        (TouchState::Draining(mut extra), TouchInput::End { id, .. }) => {
+            extra.remove(id);
+            *state = if extra.is_empty() { TouchState::Idle } else { TouchState::Draining(extra) };
             Effects::none()
         }
         (TouchState::Single(mut f), TouchInput::HoldFired { lift_drag, secondary }) if f.mode.hold_eligible() => {
@@ -494,6 +603,21 @@ fn step_single_move(
             }
         }
         effects.push(TouchEffect::CancelHold);
+    } else if past_slop && let Mode::MultiPending { scroll } = f.mode {
+        let horizontal_bias = dx.abs() > dy.abs();
+        let across = slop.and_then(|res| horizontal_bias.then_some(res.across).flatten());
+        let pan = match (across, scroll) {
+            (Some(id), _) => Some((id, true)),
+            (None, Some(id)) => Some((id, false)),
+            (None, None) => None,
+        };
+        if let Some((id, horizontal)) = pan {
+            effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal: horizontal_bias, vertical: scroll });
+            f.mode = Mode::Pan { scroll: id, horizontal, origin: PanOrigin::Caught(None) };
+        } else {
+            effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
+            f.mode = Mode::Absorbed;
+        }
     }
     // Keep cumulative travel from `f.origin` without subtracting `TOUCH_SLOP` so direct finger
     // panning preserves exact 1:1 offset and rubber-band alignment (`offset == origin - dy`).
@@ -510,6 +634,7 @@ fn step_single_move(
         Mode::Drag => effects.push(TouchEffect::PointerMove(pos)),
         Mode::Edge { node, edge } => effects.push(edge_drag(node, edge, crate::Phase::Move, f.origin, pos, false)),
         Mode::Pending { .. }
+        | Mode::MultiPending { .. }
         | Mode::Caught { .. }
         | Mode::WindowDragPending
         | Mode::WindowDragging

@@ -4,10 +4,11 @@
 //! under the finger (`runtime/scroll/touch.rs`), flinging it on with momentum, and cancels
 //! the press. A finger held still for [`LONG_PRESS`] is a secondary click there, as Chromium's
 //! long press sends `contextmenu`: the press it began lets go without a click and the menu opens
-//! under the finger, which then lifts on nothing. When a second finger lands with an
-//! `El::on_magnify` handler under the fingers' midpoint, the first finger's pending press,
-//! hold, drag or pan cancels cleanly without a click or fling, and two-finger pinches route to
-//! `on_magnify` through [`touch_machine::step_touch`]; otherwise further fingers are ignored.
+//! under the finger, which then lifts on nothing. When a second finger lands with a two-finger
+//! gesture handler (`on_wheel`, `on_magnify`, `on_rotate`) under the midpoint, the first finger's
+//! pending press, hold, drag or pan cancels cleanly without a click or fling and hands off to
+//! `TwoFinger`; otherwise a pending single-finger press/hold cancels cleanly while keeping scroll
+//! panning alive, and active pans/drags/menus ignore extra contacts.
 use crate::machine::{Attempt, Effects, Seq};
 
 #[cfg(test)]
@@ -239,8 +240,9 @@ impl RuntimeCore {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn touch_in_menu(&self) -> bool { self.pointer.touch.state.in_menu() }
 
-    /// Whether lifting the active touch must suppress web DOM focus activation (a long-press menu
-    /// or a touch that caught a coasting/rebounding viewport without pressing content).
+    /// Whether lifting the active touch must suppress web DOM focus activation (a long-press menu,
+    /// a touch that caught a coasting/rebounding viewport without pressing content, or a pending
+    /// press cancelled by a second finger).
     #[inline]
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn touch_suppresses_activation(&self) -> bool { self.pointer.touch.state.suppresses_activation() }
@@ -297,7 +299,7 @@ impl RuntimeCore {
 
     /// Queries which two-finger gesture channels have a live, allowed handler (`on_wheel`,
     /// `on_magnify`, or `on_rotate`) under window point `mid`. Plain scroll viewports without an
-    /// `on_wheel` handler do not match, keeping two-finger touches ignored over scroll lists.
+    /// `on_wheel` handler do not match, so pending presses cancel while scroll panning stays alive.
     fn two_finger_targets(&self, mid: (f32, f32)) -> TwoFingerTargets {
         let mut targets = TwoFingerTargets::default();
         let mut at = self.chain_start(mid.0, mid.1);
@@ -399,10 +401,9 @@ impl RuntimeCore {
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
         if self.arena_pointer_down(app, id, (x, y), time, true, None) { return; }
         if self.pointer.touch.state.is_active() {
-            if let Some(mid) = self.pointer.touch.state.second_down_midpoint(id, (x, y)) {
-                let targets = self.two_finger_targets(mid);
-                self.dispatch_touch(app, TouchInput::SecondDown { id, pos: (x, y), targets });
-            }
+            let targets = self.pointer.touch.state.second_down_midpoint(id, (x, y))
+                .map_or_else(TwoFingerTargets::default, |mid| self.two_finger_targets(mid));
+            self.dispatch_touch(app, TouchInput::SecondDown { id, pos: (x, y), targets });
             return;
         }
         let edge = self.edge_drag_candidates(x, y);
@@ -562,7 +563,7 @@ impl RuntimeCore {
     /// cancelled attempts do nothing and return `false`.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn confirm_touch_hold(&mut self, app: &dyn ViewDriver, attempt: Attempt) -> bool {
-        if !self.pointer.touch.state.hold_eligible() {
+        if !self.pointer.touch.state.hold_eligible() || self.has_queued_raw_touch() {
             let _ = self.step_touch_hold(HoldEvent::Cancel);
             return false;
         }
@@ -575,6 +576,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn host_touch_hold(&mut self, app: &dyn ViewDriver, id: u64) -> bool {
         if !self.pointer.touch.state.single().is_some_and(|f| f.id == id && f.mode.hold_eligible())
+            || self.has_queued_raw_touch()
             || self.pointer.long_press.touch_uses_rune_timer()
             || (!self.pointer.long_press.has_touch_armed() && self.press_suppresses_hold())
         {
