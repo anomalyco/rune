@@ -10,9 +10,9 @@ pub(crate) use self::rows::{
     elide_middle_chars, format_cache_tooltip, format_cache_whole, format_host_spans_tooltip,
     format_top_span_label, format_waterfall_tooltip, rank_host_spans,
 };
-pub(crate) use self::shapes::{StageShapes, quantize_half_px, quantize_tenth_ms};
 #[cfg(test)]
-pub(crate) use self::shapes::{cache_key, hash_waterfall, quantize_top_spans};
+pub(crate) use self::shapes::{QuantizedWaterfall, cache_key, hash_waterfall, quantize_top_spans};
+pub(crate) use self::shapes::{StageShapes, quantize_half_px, quantize_hundredth_ms};
 
 use self::rows::{nowrap_ltr, render_blame_row, render_wf_row};
 use self::shapes::{
@@ -124,6 +124,7 @@ pub(crate) fn render_stage_section<S: 'static>(
     let mode = ctx.stage_mode;
     let wf = resolve_waterfall(w, mode, ctx.pace.vsync_ms);
     let qwf = QWaterfall::from_waterfall(&wf);
+    let q_wf = qwf.to_display_waterfall();
 
     let col_w_half_px = quantize_half_px(col_w);
     let body_h_half_px = quantize_half_px(avail_body_h);
@@ -137,8 +138,8 @@ pub(crate) fn render_stage_section<S: 'static>(
 
     if wf.has_data {
         ctx.observer
-            .stage_shapes()
-            .sync(&wf, &qwf, track_w_half_px, theme);
+            .stage_shapes(layout)
+            .sync(&wf, &qwf, &q_wf, track_w_half_px, theme);
     }
 
     let wf_digest = qwf.digest();
@@ -147,7 +148,7 @@ pub(crate) fn render_stage_section<S: 'static>(
     let spans_digest = hash_spans(q_spans_slice);
     let q_top_system = ctx
         .host_spans_top_system
-        .map(|(sys, us)| (sys, quantize_tenth_ms(f64::from(us) / 1_000.0), us > 0));
+        .map(|(sys, us)| (sys, quantize_hundredth_ms(f64::from(us) / 1_000.0), us > 0));
     let memo_cache = compute_cache_key(w.caches.memo);
     let paint_cache = compute_cache_key(w.caches.paint);
     let app_cache = compute_cache_key(w.caches.app);
@@ -174,8 +175,6 @@ pub(crate) fn render_stage_section<S: 'static>(
     rune::memo(stages_key, stages_ver, || {
         #[cfg(test)]
         STAGE_COL_BUILDS.with(|c| c.set(c.get().wrapping_add(1)));
-
-        let q_wf = qwf.to_display_waterfall();
 
         // Header (25 pt): shed secondary `%` and total `ms` cleanly before `Stages` clips.
         // Right side holds `Avg | Spike` (~68 pt) + header gap (6 pt) + optional dock reserve + gap (4 pt).
@@ -268,7 +267,7 @@ pub(crate) fn render_stage_section<S: 'static>(
                 &qwf,
                 &q_wf,
                 q_track_w,
-                ctx.observer.stage_shapes(),
+                ctx.observer.stage_shapes(layout),
                 q_spans_slice,
                 q_top_system,
                 max_host_spans,
@@ -375,9 +374,9 @@ fn render_waterfall_body(
             .center()
             .child(nowrap_ltr(empty, typo::MICRO, theme.text_faint))
     } else {
-        let label_frac = qwf.budget_label_frac();
+        let label_frac = q_wf.budget_label_frac();
         let has_unattr = qwf.has_unattr();
-        let has_culprits = qwf.has_culprits();
+        let has_culprits = q_wf.has_culprits();
 
         // Axis: `0` flush left of track; `{vsync:.1} ms` centered above clamped label position.
         let vsync_lbl = format!("{} ms", format_1(Some(q_wf.budget_ms)));
@@ -530,7 +529,7 @@ fn render_waterfall_body(
             .shrink_by(0.0)
             .clip_soft(0.0)
             .instant_changes();
-        let top_sys_us = q_top_system.map(|(s, t, _)| (s, t.saturating_mul(100)));
+        let top_sys_us = q_top_system.map(|(s, c, _)| (s, c.saturating_mul(10)));
         let ranked = if qwf.has_data {
             &q_spans[..q_spans.len().min(max_host_spans)]
         } else {
@@ -540,7 +539,7 @@ fn render_waterfall_body(
             let tip = format_host_spans_tooltip(q_spans, top_sys_us);
             for (idx, sp) in ranked.iter().enumerate() {
                 let ms = sp.duration_ms();
-                let hot = qwf.is_span_hot(sp.stage, (sp.duration_us / 100) as u32);
+                let hot = q_wf.is_span_hot(sp.stage, ms);
                 let display_name = format_top_span_label(sp.name, idx, top_sys_us);
                 sp_col = sp_col.child(render_blame_row(
                     format!("{key_prefix}-hsp-{idx}"),
@@ -575,10 +574,11 @@ fn render_waterfall_body(
                 ));
             }
         } else if qwf.has_data
-            && let Some((sys, tenths, true)) = q_top_system.filter(|(s, _, _)| !s.trim().is_empty())
+            && let Some((sys, hundredths, true)) =
+                q_top_system.filter(|(s, _, _)| !s.trim().is_empty())
         {
-            let ms = f64::from(tenths) / 10.0;
-            let hot = qwf.is_span_hot(Some("runtime"), tenths);
+            let ms = f64::from(hundredths) / 100.0;
+            let hot = q_wf.is_span_hot(Some("runtime"), ms);
             let sys_line = rows::format_top_system_line(sys, ms)
                 .unwrap_or_else(|| format!("Top system ({ms:.2} ms)"));
             sp_col = sp_col.child(render_blame_row(

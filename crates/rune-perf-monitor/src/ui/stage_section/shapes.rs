@@ -15,15 +15,15 @@ use crate::ui::format::format_cache_pct_key;
 use crate::ui::theme::PerfTheme;
 use crate::ui::waterfall::{
     WaterfallData, build_budget_hairline_shape, build_waterfall_hatch_shape,
-    build_waterfall_segment_shape, stage_name_to_waterfall_idx,
+    build_waterfall_segment_shape,
 };
 use crate::ui::{PerfSpanEntry, f32_canon_bits};
 
-/// Quantizes a millisecond duration to displayed `0.1 ms` integer tenths.
+/// Quantizes a millisecond duration to displayed `0.01 ms` integer hundredths (`format_2`).
 #[inline]
-pub(crate) fn quantize_tenth_ms(ms: f64) -> u32 {
+pub(crate) fn quantize_hundredth_ms(ms: f64) -> u32 {
     if ms.is_finite() && ms > 0.0 {
-        (ms * 10.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+        (ms * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
     } else {
         0
     }
@@ -50,49 +50,51 @@ pub(crate) fn color_bits(c: Color) -> [u32; 4] {
     ]
 }
 
-/// Quantized `0.1 ms` waterfall model shared by memo key hashing, displayed strings/tooltips,
-/// and passive `El::shape_with_rev` geometry updates.
+/// Quantized `0.01 ms` waterfall model shared by memo key hashing, displayed strings/tooltips,
+/// and passive `El::shape_with_rev` geometry updates so sub-`0.1 ms` stages (such as `0.04 ms`)
+/// retain exact `format_2` readouts, tooltip entries, peak classification, and bar advance while
+/// sub-`0.01 ms` rolling-mean jitter still hits `rune::memo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct QuantizedWaterfall {
     pub has_data: bool,
-    pub budget_tenths: u32,
-    pub total_tenths: u32,
-    pub unattr_tenths: u32,
-    pub stages_tenths: [u32; 6],
+    pub budget_hundredths: u32,
+    pub total_hundredths: u32,
+    pub unattr_hundredths: u32,
+    pub stages_hundredths: [u32; 6],
     pub nonzero_mask: u8,
     pub budget_pct: u32,
     pub culprit_mask: [bool; 7],
 }
 
 impl QuantizedWaterfall {
-    /// Quantizes a resolved [`WaterfallData`] snapshot to displayed `0.1 ms` tenths.
+    /// Quantizes a resolved [`WaterfallData`] snapshot to displayed `0.01 ms` hundredths.
     pub(crate) fn from_waterfall(wf: &WaterfallData) -> Self {
         let mut nonzero_mask = 0u8;
-        let mut stages_tenths = [0u32; 6];
-        for (idx, (&ms, dst)) in wf.stages.iter().zip(stages_tenths.iter_mut()).enumerate() {
+        let mut stages_hundredths = [0u32; 6];
+        for (idx, (&ms, dst)) in wf
+            .stages
+            .iter()
+            .zip(stages_hundredths.iter_mut())
+            .enumerate()
+        {
             if ms.is_finite() && ms > 0.0 {
                 nonzero_mask |= 1 << idx;
             }
-            *dst = quantize_tenth_ms(ms);
+            *dst = quantize_hundredth_ms(ms);
         }
         if wf.unattr_ms.is_finite() && wf.unattr_ms > 0.0 {
             nonzero_mask |= 1 << 6;
         }
         Self {
             has_data: wf.has_data,
-            budget_tenths: quantize_tenth_ms(wf.budget_ms),
-            total_tenths: quantize_tenth_ms(wf.total_ms),
-            unattr_tenths: quantize_tenth_ms(wf.unattr_ms),
-            stages_tenths,
+            budget_hundredths: quantize_hundredth_ms(wf.budget_ms),
+            total_hundredths: quantize_hundredth_ms(wf.total_ms),
+            unattr_hundredths: quantize_hundredth_ms(wf.unattr_ms),
+            stages_hundredths,
             nonzero_mask,
             budget_pct: wf.budget_pct,
             culprit_mask: wf.culprit_mask,
         }
-    }
-
-    #[inline]
-    pub(crate) fn has_culprits(&self) -> bool {
-        self.culprit_mask.iter().any(|&c| c)
     }
 
     #[inline]
@@ -106,49 +108,19 @@ impl QuantizedWaterfall {
     }
 
     #[inline]
-    pub(crate) fn max_stage_tenths(&self) -> u32 {
-        self.stages_tenths.into_iter().max().unwrap_or(0)
+    pub(crate) fn max_stage_hundredths(&self) -> u32 {
+        self.stages_hundredths.into_iter().max().unwrap_or(0)
     }
 
-    #[inline]
-    pub(crate) fn scale_max_tenths(&self) -> f64 {
-        (f64::from(self.budget_tenths) * 1.15)
-            .max(f64::from(self.total_tenths) * 1.04)
-            .max(1.0)
-    }
-
-    #[inline]
-    pub(crate) fn budget_line_frac(&self) -> f32 {
-        let f = (f64::from(self.budget_tenths) / self.scale_max_tenths()) as f32;
-        if f.is_finite() {
-            f.clamp(0.0, 1.0)
-        } else {
-            0.5
-        }
-    }
-
-    #[inline]
-    pub(crate) fn budget_label_frac(&self) -> f32 {
-        self.budget_line_frac().clamp(0.08, 0.92)
-    }
-
-    #[inline]
-    pub(crate) fn is_span_hot(&self, stage: Option<&str>, span_tenths: u32) -> bool {
-        if !self.has_culprits() {
-            return false;
-        }
-        let stage_hit = stage_name_to_waterfall_idx(stage).is_some_and(|i| self.culprit_mask[i]);
-        stage_hit || u64::from(span_tenths).saturating_mul(4) >= u64::from(self.budget_tenths)
-    }
-
-    /// Reconstructs a quantized [`WaterfallData`] whose durations derive solely from `0.1 ms`
-    /// tenths so memoized text and tooltips stay bit-identical on every memo hit.
+    /// Reconstructs a quantized [`WaterfallData`] whose durations derive solely from `0.01 ms`
+    /// hundredths so memoized text, tooltips, and [`WaterfallData`] geometry helpers stay
+    /// bit-identical on every memo hit.
     pub(crate) fn to_display_waterfall(&self) -> WaterfallData {
         WaterfallData {
-            stages: self.stages_tenths.map(|t| f64::from(t) / 10.0),
-            unattr_ms: f64::from(self.unattr_tenths) / 10.0,
-            total_ms: f64::from(self.total_tenths) / 10.0,
-            budget_ms: f64::from(self.budget_tenths) / 10.0,
+            stages: self.stages_hundredths.map(|c| f64::from(c) / 100.0),
+            unattr_ms: f64::from(self.unattr_hundredths) / 100.0,
+            total_ms: f64::from(self.total_hundredths) / 100.0,
+            budget_ms: f64::from(self.budget_hundredths) / 100.0,
             budget_pct: self.budget_pct,
             culprit_mask: self.culprit_mask,
             has_data: self.has_data,
@@ -163,7 +135,7 @@ impl QuantizedWaterfall {
     }
 }
 
-/// Quantized `0.1 ms` digest of a [`WaterfallData`] for `rune::memo` versioning.
+/// Quantized `0.01 ms` digest of a [`WaterfallData`] for `rune::memo` versioning.
 #[cfg(test)]
 pub(crate) fn hash_waterfall(wf: &WaterfallData) -> u64 {
     QuantizedWaterfall::from_waterfall(wf).digest()
@@ -191,8 +163,9 @@ pub(crate) fn cache_key(c: CacheCounts) -> CacheKey {
     }
 }
 
-/// Ranks the top 5 non-empty host spans and quantizes durations to `0.1 ms` tenths (`tenths * 100`
-/// us) and shares to whole integer percent so sub-tenth drift never busts `StageColKey`.
+/// Ranks the top 5 non-empty host spans and quantizes durations to displayed `0.01 ms` hundredths
+/// (`hundredths * 10` us) and shares to whole integer percent so sub-`0.01 ms` drift never busts
+/// `StageColKey` while preserving sub-`0.1 ms` span precision (`0.04 ms`, `0.09 ms`, `0.42 ms`).
 pub(crate) fn quantize_top_spans<'a>(
     spans: &'a [PerfSpanEntry<'a>],
 ) -> ([PerfSpanEntry<'a>; 5], usize) {
@@ -200,11 +173,11 @@ pub(crate) fn quantize_top_spans<'a>(
     let ranked = rank_host_spans(spans, 5);
     let len = ranked.len().min(5);
     for (dst, sp) in out[..len].iter_mut().zip(ranked.into_iter().take(len)) {
-        let q_tenths = quantize_tenth_ms(sp.duration_ms());
+        let q_hundredths = quantize_hundredth_ms(sp.duration_ms());
         *dst = PerfSpanEntry {
             name: sp.name,
             stage: sp.stage,
-            duration_us: u64::from(q_tenths).saturating_mul(100),
+            duration_us: u64::from(q_hundredths).saturating_mul(10),
             share_pct: sp
                 .share_pct
                 .filter(|v| v.is_finite())
@@ -261,7 +234,9 @@ struct WaterfallSegmentSpec {
     left_frac: f32,
     width_frac: f32,
     fill: Color,
-    quant_key: (u32, u32, [u32; 4]),
+    /// Includes `track_w_half_px` alongside pixel bounds so resizing to a different track width
+    /// with the same pixel width still refreshes stored normalized fractions.
+    quant_key: (u32, u32, u32, [u32; 4]),
 }
 
 #[derive(Clone, Copy)]
@@ -270,14 +245,14 @@ struct WaterfallHatchSpec {
     width_frac: f32,
     bg: Color,
     stroke: Color,
-    quant_key: (u32, u32, [u32; 4], [u32; 4]),
+    quant_key: (u32, u32, u32, [u32; 4], [u32; 4]),
 }
 
 #[derive(Clone, Copy)]
 struct WaterfallHairlineSpec {
     line_frac: f32,
     color: Color,
-    quant_key: (u32, [u32; 4]),
+    quant_key: (u32, u32, [u32; 4]),
 }
 
 /// Observer-owned passive `El::shape_with_rev` state backing all 3 waterfall vector shape kinds
@@ -298,45 +273,53 @@ impl StageShapes {
     }
 
     /// Updates quantized geometry for all waterfall shapes, bumping each leaf's passive revision
-    /// cell only when its half-pixel bounds or color actually change.
+    /// cell only when its quantized track width, half-pixel bounds, or color actually change.
     pub(crate) fn sync(
         &self,
         wf: &WaterfallData,
         qwf: &QuantizedWaterfall,
+        q_wf: &WaterfallData,
         track_w_half_px: u32,
         theme: &PerfTheme,
     ) {
         let track_w = (track_w_half_px as f32) * 0.5;
-        let scale_max = qwf.scale_max_tenths();
+        let scale_max = q_wf.scale_max();
         let raw_scale_max = wf.scale_max();
-        let has_culprits = qwf.has_culprits();
-        let max_stage_tenths = qwf.max_stage_tenths();
+        let has_culprits = q_wf.has_culprits();
+        let max_stage_hundredths = qwf.max_stage_hundredths();
 
-        let mut cursor_tenths = 0.0f64;
-        for (idx, (&t, slot)) in qwf
-            .stages_tenths
+        let mut cursor_ms = 0.0f64;
+        for (idx, (&c, slot)) in qwf
+            .stages_hundredths
             .iter()
             .zip(self.segments.iter())
             .enumerate()
         {
             let active = qwf.stage_nonzero(idx);
-            let left_frac = (cursor_tenths / scale_max) as f32;
-            let width_frac = if t > 0 {
-                (f64::from(t) / scale_max) as f32
+            let ms = if c > 0 {
+                q_wf.stages[idx]
             } else if active {
-                (wf.stages[idx] / raw_scale_max) as f32
+                wf.stages[idx]
             } else {
                 0.0
             };
-            cursor_tenths += f64::from(t);
+            let left_frac = (cursor_ms / scale_max) as f32;
+            let width_frac = if c > 0 {
+                (ms / scale_max) as f32
+            } else if active {
+                (ms / raw_scale_max) as f32
+            } else {
+                0.0
+            };
+            cursor_ms += ms;
 
             let is_culprit = qwf.culprit_mask[idx];
-            let is_calm_peak = !has_culprits && active && t == max_stage_tenths;
+            let is_calm_peak = !has_culprits && active && c == max_stage_hundredths;
             let fill = if is_culprit {
                 theme.vermilion
             } else if is_calm_peak {
                 theme.stage_peak()
-            } else if t >= 3 {
+            } else if c > 25 {
                 theme.stage_mid()
             } else {
                 theme.stage_low()
@@ -355,15 +338,15 @@ impl StageShapes {
                 left_frac,
                 width_frac,
                 fill,
-                quant_key: (left_q, width_q, color_bits(fill)),
+                quant_key: (track_w_half_px, left_q, width_q, color_bits(fill)),
             };
             slot.update(spec, |a, b| a.quant_key != b.quant_key);
         }
 
         if qwf.has_unattr() {
-            let left_frac = (cursor_tenths / scale_max) as f32;
-            let width_frac = if qwf.unattr_tenths > 0 {
-                (f64::from(qwf.unattr_tenths) / scale_max) as f32
+            let left_frac = (cursor_ms / scale_max) as f32;
+            let width_frac = if qwf.unattr_hundredths > 0 {
+                (q_wf.unattr_ms / scale_max) as f32
             } else {
                 (wf.unattr_ms / raw_scale_max) as f32
             };
@@ -380,18 +363,24 @@ impl StageShapes {
                 width_frac,
                 bg,
                 stroke,
-                quant_key: (left_q, width_q, color_bits(bg), color_bits(stroke)),
+                quant_key: (
+                    track_w_half_px,
+                    left_q,
+                    width_q,
+                    color_bits(bg),
+                    color_bits(stroke),
+                ),
             };
             self.unattr.update(spec, |a, b| a.quant_key != b.quant_key);
         }
 
-        let line_frac = qwf.budget_line_frac();
+        let line_frac = q_wf.budget_line_frac();
         let hairline_color = theme.border_strong();
         let line_q = quantize_half_px(line_frac * track_w);
         let hairline_spec = WaterfallHairlineSpec {
             line_frac,
             color: hairline_color,
-            quant_key: (line_q, color_bits(hairline_color)),
+            quant_key: (track_w_half_px, line_q, color_bits(hairline_color)),
         };
         self.hairline
             .update(hairline_spec, |a, b| a.quant_key != b.quant_key);
@@ -467,5 +456,17 @@ impl StageShapes {
             self.unattr.rev_value(),
             self.hairline.rev_value(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_fracs(&self, idx: usize) -> Option<(f32, f32)> {
+        self.segments[idx]
+            .get()
+            .map(|s| (s.left_frac, s.width_frac))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hairline_frac(&self) -> Option<f32> {
+        self.hairline.get().map(|s| s.line_frac)
     }
 }

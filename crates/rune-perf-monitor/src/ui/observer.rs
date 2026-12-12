@@ -18,6 +18,7 @@ use rune::time::Instant;
 use rune::{FrameGate, Waker};
 
 use crate::ui::PerfSpanEntry;
+use crate::ui::dock::PerfLayout;
 use crate::ui::memory_section::MemoryShapes;
 use crate::ui::ring::{CeilState, LiveRing};
 use crate::ui::snapshot::dur_ms;
@@ -292,19 +293,26 @@ impl WindowMonitorSnapshot<'_> {
 }
 
 /// Observer-owned passive `El::shape_with_rev` state for Column 2 (waterfall bars + hairline)
-/// and Column 3 (memory sparkline + composition bar), keeping paint-time shape reads decoupled
-/// from [`MonitorCore`]'s `RefCell`.
+/// and Column 3 (memory sparkline + composition bar), scoped per docked full layout
+/// (`BottomFull` vs `RightFull`) so simultaneous bottom/right views backed by one
+/// [`PerfObserverHandle`] keep independent shape specs and revision cells while paint-time reads
+/// stay decoupled from [`MonitorCore`]'s `RefCell`.
 struct HudShapes {
-    stages: StageShapes,
-    memory: MemoryShapes,
+    stages: [StageShapes; 2],
+    memory: [MemoryShapes; 2],
 }
 
 impl HudShapes {
     fn new() -> Self {
         Self {
-            stages: StageShapes::new(),
-            memory: MemoryShapes::new(),
+            stages: [StageShapes::new(), StageShapes::new()],
+            memory: [MemoryShapes::new(), MemoryShapes::new()],
         }
+    }
+
+    #[inline]
+    const fn slot(layout: PerfLayout) -> usize {
+        if layout.is_right() { 1 } else { 0 }
     }
 }
 
@@ -428,16 +436,17 @@ impl PerfObserverHandle {
         Rc::clone(&self.drawn_gen)
     }
 
-    /// Passive `El::shape_with_rev` state for Column 2's Budget Waterfall shapes.
+    /// Passive `El::shape_with_rev` state for Column 2's Budget Waterfall shapes in `layout`.
     #[inline]
-    pub(crate) fn stage_shapes(&self) -> &StageShapes {
-        &self.hud_shapes.stages
+    pub(crate) fn stage_shapes(&self, layout: PerfLayout) -> &StageShapes {
+        &self.hud_shapes.stages[HudShapes::slot(layout)]
     }
 
-    /// Passive `El::shape_with_rev` state for Column 3's memory sparkline and composition bar.
+    /// Passive `El::shape_with_rev` state for Column 3's memory sparkline and composition bar
+    /// in `layout`.
     #[inline]
-    pub(crate) fn memory_shapes(&self) -> &MemoryShapes {
-        &self.hud_shapes.memory
+    pub(crate) fn memory_shapes(&self, layout: PerfLayout) -> &MemoryShapes {
+        &self.hud_shapes.memory[HudShapes::slot(layout)]
     }
 
     #[inline]

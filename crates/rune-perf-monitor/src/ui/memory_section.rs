@@ -136,7 +136,7 @@ pub(crate) fn render_memory_section<S: 'static>(
         let bar_w_half_px = quantize_half_px((q_col_w - 24.0).max(2.0));
         let spark_w_half_px = quantize_half_px((q_col_w - 30.0).max(1.0));
         let spark_inner_h_half_px = quantize_half_px((exact_spark_h - 6.0).max(1.0));
-        let mem_shapes = ctx.observer.memory_shapes();
+        let mem_shapes = ctx.observer.memory_shapes(layout);
         mem_shapes.sync_spark(
             &ctx.snapshot,
             spark_w_half_px,
@@ -277,7 +277,7 @@ pub(crate) fn render_memory_section<S: 'static>(
             );
             let mem_body_ver = (spark_ver, vitals_ver);
             rune::memo(mbody_key, mem_body_ver, || {
-                let mem_shapes = ctx.observer.memory_shapes();
+                let mem_shapes = ctx.observer.memory_shapes(layout);
                 let spark = rune::memo(spark_tray_key, spark_ver, || {
                     let spark_help = match pm.kind {
                         PrimaryMemoryKind::PrivateWs => {

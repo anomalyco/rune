@@ -271,21 +271,36 @@ pub fn format_bytes_mb(bytes: Option<u64>, compact: bool) -> String {
     string(|out| write_bytes_mb(out, bytes, compact))
 }
 
-/// Appends an application memory gauge byte count directly into `out`.
-pub(crate) fn write_bytes_gauge(out: &mut String, bytes: u64) {
+/// Writes an application memory gauge byte count with KiB/B precision for small caches.
+fn bytes_gauge(out: &mut dyn Write, bytes: u64) -> fmt::Result {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
     if b >= GIB {
-        write!(out, "{:.2} GB", b / GIB).ok();
+        write!(out, "{:.2} GB", b / GIB)
     } else if b >= MIB {
-        write!(out, "{:.1} MB", b / MIB).ok();
+        write!(out, "{:.1} MB", b / MIB)
     } else if b >= KIB {
-        write!(out, "{} KB", (b / KIB).round() as u64).ok();
+        write!(out, "{} KB", (b / KIB).round() as u64)
     } else {
-        write!(out, "{bytes} B").ok();
+        write!(out, "{bytes} B")
     }
+}
+
+/// Zero-allocation memo key matching [`format_bytes_gauge`] for every `u64` (including binary64
+/// tie edges) while keeping `0` strictly distinct from positive byte counts.
+pub(crate) fn format_bytes_gauge_key(bytes: u64) -> u64 {
+    if bytes == 0 {
+        0
+    } else {
+        key(RAW, |f| bytes_gauge(f, bytes)).max(1)
+    }
+}
+
+/// Appends an application memory gauge byte count directly into `out`.
+pub(crate) fn write_bytes_gauge(out: &mut String, bytes: u64) {
+    bytes_gauge(out, bytes).ok();
 }
 
 /// Formats an application memory gauge byte count with KiB/B precision for small caches.

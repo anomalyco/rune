@@ -9,7 +9,7 @@ use std::rc::Rc;
 use rune::{Color, El, Shape, Side, el};
 
 use crate::ui::charts::PerfChartKind;
-use crate::ui::format::format_bytes_mb_key;
+use crate::ui::format::{format_bytes_gauge_key, format_bytes_mb_key};
 use crate::ui::snapshot::{
     PanelSnapshot, PrimaryMemory, PrimaryMemoryKind, is_heap_exceeding_primary, memory_breakdown,
 };
@@ -340,7 +340,9 @@ struct MemoryCompBarSpec {
     heap_frac: Option<f32>,
     trimmed_heap: bool,
     theme: PerfTheme,
-    quant_key: (Option<u32>, bool, PerfTheme),
+    /// Includes `bar_w_half_px` alongside `heap_bucket` so resizing to a different bar width with
+    /// the same pixel heap width still refreshes the stored normalized `heap_frac`.
+    quant_key: (u32, Option<u32>, bool, PerfTheme),
 }
 
 struct MemorySparkState {
@@ -416,7 +418,7 @@ impl MemoryShapes {
             heap_frac,
             trimmed_heap,
             theme,
-            quant_key: (heap_bucket, trimmed_heap, theme),
+            quant_key: (bar_w_half_px, heap_bucket, trimmed_heap, theme),
         };
         let dirty = self
             .comp_spec
@@ -484,5 +486,10 @@ impl MemoryShapes {
     #[cfg(test)]
     pub(crate) fn revs(&self) -> (u64, u64) {
         (self.spark_rev.get(), self.comp_rev.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn comp_heap_frac(&self) -> Option<f32> {
+        self.comp_spec.get().and_then(|s| s.heap_frac)
     }
 }
