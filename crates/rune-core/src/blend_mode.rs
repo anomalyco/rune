@@ -71,6 +71,12 @@ pub enum BlendMode {
     DstOut = 8,
     /// Porter-Duff exclusive-or (`S * (1 - Da) + D * (1 - Sa)` on colour and alpha).
     Xor = 9,
+    /// Porter-Duff source-in (`S * Da` on colour and alpha): keeps source pixels masked by
+    /// destination alpha coverage and clears pixels where `Da = 0`.
+    SrcIn = 10,
+    /// Porter-Duff destination-in (`D * Sa` on colour and alpha): keeps destination pixels
+    /// masked by source alpha coverage and clears pixels where `Sa = 0`.
+    DstIn = 11,
 }
 
 const _: () = {
@@ -85,7 +91,7 @@ impl BlendMode {
     /// Alias for [`Self::PlusLighter`] (premultiplied additive blending).
     pub const ADD: Self = Self::PlusLighter;
     /// Total number of defined [`BlendMode`] variants.
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 12;
     /// All defined [`BlendMode`] variants in discriminant order.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Normal,
@@ -98,6 +104,8 @@ impl BlendMode {
         Self::SrcAtop,
         Self::DstOut,
         Self::Xor,
+        Self::SrcIn,
+        Self::DstIn,
     ];
 
     /// Numeric discriminant (`0..Self::COUNT`).
@@ -120,6 +128,8 @@ impl BlendMode {
             7 => Some(Self::SrcAtop),
             8 => Some(Self::DstOut),
             9 => Some(Self::Xor),
+            10 => Some(Self::SrcIn),
+            11 => Some(Self::DstIn),
             _ => None,
         }
     }
@@ -133,11 +143,12 @@ impl BlendMode {
     /// Returns `true` when compositing a fully transparent source pixel (`[0, 0, 0, 0]`) always
     /// leaves any non-negative destination pixel unchanged.
     ///
-    /// Only [`Self::Darken`] returns `false`, because hardware `BlendOperation::Min` evaluates
-    /// `min(0, dst) = 0` on RGB channels.
+    /// Returns `false` for [`Self::Darken`] (hardware `BlendOperation::Min` evaluates
+    /// `min(0, dst) = 0` on RGB channels), [`Self::SrcIn`] (`0 * Da = 0`), and [`Self::DstIn`]
+    /// (`D * 0 = 0`).
     #[inline]
     pub const fn preserves_transparent_source(self) -> bool {
-        !matches!(self, Self::Darken)
+        !matches!(self, Self::Darken | Self::SrcIn | Self::DstIn)
     }
 
     /// Stable kebab-case identifier for diagnostics and snapshots.
@@ -154,6 +165,8 @@ impl BlendMode {
             Self::SrcAtop => "src-atop",
             Self::DstOut => "dst-out",
             Self::Xor => "xor",
+            Self::SrcIn => "src-in",
+            Self::DstIn => "dst-in",
         }
     }
 
@@ -206,6 +219,8 @@ impl BlendMode {
                 sb * inv_da + db * inv_sa,
                 sa * inv_da + da * inv_sa,
             ],
+            Self::SrcIn => [sr * da, sg * da, sb * da, sa * da],
+            Self::DstIn => [dr * sa, dg * sa, db * sa, da * sa],
         }
     }
 
@@ -286,6 +301,17 @@ impl BlendMode {
             Self::Xor => {
                 for ch in 0..4 {
                     dst[ch] = quantize_u8(s[ch] * inv_da + d[ch] * inv_sa);
+                }
+            }
+            Self::SrcIn => {
+                for ch in 0..4 {
+                    dst[ch] = quantize_u8(s[ch] * da_n);
+                }
+            }
+            Self::DstIn => {
+                let sa_n = s[3] / 255.0;
+                for ch in 0..4 {
+                    dst[ch] = quantize_u8(d[ch] * sa_n);
                 }
             }
         }

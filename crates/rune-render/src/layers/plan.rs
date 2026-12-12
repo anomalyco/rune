@@ -29,6 +29,8 @@ pub struct Layer {
     pub opacity: f32,
     pub blend: Blend,
     pub blend_mode: BlendMode,
+    /// Explicit offscreen isolation (`Instance::isolated`, CSS `isolation: isolate`).
+    pub isolated: bool,
     pub blur: f32,
     /// True when `plan_blur_atlas` packed this layer into the frame's shared blur atlas.
     pub blur_atlas: bool,
@@ -205,6 +207,37 @@ pub fn isolated_surfaces(
         .collect();
     order.sort_unstable_by_key(|&(before, _)| before);
 
+    // Pre-scan only when at least one `Kind::Layer` carries a non-normal `BlendMode`: mark each
+    // direct parent `Kind::Layer` whose visible child has `!blend_mode.is_normal()` so it isolates
+    // in lockstep with `Planner::decide_with_target_cap`.
+    let scopes_blend: Option<Vec<bool>> = instances
+        .iter()
+        .any(|i| !i.layer_blend_mode().is_normal())
+        .then(|| {
+            let mut flags = vec![false; instances.len()];
+            let mut open: Vec<(usize, bool)> = Vec::new();
+            for (idx, inst) in instances.iter().enumerate() {
+                match inst.kind() {
+                    Some(Kind::Layer) => {
+                        let parent_hidden = open.last().is_some_and(|&(_, h)| h);
+                        let hidden = parent_hidden || inst.fill[3].clamp(0.0, 1.0) == 0.0;
+                        if !hidden
+                            && !inst.layer_blend_mode().is_normal()
+                            && let Some(&(parent_idx, _)) = open.last()
+                        {
+                            flags[parent_idx] = true;
+                        }
+                        open.push((idx, hidden));
+                    }
+                    Some(Kind::LayerEnd) => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
+            }
+            flags
+        });
+
     let mut stack: Vec<(bool, bool)> = Vec::new();
     let mut isolated_depth = 0usize;
     let mut cursor = 0usize;
@@ -224,6 +257,8 @@ pub fn isolated_surfaces(
                 let opacity = inst.fill[3].clamp(0.0, 1.0);
                 let additive = inst.layer_blend() == Blend::PlusLighter;
                 let has_blend_mode = !inst.layer_blend_mode().is_normal();
+                let explicit_isolated = inst.layer_isolated()
+                    || scopes_blend.as_ref().is_some_and(|f| f[idx]);
                 let blur = layer_blur::sigma(inst.params[2]);
                 let cache = inst.params[3] == 1.0;
                 let shader = inst.params[3] == LAYER_SHADER_PARAM;
@@ -244,6 +279,7 @@ pub fn isolated_surfaces(
                     || opacity != 1.0
                     || additive
                     || has_blend_mode
+                    || explicit_isolated
                     || parent_additive
                     || blur > 0.0
                     || inst.fade[3] != 0
