@@ -391,10 +391,11 @@ fn write_fast_paths(out: &mut impl Write, fp: &crate::FastPathsReport) -> io::Re
         write_opt(out, d.mean_damage_pct(), write_f64)?;
         write!(
             out,
-            ",\n      \"wholeReasons\": {{ \"mostChanged\": {}, \"manyChanged\": {}, \"reordered\": {}, \"surfaceForcesWhole\": {}, \"keptBehindOrInit\": {}, \"glyphAtlas\": {}, \"image\": {}, \"retainedPose\": {}, \"other\": {} }}\n    }}",
+            ",\n      \"wholeReasons\": {{ \"mostChanged\": {}, \"manyChanged\": {}, \"reordered\": {}, \"layerOrEffect\": {}, \"surfaceForcesWhole\": {}, \"keptBehindOrInit\": {}, \"glyphAtlas\": {}, \"image\": {}, \"retainedPose\": {}, \"other\": {} }}\n    }}",
             wr.most_changed,
             wr.many_changed,
             wr.reordered,
+            wr.layer_or_effect,
             wr.surface_forces_whole,
             wr.kept_behind_or_init,
             wr.glyph_atlas,

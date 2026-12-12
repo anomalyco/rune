@@ -49,7 +49,8 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
 
     assert_eq!(r.most_changed, 3);
     assert_eq!(r.many_changed, 1);
-    assert_eq!(r.reordered, 5);
+    assert_eq!(r.reordered, 1);
+    assert_eq!(r.layer_or_effect, 4);
     assert_eq!(r.surface_forces_whole, 11);
     assert_eq!(r.kept_behind_or_init, 11);
     assert_eq!(r.glyph_atlas, 4);

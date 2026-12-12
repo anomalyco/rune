@@ -300,6 +300,7 @@ pub(in crate::window::surface::damage) fn push_hole(holes: &mut Vec<[u32; 4]>, h
 #[inline]
 fn flat_rect_layer_safe(inst: &Instance) -> bool {
     layer_is_in_place(inst)
+        && (inst.params[3] == 0.0 || inst.params[3] == 1.0)
         && inst.fill[3] == 1.0
         && inst.fade == [0; 4]
         && inst.params[0] == 0.0

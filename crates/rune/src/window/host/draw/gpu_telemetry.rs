@@ -368,7 +368,7 @@ pub(in crate::window::host) fn deliver_post_frame_telemetry(
 mod tests {
     use rune_render::gpu_timer::TimerPollMode;
 
-    use super::post_frame_timer_poll_mode;
+    use super::{WindowGpuTelemetry, post_frame_timer_poll_mode};
 
     #[test]
     fn post_frame_timer_poll_mode_skips_dx12_device_poll_until_ring_saturates() {
@@ -396,5 +396,19 @@ mod tests {
                 TimerPollMode::PollDevice
             );
         }
+    }
+
+    #[test]
+    fn telemetry_splits_layer_and_effect_whole_reasons_from_reordered() {
+        let mut t = WindowGpuTelemetry::new();
+        t.damage.record_frame(100, Some("reordered"));
+        t.damage.record_frame(100, Some("layer"));
+        t.damage.record_frame(100, Some("backdrop blur"));
+        t.damage.record_frame(100, Some("effect"));
+        t.damage.record_frame(100, Some("surface"));
+        let wr = t.damage_snapshot().whole_reasons;
+        assert_eq!(wr.reordered, 1);
+        assert_eq!(wr.layer_or_effect, 4);
+        assert_eq!(wr.total(), 5);
     }
 }

@@ -1,10 +1,12 @@
-//! Interior same-offset clean-span certification for `UploadPrefixProof` (`>= 64` instances).
+//! Interior same-offset clean-span certification for `UploadPrefixProof` (`>= 32` instances).
 //!
 //! When the leading prefix walk stops at an early dirty node (such as a ticking `TabStrip`
-//! `DotCycle` spinner) and the trailing suffix cannot cover the rest (for example because a tail
-//! panel also mutated or the instance count changed), this pass walks paint siblings inside
-//! `[win_start..win_end)` with zero heap allocations to collect up to 3 largest disjoint, sorted,
-//! non-overlapping same-offset kept spans.
+//! `DotCycle` spinner or a rounded/isolated `SELF_LAYER` container) and the trailing suffix
+//! cannot cover the rest (for example because a tail panel also mutated or the instance count
+//! changed), this pass walks paint siblings inside `[win_start..win_end)` with zero heap
+//! allocations — descending through balanced, byte-identical in-place `SELF_LAYER` containers —
+//! to collect up to `MAX_INTERIOR_CLEAN_SPANS` (`16`) largest disjoint, sorted, non-overlapping
+//! same-offset kept spans.
 
 #![forbid(unsafe_code)]
 
@@ -13,11 +15,11 @@ use crate::render::upload::prefix::{MAX_UPLOAD_CLEAN_SPANS, UploadCleanSpan};
 use super::certify::exported_inh_exact_eq;
 use super::*;
 
-/// Minimum contiguous instance count required to emit an interior clean span (`1` diff block).
-pub(super) const MIN_CLEAN_SPAN_INSTANCES: usize = MIN_UPLOAD_PREFIX_INSTANCES;
+/// Minimum contiguous instance count required to emit an interior clean span (`32` instances).
+pub(super) const MIN_CLEAN_SPAN_INSTANCES: usize = 32;
 
-/// Maximum interior clean spans collected by the tree walk.
-pub(super) const MAX_INTERIOR_CLEAN_SPANS: usize = 3;
+/// Maximum interior clean spans collected by the tree walk (`16` inline stack slots).
+pub(super) const MAX_INTERIOR_CLEAN_SPANS: usize = MAX_UPLOAD_CLEAN_SPANS;
 
 /// Fixed-capacity traversal stack depth (zero heap allocations).
 const MAX_SPAN_WALK_DEPTH: usize = 64;
@@ -69,6 +71,8 @@ struct WalkFrame {
     node: usize,
     parent_end: usize,
     parent_old: u32,
+    in_layer_depth: usize,
+    layer_end_limit: usize,
 }
 
 #[inline]
@@ -102,16 +106,17 @@ fn record_best_span(
 
 #[inline]
 fn flush_open_span(
-    open: &mut Option<(u32, u32, bool)>,
+    open: &mut Option<(u32, u32, bool, usize)>,
     best: &mut [(UploadCleanSpan, bool); MAX_INTERIOR_CLEAN_SPANS],
     best_len: &mut usize,
 ) {
-    if let Some((start, end, has_layers)) = open.take() {
+    if let Some((start, end, has_layers, _)) = open.take() {
         record_best_span(best, best_len, UploadCleanSpan::new(start, end), has_layers);
     }
 }
 
 impl RuntimeCore {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn collect_interior_clean_spans(
         &self,
         n: usize,
@@ -120,6 +125,7 @@ impl RuntimeCore {
         win_end: usize,
         custom_bounds: (usize, usize),
         loop_dirty_bounds: (usize, usize),
+        proof_compared: &mut u64,
     ) -> ([UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS], u8, bool) {
         let mut out_spans = [UploadCleanSpan::EMPTY; MAX_UPLOAD_CLEAN_SPANS];
         if win_end.saturating_sub(win_start) < MIN_CLEAN_SPAN_INSTANCES {
@@ -154,16 +160,20 @@ impl RuntimeCore {
             node: 0,
             parent_end: 0,
             parent_old: NONE,
+            in_layer_depth: 0,
+            layer_end_limit: 0,
         }; MAX_SPAN_WALK_DEPTH];
         stack[0] = WalkFrame {
             node: root_first,
             parent_end: n,
             parent_old: NONE,
+            in_layer_depth: 0,
+            layer_end_limit: win_end,
         };
         let mut depth = 1usize;
         let mut best = [(UploadCleanSpan::EMPTY, false); MAX_INTERIOR_CLEAN_SPANS];
         let mut best_len = 0usize;
-        let mut open: Option<(u32, u32, bool)> = None;
+        let mut open: Option<(u32, u32, bool, usize)> = None;
         let mut last_accepted_end = win_start;
         let mut steps = 0usize;
 
@@ -188,7 +198,7 @@ impl RuntimeCore {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             }
-            if i0 == i1 || i1 <= win_start || i0 >= win_end {
+            if i0 == i1 || i1 <= win_start || i0 >= frame.layer_end_limit {
                 continue;
             }
             if (self.tree.has_above && self.tree.nodes[i].above.is_some())
@@ -217,37 +227,64 @@ impl RuntimeCore {
             }
 
             if i0 >= last_accepted_end
-                && i1 <= win_end
+                && i1 <= frame.layer_end_limit
                 && !hits_excluded(i0, i1)
-                && self.subtree_is_unshifted_keep_copy(i, o_raw, win_end)
+                && self.subtree_is_unshifted_keep_copy(i, o_raw, frame.layer_end_limit)
             {
-                let span_has_layer = (k.shift[i].flags & shift::HAS_LAYER) != 0;
-                if let Some((os, oe, ol)) = open
+                let span_has_layer =
+                    frame.in_layer_depth > 0 || (k.shift[i].flags & shift::HAS_LAYER) != 0;
+                if let Some((os, oe, ol, od)) = open
                     && oe as usize == i0
+                    && od == frame.in_layer_depth
                 {
-                    open = Some((os, i1 as u32, ol || span_has_layer));
+                    open = Some((os, i1 as u32, ol || span_has_layer, od));
                 } else {
                     flush_open_span(&mut open, &mut best, &mut best_len);
-                    open = Some((i0 as u32, i1 as u32, span_has_layer));
+                    open = Some((i0 as u32, i1 as u32, span_has_layer, frame.in_layer_depth));
                 }
                 last_accepted_end = i1;
                 continue;
             }
 
+            let now_self_layer = (k.shift[i].flags & shift::SELF_LAYER) != 0;
+            let was_self_layer = (was_shift.flags & shift::SELF_LAYER) != 0;
             if depth < MAX_SPAN_WALK_DEPTH
                 && now.capture_slot == 0
                 && was.capture_slot == 0
-                && (k.shift[i].flags & shift::SELF_LAYER) == 0
-                && (was_shift.flags & shift::SELF_LAYER) == 0
+                && now_self_layer == was_self_layer
                 && exported_inh_exact_eq(self, i, o)
                 && let Some(first_child) = self.first_paint_child(tree_order, Some(i), n)
             {
-                stack[depth] = WalkFrame {
-                    node: first_child,
-                    parent_end: end,
-                    parent_old: o_raw,
-                };
-                depth += 1;
+                if now_self_layer {
+                    if let Some((opened_layers, cmp)) = self.self_layer_descent_ok(i, o, first_child)
+                    {
+                        *proof_compared += cmp;
+                        flush_open_span(&mut open, &mut best, &mut best_len);
+                        let child_end_limit = frame
+                            .layer_end_limit
+                            .min(i1.saturating_sub(opened_layers))
+                            .min((was.inst[1] as usize).saturating_sub(opened_layers));
+                        stack[depth] = WalkFrame {
+                            node: first_child,
+                            parent_end: end,
+                            parent_old: o_raw,
+                            in_layer_depth: frame.in_layer_depth + opened_layers,
+                            layer_end_limit: child_end_limit,
+                        };
+                        depth += 1;
+                    } else {
+                        flush_open_span(&mut open, &mut best, &mut best_len);
+                    }
+                } else {
+                    stack[depth] = WalkFrame {
+                        node: first_child,
+                        parent_end: end,
+                        parent_old: o_raw,
+                        in_layer_depth: frame.in_layer_depth,
+                        layer_end_limit: frame.layer_end_limit,
+                    };
+                    depth += 1;
+                }
             } else {
                 flush_open_span(&mut open, &mut best, &mut best_len);
             }

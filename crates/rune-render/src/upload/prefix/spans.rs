@@ -10,7 +10,7 @@ use super::{PrefixEnv, UploadPrefixProof};
 
 /// Maximum inline interior same-offset clean spans stored on [`UploadPrefixProof`] (zero heap
 /// allocations).
-pub const MAX_UPLOAD_CLEAN_SPANS: usize = 4;
+pub const MAX_UPLOAD_CLEAN_SPANS: usize = 16;
 
 /// Maximum normalized clean spans combining optional leading prefix, up to
 /// [`MAX_UPLOAD_CLEAN_SPANS`] interior spans, and optional trailing suffix.
@@ -135,24 +135,47 @@ pub fn span_has_no_layers(scopes: &[(u32, u32)], start: usize, end: usize) -> bo
     scopes.get(pos).is_none_or(|&(begin, _)| begin >= e)
 }
 
-/// Returns `true` when `slice` has no `Effect`/`BackdropBlur` and balanced `Layer`/`LayerEnd` pairs.
+/// Returns `true` when `[start..end)` lies strictly inside one sorted, disjoint inclusive
+/// `(begin, end)` top-level layer scope (`begin < start && end <= scope_end`), never straddling
+/// its opening `Kind::Layer` or closing `Kind::LayerEnd`.
 #[inline]
-pub fn tail_layers_valid(slice: &[Instance]) -> bool {
-    let mut depth = 0u32;
+pub fn span_inside_top_scope(scopes: &[(u32, u32)], start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(end)) else {
+        return false;
+    };
+    let pos = scopes.partition_point(|&(_, sc_end)| sc_end < s);
+    scopes
+        .get(pos)
+        .is_some_and(|&(begin, sc_end)| begin < s && e <= sc_end)
+}
+
+/// Steps layer nesting `depth` across `slice`, rejecting `Effect`/`BackdropBlur` and underflow.
+#[inline]
+fn step_gap_layers(slice: &[Instance], depth: &mut u32) -> bool {
     for inst in slice {
         match inst.kind() {
-            Some(Kind::Layer) => depth += 1,
+            Some(Kind::Layer) => *depth += 1,
             Some(Kind::LayerEnd) => {
                 let Some(next) = depth.checked_sub(1) else {
                     return false;
                 };
-                depth = next;
+                *depth = next;
             }
             Some(Kind::Effect | Kind::BackdropBlur) => return false,
             _ => {}
         }
     }
-    depth == 0
+    true
+}
+
+/// Returns `true` when `slice` has no `Effect`/`BackdropBlur` and balanced `Layer`/`LayerEnd` pairs.
+#[inline]
+pub fn tail_layers_valid(slice: &[Instance]) -> bool {
+    let mut depth = 0u32;
+    step_gap_layers(slice, &mut depth) && depth == 0
 }
 
 #[cold]
@@ -332,7 +355,9 @@ pub(super) fn clean_spans_clear_of_custom_draws(
 }
 
 /// Returns `true` when baseline top-level layer scopes never straddle any clean range boundary
-/// and every dirty gap between clean ranges has balanced layers and zero `Effect`/`BackdropBlur`.
+/// (admitting balanced interior clean spans either at depth `0` or strictly inside one balanced
+/// top-level scope) and the dirty gaps across `[prefix_len..suffix_start)` maintain balanced layer
+/// depth with zero `Effect`/`BackdropBlur`.
 pub(super) fn clean_spans_layers_valid(
     proof: &UploadPrefixProof,
     instances: &[Instance],
@@ -340,7 +365,7 @@ pub(super) fn clean_spans_layers_valid(
     baseline_top_scopes: Option<&[(u32, u32)]>,
     suffix_start: usize,
 ) -> bool {
-    if baseline_layered {
+    let scopes = if baseline_layered {
         let Some(scopes) = baseline_top_scopes.filter(|s| !s.is_empty()) else {
             return false;
         };
@@ -352,25 +377,36 @@ pub(super) fn clean_spans_layers_valid(
         if !proof.prefix_has_layers && !span_has_no_layers(scopes, 0, proof.prefix_len) {
             return false;
         }
-        for &span in proof.clean_spans() {
-            let (s, e) = (span.start as usize, span.end as usize);
-            if !prefix_at_layer_depth_zero(scopes, s)
-                || !prefix_at_layer_depth_zero(scopes, e)
-                || (!proof.prefix_has_layers && !span_has_no_layers(scopes, s, e))
+        Some(scopes)
+    } else {
+        None
+    };
+    let mut cursor = proof.prefix_len;
+    let mut depth = 0u32;
+    for &span in proof.clean_spans() {
+        let (s, e) = (span.start as usize, span.end as usize);
+        if !step_gap_layers(&instances[cursor..s], &mut depth) {
+            return false;
+        }
+        if let Some(scopes) = scopes {
+            let at_zero =
+                prefix_at_layer_depth_zero(scopes, s) && prefix_at_layer_depth_zero(scopes, e);
+            if at_zero {
+                if depth != 0 || (!proof.prefix_has_layers && !span_has_no_layers(scopes, s, e)) {
+                    return false;
+                }
+            } else if !proof.prefix_has_layers
+                || depth == 0
+                || !span_inside_top_scope(scopes, s, e)
             {
                 return false;
             }
-        }
-    }
-    let mut cursor = proof.prefix_len;
-    for &span in proof.clean_spans() {
-        let s = span.start as usize;
-        if !tail_layers_valid(&instances[cursor..s]) {
+        } else if depth != 0 {
             return false;
         }
-        cursor = span.end as usize;
+        cursor = e;
     }
-    tail_layers_valid(&instances[cursor..suffix_start])
+    step_gap_layers(&instances[cursor..suffix_start], &mut depth) && depth == 0
 }
 
 /// Verifies prefix, interior clean spans, and suffix against `held`: bit-exact assertions when

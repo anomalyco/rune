@@ -910,8 +910,8 @@ fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
     let gen_cell = obs.drawn_gen();
     let start_gen = gen_cell.get();
 
-    // 18 frames at 4 ms intervals (~250 Hz over 68 ms): paced at 7 ms (bumps every 8 ms -> 9 total),
-    // while 60 Hz (16.7 ms) and 120 Hz ProMotion (8.33 ms) advance 1:1 without beat judder.
+    // 18 calm frames at 4 ms intervals (~250 Hz over 68 ms): paced at 33 ms (~30 Hz: bumps at
+    // t=0 ms and t=36 ms -> 2 total, leaving t=40..68 ms buffered in Pending).
     for i in 0..18u64 {
         obs.observe_encoded_parts_for_test(
             at_ms(base, i * 4),
@@ -926,11 +926,11 @@ fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
     assert_eq!(panel.live_ring_bars().len(), 18);
     assert_eq!(
         gen_cell.get() - start_gen,
-        9,
-        "250 Hz burst must coalesce to 7 ms pacing"
+        2,
+        "calm 250 Hz burst must coalesce to 33 ms (30 Hz) pacing"
     );
 
-    // Ceiling step-up bumps drawn_gen immediately even inside the 7 ms pacing window (2 ms after t=64 ms).
+    // Ceiling step-up bumps drawn_gen immediately even inside the 33 ms pacing window (30 ms after t=36 ms).
     let before_spike = gen_cell.get();
     obs.observe_encoded_parts_for_test(
         at_ms(base, 66),
@@ -948,7 +948,7 @@ fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
         "ceiling step-up must bypass pacing"
     );
 
-    // Trailing frame inside the 7 ms window buffers in Pending, then flushes on Publish.
+    // Trailing frame inside the 33 ms window buffers in Pending, then flushes on Publish.
     obs.observe_encoded_parts_for_test(
         at_ms(base, 68),
         20,

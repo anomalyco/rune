@@ -13,7 +13,7 @@ pub use spans::{
     MAX_NORMALIZED_CLEAN_SPANS, MAX_UPLOAD_CLEAN_SPANS, UploadCleanSpan, UploadCleanSpans,
     assert_prefix_matches_shadow, assert_span_matches_shadow, assert_suffix_matches_shadow,
     check_release_boundary_guard, check_release_span_guard, check_release_suffix_guard,
-    prefix_at_layer_depth_zero, span_has_no_layers, tail_layers_valid,
+    prefix_at_layer_depth_zero, span_has_no_layers, span_inside_top_scope, tail_layers_valid,
 };
 
 const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
