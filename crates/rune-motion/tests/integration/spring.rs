@@ -237,3 +237,245 @@ fn the_none_spring_is_an_instant_curve_everywhere_a_spring_converts() {
     // Any other spring, however short, is still a spring.
     assert_eq!(Curve::from(Spring::new(0.001, 0.0)), Curve::Spring(Spring::new(0.001, 0.0)));
 }
+
+fn assert_spring_invariants(s: Spring) {
+    assert!(s.duration.is_finite() && s.duration > 0.0 && s.duration < 1e4, "{s:?}");
+    assert!(s.bounce.is_finite() && s.bounce > -1.0 && s.bounce < 1.0, "{s:?}");
+    assert!(s.omega().is_finite() && s.omega() > 0.0, "{s:?}");
+    assert!(s.zeta().is_finite() && s.zeta() > 0.0, "{s:?}");
+    assert!(s.stiffness().is_finite() && s.stiffness() > 0.0, "{s:?}");
+    assert!(s.damping().is_finite() && s.damping() > 0.0, "{s:?}");
+}
+
+#[test]
+fn fallible_constructors_match_valid_inputs_and_const_eval() {
+    const CONST_NEW: Option<Spring> = Spring::try_new(0.5, 0.2);
+    const CONST_MOTION: Option<Spring> = Spring::try_from_motion(0.45, 0.0);
+    const CONST_RESPONSE: Option<Spring> = Spring::try_from_response(0.55, 0.825);
+    const CONST_OMEGA_ZETA: Option<Spring> = Spring::try_from_omega_zeta(10.0, 2.0);
+    const CONST_INVALID: Option<Spring> = Spring::try_new(0.0, 0.0);
+
+    assert_eq!(CONST_NEW, Some(Spring::new(0.5, 0.2)));
+    assert_eq!(CONST_MOTION, Some(Spring::from_motion(0.45, 0.0)));
+    assert_eq!(CONST_RESPONSE, Some(Spring::from_response(0.55, 0.825)));
+    assert_eq!(CONST_OMEGA_ZETA, Some(Spring::from_omega_zeta(10.0, 2.0)));
+    assert_eq!(CONST_INVALID, None);
+
+    for (d, b) in [
+        (1e-6, 0.0),
+        (1e-18, 0.0),
+        (0.3, 0.0),
+        (0.5, 0.3),
+        (0.4, -0.5),
+        (0.5, -0.0),
+        (9_999.9, 0.9999),
+        (0.5, -0.9999),
+    ] {
+        let s = Spring::try_new(d, b).expect("valid spring");
+        assert_eq!(s, Spring::new(d, b));
+        assert_spring_invariants(s);
+    }
+
+    for (vd, b) in [(0.45, 0.0), (0.3, 0.25), (1.0, -0.4)] {
+        let s = Spring::try_from_motion(vd, b).expect("valid motion spring");
+        assert_eq!(s, Spring::from_motion(vd, b));
+        assert_spring_invariants(s);
+    }
+
+    for (r, df) in [(0.55, 0.825), (0.15, 0.86), (1.0, 2.0), (0.5, 1e-6), (0.5, 1e6)] {
+        let s = Spring::try_from_response(r, df).expect("valid response spring");
+        assert_eq!(s, Spring::from_response(r, df));
+        assert_spring_invariants(s);
+    }
+
+    for (w, z) in [(10.0, 1.0), (10.0, 2.0), (34.0, 0.86), (10.0, 1e-6), (10.0, 1e6)] {
+        let s = Spring::try_from_omega_zeta(w, z).expect("valid omega/zeta spring");
+        assert_eq!(s, Spring::from_omega_zeta(w, z));
+        assert_spring_invariants(s);
+    }
+
+    let sub = f32::from_bits(1);
+    for (k, c, m) in [
+        (157.913_67, 25.132_74, 1.0),
+        (400.0, 20.0, 2.0),
+        (1e30, 2e30, 1e30),
+        (sub, sub, sub),
+    ] {
+        let s = Spring::try_from_stiffness_damping(k, c, m).expect("valid k/c/m spring");
+        assert_eq!(s, Spring::from_stiffness_damping(k, c, m));
+        assert_spring_invariants(s);
+    }
+}
+
+#[test]
+fn fallible_constructors_reject_invalid_and_extreme_inputs() {
+    let sub = f32::from_bits(1);
+
+    for (d, b) in [
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (-0.5, 0.0),
+        (1e4, 0.0),
+        (1e5, 0.0),
+        (f32::INFINITY, 0.0),
+        (f32::NEG_INFINITY, 0.0),
+        (f32::NAN, 0.0),
+        (f32::MIN_POSITIVE, 0.0),
+        (sub, 0.0),
+        (1e-20, 0.0),
+        (0.5, -1.0),
+        (0.5, 1.0),
+        (0.5, -1.5),
+        (0.5, 1.5),
+        (0.5, f32::INFINITY),
+        (0.5, f32::NEG_INFINITY),
+        (0.5, f32::NAN),
+    ] {
+        assert_eq!(Spring::try_new(d, b), None, "try_new({d:?}, {b:?})");
+    }
+
+    for (vd, b) in [
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (-0.5, 0.0),
+        (1e4 / 1.2, 0.0),
+        (1e4, 0.0),
+        (f32::MAX, 0.0),
+        (f32::INFINITY, 0.0),
+        (f32::NEG_INFINITY, 0.0),
+        (f32::NAN, 0.0),
+        (f32::MIN_POSITIVE, 0.0),
+        (sub, 0.0),
+        (0.5, -1.0),
+        (0.5, 1.0),
+        (0.5, f32::NAN),
+        (0.5, f32::INFINITY),
+        (0.5, f32::NEG_INFINITY),
+    ] {
+        assert_eq!(Spring::try_from_motion(vd, b), None, "try_from_motion({vd:?}, {b:?})");
+    }
+
+    for (r, df) in [
+        (0.0, 1.0),
+        (-0.0, 1.0),
+        (-1.0, 1.0),
+        (1e4, 1.0),
+        (f32::INFINITY, 1.0),
+        (f32::NEG_INFINITY, 1.0),
+        (f32::NAN, 1.0),
+        (f32::MIN_POSITIVE, 1.0),
+        (sub, 1.0),
+        (0.5, 0.0),
+        (0.5, -0.0),
+        (0.5, -0.5),
+        (0.5, f32::INFINITY),
+        (0.5, f32::NEG_INFINITY),
+        (0.5, f32::NAN),
+    ] {
+        assert_eq!(Spring::try_from_response(r, df), None, "try_from_response({r:?}, {df:?})");
+    }
+
+    for (w, z) in [
+        (0.0, 1.0),
+        (-0.0, 1.0),
+        (-10.0, 1.0),
+        (1e-4, 1.0),
+        (core::f32::consts::TAU / 1e4, 1.0),
+        (f32::MIN_POSITIVE, 1.0),
+        (sub, 1.0),
+        (1e20, 1.0),
+        (f32::MAX, 1.0),
+        (f32::INFINITY, 1.0),
+        (f32::NEG_INFINITY, 1.0),
+        (f32::NAN, 1.0),
+        (10.0, 0.0),
+        (10.0, -0.0),
+        (10.0, -1.0),
+        (10.0, f32::INFINITY),
+        (10.0, f32::NEG_INFINITY),
+        (10.0, f32::NAN),
+    ] {
+        assert_eq!(Spring::try_from_omega_zeta(w, z), None, "try_from_omega_zeta({w:?}, {z:?})");
+    }
+
+    for (k, c, m) in [
+        (f32::INFINITY, 10.0, 1.0),
+        (1e-7, 1.0, 1.0),
+        (-100.0, 10.0, -1.0),
+        (0.0, 10.0, 1.0),
+        (-0.0, 10.0, 1.0),
+        (-100.0, 10.0, 1.0),
+        (100.0, 0.0, 1.0),
+        (100.0, -0.0, 1.0),
+        (100.0, -10.0, 1.0),
+        (100.0, 10.0, 0.0),
+        (100.0, 10.0, -0.0),
+        (100.0, 10.0, -1.0),
+        (f32::NAN, 10.0, 1.0),
+        (100.0, f32::NAN, 1.0),
+        (100.0, 10.0, f32::NAN),
+        (f32::NEG_INFINITY, 10.0, 1.0),
+        (100.0, f32::INFINITY, 1.0),
+        (100.0, f32::NEG_INFINITY, 1.0),
+        (100.0, 10.0, f32::INFINITY),
+        (100.0, 10.0, f32::NEG_INFINITY),
+        (sub, 1.0, 1.0),
+        (f32::MAX, 1.0, sub),
+        (1e30, sub, 1e30),
+        (1.0, f32::MAX, sub),
+    ] {
+        assert_eq!(
+            Spring::try_from_stiffness_damping(k, c, m),
+            None,
+            "try_from_stiffness_damping({k:?}, {c:?}, {m:?})"
+        );
+    }
+}
+
+#[test]
+#[should_panic]
+fn new_panics_on_invalid_duration() {
+    std::hint::black_box(Spring::new(0.0, 0.0));
+}
+
+#[test]
+#[should_panic]
+fn new_panics_on_invalid_bounce() {
+    std::hint::black_box(Spring::new(0.5, 1.0));
+}
+
+#[test]
+#[should_panic]
+fn from_motion_panics_on_invalid_duration() {
+    std::hint::black_box(Spring::from_motion(0.0, 0.0));
+}
+
+#[test]
+#[should_panic]
+fn from_response_panics_on_invalid_response() {
+    std::hint::black_box(Spring::from_response(0.0, 1.0));
+}
+
+#[test]
+#[should_panic]
+fn from_omega_zeta_panics_on_infinite_zeta() {
+    std::hint::black_box(Spring::from_omega_zeta(10.0, f32::INFINITY));
+}
+
+#[test]
+#[should_panic]
+fn from_stiffness_damping_panics_on_infinite_stiffness() {
+    std::hint::black_box(Spring::from_stiffness_damping(f32::INFINITY, 10.0, 1.0));
+}
+
+#[test]
+#[should_panic]
+fn from_stiffness_damping_panics_on_tiny_stiffness_period_overflow() {
+    std::hint::black_box(Spring::from_stiffness_damping(1e-7, 1.0, 1.0));
+}
+
+#[test]
+#[should_panic]
+fn from_stiffness_damping_panics_on_negative_stiffness_and_mass() {
+    std::hint::black_box(Spring::from_stiffness_damping(-100.0, 10.0, -1.0));
+}

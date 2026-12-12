@@ -1,0 +1,1 @@
+- Add fallible `Spring::try_new`, `Spring::try_from_response`, `Spring::try_from_omega_zeta`, `Spring::try_from_stiffness_damping`, and `Spring::try_from_motion` constructors in `rune-motion` returning `Option<Spring>` on invalid, non-finite, or overflowing parameters, with the panicking constructors delegating to them.
