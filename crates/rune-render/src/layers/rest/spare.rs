@@ -1,5 +1,5 @@
 //! Active soft-trim expiration, warm-cap policy, high-slot compaction for [`Layers::spare`],
-//! and CPU-heap breakdown gauges for [`Layers`] and [`rune_staging::Staging`].
+//! and per-renderer CPU-heap breakdown leases for [`Layers`] and [`rune_staging::Staging`].
 
 use super::super::*;
 
@@ -13,7 +13,7 @@ pub const WARM_SPARE_TARGETS: usize = 4;
 
 /// Drawn frames an unused spare layer target stays warm before frame-cadence expiry or a periodic
 /// active soft trim (`Renderer::trim_unused`) evicts it (`120` frames ≈ `0.73 s` at `165 Hz`,
-/// `2.0 s` at `60 Hz`).
+/// `2.0 s` at `60 Hz`; frame-cadence sweep on `(stamp & 15) == 0` reclaims within `120–135` frames).
 pub const SPARE_TRIM_GRACE_FRAMES: u64 = 120;
 
 /// Rust-heap breakdown gauge tracking CPU-side [`Layers`] plan/target/bind-group/hazard vectors
@@ -158,17 +158,53 @@ impl Layers {
         }
         bytes
     }
+
+    /// Syncs this renderer's per-owner `rune.render.layers_cpu` lease.
+    #[inline]
+    pub fn sync_cpu_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let bytes = self.cpu_heap_bytes();
+            self.layers_cpu_gauge.set(bytes);
+        }
+    }
 }
 
 impl Renderer {
-    /// Syncs `rune.render.layers_cpu` and `rune.render.staging_cpu` CPU-heap breakdown gauges
-    /// (no-op when `procwatch::gauges_enabled()` is false).
+    /// Sweeps aged spares (`>= SPARE_TRIM_GRACE_FRAMES`) on `(stamp & 15) == 0` cadence,
+    /// compacts any surviving high-slot spares, and clears empty `LayerSlabs`. Returns `true`
+    /// when at least one spare was evicted.
+    pub(crate) fn maybe_expire_aged_spares(&mut self, device: &wgpu::Device) -> bool {
+        let stamp = self.layers.frame_stamp;
+        if self.layers.spare.is_empty() || (stamp & 15) != 0 {
+            return false;
+        }
+        let evicted = self
+            .layers
+            .expire_aged_spares(stamp, SPARE_TRIM_GRACE_FRAMES);
+        if self.layers.compact_spare_slots() {
+            self.rebind_stale_slab_targets(device);
+        }
+        if evicted > 0 && !self.layers.has_any_targets() {
+            self.layers.slabs.clear();
+        }
+        evicted > 0
+    }
+
+    /// Advances retained/spare age on kept-layer and pose-only frames, running the same
+    /// `(stamp & 15) == 0` spare-expiry sweep and resyncing CPU leases when spares evict.
+    pub(crate) fn tick_retained_age_and_expire_spares(&mut self, device: &wgpu::Device) {
+        self.layers.tick_retained_age();
+        if self.maybe_expire_aged_spares(device) {
+            self.sync_layers_and_staging_gauges();
+        }
+    }
+
+    /// Syncs this renderer's per-owner `rune.render.staging_cpu` lease from `&self`.
     #[inline]
-    pub fn sync_layers_and_staging_gauges(&self) {
+    pub fn sync_staging_cpu_gauge(&self) {
         if !procwatch::gauges_enabled() {
             return;
         }
-        LAYERS_CPU_GAUGE.set(self.layers.cpu_heap_bytes());
         let staging_cpu = self
             .uploads
             .staging
@@ -180,7 +216,22 @@ impl Renderer {
                     .as_ref()
                     .map_or(0, rune_staging::Staging::cpu_heap_bytes),
             );
-        STAGING_CPU_GAUGE.set(staging_cpu);
+        self.layers
+            .staging_cpu_gauge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set(staging_cpu);
+    }
+
+    /// Syncs per-renderer `rune.render.layers_cpu` and `rune.render.staging_cpu` CPU-heap
+    /// breakdown leases (no-op when `procwatch::gauges_enabled()` is false).
+    #[inline]
+    pub fn sync_layers_and_staging_gauges(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        self.layers.sync_cpu_gauge();
+        self.sync_staging_cpu_gauge();
     }
 }
 
@@ -189,20 +240,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cpu_gauges_are_heap_kind_and_track_layers_vectors() {
+    fn cpu_gauges_are_heap_kind_and_per_owner_leases_sum_and_release_on_drop() {
         assert_eq!(LAYERS_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
         assert_eq!(STAGING_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
-        let mut layers = Layers::default();
-        assert_eq!(layers.cpu_heap_bytes(), 0);
-        assert_eq!(layers.expire_aged_spares(200, SPARE_TRIM_GRACE_FRAMES), 0);
+        let mut a = Layers::default();
+        let mut b = Layers::default();
+        assert_eq!(a.cpu_heap_bytes(), 0);
+        assert_eq!(a.expire_aged_spares(200, SPARE_TRIM_GRACE_FRAMES), 0);
 
-        layers.plan.reserve(32);
-        layers.top_scopes.reserve(64);
-        layers.hazards.scopes.reserve(16);
-        let min_expected = layers.plan.capacity() * std::mem::size_of::<Layer>()
-            + (layers.top_scopes.capacity() + layers.hazards.scopes.capacity())
+        a.plan.reserve(32);
+        a.top_scopes.reserve(64);
+        a.hazards.scopes.reserve(16);
+        b.plan.reserve(16);
+        let min_a = a.plan.capacity() * std::mem::size_of::<Layer>()
+            + (a.top_scopes.capacity() + a.hazards.scopes.capacity())
                 * std::mem::size_of::<(u32, u32)>();
-        assert!(layers.cpu_heap_bytes() >= min_expected);
+        assert!(a.cpu_heap_bytes() >= min_a);
+
+        a.sync_cpu_gauge();
+        b.sync_cpu_gauge();
+        if procwatch::gauges_enabled() {
+            let leased_a = a.layers_cpu_gauge.bytes();
+            let leased_b = b.layers_cpu_gauge.bytes();
+            assert_eq!(leased_a, a.cpu_heap_bytes());
+            assert_eq!(leased_b, b.cpu_heap_bytes());
+            assert!(LAYERS_CPU_GAUGE.get() >= (leased_a + leased_b) as i64);
+            drop(a);
+            assert!(LAYERS_CPU_GAUGE.get() >= leased_b as i64);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -235,9 +300,10 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn expire_aged_spares_keeps_young_spares_and_evicts_at_120_frame_grace() {
-        use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+    fn expire_aged_spares_runs_on_prepare_and_kept_layer_cadence() {
         use bytemuck::Zeroable;
+
+        use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
 
         let Some((device, queue)) = test_device_and_queue() else {
             return;
@@ -263,37 +329,43 @@ mod tests {
             Instance::end_layer(),
         ];
 
-        // Draw one isolated group at stamp 1, then close it at stamp 2 so its target parks in spare.
+        // 1. Full prepare_layers cadence keeps spares < 120 frames and evicts within 120-135.
         renderer.prepare_layers(&device, &queue, &isolated, (128, 64));
         renderer.prepare_layers(&device, &queue, &[], (128, 64));
         assert_eq!(renderer.spare_layers(), 1);
         let parked_stamp = renderer.layers.spare[0].last_used;
         assert_eq!(parked_stamp, 1);
-
-        // Age 119 (< 120): expire_aged_spares keeps the warm spare intact.
         assert_eq!(
             renderer.layers.expire_aged_spares(
                 parked_stamp + SPARE_TRIM_GRACE_FRAMES - 1,
-                SPARE_TRIM_GRACE_FRAMES
+                SPARE_TRIM_GRACE_FRAMES,
             ),
             0,
         );
-        assert_eq!(renderer.spare_layers(), 1);
-
-        // Frame-cadence expiry via prepare_layers keeps the spare through age 119 and evicts it on
-        // the first `(stamp & 15) == 0` frame at age >= 120 without calling `trim_unused`.
         while renderer.layers.frame_stamp < parked_stamp + SPARE_TRIM_GRACE_FRAMES - 1 {
             renderer.prepare_layers(&device, &queue, &[], (128, 64));
         }
-        assert_eq!(
-            renderer.spare_layers(),
-            1,
-            "spare below 120 frames stays warm"
-        );
-
-        // Advance until the first `(stamp & 15) == 0` frame at age >= 120 (at most 16 frames).
+        assert_eq!(renderer.spare_layers(), 1, "spare < 120 frames stays warm");
         for _ in 0..16 {
             renderer.prepare_layers(&device, &queue, &[], (128, 64));
+            if renderer.spare_layers() == 0 {
+                break;
+            }
+        }
+        assert_eq!(renderer.spare_layers(), 0);
+        assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+
+        // 2. Kept-layer / pose-only tick cadence also expires spares without full prepare_layers.
+        renderer.prepare_layers(&device, &queue, &isolated, (128, 64));
+        renderer.prepare_layers(&device, &queue, &[], (128, 64));
+        assert_eq!(renderer.spare_layers(), 1);
+        let parked2 = renderer.layers.spare[0].last_used;
+        while renderer.layers.frame_stamp < parked2 + SPARE_TRIM_GRACE_FRAMES - 1 {
+            renderer.tick_retained_age_and_expire_spares(&device);
+        }
+        assert_eq!(renderer.spare_layers(), 1);
+        for _ in 0..16 {
+            renderer.tick_retained_age_and_expire_spares(&device);
             if renderer.spare_layers() == 0 {
                 break;
             }
@@ -301,10 +373,9 @@ mod tests {
         assert_eq!(
             renderer.spare_layers(),
             0,
-            "aged spare must evict on frame cadence"
+            "kept/pose cadence must evict aged spares"
         );
         assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
-
         assert!(
             renderer
                 .uploads

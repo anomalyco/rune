@@ -130,16 +130,7 @@ impl Renderer {
             let ctx = self.descriptor_ctx(&staging);
             self.layers.slabs.flush_cached(&staging, ctx, &mut self.layers.descriptor_commit);
         }
-        let stamp = self.layers.frame_stamp;
-        if !self.layers.spare.is_empty() && (stamp & 15) == 0 {
-            let evicted = self.layers.expire_aged_spares(stamp, rest::SPARE_TRIM_GRACE_FRAMES);
-            if self.layers.compact_spare_slots() {
-                self.rebind_stale_slab_targets(device);
-            }
-            if evicted > 0 && !self.layers.has_any_targets() {
-                self.layers.slabs.clear();
-            }
-        }
+        let _ = self.maybe_expire_aged_spares(device);
         for t in &mut self.layers.retained {
             t.clear_page_bindings();
         }

@@ -226,3 +226,82 @@ fn shared_digest_pinned_by_surviving_younger_parent_is_not_cascade_evicted() {
     );
     assert_cold_gauge_exact(&cache);
 }
+
+#[test]
+fn memo_gauges_track_tables_cached_closures_and_keep_eviction_telemetry_independent() {
+    use super::{MEMO_LIVE_GAUGE, entry_cold_bytes};
+
+    let mut cache = MemoCache::default();
+    cache.flattened.reserve(64);
+    cache.flattened_lists.reserve(32);
+    cache.flattened_siblings.reserve(32);
+    cache.pure_counts.reserve(32);
+    cache.split_scratch.reserve(256);
+    cache.sync_gauges();
+    if procwatch::gauges_enabled() {
+        let tables_before = cache.gauges.table_bytes();
+        let flat_entry = std::mem::size_of::<(u64, crate::runtime::memo_reuse::FlattenedMemo)>();
+        assert!(tables_before >= 64 * flat_entry);
+        assert!(MEMO_LIVE_GAUGE.get() >= tables_before as i64);
+        cache.rest();
+        assert!(cache.gauges.table_bytes() <= tables_before);
+    }
+
+    let payload = [7u8; 512];
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("memo-small", 0u32, || el().on_press(|_: &mut ()| {})));
+    drop(memo("memo-large", 0u32, || {
+        el().on_press(move |_: &mut ()| {
+            std::hint::black_box(payload);
+        })
+    }));
+    // Outer wrapper sharing inner memo's `Rc<Shared>` must not double-count inner closures.
+    drop(memo("memo-wrap", 0u32, || {
+        memo("memo-inner", 0u32, || {
+            col().child(el().on_press(move |_: &mut ()| {
+                std::hint::black_box(payload);
+            }))
+        })
+    }));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    // Cold-eviction structural byte accounting stays independent of diagnostic closure extras.
+    let small_struct = entry_cold_bytes(&cache.entries["memo-small"]);
+    let large_struct = entry_cold_bytes(&cache.entries["memo-large"]);
+    assert_eq!(small_struct, large_struct);
+
+    if procwatch::gauges_enabled() {
+        let extra_large = cache
+            .gauges
+            .closure_extra_for(cache.entries["memo-large"].built.id);
+        let extra_inner = cache
+            .gauges
+            .closure_extra_for(cache.entries["memo-wrap/memo-inner"].built.id);
+        let extra_wrap = cache
+            .gauges
+            .closure_extra_for(cache.entries["memo-wrap"].built.id);
+        assert!(
+            extra_large >= 448,
+            "512 B capture excess expected >= 448 (got {extra_large})",
+        );
+        assert!(extra_inner >= 448);
+        assert_eq!(
+            extra_wrap, 0,
+            "wrapper sharing inner Rc<Shared> must not double-count",
+        );
+        assert_eq!(cache.gauges.live_closure_bytes(), extra_large + extra_inner);
+        assert_eq!(cache.gauges.cold_closure_bytes(), 0);
+
+        // Moving memos cold transfers cached closure attribution from live to cold without re-walking.
+        let since2 = cache.next_pass();
+        let g2 = enter_cache(cache);
+        drop(memo("memo-small", 0u32, || el().on_press(|_: &mut ()| {})));
+        cache = g2.finish().0;
+        cache.keep_since(since2, f64::NAN);
+        assert_eq!(cache.gauges.live_closure_bytes(), 0);
+        assert_eq!(cache.gauges.cold_closure_bytes(), extra_large + extra_inner);
+        assert_eq!(cache.gauges.cold_bytes(), cache.cold_bytes() as usize);
+    }
+}

@@ -27,7 +27,7 @@ fn handlers_retained_bytes(
     let rc_hdr = 2 * size_of::<usize>();
     let mut bytes = rc_hdr
         .saturating_add(size_of_val(h))
-        .saturating_add(h.inline_closure_heap_bytes());
+        .saturating_add(h.inline_closure_heap_bytes_dedup(seen));
     if let Some(r) = h.rare.get()
         && (h.rare.strong_count() == 1
             || (!memo_active && seen.insert(std::ptr::from_ref(r).addr())))
@@ -35,7 +35,7 @@ fn handlers_retained_bytes(
         bytes = bytes
             .saturating_add(rc_hdr)
             .saturating_add(size_of_val(r))
-            .saturating_add(r.closure_heap_bytes())
+            .saturating_add(r.closure_heap_bytes_dedup(seen))
             .saturating_add(opt_box_bytes(&r.keymap))
             .saturating_add(opt_box_bytes(&r.drop))
             .saturating_add(opt_box_bytes(&r.app_drag))
@@ -89,7 +89,7 @@ fn visual_cold_retained_bytes(
 
 impl TreeState {
     /// Retained heap bytes of node arenas, shared `Rc<str>` paths, text/visual/cold boxes,
-    /// dynamic handler closures, `NodeTables`, and lookup tables. `Rc` boxes with
+    /// deduplicated dynamic handler closures, `NodeTables`, and lookup tables. `Rc` boxes with
     /// `strong_count() == 1` count directly; shared `Rc`s skip when `memo_active` and deduplicate
     /// via `seen` otherwise.
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
@@ -252,19 +252,16 @@ impl RuntimeCore {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Cx, El, Env, Runtime, el};
+    use crate::{Cx, El, Env, Runtime, Tx, TxHandler, col, el};
 
-    fn run_once<F>(build: F) -> usize
-    where
-        F: Fn(&(), &mut Cx<()>) -> El + 'static,
-    {
+    fn run_once(build: fn(&(), &mut Cx<()>) -> El) -> usize {
         let mut rt = Runtime::new((), build, (120.0, 40.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.core().tree.retained_bytes(false)
     }
 
     #[test]
-    fn tree_retained_bytes_accounts_for_dynamic_handler_closure_captures() {
+    fn tree_retained_bytes_accounts_for_dynamic_handler_closures_and_deduplicates_shared_rc() {
         let small = run_once(|_, _| el().on_press(|_: &mut ()| {}));
         let large = run_once(|_, _| {
             let captured = [9u8; 256];
@@ -275,6 +272,31 @@ mod tests {
         assert!(
             large >= small + 256,
             "256 B captured closure must increase TreeState::retained_bytes ({large} vs {small})",
+        );
+
+        let two_distinct = run_once(|_, _| {
+            let a = [1u8; 256];
+            let b = [2u8; 256];
+            col()
+                .child(el().on_press(move |_: &mut ()| {
+                    std::hint::black_box(a);
+                }))
+                .child(el().on_press(move |_: &mut ()| {
+                    std::hint::black_box(b);
+                }))
+        });
+        let two_shared = run_once(|_, _| {
+            let payload = [3u8; 256];
+            let shared = TxHandler::new(move |_: &mut (), _: &mut Tx| {
+                std::hint::black_box(payload);
+            });
+            col()
+                .child(el().on_press(shared.clone()))
+                .child(el().on_press(shared))
+        });
+        assert!(
+            two_distinct >= two_shared + 256,
+            "cloned TxHandler across sibling nodes must not double-count ({two_distinct} vs {two_shared})",
         );
     }
 }

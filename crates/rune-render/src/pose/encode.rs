@@ -187,7 +187,7 @@ impl Renderer {
         if let Some(submit) =
             self.draw_pose_only_with_stats(device, queue, encoder, view, clear, plan)
         {
-            self.layers.tick_retained_age();
+            self.tick_retained_age_and_expire_spares(device);
             return Some(submit);
         }
         // Defensive fallback if GPU state drifted between prepare and draw.

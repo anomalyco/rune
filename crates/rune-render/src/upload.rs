@@ -768,7 +768,7 @@ impl Renderer {
                 scoped,
             );
         } else {
-            self.layers.tick_retained_age();
+            self.tick_retained_age_and_expire_spares(device);
             if atlas_changed || self.layers.binding_generation() != bindings_before {
                 self.refresh_layer_bindings(device);
             }

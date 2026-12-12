@@ -680,7 +680,7 @@ impl Renderer {
     /// frame's uploads would make new ones).
     pub fn trim_uploads(&self) {
         self.uploads.trim();
-        self.sync_layers_and_staging_gauges();
+        self.sync_staging_cpu_gauge();
     }
 
     /// Whether any recyclable oversized upload chunks are in flight on the GPU.

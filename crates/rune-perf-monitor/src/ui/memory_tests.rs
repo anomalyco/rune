@@ -389,6 +389,7 @@ fn seeded_polish_snapshot(with_unattr: bool) -> std::rc::Rc<PanelSnapshot> {
                 paint: CacheCounts::new(880, 32),
                 app: CacheCounts::new(410, 14),
             },
+            drawn_frame_count: frames.len(),
             frames,
         },
         process: ProcessMetrics {

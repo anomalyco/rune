@@ -190,6 +190,9 @@ pub struct WindowMetrics {
     pub held_peak: Option<FrameDetail>,
     pub worst: Option<FrameDetail>,
     pub caches: CacheMetrics,
+    /// Number of drawn frames retained in the monitor's plot window (preserved even when
+    /// `frames` is omitted in `Capture::Live` so live JSON exports report exact `frameCount`).
+    pub drawn_frame_count: usize,
     pub frames: Vec<FramePoint>,
 }
 
@@ -214,6 +217,7 @@ impl Default for WindowMetrics {
             held_peak: None,
             worst: None,
             caches: CacheMetrics::default(),
+            drawn_frame_count: 0,
             frames: Vec::new(),
         }
     }
@@ -223,7 +227,14 @@ impl WindowMetrics {
     /// Returns `true` when at least one `Drawn` frame sample has been recorded.
     #[inline]
     pub fn has_frames(&self) -> bool {
-        self.latency.count > 0 || !self.frames.is_empty()
+        self.latency.count > 0 || self.drawn_frame_count > 0 || !self.frames.is_empty()
+    }
+
+    /// Number of drawn frames in the plot window (preserving the count when `frames` is omitted
+    /// in `Capture::Live` and honoring manually populated `frames` in seeded snapshots).
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        self.drawn_frame_count.max(self.frames.len())
     }
 
     /// Resolves the active frame Y-axis ceiling, falling back to `max(8.0, budget * 1.6)`.
@@ -302,21 +313,26 @@ fn project_window_metrics_inner(
     let cfg = monitor.config_ref();
     let lat = snap.latency();
     let capture = snap.capture();
-    let (frames, latest_input_ms) = if omit_live_frames && capture == Capture::Live {
-        let latest = snap
-            .frames()
-            .filter_map(|s| s.input_to_frame)
-            .last()
-            .map(dur_ms);
-        (Vec::new(), latest)
-    } else {
-        let frames: Vec<FramePoint> = snap
-            .frames()
-            .map(|s| project_frame_point(s, origin))
-            .collect();
-        let latest = frames.iter().rev().find_map(|f| f.input_to_frame_ms);
-        (frames, latest)
-    };
+    let (frames, drawn_frame_count, latest_input_ms) =
+        if omit_live_frames && capture == Capture::Live {
+            let mut count = 0usize;
+            let mut latest = None;
+            for s in snap.frames() {
+                count += 1;
+                if let Some(d) = s.input_to_frame {
+                    latest = Some(d);
+                }
+            }
+            (Vec::new(), count, latest.map(dur_ms))
+        } else {
+            let frames: Vec<FramePoint> = snap
+                .frames()
+                .map(|s| project_frame_point(s, origin))
+                .collect();
+            let count = frames.len();
+            let latest = frames.iter().rev().find_map(|f| f.input_to_frame_ms);
+            (frames, count, latest)
+        };
     let cache_sum = snap.cache_summary();
     let budget_ms = dur_ms(lat.budget());
     let resolved_ceil = if ceil_ms.is_finite() && ceil_ms >= budget_ms as f32 {
@@ -359,6 +375,7 @@ fn project_window_metrics_inner(
             paint: cache_sum.paint,
             app: monitor.total_app_cache(),
         },
+        drawn_frame_count,
         frames,
     }
 }
@@ -460,8 +477,16 @@ mod live_snapshot_tests {
         assert_eq!(live.window.capture, Capture::Live);
         assert!(live.window.frames.is_empty());
         assert_eq!(live.window.frames.capacity(), 0);
+        assert_eq!(live.window.drawn_frame_count, 3);
+        assert_eq!(live.window.frame_count(), 3);
         assert!(live.window.has_frames());
         assert!((live.window.latest_input_ms.unwrap() - 7.8).abs() < 1e-6);
+        let live_json =
+            crate::ui::format_summary_json(None, &live, crate::ui::PerfAttribution::default());
+        assert!(
+            live_json.contains("\"frameCount\":3"),
+            "live JSON export must preserve frameCount: {live_json}",
+        );
 
         // Backwards-compatible `project_snapshot_with_origin` still emits full frames while live.
         let compat =

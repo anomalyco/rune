@@ -93,6 +93,10 @@ pub struct Layers {
     /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
     pub plan_guard: Option<PlanGuard>,
     pub descriptor_commit: DescriptorCommit,
+    /// Per-renderer `rune.render.layers_cpu` heap-breakdown lease (auto-released on `Drop`).
+    pub(crate) layers_cpu_gauge: procwatch::Lease,
+    /// Per-renderer `rune.render.staging_cpu` heap-breakdown lease (`Mutex` allows `&self` resync).
+    pub(crate) staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(any(test, feature = "test-hooks"))]
     pub peak: u64,
@@ -310,6 +314,8 @@ impl Default for Layers {
             top_scopes: Vec::new(),
             plan_guard: None,
             descriptor_commit: DescriptorCommit::default(),
+            layers_cpu_gauge: procwatch::Lease::empty(&rest::LAYERS_CPU_GAUGE),
+            staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&rest::STAGING_CPU_GAUGE)),
             #[cfg(any(test, feature = "test-hooks"))]
             peak: 0,
             #[cfg(any(test, feature = "test-hooks"))]

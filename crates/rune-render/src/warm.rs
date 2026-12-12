@@ -245,6 +245,7 @@ impl Renderer {
         self.release_gpu_timer();
         self.frame_draw_counters.reset();
         self.release_damage_retained();
+        self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
