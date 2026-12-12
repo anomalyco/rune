@@ -569,83 +569,77 @@ fn cross_scrollport_simultaneous_plans_fail_closed_with_exact_parity() {
     }
 }
 
+struct ExteriorLiveApp {
+    sidebar_w: Live<f32>,
+    badge_h: Option<Live<f32>>,
+    smoothed: bool,
+}
+
+fn exterior_live_view(s: &ExteriorLiveApp, _: &mut Cx<ExteriorLiveApp>) -> El {
+    let mut sidebar = col()
+        .key("sidebar")
+        .w(140.0)
+        .h_full()
+        .child(text("Sidebar"));
+    sidebar = if s.smoothed {
+        sidebar.live_width(s.sidebar_w.smooth(Spring::new(0.25, 0.0)))
+    } else {
+        sidebar.live_width(&s.sidebar_w)
+    };
+    let mut hdr = row().key("hdr").w_full().h(36.0).child(sidebar);
+    if let Some(badge_h) = &s.badge_h {
+        hdr = hdr.child(el().key("badge").w(48.0).h(18.0).live_height(badge_h));
+    }
+    hdr = hdr.child(
+        row()
+            .key("hdr-tail")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(text("Header")),
+    );
+    let list = col()
+        .key("rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            300,
+            28.0,
+            |_: &ExteriorLiveApp, i| Cow::Owned(format!("ext-live-{i}")),
+            |_: &ExteriorLiveApp, i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+        );
+    col().size(520.0, 300.0).child(hdr).child(
+        col()
+            .key("vp")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list),
+    )
+}
+
+fn make_exterior_live_rt(with_badge: bool, smoothed: bool) -> Runtime<ExteriorLiveApp> {
+    let mut rt = Runtime::new(
+        ExteriorLiveApp {
+            sidebar_w: Live::new(140.0),
+            badge_h: with_badge.then(|| Live::new(18.0)),
+            smoothed,
+        },
+        exterior_live_view,
+        (520.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_wheel_glide(false);
+    rt
+}
+
 #[test]
 fn resting_exterior_live_size_admits_bounded_remount_with_exact_parity() {
-    struct App {
-        sidebar_w: Live<f32>,
-        badge_h: Live<f32>,
-    }
-
-    fn view(s: &App, _: &mut Cx<App>) -> El {
-        let list = col()
-            .key("rows")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                300,
-                28.0,
-                |_: &App, i| Cow::Owned(format!("ext-rest-{i}")),
-                |_: &App, i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
-            );
-        col()
-            .size(520.0, 300.0)
-            .child(
-                row()
-                    .key("hdr")
-                    .w_full()
-                    .h(36.0)
-                    .child(
-                        col()
-                            .key("sidebar")
-                            .w(140.0)
-                            .h_full()
-                            .live_width(&s.sidebar_w)
-                            .child(text("Sidebar")),
-                    )
-                    .child(
-                        el().key("badge")
-                            .w(48.0)
-                            .h(18.0)
-                            .live_height(&s.badge_h),
-                    )
-                    .child(
-                        row()
-                            .key("hdr-tail")
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .h_full()
-                            .child(text("Header")),
-                    ),
-            )
-            .child(
-                col()
-                    .key("vp")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(list),
-            )
-    }
-
-    let make = || {
-        let mut rt = Runtime::new(
-            App {
-                sidebar_w: Live::new(140.0),
-                badge_h: Live::new(18.0),
-            },
-            view,
-            (520.0, 300.0),
-            Env::new(true, 1.0),
-        );
-        rt.set_wheel_glide(false);
-        rt
-    };
-
-    let mut rt_cand = make();
-    let mut rt_ref = make();
+    let mut rt_cand = make_exterior_live_rt(true, false);
+    let mut rt_ref = make_exterior_live_rt(true, false);
     rt_ref.set_remount_layout_boundary(false);
     rt_cand.frame(0.0);
     rt_ref.frame(0.0);
@@ -688,81 +682,11 @@ fn resting_exterior_live_size_admits_bounded_remount_with_exact_parity() {
 
 #[test]
 fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
-    struct App {
-        sidebar_w: Live<f32>,
-        smoothed: bool,
-    }
-
-    fn view(s: &App, _: &mut Cx<App>) -> El {
-        let mut sidebar = col()
-            .key("sidebar")
-            .w(140.0)
-            .h_full()
-            .child(text("Sidebar"));
-        sidebar = if s.smoothed {
-            sidebar.live_width(s.sidebar_w.smooth(Spring::new(0.25, 0.0)))
-        } else {
-            sidebar.live_width(&s.sidebar_w)
-        };
-        let list = col()
-            .key("rows")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                300,
-                28.0,
-                |_: &App, i| Cow::Owned(format!("ext-act-{i}")),
-                |_: &App, i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
-            );
-        col()
-            .size(520.0, 300.0)
-            .child(
-                row()
-                    .key("hdr")
-                    .w_full()
-                    .h(36.0)
-                    .child(sidebar)
-                    .child(
-                        row()
-                            .key("hdr-tail")
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .h_full()
-                            .child(text("Header")),
-                    ),
-            )
-            .child(
-                col()
-                    .key("vp")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(list),
-            )
-    }
-
-    let make = |smoothed: bool| {
-        let mut rt = Runtime::new(
-            App {
-                sidebar_w: Live::new(140.0),
-                smoothed,
-            },
-            view,
-            (520.0, 300.0),
-            Env::new(true, 1.0),
-        );
-        rt.set_wheel_glide(false);
-        rt
-    };
-
     // Case A: unlatched dirty instant `live_width` publication during scroll remount must fail
     // closed (`ExteriorHazard`), then admit bounded remounts once latched and back at rest.
     {
-        let mut rt_cand = make(false);
-        let mut rt_ref = make(false);
+        let mut rt_cand = make_exterior_live_rt(false, false);
+        let mut rt_ref = make_exterior_live_rt(false, false);
         rt_ref.set_remount_layout_boundary(false);
         rt_cand.frame(0.0);
         rt_ref.frame(0.0);
@@ -835,8 +759,8 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
     // Case B: active smoothed `live_width` spring (`live_size_springs == true` with `Bound::seen`
     // already caught up) must fail closed (`ExteriorHazard`), then re-admit once settled.
     {
-        let mut rt_cand = make(true);
-        let mut rt_ref = make(true);
+        let mut rt_cand = make_exterior_live_rt(false, true);
+        let mut rt_ref = make_exterior_live_rt(false, true);
         rt_ref.set_remount_layout_boundary(false);
         rt_cand.frame(0.0);
         rt_ref.frame(0.0);
@@ -918,6 +842,142 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
                 rt_cand.stats
             );
             assert_eq!(rt_cand.stats.remount_cross_boundary_reasons.exterior_hazard, 0);
+        }
+    }
+}
+
+#[test]
+fn empty_remount_admits_resting_exterior_live_size_while_protected_roles_fail_closed() {
+    #[derive(Clone, Copy)]
+    enum Placement {
+        ExteriorResting,
+        AncestorSpine,
+        Scrollport,
+        InteriorRow,
+    }
+
+    struct LiveItems {
+        keys: Vec<String>,
+        version: Cell<u64>,
+        live_w: Option<Live<f32>>,
+    }
+
+    impl VirtualItems for LiveItems {
+        fn version(&self) -> u64 {
+            self.version.get()
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.keys.clone()
+        }
+
+        fn build(&self, key: &str) -> El {
+            let mut r = row()
+                .w_full()
+                .h(22.0)
+                .child(text(key.to_owned()).font(TextStyle::new(12.0, 400.0)));
+            if key == "it-0"
+                && let Some(lw) = &self.live_w
+            {
+                r = r.live_width(lw);
+            }
+            r
+        }
+    }
+
+    struct App {
+        items: Rc<LiveItems>,
+        live_w: Live<f32>,
+        placement: Placement,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut sidebar = col().key("sidebar").w(120.0).h_full().child(text("Side"));
+        if matches!(s.placement, Placement::ExteriorResting) {
+            sidebar = sidebar.live_width(&s.live_w);
+        }
+        let mut vp = col()
+            .key("vp")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                col()
+                    .key("items")
+                    .w_full()
+                    .virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>),
+            );
+        if matches!(s.placement, Placement::Scrollport) {
+            vp = vp.live_width(&s.live_w);
+        }
+        let mut shell = col().key("shell").w_full().grow(1.0).min_h(0.0).child(vp);
+        if matches!(s.placement, Placement::AncestorSpine) {
+            shell = shell.live_width(&s.live_w);
+        }
+        col()
+            .size(420.0, 260.0)
+            .child(row().key("hdr").w_full().h(32.0).child(sidebar).child(text("Header")))
+            .child(shell)
+    }
+
+    for (label, placement, expected_kind) in [
+        ("exterior-resting", Placement::ExteriorResting, "remount_empty"),
+        ("ancestor-spine", Placement::AncestorSpine, "remount_full"),
+        ("scrollport", Placement::Scrollport, "remount_full"),
+        ("interior-row", Placement::InteriorRow, "remount_full"),
+    ] {
+        let make = || {
+            let init_w = if matches!(placement, Placement::ExteriorResting) { 120.0 } else { 420.0 };
+            let live_w = Live::new(init_w);
+            let items = Rc::new(LiveItems {
+                keys: vec!["it-0".into(), "it-1".into(), "it-2".into()],
+                version: Cell::new(1),
+                live_w: matches!(placement, Placement::InteriorRow).then(|| live_w.clone()),
+            });
+            let mut rt = Runtime::new(
+                App {
+                    items: Rc::clone(&items),
+                    live_w,
+                    placement,
+                },
+                view,
+                (420.0, 260.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_wheel_glide(false);
+            (rt, items)
+        };
+
+        let (mut rt_cand, cand_items) = make();
+        let (mut rt_ref, ref_items) = make();
+        rt_ref.set_remount_layout_boundary(false);
+        rt_cand.frame(0.0);
+        rt_ref.frame(0.0);
+        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+        let rebuilds0 = rt_cand.stats.rebuilds;
+        let remounts0 = rt_cand.stats.remounts;
+        rt_cand.stats.bounded_remounts = 0;
+
+        cand_items.version.set(cand_items.version.get() + 1);
+        ref_items.version.set(ref_items.version.get() + 1);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+
+        assert_bit_exact_parity(&rt_cand, &rt_ref, (420.0, 260.0), 1.0, label);
+        assert_eq!(rt_cand.stats.rebuilds, rebuilds0, "{label}: must stay on Remount");
+        assert_eq!(rt_cand.stats.remounts, remounts0 + 1, "{label}: expected 1 remount");
+        assert_eq!(rt_cand.stats.bounded_remounts, 0, "{label}: empty remount must not bump bounded_remounts");
+        assert_eq!(
+            rt_cand.stats.layout_commit_kind,
+            Some(expected_kind),
+            "{label}: unexpected layout_commit_kind"
+        );
+        if expected_kind == "remount_empty" {
+            assert_eq!(rt_cand.stats.layout_solver_visits, 0, "{label}: must skip Taffy solve");
         }
     }
 }
