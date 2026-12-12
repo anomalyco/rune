@@ -31,6 +31,8 @@ mod pose;
 #[cfg(test)]
 mod pose_focus_hold_tests;
 #[cfg(test)]
+mod sticky_pose_tests;
+#[cfg(test)]
 mod timeline_pose_tests;
 mod touch_pose;
 #[cfg(test)]

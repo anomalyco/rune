@@ -167,11 +167,32 @@ impl RuntimeCore {
                 if j > root_idx && c.scroll_chrome.is_some() {
                     pose_blocked = true;
                 }
-                if c.sticky.is_some()
-                    || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
+                if (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
                     || node.is_portal_surface()
                 {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
+                }
+                if c.sticky.is_some() {
+                    if !self.is_phase_a_sticky_top_candidate(root_idx, j) {
+                        traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
+                    } else if !node.hidden() {
+                        let phase_ok = self.scroll.scrolls.get(&self.tree.nodes[root_idx].id).is_some_and(|st| {
+                            let drawn_y = match st.drawn {
+                                crate::runtime::PixelHold::Unseen => None,
+                                _ => Some(st.drawn.y()),
+                            };
+                            matches!(
+                                self.sticky_top_phase_for_node(root_idx, j, st.offset, drawn_y),
+                                Ok(
+                                    crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { .. }
+                                        | crate::runtime::scroll::sticky::StickyTopPhase::Pushed { .. }
+                                )
+                            )
+                        });
+                        if !phase_ok {
+                            pose_blocked = true;
+                        }
+                    }
                 }
                 if let Some(inp) = c.input.as_deref() {
                     if inp.edit.preedit().is_some() {

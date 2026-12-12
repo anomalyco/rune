@@ -695,3 +695,109 @@ fn repeated_identical_placeholder_images_do_not_misdetect_scroll_shift() {
     };
     assert_eq!(blit.delta(), (0, -48));
 }
+
+#[test]
+fn middle_slice_stationary_backdrop_blur_carves_and_moving_or_center_blur_fails_closed() {
+    let size = (1280u32, 720u32);
+    let clear = [0.06, 0.07, 0.09, 1.0];
+    let atlas = GlyphAtlas::default();
+    let vp_clip = [0.0, 48.0, 1260.0, 640.0];
+
+    let build_scene = |scroll_y: f32, blur_rect: Option<[f32; 4]>, thumb_y: f32| -> Vec<Instance> {
+        let mut out = Vec::new();
+        out.push(rect(0.0, 0.0, 1280.0, 48.0, [0.0; 4], [0.1, 0.1, 0.12, 1.0], NO_CLIP));
+        out.push(rect(0.0, 48.0, 1280.0, 672.0, [0.0; 4], clear, NO_CLIP));
+        for row in 0..40usize {
+            let y = 48.0 + row as f32 * 24.0 - scroll_y;
+            if y + 24.0 <= 48.0 || y >= 640.0 {
+                continue;
+            }
+            let shade = 0.12 + (row % 5) as f32 * 0.02;
+            out.push(rect(16.0, y + 2.0, 1228.0, 20.0, [4.0; 4], [shade, 0.14, 0.18, 1.0], vp_clip));
+            for col in 0..4usize {
+                out.push(glyph(
+                    32.0 + col as f32 * 160.0,
+                    y + 5.0,
+                    (row * 10 + col) as f32,
+                    vp_clip,
+                ));
+            }
+        }
+        if let Some(br) = blur_rect {
+            out.push(Instance {
+                rect: br,
+                params: [4.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+                clip: NO_CLIP,
+                ..Instance::zeroed()
+            });
+        }
+        // Trailing changing scrollbar thumb guarantees `suffix == 0`, placing the blur inside the
+        // differing middle slice (`prefix..suffix_start`).
+        out.push(rect(1268.0, thumb_y, 8.0, 48.0, [3.0; 4], [0.45, 0.48, 0.55, 1.0], NO_CLIP));
+        out
+    };
+
+    // 1. Stationary middle-slice bottom Jump pill (`y = 657..697`, `sigma = 4` -> expanded
+    //    `[505, 642, 775, 712]`) overlaps uncarved `init_src` (`y1 = 664`) while staying clear of
+    //    scrolled rows (`y1 <= 641`): carves cleanly off `dst_rect` and emits `Plan::ScrollBlit`.
+    let pill = [520.0, 657.0, 240.0, 40.0];
+    let blur_exp = [505u32, 642, 775, 712];
+    let f0 = build_scene(0.0, Some(pill), 80.0);
+    let f1 = build_scene(24.0, Some(pill), 104.0);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &f0, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::ScrollBlit { blit, draw, .. } =
+        dmg.plan_with(Some(&f0), &f1, size, clear, 1, atlas, [0.0; 2], true, false)
+    else {
+        panic!("stationary middle-slice bottom BackdropBlur must carve and emit Plan::ScrollBlit");
+    };
+    assert_eq!(blit.delta(), (0, -24));
+    let dst = [blit.dst_x, blit.dst_y, blit.dst_x + blit.width, blit.dst_y + blit.height];
+    let src = [blit.src_x, blit.src_y, blit.src_x + blit.width, blit.src_y + blit.height];
+    assert!(
+        intersect_rect(dst, blur_exp).is_none() && intersect_rect(src, blur_exp).is_none(),
+        "carved blit dst={dst:?} and src={src:?} must stay disjoint from blur {blur_exp:?}",
+    );
+    assert!(
+        draw.iter().all(|&[x, y, w, h]| intersect_rect([x, y, x + w, y + h], blur_exp).is_none()),
+        "draw rects {draw:?} must stay strictly disjoint from blur {blur_exp:?}",
+    );
+
+    // 2. Moving middle-slice BackdropBlur (`+1 px`) must fail closed to `Plan::All`.
+    let f1_moved = build_scene(24.0, Some([520.0, 658.0, 240.0, 40.0]), 104.0);
+    let mut dmg_m = Damage::default();
+    let _ = dmg_m.plan_with(None, &f0, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(
+            dmg_m.plan_with(Some(&f0), &f1_moved, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::All(_)
+        ),
+        "moving BackdropBlur must fail closed to Plan::All"
+    );
+
+    // 3. Unmatched/added BackdropBlur must fail closed to `Plan::All`.
+    let f0_none = build_scene(0.0, None, 80.0);
+    let mut dmg_u = Damage::default();
+    let _ = dmg_u.plan_with(None, &f0_none, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(
+            dmg_u.plan_with(Some(&f0_none), &f1, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::All(_)
+        ),
+        "newly added BackdropBlur must fail closed to Plan::All"
+    );
+
+    // 4. Center-overlapping stationary BackdropBlur over scrolling rows must fail closed.
+    let center_pill = [520.0, 320.0, 240.0, 40.0];
+    let c0 = build_scene(0.0, Some(center_pill), 80.0);
+    let c1 = build_scene(24.0, Some(center_pill), 104.0);
+    let mut dmg_c = Damage::default();
+    let _ = dmg_c.plan_with(None, &c0, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(
+            dmg_c.plan_with(Some(&c0), &c1, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::All(_)
+        ),
+        "center-overlapping BackdropBlur must fail closed to Plan::All"
+    );
+}
