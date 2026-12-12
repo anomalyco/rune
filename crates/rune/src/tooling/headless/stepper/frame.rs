@@ -5,11 +5,11 @@ use std::time::Duration;
 use crate::frame::host_step::prepare_gpu_resources;
 use crate::frame::stage::{FrameStage, StageGuard};
 use crate::render::surface_alpha::AlphaSurface;
-use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
-use crate::tooling::headless::rgba::HeadlessPixelFormat;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tooling::headless::timings::GpuTimer;
 use crate::tooling::headless::timings::{PassTimings, RenderPassTiming, sanitize_ms};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tooling::record::decode_readback_to_srgb_rgba8;
 
 use super::HeadlessStepper;
 
@@ -85,7 +85,8 @@ impl<S: 'static> HeadlessStepper<S> {
             || self.rt.core().has_pending_frame_captures()
             || self.rt.core().has_pending_after_presented()
         {
-            drop(self.execute_rendered_frame(dt, frame_index, time_s, is_first_frame)?);
+            self.shutter_accum.clear();
+            drop(self.execute_rendered_frame_inner(dt, frame_index, time_s, is_first_frame, true, false)?);
             return Ok(());
         }
         let _ = self.step_runtime_and_settle(dt, is_first_frame);
@@ -95,41 +96,59 @@ impl<S: 'static> HeadlessStepper<S> {
         self.shutter_accum.clear();
         self.rendered_any = true;
         #[cfg(not(target_arch = "wasm32"))]
-        { self.cached_raw_readback = None; }
+        {
+            self.target_has_readback_frame = false;
+            self.cached_raw_readback = None;
+        }
         Ok(())
     }
 
-    fn sync_blend_mode_if_needed(&mut self) {
-        if self.config.pixel_format == HeadlessPixelFormat::LinearRgba16F {
-            return;
+    fn sync_blend_mode_if_needed(&mut self) -> Result<(), String> {
+        let plan = self.capture_plan();
+        self.rt.set_srgb_blend(plan.srgb_blend);
+        if self.target_format == plan.render_format && self.renderer.srgb_blend() == plan.srgb_blend {
+            return Ok(());
         }
-        let rt_srgb = self.rt.srgb_blend();
-        if self.renderer.srgb_blend() == rt_srgb {
-            return;
+        if let Some(driver) = self.gpu_sink.as_mut()
+            && let Err(err) = driver.finish_in_flight(&self.gpu.device)
+        {
+            self.sink_failed = true;
+            return Err(err);
         }
-        let new_format = if rt_srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
-        if self.target_format != new_format {
-            self.target_format = new_format;
-            crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, new_format, self.rt.core_mut());
-            self.target = Offscreen::with_format(&self.gpu.device, self.wp, self.hp, new_format);
+        if self.target_format != plan.render_format {
+            self.target_format = plan.render_format;
+            crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, plan.render_format, self.rt.core_mut());
+            self.target = self.make_target(self.wp, self.hp);
             if self.alpha.is_some() {
-                self.alpha = Some(AlphaSurface::new(&self.gpu.device, new_format, (self.wp, self.hp)));
+                self.alpha = Some(AlphaSurface::new(&self.gpu.device, plan.render_format, (self.wp, self.hp)));
             }
         }
-        self.renderer.set_srgb_blend(rt_srgb);
+        self.renderer.set_srgb_blend(plan.srgb_blend);
+        Ok(())
     }
 
     pub(in crate::tooling::headless) fn execute_rendered_frame(&mut self, dt: f64, frame_index: u64, time_s: f64, is_first_frame: bool) -> Result<PassTimings, String> {
         self.shutter_accum.clear();
-        self.execute_rendered_frame_inner(dt, frame_index, time_s, is_first_frame, true)
+        self.execute_rendered_frame_inner(dt, frame_index, time_s, is_first_frame, true, true)
     }
 
-    pub(in crate::tooling::headless) fn execute_rendered_frame_inner(&mut self, dt: f64, frame_index: u64, time_s: f64, is_first_frame: bool, record: bool) -> Result<PassTimings, String> {
+    pub(in crate::tooling::headless) fn execute_rendered_frame_inner(
+        &mut self,
+        dt: f64,
+        frame_index: u64,
+        time_s: f64,
+        is_first_frame: bool,
+        record: bool,
+        deliver_sinks: bool,
+    ) -> Result<PassTimings, String> {
         if self.gpu.is_lost() {
             return Err("GPU device was lost during headless stepping".into());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        { self.cached_raw_readback = None; }
+        {
+            self.cached_raw_readback = None;
+            self.target_has_readback_frame = false;
+        }
         self.stage_acc.borrow_mut().reset();
         let frame_start = crate::time::now();
         let mut frame_scope = self.observability.enter_frame(&mut self.reports);
@@ -139,7 +158,11 @@ impl<S: 'static> HeadlessStepper<S> {
             let _runtime = StageGuard::enter(FrameStage::Runtime);
             self.step_runtime_and_settle(dt, is_first_frame)
         };
-        self.sync_blend_mode_if_needed();
+        if let Err(err) = self.sync_blend_mode_if_needed() {
+            frame_scope.end();
+            self.reports.end_attempt(saved_attempt);
+            return Err(err);
+        }
         let update_ms = sanitize_ms(frame_start.elapsed().as_secs_f64() * 1000.0);
 
         let upload_start = crate::time::now();
@@ -150,89 +173,170 @@ impl<S: 'static> HeadlessStepper<S> {
         }
         let upload_ms = sanitize_ms(upload_start.elapsed().as_secs_f64() * 1000.0);
 
-        let encode_start = crate::time::now();
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let out_view = &self.target.view;
-        let view = self.alpha.as_ref().map_or(out_view, |a| &a.view);
-        let has_comp = self.comp.is_some();
-        let draw_start = crate::time::now();
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut recorded_gpu_timestamps = false;
-        {
-            let _encode = StageGuard::enter(FrameStage::Encode);
-            if let Some(comp) = self.comp.as_deref_mut() {
-                let _ = crate::frame::compositor::render(
-                    Some(comp),
-                    &mut self.rt,
-                    crate::frame::compositor::CompositorArgs {
-                        device: &self.gpu.device,
-                        queue: &self.gpu.queue,
-                        encoder: &mut encoder,
-                        target: view,
-                        format: self.target_format,
-                        size: (self.wp, self.hp),
-                        dt,
-                        update_ms,
-                        ui: &mut self.renderer,
-                    },
-                );
-            } else {
-                let rt_core = self.rt.core_mut();
-                let clear = rt_core.clear_color_for([self.wp as f32, self.hp as f32]);
-                self.renderer.set_fade_stops(rt_core.fade_stops());
-                self.renderer.set_element_shaders(rt_core.element_shaders());
-                self.renderer.set_layer_masks(rt_core.layer_masks());
-                self.renderer.set_layer_motion_blurs(rt_core.layer_motion_blurs());
-                self.renderer.set_layer_drop_shadows(rt_core.layer_drop_shadows());
-                self.renderer.set_backdrop_filters(rt_core.backdrop_filters());
-                self.renderer.prepare_ui(
-                    &self.gpu.device,
-                    &self.gpu.queue,
-                    &mut rt_core.text.atlas,
-                    &rt_core.instances,
-                    (self.wp, self.hp),
-                );
-                #[cfg(not(target_arch = "wasm32"))]
-                let timestamps = self.gpu_timer.as_ref().map(GpuTimer::pass_writes);
-                #[cfg(target_arch = "wasm32")]
-                let timestamps = None;
-                #[cfg(not(target_arch = "wasm32"))]
-                { recorded_gpu_timestamps = timestamps.is_some(); }
-                self.renderer.draw_timed(&mut encoder, view, clear, timestamps);
+        let hdr_encode = self.has_hdr_gpu_encode();
+        let want_cpu_sink = deliver_sinks && self.frame_sink.is_some();
+        let sink_index = self.sink_frame_index;
+        let acquired = if deliver_sinks && self.gpu_sink.is_some() {
+            let encode = self.gpu_encode();
+            let plan = self.capture_plan();
+            let srgb_blend = self.renderer.srgb_blend();
+            let mut required_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            if !hdr_encode && want_cpu_sink {
+                required_usage |= wgpu::TextureUsages::COPY_SRC;
             }
-        }
-        let draw_ms = sanitize_ms(draw_start.elapsed().as_secs_f64() * 1000.0);
-
-        let alpha_ms = self.alpha.as_ref().map(|alpha| {
-            let alpha_start = crate::time::now();
-            alpha.draw(&mut encoder, out_view);
-            sanitize_ms(alpha_start.elapsed().as_secs_f64() * 1000.0)
-        });
-
-        let captures = self.rt.core_mut().take_frame_captures();
-        let capture_batch = if !captures.is_empty() {
-            let src_texture = self.alpha.as_ref().map_or(self.target.texture(), AlphaSurface::texture);
-            let can_copy = src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
-            crate::frame::capture::encode_gpu_captures(
-                &self.gpu.device,
-                &mut encoder,
-                src_texture,
-                can_copy,
-                self.target_format,
-                self.rt.srgb_blend(),
-                (self.wp, self.hp),
-                self.config.scale,
-                captures,
-                &mut |id, res| self.rt.core_mut().answer_frame_capture(id, res),
-            )
+            let request = crate::tooling::GpuFrameRequest {
+                width: self.wp,
+                height: self.hp,
+                scale: self.config.scale,
+                index: sink_index,
+                time_s,
+                format: plan.sink_format,
+                color: encode.color_info(plan.sink_format, srgb_blend),
+                required_usage,
+            };
+            match self
+                .gpu_sink
+                .as_mut()
+                .expect("checked gpu_sink.is_some()")
+                .acquire(&self.gpu.device, request)
+            {
+                Ok(frame) => Some(frame),
+                Err(err) => {
+                    self.sink_failed = true;
+                    frame_scope.end();
+                    self.reports.end_attempt(saved_attempt);
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
 
-        self.target.copy(&mut encoder);
+        let encode_start = crate::time::now();
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let has_comp = self.comp.is_some();
+        let draw_start = crate::time::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut recorded_gpu_timestamps = false;
+        let (draw_ms, alpha_ms, capture_batch, copied_to_target) = {
+            let (out_texture, out_view) = match acquired.as_ref() {
+                Some(gf) if !hdr_encode => (&gf.texture, &gf.view),
+                _ => (self.target.texture(), &self.target.view),
+            };
+            let view = self.alpha.as_ref().map_or(out_view, |a| &a.view);
+            {
+                let _encode = StageGuard::enter(FrameStage::Encode);
+                if let Some(comp) = self.comp.as_deref_mut() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let bracketed = self
+                        .gpu_timer
+                        .as_ref()
+                        .is_some_and(|timer| timer.write_begin(&mut encoder));
+                    let _ = crate::frame::compositor::render(
+                        Some(comp),
+                        &mut self.rt,
+                        crate::frame::compositor::CompositorArgs {
+                            device: &self.gpu.device,
+                            queue: &self.gpu.queue,
+                            encoder: &mut encoder,
+                            target: view,
+                            format: self.target_format,
+                            size: (self.wp, self.hp),
+                            dt,
+                            update_ms,
+                            ui: &mut self.renderer,
+                        },
+                    );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if bracketed && let Some(timer) = self.gpu_timer.as_ref() {
+                        timer.write_end(&mut encoder);
+                        recorded_gpu_timestamps = true;
+                    }
+                } else {
+                    let rt_core = self.rt.core_mut();
+                    let clear = rt_core.clear_color_for([self.wp as f32, self.hp as f32]);
+                    self.renderer.set_fade_stops(rt_core.fade_stops());
+                    self.renderer.set_element_shaders(rt_core.element_shaders());
+                    self.renderer.set_layer_masks(rt_core.layer_masks());
+                    self.renderer.set_layer_motion_blurs(rt_core.layer_motion_blurs());
+                    self.renderer.set_layer_drop_shadows(rt_core.layer_drop_shadows());
+                    self.renderer.set_backdrop_filters(rt_core.backdrop_filters());
+                    self.renderer.prepare_ui(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        &mut rt_core.text.atlas,
+                        &rt_core.instances,
+                        (self.wp, self.hp),
+                    );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let timestamps = self.gpu_timer.as_ref().map(GpuTimer::pass_writes);
+                    #[cfg(target_arch = "wasm32")]
+                    let timestamps = None;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { recorded_gpu_timestamps = timestamps.is_some(); }
+                    self.renderer.draw_timed(&mut encoder, view, clear, timestamps);
+                }
+            }
+            let draw_ms = sanitize_ms(draw_start.elapsed().as_secs_f64() * 1000.0);
+
+            let alpha_ms = self.alpha.as_ref().map(|alpha| {
+                let alpha_start = crate::time::now();
+                alpha.draw(&mut encoder, out_view);
+                sanitize_ms(alpha_start.elapsed().as_secs_f64() * 1000.0)
+            });
+
+            let captures = self.rt.core_mut().take_frame_captures();
+            let capture_batch = if !captures.is_empty() {
+                let src_texture = self.alpha.as_ref().map_or(out_texture, AlphaSurface::texture);
+                let can_copy = src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
+                crate::frame::capture::encode_gpu_captures(
+                    &self.gpu.device,
+                    &mut encoder,
+                    src_texture,
+                    can_copy,
+                    self.target_format,
+                    self.rt.srgb_blend(),
+                    (self.wp, self.hp),
+                    self.config.scale,
+                    captures,
+                    &mut |id, res| self.rt.core_mut().answer_frame_capture(id, res),
+                )
+            } else {
+                None
+            };
+
+            let copied_to_target = if acquired.is_some() && !hdr_encode {
+                if want_cpu_sink {
+                    encoder.copy_texture_to_texture(
+                        out_texture.as_image_copy(),
+                        self.target.texture().as_image_copy(),
+                        wgpu::Extent3d { width: self.wp, height: self.hp, depth_or_array_layers: 1 },
+                    );
+                    self.target.copy(&mut encoder);
+                    self.target.has_readback()
+                } else {
+                    false
+                }
+            } else {
+                self.target.copy(&mut encoder);
+                self.target.has_readback()
+            };
+            (draw_ms, alpha_ms, capture_batch, copied_to_target)
+        };
+
         #[cfg(not(target_arch = "wasm32"))]
         if recorded_gpu_timestamps && let Some(timer) = self.gpu_timer.as_ref() {
             timer.resolve_into(&mut encoder);
+        }
+
+        if let (Some(gf), Some(driver)) = (acquired.as_ref(), self.gpu_sink.as_mut()) {
+            driver.encode_hdr_frame(&self.gpu.device, &self.gpu.queue, &mut encoder, &self.target.view, gf);
+            if let Err(err) = driver.before_submit(&mut encoder, &gf.request) {
+                self.sink_failed = true;
+                frame_scope.end();
+                self.reports.end_attempt(saved_attempt);
+                return Err(err);
+            }
         }
 
         let submit_start = crate::time::now();
@@ -243,6 +347,18 @@ impl<S: 'static> HeadlessStepper<S> {
         let submit_ms = sanitize_ms(submit_start.elapsed().as_secs_f64() * 1000.0);
         let encode_ms = sanitize_ms(upload_ms + encode_start.elapsed().as_secs_f64() * 1000.0);
         let encoded_stamp = self.reports.stamp();
+
+        if let Some(gf) = acquired
+            && let Some(driver) = self.gpu_sink.as_mut()
+        {
+            driver.submitted(&self.gpu.queue, gf);
+            if let Err(err) = driver.finish_in_flight(&self.gpu.device) {
+                self.sink_failed = true;
+                frame_scope.end();
+                self.reports.end_attempt(saved_attempt);
+                return Err(err);
+            }
+        }
 
         if let Some(batch) = capture_batch {
             for (id, res) in batch.finish_blocking(&self.gpu.device) {
@@ -264,6 +380,50 @@ impl<S: 'static> HeadlessStepper<S> {
         };
         #[cfg(target_arch = "wasm32")]
         let gpu_ms: Option<f64> = None;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.target_has_readback_frame = copied_to_target; }
+        #[cfg(target_arch = "wasm32")]
+        let _ = copied_to_target;
+        if want_cpu_sink {
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.sink_failed = true;
+                frame_scope.end();
+                self.reports.end_attempt(saved_attempt);
+                return Err("blocking GPU readback is unsupported on web".into());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let raw = self.target.read(&self.gpu.device);
+                let rgba = decode_readback_to_srgb_rgba8(
+                    raw.clone(),
+                    self.target_format,
+                    self.alpha.is_none(),
+                );
+                self.cached_raw_readback = Some(raw);
+                let captured = crate::tooling::CapturedFrame {
+                    width: self.wp,
+                    height: self.hp,
+                    scale: self.config.scale,
+                    index: sink_index,
+                    time_s,
+                    rgba,
+                };
+                if let Some(sink) = self.frame_sink.as_mut()
+                    && let Err(err) = sink.frame(captured)
+                {
+                    self.sink_failed = true;
+                    frame_scope.end();
+                    self.reports.end_attempt(saved_attempt);
+                    return Err(err);
+                }
+                self.frame_sink_used = true;
+            }
+        }
+        if deliver_sinks && (self.gpu_sink.is_some() || self.frame_sink.is_some()) {
+            self.sink_frame_index += 1;
+        }
 
         frame_scope.end();
         let cache_counts = self.rt.core().cache_counts();
@@ -325,5 +485,107 @@ impl<S: 'static> HeadlessStepper<S> {
             }
         }
         Ok(timings)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::tooling::headless) fn deliver_shuttered_sinks(
+        &mut self,
+        time_s: f64,
+    ) -> Result<(), String> {
+        if self.frame_sink.is_none() && self.gpu_sink.is_none() {
+            return Ok(());
+        }
+        let sink_index = self.sink_frame_index;
+        if self.frame_sink.is_some() {
+            let captured = crate::tooling::CapturedFrame {
+                width: self.wp,
+                height: self.hp,
+                scale: self.config.scale,
+                index: sink_index,
+                time_s,
+                rgba: self.shutter_accum.resolve_srgb_rgba8(),
+            };
+            if let Some(sink) = self.frame_sink.as_mut()
+                && let Err(err) = sink.frame(captured)
+            {
+                self.sink_failed = true;
+                return Err(err);
+            }
+            self.frame_sink_used = true;
+        }
+        if self.gpu_sink.is_some() {
+            let hdr_encode = self.has_hdr_gpu_encode();
+            let encode = self.gpu_encode();
+            let plan = self.capture_plan();
+            let srgb_blend = self.renderer.srgb_blend();
+            let required_usage = if hdr_encode {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
+            };
+            let request = crate::tooling::GpuFrameRequest {
+                width: self.wp,
+                height: self.hp,
+                scale: self.config.scale,
+                index: sink_index,
+                time_s,
+                format: plan.sink_format,
+                color: encode.color_info(plan.sink_format, srgb_blend),
+                required_usage,
+            };
+            let acquired = match self
+                .gpu_sink
+                .as_mut()
+                .expect("checked gpu_sink.is_some()")
+                .acquire(&self.gpu.device, request)
+            {
+                Ok(frame) => frame,
+                Err(err) => {
+                    self.sink_failed = true;
+                    return Err(err);
+                }
+            };
+            let bytes = self.shutter_accum.resolve_target_bytes(
+                self.target_format,
+                self.alpha.is_none(),
+                srgb_blend,
+            );
+            let bpp = self.target_format.block_copy_size(None).unwrap_or(4);
+            let upload_dst = if hdr_encode { self.target.texture() } else { &acquired.texture };
+            self.gpu.queue.write_texture(
+                upload_dst.as_image_copy(),
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.wp * bpp),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d { width: self.wp, height: self.hp, depth_or_array_layers: 1 },
+            );
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            if let Some(driver) = self.gpu_sink.as_mut() {
+                driver.encode_hdr_frame(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    &mut encoder,
+                    &self.target.view,
+                    &acquired,
+                );
+                if let Err(err) = driver.before_submit(&mut encoder, &acquired.request) {
+                    self.sink_failed = true;
+                    return Err(err);
+                }
+            }
+            let _ = self.gpu.queue.submit([encoder.finish()]);
+            if let Some(driver) = self.gpu_sink.as_mut() {
+                driver.submitted(&self.gpu.queue, acquired);
+                if let Err(err) = driver.finish_in_flight(&self.gpu.device) {
+                    self.sink_failed = true;
+                    return Err(err);
+                }
+            }
+        }
+        self.sink_frame_index += 1;
+        Ok(())
     }
 }

@@ -192,8 +192,15 @@ pub struct HeadlessStepperConfig {
     pub settle_passes: usize,
     /// Whether to invoke `App::on_ready` once after frame 0 completes. Defaults to `false`.
     pub run_on_ready: bool,
-    /// Whether to record hardware GPU timestamp queries (`wgpu::Features::TIMESTAMP_QUERY`) when
-    /// supported by the device. Defaults to `true`.
+    /// Whether to record hardware GPU timestamp queries when supported by the device. Defaults
+    /// to `true`.
+    ///
+    /// Default UI frames use render-pass timestamps (`wgpu::Features::TIMESTAMP_QUERY`). Frames
+    /// drawn by a custom [`Compositor`](crate::Compositor) bracket `Compositor::render` with
+    /// encoder-level timestamps and require both `wgpu::Features::TIMESTAMP_QUERY` and
+    /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS` (requested automatically by
+    /// [`HeadlessStepper::new`](super::HeadlessStepper::new) when supported by the adapter;
+    /// otherwise [`PassTimings::gpu_ms`](super::PassTimings::gpu_ms) degrades cleanly to `None`).
     pub gpu_timestamps: bool,
     /// Optional temporal supersampling (motion blur) shutter settings (`1..=64` subframes per
     /// captured frame, angle in `(0.0, 360.0]` degrees). `None` or `samples == 1` disables
@@ -274,7 +281,10 @@ impl HeadlessStepperConfig {
         self
     }
 
-    /// Enables or disables GPU hardware timestamp queries (when supported by the adapter).
+    /// Enables or disables GPU hardware timestamp queries (requiring
+    /// `wgpu::Features::TIMESTAMP_QUERY`, plus `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`
+    /// for custom [`Compositor`](crate::Compositor) frames; degrades cleanly to `None` when
+    /// unsupported).
     pub fn gpu_timestamps(mut self, enabled: bool) -> Self {
         self.gpu_timestamps = enabled;
         self
@@ -324,6 +334,17 @@ pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: wgpu::TextureFormat) 
                 out.push(crate::render::f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]])));
                 out.push(crate::render::f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]])));
                 out.push(crate::render::f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]])));
+            }
+            out
+        }
+        wgpu::TextureFormat::Rgb10a2Unorm => {
+            let mut out = Vec::with_capacity(raw.len());
+            for px in raw.as_chunks::<4>().0 {
+                let v = u32::from_le_bytes(*px);
+                out.push((v & 0x3ff) as f32 / 1023.0);
+                out.push(((v >> 10) & 0x3ff) as f32 / 1023.0);
+                out.push(((v >> 20) & 0x3ff) as f32 / 1023.0);
+                out.push(((v >> 30) & 0x3) as f32 / 3.0);
             }
             out
         }

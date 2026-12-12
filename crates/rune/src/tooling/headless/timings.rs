@@ -16,8 +16,10 @@ pub struct RenderPassTiming {
     pub name: String,
     /// CPU work/encoding duration for this pass group in milliseconds.
     pub cpu_ms: f64,
-    /// GPU execution duration in milliseconds from `wgpu::Features::TIMESTAMP_QUERY` when
-    /// supported by the adapter and recorded for this pass; `None` otherwise (`null` in JSON).
+    /// GPU execution duration in milliseconds from hardware timestamp queries when supported by
+    /// the device and recorded for this pass; `None` otherwise (`null` in JSON). Default UI
+    /// `"frame"` passes require `wgpu::Features::TIMESTAMP_QUERY`; custom `"compositor"` passes
+    /// additionally require `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`.
     pub gpu_ms: Option<f64>,
     /// Number of GPU render passes executed in this group (`0` for CPU-only upload/submit stages,
     /// `1 + extra_passes` for `"frame"`).
@@ -73,9 +75,15 @@ pub struct PassTimings {
     pub paint_ms: f64,
     /// CPU GPU-resource upload, command-encoding, and submission duration in milliseconds.
     pub encode_ms: f64,
-    /// Total GPU execution duration in milliseconds from hardware timestamp queries when
-    /// `wgpu::Features::TIMESTAMP_QUERY` is available, or `None` (`null` in JSON) when
-    /// unavailable or disabled.
+    /// Total GPU execution duration in milliseconds from hardware timestamp queries, or `None`
+    /// (`null` in JSON) when unavailable or disabled.
+    ///
+    /// Default UI frames use render-pass timestamp writes (`wgpu::Features::TIMESTAMP_QUERY`).
+    /// Frames drawn by a custom [`Compositor`](crate::Compositor) bracket `Compositor::render`
+    /// with encoder-level timestamp writes and therefore require both
+    /// `wgpu::Features::TIMESTAMP_QUERY` and `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`
+    /// (requested automatically by [`HeadlessStepper::new`](super::HeadlessStepper::new) when
+    /// supported by the adapter).
     pub gpu_ms: Option<f64>,
     /// Number of draw instances submitted for this frame (`rt.instances.len()`).
     pub instance_count: u32,
@@ -426,13 +434,15 @@ impl StageAccumulator {
     }
 }
 
-/// Single-frame GPU render-pass timestamp query helper backed by `wgpu::Features::TIMESTAMP_QUERY`.
+/// Single-frame GPU timestamp query helper backed by `wgpu::Features::TIMESTAMP_QUERY` (and
+/// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS` when bracketing custom compositors).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct GpuTimer {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     read: wgpu::Buffer,
     period_ns: f32,
+    inside_encoders: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -440,9 +450,11 @@ impl GpuTimer {
     /// Allocates a 2-slot timestamp query set and staging buffer when `gpu` supports
     /// [`wgpu::Features::TIMESTAMP_QUERY`]; returns `None` otherwise.
     pub(super) fn new(gpu: &crate::render::Gpu) -> Option<Self> {
-        if !gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        let features = gpu.device.features();
+        if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
+        let inside_encoders = features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("rune-headless-pass-timestamps"),
             ty: wgpu::QueryType::Timestamp,
@@ -461,7 +473,7 @@ impl GpuTimer {
             mapped_at_creation: false,
         });
         let period_ns = gpu.queue.get_timestamp_period();
-        Some(Self { queries, resolve, read, period_ns })
+        Some(Self { queries, resolve, read, period_ns, inside_encoders })
     }
 
     /// Returns render-pass timestamp writes targeting slots `0` (begin) and `1` (end).
@@ -471,6 +483,23 @@ impl GpuTimer {
             beginning_of_pass_write_index: Some(0),
             end_of_pass_write_index: Some(1),
         }
+    }
+
+    /// Encodes the start timestamp (slot `0`) directly on `encoder` when the device supports
+    /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`. Returns `true` if written.
+    pub(super) fn write_begin(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        if !self.inside_encoders {
+            return false;
+        }
+        encoder.write_timestamp(&self.queries, 0);
+        true
+    }
+
+    /// Encodes the end timestamp (slot `1`) directly on `encoder`. Must only be called after
+    /// [`Self::write_begin`] returned `true`.
+    pub(super) fn write_end(&self, encoder: &mut wgpu::CommandEncoder) {
+        debug_assert!(self.inside_encoders);
+        encoder.write_timestamp(&self.queries, 1);
     }
 
     /// Resolves query slots `0..2` and copies the 16-byte result into the mappable staging buffer.
@@ -492,7 +521,13 @@ impl GpuTimer {
         };
         self.read.unmap();
         let [begin, end] = ticks?;
-        if end >= begin && (begin != 0 || end != 0) && self.period_ns.is_finite() && self.period_ns > 0.0 {
+        if end >= begin
+            && (begin != 0 || end != 0)
+            && begin != u64::MAX
+            && end != u64::MAX
+            && self.period_ns.is_finite()
+            && self.period_ns > 0.0
+        {
             Some((end - begin) as f64 * f64::from(self.period_ns) / 1e6)
         } else {
             None

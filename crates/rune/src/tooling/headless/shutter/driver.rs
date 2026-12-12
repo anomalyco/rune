@@ -336,6 +336,7 @@ impl<S: 'static> HeadlessStepper<S> {
                     sub_t,
                     is_first_frame && sub == 0,
                     false,
+                    false,
                 )?;
                 self.virtual_clock_s += sub_dt;
                 let raw = self.target.read(&self.gpu.device);
@@ -347,6 +348,7 @@ impl<S: 'static> HeadlessStepper<S> {
                 );
                 merge_shutter_timings(&mut combined, sub_timings, frame_index, nominal_time_s);
             }
+            self.deliver_shuttered_sinks(nominal_time_s)?;
             let timings = combined.unwrap_or(PassTimings { frame_index, time_s: nominal_time_s, ..PassTimings::default() });
             self.frame_index = frame_index;
             self.time_s = nominal_time_s;

@@ -208,6 +208,56 @@ fn stage_accumulator_tracks_nested_and_repeated_layout_and_paint_spans() {
     assert_eq!(acc.paint_ms(), 0.0);
 }
 
+#[test]
+fn stepper_capture_plan_and_rgb10a2_linear_decode() {
+    use super::gpu_sink::GpuSinkDriver;
+    use super::stepper::resolve_stepper_capture_plan;
+    use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
+    use crate::tooling::{CaptureEncode, CapturedGpuFrame, GpuFrameRequest, GpuFrameSink};
+
+    struct DummySink {
+        format: Option<wgpu::TextureFormat>,
+        encode: CaptureEncode,
+    }
+    impl GpuFrameSink for DummySink {
+        fn format(&self) -> Option<wgpu::TextureFormat> { self.format }
+        fn encode(&self) -> CaptureEncode { self.encode }
+        fn acquire(&mut self, _: &wgpu::Device, _: &GpuFrameRequest) -> Result<wgpu::Texture, String> {
+            Err("unused".into())
+        }
+        fn on_complete(&mut self, _: CapturedGpuFrame) -> Result<(), String> { Ok(()) }
+    }
+
+    let plan = resolve_stepper_capture_plan(None, HeadlessPixelFormat::SrgbRgba8, None);
+    assert_eq!((plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass), (OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, true, false));
+    let plan = resolve_stepper_capture_plan(None, HeadlessPixelFormat::SrgbRgba8, Some(false));
+    assert_eq!((plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass), (OFFSCREEN_FORMAT_LINEAR, OFFSCREEN_FORMAT_LINEAR, false, false));
+    let plan = resolve_stepper_capture_plan(None, HeadlessPixelFormat::LinearRgba16F, Some(true));
+    assert_eq!((plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass), (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float, false, false));
+
+    let drv_native = GpuSinkDriver::try_new(Box::new(DummySink { format: None, encode: CaptureEncode::Native }), 1).unwrap();
+    let plan = resolve_stepper_capture_plan(Some(&drv_native), HeadlessPixelFormat::LinearRgba16F, Some(true));
+    assert_eq!((plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass), (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float, false, false));
+
+    let drv_bgra = GpuSinkDriver::try_new(Box::new(DummySink { format: Some(wgpu::TextureFormat::Bgra8Unorm), encode: CaptureEncode::Native }), 1).unwrap();
+    let plan = resolve_stepper_capture_plan(Some(&drv_bgra), HeadlessPixelFormat::SrgbRgba8, Some(false));
+    assert_eq!((plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass), (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8Unorm, true, false));
+
+    let drv_pq = GpuSinkDriver::try_new(Box::new(DummySink { format: None, encode: CaptureEncode::pq(1000.0) }), 1).unwrap();
+    let plan = resolve_stepper_capture_plan(Some(&drv_pq), HeadlessPixelFormat::SrgbRgba8, Some(true));
+    assert_eq!((plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass), (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgb10a2Unorm, false, true));
+
+    assert!(GpuSinkDriver::try_new(Box::new(DummySink { format: Some(wgpu::TextureFormat::R8Unorm), encode: CaptureEncode::Native }), 1).is_err());
+
+    let packed = 1023u32 | (512u32 << 10) | (0u32 << 20) | (3u32 << 30);
+    let lin10 = decode_raw_to_linear_f32(&packed.to_le_bytes(), wgpu::TextureFormat::Rgb10a2Unorm);
+    assert_eq!(lin10.len(), 4);
+    assert!((lin10[0] - 1.0).abs() < 1e-4);
+    assert!((lin10[1] - 512.0 / 1023.0).abs() < 1e-4);
+    assert!(lin10[2].abs() < 1e-5);
+    assert!((lin10[3] - 1.0).abs() < 1e-4);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_tests {
     use std::sync::Arc;
@@ -547,5 +597,386 @@ mod gpu_tests {
             (i32::from(px[3]) - 128).abs() <= 3,
             "alpha must be ~128, got {px:?}"
         );
+    }
+
+    #[derive(Default)]
+    struct CpuSinkLog {
+        frames: Vec<crate::tooling::CapturedFrame>,
+        finish_calls: usize,
+    }
+
+    struct MockCpuSink {
+        log: Arc<std::sync::Mutex<CpuSinkLog>>,
+        fail_at: Option<usize>,
+        fail_finish: bool,
+    }
+
+    impl MockCpuSink {
+        fn new(log: Arc<std::sync::Mutex<CpuSinkLog>>) -> Self {
+            Self { log, fail_at: None, fail_finish: false }
+        }
+    }
+
+    impl crate::tooling::FrameSink for MockCpuSink {
+        fn frame(&mut self, frame: crate::tooling::CapturedFrame) -> Result<(), String> {
+            let idx = frame.index;
+            self.log.lock().unwrap().frames.push(frame);
+            if self.fail_at == Some(idx) {
+                return Err(format!("cpu sink failed at frame {idx}"));
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), String> {
+            self.log.lock().unwrap().finish_calls += 1;
+            if self.fail_finish {
+                return Err("cpu sink finish failed".into());
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct GpuSinkLog {
+        events: Vec<String>,
+        requests: Vec<crate::tooling::GpuFrameRequest>,
+        completed: Vec<(usize, wgpu::TextureFormat, crate::image::ColorInfo, f64)>,
+        finish_calls: usize,
+    }
+
+    struct MockGpuSink {
+        format: Option<wgpu::TextureFormat>,
+        log: Arc<std::sync::Mutex<GpuSinkLog>>,
+        pool: Vec<wgpu::Texture>,
+        fail_before_submit_at: Option<usize>,
+    }
+
+    impl MockGpuSink {
+        fn new(format: Option<wgpu::TextureFormat>, log: Arc<std::sync::Mutex<GpuSinkLog>>) -> Self {
+            Self { format, log, pool: Vec::new(), fail_before_submit_at: None }
+        }
+    }
+
+    impl crate::tooling::GpuFrameSink for MockGpuSink {
+        fn format(&self) -> Option<wgpu::TextureFormat> {
+            self.format
+        }
+
+        fn acquire(
+            &mut self,
+            device: &wgpu::Device,
+            request: &crate::tooling::GpuFrameRequest,
+        ) -> Result<wgpu::Texture, String> {
+            {
+                let mut log = self.log.lock().unwrap();
+                log.events.push(format!("acquire:{}", request.index));
+                log.requests.push(*request);
+            }
+            if let Some(pos) = self.pool.iter().position(|t| {
+                t.width() == request.width
+                    && t.height() == request.height
+                    && t.format() == request.format
+                    && t.usage().contains(request.required_usage)
+            }) {
+                return Ok(self.pool.swap_remove(pos));
+            }
+            Ok(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("stepper-mock-gpu-sink"),
+                size: wgpu::Extent3d {
+                    width: request.width,
+                    height: request.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: request.format,
+                usage: request.required_usage,
+                view_formats: &[],
+            }))
+        }
+
+        fn before_submit(
+            &mut self,
+            encoder: &mut wgpu::CommandEncoder,
+            request: &crate::tooling::GpuFrameRequest,
+        ) -> Result<(), String> {
+            encoder.insert_debug_marker("stepper-gpu-sink-before-submit");
+            self.log.lock().unwrap().events.push(format!("before_submit:{}", request.index));
+            if self.fail_before_submit_at == Some(request.index) {
+                return Err(format!("before_submit failed at frame {}", request.index));
+            }
+            Ok(())
+        }
+
+        fn on_complete(&mut self, frame: crate::tooling::CapturedGpuFrame) -> Result<(), String> {
+            {
+                let mut log = self.log.lock().unwrap();
+                log.events.push(format!("on_complete:{}", frame.index));
+                log.completed.push((frame.index, frame.format, frame.color, frame.time_s));
+            }
+            self.pool.push(frame.into_texture());
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), String> {
+            let mut log = self.log.lock().unwrap();
+            log.events.push("finish".into());
+            log.finish_calls += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stepper_frame_sink_delivers_per_step_and_preserves_readback() {
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let gpu = Arc::new(gpu);
+        let log = Arc::new(std::sync::Mutex::new(CpuSinkLog::default()));
+
+        let mut stepper = anim_app()
+            .frame_sink(MockCpuSink::new(Arc::clone(&log)))
+            .headless_stepper_with_gpu(Arc::clone(&gpu), HeadlessStepperConfig::default().fps(30.0).scale(1.0))
+            .expect("create stepper with frame_sink");
+
+        for i in 0..3usize {
+            let timings = stepper.step_frame().expect("step frame");
+            let rgba = stepper.read_rgba_buffer().expect("readback alongside frame_sink");
+            let guard = log.lock().unwrap();
+            assert_eq!(guard.frames.len(), i + 1, "frame_sink must fire synchronously on step {i}");
+            let f = &guard.frames[i];
+            assert_eq!(f.index, i);
+            assert_eq!(f.size(), (32, 24));
+            assert_eq!(f.scale, 1.0);
+            assert!((f.time_s - timings.time_s).abs() < 1e-9);
+            assert_eq!(f.rgba, rgba.bytes);
+        }
+        stepper.finish().expect("finish frame_sink");
+        assert_eq!(log.lock().unwrap().finish_calls, 1);
+
+        // Zero stepped frames leaves sink untouched on finish.
+        let unused_log = Arc::new(std::sync::Mutex::new(CpuSinkLog::default()));
+        let unused = anim_app()
+            .frame_sink(MockCpuSink::new(Arc::clone(&unused_log)))
+            .headless_stepper_with_gpu(Arc::clone(&gpu), HeadlessStepperConfig::default().scale(1.0))
+            .expect("create unused stepper");
+        unused.finish().expect("finish unused");
+        assert_eq!(unused_log.lock().unwrap().finish_calls, 0);
+
+        // Sink error skips finish().
+        let err_log = Arc::new(std::sync::Mutex::new(CpuSinkLog::default()));
+        let mut err_sink = MockCpuSink::new(Arc::clone(&err_log));
+        err_sink.fail_at = Some(1);
+        let mut err_stepper = anim_app()
+            .frame_sink(err_sink)
+            .headless_stepper_with_gpu(Arc::clone(&gpu), HeadlessStepperConfig::default().scale(1.0))
+            .expect("create err stepper");
+        err_stepper.step_frame().expect("frame 0 ok");
+        let err = err_stepper.step_frame().unwrap_err();
+        assert!(err.contains("cpu sink failed at frame 1"), "unexpected error: {err}");
+        err_stepper.finish().expect("finish after error is a no-op");
+        assert_eq!(err_log.lock().unwrap().finish_calls, 0);
+
+        // finish() error propagates cleanly.
+        let fin_log = Arc::new(std::sync::Mutex::new(CpuSinkLog::default()));
+        let mut fin_sink = MockCpuSink::new(Arc::clone(&fin_log));
+        fin_sink.fail_finish = true;
+        let mut fin_stepper = anim_app()
+            .frame_sink(fin_sink)
+            .headless_stepper_with_gpu(gpu, HeadlessStepperConfig::default().scale(1.0))
+            .expect("create fin stepper");
+        fin_stepper.step_frame().expect("frame 0 ok");
+        let fin_err = fin_stepper.finish().unwrap_err();
+        assert!(fin_err.contains("cpu sink finish failed"), "unexpected finish error: {fin_err}");
+        assert_eq!(fin_log.lock().unwrap().finish_calls, 1);
+    }
+
+    #[test]
+    fn stepper_gpu_frame_sink_fires_contract_standalone_and_alongside_cpu_sink() {
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let gpu = Arc::new(gpu);
+
+        // Standalone zero-readback GpuFrameSink.
+        let log = Arc::new(std::sync::Mutex::new(GpuSinkLog::default()));
+        let mut stepper = anim_app()
+            .gpu_frame_sink(MockGpuSink::new(None, Arc::clone(&log)))
+            .headless_stepper_with_gpu(Arc::clone(&gpu), HeadlessStepperConfig::default().fps(20.0).scale(1.0))
+            .expect("create stepper with gpu_frame_sink");
+
+        for i in 0..3usize {
+            stepper.step_frame().expect("step gpu sink frame");
+            let guard = log.lock().unwrap();
+            assert_eq!(
+                &guard.events[i * 3..(i + 1) * 3],
+                &[format!("acquire:{i}"), format!("before_submit:{i}"), format!("on_complete:{i}")],
+            );
+            assert_eq!(guard.requests[i].required_usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            assert!(!guard.requests[i].needs_copy_src());
+            assert_eq!(guard.completed[i].0, i);
+            assert!((guard.completed[i].3 - i as f64 / 20.0).abs() < 1e-9);
+        }
+        assert!(
+            stepper.read_rgba_buffer().is_err(),
+            "zero-readback gpu_frame_sink without companion frame_sink must not return stale pixels"
+        );
+        stepper.finish().expect("finish gpu sink");
+        assert_eq!(log.lock().unwrap().finish_calls, 1);
+
+        // Companion GpuFrameSink (Rgba16Float) + FrameSink requests COPY_SRC and delivers both.
+        let combo_gpu = Arc::new(std::sync::Mutex::new(GpuSinkLog::default()));
+        let combo_cpu = Arc::new(std::sync::Mutex::new(CpuSinkLog::default()));
+        let mut combo = anim_app()
+            .gpu_frame_sink(MockGpuSink::new(Some(wgpu::TextureFormat::Rgba16Float), Arc::clone(&combo_gpu)))
+            .frame_sink(MockCpuSink::new(Arc::clone(&combo_cpu)))
+            .headless_stepper_with_gpu(Arc::clone(&gpu), HeadlessStepperConfig::default().fps(20.0).scale(1.0))
+            .expect("create combo stepper");
+        for i in 0..2usize {
+            combo.step_frame().expect("step combo");
+            let rgba = combo.read_rgba_buffer().expect("readback with companion sinks");
+            let g = combo_gpu.lock().unwrap();
+            assert_eq!(g.requests[i].format, wgpu::TextureFormat::Rgba16Float);
+            assert!(g.requests[i].needs_copy_src());
+            assert_eq!(g.completed[i].1, wgpu::TextureFormat::Rgba16Float);
+            assert_eq!(g.completed[i].2.transfer, crate::image::Transfer::Linear);
+            let c = combo_cpu.lock().unwrap();
+            assert_eq!(c.frames.len(), i + 1);
+            assert_eq!(c.frames[i].rgba, rgba.bytes);
+        }
+        combo.finish().expect("finish combo");
+        assert_eq!(combo_gpu.lock().unwrap().finish_calls, 1);
+        assert_eq!(combo_cpu.lock().unwrap().finish_calls, 1);
+
+        // Unsupported format fails cleanly at build time; before_submit error skips finish().
+        let bad_log = Arc::new(std::sync::Mutex::new(GpuSinkLog::default()));
+        let bad = anim_app()
+            .gpu_frame_sink(MockGpuSink::new(Some(wgpu::TextureFormat::R8Unorm), bad_log))
+            .headless_stepper_with_gpu(Arc::clone(&gpu), HeadlessStepperConfig::default().scale(1.0));
+        let bad_err = bad.err().expect("R8Unorm must fail");
+        assert!(bad_err.contains("unsupported GpuFrameSink texture format"), "got {bad_err}");
+
+        let fail_log = Arc::new(std::sync::Mutex::new(GpuSinkLog::default()));
+        let mut fail_sink = MockGpuSink::new(None, Arc::clone(&fail_log));
+        fail_sink.fail_before_submit_at = Some(0);
+        let mut fail_stepper = anim_app()
+            .gpu_frame_sink(fail_sink)
+            .headless_stepper_with_gpu(gpu, HeadlessStepperConfig::default().scale(1.0))
+            .expect("create fail stepper");
+        let err = fail_stepper.step_frame().unwrap_err();
+        assert!(err.contains("before_submit failed"), "got {err}");
+        drop(fail_stepper);
+        assert_eq!(fail_log.lock().unwrap().finish_calls, 0);
+    }
+
+    #[test]
+    fn stepper_shutter_delivers_averaged_frames_to_gpu_and_cpu_sinks() {
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let gpu = Arc::new(gpu);
+        let gpu_log = Arc::new(std::sync::Mutex::new(GpuSinkLog::default()));
+        let cpu_log = Arc::new(std::sync::Mutex::new(CpuSinkLog::default()));
+
+        let mut stepper = anim_app()
+            .gpu_frame_sink(MockGpuSink::new(None, Arc::clone(&gpu_log)))
+            .frame_sink(MockCpuSink::new(Arc::clone(&cpu_log)))
+            .headless_stepper_with_gpu(
+                gpu,
+                HeadlessStepperConfig::default()
+                    .fps(30.0)
+                    .scale(1.0)
+                    .shutter(super::super::Shutter::new(4, 360.0)),
+            )
+            .expect("create shuttered stepper with sinks");
+
+        for i in 0..2usize {
+            stepper.step_frame().expect("step shuttered frame");
+            let rgba = stepper.read_rgba_buffer().expect("read shuttered rgba");
+            let g = gpu_log.lock().unwrap();
+            assert_eq!(g.completed.len(), i + 1, "subframes must not emit separately to gpu sink");
+            assert!(
+                g.requests[i].required_usage.contains(wgpu::TextureUsages::COPY_DST),
+                "shuttered native gpu sink must request COPY_DST for averaged upload",
+            );
+            let c = cpu_log.lock().unwrap();
+            assert_eq!(c.frames.len(), i + 1, "subframes must not emit separately to cpu sink");
+            assert_eq!(c.frames[i].rgba, rgba.bytes);
+        }
+        stepper.finish().expect("finish shuttered stepper");
+        assert_eq!(gpu_log.lock().unwrap().finish_calls, 1);
+        assert_eq!(cpu_log.lock().unwrap().finish_calls, 1);
+    }
+
+    struct DefaultUiCompositor;
+
+    impl crate::compose::Compositor<AnimState> for DefaultUiCompositor {
+        fn render(&mut self, f: &mut crate::compose::Frame<'_, AnimState>) {
+            f.draw_ui();
+        }
+    }
+
+    #[test]
+    fn stepper_compositor_records_gpu_ms_when_supported_and_degrades_cleanly() {
+        if !Gpu::test_adapter_available() {
+            return;
+        }
+
+        let mut baseline = HeadlessStepper::new(
+            anim_app(),
+            HeadlessStepperConfig::default().scale(1.0).gpu_timestamps(true),
+        )
+        .expect("baseline stepper");
+        let (base_rgba, base_timings) = baseline.step_and_read_rgba().expect("step baseline");
+
+        let mut comp_timed = HeadlessStepper::new(
+            anim_app().compositor(DefaultUiCompositor),
+            HeadlessStepperConfig::default().scale(1.0).gpu_timestamps(true),
+        )
+        .expect("compositor timed stepper");
+        let (comp_rgba, comp_timings) = comp_timed.step_and_read_rgba().expect("step compositor timed");
+        assert_eq!(comp_rgba.bytes, base_rgba.bytes);
+        let comp_pass = comp_timings
+            .passes
+            .iter()
+            .find(|p| p.name == "compositor")
+            .expect("expected compositor pass timing");
+        assert!(comp_pass.pass_count >= 1);
+        assert_eq!(comp_pass.gpu_ms, comp_timings.gpu_ms);
+
+        let has_encoder_ts = comp_timed.gpu().device.features().contains(
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+        );
+        if !has_encoder_ts {
+            assert!(comp_timings.gpu_ms.is_none(), "must degrade to None without TIMESTAMP_QUERY_INSIDE_ENCODERS");
+        } else if let Some(ms) = comp_timings.gpu_ms {
+            assert!(ms.is_finite() && ms >= 0.0, "unexpected compositor gpu_ms: {ms}");
+        } else if base_timings.gpu_ms.is_some() {
+            panic!("compositor gpu_ms should be recorded when device supports TIMESTAMP_QUERY_INSIDE_ENCODERS");
+        }
+
+        let mut comp_untimed = HeadlessStepper::new(
+            anim_app().compositor(DefaultUiCompositor),
+            HeadlessStepperConfig::default().scale(1.0).gpu_timestamps(false),
+        )
+        .expect("compositor untimed stepper");
+        let untimed = comp_untimed.step_frame().expect("step compositor untimed");
+        assert!(untimed.gpu_ms.is_none());
+        assert!(untimed.passes.iter().all(|p| p.gpu_ms.is_none()));
+
+        // Reusing a device that may lack TIMESTAMP_QUERY_INSIDE_ENCODERS degrades cleanly.
+        if let Some(gpu) = Gpu::test_headless() {
+            let gpu = Arc::new(gpu);
+            let has_both = gpu.device.features().contains(
+                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            );
+            let mut shared_comp = HeadlessStepper::with_gpu(
+                anim_app().compositor(DefaultUiCompositor),
+                gpu,
+                HeadlessStepperConfig::default().scale(1.0).gpu_timestamps(true),
+            )
+            .expect("compositor with_gpu stepper");
+            let t = shared_comp.step_frame().expect("step shared compositor");
+            if !has_both {
+                assert!(t.gpu_ms.is_none(), "must degrade cleanly to None without encoder timestamp feature");
+            } else if let Some(ms) = t.gpu_ms {
+                assert!(ms.is_finite() && ms >= 0.0);
+            }
+        }
     }
 }
