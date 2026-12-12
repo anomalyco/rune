@@ -45,6 +45,8 @@ pub(in crate::window) mod settle_pace;
 )]
 pub(in crate::window) use quiet::loop_step;
 #[cfg(test)]
+pub(in crate::window) use frame::macos_live_resize_transaction;
+#[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
 use quiet_app::{

@@ -565,6 +565,16 @@ impl PresentFlag {
         self.write()
     }
 
+    /// Applies a scoped `sync_resize` transition given whether a live Metal surface is attached.
+    /// Arming (`on == true`) without a surface is a no-op; clearing (`on == false`) always clears
+    /// `sync_resize` even if the surface disappeared mid-draw so the flag never latches permanently.
+    pub(crate) fn apply_sync_resize(&mut self, has_surface: bool, on: bool) -> Option<bool> {
+        if on && !has_surface {
+            return None;
+        }
+        self.sync_resize(on)
+    }
+
     fn write(&mut self) -> Option<bool> {
         let on = self.moving
             || self.materials

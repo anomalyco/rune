@@ -207,9 +207,19 @@ impl Materials {
     /// cross-display scale change) presents inside AppKit's current Core Animation transaction;
     /// clearing it right after restores async presentation unless live resize, materials, native
     /// views, dot cycles, a window move, or launch still need transactions.
-    pub(crate) fn set_sync_resize(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
-        if let Some(on) = self.update_flag(|f| f.sync_resize(on)) {
-            crate::platform::macos::present_with_transaction(surface, on);
+    ///
+    /// Clearing (`on == false`) updates `PresentFlag::sync_resize` unconditionally even when
+    /// `surface` disappeared mid-draw (such as failed surface recovery), preventing a permanently
+    /// latched transaction flag.
+    pub(crate) fn set_sync_resize(&mut self, surface: Option<&wgpu::Surface<'_>>, on: bool) {
+        let Some(write) = self.update_flag(|f| f.apply_sync_resize(surface.is_some(), on)) else {
+            return;
+        };
+        if let Some(surface) = surface {
+            crate::platform::macos::present_with_transaction(surface, write);
+        } else if let Some(metal) = self.metal.as_deref() {
+            // SAFETY: a live CAMetalLayer on the main thread.
+            unsafe { let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(write)]; }
         }
     }
 

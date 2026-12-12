@@ -158,6 +158,60 @@ impl Host {
         true
     }
 
+    /// Evaluates [`macos_resize_draw_action`] and executes the selected synchronous draw
+    /// (`LiveResize` or `SyncTransaction`) for `on_moved`, `on_resized`, and
+    /// `on_scale_factor_changed`, honoring `ResizeSync::Off`, visibility, launch, minimization,
+    /// zero-size, `FrameMove::Moving`, and re-entrancy guards uniformly. Returns `true` when a
+    /// synchronous draw ran (and `shell` was flushed), or `false` when the caller should defer to
+    /// `request_redraw()`.
+    #[cfg(target_os = "macos")]
+    fn run_macos_resize_draw(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        size: (u32, u32),
+        minimized: bool,
+        cancel_moving_on_live_resize: bool,
+    ) -> bool {
+        let Some(in_live_resize) = self
+            .win
+            .as_ref()
+            .map(|l| crate::platform::macos::in_live_resize(&l.window))
+        else {
+            return false;
+        };
+        match macos_resize_draw_action(MacResizeDrawInputs {
+            size,
+            in_live_resize,
+            reentrant: self.in_draw || self.in_sync_resize_draw,
+            shown: self.shown && self.life.shown() && !self.ime_waits,
+            uncovered: self.life.uncovered(),
+            minimized,
+            frame_moving: FrameMove::moving(&self.frame_move),
+            resize_sync: self.resize_sync.effective(),
+        }) {
+            MacResizeDraw::LiveResize => {
+                if cancel_moving_on_live_resize
+                    && FrameMove::take_moving(&mut self.frame_move).is_some()
+                    && let Some(l) = self.win.as_mut()
+                {
+                    l.present_with_transaction(false);
+                }
+                self.draw(true);
+                self.shell(event_loop);
+                true
+            }
+            MacResizeDraw::SyncTransaction => {
+                if self.draw_in_sync_resize_transaction() {
+                    self.shell(event_loop);
+                    true
+                } else {
+                    false
+                }
+            }
+            MacResizeDraw::RequestRedraw => false,
+        }
+    }
+
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_moved(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
@@ -169,17 +223,20 @@ impl Host {
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         let (chrome, titlebar) = (self.chrome, self.titlebar);
-        let record_reopen = |reopen: &mut crate::window::state::ReopenState, w: &Win, fit_height: bool| {
-            if self.life.shown() {
-                reopen.record_live(
-                    w.live_state(self.wayland),
-                    crate::window::state::reopen::use_physical_size(self.wayland),
-                    self.placement.is_none() && !self.wayland,
-                    !fit_height,
-                );
-            }
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let recorded_minimized = if self.life.shown() {
+            let live = l.live_state(self.wayland);
+            let live_minimized = live.minimized;
+            self.reopen.record_live(
+                live,
+                crate::window::state::reopen::use_physical_size(self.wayland),
+                self.placement.is_none() && !self.wayland,
+                !app.rt().host.fit_height(),
+            );
+            Some(live_minimized)
+        } else {
+            None
         };
-        record_reopen(&mut self.reopen, l, app.rt().host.fit_height());
         let scale_changed = (scale - app.rt().window_scale()).abs() > f32::EPSILON;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if !self.wayland && !scale_changed && chrome::sync_wm_state_core(app.rt_mut(), l) {
@@ -211,13 +268,14 @@ impl Host {
                 rt.set_viewport((target_w as f32 / scale, target_h as f32 / scale), scale);
                 sync_chrome_core(rt, l, chrome, titlebar);
                 #[cfg(target_os = "macos")]
+                if !self.run_macos_resize_draw(
+                    event_loop,
+                    (size.width, size.height),
+                    recorded_minimized.unwrap_or(false),
+                    false,
+                ) && let Some(l) = self.win.as_ref()
                 {
-                    if !self.draw_in_sync_resize_transaction()
-                        && let Some(l) = self.win.as_ref()
-                    {
-                        l.request_redraw();
-                    }
-                    self.shell(event_loop);
+                    l.request_redraw();
                 }
                 #[cfg(not(target_os = "macos"))]
                 l.request_redraw();
@@ -358,43 +416,13 @@ impl Host {
         // `request_redraw` stalls until the modal animation loop exits, leaving the old drawable
         // cropped or exposing an unpainted strip.
         #[cfg(target_os = "macos")]
-        {
-            let in_live_resize = crate::platform::macos::in_live_resize(&l.window);
-            let mac_minimized = recorded_minimized.unwrap_or(false);
-            match macos_resize_draw_action(MacResizeDrawInputs {
-                size: (size.width, size.height),
-                in_live_resize,
-                reentrant: self.in_draw || self.in_sync_resize_draw,
-                shown: self.shown && self.life.shown() && !self.ime_waits,
-                uncovered: self.life.uncovered(),
-                minimized: mac_minimized,
-                frame_moving: FrameMove::moving(&self.frame_move),
-                resize_sync: self.resize_sync.effective(),
-            }) {
-                MacResizeDraw::LiveResize => {
-                    if FrameMove::take_moving(&mut self.frame_move).is_some() {
-                        l.present_with_transaction(false);
-                    }
-                    self.draw(true);
-                    self.shell(event_loop);
-                    return;
-                }
-                MacResizeDraw::SyncTransaction => {
-                    if self.draw_in_sync_resize_transaction() {
-                        self.shell(event_loop);
-                        return;
-                    }
-                    if let Some(l) = self.win.as_mut() {
-                        l.request_redraw();
-                    }
-                    let _ = crate::window::frame_hold::step(
-                        &mut self.frame_hold,
-                        crate::window::FrameHoldEvent::Reset,
-                    );
-                    return;
-                }
-                MacResizeDraw::RequestRedraw => {}
-            }
+        if self.run_macos_resize_draw(
+            event_loop,
+            (size.width, size.height),
+            recorded_minimized.unwrap_or(false),
+            true,
+        ) {
+            return;
         }
         // Windows sizes the window in its own loop and shows the new size at once: the
         // swap chain just took it, so a frame drawn later would leave the old pixels
@@ -405,7 +433,9 @@ impl Host {
             self.shell(event_loop);
             return;
         }
-        l.request_redraw();
+        if let Some(l) = self.win.as_ref() {
+            l.request_redraw();
+        }
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland && self.options.transparent {
@@ -468,12 +498,21 @@ impl Host {
                 sync_chrome_core(rt, l, chrome, titlebar);
                 #[cfg(target_os = "macos")]
                 {
-                    if !self.draw_in_sync_resize_transaction()
-                        && let Some(l) = self.win.as_ref()
-                    {
-                        l.request_redraw();
+                    let mac_minimized = self.life.shown() && l.is_minimized_native();
+                    if !self.run_macos_resize_draw(
+                        event_loop,
+                        (size.width, size.height),
+                        mac_minimized,
+                        false,
+                    ) {
+                        if let Some(l) = self.win.as_ref() {
+                            l.request_redraw();
+                        }
+                        let _ = crate::window::frame_hold::step(
+                            &mut self.frame_hold,
+                            crate::window::FrameHoldEvent::Reset,
+                        );
                     }
-                    self.shell(event_loop);
                 }
                 #[cfg(not(target_os = "macos"))]
                 {

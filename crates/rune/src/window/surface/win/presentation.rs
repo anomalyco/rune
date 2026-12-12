@@ -443,8 +443,6 @@ impl Win {
     /// resumes immediately afterward when no other `PresentFlag` owner needs transactions.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn set_sync_resize_transaction(&mut self, on: bool) {
-        if let Some(surface) = &self.surface {
-            self.native.materials.set_sync_resize(surface, on);
-        }
+        self.native.materials.set_sync_resize(self.surface.as_ref(), on);
     }
 }
