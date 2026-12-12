@@ -93,24 +93,25 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
 
     // Windows/Linux Chromium discrete mouse wheel across browser zoom levels, unscaled HiDPI
     // (100% browser zoom at 1.25x/1.5x/2.0x OS scale), and OS line settings, plus macOS
-    // Chromium/Safari discrete mouse wheels.
+    // Chromium/Safari discrete mouse wheels. Ambiguous compound OS/zoom pairs keep `notch = true`
+    // and smooth-glide while reporting `ticks = None` rather than fabricating a guessed count.
     let cases = [
         // (delta_y, wheel_delta_y, scale, is_mac, expected_ticks)
-        (100.0_f32, -120.0_f32, 1.0_f32, false, -1.0_f32),  // 100% zoom, 3 lines
-        (100.0, -120.0, 1.25, false, -1.0),                 // 100% zoom, 1.25x OS HiDPI
-        (100.0, -120.0, 1.5, false, -1.0),                  // 100% zoom, 1.5x OS HiDPI
-        (100.0, -120.0, 2.0, false, -1.0),                  // 100% zoom, 2.0x OS HiDPI
-        (80.0, -96.0, 1.25, false, -1.0),                   // 125% browser zoom, 3 lines
-        (100.0 / 1.5, -80.0, 1.5, false, -1.0),             // 150% browser zoom, 3 lines
-        (100.0 / 1.4, -85.0, 1.4, false, -1.0),             // 140% browser zoom, 1 notch down
-        (-100.0 / 1.4, 85.0, 1.4, false, 1.0),              // 140% browser zoom, 1 notch up
-        (200.0 / 1.4, -171.0, 1.4, false, -2.0),            // 140% browser zoom, 2 notches down
-        (-200.0 / 1.4, 171.0, 1.4, false, 2.0),             // 140% browser zoom, 2 notches up
-        (33.33, -120.0, 1.0, false, -1.0),                  // 1-line OS setting
-        (200.0, -120.0, 1.0, false, -1.0),                  // 6-line OS setting
-        (200.0, -240.0, 2.0, false, -2.0),                  // coalesced 2-notch scroll (2.0x HiDPI)
-        (10.0, -120.0, 2.0, true, -1.0),                    // macOS Safari/Chrome discrete click
-        (53.0, -120.0, 2.0, true, -1.0),                    // macOS Chrome accelerated click
+        (100.0_f32, -120.0_f32, 1.0_f32, false, Some(-1.0_f32)), // 100% zoom, 3 lines
+        (100.0, -120.0, 1.25, false, Some(-1.0)),                // 100% zoom, 1.25x OS HiDPI
+        (100.0, -120.0, 1.5, false, Some(-1.0)),                 // 100% zoom, 1.5x OS HiDPI
+        (100.0, -120.0, 2.0, false, None),                       // 2x*100% vs 1x*200% (ambiguous k)
+        (80.0, -96.0, 1.25, false, Some(-1.0)),                  // 125% browser zoom, 3 lines
+        (100.0 / 1.5, -80.0, 1.5, false, Some(-1.0)),            // 150% browser zoom, 3 lines
+        (100.0 / 1.4, -85.0, 1.4, false, Some(-1.0)),            // 140% browser zoom, 1 notch down
+        (-100.0 / 1.4, 85.0, 1.4, false, Some(1.0)),             // 140% browser zoom, 1 notch up
+        (200.0 / 1.4, -171.0, 1.4, false, None),                 // 140% 2-notch (ambiguous with 2x*70%)
+        (-200.0 / 1.4, 171.0, 1.4, false, None),                 // 140% 2-notch up (ambiguous)
+        (33.33, -120.0, 1.0, false, Some(-1.0)),                 // 1-line OS setting
+        (200.0, -120.0, 1.0, false, Some(-1.0)),                 // 6-line OS setting
+        (200.0, -240.0, 2.0, false, None),                       // 2x HiDPI 2-notch (ambiguous k)
+        (10.0, -120.0, 2.0, true, None),                         // macOS 2x*100% vs 1x*200%
+        (53.0, -120.0, 2.0, true, None),                         // macOS accelerated click at 2x
     ];
     for (dy, wdy, scale, is_mac, expected_ticks) in cases {
         let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, is_mac);
@@ -118,7 +119,7 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
             input.notch && !input.precise,
             "expected notch for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}: {input:?}",
         );
-        assert_eq!(input.ticks, Some(expected_ticks));
+        assert_eq!(input.ticks, expected_ticks);
         assert!((input.dy + dy).abs() < 1e-3, "scroll distance must stay 1:1 with browser CSS px");
     }
 
@@ -128,6 +129,7 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
     rt.pointer_move(100.0, 100.0);
 
     let input = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 2.0, plain, false);
+    assert!(input.notch && !input.precise && input.ticks.is_none());
     assert_eq!(web_wheel(rt.core_mut(), input, false, false), (true, None));
     assert!(rt.frame(DT), "first frame after Chrome mouse-wheel notch must start WheelEase");
     assert_eq!(scroll_offset(&rt, "board").0, 0.0, "ease starts from rest on its first frame");
@@ -137,6 +139,7 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
 
     // Stacking a second notch mid-ease smoothly retargets to 180.0 (125% browser zoom 80 px notch).
     let second = web_px_input(0.0, 80.0, Some(0.0), Some(-96.0), 1.25, plain, false);
+    assert!(second.notch && !second.precise && second.ticks == Some(-1.0));
     assert_eq!(web_wheel(rt.core_mut(), second, false, false), (true, None));
     assert!(settle_frames(&mut rt, 60), "stacked web wheel ease must settle idle");
     assert!(
@@ -165,7 +168,7 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
 
     let step2 = 200.0_f32 / 1.4_f32;
     let second_140 = web_px_input(0.0, step2, Some(0.0), Some(-171.0), 1.4, plain, false);
-    assert!(second_140.notch && !second_140.precise && second_140.ticks == Some(-2.0));
+    assert!(second_140.notch && !second_140.precise && second_140.ticks.is_none());
     assert_eq!(web_wheel(rt_140.core_mut(), second_140, false, false), (true, None));
     assert!(settle_frames(&mut rt_140, 60), "stacked 140% zoom wheel ease must settle idle");
     let expected_140 = f64::from(step1) + f64::from(step2);
@@ -174,6 +177,21 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
         "expected landed target {expected_140}, got {:?}",
         scroll_offset(&rt_140, "board"),
     );
+
+    // Ambiguous compound scale (`2.75x * 140% = 3.85`, `wdy = -85`) still classifies as discrete
+    // and smoothly glides across multiple frames even though `ticks` is `None`.
+    let mut rt_385 = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 3.85));
+    rt_385.frame(0.0);
+    rt_385.pointer_move(100.0, 100.0);
+    let notch_385 = web_px_input(0.0, step1, Some(0.0), Some(-85.0), 3.85, plain, false);
+    assert!(notch_385.notch && !notch_385.precise && notch_385.ticks.is_none());
+    assert_eq!(web_wheel(rt_385.core_mut(), notch_385, false, false), (true, None));
+    assert!(rt_385.frame(DT), "2.75x*140% notch must start WheelEase");
+    assert!(rt_385.frame(DT));
+    let mid_385 = scroll_offset(&rt_385, "board").0;
+    assert!(mid_385 > 0.0 && mid_385 < f64::from(step1), "got {mid_385}");
+    assert!(settle_frames(&mut rt_385, 60));
+    assert!((scroll_offset(&rt_385, "board").0 - f64::from(step1)).abs() < 1e-2);
 
     // Dual-axis diagonal events (even exact 100/120 multiples with -120 wheelDelta on both axes)
     // and DOM_DELTA_PIXEL events without legacy wheelDelta fields must NEVER classify as notches.
@@ -486,33 +504,36 @@ fn latched_precise_trackpad_run_never_triggers_scroll_x_wheel() {
 }
 
 #[test]
-fn web_zoom_matrix_and_compound_hidpi_notches_recover_integer_ticks() {
+fn web_zoom_matrix_and_compound_hidpi_notches_recover_unambiguous_ticks() {
     let plain = Mods::default();
 
     // Full Chromium browser zoom matrix (67%..=200%) plus compound `(os_scale, browser_zoom)`
     // ratios on Windows/Linux and macOS Retina.
     let zoom_cases = [
         // (delta_y, wheel_delta_y, scale, is_mac, expected_ticks)
-        (100.0_f32 / 0.67, -179.0_f32, 0.67_f32, false, -1.0_f32), // 67% zoom
-        (100.0 / 0.75, -160.0, 0.75, false, -1.0),                 // 75% zoom
-        (100.0 / 0.8, -149.0, 0.8, false, -1.0),                   // 80% zoom (truncated lower ULP)
-        (100.0 / 0.8, -150.0, 0.8, false, -1.0),                   // 80% zoom (exact)
-        (100.0 / 0.9, -133.0, 0.9, false, -1.0),                   // 90% zoom
-        (100.0 / 1.1, -109.0, 1.1, false, -1.0),                   // 110% zoom
-        (100.0 / 1.25, -96.0, 1.25, false, -1.0),                  // 125% zoom
-        (100.0 / (4.0 / 3.0), -89.0, 4.0 / 3.0, false, -1.0),      // 133% zoom (truncated lower ULP)
-        (100.0 / (4.0 / 3.0), -90.0, 4.0 / 3.0, false, -1.0),      // 133% zoom (exact)
-        (100.0 / 1.33, -90.0, 1.33, false, -1.0),                  // 133% zoom (decimal 1.33)
-        (100.0 / 1.4, -85.0, 1.4, false, -1.0),                    // 140% zoom, 1 notch
-        (200.0 / 1.4, -171.0, 1.4, false, -2.0),                   // 140% zoom, 2 notches
-        (100.0 / 1.5, -80.0, 1.5, false, -1.0),                    // 150% zoom
-        (100.0 / 1.75, -68.0, 1.75, false, -1.0),                  // 175% zoom, 1 notch
-        (200.0 / 1.75, -137.0, 1.75, false, -2.0),                 // 175% zoom, 2 notches
-        (100.0 / 2.0, -60.0, 2.0, false, -1.0),                    // 200% zoom
+        (100.0_f32 / 0.67, -179.0_f32, 0.67_f32, false, Some(-1.0_f32)), // 67% zoom
+        (100.0 / 0.75, -160.0, 0.75, false, Some(-1.0)),                 // 75% zoom
+        (100.0 / 0.8, -149.0, 0.8, false, Some(-1.0)),                   // 80% zoom (lower ULP)
+        (100.0 / 0.8, -150.0, 0.8, false, Some(-1.0)),                   // 80% zoom (exact)
+        (100.0 / 0.9, -133.0, 0.9, false, Some(-1.0)),                   // 90% zoom
+        (100.0 / 1.1, -109.0, 1.1, false, Some(-1.0)),                   // 110% zoom
+        (100.0 / 1.25, -96.0, 1.25, false, Some(-1.0)),                  // 125% zoom
+        (100.0 / (4.0 / 3.0), -89.0, 4.0 / 3.0, false, Some(-1.0)),      // 133% zoom (lower ULP)
+        (100.0 / (4.0 / 3.0), -90.0, 4.0 / 3.0, false, Some(-1.0)),      // 133% zoom (exact)
+        (100.0 / 1.33, -90.0, 1.33, false, Some(-1.0)),                  // 133% zoom (decimal)
+        (100.0 / 1.4, -85.0, 1.4, false, Some(-1.0)),                    // 140% zoom, 1 notch
+        (200.0 / 1.4, -171.0, 1.4, false, None),                         // 140% zoom, 2 notches (ambiguous)
+        (100.0 / 1.5, -80.0, 1.5, false, Some(-1.0)),                    // 150% zoom
+        (100.0 / 1.75, -68.0, 1.75, false, Some(-1.0)),                  // 175% zoom, 1 notch
+        (200.0 / 1.75, -137.0, 1.75, false, None),                       // 175% zoom, 2 notches (ambiguous)
+        (100.0 / 2.0, -60.0, 2.0, false, Some(-1.0)),                    // 200% zoom
         // Compound (os_scale * browser_zoom)
-        (100.0 / 1.25, -96.0, 1.5 * 1.25, false, -1.0),  // Windows/Linux 150% OS * 125% zoom = 1.875
-        (100.0 / 1.4, -85.0, 1.25 * 1.4, false, -1.0),   // Windows/Linux 125% OS * 140% zoom = 1.75
-        (100.0 / 1.4, -85.0, 2.0 * 1.4, true, -1.0),     // macOS 2.0x Retina * 140% zoom = 2.8
+        (100.0 / 1.25, -96.0, 1.5 * 1.25, false, Some(-1.0)),  // Windows/Linux 1.5x * 125% = 1.875
+        (100.0 / 1.4, -85.0, 1.25 * 1.4, false, Some(-1.0)),   // Windows/Linux 1.25x * 140% = 1.75
+        (100.0 / 1.25, -96.0, 2.0 * 1.25, false, None),        // Windows/Linux 2x * 125% = 2.5 (ambiguous)
+        (100.0 / 1.4, -85.0, 2.0 * 1.4, false, None),          // Windows/Linux 2x * 140% = 2.8 (ambiguous)
+        (100.0 / 1.4, -85.0, 2.75 * 1.4, false, None),         // Windows/Linux 2.75x * 140% = 3.85 (ambiguous)
+        (100.0 / 1.4, -85.0, 2.0 * 1.4, true, None),           // macOS 2x Retina * 140% = 2.8 (ambiguous)
     ];
     for (dy, wdy, scale, is_mac, expected_ticks) in zoom_cases {
         let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, is_mac);
@@ -522,8 +543,20 @@ fn web_zoom_matrix_and_compound_hidpi_notches_recover_integer_ticks() {
         );
         assert_eq!(
             input.ticks,
-            Some(expected_ticks),
+            expected_ticks,
             "unexpected tick count for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}",
+        );
+    }
+
+    // Every single-notch browser zoom in 25%..=500% at 1x OS scale unambiguously recovers `-1.0`.
+    for zoom in BROWSER_ZOOMS {
+        let scale = zoom as f32;
+        let dy = (100.0 / zoom) as f32;
+        let wdy = -(120.0 / zoom).trunc() as f32;
+        let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, false);
+        assert!(
+            input.notch && !input.precise && input.ticks == Some(-1.0),
+            "expected unambiguous -1.0 at 1x OS zoom={zoom}, wdy={wdy}: {input:?}",
         );
     }
 
@@ -548,22 +581,126 @@ fn web_zoom_matrix_and_compound_hidpi_notches_recover_integer_ticks() {
 }
 
 #[test]
-fn web_truncation_boundary_trackpad_and_invalid_wheel_deltas_never_ease() {
+fn web_exhaustive_zoom_and_hidpi_matrix_never_misses_or_misreports_ticks() {
     let plain = Mods::default();
 
-    // Fast trackpad swipes hitting the `static_cast<int>(-3 * delta)` truncation boundary,
-    // same-sign deltas, and non-integer `wheelDelta` values must all stay precise with zero ease.
+    // Windows/Linux: OS scales 1.0..=5.0 in 0.25 steps (including 2.75) x all 26 browser zooms x k=1..=6.
+    for os_q in 4..=20 {
+        let os_scale = f64::from(os_q) * 0.25;
+        for zoom in BROWSER_ZOOMS {
+            let scale = (os_scale * zoom) as f32;
+            for k in 1..=6_i32 {
+                let dy = ((100.0 * f64::from(k)) / zoom) as f32;
+                let wdy = -((120.0 * f64::from(k)) / zoom).trunc() as f32;
+                let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, false);
+                assert!(
+                    input.notch && !input.precise,
+                    "missed notch at os={os_scale}, zoom={zoom}, k={k}, wdy={wdy}: {input:?}",
+                );
+                assert!(
+                    input.ticks.is_none_or(|t| t == -(k as f32)),
+                    "wrong ticks at os={os_scale}, zoom={zoom}, k={k}, wdy={wdy}: {:?}",
+                    input.ticks,
+                );
+            }
+        }
+    }
+
+    // macOS: backing scales 1x, 2x, 3x x all 26 browser zooms x k=1..=6 (zoom-truncated and unscaled).
+    for os_scale in [1.0_f64, 2.0, 3.0] {
+        for zoom in BROWSER_ZOOMS {
+            let scale = (os_scale * zoom) as f32;
+            for k in 1..=6_i32 {
+                let dy = ((100.0 * f64::from(k)) / zoom) as f32;
+                let wdy_zoomed = -((120.0 * f64::from(k)) / zoom).trunc() as f32;
+                let zoomed = web_px_input(0.0, dy, Some(0.0), Some(wdy_zoomed), scale, plain, true);
+                assert!(
+                    zoomed.notch && !zoomed.precise,
+                    "missed macOS zoomed notch at os={os_scale}, zoom={zoom}, k={k}: {zoomed:?}",
+                );
+                assert!(
+                    zoomed.ticks.is_none_or(|t| t == -(k as f32)),
+                    "wrong macOS zoomed ticks at os={os_scale}, zoom={zoom}, k={k}: {:?}",
+                    zoomed.ticks,
+                );
+
+                let wdy_safari = -120.0 * (k as f32);
+                let safari = web_px_input(0.0, 10.0 * (k as f32), Some(0.0), Some(wdy_safari), scale, plain, true);
+                assert!(
+                    safari.notch && !safari.precise,
+                    "missed macOS Safari notch at os={os_scale}, zoom={zoom}, k={k}: {safari:?}",
+                );
+                assert!(
+                    safari.ticks.is_none_or(|t| t == -(k as f32)),
+                    "wrong macOS Safari ticks at os={os_scale}, zoom={zoom}, k={k}: {:?}",
+                    safari.ticks,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn web_truncation_boundary_and_adversarial_continuous_deltas_never_ease() {
+    fn standalone_strip_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("strip")
+            .size(300.0, 100.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .child(el().w(900.0).h(100.0))
+    }
+
+    let plain = Mods::default();
+
+    // Tiny deltas, fractional high-resolution wheel deltas, non-3x continuous touchpad ratios,
+    // truncation-boundary trackpad swipes, same-sign deltas, and non-integer `wheelDelta` values
+    // must all stay precise (1:1 immediate vertical scroll, zero ease, never hijacked by
+    // `El::scroll_x_wheel(true)`).
     let cases = [
-        (40.0_f32 / 1.4, -85.0_f32, 1.4_f32), // 140% zoom fast 40 px trackpad swipe (`-3 * 28.57 = -85.71`)
-        (40.3, -120.0, 1.0),                  // 100% zoom truncation boundary (`-3 * 40.3 = -120.9`)
-        (100.0, 120.0, 1.0),                  // same-sign deltaY and wheelDeltaY
-        (100.0 / 1.4, -85.4, 1.4),            // non-integer wheelDeltaY
+        // (delta_y, wheel_delta_y, scale, is_mac)
+        // Tiny continuous deltas
+        (0.5_f32, -60.0_f32, 1.0_f32, false),
+        (0.5, -60.0, 2.0, false),
+        (0.5, -60.0, 1.0, true),
+        (0.5, -60.0, 2.0, true),
+        (0.5, -120.0, 1.0, false),
+        (2.5, -120.0, 1.0, false),
+        // Fractional high-resolution wheel deltas at 1.0x
+        (33.33, -40.0, 1.0, false),
+        (40.0, -48.0, 1.0, false),
+        (50.0, -60.0, 1.0, false),
+        (66.67, -80.0, 1.0, false),
+        (80.0, -96.0, 1.0, false),
+        // (50.0, -60.0) across fractional/zoom scales
+        (50.0, -60.0, 1.25, false),
+        (50.0, -60.0, 1.4, false),
+        (50.0, -60.0, 1.5, false),
+        (50.0, -60.0, 1.75, false),
+        // Fractional high-resolution wheel deltas at 2.0x
+        (33.33, -40.0, 2.0, false),
+        (40.0, -48.0, 2.0, false),
+        (66.67, -80.0, 2.0, false),
+        (80.0, -96.0, 2.0, false),
+        (12.5, -15.0, 2.0, false),
+        (25.0, -30.0, 2.0, false),
+        // Non-3x continuous ratios
+        (30.0, -60.0, 2.0, false),
+        (15.0, -60.0, 2.0, false),
+        (60.0, -120.0, 1.0, false),
+        (80.0, -120.0, 1.0, false),
+        (48.0, -120.0, 1.0, false),
+        // Trackpad truncation boundaries and malformed wheelDelta values
+        (40.0 / 1.4, -85.0, 1.4, false), // 140% zoom fast 40 px trackpad swipe (`-3 * 28.57 = -85.71`)
+        (40.3, -120.0, 1.0, false),      // 100% zoom truncation boundary (`-3 * 40.3 = -120.9`)
+        (100.0, 120.0, 1.0, false),      // same-sign deltaY and wheelDeltaY
+        (100.0 / 1.4, -85.4, 1.4, false), // non-integer wheelDeltaY
     ];
-    for (dy, wdy, scale) in cases {
-        let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, false);
+    for (dy, wdy, scale, is_mac) in cases {
+        let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, is_mac);
         assert!(
             input.precise && !input.notch && input.ticks.is_none(),
-            "must stay precise for dy={dy}, wdy={wdy}, scale={scale}: {input:?}",
+            "must stay precise for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}: {input:?}",
         );
 
         let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, scale));
@@ -572,11 +709,22 @@ fn web_truncation_boundary_trackpad_and_invalid_wheel_deltas_never_ease() {
         assert_eq!(web_wheel(rt.core_mut(), input, false, false), (true, None));
         assert!(
             (scroll_offset(&rt, "board").0 - f64::from(dy)).abs() < 1e-2,
-            "rejected event must scroll 1:1 immediately for dy={dy}, wdy={wdy}, scale={scale}",
+            "rejected event must scroll 1:1 immediately for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}",
         );
         assert!(
             !rt.frame(DT),
-            "rejected event must schedule zero WheelEase frames for dy={dy}, wdy={wdy}, scale={scale}",
+            "rejected event must schedule zero WheelEase frames for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}",
         );
+
+        let mut strip_rt = Runtime::new((), standalone_strip_view, (300.0, 100.0), Env::new(true, scale));
+        strip_rt.frame(0.0);
+        strip_rt.pointer_move(50.0, 50.0);
+        assert_eq!(web_wheel(strip_rt.core_mut(), input, false, false), (true, None));
+        assert_eq!(
+            scroll_offset(&strip_rt, "strip").1,
+            0.0,
+            "continuous/fractional vertical input must never hijack El::scroll_x_wheel for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}",
+        );
+        assert!(!strip_rt.frame(DT));
     }
 }
