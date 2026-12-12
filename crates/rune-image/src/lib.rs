@@ -111,7 +111,7 @@ pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
-pub use probe::{RasterInfo, probe_raster};
+pub use probe::{RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 #[doc(hidden)]
 pub use readback::CopyPixels;
 pub use readback::FrameRgba;

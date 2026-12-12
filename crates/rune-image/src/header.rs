@@ -9,7 +9,7 @@
 //! and ISOBMFF container). SVG is handled separately before this check. The same Chrome list
 //! applies in Safari and Firefox so an app accepts and refuses the same formats in every
 //! browser instead of relying on browser-specific decoders such as TIFF, HEIC/HEIF or JPEG 2000.
-use super::{ImageError, ImageLimits, avif, jxl};
+use super::{ImageError, ImageLimits, RasterFormat, avif, jxl};
 /// Maximum file prefix (in bytes) scanned for AVIF sequence (`avis`) container metadata.
 pub(super) const MAX_AVIS_SCAN_BYTES: usize = 256 * 1024;
 /// Maximum number of frames accepted in a web AVIF sequence (`avis`).
@@ -48,35 +48,46 @@ pub(super) fn check_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(),
     probe_dimensions_with_limits(bytes, limits).map(|_| ())
 }
 
-/// Validates encoded raster image headers against `limits` and returns the declared `(width, height)`
-/// without decoding pixel buffers.
-pub(crate) fn probe_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
+/// Validates encoded raster image headers against `limits` and returns the detected container
+/// format family and declared `(width, height)` without decoding pixel buffers.
+pub(crate) fn probe_with_limits(
+    bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<(RasterFormat, (u32, u32)), ImageError> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        check_png(bytes, limits)
+        check_png(bytes, limits).map(|dims| (RasterFormat::Png, dims))
     } else if bytes.starts_with(&[0xff, 0xd8]) {
-        check_jpeg(bytes, limits)
+        check_jpeg(bytes, limits).map(|dims| (RasterFormat::Jpeg, dims))
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        check_gif(bytes, limits)
+        check_gif(bytes, limits).map(|dims| (RasterFormat::Gif, dims))
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        check_webp(bytes, limits)
+        check_webp(bytes, limits).map(|dims| (RasterFormat::Webp, dims))
     } else if bytes.starts_with(b"BM") {
-        check_bmp(bytes, limits)
+        check_bmp(bytes, limits).map(|dims| (RasterFormat::Bmp, dims))
     } else if is_ico(bytes) {
-        check_ico(bytes, limits)
+        check_ico(bytes, limits).map(|dims| (RasterFormat::Ico, dims))
     } else if let Some(kind) = avif_kind(bytes) {
         match kind {
             AvifKind::Still => avif::dimensions_with_limits(bytes, limits),
             AvifKind::Sequence => check_avis(bytes, limits),
         }
+        .map(|dims| (RasterFormat::Avif, dims))
     } else if jxl::is_jxl(bytes) {
-        jxl::dimensions_with_limits(bytes, limits)
+        jxl::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Jxl, dims))
     } else if crate::exr::is_exr(bytes) {
-        crate::exr::dimensions_with_limits(bytes, limits)
+        crate::exr::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Exr, dims))
     } else if crate::ktx2::is_ktx2(bytes) {
         crate::ktx2::probe_dimensions_with_limits(bytes, limits)
+            .map(|dims| (RasterFormat::Ktx2, dims))
     } else {
         Err(ImageError("unsupported image format (web accepts only formats Chrome decodes)".into()))
     }
+}
+
+/// Validates encoded raster image headers against `limits` and returns the declared `(width, height)`
+/// without decoding pixel buffers.
+pub(crate) fn probe_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
+    probe_with_limits(bytes, limits).map(|(_, dims)| dims)
 }
 
 #[inline]
@@ -326,7 +337,7 @@ fn check_bmp_dib(dib: &[u8], ico_halved_height: bool, limits: ImageLimits) -> Re
     Ok((w, h))
 }
 
-pub(crate) fn is_ico(bytes: &[u8]) -> bool {
+fn is_ico(bytes: &[u8]) -> bool {
     bytes.len() >= 6 && bytes[0] == 0 && bytes[1] == 0 && matches!(bytes[2], 1 | 2) && bytes[3] == 0
 }
 
