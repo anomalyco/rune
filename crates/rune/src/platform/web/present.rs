@@ -175,22 +175,42 @@ impl Running {
             has_pending_input_or_stale: rt.has_pending_input()
                 || rt.stale()
                 || !rt.retained_scroll_observers_settled(),
-        }) {
+        }) || !rt.paint.layer_scroll_fade_blurs().is_empty()
+            || !rt.paint.layer_drop_shadows().is_empty()
+            || !rt.paint.backdrop_filters().is_empty()
+        {
             return false;
         }
         let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();
-        let mut deferred_for_rev = false;
+        let mut deferred_reason: Option<PoseRejectReason> = None;
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
             if !bridge.wants_lazy_pose_arm() || bridge.already_attempted_arm_for_current_rev() {
                 return None;
             }
             let frame = bridge.latest_frame()?;
-            let Ok((_, plan)) =
-                bridge.plan_arm_single_layer(&frame, [size.0, size.1], atlas_epoch, binding_epoch)
-            else {
-                deferred_for_rev = true;
-                return None;
+            let plan = match bridge.plan_arm_single_layer(
+                &frame,
+                [size.0, size.1],
+                atlas_epoch,
+                binding_epoch,
+            ) {
+                Ok((_, plan)) => plan,
+                Err(reason) => {
+                    deferred_reason = Some(reason);
+                    return None;
+                }
             };
+            if let Some(content) = bridge.contents.first() {
+                let z_slot = content.z_slot.min(bridge.base_instances.len());
+                if let Err(reason) = crate::compose::precheck_pose_arm_stream(
+                    &bridge.base_instances[..z_slot],
+                    &content.instances,
+                    &bridge.base_instances[z_slot..],
+                ) {
+                    deferred_reason = Some(reason);
+                    return None;
+                }
+            }
             let rev = bridge.base_stream_rev();
             if side
                 .renderer
@@ -202,7 +222,10 @@ impl Running {
             Some((plan, rev))
         });
         let Some((plan, base_stream_rev)) = arm_plan else {
-            if deferred_for_rev && let Some(bridge) = rt.paint.present.as_deref_mut() {
+            if let Some(reason) = deferred_reason
+                && let Some(bridge) = rt.paint.present.as_deref_mut()
+            {
+                bridge.record_pose_rejection(reason);
                 bridge.note_arm_deferred_for_current_rev();
             }
             return false;

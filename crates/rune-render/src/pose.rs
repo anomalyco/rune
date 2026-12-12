@@ -30,7 +30,20 @@ pub use types::{ArmedGpuLayout, ArmedPoseDraw, PoseArmInput, PoseGpuState, Stage
 
 use super::residency::OwnerResidency;
 use super::upload::image_fast;
-use super::{Instance, Renderer};
+use super::{Instance, Kind, LAYER_SCROLL_FADE_BLUR_PARAM, Renderer};
+
+/// Returns `true` if any slice contains a pose-incompatible `Kind::Effect`, `Kind::BackdropBlur`,
+/// or scroll-fade-blur `Kind::Layer` marker (checked before clearing side tables or uploading).
+pub(super) fn slices_have_pose_incompatible_markers(
+    prefix: &[Instance],
+    retained: &[Instance],
+    suffix: &[Instance],
+) -> bool {
+    prefix.iter().chain(retained).chain(suffix).any(|inst| {
+        matches!(inst.kind(), Some(Kind::Effect | Kind::BackdropBlur))
+            || (inst.kind() == Some(Kind::Layer) && inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM)
+    })
+}
 
 impl Renderer {
     /// Returns `(atlas_epoch, binding_epoch)` validated before admitting a `PoseOnly` GPU draw.
@@ -125,7 +138,8 @@ impl Renderer {
         };
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let [tw, th] = self.target_frame(None).1;
-        armed.layer_id == plan.layer_id
+        pose.targets_encoded
+            && armed.layer_id == plan.layer_id
             && armed.content_key == plan.content_key
             && armed.prefix_end == plan.prefix_end
             && armed.retained_start == plan.retained_start
@@ -137,7 +151,14 @@ impl Renderer {
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
             && armed.binding_epoch == binding_epoch
-            && self.layers.plan_is_empty()
+            && self
+                .layers
+                .plan_disjoint_from_pose_range(plan.retained_start as usize, plan.retained_end as usize)
+            && self
+                .layers
+                .has_ready_pose_targets(self.format, self.count, true)
+            && !self.layers.has_pending_cache_renders()
+            && self.layers.chrome_quads_outside_isolated_layers(plan)
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
             && !self.has_active_surfaces()
@@ -145,7 +166,8 @@ impl Renderer {
     }
 
     /// Preflights whether this renderer has a live armed GPU layout for `(layer_id, content_key, viewport)`
-    /// with zero active layers, effects, backdrop blurs, or native surfaces before stepping runtime pose.
+    /// with pose-disjoint stationary layers (when present) and zero active effects, backdrop blurs,
+    /// or native surfaces before stepping runtime pose.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn can_preflight_pose(
         &self,
@@ -153,12 +175,16 @@ impl Renderer {
         content_key: LayerContentKey,
         viewport: (u32, u32),
     ) -> bool {
-        let Some(armed) = self.pose.as_deref().and_then(|p| p.armed) else {
+        let Some(pose) = self.pose.as_deref() else {
+            return false;
+        };
+        let Some(armed) = pose.armed else {
             return false;
         };
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let [tw, th] = self.target_frame(None).1;
-        armed.layer_id == layer_id
+        pose.targets_encoded
+            && armed.layer_id == layer_id
             && armed.content_key == content_key
             && armed.total_instances == self.count
             && armed.viewport == viewport
@@ -167,7 +193,14 @@ impl Renderer {
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
             && armed.binding_epoch == binding_epoch
-            && self.layers.plan_is_empty()
+            && self.layers.plan_disjoint_from_pose_range(
+                armed.retained_start as usize,
+                armed.retained_end as usize,
+            )
+            && self
+                .layers
+                .has_ready_pose_targets(self.format, self.count, true)
+            && !self.layers.has_pending_cache_renders()
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
             && !self.has_active_surfaces()
@@ -196,6 +229,7 @@ impl Renderer {
             || prefix.len() != plan.prefix_end as usize
             || plan.retained_start != plan.prefix_end
             || plan.retained_end as usize != prefix.len().saturating_add(retained.len())
+            || slices_have_pose_incompatible_markers(prefix, retained, suffix)
         {
             self.disarm_pose();
             return false;
@@ -242,7 +276,13 @@ impl Renderer {
         self.uploads.invalidate_ui_baseline();
         self.uploads.sync_gauge();
 
-        if !self.layers.plan_is_empty()
+        if !self.layers.plan_disjoint_from_pose_range(
+            plan.retained_start as usize,
+            plan.retained_end as usize,
+        ) || !self
+            .layers
+            .has_ready_pose_targets(self.format, self.count, false)
+            || !self.layers.chrome_quads_outside_isolated_layers(&plan)
             || !self.effects.is_empty()
             || self.has_backdrop_blur()
             || self.has_active_surfaces()
@@ -254,9 +294,11 @@ impl Renderer {
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let format = self.format;
         let srgb_blend = self.srgb_blend;
+        let targets_encoded = self.layers.plan_is_empty();
         self.rebuild_pose_binds_for_range(device, plan.retained_start..plan.retained_end);
         let pose = self.ensure_pose_state(device);
         pose.chrome_resident = chrome_resident;
+        pose.targets_encoded = targets_encoded;
         pose.armed = Some(ArmedGpuLayout {
             layer_id: plan.layer_id,
             content_key: plan.content_key,
@@ -335,3 +377,7 @@ impl Renderer {
         self.uploads.frame_writes_stats_any()
     }
 }
+
+#[cfg(test)]
+#[path = "pose_tests.rs"]
+mod pose_tests;

@@ -2,11 +2,78 @@
 
 #![forbid(unsafe_code)]
 
+use rune_paint::Kind;
+
 use super::Frame;
 use crate::frame::stage::{FrameStage, StageGuard};
+use crate::present::PoseRejectReason;
 use crate::render::pose::{PoseArmInput, StagedPoseOp};
-use crate::render::{Instance, Renderer};
+use crate::render::{Instance, LAYER_SCROLL_FADE_BLUR_PARAM, Renderer};
 use crate::runtime::{PreparedUiConsume, RuntimeCore};
+
+/// Pre-checks `[prefix, retained, suffix]` before staging `StagedPoseOp::ArmAndDraw` (shared by
+/// native and web hosts) so frames carrying pose-incompatible effects, backdrop blurs, scroll-fade
+/// blurs, or layers overlapping/enclosing the retained range stay on normal partial damage instead
+/// of forcing a wasted whole-frame arm + double upload.
+pub(crate) fn precheck_pose_arm_stream(
+    prefix: &[Instance],
+    retained: &[Instance],
+    suffix: &[Instance],
+) -> Result<(), PoseRejectReason> {
+    let mut depth = 0usize;
+    for inst in prefix {
+        match inst.kind() {
+            Some(Kind::Effect | Kind::BackdropBlur) => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer) if inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer) => depth += 1,
+            Some(Kind::LayerEnd) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(PoseRejectReason::EnclosingLayer);
+    }
+    for inst in retained {
+        match inst.kind() {
+            Some(Kind::Effect | Kind::BackdropBlur) => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer | Kind::LayerEnd) => {
+                return Err(PoseRejectReason::InnerLayersOrEffects);
+            }
+            _ => {}
+        }
+    }
+    for inst in suffix {
+        match inst.kind() {
+            Some(Kind::Effect | Kind::BackdropBlur) => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer) if inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer) => depth += 1,
+            Some(Kind::LayerEnd) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(PoseRejectReason::CompositorOrEffectPass);
+    }
+    Ok(())
+}
 
 /// Reconciled default UI render pass shared by [`Frame::draw_ui`] and host `draw_ui`: consumes any
 /// staged one-shot retained pose operation (validating content revision and single-layer identity
@@ -29,9 +96,10 @@ pub(crate) fn draw_default_ui(
         return;
     }
     renderer.core.disarm_damage_if_target_differs(size, clear);
+    let ui_paint = rt.upload_baseline_paint(true);
     let shadow_matches = renderer
         .core
-        .held_instances(rt.paint_count(), rt.instances.len())
+        .held_instances(ui_paint, rt.instances.len())
         .is_some();
     match rt.frame.take_default_ui_prepared(
         renderer.core.prepare_seq(),
@@ -39,7 +107,7 @@ pub(crate) fn draw_default_ui(
         clear,
         renderer.fade_stops(),
         renderer.srgb_blend(),
-        rt.paint_count(),
+        ui_paint,
         rt.instances.len(),
         shadow_matches,
     ) {
@@ -145,6 +213,11 @@ fn try_consume_staged_pose_ui(
                 rt.invalidate();
             }
             let Some(armed_draw) = armed_draw else {
+                if let Some(bridge) = rt.paint.present.as_deref_mut() {
+                    bridge.record_pose_rejection(
+                        crate::present::PoseRejectReason::CompositorOrEffectPass,
+                    );
+                }
                 return false;
             };
             if let Some(bridge) = rt.paint.present.as_deref_mut()

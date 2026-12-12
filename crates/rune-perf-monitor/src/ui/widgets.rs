@@ -243,9 +243,7 @@ fn icon_button<S: 'static>(
         .disabled(disabled)
         .focusable(!disabled)
         .focus_ring(1.5, 1.0, theme.focus_ring);
-    if disabled {
-        btn = btn.opacity(0.4);
-    } else {
+    if !disabled {
         let sink = ctx.on_action.clone();
         btn = btn
             .press_on_return()
@@ -319,9 +317,14 @@ pub(crate) fn export_icon_button<S: 'static>(
     } else {
         "Export JSON performance trace"
     };
+    let ink = if disabled {
+        ctx.theme.icon_weak.alpha(ctx.theme.icon_weak.a * 0.4)
+    } else {
+        ctx.theme.icon_weak
+    };
     let glyph = el()
         .size(icon_size, icon_size)
-        .shape(download_shape(icon_size, ctx.theme.icon_weak));
+        .shape(download_shape(icon_size, ink));
     icon_button(
         key,
         ctx,

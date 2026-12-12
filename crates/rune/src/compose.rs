@@ -18,7 +18,7 @@ mod paint;
 pub use effect::{
     EffectCompositor, EffectPainter, EffectRegistry, PaintFrame, StatelessCompositor,
 };
-pub(crate) use paint::draw_default_ui;
+pub(crate) use paint::{draw_default_ui, precheck_pose_arm_stream};
 
 /// Draws a frame in place of Rune's default.
 ///
