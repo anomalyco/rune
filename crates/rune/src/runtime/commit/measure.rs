@@ -152,7 +152,7 @@ impl RuntimeCore {
         };
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
-            caret, caret_read: false, window_size_read: false,
+            caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
             edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
@@ -238,7 +238,7 @@ impl Measurement<'_> {
             defaults: Default::default(),
             window_size: self.window_size,
             viewport_metrics: self.viewport_metrics,
-            window_size_read: std::cell::Cell::new(false),
+            window_size_read: std::cell::Cell::new(cx::WindowSizeRead::NONE),
             caret: self.caret.clone(),
             caret_read: std::cell::Cell::new(false),
             wm_state: self.wm_state,
@@ -530,6 +530,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height,
             retained_rebuilt: 0,
+            retained_window_reads: Vec::new(),
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }
@@ -618,7 +619,7 @@ impl Measurement<'_> {
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;
-            self.window_size_read = cx.window_size_read.get() || replayed.window_size;
+            self.window_size_read = cx.window_size_read.get().merge(replayed.window_size);
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.edr_headroom_read = cx.edr_headroom_read.get() || replayed.edr_headroom;
@@ -743,7 +744,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) defaults: cx::ViewDefaults,
     pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
     pub(in crate::runtime) caret_read: bool,
-    pub(in crate::runtime) window_size_read: Option<bool>,
+    pub(in crate::runtime) window_size_read: Option<cx::WindowSizeRead>,
     pub(in crate::runtime) wm_state_read: Option<bool>,
     pub(in crate::runtime) primary_pointer_read: Option<bool>,
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
@@ -764,6 +765,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
+    pub(in crate::runtime) retained_window_reads: Vec<(u64, cx::WindowSizeRead)>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
 }

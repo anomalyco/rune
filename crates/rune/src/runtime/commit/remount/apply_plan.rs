@@ -280,6 +280,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: None,
             retained_rebuilt: 0,
+            retained_window_reads: Vec::new(),
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })
@@ -489,7 +490,7 @@ impl Measurement<'_> {
             return RemountOutcome::Fallback;
         }
         self.caret_read |= replayed.caret;
-        self.window_size_read |= replayed.window_size;
+        self.window_size_read = self.window_size_read.merge(replayed.window_size);
         self.edr_headroom_read |= replayed.edr_headroom;
         for hash in replayed.shader_statuses {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
@@ -713,6 +714,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: None,
             retained_rebuilt: 0,
+            retained_window_reads: Vec::new(),
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })

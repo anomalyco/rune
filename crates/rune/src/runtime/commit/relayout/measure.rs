@@ -98,6 +98,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: prev_root_height,
             retained_rebuilt: 0,
+            retained_window_reads: Vec::new(),
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })
