@@ -39,7 +39,8 @@ unsafe extern "C" {
 /// Created, messaged, and dropped strictly on Apple's main thread/queue.
 struct SynthPair {
     synth: Retained<AnyObject>,
-    delegate: Retained<AnyObject>,
+    /// Kept retained for the synthesizer's lifetime because `AVSpeechSynthesizer.delegate` is weak.
+    _delegate: Retained<AnyObject>,
     delegate_ptr: usize,
 }
 
@@ -307,7 +308,7 @@ fn create_synthesizer_on_main(sink: &SpeechSink) -> Option<SynthPair> {
         unsafe {
             let _: () = msg_send![&*synth, setDelegate: Retained::as_ptr(&delegate) as *mut AnyObject];
         }
-        Some(SynthPair { synth, delegate, delegate_ptr })
+        Some(SynthPair { synth, _delegate: delegate, delegate_ptr })
     })
 }
 
