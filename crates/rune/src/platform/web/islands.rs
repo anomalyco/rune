@@ -399,17 +399,21 @@ impl IslandManager {
                         r.note_redraw_requested();
                         needs_redraw = true;
                     }
-                } else if r.step_covered_trim_tick(now) {
-                    r.commit_requests(&slot.window);
+                } else {
+                    let _ = r.flush_pending_unseen_rest(&slot.window);
+                    if r.step_covered_trim_tick(now) {
+                        r.commit_requests(&slot.window);
+                    }
                 }
                 let rt = r.app.rt();
                 let Some(wall_start) = rt.wall_start else { continue };
                 let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
+                let wake_deadline = if covered { r.covered_wake_deadline() } else { r.merged_wake_deadline() };
                 let action = web_math::raf_wake::plan_canvas_wake_with_cap(
                     r.raf_wake,
                     hidden,
                     r.suspended,
-                    r.merged_wake_deadline(),
+                    wake_deadline,
                     r.frame_cap_deadline_s(now),
                     r.rest_wake_deadline_s(now),
                     r.covered_trim_deadline_s(),

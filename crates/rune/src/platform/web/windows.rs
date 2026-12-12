@@ -166,15 +166,14 @@ impl WebWindows {
         }
     }
 
-    /// Releases every per-window GPU `Renderer` (on GPU loss, fallback to CPU, or teardown) and
-    /// hands each live window's glyph/image atlases back to the CPU painter.
-    /// Releases retained CPU painter caches and scratch buffers on every live in-canvas
-    /// window/overlay slot when the browser tab is hidden.
+    /// Releases retained CPU painter caches and BGRA buffers across all live slots on tab hide.
     pub(super) fn give_back_cpu(&mut self) {
         let mut resident = std::collections::HashMap::new();
         let mut dropped_active = false;
         for slot in self.cpu.iter_mut().flatten() {
             dropped_active |= slot.painter.give_back(true, &mut resident);
+            slot.buffer = Vec::new();
+            slot.size = (0, 0);
         }
         if dropped_active {
             self.manager.for_each_rt_mut(|rt| {
@@ -187,11 +186,15 @@ impl WebWindows {
     fn give_back_slot_renderers(&mut self, idx: usize, all: bool) -> bool {
         let Some(rt) = self.manager.slot_rt_mut(idx) else { return false };
         let mut evicted = false;
-        if let Some(cpu) = self.cpu.get_mut(idx).and_then(Option::as_mut)
-            && cpu.painter.give_back(all, &mut rt.text.atlas.resident_caches)
-        {
-            rt.invalidate();
-            evicted = true;
+        if let Some(cpu) = self.cpu.get_mut(idx).and_then(Option::as_mut) {
+            if cpu.painter.give_back(all, &mut rt.text.atlas.resident_caches) {
+                rt.invalidate();
+                evicted = true;
+            }
+            if all {
+                cpu.buffer = Vec::new();
+                cpu.size = (0, 0);
+            }
         }
         if let Some(gpu) = self.gpu.get_mut(idx).and_then(Option::as_mut) {
             evicted |= gpu.give_back(all, rt);
@@ -215,39 +218,44 @@ impl WebWindows {
                 }
             };
             if evicted {
-                if all {
-                    dirty_unseen = true;
-                } else {
-                    needs_redraw = true;
-                }
+                if all { dirty_unseen = true; } else { needs_redraw = true; }
             }
         }
+        self.refresh_deadline();
         (needs_redraw, dirty_unseen)
     }
 
-    /// Steps visible `Rest` (`Woke` / `Drew`) on all visible in-canvas secondary windows.
+    /// Refreshes cached earliest child wake deadline after callbacks or covered wakes.
+    pub(super) fn refresh_deadline(&mut self) {
+        self.last_deadline = self.manager.earliest_wake_deadline();
+    }
+
+    /// Advances due child timers while covered without drawing and refreshes `last_deadline`.
+    pub(super) fn covered_wake_due(&mut self, now: crate::time::Instant) -> bool {
+        let (dirty, next_deadline) = self.manager.covered_wake_due(now);
+        self.last_deadline = next_deadline;
+        dirty
+    }
+
     pub(super) fn step_rest(&mut self, event: RestEvent) -> bool {
         let outcome = self.manager.step_rest_windows(event);
         self.apply_rest_outcome(outcome).0
     }
 
-    /// Steps `RestEvent::Unseen` on all started in-canvas secondary windows; returns whether any
-    /// callback or cache/image eviction invalidated a window for reveal.
     pub(super) fn step_rest_unseen(&mut self) -> bool {
         let outcome = self.manager.step_rest_windows(RestEvent::Unseen);
         self.apply_rest_outcome(outcome).1
     }
 
-    /// Runs covered 30 s `trim_unused` + `on_active_trim` on started in-canvas secondary windows.
     pub(super) fn trim_unused_covered(&mut self) -> bool {
-        self.manager.trim_unused_covered()
+        let dirty = self.manager.trim_unused_covered();
+        self.refresh_deadline();
+        dirty
     }
 
-    /// Releases CPU/GPU renderer caches for windows that just hid individually.
     pub(super) fn give_back_slots(&mut self, slots: &[usize]) {
-        for &idx in slots {
-            let _ = self.give_back_slot_renderers(idx, true);
-        }
+        for &idx in slots { let _ = self.give_back_slot_renderers(idx, true); }
+        self.refresh_deadline();
     }
 
     /// Releases retained GPU caches on every live in-canvas slot when the browser tab is hidden.

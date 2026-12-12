@@ -2,9 +2,11 @@
 //! `platform::web` (tested natively off `wasm32`).
 //!
 //! Tracks whether a browser `requestAnimationFrame` redraw is currently armed, whether the canvas
-//! is occluded (`WindowEvent::Occluded(true)` from tab hide or `IntersectionObserver`), and
-//! whether sustained covered wakes (such as background-tab SSE streaming while hidden or occluded)
-//! owe a 30 s `TrimUnused` sweep without waking `rAF` or the GPU.
+//! is occluded (`WindowEvent::Occluded(true)` from tab hide or `IntersectionObserver`), whether an
+//! unoccluded canvas still owes a catch-up reveal redraw after `hidden || suspended` clears,
+//! whether an unseen `on_rest` hook is still owed after DOM-first hiding, and whether sustained
+//! covered wakes (such as background-tab SSE streaming) owe a 30 s `TrimUnused` sweep without
+//! waking `rAF` or the GPU.
 
 use rune_present::pacing::frame_cap::{FrameCap, FrameCapDecision};
 
@@ -23,6 +25,9 @@ pub(crate) enum WebRafPhase {
     /// `about_to_wait` again, so own-canvas `WaitUntil` timers are redundant and suppressed
     /// (`ControlFlow::Wait`).
     Armed,
+    /// Unoccluded (`Occluded(false)` arrived while still `hidden || suspended`) with a deferred
+    /// catch-up redraw obligation that fires as soon as `!hidden && !suspended`.
+    PendingReveal,
     /// Occluded or hidden canvas (`WindowEvent::Occluded(true)` or hidden startup): browsers may
     /// pause or throttle rAF, so timers MUST arm `ControlFlow::WaitUntil` and wakes step via
     /// `covered_wake()`. When `dirty` is true, unoccluding (`Occluded(false)`) emits
@@ -42,6 +47,18 @@ pub(crate) enum CoveredTrim {
     /// At least one covered wake ran while covered; arm `ControlFlow::WaitUntil(due)`
     /// (`first_wake + SUSTAINED_TRIM_AFTER`) to sweep caches without waking `rAF` or GPU.
     Armed { due: Instant },
+}
+
+/// Tracks whether the primary app has drawn since its last unseen `App::on_rest` invocation so
+/// `on_rest` runs exactly once whether `document.hidden` (`commit_hidden`) or `Occluded(true)`
+/// arrives first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UnseenRestHook {
+    /// Never drew yet, or unseen `on_rest` already ran for the current unseen transition.
+    #[default]
+    Rested,
+    /// At least one visible frame drew since the last unseen `on_rest`.
+    Pending,
 }
 
 /// Inputs driving [`step_covered_trim`].
@@ -110,11 +127,13 @@ pub(crate) fn step_covered_trim(
     }
 }
 
-/// Combined per-canvas rAF wake pacing and covered-wake sustained-trim state held on `Running`.
+/// Combined per-canvas rAF wake pacing, covered-wake sustained-trim, and unseen-rest hook state
+/// held on `Running`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WebRafState {
     pub(crate) phase: WebRafPhase,
     pub(crate) covered_trim: CoveredTrim,
+    pub(crate) unseen_rest_hook: UnseenRestHook,
 }
 
 impl WebRafState {
@@ -142,6 +161,20 @@ pub(crate) const fn initial_web_raf_state(occluded: bool, hidden: bool) -> WebRa
             WebRafPhase::Idle
         },
         covered_trim: CoveredTrim::Idle,
+        unseen_rest_hook: UnseenRestHook::Rested,
+    }
+}
+
+/// Consumes a pending unseen `App::on_rest` obligation when `Rest` is already `Rest::Rested`
+/// (for example after DOM `visibilitychange -> hidden` stepped `RestEvent::Unseen` before
+/// `Occluded(true)` or `about_to_wait`).
+#[inline]
+pub(crate) fn take_pending_unseen_rest(raf: &mut WebRafState, rest_state: Rest) -> bool {
+    if rest_state == Rest::Rested && raf.unseen_rest_hook == UnseenRestHook::Pending {
+        raf.unseen_rest_hook = UnseenRestHook::Rested;
+        true
+    } else {
+        false
     }
 }
 
@@ -197,7 +230,7 @@ pub(crate) enum WebRafEffect {
 #[inline]
 pub(crate) fn step_web_raf(state: &mut WebRafState, event: WebRafEvent) -> Effects<WebRafEffect> {
     match (state.phase, event) {
-        (WebRafPhase::Idle, WebRafEvent::RequestRedraw) => {
+        (WebRafPhase::Idle | WebRafPhase::PendingReveal, WebRafEvent::RequestRedraw) => {
             state.phase = WebRafPhase::Armed;
             Effects::one(WebRafEffect::RequestRedraw)
         }
@@ -208,8 +241,9 @@ pub(crate) fn step_web_raf(state: &mut WebRafState, event: WebRafEvent) -> Effec
             state.phase = WebRafPhase::Occluded { dirty: true };
             Effects::none()
         }
+        (WebRafPhase::PendingReveal, WebRafEvent::CoveredDirty) => Effects::none(),
         (WebRafPhase::Idle | WebRafPhase::Armed, WebRafEvent::CoveredDirty) => Effects::none(),
-        (WebRafPhase::Armed, WebRafEvent::RedrawDelivered) => {
+        (WebRafPhase::Armed | WebRafPhase::PendingReveal, WebRafEvent::RedrawDelivered) => {
             state.phase = WebRafPhase::Idle;
             Effects::none()
         }
@@ -220,6 +254,10 @@ pub(crate) fn step_web_raf(state: &mut WebRafState, event: WebRafEvent) -> Effec
         (WebRafPhase::Idle, WebRafEvent::RedrawDelivered) => Effects::none(),
         (WebRafPhase::Occluded { dirty }, WebRafEvent::Occluded(true)) => {
             state.phase = WebRafPhase::Occluded { dirty };
+            Effects::none()
+        }
+        (WebRafPhase::PendingReveal, WebRafEvent::Occluded(true)) => {
+            state.phase = WebRafPhase::Occluded { dirty: true };
             Effects::none()
         }
         (WebRafPhase::Idle | WebRafPhase::Armed, WebRafEvent::Occluded(true)) => {
@@ -234,7 +272,10 @@ pub(crate) fn step_web_raf(state: &mut WebRafState, event: WebRafEvent) -> Effec
             state.phase = WebRafPhase::Idle;
             Effects::none()
         }
-        (WebRafPhase::Idle | WebRafPhase::Armed, WebRafEvent::Occluded(false)) => Effects::none(),
+        (
+            WebRafPhase::Idle | WebRafPhase::Armed | WebRafPhase::PendingReveal,
+            WebRafEvent::Occluded(false),
+        ) => Effects::none(),
         (_, WebRafEvent::Reset) => {
             *state = WebRafState::default();
             Effects::none()
@@ -244,7 +285,7 @@ pub(crate) fn step_web_raf(state: &mut WebRafState, event: WebRafEvent) -> Effec
 
 /// Outcome of stepping a web canvas's [`WebRafState`], [`FrameCap`], and [`Rest`] machines on
 /// `WindowEvent::Occluded(occluded)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WebOccludedOutcome {
     /// [`RestEffect`]s emitted by stepping [`Rest`] (`RestEffect::GiveBackAll` when
     /// `occluded == true` and [`Rest`] was `Drawing` or `Idle`).
@@ -252,7 +293,7 @@ pub(crate) struct WebOccludedOutcome {
     /// True when `occluded == true` cleared a deferred [`FrameCap`] redraw and marked the
     /// occluded state dirty for catch-up paint on reveal.
     pub(crate) had_deferred: bool,
-    /// True when `occluded == false` uncovered a dirty canvas that needs a catch-up redraw.
+    /// True when `occluded == false` uncovered a dirty canvas while `!hidden && !suspended`.
     pub(crate) reveal_redraw: bool,
 }
 
@@ -262,8 +303,9 @@ pub(crate) struct WebOccludedOutcome {
 /// On `Occluded(true)`: clears any deferred `FrameCap` wait, transitions `raf.phase` to
 /// `Occluded`, preserves `had_deferred` as `CoveredDirty`, and steps `rest` with
 /// [`RestEvent::Unseen`] so `Rest::Drawing` never freezes while covered wakes suppress visible
-/// `Rest`. On `Occluded(false)`: resets `FrameCap` timing, transitions `raf.phase` back to `Idle`
-/// (returning `reveal_redraw = true` if dirty), and resets [`CoveredTrim`] once no longer covered.
+/// `Rest`. On `Occluded(false)`: when still `hidden || suspended`, defers any catch-up redraw in
+/// [`WebRafPhase::PendingReveal`] without waking `rAF`; once `!hidden && !suspended`, resets
+/// `FrameCap` timing and [`CoveredTrim`] and returns `reveal_redraw = true` if dirty.
 #[inline]
 pub(crate) fn step_web_occluded(
     raf: &mut WebRafState,
@@ -276,13 +318,7 @@ pub(crate) fn step_web_occluded(
     let had_deferred = cap.deferred();
     if occluded {
         cap.clear_deferred();
-    } else {
-        cap.reset_timing();
-    }
-    let reveal_redraw = step_web_raf(raf, WebRafEvent::Occluded(occluded))
-        .into_iter()
-        .any(|e| e == WebRafEffect::NeedsRedraw);
-    if occluded {
+        let _ = step_web_raf(raf, WebRafEvent::Occluded(true));
         if had_deferred {
             let _ = step_web_raf(raf, WebRafEvent::CoveredDirty);
         }
@@ -293,13 +329,26 @@ pub(crate) fn step_web_occluded(
             reveal_redraw: false,
         }
     } else {
-        if !web_timer_wake_covered(*raf, hidden, suspended) {
+        let needs_reveal = step_web_raf(raf, WebRafEvent::Occluded(false))
+            .into_iter()
+            .any(|e| e == WebRafEffect::NeedsRedraw);
+        if hidden || suspended {
+            if needs_reveal {
+                raf.phase = WebRafPhase::PendingReveal;
+            }
+            WebOccludedOutcome {
+                rest_effects: Effects::none(),
+                had_deferred: false,
+                reveal_redraw: false,
+            }
+        } else {
+            cap.reset_timing();
             let _ = step_covered_trim(&mut raf.covered_trim, CoveredTrimEvent::Visible);
-        }
-        WebOccludedOutcome {
-            rest_effects: Effects::none(),
-            had_deferred: false,
-            reveal_redraw,
+            WebOccludedOutcome {
+                rest_effects: Effects::none(),
+                had_deferred: false,
+                reveal_redraw: needs_reveal,
+            }
         }
     }
 }
@@ -310,8 +359,8 @@ pub(crate) fn step_web_occluded(
 pub(crate) enum CanvasWakeAction {
     /// No timer needed (no deadline, or visible unoccluded canvas already has a rAF armed).
     WaitOnly,
-    /// Deadline is already due on a visible, unoccluded, non-suspended idle canvas: request a rAF
-    /// redraw (transitioning `Idle -> Armed`) and keep `ControlFlow::Wait`.
+    /// Deadline is already due (or a deferred reveal is pending) on a visible, unoccluded,
+    /// non-suspended canvas: request a rAF redraw and keep `ControlFlow::Wait`.
     RequestRedraw,
     /// Arm `ControlFlow::WaitUntil` at this target time (`seconds` since `wall_start`).
     WaitUntil(f64),
@@ -327,21 +376,20 @@ pub(crate) fn plan_canvas_wake(
     elapsed: f64,
     polled_at: f64,
 ) -> CanvasWakeAction {
-    let Some(deadline) = deadline else {
-        return CanvasWakeAction::WaitOnly;
-    };
     if web_timer_wake_covered(raf, hidden, suspended) {
-        return CanvasWakeAction::WaitUntil(super::web_hidden_timer_target(deadline, polled_at));
+        return match deadline {
+            Some(d) => CanvasWakeAction::WaitUntil(super::web_hidden_timer_target(d, polled_at)),
+            None => CanvasWakeAction::WaitOnly,
+        };
     }
     match raf.phase {
         WebRafPhase::Armed => CanvasWakeAction::WaitOnly,
-        WebRafPhase::Idle => {
-            if deadline <= elapsed {
-                CanvasWakeAction::RequestRedraw
-            } else {
-                CanvasWakeAction::WaitUntil(deadline)
-            }
-        }
+        WebRafPhase::PendingReveal => CanvasWakeAction::RequestRedraw,
+        WebRafPhase::Idle => match deadline {
+            None => CanvasWakeAction::WaitOnly,
+            Some(d) if d <= elapsed => CanvasWakeAction::RequestRedraw,
+            Some(d) => CanvasWakeAction::WaitUntil(d),
+        },
         WebRafPhase::Occluded { .. } => unreachable!("handled by web_timer_wake_covered"),
     }
 }
@@ -351,7 +399,8 @@ pub(crate) fn plan_canvas_wake(
 /// While `raf` is `Idle`, `FrameCap::request_at(now)` either admits the redraw immediately
 /// (transitioning `Idle -> Armed` and returning `WebRafEffect::RequestRedraw`) or defers it
 /// (`cap.deferred() == true`, returning no effect so `about_to_wait` arms `ControlFlow::WaitUntil`).
-/// Duplicate asks while `Armed` or `Occluded` bypass the cap without overwriting deferral state.
+/// Duplicate asks while `Armed`, `PendingReveal`, or `Occluded` bypass the cap without overwriting
+/// deferral state.
 #[inline]
 pub(crate) fn request_web_redraw_capped(
     raf: &mut WebRafState,
@@ -395,6 +444,7 @@ pub(crate) fn plan_canvas_wake_with_cap(
     }
     match raf.phase {
         WebRafPhase::Armed => CanvasWakeAction::WaitOnly,
+        WebRafPhase::PendingReveal => CanvasWakeAction::RequestRedraw,
         WebRafPhase::Idle => {
             if cap_deadline.is_some_and(|d| d <= elapsed) {
                 return CanvasWakeAction::RequestRedraw;

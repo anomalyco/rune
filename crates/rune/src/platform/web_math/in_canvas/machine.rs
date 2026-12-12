@@ -247,6 +247,80 @@ impl InCanvasManager {
         self.slots.get_mut(idx)?.as_mut()?.rt_mut()
     }
 
+    /// Earliest raw runtime wake deadline across all started in-canvas slots (windows and overlays).
+    pub(crate) fn earliest_wake_deadline(&self) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        for slot in self.slots.iter().flatten() {
+            if let Some(d) = slot.rt().and_then(crate::runtime::RuntimeCore::wake_deadline) {
+                earliest = Some(match earliest {
+                    Some(best) => best.min(d),
+                    None => d,
+                });
+            }
+        }
+        earliest
+    }
+
+    /// Earliest covered wake deadline across all started in-canvas slots projected onto
+    /// `primary_wall_start` (flooring overdue child timers by each slot's `polled_at + TIMER_FRAME`).
+    pub(crate) fn earliest_covered_deadline_s(&self, primary_wall_start: Instant) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        for slot in self.slots.iter().flatten() {
+            let Some(rt) = slot.rt() else { continue };
+            let Some(child_start) = rt.wall_start else { continue };
+            let Some(deadline) = rt.wake_deadline() else { continue };
+            let target = super::super::web_hidden_timer_target(deadline, rt.polled_at());
+            let at = child_start + std::time::Duration::from_secs_f64(target.max(0.0));
+            let s = at.saturating_duration_since(primary_wall_start).as_secs_f64();
+            earliest = Some(match earliest {
+                Some(best) => best.min(s),
+                None => s,
+            });
+        }
+        earliest
+    }
+
+    /// True when any started in-canvas slot has a covered runtime timer due at `now`.
+    pub(crate) fn any_covered_timer_due(&self, now: Instant) -> bool {
+        self.slots.iter().flatten().any(|slot| {
+            let Some(rt) = slot.rt() else { return false };
+            let Some(start) = rt.wall_start else { return false };
+            let Some(deadline) = rt.wake_deadline() else { return false };
+            let elapsed = now.saturating_duration_since(start).as_secs_f64();
+            super::super::web_hidden_timer_target(deadline, rt.polled_at()) <= elapsed + 1e-4
+        })
+    }
+
+    /// Advances every started in-canvas slot whose covered timer is due at `now` via
+    /// `RuntimeCore::covered_wake` without drawing, returning `(dirty, next_earliest_deadline)`.
+    pub(crate) fn covered_wake_due(&mut self, now: Instant) -> (bool, Option<f64>) {
+        let mut dirty = false;
+        let len = self.slots.len();
+        for idx in 0..len {
+            let due = self.slots.get(idx).and_then(Option::as_ref).is_some_and(|slot| {
+                let Some(rt) = slot.rt() else { return false };
+                let Some(start) = rt.wall_start else { return false };
+                let Some(deadline) = rt.wake_deadline() else { return false };
+                let elapsed = now.saturating_duration_since(start).as_secs_f64();
+                super::super::web_hidden_timer_target(deadline, rt.polled_at()) <= elapsed + 1e-4
+            });
+            if !due {
+                continue;
+            }
+            if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                slot.with_driver(&mut |rt, app| {
+                    if rt.covered_wake(app) || rt.needs_commit() || rt.live_pending() {
+                        dirty = true;
+                    }
+                });
+            }
+        }
+        if dirty {
+            self.dirty_composite = true;
+        }
+        (dirty, self.earliest_wake_deadline())
+    }
+
     /// Earliest visible `Rest` idle-trim deadline across all live in-canvas secondary windows.
     pub(crate) fn rest_wake_deadline(&self, paced: bool, now: Instant) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
@@ -282,10 +356,11 @@ impl InCanvasManager {
                         rt.trim_unused();
                     }
                     let stale = win.run_on_active_trim();
+                    if let Some(rt) = win.rt_mut() {
+                        rt.schedule_pending_wakes();
+                    }
                     if stale {
                         out.needs_redraw = true;
-                    } else if let Some(rt) = win.rt_mut() {
-                        rt.schedule_pending_wakes();
                     }
                     out.actions.push(SlotRestAction { slot: idx, effect });
                 }
@@ -294,10 +369,11 @@ impl InCanvasManager {
                         rt.rest();
                     }
                     let stale = win.run_on_rest();
+                    if let Some(rt) = win.rt_mut() {
+                        rt.schedule_pending_wakes();
+                    }
                     if stale {
                         out.needs_redraw = true;
-                    } else if let Some(rt) = win.rt_mut() {
-                        rt.schedule_pending_wakes();
                     }
                     out.actions.push(SlotRestAction { slot: idx, effect });
                 }

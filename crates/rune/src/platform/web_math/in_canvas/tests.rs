@@ -532,6 +532,7 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
         rests: Arc<AtomicUsize>,
         dirty_on_trim: bool,
         dirty_on_rest: bool,
+        arm_wake_on_trim: bool,
     }
 
     let trims = Arc::new(AtomicUsize::new(0));
@@ -540,28 +541,30 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     let rests_c = Arc::clone(&rests);
 
     let mut main_app = App::new(AppSpec::new("Main", (800.0, 600.0), || (), |_, _| el()));
-    let sec_spec = WindowSpec::new(
-        "inspector",
-        AppSpec::new(
-            "Inspector",
-            (300.0, 200.0),
-            move || Counts {
-                trims: Arc::clone(&trims_c),
-                rests: Arc::clone(&rests_c),
-                dirty_on_trim: false,
-                dirty_on_rest: true,
-            },
-            |_, _| el().w_full().h_full().fill(Color::WHITE),
-        ),
+    let sec_app = AppSpec::without_init(
+        "Inspector",
+        (300.0, 200.0),
+        |_: &Counts, _| el().w_full().h_full().fill(Color::WHITE),
     )
-    .on_active_trim(|s, _| {
+    .with_state(Counts {
+        trims: Arc::clone(&trims_c),
+        rests: Arc::clone(&rests_c),
+        dirty_on_trim: false,
+        dirty_on_rest: true,
+        arm_wake_on_trim: true,
+    })
+    .on_active_trim(|s, tx| {
         s.trims.fetch_add(1, Ordering::SeqCst);
+        if s.arm_wake_on_trim {
+            tx.wake_after(Duration::from_secs(5));
+        }
         s.dirty_on_trim
     })
     .on_rest(|s, _| {
         s.rests.fetch_add(1, Ordering::SeqCst);
         s.dirty_on_rest
     });
+    let sec_spec = WindowSpec::from_app("inspector", sec_app);
     let (_sec_app_handle, sec_win_handle) = main_app.window(sec_spec);
     let raw = std::mem::take(&mut main_app.windows);
 
@@ -594,6 +597,10 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
             assert_eq!(woke.actions[0].slot, slot);
             assert_eq!(woke.actions[0].effect, RestEffect::TrimUnused);
             assert!(!woke.needs_redraw, "on_active_trim returned false");
+            assert!(
+                mgr.earliest_wake_deadline().is_some(),
+                "tx.wake_after queued by on_active_trim returning false must be reflected immediately"
+            );
             active_trim_secs.push(sec);
         }
         assert!(mgr.step_rest_windows(RestEvent::Drew { now, low: false }).actions.is_empty());
@@ -621,9 +628,15 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     assert!(mgr.step_rest_windows(RestEvent::Unseen).actions.is_empty());
     assert_eq!(rests.load(Ordering::SeqCst), 2);
 
-    // Covered background-tab trim sweeps started in-canvas windows via on_active_trim without rAF.
+    // Covered background-tab trim sweeps started in-canvas windows via on_active_trim without rAF,
+    // and covered_wake_due advances any expired child timer and refreshes earliest_wake_deadline.
     assert!(!mgr.trim_unused_covered());
     assert_eq!(trims.load(Ordering::SeqCst), 2);
+    assert!(mgr.earliest_wake_deadline().is_some());
+    let after_child_due = crate::time::now() + Duration::from_secs(10);
+    assert!(mgr.any_covered_timer_due(after_child_due));
+    let (_, next_deadline) = mgr.covered_wake_due(after_child_due);
+    assert_eq!(next_deadline, None, "due child timer must clear after covered_wake_due");
 
     // Drawing again and then hiding the secondary window via WindowHandle::hide fires on_rest (Unseen)
     // and records the slot for GPU/CPU cache give-back.

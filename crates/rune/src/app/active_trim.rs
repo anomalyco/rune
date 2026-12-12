@@ -24,8 +24,9 @@ impl<S: 'static> App<S> {
     /// is reached. Once the window reaches idle rest or goes unseen without further activity, zero
     /// timers or wakeups are scheduled and `on_active_trim` never fires. On web (`wasm32`),
     /// sustained covered wakes (such as background-tab SSE streaming while `document.hidden` or
-    /// occluded) arm a 30 s trim timer while wakes keep arriving so caches still sweep without
-    /// waking `requestAnimationFrame` or the GPU, and disarm immediately once covered wakes stop.
+    /// occluded) arm a 30 s trim timer so caches still sweep without waking
+    /// `requestAnimationFrame` or the GPU; once covered wakes stop, one final sweep runs when the
+    /// armed 30 s deadline arrives and the timer then disarms with zero further wakeups.
     /// Each active trim, idle rest, or unseen transition starts a fresh 30 s interval when drawing
     /// or covered activity resumes.
     ///
@@ -46,9 +47,11 @@ impl<S: 'static> App<S> {
     ///
     /// **Supported hosts:** invoked for desktop primary and secondary windows (`App`,
     /// [`crate::WindowSpec`], and opt-in [`crate::SharedWindowSpec`]) and on web (`wasm32`) for
-    /// primary apps, multi-canvas islands (`App::web_island` / `web::mount_island`), and in-canvas
-    /// [`crate::WindowSpec`] secondary windows across visible drawing and sustained covered
-    /// background wakes. Overlays do not invoke `on_active_trim`, and on mobile and headless
+    /// primary apps, independent multi-canvas islands (`web::mount_island` / inline
+    /// `App::canvas_id`), and in-canvas [`crate::WindowSpec`] secondary windows across visible
+    /// drawing and sustained covered background wakes (shared-state `App::web_island` siblings
+    /// share the primary app's state and do not register separate `on_active_trim` hooks).
+    /// Overlays do not invoke `on_active_trim`, and on mobile and headless
     /// hosts that do not drive the rest state machine, this builder compiles cleanly and is never
     /// called.
     ///

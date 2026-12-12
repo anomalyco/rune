@@ -634,11 +634,12 @@ impl ApplicationHandler<Wake> for Browser {
                     r.reset_covered_trim();
                     r.step_rest(crate::window::RestEvent::Woke { now })
                 } else {
-                    if r.step_covered_trim_tick(now)
-                        && let Some(window) = self.window.as_ref()
-                    {
-                        r.commit_requests(window);
-                        should_end = r.app.rt_mut().shell_request.take().is_some();
+                    if let Some(window) = self.window.as_ref() {
+                        should_end |= r.flush_pending_unseen_rest(window);
+                        if !should_end && r.step_covered_trim_tick(now) {
+                            r.commit_requests(window);
+                            should_end |= r.app.rt_mut().shell_request.take().is_some();
+                        }
                     }
                     false
                 };
@@ -650,11 +651,12 @@ impl ApplicationHandler<Wake> for Browser {
                     let rt = r.app.rt();
                     let wall_start = rt.wall_start.unwrap();
                     let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
+                    let wake_deadline = if covered { r.covered_wake_deadline() } else { r.merged_wake_deadline() };
                     let action = web_math::raf_wake::plan_canvas_wake_with_cap(
                         r.raf_wake,
                         hidden,
                         r.suspended,
-                        r.merged_wake_deadline(),
+                        wake_deadline,
                         r.frame_cap_deadline_s(now),
                         r.rest_wake_deadline_s(now),
                         r.covered_trim_deadline_s(),
@@ -703,16 +705,16 @@ impl ApplicationHandler<Wake> for Browser {
         if self.terminal.failed() { return; }
         if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
-            let (covered, runtime_due) = self.running.borrow().as_ref().map_or((false, false), |r| {
+            let (covered, primary_due) = self.running.borrow().as_ref().map_or((false, false), |r| {
                 let covered = web_math::raf_wake::web_timer_wake_covered(
                     r.raf_wake,
                     !self.shared.is_visible(),
                     r.suspended,
                 );
-                (covered, covered && r.covered_runtime_timer_due(now))
+                (covered, covered && r.covered_primary_timer_due(now))
             });
             if covered {
-                if runtime_due {
+                if primary_due {
                     self.covered_wake(event_loop);
                     if event_loop.exiting() {
                         return;
@@ -721,21 +723,7 @@ impl ApplicationHandler<Wake> for Browser {
                 let should_end = if let Some(window) = self.window.as_ref()
                     && let Some(r) = &mut *self.running.borrow_mut()
                 {
-                    let mut ended = false;
-                    if runtime_due {
-                        if r.app.rt().needs_commit() || r.app.rt().live_pending() {
-                            r.note_covered_dirty();
-                        }
-                        if r.note_covered_trim_wake(now) {
-                            r.commit_requests(window);
-                            ended |= r.app.rt_mut().shell_request.take().is_some();
-                        }
-                    }
-                    if !ended && r.step_covered_trim_tick(now) {
-                        r.commit_requests(window);
-                        ended |= r.app.rt_mut().shell_request.take().is_some();
-                    }
-                    ended
+                    r.finish_covered_timer_wake(window, now, primary_due)
                 } else {
                     false
                 };

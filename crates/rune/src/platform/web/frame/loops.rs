@@ -204,21 +204,49 @@ impl Running {
         trimmed
     }
 
-    /// Whether a runtime or in-canvas timer deadline is currently due on a covered canvas.
-    pub(in crate::platform::web) fn covered_runtime_timer_due(&self, now: Instant) -> bool {
-        let Some(wall_start) = self.app.rt().wall_start else {
-            return false;
-        };
+    /// Earliest pending runtime/in-canvas wake deadline while covered (hidden, occluded, or
+    /// suspended), excluding retained `InlinePresenter` presentation ticks which do not advance
+    /// without drawing.
+    pub(in crate::platform::web) fn covered_wake_deadline(&self) -> Option<f64> {
+        let rt = self.app.rt();
+        let wall_start = rt.wall_start?;
+        let child = self.in_canvas.manager.earliest_covered_deadline_s(wall_start);
+        [rt.wake_deadline(), child]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp)
+    }
+
+    /// Whether the primary runtime's own timer deadline is currently due on a covered canvas.
+    pub(in crate::platform::web) fn covered_primary_timer_due(&self, now: Instant) -> bool {
+        let rt = self.app.rt();
+        let Some(wall_start) = rt.wall_start else { return false };
         let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
-        self.merged_wake_deadline().is_some_and(|deadline| {
-            web_math::web_hidden_timer_target(deadline, self.app.rt().polled_at()) <= elapsed + 1e-4
+        rt.wake_deadline().is_some_and(|deadline| {
+            web_math::web_hidden_timer_target(deadline, rt.polled_at()) <= elapsed + 1e-4
         })
+    }
+
+    /// Runs primary `App::on_rest` once if DOM-first hiding (`commit_hidden`) transitioned `Rest`
+    /// to `Rest::Rested` without invoking `on_rest`. Returns `true` if `on_rest` requested quit.
+    pub(in crate::platform::web) fn flush_pending_unseen_rest(&mut self, window: &Window) -> bool {
+        if !web_math::raf_wake::take_pending_unseen_rest(&mut self.raf_wake, self.rest) {
+            return false;
+        }
+        let stale = self.app.run_on_rest();
+        self.app.rt_mut().schedule_pending_wakes();
+        if stale {
+            self.last_presented = None;
+            self.note_covered_dirty();
+        }
+        self.commit_requests(window);
+        self.app.rt_mut().shell_request.take().is_some()
     }
 
     /// Handles `WindowEvent::Occluded(occluded)` for both the primary canvas and sibling islands.
     ///
     /// On `Occluded(true)`: steps `RestEvent::Unseen` (`GiveBackAll`, running `on_rest` and
-    /// releasing caches for primary and in-canvas windows), flushes any requests queued by
+    /// releasing caches for primary and in-canvas windows), flushes any pending DOM-first unseen
     /// `on_rest`, and marks the occluded state dirty whenever a deferred frame, image drop, cache
     /// eviction, or `on_rest` mutation requires a catch-up redraw on reveal.
     /// Returns `(reveal_redraw, should_end)`.
@@ -243,6 +271,7 @@ impl Running {
                     dirty_from_rest |= self.give_back_visible(true).1;
                 }
             }
+            let mut should_end = self.flush_pending_unseen_rest(window);
             if self.in_canvas.step_rest_unseen() {
                 self.last_presented = None;
                 dirty_from_rest = true;
@@ -251,27 +280,27 @@ impl Running {
                 self.note_covered_dirty();
             }
             self.commit_requests(window);
-            let should_end = self.app.rt_mut().shell_request.take().is_some();
+            should_end |= self.app.rt_mut().shell_request.take().is_some();
             (false, should_end)
         } else {
             (outcome.reveal_redraw, false)
         }
     }
 
-    /// Handles a `ResumeTimeReached` wake on a covered island canvas without waking `rAF` or GPU:
-    /// runs `covered_wake()` only when a runtime timer is due, and steps the 30 s sustained
-    /// `CoveredTrim` timer. Returns `true` if the island asked to quit/unmount.
-    pub(in crate::platform::web) fn handle_covered_timer_wake(
+    /// Finishes a covered `ResumeTimeReached` turn after any due primary `covered_wake` ran:
+    /// advances due in-canvas child timers without drawing, arms/steps `CoveredTrim`, and flushes
+    /// CPU-only requests. Returns `true` if the canvas asked to quit/unmount.
+    pub(in crate::platform::web) fn finish_covered_timer_wake(
         &mut self,
         window: &Window,
         now: Instant,
+        primary_ran: bool,
     ) -> bool {
+        let child_due = self.in_canvas.manager.any_covered_timer_due(now);
+        let child_dirty = child_due && self.in_canvas.covered_wake_due(now);
         let mut should_end = false;
-        if self.covered_runtime_timer_due(now) {
-            if self.app.covered_wake()
-                || self.app.rt().needs_commit()
-                || self.app.rt().live_pending()
-            {
+        if primary_ran || child_due {
+            if child_dirty || self.app.rt().needs_commit() || self.app.rt().live_pending() {
                 self.note_covered_dirty();
             }
             let _ = self.note_covered_trim_wake(now);
@@ -285,10 +314,26 @@ impl Running {
         should_end
     }
 
+    /// Handles a `ResumeTimeReached` wake on a covered island canvas without waking `rAF` or GPU.
+    pub(in crate::platform::web) fn handle_covered_timer_wake(
+        &mut self,
+        window: &Window,
+        now: Instant,
+    ) -> bool {
+        let primary_due = self.covered_primary_timer_due(now);
+        if primary_due && self.app.covered_wake() {
+            self.note_covered_dirty();
+        }
+        self.finish_covered_timer_wake(window, now, primary_due)
+    }
+
     /// Advances [`Self::rest`] (and visible in-canvas secondary windows) and executes any
     /// resulting trim or visible idle give-back. Returns `true` when a visible `on_rest` /
     /// `on_active_trim` callback or cache eviction dirtied the view and requires a redraw.
     pub(in crate::platform::web) fn step_rest(&mut self, event: RestEvent) -> bool {
+        if matches!(event, RestEvent::Drew { .. }) {
+            self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Pending;
+        }
         let mut needs_redraw = false;
         for effect in crate::window::rest::step(&mut self.rest, event) {
             needs_redraw |= match effect {
@@ -358,7 +403,10 @@ impl Running {
     fn give_back_visible(&mut self, all: bool) -> (bool, bool) {
         let mut invalidated = false;
         if all {
+            self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Rested;
             self.last_presented = None;
+            self.clear_retained_present_pending();
+            self.shutdown_retained_present();
             let had_images = !self.app.rt().images.pages.is_empty();
             self.app.rt_mut().drop_images();
             if had_images {
@@ -511,6 +559,8 @@ impl Running {
         let hidden = self.in_canvas.manager.take_hidden_slots();
         if !hidden.is_empty() {
             self.in_canvas.give_back_slots(&hidden);
+        } else {
+            self.in_canvas.refresh_deadline();
         }
         if res.focus_changed {
             self.app.set_window_focus(res.primary_focused);
@@ -580,7 +630,13 @@ impl Running {
     /// queued. Every path that lands a frame's requests goes through here.
     pub(in crate::platform::web) fn commit_requests(&mut self, window: &Window) {
         self.apply_frame_requests(window);
-        self.sync_prewarm_shaders();
+        if !web_math::raf_wake::web_timer_wake_covered(
+            self.raf_wake,
+            !self.shared.is_visible(),
+            self.suspended,
+        ) {
+            self.sync_prewarm_shaders();
+        }
         self.clipboard.flush_core(self.app.rt_mut());
     }
 

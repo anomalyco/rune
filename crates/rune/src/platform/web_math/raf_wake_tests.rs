@@ -261,7 +261,7 @@ fn occluded_canvas_app_wake_runs_covered_while_visible_and_triggers_catch_up_red
     // Hidden or suspended canvases always deliver wakes via covered_wake().
     let armed = WebRafState {
         phase: WebRafPhase::Armed,
-        covered_trim: CoveredTrim::Idle,
+        ..WebRafState::default()
     };
     assert!(web_canvas_wake_covered(idle_state(), true, false));
     assert!(web_canvas_wake_covered(idle_state(), false, true));
@@ -634,4 +634,73 @@ fn sustained_covered_wake_bursts_fire_30s_trim_unused_without_waking_raf() {
     let _ = step_web_occluded(&mut raf, &mut cap, &mut rest_state, false, false, false);
     assert_eq!(raf.covered_trim, CoveredTrim::Idle);
     assert_eq!(raf.phase, WebRafPhase::Idle);
+}
+
+#[test]
+fn occluded_false_while_hidden_or_suspended_defers_reveal_until_fully_visible() {
+    let t0 = crate::time::now();
+    let mut raf = idle_state();
+    let mut cap = FrameCap::new(None, None, true);
+    let mut rest_state = Rest::default();
+
+    assert!(rest::step(&mut rest_state, RestEvent::Drew { now: t0, low: false }).is_empty());
+    let _ = step_web_occluded(&mut raf, &mut cap, &mut rest_state, true, true, false);
+    assert!(step_web_raf(&mut raf, WebRafEvent::CoveredDirty).is_empty());
+    assert!(step_covered_trim(&mut raf.covered_trim, CoveredTrimEvent::CoveredWake { now: t0 }).is_empty());
+
+    // Occluded(false) while document is STILL hidden must NOT emit reveal_redraw or disarm CoveredTrim,
+    // and must preserve the dirty catch-up obligation in PendingReveal.
+    let still_hidden = step_web_occluded(&mut raf, &mut cap, &mut rest_state, false, true, false);
+    assert!(!still_hidden.reveal_redraw);
+    assert_eq!(raf.phase, WebRafPhase::PendingReveal);
+    assert!(raf.covered_trim.deadline().is_some());
+    assert_eq!(
+        plan_canvas_wake_with_cap(raf, true, false, None, None, None, Some(30.0), None, 1.0, 1.0),
+        CanvasWakeAction::WaitUntil(30.0),
+        "PendingReveal while hidden stays covered and never requests rAF"
+    );
+
+    // Re-occluding before reveal preserves Occluded { dirty: true }.
+    let re_occ = step_web_occluded(&mut raf, &mut cap, &mut rest_state, true, true, false);
+    assert!(!re_occ.reveal_redraw);
+    assert_eq!(raf.phase, WebRafPhase::Occluded { dirty: true });
+
+    // Unoccluding while suspended also defers in PendingReveal until suspended clears.
+    let still_suspended = step_web_occluded(&mut raf, &mut cap, &mut rest_state, false, false, true);
+    assert!(!still_suspended.reveal_redraw);
+    assert_eq!(raf.phase, WebRafPhase::PendingReveal);
+
+    // The moment both hidden and suspended clear, plan_canvas_wake_with_cap requests the catch-up redraw.
+    assert_eq!(
+        plan_canvas_wake_with_cap(raf, false, false, None, None, None, None, None, 2.0, 2.0),
+        CanvasWakeAction::RequestRedraw,
+    );
+    assert_eq!(
+        step_web_raf(&mut raf, WebRafEvent::RequestRedraw),
+        Effects::one(WebRafEffect::RequestRedraw),
+    );
+    assert_eq!(raf.phase, WebRafPhase::Armed);
+}
+
+#[test]
+fn pending_unseen_rest_hook_fires_once_when_dom_hide_precedes_occlusion() {
+    let t0 = crate::time::now();
+    let mut raf = idle_state();
+    let mut rest_state = Rest::default();
+
+    // Never drew -> nothing pending.
+    assert!(!take_pending_unseen_rest(&mut raf, rest_state));
+
+    // Frame drew -> marks unseen_rest_hook Pending.
+    assert!(rest::step(&mut rest_state, RestEvent::Drew { now: t0, low: false }).is_empty());
+    raf.unseen_rest_hook = UnseenRestHook::Pending;
+    // While still Drawing, take_pending_unseen_rest returns false.
+    assert!(!take_pending_unseen_rest(&mut raf, rest_state));
+
+    // DOM visibilitychange -> hidden steps Rest::Unseen directly (leaving Rest::Rested).
+    let _ = rest::step(&mut rest_state, RestEvent::Unseen);
+    assert_eq!(rest_state, Rest::Rested);
+    // First unseen flush consumes Pending exactly once; subsequent checks are no-ops.
+    assert!(take_pending_unseen_rest(&mut raf, rest_state));
+    assert!(!take_pending_unseen_rest(&mut raf, rest_state));
 }
