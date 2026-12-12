@@ -699,6 +699,10 @@ impl RuntimeCore {
         (scratch.concealed, scratch.arrivals, scratch.mounted) = (concealed, arrivals, mounted);
         (scratch.slid, scratch.top_moved, scratch.rides_y, scratch.parent_dh) = (slid, top_moved, rides_y, parent_dh);
         (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.unseen.unseen, scratch.live_by_id) = (held, unkeyed_snap, next_has_revealed, unseen, live_by_id);
+        #[cfg(not(feature = "baseline-taffy"))]
+        let mut taffy = taffy;
+        #[cfg(not(feature = "baseline-taffy"))]
+        taffy.clear_box_written();
         self.finalize_apply(
             app,
             tx,

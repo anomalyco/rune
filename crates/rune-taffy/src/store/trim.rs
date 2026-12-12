@@ -125,6 +125,8 @@ impl LayoutStore {
             free,
             curr_children,
             mutated_slots,
+            box_written_slots,
+            boxes_clean_since_apply,
             cache_overflows,
             grid_infos,
             measures,
@@ -191,6 +193,8 @@ impl LayoutStore {
         *node_idx = new_node_idx;
         *slot_keys = new_slot_keys;
         *zero_key_slot = new_zero_key_slot;
+        box_written_slots.clear();
+        *boxes_clean_since_apply = false;
         *free = Vec::new();
     }
 
@@ -233,7 +237,8 @@ impl LayoutStore {
             } else if self.free.capacity() > self.free.len() {
                 self.free.shrink_to_fit();
             }
-            self.box_written_bits = Vec::new();
+            self.box_written_slots = Vec::new();
+            self.boxes_clean_since_apply = false;
         } else {
             self.prev_children.clear();
             let prev_cap = self.curr_children.len().max(64);
@@ -256,9 +261,12 @@ impl LayoutStore {
                 self.free.shrink_to(free_cap);
             }
             let bits_cap = self.slots.len().div_ceil(64).saturating_mul(2).max(16);
-            if self.box_written_bits.capacity() > bits_cap {
-                self.box_written_bits.clear();
-                self.box_written_bits.shrink_to(bits_cap);
+            if self.box_written_slots.capacity() > bits_cap {
+                if self.box_written_slots.iter().any(|&w| w != 0) {
+                    self.boxes_clean_since_apply = false;
+                }
+                self.box_written_slots.clear();
+                self.box_written_slots.shrink_to(bits_cap);
             }
         }
     }
@@ -410,10 +418,12 @@ impl LayoutStore {
 
     pub fn storage_stats(&self) -> StorageStats {
         let slot_capacity = self.slots.capacity();
-        let bytes_per_slot = core::mem::size_of::<RetainedSlot>() + core::mem::size_of::<u32>();
+        let bytes_per_slot = core::mem::size_of::<RetainedSlot>()
+            + core::mem::size_of::<u32>()
+            + core::mem::size_of::<u64>();
         let inline_buffer_bytes = slot_capacity * core::mem::size_of::<RetainedSlot>()
             + self.node_idx.capacity() * core::mem::size_of::<u32>()
-            + (self.slot_keys.capacity() + self.box_written_bits.capacity())
+            + (self.slot_keys.capacity() + self.box_written_slots.capacity())
                 * core::mem::size_of::<u64>()
             + (self.prev_children.capacity()
                 + self.curr_children.capacity()

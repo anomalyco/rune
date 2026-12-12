@@ -9,14 +9,26 @@ use crate::el::{Flow, Pin};
 use crate::runtime::memo_reuse::ReusedSpan;
 
 #[cfg(not(feature = "baseline-taffy"))]
-#[inline]
-fn any_box_written_in_node_range(taffy: &LayoutEngine, start: usize, end: usize) -> bool {
-    taffy.any_box_written_in_node_range(start, end)
+#[inline(always)]
+fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool {
+    taffy.boxes_clean_since_apply()
 }
 
 #[cfg(feature = "baseline-taffy")]
-#[inline]
-fn any_box_written_in_node_range(_taffy: &LayoutEngine, _start: usize, _end: usize) -> bool {
+#[inline(always)]
+fn boxes_clean_since_apply(_taffy: &LayoutEngine) -> bool {
+    false
+}
+
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline(always)]
+fn is_box_written(taffy: &LayoutEngine, slot: rune_taffy::SlotId) -> bool {
+    taffy.is_box_written(slot)
+}
+
+#[cfg(feature = "baseline-taffy")]
+#[inline(always)]
+fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool {
     true
 }
 
@@ -337,10 +349,14 @@ impl Measurement<'_> {
                 && span.new_start + span.len <= nodes.len()
                 && deferred.is_empty()
                 && span_y.is_empty()
+                && boxes_clean_since_apply(taffy)
                 && nodes[i].above.is_none()
                 && nodes[i].flow() != Flow::Rtl
                 && nodes[i].local.w > 0.0
                 && nodes[i].local.h > 0.0
+                && !nodes[i]
+                    .text_spec()
+                    .is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
                 && {
                     let r_old = &self.nodes[span.old_start];
                     nodes[i].id == r_old.id
@@ -349,7 +365,6 @@ impl Measurement<'_> {
                         && nodes[i].target.map(f32::to_bits) == r_old.target.map(f32::to_bits)
                         && nodes[i].same_inset_bits(r_old)
                 }
-                && !any_box_written_in_node_range(taffy, i + 1, i + span.len)
             {
                 let span_root = i;
                 let mut k = 1usize;
@@ -358,11 +373,18 @@ impl Measurement<'_> {
                     let oi = span.old_start + k;
                     let old = &self.nodes[oi];
                     let n = &nodes[ni];
+                    // Stop before any slot Taffy wrote since the last committed `apply` or any
+                    // text node with detached inline/trailing/line-widget children (whose
+                    // geometry is overwritten after `place()` by `place_inline_children`).
                     let can_copy = n.id != NodeId(0)
                         && n.id == old.id
                         && n.taffy == old.taffy
+                        && !is_box_written(taffy, n.taffy)
                         && n.flow() != Flow::Rtl
                         && n.parent().is_some_and(|p| p >= span_root && p < ni)
+                        && !n
+                            .text_spec()
+                            .is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
                         && n.cold
                             .get()
                             .and_then(|c| c.rare.get())

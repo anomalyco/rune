@@ -174,20 +174,12 @@ impl Measurement<'_> {
         };
         text.sync_external_fonts();
         let mut text_epoch = text.text_epoch();
-        if text_epoch != self.memo.committed_text_epoch {
-            for span in reused {
-                for n in &nodes[span.new_start..span.new_start + span.len] {
-                    if n.text().is_some() && n.text_epoch() != text_epoch {
-                        taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
-                    }
+        for span in reused {
+            for n in &nodes[span.new_start..span.new_start + span.len] {
+                if n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch) {
+                    taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
                 }
             }
-        } else {
-            debug_assert!(reused.iter().all(|span| {
-                nodes[span.new_start..span.new_start + span.len]
-                    .iter()
-                    .all(|n| n.text().is_none() || n.text_epoch() == text_epoch)
-            }));
         }
         let orig_root_style = self.content_sizing.fits_width().then(|| taffy.style(root_id).clone());
         let mut above_fit_styles = Vec::new();

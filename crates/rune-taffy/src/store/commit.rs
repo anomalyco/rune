@@ -40,7 +40,6 @@ impl LayoutStore {
         self.curr_children.clear();
         self.child_scratch.clear();
         self.node_idx.fill(UNMOUNTED);
-        self.box_written_bits.fill(0);
         self.prev_live = self.by_key.len();
         self.visited_existing = 0;
     }
@@ -262,6 +261,7 @@ impl LayoutStore {
             if key == 0 {
                 self.zero_key_slot = Some(s);
             }
+            self.mark_box_written(s as usize);
             (SlotId(s), true)
         }
     }

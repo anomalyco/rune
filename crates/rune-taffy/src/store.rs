@@ -120,9 +120,12 @@ pub struct LayoutStore {
     pub(crate) curr_children: Vec<u32>,
     child_scratch: Vec<u32>,
     mutated_slots: Vec<u32>,
-    /// Per-`node_idx` bitset of slots whose `box_rect` / `inset` was written by `set_box_layout`
-    /// or `clear_box_layout` since the last `begin_commit` / `reset_computed_nodes`.
-    pub(crate) box_written_bits: Vec<u64>,
+    /// Per-`slot_idx` bitset of slots whose layout box or style was written since the last
+    /// committed `clear_box_written()`. Survives discarded/retried passes so aborted Taffy
+    /// writes are never lost.
+    pub(crate) box_written_slots: Vec<u64>,
+    /// True only after `clear_box_written()` arms per-slot tracking at a committed `apply`.
+    pub(crate) boxes_clean_since_apply: bool,
     pub(crate) cache_overflows: CacheOverflowPool,
     pub(crate) grid_infos: KeyMap<DetailedLayoutInfo>,
     measures: KeyMap<u64>,
@@ -153,7 +156,8 @@ impl LayoutStore {
             curr_children: Vec::with_capacity(capacity),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
             mutated_slots: Vec::new(),
-            box_written_bits: Vec::new(),
+            box_written_slots: Vec::new(),
+            boxes_clean_since_apply: false,
             cache_overflows: CacheOverflowPool::new(),
             grid_infos: KeyMap::default(),
             measures: KeyMap::default(),
@@ -206,51 +210,44 @@ impl LayoutStore {
     }
 
     #[inline(always)]
-    fn mark_box_written(&mut self, idx: usize) {
-        let ni = self.node_idx[idx];
-        if ni == UNMOUNTED {
+    pub(super) fn mark_box_written(&mut self, idx: usize) {
+        if !self.boxes_clean_since_apply {
             return;
         }
-        let word = (ni as usize) >> 6;
-        if word >= self.box_written_bits.len() {
-            self.box_written_bits.resize(word + 1, 0);
+        let word = idx >> 6;
+        if word >= self.box_written_slots.len() {
+            self.box_written_slots.resize(word + 1, 0);
         }
-        self.box_written_bits[word] |= 1u64 << (ni & 63);
+        self.box_written_slots[word] |= 1u64 << (idx & 63);
     }
 
-    /// Whether `set_box_layout` or `clear_box_layout` ran on any mounted slot whose `node_idx`
-    /// falls in `start..end` since the last `begin_commit` or `reset_computed_nodes`.
+    /// Marks every currently committed slot's layout box as synchronized with the applied tree.
+    /// Called only when a commit lands in `apply`; discarded/retried measure passes keep all
+    /// previously marked slot bits intact until the next committed `apply`.
     #[inline]
-    pub fn any_box_written_in_node_range(&self, start: usize, end: usize) -> bool {
-        if start >= end || self.box_written_bits.is_empty() {
-            return false;
+    pub fn clear_box_written(&mut self) {
+        self.box_written_slots.fill(0);
+        self.boxes_clean_since_apply = true;
+    }
+
+    /// Whether per-slot box-write tracking is currently armed since the last committed `apply`.
+    #[inline(always)]
+    pub fn boxes_clean_since_apply(&self) -> bool {
+        self.boxes_clean_since_apply
+    }
+
+    /// Whether `slot`'s layout box or style was written since the last committed
+    /// [`Self::clear_box_written`]. Returns `true` when tracking is disarmed (fresh store, after
+    /// compaction, or after `idle_rest`).
+    #[inline(always)]
+    pub fn is_box_written(&self, slot: SlotId) -> bool {
+        if !self.boxes_clean_since_apply {
+            return true;
         }
-        let first_word = start >> 6;
-        if first_word >= self.box_written_bits.len() {
-            return false;
-        }
-        let last_idx = end - 1;
-        let last_word_raw = last_idx >> 6;
-        let last_word = last_word_raw.min(self.box_written_bits.len() - 1);
-        let first_mask = !0u64 << (start & 63);
-        let last_mask = if last_word_raw < self.box_written_bits.len() {
-            !0u64 >> (63 - (last_idx & 63))
-        } else {
-            !0u64
-        };
-        if first_word == last_word {
-            (self.box_written_bits[first_word] & first_mask & last_mask) != 0
-        } else {
-            if (self.box_written_bits[first_word] & first_mask) != 0 {
-                return true;
-            }
-            for &w in &self.box_written_bits[first_word + 1..last_word] {
-                if w != 0 {
-                    return true;
-                }
-            }
-            (self.box_written_bits[last_word] & last_mask) != 0
-        }
+        let idx = slot.0 as usize;
+        self.box_written_slots
+            .get(idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
     }
 
     #[inline(always)]
@@ -395,6 +392,7 @@ impl LayoutStore {
                 break;
             }
         }
+        self.mark_box_written(id.0 as usize);
     }
 
     /// Restores `id`'s authored style immediately after a temporarily pinned
@@ -419,6 +417,7 @@ impl LayoutStore {
         }
         slot.cache
             .invalidate_for_style_restore(&mut slot.cache_overflow, cache_overflows);
+        self.mark_box_written(id.0 as usize);
     }
 
     /// Clears `id`'s and its ancestors' layout caches without modifying style.
@@ -467,7 +466,6 @@ impl LayoutStore {
     #[inline]
     pub fn reset_computed_nodes(&mut self) {
         self.total_computed = 0;
-        self.box_written_bits.fill(0);
     }
 
     /// Cumulative cache-miss node layout evaluations executed across all [`Self::compute_layout`]
@@ -541,7 +539,8 @@ mod store_tests {
         assert_eq!(zero.slots.capacity(), 0);
         assert_eq!(zero.node_idx.capacity(), 0);
         assert_eq!(zero.slot_keys.capacity(), 0);
-        assert_eq!(zero.box_written_bits.capacity(), 0);
+        assert_eq!(zero.box_written_slots.capacity(), 0);
+        assert!(!zero.boxes_clean_since_apply());
         assert_eq!(zero.by_key.capacity(), 0);
         assert_eq!(zero.prev_children.capacity(), 0);
         assert_eq!(zero.curr_children.capacity(), 0);
@@ -798,7 +797,7 @@ mod store_tests {
     }
 
     #[test]
-    fn box_written_bits_track_computed_ranges_across_word_boundaries() {
+    fn box_written_slots_persist_across_discarded_passes_until_clear_box_written() {
         use taffy::geometry::Size;
         use taffy::style::{AvailableSpace, Dimension};
         use taffy::tree::LayoutOutput;
@@ -822,7 +821,17 @@ mod store_tests {
         let (mut root, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, mroot, true);
         store.end_commit(&mut root, |_, _| {});
 
-        assert!(!store.any_box_written_in_node_range(0, 71));
+        // Fresh store reports written until the first committed `clear_box_written()`.
+        assert!(!store.boxes_clean_since_apply());
+        assert!(store.is_box_written(root));
+        assert!(store.is_box_written(kids[69]));
+
+        store.clear_box_written();
+        assert!(store.boxes_clean_since_apply());
+        assert!(!store.is_box_written(root));
+        assert!(!store.is_box_written(kids[63]));
+        assert!(!store.is_box_written(kids[64]));
+
         let room = Size {
             width: AvailableSpace::Definite(200.0),
             height: AvailableSpace::Definite(200.0),
@@ -830,14 +839,23 @@ mod store_tests {
         store.compute_layout(root, room, |_, _, _| {
             LayoutOutput::from_outer_size(Size { width: 10.0, height: 10.0 })
         });
-        assert!(store.any_box_written_in_node_range(0, 1));
-        assert!(store.any_box_written_in_node_range(63, 64));
-        assert!(store.any_box_written_in_node_range(64, 65));
-        assert!(store.any_box_written_in_node_range(70, 71));
-        assert!(!store.any_box_written_in_node_range(71, 128));
-        assert!(!store.any_box_written_in_node_range(5, 5));
+        assert!(store.is_box_written(root));
+        assert!(store.is_box_written(kids[62]));
+        assert!(store.is_box_written(kids[63]));
+        assert!(store.is_box_written(kids[69]));
 
+        // Simulating a discarded pass (`reset_computed_nodes` + `begin_commit` without
+        // `clear_box_written`) MUST retain every written slot bit.
         store.reset_computed_nodes();
-        assert!(!store.any_box_written_in_node_range(0, 71));
+        store.begin_commit();
+        assert!(store.is_box_written(root));
+        assert!(store.is_box_written(kids[63]));
+        assert!(store.is_box_written(kids[69]));
+
+        // Landing `apply` clears the bitset cleanly.
+        store.clear_box_written();
+        assert!(!store.is_box_written(root));
+        assert!(!store.is_box_written(kids[63]));
+        assert!(!store.is_box_written(kids[69]));
     }
 }

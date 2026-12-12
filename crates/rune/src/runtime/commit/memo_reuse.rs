@@ -260,9 +260,15 @@ fn reuse_flattened_slice(
     let check_pixel_aspect = flat.has_pixel_aspect();
     let mut has_overflow = flat.has_overflow();
     #[cfg(debug_assertions)]
-    let (mut dbg_input, mut dbg_pixel_aspect, mut dbg_secure) = (false, false, false);
+    let (mut dbg_input, mut dbg_pixel_aspect) = (false, false);
     for old in old_slice {
         if old.is_moved_stub() || old.path.is_empty() || !taffy.can_reuse(old.id.0, old.taffy) {
+            return None;
+        }
+        // `sync_focus` (`input/focus/set.rs`) can promote an already-mounted input to secure in
+        // place without updating `FlattenedMemo::flags`; re-check inline whenever the slice holds
+        // any input so dynamically promoted secure inputs never pass reuse.
+        if has_input && old.is_secure() {
             return None;
         }
         // `live_size` or `relayout` can push an inset into table overflow after `commit_flattened`;
@@ -285,14 +291,12 @@ fn reuse_flattened_slice(
         {
             dbg_input |= old.input.is_some();
             dbg_pixel_aspect |= old.cold.get().and_then(|c| c.pixel_aspect).is_some();
-            dbg_secure |= old.is_secure();
         }
     }
     #[cfg(debug_assertions)]
     {
         debug_assert_eq!(has_input, dbg_input, "FlattenedMemo::HAS_INPUT out of sync");
         debug_assert_eq!(check_pixel_aspect, dbg_pixel_aspect, "FlattenedMemo::HAS_PIXEL_ASPECT out of sync");
-        debug_assert_eq!(flat.has_secure(), dbg_secure, "FlattenedMemo::HAS_SECURE out of sync");
     }
     let new_start = nodes.len();
     let can_move = same_path && ctx.committing;
