@@ -28,6 +28,7 @@ pub(crate) fn draw_default_ui(
         rt.frame.clear_default_ui_prepared();
         return;
     }
+    renderer.core.disarm_damage_if_target_differs(size, clear);
     let shadow_matches = renderer
         .core
         .held_instances(rt.paint_count(), rt.instances.len())

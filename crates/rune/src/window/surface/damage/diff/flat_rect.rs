@@ -379,8 +379,55 @@ pub(in crate::window::surface::damage) fn middle_layers_safe(
 
 /// Pairs unique (`+1` / `-1`) same-style opaque `Kind::Rect` instances falling in the same
 /// unmatched gap `[old_gap)` / `[new_gap)` between consecutive matched anchors.
+///
+/// On equal-length aligned gaps (`old.len() == new.len() && old_gap == new_gap`), also splits on
+/// any positionally byte-identical element (`old[k] == new[k]`) whose hash had non-zero net count
+/// elsewhere in the slice, matching `diff/fast.rs`'s contiguous-diff run boundaries.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_gap_pairs(
+    old: &[Instance],
+    new: &[Instance],
+    old_hashes: &[u64],
+    new_hashes: &[u64],
+    counts: &Counts,
+    old_gap: std::ops::Range<usize>,
+    new_gap: std::ops::Range<usize>,
+    size: (u32, u32),
+    out: &mut Vec<SymPair>,
+) {
+    if out.len() >= MAX_SYM_HOLES {
+        return;
+    }
+    if old.len() == new.len() && old_gap == new_gap {
+        let mut sub_start = old_gap.start;
+        for k in old_gap.clone() {
+            if old_hashes[k] == new_hashes[k]
+                && bytemuck::bytes_of(&old[k]) == bytemuck::bytes_of(&new[k])
+            {
+                if sub_start < k {
+                    collect_gap_pairs_inner(
+                        old, new, old_hashes, new_hashes, counts,
+                        sub_start..k, sub_start..k, size, out,
+                    );
+                }
+                sub_start = k + 1;
+            }
+        }
+        if sub_start < old_gap.end {
+            collect_gap_pairs_inner(
+                old, new, old_hashes, new_hashes, counts,
+                sub_start..old_gap.end, sub_start..old_gap.end, size, out,
+            );
+        }
+        return;
+    }
+    collect_gap_pairs_inner(
+        old, new, old_hashes, new_hashes, counts, old_gap, new_gap, size, out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_gap_pairs_inner(
     old: &[Instance],
     new: &[Instance],
     old_hashes: &[u64],

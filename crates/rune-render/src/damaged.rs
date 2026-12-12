@@ -446,6 +446,32 @@ impl Renderer {
         drop(retired_scroll);
     }
 
+    /// Disarms any pending partial-damage rectangles when armed for a different `viewport` or
+    /// `clear` colour (for example when a compositor mutates `Frame::size` after `Frame::prepare_ui`
+    /// and then calls `Frame::draw_ui`).
+    pub fn disarm_damage_if_target_differs(&self, viewport: (u32, u32), clear: [f32; 4]) {
+        let matches = {
+            let d = lock(&self.damage);
+            if d.armed.is_empty() {
+                true
+            } else {
+                let armed_size = d
+                    .retained
+                    .priming_spec()
+                    .map(|s| s.size)
+                    .or_else(|| {
+                        d.retained
+                            .as_allocated()
+                            .map(|k| (k.texture.width(), k.texture.height()))
+                    });
+                armed_size == Some(viewport) && d.clear == clear
+            }
+        };
+        if !matches {
+            self.disarm_damage();
+        }
+    }
+
     /// Whether the frame about to be armed is an opted-in compositor's, set every frame before arming.
     #[cfg(any(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fn arm_for_compositor(&self, on: bool) {

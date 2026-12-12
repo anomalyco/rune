@@ -512,9 +512,13 @@ fn duplicate_rect_across_unchanged_layer_keeps_exact_fast_general_parity() {
 
     // `[A, Layer, A, End, G] -> [B, Layer, A, End, H]` and its mirror: unchanged duplicate `A`
     // inside the layer disqualifies `A` from flat_rect pairing identically on both paths.
+    let x = glyph(32.0, 4.0, 9.0);
+    let j = glyph(64.0, 4.0, 11.0);
     for (label, old_frame, new_frame) in [
         ("old duplicate", vec![a, layer, a, end, g], vec![b, layer, a, end, h]),
         ("new duplicate", vec![b, layer, a, end, g], vec![a, layer, a, end, h]),
+        // Positionally unchanged `X` at index 1 splits fast runs even when another `X` changes at index 4.
+        ("positional split", vec![a, x, g, layer, x, end], vec![h, x, b, layer, j, end]),
     ] {
         let (mut sf, mut sg) = (Scratch::default(), Scratch::default());
         let fast = changed(&old_frame, &new_frame, size, &mut sf);

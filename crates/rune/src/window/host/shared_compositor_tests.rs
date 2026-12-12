@@ -739,7 +739,7 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
     let size = (320u32, 240u32);
 
     #[derive(Clone, Copy)]
-    enum CompAction { DrawUi, SkipDrawUi, PrepareThenDrawUi, DirectUiPrepareThenDrawUi, MutateSizeThenDrawUi, FrameScaledThenDrawUi, PaintFrameScaledThenDrawUi }
+    enum CompAction { DrawUi, SkipDrawUi, PrepareThenDrawUi, PrepareAndMutateSizeThenDrawUi, DirectUiPrepareThenDrawUi, MutateSizeThenDrawUi, FrameScaledThenDrawUi, PaintFrameScaledThenDrawUi }
     struct SceneState { scroll_y: f32, badge_on: bool }
 
     fn scene_view(s: &SceneState, _: &mut Cx<SceneState>) -> El {
@@ -763,6 +763,7 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
                 CompAction::DrawUi => f.draw_ui(),
                 CompAction::SkipDrawUi => {}
                 CompAction::PrepareThenDrawUi => { f.prepare_ui(); f.draw_ui(); }
+                CompAction::PrepareAndMutateSizeThenDrawUi => { f.prepare_ui(); f.size = (160, 120); f.draw_ui(); }
                 CompAction::DirectUiPrepareThenDrawUi => {
                     let paint = f.rt.paint_buffers_mut();
                     f.ui.prepare(f.device, f.queue, paint.atlas, paint.instances, f.size);
@@ -852,15 +853,16 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
     let _ = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[2], size, preserving);
     assert!(!app.rt().frame.default_ui_prepared());
     for (idx, act) in [
-        (9usize, CompAction::PrepareThenDrawUi), (10, CompAction::DirectUiPrepareThenDrawUi),
-        (11, CompAction::MutateSizeThenDrawUi), (12, CompAction::FrameScaledThenDrawUi), (13, CompAction::PaintFrameScaledThenDrawUi),
+        (9usize, CompAction::PrepareThenDrawUi), (10, CompAction::PrepareAndMutateSizeThenDrawUi),
+        (11, CompAction::DirectUiPrepareThenDrawUi), (12, CompAction::MutateSizeThenDrawUi),
+        (13, CompAction::FrameScaledThenDrawUi), (14, CompAction::PaintFrameScaledThenDrawUi),
     ] {
         *action.lock().unwrap() = act;
         app.rt.update(|s, tx| { s.badge_on = !s.badge_on; tx.instant(); });
         let before = renderer.core.uploads.prefix_stats.frames_total;
         let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[idx % 3], size, preserving);
         assert!(renderer.core.uploads.prefix_stats.frames_total - before >= 2, "step {idx}: must fail closed");
-        if matches!(act, CompAction::MutateSizeThenDrawUi) {
+        if matches!(act, CompAction::MutateSizeThenDrawUi | CompAction::PrepareAndMutateSizeThenDrawUi) {
             assert_eq!(out.drawn, Err("not armed"), "mutated f.size must disarm stale armed damage");
         }
     }
