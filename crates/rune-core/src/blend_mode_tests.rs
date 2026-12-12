@@ -42,11 +42,17 @@ fn transparent_source_invariance_matches_contract() {
                     "{mode:?} should preserve dst={dst:?} for transparent src, got {out:?}"
                 );
             } else {
-                assert_eq!(mode, BlendMode::Darken);
-                assert!(
-                    approx4(out, [0.0, 0.0, 0.0, dst[3]], 1e-6),
-                    "Darken with transparent src must zero RGB and preserve alpha: got {out:?}"
-                );
+                match mode {
+                    BlendMode::Darken => assert!(
+                        approx4(out, [0.0, 0.0, 0.0, dst[3]], 1e-6),
+                        "Darken with transparent src must zero RGB and preserve alpha: got {out:?}"
+                    ),
+                    BlendMode::SrcIn | BlendMode::DstIn => assert!(
+                        approx4(out, [0.0; 4], 1e-6),
+                        "{mode:?} with transparent src must zero RGBA: got {out:?}"
+                    ),
+                    other => panic!("unexpected non-preserving mode {other:?}"),
+                }
             }
         }
     }
@@ -68,6 +74,8 @@ fn premul_float_equations_match_exact_math_for_every_mode() {
     assert!(approx4(BlendMode::SrcAtop.blend_premul_f32(s, d), [0.42, 0.36, 0.38, 0.80], 1e-6));
     assert!(approx4(BlendMode::DstOut.blend_premul_f32(s, d), [0.10, 0.20, 0.30, 0.40], 1e-6));
     assert!(approx4(BlendMode::Xor.blend_premul_f32(s, d), [0.18, 0.24, 0.32, 0.50], 1e-6));
+    assert!(approx4(BlendMode::SrcIn.blend_premul_f32(s, d), [0.32, 0.16, 0.08, 0.40], 1e-6));
+    assert!(approx4(BlendMode::DstIn.blend_premul_f32(s, d), [0.10, 0.20, 0.30, 0.40], 1e-6));
 
     // Opaque Multiply and Screen match CSS sRGB channel formulas over opaque backdrop.
     let s_op = [0.6f32, 0.2, 0.8, 1.0];
@@ -80,6 +88,19 @@ fn premul_float_equations_match_exact_math_for_every_mode() {
     assert!(approx4(BlendMode::SrcAtop.blend_premul_unorm(s_op, d_op), s_op, 1e-6));
     assert!(approx4(BlendMode::DstOut.blend_premul_unorm(s_op, d_op), [0.0; 4], 1e-6));
     assert!(approx4(BlendMode::Xor.blend_premul_unorm(s_op, d_op), [0.0; 4], 1e-6));
+    assert!(approx4(BlendMode::SrcIn.blend_premul_unorm(s_op, d_op), s_op, 1e-6));
+    assert!(approx4(BlendMode::DstIn.blend_premul_unorm(s_op, d_op), d_op, 1e-6));
+
+    // Semi-transparent gradient stop over solid white mask glyph: SrcIn produces exact src * mask.a
+    // with zero white bleed (unlike SrcAtop), and DstIn masks a semi-transparent fill by glyph alpha.
+    let grad_stop = [0.5f32, 0.25, 0.0, 0.5];
+    let white_glyph = [1.0f32, 1.0, 1.0, 1.0];
+    let aa_glyph = [0.5f32, 0.5, 0.5, 0.5];
+    assert!(approx4(BlendMode::SrcIn.blend_premul_unorm(grad_stop, white_glyph), grad_stop, 1e-6));
+    assert!(approx4(BlendMode::SrcIn.blend_premul_unorm(grad_stop, [0.0; 4]), [0.0; 4], 1e-6));
+    assert!(approx4(BlendMode::SrcIn.blend_premul_unorm(grad_stop, aa_glyph), [0.25, 0.125, 0.0, 0.25], 1e-6));
+    assert!(approx4(BlendMode::DstIn.blend_premul_unorm(white_glyph, grad_stop), grad_stop, 1e-6));
+    assert!(approx4(BlendMode::DstIn.blend_premul_unorm(aa_glyph, grad_stop), [0.25, 0.125, 0.0, 0.25], 1e-6));
 }
 
 #[test]

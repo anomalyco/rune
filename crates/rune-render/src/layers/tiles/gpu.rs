@@ -93,6 +93,7 @@ pub fn scope_is_tileable(
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver
             && c.blend_mode.is_normal()
+            && !c.isolated
             && c.blur == 0.0
             && c.fade[3] == 0
             && is_scissor_clip(c.clip, c.fade)

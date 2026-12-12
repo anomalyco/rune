@@ -22,6 +22,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
+        isolated: false,
         blur: 0.0,
         blur_atlas: false,
         shader: None,

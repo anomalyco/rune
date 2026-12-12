@@ -80,6 +80,12 @@ fn is_plain_inline_layer_distinguishes_plain_scissor_from_isolated_layers() {
     assert!(!is_plain_inline_layer(
         &plain_inline_layer([0.0, 0.0, 100.0, 100.0], NO_CLIP).with_blend_mode(BlendMode::Multiply)
     ));
+    assert!(!is_plain_inline_layer(
+        &plain_inline_layer([0.0, 0.0, 100.0, 100.0], NO_CLIP).with_blend_mode(BlendMode::SrcIn)
+    ));
+    assert!(!is_plain_inline_layer(
+        &plain_inline_layer([0.0, 0.0, 100.0, 100.0], NO_CLIP).isolated()
+    ));
     assert!(!is_plain_inline_layer(&Instance::begin_layer(
         [0.0, 0.0, 100.0, 100.0],
         [0.0, 0.0, 100.0, 100.0],
@@ -427,4 +433,30 @@ fn inline_layer_transitions_invalidate_cull_scratch_and_loop_units() {
     assert_eq!(scratch.units, units(&insts, size).unwrap());
     assert!(l_cutout);
     assert_eq!(r_cutout[0], vec![1..8]);
+}
+
+#[test]
+fn plain_outer_layer_scoping_blend_mode_child_collapses_into_one_cull_unit() {
+    let size = (400, 300);
+    let insts = vec![
+        rect_inst([0.0, 0.0, 400.0, 300.0], NO_CLIP),
+        plain_inline_layer([40.0, 40.0, 200.0, 80.0], [40.0, 40.0, 240.0, 120.0]),
+        rect_inst([40.0, 40.0, 60.0, 80.0], NO_CLIP),
+        plain_inline_layer([40.0, 40.0, 200.0, 80.0], NO_CLIP).with_blend_mode(BlendMode::SrcIn),
+        rect_inst([40.0, 40.0, 200.0, 80.0], NO_CLIP),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+    let got = units(&insts, size).expect("valid nested units");
+    assert_eq!(got.len(), 2, "outer plain layer scoping SrcIn must collapse into one unit");
+    assert_eq!(got[0].0, 0..1);
+    assert_eq!(got[1].0, 1..7);
+
+    let mut scratch = CullScratch::default();
+    let mut active = Vec::new();
+    let (runs, has_layer) = scratch
+        .cull_instances(&mut active, &insts, size, &[[50, 50, 90, 90]])
+        .expect("cull");
+    assert!(has_layer, "collapsed outer layer must mark layers_reached");
+    assert_eq!(runs[0], vec![0..7]);
 }
