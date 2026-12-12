@@ -241,3 +241,99 @@ fn give_way_final_step_clears_just_finished_give_for_subsequent_stationary_ancho
         "subsequent stationary compensation after give_way cleared must shift SnapPhase (1.2 pt @ 1.25x = 1.5 px): {phase_after_final_give} -> {phase_after_stationary}"
     );
 }
+
+#[test]
+fn rigid_glide_held_axis_lands_at_rest_while_preserving_direct_scroll() {
+    // 1. Direct scroll on the orthogonal axis (X) while a held Y growth track finishes on its
+    //    matching pixel phase: Y lands directly at Rest while X glides and schedules easing.
+    let id_x = NodeId(107);
+    let mut g = Glides::default();
+    g.begin_frame(0.0, [800.0, 600.0]);
+    let (_, gl0) = g.rigid_glide_with(id_x, [0.0, -2427.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl0, [false, false]);
+
+    g.begin_frame(1.0 / 60.0, [800.0, 600.0]);
+    let (c1, gl1) = g.rigid_glide_with(id_x, [0.0, -1592.5], [false, true], [false, false], [false, true], true);
+    assert_eq!(gl1, [false, true]);
+    assert!((c1[1] - 0.5).abs() < 1e-4);
+
+    g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
+    let (c2, gl2) = g.rigid_glide_with(id_x, [0.0, -1380.25], [false, true], [false, false], [false, true], true);
+    assert_eq!(gl2, [false, true]);
+    assert!((c2[1] - 0.5).abs() < 1e-4);
+
+    g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
+    let (c3, gl3) = g.rigid_glide_with(id_x, [12.35, -1167.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl3, [true, false], "direct scroll on X must glide while held Y lands at Rest");
+    assert_eq!(c3, [0.0, 0.0]);
+    assert!(g.easing(), "off-grid direct scroll on X must still schedule easing");
+
+    g.begin_frame(4.0 / 60.0, [800.0, 600.0]);
+    let (_, gl4) = g.rigid_glide_with(id_x, [12.35, -1167.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl4, [true, false], "X enters Settling while Y remains at Rest");
+    assert!(g.easing());
+
+    g.begin_frame(4.0 / 60.0 + super::RIGID_SETTLE + 0.01, [800.0, 600.0]);
+    let (_, gl5) = g.rigid_glide_with(id_x, [12.35, -1167.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl5, [false, false]);
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id_x));
+
+    // 2. Genuine direct scroll on the same axis immediately after a held move (landing off-phase)
+    //    must still glide and ease smoothly rather than snapping.
+    let id_same = NodeId(108);
+    g.begin_frame(1.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_with(id_same, [0.0, -2427.5], [false, false], [false, false], [false, false], true);
+    g.begin_frame(1.0 + 1.0 / 60.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_with(id_same, [0.0, -1592.5], [false, true], [false, false], [false, true], true);
+    g.begin_frame(1.0 + 2.0 / 60.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_with(id_same, [0.0, -1380.25], [false, true], [false, false], [false, true], true);
+    g.begin_frame(1.0 + 3.0 / 60.0, [800.0, 600.0]);
+    let (c_scroll, gl_scroll) =
+        g.rigid_glide_with(id_same, [0.0, -1167.25], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl_scroll, [false, true], "off-phase direct scroll after held move must glide");
+    assert_eq!(c_scroll[1], 0.0, "direct scroll > 1 px releases held correction");
+    assert!(g.easing(), "off-phase direct scroll must schedule settle");
+
+    // 3. Held move starting and ending on integer pixels (corr == 0.0) also lands directly at Rest.
+    let id_zero = NodeId(109);
+    g.begin_frame(2.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_with(id_zero, [0.0, -2427.0], [false, false], [false, false], [false, false], true);
+    g.begin_frame(2.0 + 1.0 / 60.0, [800.0, 600.0]);
+    let (cz1, glz1) = g.rigid_glide_with(id_zero, [0.0, -1592.25], [false, true], [false, false], [false, true], true);
+    assert_eq!(glz1, [false, true]);
+    assert_eq!(cz1[1], 0.0);
+    g.begin_frame(2.0 + 2.0 / 60.0, [800.0, 600.0]);
+    let (_, glz2) = g.rigid_glide_with(id_zero, [0.0, -1167.0], [false, false], [false, false], [false, false], true);
+    assert_eq!(glz2, [false, false], "held integer-phase axis must land at Rest on final step");
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id_zero));
+
+    // 4. Non-held direct scroll crossing an exact integer pixel (rc == corr == 0.0) stays gliding.
+    let id_direct = NodeId(110);
+    g.begin_frame(3.0, [800.0, 600.0]);
+    let _ = g.rigid_glide(id_direct, [0.0, 0.0], [false, false], [false, false], true);
+    g.begin_frame(3.0 + 1.0 / 60.0, [800.0, 600.0]);
+    let (_, gld1) = g.rigid_glide(id_direct, [0.0, -0.5], [false, false], [false, false], true);
+    assert_eq!(gld1, [false, true]);
+    g.begin_frame(3.0 + 2.0 / 60.0, [800.0, 600.0]);
+    let (_, gld2) = g.rigid_glide(id_direct, [0.0, -1.0], [false, false], [false, false], true);
+    assert_eq!(gld2, [false, true], "non-held direct scroll must stay gliding across integer pixel");
+
+    // 5. Target-locked held motion whose final step lands with moving_hint -> false and
+    //    reflow_only == false (e.g. while another scene transition is active) lands directly at Rest.
+    let id_target = NodeId(111);
+    g.begin_frame(4.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_targeted(id_target, [0.0, -1592.5], [false, false], [false, false], [false, false], [None, None], true);
+    g.begin_frame(4.0 + 1.0 / 60.0, [800.0, 600.0]);
+    let _ = g.rigid_glide_targeted(id_target, [0.0, -1592.5], [false, true], [false, false], [false, true], [None, Some(-1168.51)], true);
+    g.begin_frame(4.0 + 2.0 / 60.0, [800.0, 600.0]);
+    let (ct2, glt2) = g.rigid_glide_targeted(id_target, [0.0, -1380.25], [false, true], [false, false], [false, true], [None, Some(-1168.51)], true);
+    assert_eq!(glt2, [false, true]);
+    assert!((ct2[1] - (-0.49)).abs() < 1e-3);
+    g.begin_frame(4.0 + 3.0 / 60.0, [800.0, 600.0]);
+    let (_, glt3) = g.rigid_glide_targeted(id_target, [0.0, -1168.51], [false, false], [false, false], [false, false], [None, None], true);
+    assert_eq!(glt3, [false, false], "target-locked held final step must land at Rest even when reflow_only is false");
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id_target));
+}

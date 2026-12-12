@@ -35,6 +35,10 @@ enum RigidPhase {
         /// for normal travel, or `|target_raw - prev_raw|.min(RIGID_RELEASE_PX)` when target-locked
         /// so late retargets with small remaining travel converge cleanly before landing).
         release_px: f32,
+        /// Whether this moving phase ran under `hold_corr` (growth / pinned tail / `give_way`
+        /// tracking) so its final settling delta lands directly at `Rest` when the held
+        /// correction already matches `round(raw) - raw`.
+        held: bool,
     },
     Settling {
         /// Correction drawn when motion stopped.
@@ -182,7 +186,7 @@ impl Glides {
                     } else {
                         RIGID_RELEASE_PX
                     };
-                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0, release_px };
+                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0, release_px, held: hold_corr[a] };
                     corr[a] = from_corr;
                     out_corr[a] = from_corr;
                     gliding[a] = true;
@@ -234,7 +238,7 @@ impl Glides {
                     };
                     let c = from_corr + (to_corr - from_corr) * u;
                     let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px };
+                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a] };
                     tr.corr[a] = c;
                     out_corr[a] = c;
                     gliding[a] = true;
@@ -252,7 +256,11 @@ impl Glides {
                 tr.corr[a] = rc;
                 continue;
             }
-            if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a]) {
+            let held_matched_rest = !moving_hint[a]
+                && !hold_corr[a]
+                && matches!(tr.phase[a], RigidPhase::Moving { held: true, .. })
+                && (rc - tr.corr[a]).abs() < RIGID_EPS;
+            if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a] && !held_matched_rest) {
                 let target_span = if hold_corr[a] {
                     target_raw[a]
                         .filter(|v| v.is_finite())
@@ -271,7 +279,7 @@ impl Glides {
                         };
                         (fc, tc, trv, target_span)
                     }
-                    RigidPhase::Moving { from_corr, to_corr, travel, release_px } => {
+                    RigidPhase::Moving { from_corr, to_corr, travel, release_px, .. } => {
                         let next_to = if hold_corr[a] { target_corr[a].unwrap_or(to_corr) } else { 0.0 };
                         if (next_to - to_corr).abs() >= RIGID_EPS {
                             (tr.corr[a], next_to, delta.min(target_span), target_span)
@@ -293,7 +301,7 @@ impl Glides {
                 };
                 let c = from_corr + (to_corr - from_corr) * u;
                 let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px };
+                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a] };
                 tr.corr[a] = c;
                 out_corr[a] = c;
                 gliding[a] = true;
@@ -468,7 +476,7 @@ impl Glides {
         self.rigid_tracks.entry(id).or_insert(RigidTrack {
             last_raw: raw,
             corr: [0.0; 2],
-            phase: [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX, release_px: RIGID_RELEASE_PX }; 2],
+            phase: [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX, release_px: RIGID_RELEASE_PX, held: false }; 2],
             seen: self.frame,
             snapped: [false; 2],
             snapped_y_frame: None,

@@ -1,0 +1,1 @@
+- Fixed `Glides::rigid_glide_with` / `rigid_glide_targeted` starting a second glide and `RIGID_SETTLE` ease on the final frame of a `hold_corr` growth track when its held pixel correction already matches `round(raw) - raw`, while preserving normal direct-scroll gliding on orthogonal axes and off-phase user scrolls.
