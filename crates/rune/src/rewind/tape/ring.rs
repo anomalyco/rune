@@ -219,6 +219,14 @@ impl FrameClock {
         }
     }
 
+    /// Budget-pressure shrink with `2x` hysteresis (floor `4`).
+    pub(crate) fn shrink_hysteresis(&mut self) {
+        let base = self.anchors.len().max(4);
+        if self.anchors.capacity() > base.saturating_mul(2) {
+            self.anchors.shrink_to(base);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_to_fit(&mut self) {
         self.anchors.shrink_to_fit();
@@ -372,6 +380,14 @@ impl DeltaRing {
         }
     }
 
+    /// Budget-pressure shrink of the chunk descriptor `VecDeque` with `2x` hysteresis (floor `4`).
+    pub(crate) fn shrink_chunk_table_hysteresis(&mut self) {
+        let base = self.chunks.len().max(4);
+        if self.chunks.capacity() > base.saturating_mul(2) {
+            self.chunks.shrink_to(base);
+        }
+    }
+
     /// Shrinks the chunk descriptor `VecDeque` to fit when the window is at rest.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_to_fit(&mut self) {
@@ -500,18 +516,21 @@ impl DeltaRing {
     }
 
     /// Drains one evicted frame's `byte_len` bytes into `base`, updating `live_base_count` in O(1)
-    /// per state transition and releasing any emptied `16 KiB` chunks immediately.
+    /// per state transition, releasing any emptied `16 KiB` chunks immediately, and returning the
+    /// exact count of `Some -> None` disappearance transitions in `base`.
     pub(crate) fn drain_frame_into_base(
         &mut self,
         byte_len: usize,
         base: &mut [Option<Q>],
         live_base_count: &mut usize,
-    ) {
+    ) -> usize {
+        let mut disappeared = 0usize;
         self.drain_decode_prefix(byte_len, |id, mask, deltas| {
             let i = id as usize;
             if mask == 0 {
                 if base[i].take().is_some() {
                     *live_base_count -= 1;
+                    disappeared += 1;
                 }
                 return;
             }
@@ -527,6 +546,7 @@ impl DeltaRing {
                 *live_base_count += 1;
             }
         });
+        disappeared
     }
 
     /// Marks every element ID referenced by any kept frame in `frames`.
