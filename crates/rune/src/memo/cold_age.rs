@@ -19,11 +19,12 @@
 //! are no-ops.
 
 /// Seconds a proven-cold memo entry stays cached before the native `TrimUnused` sweep drops it.
-/// Desktop keeps recently visited tabs warm for 360 s across active 30 s sweeps; mobile (`ios`,
-/// `android`) keeps the tighter 15 s ceiling.
+/// Desktop keeps recently visited tabs warm for 360 s across active 30 s sweeps; `wasm32` and
+/// mobile (`ios`, `android`) keep the tighter 15 s ceiling.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const COLD_MAX_AGE_SECS: f64 = 360.0;
-#[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const COLD_MAX_AGE_SECS: f64 = 15.0;
 
 /// The unset stamp of a live (or never-stamped) entry.
@@ -72,11 +73,15 @@ fn proven_cold(e: &super::Entry, live_since: u64) -> bool {
     e.cold_since != 0 && e.pass < live_since
 }
 
+impl super::MemoCache {
+    /// Seconds an unmounted cold memo or parked virtual table stays cached before age expiry drops
+    /// it (360 s on desktop; 15 s on `wasm32`, `ios`, and `android`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) const COLD_MAX_AGE_SECS: f64 = self::COLD_MAX_AGE_SECS;
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl super::MemoCache {
-    /// Seconds an unmounted cold memo or parked virtual table stays cached before the native
-    /// `TrimUnused` sweep drops it.
-    pub(crate) const COLD_MAX_AGE_SECS: f64 = self::COLD_MAX_AGE_SECS;
 
     /// Whether a clock stamp `stamped_s` is at least `max_age_s` old at `now_s`.
     #[inline]

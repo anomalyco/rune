@@ -1,13 +1,13 @@
 //! Parity and admission tests for scrollport-scoped multi/nested `LayoutBoundary` virtual remounts,
-//! `plans.is_empty()` zero-solve short-circuit, untouched nested virtuals inside staying rows,
-//! `wrap_scroll_area` (`ScrollBar`) definite flex-basis preservation, and fail-closed cross-scrollport
-//! fallback.
+//! `plans.is_empty()` zero-solve short-circuit, anchored-overlay safety on empty remounts,
+//! `wrap_scroll_area` (`ScrollBar`) vertical/horizontal flex-basis behavior, untouched nested
+//! virtuals inside staying rows, and fail-closed cross-scrollport fallback.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::el::{GrowthSpec, col, row, text};
+use crate::el::{GrowthSpec, col, el, row, text};
 use crate::runtime::Runtime;
 use crate::{Cx, El, Env, ScrollSpec, TextStyle, VirtualItems};
 
@@ -28,6 +28,10 @@ impl DynamicItems {
 
     fn set_keys(&self, next: Vec<String>) {
         *self.keys.borrow_mut() = next;
+        self.version.set(self.version.get() + 1);
+    }
+
+    fn bump_version_same_keys(&self) {
         self.version.set(self.version.get() + 1);
     }
 }
@@ -51,22 +55,11 @@ impl VirtualItems for DynamicItems {
 
 #[test]
 fn empty_remount_plan_short_circuits_with_zero_taffy_solve_and_zero_multi_blocker() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let list = col()
-            .key("rows")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                80,
-                30.0,
-                |_: &(), i| Cow::Owned(format!("r-{i}")),
-                |_: &(), i| {
-                    row()
-                        .w_full()
-                        .h(30.0)
-                        .child(text(format!("Row {i}")).font(TextStyle::new(13.0, 400.0)))
-                },
-            );
+    struct App {
+        items: Rc<DynamicItems>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
         col()
             .size(400.0, 260.0)
             .child(row().key("hdr").w_full().h(32.0).child(text("Header")))
@@ -79,29 +72,46 @@ fn empty_remount_plan_short_circuits_with_zero_taffy_solve_and_zero_multi_blocke
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
-                    .child(list),
+                    .child(
+                        col()
+                            .key("items")
+                            .w_full()
+                            .virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>),
+                    ),
             )
     }
 
-    let mut rt_cand = Runtime::new((), view, (400.0, 260.0), Env::new(true, 1.0));
-    let mut rt_ref = Runtime::new((), view, (400.0, 260.0), Env::new(true, 1.0));
+    let make = || {
+        let items = DynamicItems::new(vec!["it-0".into(), "it-1".into(), "it-2".into()]);
+        let mut rt = Runtime::new(
+            App {
+                items: Rc::clone(&items),
+            },
+            view,
+            (400.0, 260.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_wheel_glide(false);
+        (rt, items)
+    };
+
+    let (mut rt_cand, cand_items) = make();
+    let (mut rt_ref, ref_items) = make();
     rt_ref.set_remount_layout_boundary(false);
-    rt_cand.set_wheel_glide(false);
-    rt_ref.set_wheel_glide(false);
     rt_cand.frame(0.0);
     rt_ref.frame(0.0);
     while rt_cand.frame(DT) | rt_ref.frame(DT) {}
 
-    // Trigger a virtual-only remount pass with no window change (`had_eligible && plans.is_empty()`).
-    for rt in [&mut rt_cand, &mut rt_ref] {
-        rt.core_mut().commit.set_state_unchanged(true);
-        rt.core_mut().commit.watch.cause = crate::runtime::CommitWhy::VIRTUAL;
-        rt.core_mut().commit.dirty = true;
-    }
+    // Bump `VirtualItems::version()` while keeping identical keys: `step.rs` keeps
+    // `state_unchanged == true`, chooses `CommitKind::Remount`, and `remount_virtuals` produces
+    // `had_eligible == true && plans.is_empty()`.
+    let rebuilds0 = rt_cand.stats.rebuilds;
+    let remounts0 = rt_cand.stats.remounts;
     rt_cand.stats.bounded_remounts = 0;
     rt_cand.stats.remount_blocked_multi_or_items = 0;
-    let remounts0 = rt_cand.stats.remounts;
 
+    cand_items.bump_version_same_keys();
+    ref_items.bump_version_same_keys();
     rt_cand.frame(DT);
     rt_ref.frame(DT);
 
@@ -112,15 +122,162 @@ fn empty_remount_plan_short_circuits_with_zero_taffy_solve_and_zero_multi_blocke
         1.0,
         "empty remount plan short-circuit",
     );
+    assert_eq!(
+        rt_cand.stats.rebuilds, rebuilds0,
+        "must stay on Remount, not Rebuild"
+    );
     assert_eq!(rt_cand.stats.remounts, remounts0 + 1);
-    assert_eq!(rt_cand.stats.bounded_remounts, 1);
+    assert_eq!(
+        rt_cand.stats.bounded_remounts, 0,
+        "zero-solve empty remount must not inflate bounded_remounts"
+    );
     assert_eq!(rt_cand.stats.remount_blocked_multi_or_items, 0);
-    assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_bounded"));
+    assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_empty"));
     assert_eq!(
         rt_cand.stats.layout_solver_visits, 0,
         "empty remount plan must skip Taffy solve completely"
     );
     assert_eq!(rt_cand.stats.layout_placed_nodes, 0);
+}
+
+#[test]
+fn empty_remount_updates_anchored_overlay_after_scroll_with_exact_parity() {
+    struct App {
+        items: Rc<DynamicItems>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut rows = Vec::new();
+        for i in 0..16usize {
+            let mut r = row().w_full().h(28.0).child(text(format!("Line {i}")));
+            if i == 4 {
+                r = r.key("anchor-row");
+            }
+            rows.push(r);
+        }
+        col()
+            .size(400.0, 220.0)
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .h(220.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(rows)
+                    .child(
+                        col()
+                            .key("items")
+                            .w_full()
+                            .virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>),
+                    ),
+            )
+            .child(el().key("tip").size(80.0, 20.0).above("anchor-row", 4.0))
+    }
+
+    let make = || {
+        let items = DynamicItems::new(vec!["k0".into(), "k1".into()]);
+        let mut rt = Runtime::new(
+            App {
+                items: Rc::clone(&items),
+            },
+            view,
+            (400.0, 220.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_wheel_glide(false);
+        (rt, items)
+    };
+
+    let (mut rt_cand, cand_items) = make();
+    let (mut rt_ref, ref_items) = make();
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    let tip_y = |rt: &Runtime<App>| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("tip"))
+            .unwrap()
+            .target[1]
+    };
+    let y0 = tip_y(&rt_cand);
+
+    // Scroll so `anchor-row` shifts up, then trigger an empty remount via version bump with same keys.
+    rt_cand.wheel(200.0, 100.0, -40.0);
+    rt_ref.wheel(200.0, 100.0, -40.0);
+    rt_cand.frame(DT);
+    rt_ref.frame(DT);
+
+    let rebuilds0 = rt_cand.stats.rebuilds;
+    rt_cand.stats.remount_blocked_multi_or_items = 0;
+    cand_items.bump_version_same_keys();
+    ref_items.bump_version_same_keys();
+    rt_cand.frame(DT);
+    rt_ref.frame(DT);
+
+    assert_eq!(rt_cand.stats.rebuilds, rebuilds0);
+    assert_eq!(rt_cand.stats.remount_blocked_multi_or_items, 0);
+    assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_full"));
+    assert!(
+        (tip_y(&rt_cand) - y0).abs() > 10.0,
+        "anchored overlay must move with scrolled anchor on empty remount"
+    );
+    assert_bit_exact_parity(
+        &rt_cand,
+        &rt_ref,
+        (400.0, 220.0),
+        1.0,
+        "empty remount with non-fitting anchored overlay",
+    );
+}
+
+#[test]
+fn wrapped_horizontal_grow_scroll_x_preserves_intrinsic_height_in_non_stretching_row() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let strip = row()
+            .key("hstrip")
+            .grow(1.0)
+            .scroll_x()
+            .child(el().key("wide-content").size(600.0, 44.0));
+        let (_, _, outer, inner) = strip.wrap_scroll_area(("boundary_multi_tests", 2, 1));
+        col().size(400.0, 200.0).child(
+            row()
+                .key("bar")
+                .w_full()
+                .items_start()
+                .child(el().size(60.0, 20.0))
+                .child(outer.key("hstrip-outer").child(inner)),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let nodes = &rt.core().tree.nodes;
+    let outer = nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("hstrip-outer"))
+        .expect("outer wrapper");
+    let inner = nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("hstrip"))
+        .expect("inner horizontal scrollport");
+    assert!(
+        (outer.local.h - 44.0).abs() <= 1e-3 && (inner.local.h - 44.0).abs() <= 1e-3,
+        "wrapped .grow(1.0).scroll_x() must keep 44pt intrinsic height, got outer={} inner={}",
+        outer.local.h,
+        inner.local.h
+    );
+    assert!(
+        (inner.local.w - 340.0).abs() <= 1e-3,
+        "wrapped .grow(1.0).scroll_x() must fill remaining 340pt row width, got {}",
+        inner.local.w
+    );
 }
 
 #[test]
@@ -132,51 +289,62 @@ fn scrollport_scoped_nested_and_sibling_virtual_lists_and_items_admit_bounded_re
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
         let nested_items = Rc::clone(&s.nested_items);
-        let outer_list = col()
-            .key("outer-rows")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                180,
-                32.0,
-                |_: &App, i| Cow::Owned(format!("turn-{i}")),
-                move |_: &App, i| {
-                    if i == 0 {
-                        // Staying row holding a nested `virtual_items` container.
-                        col().w_full().child(text("Turn 0")).child(
+        let outer_list =
+            col()
+                .key("outer-rows")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_overscan(0.25, 0.1)
+                .virtual_rows(
+                    180,
+                    32.0,
+                    |_: &App, i| Cow::Owned(format!("turn-{i}")),
+                    move |_: &App, i| {
+                        if i == 0 {
+                            // Staying row holding a nested `virtual_items` container (~64pt tall).
                             col()
-                                .key("nested-items")
                                 .w_full()
-                                .virtual_items(Rc::clone(&nested_items) as Rc<dyn VirtualItems>),
-                        )
-                    } else if i == 1 {
-                        // Staying row holding a nested `virtual_rows` list (`v.nested == true`).
-                        let inner = col()
-                            .key("inner-list")
-                            .w_full()
-                            .growth(GrowthSpec::default())
-                            .virtual_rows(
-                                60,
-                                24.0,
-                                |_: &App, j| Cow::Owned(format!("sub-{j}")),
-                                |_: &App, j| {
-                                    row().w_full().h(24.0).child(text(format!("Nested {j}")))
-                                },
-                            );
-                        col().w_full().child(text("Turn 1")).child(inner)
-                    } else {
-                        row()
-                            .w_full()
-                            .h(32.0)
-                            .child(text(format!("Outer turn {i}")))
-                    }
-                },
-            );
+                                .child(el().w_full().h(20.0).child(text("Turn 0")))
+                                .child(
+                                    col()
+                                        .key("nested-items")
+                                        .w_full()
+                                        .virtual_items(
+                                            Rc::clone(&nested_items) as Rc<dyn VirtualItems>
+                                        ),
+                                )
+                        } else if i == 1 {
+                            // Staying row holding a nested `virtual_rows` list (`v.nested == true`):
+                            // 16 rows * 24pt = 384pt spanning `y = 64..448` so a single `-120pt` scroll
+                            // shifts BOTH `outer-rows` and `inner-list` mounted ranges simultaneously.
+                            let inner = col()
+                                .key("inner-list")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .virtual_overscan(0.25, 0.1)
+                                .virtual_rows(
+                                    16,
+                                    24.0,
+                                    |_: &App, j| Cow::Owned(format!("sub-{j}")),
+                                    |_: &App, j| {
+                                        row().w_full().h(24.0).child(text(format!("Nested {j}")))
+                                    },
+                                );
+                            col().w_full().child(inner)
+                        } else {
+                            row()
+                                .w_full()
+                                .h(32.0)
+                                .child(text(format!("Outer turn {i}")))
+                        }
+                    },
+                );
 
         let sibling_list = col()
             .key("sib-rows")
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(0.25, 0.1)
             .virtual_rows(
                 60,
                 26.0,
@@ -189,8 +357,8 @@ fn scrollport_scoped_nested_and_sibling_virtual_lists_and_items_admit_bounded_re
             .w_full()
             .virtual_items(Rc::clone(&s.sibling_items) as Rc<dyn VirtualItems>);
 
-        // Also wrap the scrollport via `wrap_scroll_area` (`ScrollBar`) to exercise Part 2 + Part 3
-        // together: `.grow(1.0)` must preserve `MODE_BASIS_ZERO` on the inner scrollport.
+        // Wrap the scrollport via `wrap_scroll_area` (`ScrollBar`) to exercise Part 2 + Part 3
+        // together: `.grow(1.0)` on a vertical scrollport preserves `MODE_BASIS_ZERO` on inner.
         let vp = col()
             .key("shared-vp")
             .w_full()
@@ -233,15 +401,29 @@ fn scrollport_scoped_nested_and_sibling_virtual_lists_and_items_admit_bounded_re
     rt_ref.frame(0.0);
     while rt_cand.frame(DT) | rt_ref.frame(DT) {}
 
+    let list_range = |rt: &Runtime<App>, suffix: &str| {
+        rt.core()
+            .commit
+            .virtuals
+            .iter()
+            .find(|(p, _)| p.ends_with(suffix))
+            .map(|(_, v)| v.range.clone())
+            .unwrap_or_else(|| panic!("missing virtual list ending with {suffix}"))
+    };
+
     rt_cand.stats.bounded_remounts = 0;
     rt_cand.stats.remount_blocked_multi_or_items = 0;
     rt_cand.stats.remount_blocked_boundary_style = 0;
 
-    // 1. Scroll the shared scrollport so outer `virtual_rows` + nested `virtual_rows` remount while
-    //    staying row 0's untouched nested `virtual_items` moves intact as a `ReusedSpan`.
-    for step in 0..6 {
-        rt_cand.wheel(240.0, 180.0, -36.0);
-        rt_ref.wheel(240.0, 180.0, -36.0);
+    // 1. Scroll `-150.0` so BOTH `outer-rows` and `inner-list` shift mounted ranges in the same
+    //    bounded remount commit while staying row 0's untouched `nested-items` moves intact.
+    let mut saw_simultaneous_nested_shift = false;
+    for step in 0..3 {
+        let outer_before = list_range(&rt_cand, "/outer-rows");
+        let inner_before = list_range(&rt_cand, "/inner-list");
+        let bounded_before = rt_cand.stats.bounded_remounts;
+        rt_cand.wheel(240.0, 180.0, -150.0);
+        rt_ref.wheel(240.0, 180.0, -150.0);
         rt_cand.frame(DT);
         rt_ref.frame(DT);
         assert_bit_exact_parity(
@@ -251,13 +433,23 @@ fn scrollport_scoped_nested_and_sibling_virtual_lists_and_items_admit_bounded_re
             1.0,
             &format!("shared scrollport multi/nested step {step}"),
         );
+        let outer_after = list_range(&rt_cand, "/outer-rows");
+        let inner_after = list_range(&rt_cand, "/inner-list");
+        if outer_after != outer_before
+            && inner_after != inner_before
+            && (!rt_cand.core().commit.layout.supports_subtree_layout()
+                || rt_cand.stats.bounded_remounts > bounded_before)
+        {
+            saw_simultaneous_nested_shift = true;
+            break;
+        }
     }
+    assert!(
+        saw_simultaneous_nested_shift,
+        "outer-rows and nested inner-list must shift simultaneously in one bounded remount commit"
+    );
     if rt_cand.core().commit.layout.supports_subtree_layout() {
-        assert!(
-            rt_cand.stats.bounded_remounts > 0,
-            "nested/sibling virtuals inside ScrollBar-wrapped scrollport must admit bounded remount: {:?}",
-            rt_cand.stats
-        );
+        assert!(rt_cand.stats.bounded_remounts > 0);
         assert_eq!(rt_cand.stats.remount_blocked_multi_or_items, 0);
         assert_eq!(rt_cand.stats.remount_blocked_boundary_style, 0);
     }

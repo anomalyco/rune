@@ -56,7 +56,10 @@ impl Measurement<'_> {
         let mut relayout_text: Vec<usize> = Vec::new();
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
-                if n.is_secure() || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
+                if n.is_secure()
+                    || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
+                    || boundary::node_has_boundary_hazard(n)
+                {
                     can_skip_solve = false;
                     break;
                 }
@@ -190,8 +193,7 @@ impl Measurement<'_> {
         }
         if self.committing {
             if skipped_solve {
-                self.stats.bounded_remounts += 1;
-                self.stats.layout_commit_kind = Some("remount_bounded");
+                self.stats.layout_commit_kind = Some("remount_empty");
             } else {
                 self.stats.layout_commit_kind = Some("remount_full");
             }

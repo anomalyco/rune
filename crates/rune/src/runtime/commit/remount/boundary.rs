@@ -251,7 +251,7 @@ pub(super) fn has_live_size(live: &[crate::live::Bound]) -> bool {
 }
 
 #[inline]
-fn node_has_boundary_hazard(n: &Node) -> bool {
+pub(super) fn node_has_boundary_hazard(n: &Node) -> bool {
     n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
         r.above.is_some()
             || r.span_y_of.is_some()

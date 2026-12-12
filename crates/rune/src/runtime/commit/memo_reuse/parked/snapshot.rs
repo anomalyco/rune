@@ -115,9 +115,15 @@ fn estimate_text_layout_bytes(
         }
         crate::text::TextLayout::Custom(c) => {
             if seen.insert(std::rc::Rc::as_ptr(c).addr()) {
-                rc_hdr
+                let mut bytes = rc_hdr
                     .saturating_add(size_of_val(c.as_ref()))
-                    .saturating_add(vec_cap_bytes(&c.measured.lines))
+                    .saturating_add(vec_cap_bytes(&c.measured.lines));
+                for line in &c.measured.lines {
+                    bytes = bytes
+                        .saturating_add(vec_cap_bytes(&line.clusters))
+                        .saturating_add(vec_cap_bytes(&line.carets));
+                }
+                bytes
             } else {
                 0
             }
@@ -333,6 +339,9 @@ fn build_parked_subtree(
                             .is_some_and(|(sb, _)| sb == flat.inherited.scale_bits)
                 })
                 && old.text_layout().is_some_and(|layout| {
+                    if matches!(layout, crate::text::TextLayout::Paragraphs(_)) {
+                        return false;
+                    }
                     let mut probe = HashSet::default();
                     estimate_text_layout_bytes(layout, old.text_spec(), &mut probe)
                         <= MAX_PARKED_NODE_LAYOUT_BYTES

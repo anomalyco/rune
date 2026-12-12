@@ -932,50 +932,55 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     );
 }
 #[test]
-fn warm_nine_tab_switching_retains_bounded_text_layouts_and_splices_warm() {
-    let init = |use_memo| TabState {
-        use_memo,
-        active_tab: 0,
-        tab_outer_ver: 0,
-        tick: 0,
-        inert: false,
-    };
+fn warm_nine_tab_switching_retains_bounded_text_layouts_and_drops_oversized_custom() {
+    let init = |use_memo| TabState { use_memo, active_tab: 0, tab_outer_ver: 0, tick: 0, inert: false };
     let mut rt_m = Runtime::new(init(true), tab_view, (480.0, 360.0), Env::new(true, 1.0));
     let mut rt_f = Runtime::new(init(false), tab_view, (480.0, 360.0), Env::new(true, 1.0));
     step_both(&mut rt_m, &mut rt_f, 0.0, "warm9-init-0", |_| {});
 
-    // Visit tabs 1..9 so all 9 inactive tabs (0..8) stay parked concurrently with retained layouts.
     for tab in 1..9 {
-        step_both(
-            &mut rt_m,
-            &mut rt_f,
-            1.0 / 60.0,
-            &format!("warm9-visit-{tab}"),
-            |rt| {
-                rt.update(|s, tx| {
-                    tx.instant();
-                    s.active_tab = tab;
-                });
-            },
-        );
+        step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, &format!("warm9-visit-{tab}"), |rt| {
+            rt.update(|s, tx| { tx.instant(); s.active_tab = tab; });
+        });
     }
     assert_eq!(rt_m.commit.memo.parked.len(), 8);
-    assert!(
-        rt_m.commit.memo.parked.retained_text_layout_count() >= 64,
-        "parked tabs must retain bounded TextLayouts at matching text_epoch"
-    );
+    assert!(rt_m.commit.memo.parked.retained_text_layout_count() >= 64);
     assert!(rt_m.commit.memo.parked.total_bytes() <= super::MAX_PARKED_BYTES);
-
-    // Switch back to the oldest tab (tab 0): must splice warm with exact parity.
     let splices0 = rt_m.commit.memo.parked.splice_count();
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "warm9-return-0", |rt| {
-        rt.update(|s, tx| {
-            tx.instant();
-            s.active_tab = 0;
-        });
+        rt.update(|s, tx| { tx.instant(); s.active_tab = 0; });
     });
-    assert!(
-        rt_m.commit.memo.parked.splice_count() > splices0,
-        "returning to oldest of 9 tabs must hit warm parked splice"
+    assert!(rt_m.commit.memo.parked.splice_count() > splices0);
+
+    // Oversized single-line `CustomTextLayout` (2,500 clusters + 2,500 carets > 64 KiB) must drop
+    // its layout on park while still parking the enclosing subtree cleanly.
+    use crate::text::{CaretSide, CaretStop, LineEnd, MeasuredLine, MeasuredText, TextMeasureRequest, TextMeasurer, VisualCluster};
+    struct HeavyClusterMeasurer;
+    impl TextMeasurer for HeavyClusterMeasurer {
+        fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            let clusters = (0..2500usize).map(|k| VisualCluster { bytes: 0..1, x: (k as f32)..(k as f32 + 1.0) }).collect();
+            let carets = (0..2500usize).map(|k| CaretStop { byte: 0, side: CaretSide::Downstream, x: k as f32 }).collect();
+            Some(MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..req.display.len(), end: LineEnd::EndOfText, top: 0.0, height: 16.0,
+                    baseline: 12.0, advance: 40.0, full_advance: 40.0, clusters, carets,
+                }],
+            })
+        }
+    }
+    let ts = crate::text::TextSystem::with_config(
+        crate::text::FontConfig::new().measurer(std::rc::Rc::new(HeavyClusterMeasurer)),
     );
+    let view = |tab: &usize, _: &mut Cx<usize>| {
+        let t = *tab;
+        col().key("root").w_full().h_full().child(memo(format!("ct-{t}"), t, || {
+            col().w_full().child(text("x").key("heavy")).children((0..15usize).map(|k| el().size(4.0, 4.0).key(format!("p-{k}"))))
+        }))
+    };
+    let mut rt_c = Runtime::with_text(0usize, view, (240.0, 120.0), Env::new(true, 1.0), ts);
+    rt_c.frame(0.0);
+    rt_c.update(|t, tx| { tx.instant(); *t = 1; });
+    rt_c.frame(1.0 / 60.0);
+    assert_eq!(rt_c.commit.memo.parked.len(), 1, "subtree still parks after dropping oversized custom layout");
+    assert_eq!(rt_c.commit.memo.parked.retained_text_layout_count(), 0, "multi-cluster CustomTextLayout > 64 KiB must drop");
 }

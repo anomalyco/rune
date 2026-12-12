@@ -10,7 +10,8 @@ fn is_definite_dim(d: Dimension) -> bool {
 }
 
 fn split_box_placement_style(b: &mut Style) -> Style {
-    let definite_main = is_definite_dim(b.flex_basis) || is_definite_dim(b.size.height);
+    let definite_main =
+        is_definite_dim(b.size.height) || (is_definite_dim(b.flex_basis) && b.overflow.y == Overflow::Scroll);
     let restore = (b.display == Display::None).then(|| {
         if has_grid_container_fields(b) {
             Display::Grid
@@ -205,16 +206,19 @@ impl CompactStyle {
 
     /// Moves this style's outer box sizing and placement onto a fresh column wrapper style and
     /// resets this style's outer box to fill that column (`min_size: 0`, `flex: 1 1 0px` when
-    /// the authored box had definite `flex_basis` or `height`, else `flex: 1 1 auto` so
-    /// content-sized popovers still measure their content height). The wrapper keeps the overflow
-    /// too, so a scroll viewport's wrapper is a scroll container: its automatic minimum size is
-    /// zero and its content doesn't size the ancestors around it.
+    /// the authored box had definite `height` or a vertical-scrolling definite `flex_basis`, else
+    /// `flex: 1 1 auto` so horizontal scrollports and content-sized popovers still measure their
+    /// content height). The wrapper keeps the overflow too, so a scroll viewport's wrapper is a
+    /// scroll container: its automatic minimum size is zero and its content doesn't size the
+    /// ancestors around it.
     pub fn take_box_placement(&mut self) -> Self {
         if self.extra.is_none() {
             let hidden = (self.mode_flags & MODE_DISPLAY_MASK) == encode_display(Display::None);
-            let keep_basis_zero = (self.mode_flags & MODE_BASIS_ZERO) != 0
-                || (((self.len_tags >> 2) & 0b11) <= 1
-                    && f32::from_bits(self.size_vals[IDX_SIZE_H]).is_finite());
+            let definite_height = ((self.len_tags >> 2) & 0b11) <= 1
+                && f32::from_bits(self.size_vals[IDX_SIZE_H]).is_finite();
+            let scrolls_y = decode_overflow(self.box_flags >> 6) == Overflow::Scroll;
+            let keep_basis_zero =
+                definite_height || ((self.mode_flags & MODE_BASIS_ZERO) != 0 && scrolls_y);
             let moved = MODE_POS_MASK | MODE_BASIS_ZERO;
             let mut outer = Self::rune_base(FlexDirection::Column);
             outer.size_vals = self.size_vals;
