@@ -260,7 +260,7 @@ mod wire_tests {
     #[test]
     fn display_liveness_survives_address_reuse_and_over_64_cycles() {
         use std::sync::Arc;
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use super::super::{display_liveness, mark_display_dead, mark_display_live};
 
         // Null display pointer is always dead.
@@ -271,7 +271,7 @@ mod wire_tests {
         let reused_ptr = 0xdead_0001_usize;
         let sibling_ptr = 0xdead_0002_usize;
         let sibling_token = mark_display_live(sibling_ptr);
-        let mut dead_tokens = Vec::new();
+        let mut dead_tokens: Vec<Arc<AtomicBool>> = Vec::new();
 
         // Exercise > 64 display lifetimes reusing the exact same heap address.
         for cycle in 0..80 {
