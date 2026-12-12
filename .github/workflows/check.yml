@@ -104,3 +104,49 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: node scripts/check-win32-lparam-casts.mjs
+
+  motion-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_QUICK_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Check motion-sensitive paths
+        id: paths
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...HEAD")
+          else
+            CHANGED=$(git diff --name-only HEAD~1..HEAD 2>/dev/null || echo "crates/rune/")
+          fi
+          if echo "$CHANGED" | grep -Eq '^(crates/(rune|rune-core|rune-motion|rune-paint|rune-text|rune-taffy|rune-kit-core)/|scripts/motion-audit/|\.github/workflows/check\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Motion audit script tests
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          python3 scripts/motion-audit/test_analyze.py
+          python3 scripts/motion-audit/test_retargets.py
+      - name: Install Linux link libraries and mold
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev mold
+      - name: Rust toolchain
+        if: steps.paths.outputs.run == 'true'
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        if: steps.paths.outputs.run == 'true'
+        with:
+          shared-key: motion-check
+          cache-on-failure: true
+      - name: Motion stability and gate tests
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          cargo test --profile test-quick --config 'profile.test-quick.debug=0' -p rune --test nested_fold_stability --test pixel_stability --test motion_gate_ci --no-fail-fast

@@ -271,7 +271,10 @@ impl RuntimeCore {
             stack.handoff.sync_row_heights(&self.motion.grows);
         }
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
-        if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
+        if hidden_cut > 0.0 {
+            self.cut_enclosing_shutting_folds(nodes, c, hidden_cut);
+            self.scroll_by_cut(nodes, c, hidden_cut);
+        }
         if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }
         if !reopened.is_empty() {
             let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;

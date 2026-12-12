@@ -324,7 +324,10 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, is_ranged: bool) -
     {
         return false;
     }
-    if ctx.has_keeps && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some() {
+    if (ctx.has_keeps && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some())
+        || (!rt.motion.fold_headers.is_empty()
+            && rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
+    {
         return false;
     }
     if ctx.has_exits && rt.subtree_exiting(i) {
@@ -410,6 +413,8 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
         && !rt.motion.has_retreating_shadows(id)
         && (rt.tree.nodes[i].growth.is_none() || !rt.growth_rigid_active(id))
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
+        && (rt.motion.fold_headers.is_empty()
+            || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }
 

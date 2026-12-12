@@ -23,6 +23,8 @@ pub struct Snap {
     pub phase: f32,
     /// How far scrolling carries it, x and y ([`ElementInfo::scrolled`]).
     pub scrolled: [f32; 2],
+    /// Sticky shift in points ([`ElementInfo::stuck`]).
+    pub stuck: f32,
 }
 
 pub struct Track {
@@ -212,7 +214,7 @@ impl Recording {
                 let clipped = painted::meet(&raw, &e.visible);
                 (area(&clipped) > 0.0).then_some(clipped)
             });
-            track.frames.push((k, Snap { rect: e.rect, vis: e.visible, text_rect, op: e.opacity, scale: e.scale, flags, phase: e.loop_phase.map_or(f32::NAN, |p| p as f32), scrolled: e.scrolled }));
+            track.frames.push((k, Snap { rect: e.rect, vis: e.visible, text_rect, op: e.opacity, scale: e.scale, flags, phase: e.loop_phase.map_or(f32::NAN, |p| p as f32), scrolled: e.scrolled, stuck: e.stuck }));
             if let Some(paints) = paints {
                 track.paint.resize(track.frames.len() - 1, None);
                 track.paint.push(paints.get(&(e.path.clone(), e.exiting)).cloned());

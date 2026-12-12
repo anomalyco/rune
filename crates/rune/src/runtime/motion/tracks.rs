@@ -78,7 +78,7 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) grows: HashMap<NodeId, GrowTrack>,
     pub(in crate::runtime) stacks: HashMap<NodeId, Stack>,
     /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
-    pub(super) fold_headers: HashMap<NodeId, String>,
+    pub(in crate::runtime) fold_headers: HashMap<NodeId, String>,
     /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
     /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
     pub(super) ride_dy: HashMap<NodeId, f32>,

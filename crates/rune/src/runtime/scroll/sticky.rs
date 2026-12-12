@@ -438,10 +438,14 @@ impl RuntimeCore {
             }
             ancestor = nd.parent();
         }
-        // A held header's parent may have shrunk in the commit while the growth row it's drawn
-        // in folds: it stops at that row's drawn bottom, less what the row lays out below the
-        // parent, so it rests where its parent ends once the row settles.
-        if !horizontal && self.scroll.hold_of(&n.path).is_some() && let Some(p) = n.parent() {
+        // A held or lifted fold header's parent may have shrunk (or been shifted by `-lift` in
+        // `place_growth_rows`) while the growth row it's drawn in folds: stop it at that row's
+        // drawn bottom, less what the row lays out below the parent, so `-lift` on the parent
+        // never corrupts `frame[3]` or ejects the header upward, and it rests where its parent
+        // ends once the row settles.
+        let held_or_lifted_fold_hdr = self.scroll.hold_of(&n.path).is_some()
+            || self.motion.fold_headers.values().any(|path| path == &n.path);
+        if !horizontal && held_or_lifted_fold_hdr && let Some(p) = n.parent() {
             let r = std::iter::successors(Some(p), |&a| self.tree.nodes[a].parent())
                 .take_while(|&a| Some(a) != viewport)
                 .find(|&a| self.paint.row_h_at(a) >= 0.0)
