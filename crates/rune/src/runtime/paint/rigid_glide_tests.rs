@@ -964,3 +964,30 @@ fn rigid_glide_hold_corr_keeps_resting_grid_phase_across_growth_travel() {
     assert_eq!(gl3, [false, false]);
     assert!(!g.easing(), "matching rest phase must not enter RIGID_SETTLE");
 }
+
+#[test]
+fn rigid_glide_target_locked_hold_corr_aligns_before_settle() {
+    let id = rune_motion::NodeId(104);
+    let mut g = super::Glides::default();
+    g.begin_frame(0.0, [800.0, 600.0]);
+    let (_, gl0) = g.rigid_glide_targeted(id, [0.0, -1592.5], [false, false], [false, false], [false, false], [None, None], true);
+    assert_eq!(gl0, [false, false]);
+    // Commit frame (delta = 0): holds starting +0.50 px phase with zero frame-0 jump.
+    g.begin_frame(1.0 / 60.0, [800.0, 600.0]);
+    let (c1, gl1) = g.rigid_glide_targeted(id, [0.0, -1592.5], [false, true], [false, false], [false, true], [None, Some(-1168.51)], true);
+    assert_eq!(gl1, [false, true]);
+    assert!((c1[1] - 0.5).abs() < 1e-4, "frame-0 must hold +0.50 px phase: {c1:?}");
+    // Early travel blends smoothly toward resting target phase (-0.49 px).
+    g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
+    let (c2, _) = g.rigid_glide_targeted(id, [0.0, -1592.0], [false, true], [false, false], [false, true], [None, Some(-1168.51)], true);
+    assert!(c2[1] < 0.5 && c2[1] > -0.49, "mid-release must blend toward target phase: {c2:?}");
+    // Active motion reaches resting target raw (-1168.51 px) already aligned to -0.49 px.
+    g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
+    let (c3, _) = g.rigid_glide_targeted(id, [0.0, -1168.51], [false, true], [false, false], [false, true], [None, Some(-1168.51)], true);
+    assert!((c3[1] - (-0.49)).abs() < 1e-3, "must reach target -0.49 px during motion: {c3:?}");
+    // Settle frame (moving_hint flips true -> false at rest) lands directly at Rest with zero Settling drift.
+    g.begin_frame(4.0 / 60.0, [800.0, 600.0]);
+    let (_, gl4) = g.rigid_glide_targeted(id, [0.0, -1168.51], [false, false], [false, false], [false, false], [None, None], true);
+    assert_eq!(gl4, [false, false]);
+    assert!(!g.easing(), "target-locked hold_corr must land directly at Rest without RIGID_SETTLE");
+}

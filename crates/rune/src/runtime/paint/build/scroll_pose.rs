@@ -374,12 +374,13 @@ impl RuntimeCore {
         self.paint.pixel_snap.has_active_or_snapped_rigid(id) || self.growth_stack_moving(id)
     }
 
-    /// Computes vertical rigid-motion flags `(y_driven, reflow_only_y, hold_corr_y)` for scroll
-    /// viewport `i`. `hold_corr_y` is true when scroll moves solely to track a growing/folding
-    /// stack (pinned tail or `keep_on_screen` anchor, with no user scroll/glide/momentum/touch),
-    /// holding its resting pixel-grid phase so stationary tail rows never shift 0.5 px at start
-    /// or drift back during `RIGID_SETTLE`.
-    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool) {
+    /// Computes vertical rigid-motion flags `(y_driven, reflow_only_y, hold_corr_y, target_y_end)`
+    /// for scroll viewport `i`. `hold_corr_y` is true when scroll moves solely to track a
+    /// growing/folding stack (pinned tail, `give_way` collapse, or `keep_on_screen` anchor, with
+    /// no user scroll/glide/momentum/touch). When `target_y_end` is also true (pinned end or
+    /// active `give_way` converging to `st.laid()`), `RigidGlide` aligns `corr` to the resting
+    /// target pixel grid during early motion so `Moving -> Rest` lands with zero post-settle jump.
+    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
         let n = &self.tree.nodes[i];
         let id = n.id;
         let stack_moving = self.motion.has_active_growth
@@ -397,11 +398,25 @@ impl RuntimeCore {
             ) || st.slack.height() != 0.0
                 || touch_y);
         let hand_y = st.mode.hand().scrolling || st.mode.hand().direct;
-        let hold_corr_y = n.scroll.is_some() && !scroll_driven && !hand_y && stack_moving;
-        let y_driven = scroll_driven || (n.scroll.is_some() && st.pinned() && stack_moving);
+        let user_source = matches!(
+            st.mode.hand().source,
+            crate::ScrollSource::Direct
+                | crate::ScrollSource::Momentum
+                | crate::ScrollSource::EdgeReturn
+        );
+        let giving_y = n.scroll.is_some() && stack_moving && !user_source && self.viewport_giving_way(i);
+        let keep_y = n.scroll.is_some()
+            && stack_moving
+            && !user_source
+            && self.scroll.requests.has_keeps()
+            && self.scroll.requests.keeps().any(|k| k.viewport == n.path);
+        let user_hand_y = hand_y && !(keep_y || (st.pinned() && !user_source));
+        let hold_corr_y = n.scroll.is_some() && !scroll_driven && !user_hand_y && stack_moving;
+        let y_driven = scroll_driven || (n.scroll.is_some() && (st.pinned() || giving_y) && stack_moving);
+        let target_y_end = hold_corr_y && (st.pinned() || giving_y);
         let reflow_only_y =
             !y_driven && !hand_y && !stack_moving && self.scene.store().active_len() == 0;
-        (y_driven, reflow_only_y, hold_corr_y)
+        (y_driven, reflow_only_y, hold_corr_y, target_y_end)
     }
 
     /// Whether any enclosing vertical scroll viewport above node `i` snapped Y to `Rest` on this
@@ -431,6 +446,7 @@ impl RuntimeCore {
         pcold: &InhCold,
         next_cold: &mut InhCold,
         next_rigid: [f32; 2],
+        scroll_drawn_y: Option<f64>,
         s: f32,
     ) {
         let n = &self.tree.nodes[i];
@@ -470,7 +486,29 @@ impl RuntimeCore {
         if is_scroll
             && let Some(st) = self.scroll.scrolls.get(&id)
         {
-            let (y_driven, reflow_only_y, hold_corr_y) = self.scroll_rigid_motion_y(i, st);
+            let (y_driven, reflow_only_y, hold_corr_y, target_y_end) = self.scroll_rigid_motion_y(i, st);
+            let target_raw_y = if target_y_end
+                && let Some(drawn_now) = scroll_drawn_y
+            {
+                let target_offset = st.laid().unwrap_or(st.max);
+                let target_rigid_y64 = f64::from(next_rigid[1])
+                    + next_cold.scroll_rigid_err
+                    + (drawn_now - target_offset);
+                if target_offset.is_finite() && target_rigid_y64.is_finite() {
+                    let y32 = target_rigid_y64 as f32;
+                    Some(quantize_rigid_y(
+                        y32,
+                        target_rigid_y64 - f64::from(y32),
+                        next_cold.snap_phase,
+                        next_cold.snap_phase_err,
+                        s,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let touch_x = self
                 .pointer
                 .touch_scroll()
@@ -478,12 +516,13 @@ impl RuntimeCore {
             let x_driven = n.scroll_axes.x()
                 && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
             let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
-            let (corr, gliding) = self.paint.pixel_snap.rigid_glide_with(
+            let (corr, gliding) = self.paint.pixel_snap.rigid_glide_targeted(
                 id,
                 raw,
                 [x_driven, y_driven],
                 [false, reflow_only_y],
                 [false, hold_corr_y],
+                [None, target_raw_y],
                 !fingers_held,
             );
             scroll_snapped_y = self.paint.pixel_snap.snapped_y_this_frame(id);

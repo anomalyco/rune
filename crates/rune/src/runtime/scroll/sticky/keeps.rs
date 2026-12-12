@@ -47,6 +47,10 @@ impl Keep {
 pub(in crate::runtime) struct Hold {
     pub path: String,
     pub inset: f32,
+    /// True once `give_way` (`lower_hold`) has started descending this held header with a
+    /// shutting fold so `follow_keeps` skips `SnapPhase::AnchorShift` even on the final step
+    /// when `GrowTrack::give` clears.
+    pub giving: bool,
 }
 
 /// One `Tx::scroll_into_view` or `Tx::scroll_center` request that follows its target while the
@@ -103,6 +107,7 @@ impl RuntimeCore {
         let hold = self.scroll.stuck_header(&self.tree.nodes, self.tree.has_sticky, i, s).map(|h| Hold {
             path: self.tree.nodes[h].path.to_string(),
             inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, h, s),
+            giving: false,
         });
         Keep {
             path: self.tree.nodes[i].path.to_string(),
@@ -250,6 +255,7 @@ impl RuntimeCore {
             if delta.abs() < 1.0 / 64.0 { continue; }
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
+            let giving = k.hold.as_ref().is_some_and(|h| h.giving || self.fold_header_giving(&h.path));
             let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
             let want = st.offset + f64::from(delta);
             let to = want.clamp(0.0, st.max);
@@ -260,7 +266,9 @@ impl RuntimeCore {
                 continue;
             }
             st.offset = to;
-            st.note_anchor_shift(actual);
+            if !giving {
+                st.note_anchor_shift(actual);
+            }
             st.keep_land(stick && delta >= 0.0 && (!growing || end_clamped));
             st.moved();
             st.note_source(crate::ScrollSource::Programmatic);
