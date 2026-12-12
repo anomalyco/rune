@@ -89,6 +89,17 @@ impl GradientScratch {
         trim_vec(&mut self.cuts, MAX_RETAINED_CUTS);
         trim_vec(&mut self.band_fills, MAX_CACHED_BANDS);
     }
+    fn clear_all(&mut self) {
+        *self = Self::new();
+    }
+}
+
+pub(super) fn clear_gradient_scratch() {
+    GRADIENT_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            scratch.clear_all();
+        }
+    });
 }
 
 #[inline]
