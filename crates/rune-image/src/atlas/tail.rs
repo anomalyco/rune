@@ -48,16 +48,10 @@ impl ImageAtlas {
     /// Routes any `<= 64 px` tail mip `level` through the device-shared tail pool when a live
     /// device uploader or published tail exists, returning `Some(result)` if handled (preventing
     /// any UI-thread fallback tail upload) or `None` to use per-atlas CPU/`wasm32` fallback.
-    fn try_place_device_tail(
-        &mut self,
-        pixels: &Pixels,
-        level: usize,
-        limit: u32,
-        generation: u64,
-        mark_drawn: bool,
-    ) -> Option<Option<(Placed, Option<f64>, Option<Held>)>> {
+    #[allow(clippy::too_many_arguments)]
+    fn try_place_device_tail(&mut self, pixels: &Pixels, level: usize, limit: u32, generation: u64, opaque: bool, mark_drawn: bool) -> Option<Option<(Placed, Option<f64>, Option<Held>)>> {
         if let Some(tail) = self.lookup_published_tail_level(pixels, generation, level) {
-            return Some(self.place_published_tail(pixels, tail, limit, mark_drawn));
+            return Some(self.place_published_tail(pixels, tail, limit, opaque, mark_drawn));
         }
         if self.backing == Backing::Gpu
             && let Some(device_key) = self.gpu_device_key
@@ -65,11 +59,11 @@ impl ImageAtlas {
         {
             let _ = crate::gpu_upload::dispatch_gpu_tail_level_for_pixels(pixels, device_key, level);
             if let Some(tail) = self.lookup_published_tail_level(pixels, generation, level) {
-                return Some(self.place_published_tail(pixels, tail, limit, mark_drawn));
+                return Some(self.place_published_tail(pixels, tail, limit, opaque, mark_drawn));
             }
             if let Some(fallback) = self.lookup_published_tail(pixels, generation) {
                 return Some(
-                    self.place_published_tail(pixels, fallback, limit, mark_drawn)
+                    self.place_published_tail(pixels, fallback, limit, opaque, mark_drawn)
                         .map(|(p, _, _)| (p, None, None)),
                 );
             }
@@ -77,7 +71,7 @@ impl ImageAtlas {
         }
         if let Some(fallback) = self.lookup_published_tail(pixels, generation) {
             return Some(
-                self.place_published_tail(pixels, fallback, limit, mark_drawn)
+                self.place_published_tail(pixels, fallback, limit, opaque, mark_drawn)
                     .map(|(p, _, _)| (p, None, None)),
             );
         }
@@ -86,13 +80,7 @@ impl ImageAtlas {
 
     /// Binds a device-shared GPU tail (`PublishedTail`) into this atlas in O(1) with zero CPU
     /// copies and zero UI-thread GPU writes.
-    pub(super) fn place_published_tail(
-        &mut self,
-        pixels: &Pixels,
-        tail: PublishedTail,
-        limit: u32,
-        mark_drawn: bool,
-    ) -> Option<(Placed, Option<f64>, Option<Held>)> {
+    pub(super) fn place_published_tail(&mut self, pixels: &Pixels, tail: PublishedTail, limit: u32, opaque: bool, mark_drawn: bool) -> Option<(Placed, Option<f64>, Option<Held>)> {
         if !tail.is_live() {
             return None;
         }
@@ -189,21 +177,8 @@ impl ImageAtlas {
             let _ = self.touch_slot_key(key);
         }
 
-        let placed = Placed {
-            rect: [x, y, w, h],
-            page: page_idx,
-            premultiplied,
-            gamut: tail.gamut,
-            linear,
-        };
-        let held = Some(Held {
-            id: pixels.id,
-            level: tail.level,
-            generation: tail.generation,
-            gpu_alloc_id: 0,
-            limit,
-            placed,
-        });
+        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied, gamut: tail.gamut, linear, opaque: opaque && matches!(tail.meta, TailPageMeta::Rgba8) };
+        let held = Some(Held { id: pixels.id, level: tail.level, generation: tail.generation, gpu_alloc_id: 0, limit, placed });
         self.sync_gauge();
         Some((placed, None, held))
     }
@@ -269,6 +244,7 @@ impl ImageAtlas {
         limit: u32,
         generation: u64,
         gamut: ColorGamut,
+        opaque: bool,
         data: Option<FrameData>,
         decoded: Option<&Arc<Decoded>>,
         gpu_only: Option<&Arc<GpuOnlyImage>>,
@@ -277,7 +253,7 @@ impl ImageAtlas {
         if w == 0 || h == 0 || w > limit || h > limit {
             return None;
         }
-        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, mark_drawn) {
+        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, opaque, mark_drawn) {
             return placed;
         }
         let key = (pixels.id, level);
@@ -305,6 +281,7 @@ impl ImageAtlas {
                 premultiplied: true,
                 gamut: slot_gamut,
                 linear: false,
+                opaque,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -316,7 +293,7 @@ impl ImageAtlas {
                 handle.request_reload();
             }
             return self
-                .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, mark_drawn)
+                .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, opaque, mark_drawn)
                 .map(|p| (p, None, None));
         };
 
@@ -377,7 +354,7 @@ impl ImageAtlas {
         self.mark_page_dirty(page_idx);
         self.sync_budget_pages();
         self.sync_gauge();
-        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied: true, gamut, linear: false };
+        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied: true, gamut, linear: false, opaque };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         Some((placed, None, held))
     }
@@ -405,7 +382,7 @@ impl ImageAtlas {
         if w == 0 || h == 0 || w > limit || h > limit {
             return None;
         }
-        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, mark_drawn) {
+        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, false, mark_drawn) {
             return placed;
         }
         let meta = TailPageMeta::Block { format, srgb, premultiplied };
@@ -431,6 +408,7 @@ impl ImageAtlas {
                 premultiplied,
                 gamut: slot_gamut,
                 linear: !srgb,
+                opaque: false,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -449,6 +427,7 @@ impl ImageAtlas {
                     premultiplied,
                     gamut,
                     !srgb,
+                    false,
                     mark_drawn,
                 )
                 .map(|p| (p, None, None));
@@ -501,7 +480,7 @@ impl ImageAtlas {
         self.mark_page_dirty(page_idx);
         self.sync_budget_pages();
         self.sync_gauge();
-        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied, gamut, linear: !srgb };
+        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied, gamut, linear: !srgb, opaque: false };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         Some((placed, None, held))
     }
@@ -518,6 +497,7 @@ impl ImageAtlas {
         limit: u32,
         generation: u64,
         gamut: ColorGamut,
+        opaque: bool,
         data: Option<&FrameData>,
         decoded: Option<&Arc<Decoded>>,
         gpu_only: Option<&Arc<GpuOnlyImage>>,
@@ -546,6 +526,7 @@ impl ImageAtlas {
                 limit,
                 generation,
                 gamut,
+                opaque,
                 data.cloned(),
                 Some(decoded),
                 gpu_only,
@@ -627,10 +608,11 @@ impl ImageAtlas {
         premultiplied: bool,
         gamut: ColorGamut,
         linear: bool,
+        opaque: bool,
         mark_drawn: bool,
     ) -> Option<Placed> {
         if let Some(tail) = self.lookup_published_tail(pixels, generation)
-            && let Some((placed, _, _)) = self.place_published_tail(pixels, tail, limit, mark_drawn)
+            && let Some((placed, _, _)) = self.place_published_tail(pixels, tail, limit, opaque, mark_drawn)
         {
             return Some(placed);
         }
@@ -658,6 +640,7 @@ impl ImageAtlas {
             premultiplied,
             gamut: slot.gamut.max_or(gamut),
             linear,
+            opaque,
         })
     }
 

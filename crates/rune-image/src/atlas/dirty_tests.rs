@@ -149,6 +149,7 @@ fn pre_uploaded_standalone_and_block_replacements_emit_page_scoped_dirty_rects()
             1,
             10,
             ColorGamut::Srgb,
+            true,
             None,
             true,
         )
@@ -180,6 +181,7 @@ fn pre_uploaded_standalone_and_block_replacements_emit_page_scoped_dirty_rects()
             2,
             11,
             ColorGamut::Srgb,
+            true,
             None,
             true,
         )

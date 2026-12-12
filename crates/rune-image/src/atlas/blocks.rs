@@ -165,6 +165,7 @@ impl ImageAtlas {
             premultiplied: meta.premultiplied,
             gamut,
             linear: !meta.srgb,
+            opaque: false,
         };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: meta.gpu_alloc_id, limit, placed });
         self.sync_gauge();
@@ -307,6 +308,7 @@ impl ImageAtlas {
             premultiplied: blocks.premultiplied,
             gamut,
             linear: !blocks.srgb,
+            opaque: false,
         };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         self.sync_gauge();
@@ -360,6 +362,7 @@ impl ImageAtlas {
                 premultiplied: bmeta.premultiplied,
                 gamut,
                 linear: !bmeta.srgb,
+                opaque: false,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -413,6 +416,7 @@ impl ImageAtlas {
                 premultiplied: bmeta.premultiplied,
                 gamut,
                 linear: !bmeta.srgb,
+                opaque: false,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();

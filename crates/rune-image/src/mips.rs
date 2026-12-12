@@ -67,7 +67,7 @@ pub(crate) fn mip_chain_with_options(
     } else {
         MipChain::from_mip0(mip0)
     };
-    Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut })
+    Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut, opaque: !has_alpha })
 }
 
 /// Eagerly builds every mip level down to `1 × 1` into a flat `Vec<Mip>` (used by bounded
@@ -368,13 +368,14 @@ pub(super) struct MipSteps<'a> {
     mips: Vec<Mip>,
     next: Vec<u8>,
     row: u32,
+    opaque: bool,
 }
 
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 impl<'a> MipSteps<'a> {
     pub(super) fn new(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self, ImageError> {
-        let (mip0, _) = build_mip0(width, height, bytes)?;
-        Ok(MipSteps { source: bytes, mips: vec![mip0], next: Vec::new(), row: 0 })
+        let (mip0, has_alpha) = build_mip0(width, height, bytes)?;
+        Ok(MipSteps { source: bytes, mips: vec![mip0], next: Vec::new(), row: 0, opaque: !has_alpha })
     }
 
     pub(super) fn step(&mut self, mut budget: usize) -> bool {
@@ -400,7 +401,7 @@ impl<'a> MipSteps<'a> {
     }
 
     pub(super) fn finish(self) -> Decoded {
-        Decoded { mips: MipChain::from_eager(self.mips), blocks: None, motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
+        Decoded { mips: MipChain::from_eager(self.mips), blocks: None, motion: None, intrinsic: None, gamut: ColorGamut::Srgb, opaque: self.opaque }
     }
 }
 

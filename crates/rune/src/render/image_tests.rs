@@ -590,8 +590,8 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
     assert_eq!(imgs.len(), 2);
     assert_eq!([imgs[0].uv[2], imgs[0].uv[3]], [16.0, 16.0], "Linear uses 16x16 mip");
     assert_eq!([imgs[1].uv[2], imgs[1].uv[3]], [64.0, 64.0], "Nearest requests 64x64 mip 0");
-    assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED);
-    assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_NEAREST);
+    assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_OPAQUE);
+    assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_OPAQUE | sc::IMAGE_FLAG_NEAREST);
     assert!(rt.images.has_slot(big.pixels(), 0));
     assert!(rt.images.has_slot(big.pixels(), 2));
 }

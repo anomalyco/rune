@@ -149,7 +149,8 @@ pub fn is_fast_image(inst: &Instance) -> bool {
     if !flags_f.is_finite() || !wrap_f.is_finite() || flags_f < 0.0 || wrap_f < 0.0 {
         return false;
     }
-    if (flags_f + 0.5) as u32 != shader_consts::IMAGE_FLAG_PREMULTIPLIED {
+    let flags = (flags_f + 0.5) as u32;
+    if (flags & !shader_consts::IMAGE_FLAG_OPAQUE) != shader_consts::IMAGE_FLAG_PREMULTIPLIED {
         return false;
     }
     if (wrap_f + 0.5) as u32 > 1 {

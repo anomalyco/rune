@@ -628,7 +628,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
             }
         } else {
-            // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020, 64=invert.
+            // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020, 64=invert, 128=opaque.
             let flags = u32(max(i.params.z, 0.0) + 0.5);
             let premultiplied = (flags & 1u) != 0u;
             let tinted = (flags & 2u) != 0u;
@@ -637,6 +637,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let linear = (flags & 16u) != 0u;
             let bt2020 = (flags & 32u) != 0u;
             let invert = (flags & 64u) != 0u;
+            let opaque = (flags & 128u) != 0u;
             let gamut = select(select(0u, 1u, display_p3), 2u, bt2020);
             let srgb_blend = g.flags.x > 0.5;
             let hw_bilinear = tinted || (premultiplied && !srgb_blend);
@@ -667,9 +668,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                     c = image_sample_clamped(uv_pos, lo, hi, false);
                 } else {
                     var tapped = false;
-                    if (wrap < 3u && srgb_blend && gamut == 0u && !linear && g.pad.x > 0.5) {
+                    if (wrap < 3u && srgb_blend && gamut == 0u && !linear && g.pad.x > 0.5 && (opaque || !premultiplied)) {
                         c = image_sample_clamped(uv_pos, lo, hi, true);
-                        tapped = c.a >= 1.0;
+                        tapped = opaque || c.a >= 1.0;
                     }
                     if (!tapped) {
                         // Bilinear in the frame's blend space, clamped/wrapped to the slot's own texels.

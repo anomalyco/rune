@@ -318,6 +318,7 @@ impl ImageAtlas {
                         premultiplied,
                         gamut,
                         linear: !srgb,
+                        opaque: false,
                     };
                     let held = Some(Held {
                         id: pixels.id,
@@ -395,6 +396,7 @@ impl ImageAtlas {
                             premultiplied,
                             gamut,
                             !srgb,
+                            false,
                             true,
                         )
                         .map(|p| (p, None, None));
@@ -455,6 +457,7 @@ impl ImageAtlas {
             premultiplied,
             gamut,
             !srgb,
+            false,
             true,
         )
         .map(|p| (p, None, None))
@@ -474,13 +477,13 @@ impl ImageAtlas {
         gpu_only: Option<&Arc<GpuOnlyImage>>,
         pre_uploaded: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
-        let (base_size, mip_count, gamut, level, mw, mh) = if let Some(dec) = decoded {
+        let (base_size, mip_count, gamut, opaque, level, mw, mh) = if let Some(dec) = decoded {
             let base = dec.size()?;
             let (lv, mw, mh) = dec.mips.pick_level(drawn, filter, limit);
-            (base, dec.mip_count(), dec.gamut, lv, mw, mh)
+            (base, dec.mip_count(), dec.gamut, dec.opaque, lv, mw, mh)
         } else if let Some(handle) = gpu_only {
             let (lv, mw, mh) = handle.meta.pick_level(drawn, filter, limit);
-            (handle.meta.size, handle.meta.mip_count(), handle.meta.gamut, lv, mw, mh)
+            (handle.meta.size, handle.meta.mip_count(), handle.meta.gamut, handle.meta.opaque, lv, mw, mh)
         } else {
             return None;
         };
@@ -498,6 +501,7 @@ impl ImageAtlas {
                 limit,
                 generation,
                 gamut,
+                opaque,
                 decoded.is_some().then_some(data),
                 decoded,
                 gpu_only,
@@ -513,6 +517,7 @@ impl ImageAtlas {
             limit,
             generation,
             gamut,
+            opaque,
             decoded.is_some().then_some(&data),
             decoded,
             gpu_only,
@@ -546,6 +551,7 @@ impl ImageAtlas {
                         premultiplied: true,
                         gamut,
                         linear: false,
+                        opaque,
                     };
                     let held = Some(Held {
                         id: pixels.id,
@@ -569,6 +575,7 @@ impl ImageAtlas {
                     generation,
                     alloc_id,
                     gamut,
+                    opaque,
                     None,
                     true,
                 );
@@ -589,7 +596,7 @@ impl ImageAtlas {
             let mut pre = pre_uploaded;
             if self.defer_standalone_upload(pixels, generation, &mut pre) {
                 return self
-                    .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, true)
+                    .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, opaque, true)
                     .map(|p| (p, None, None));
             }
             let alloc_id = residency::register_head(HeadRegistration {
@@ -613,6 +620,7 @@ impl ImageAtlas {
                 generation,
                 alloc_id,
                 gamut,
+                opaque,
                 (!pre).then_some(data),
                 pre,
             );
@@ -627,7 +635,7 @@ impl ImageAtlas {
             }
             handle.request_reload();
         }
-        self.place_largest_resident_tail(pixels, generation, limit, true, gamut, false, true)
+        self.place_largest_resident_tail(pixels, generation, limit, true, gamut, false, opaque, true)
             .map(|p| (p, None, None))
     }
 }

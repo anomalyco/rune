@@ -393,6 +393,12 @@ fn fast_image_classification_covers_flags_wrap_corners_fade_and_area() {
     };
     assert!(is_fast_image(&base));
     assert_eq!(RunKind::of(&base), RunKind::FastImageLarge);
+    let opaque_pm = Instance {
+        params: [0.0, KIND_IMAGE, (shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_OPAQUE) as f32, 1.0],
+        ..base
+    };
+    assert!(is_fast_image(&opaque_pm));
+    assert_eq!(RunKind::of(&opaque_pm), RunKind::FastImageLarge);
 
     // Small (`< LARGE_IMAGE_MIN_AREA`) fast image (e.g. 24x24 icon / emoji).
     let small = Instance { rect: [0.0, 0.0, 24.0, 24.0], ..base };

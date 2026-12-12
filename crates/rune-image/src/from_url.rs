@@ -175,7 +175,7 @@ async fn build_mips_in_slices(
     }
     let named = |e: ImageError| ImageError(format!("{url}: {e}"));
     if !limits.mips() {
-        let (mip0, _) = match super::mips::build_mip0(w, h, bytes) {
+        let (mip0, has_alpha) = match super::mips::build_mip0(w, h, bytes) {
             Ok(v) => v,
             Err(e) => return Some(Err(named(e))),
         };
@@ -185,6 +185,7 @@ async fn build_mips_in_slices(
             motion: None,
             intrinsic,
             gamut: crate::ColorGamut::Srgb,
+            opaque: !has_alpha,
         }));
     }
     let mut steps = match super::mips::MipSteps::new(w, h, bytes) {
