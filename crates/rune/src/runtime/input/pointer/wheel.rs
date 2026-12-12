@@ -419,24 +419,35 @@ impl RuntimeCore {
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             return;
         };
+        let before_fold = st.offset;
         st.fold_slack();
         let before = st.offset;
         st.offset = (st.offset - f64::from(dy)).clamp(0.0, st.max);
-        st.moved();
-        let moved = st.offset != before;
+        let moved = st.offset != before || before != before_fold;
         if moved {
+            st.moved();
             st.note_source(if momentum {
                 crate::ScrollSource::Momentum
             } else {
                 crate::ScrollSource::Direct
             });
         }
-        st.land(stick);
+        let mode_settled = match st.mode {
+            ScrollMode::Rest(_) => !(stick && st.offset >= st.max - 0.5),
+            ScrollMode::Pinned(_) => stick && st.offset >= st.max - 0.5 && !st.let_down,
+            _ => false,
+        };
+        let interrupted_motion = !mode_settled;
+        if moved || interrupted_motion {
+            st.land(stick);
+        }
         if moved && track_hand {
             self.note_hand_scroll_step(id, now);
         }
-        self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
-        if snap_rigid {
+        if moved || interrupted_motion {
+            self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
+        }
+        if moved && snap_rigid {
             self.paint.pixel_snap.snap_rigid_y(id);
         }
         log_event!(self, "wheel {dy:.1}");

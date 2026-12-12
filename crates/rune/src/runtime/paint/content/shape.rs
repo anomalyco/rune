@@ -245,7 +245,10 @@ impl RuntimeCore {
         self.note_atlas_miss_recovery();
         self.images.end_frame();
         if was_idle && self.motion.flights().is_empty() {
-            self.record_idle_paint_stamp(self.animating, build_anim);
+            let sources = self.motion.anim_sources();
+            let other_anim = self.animating
+                && (sources == 0 || (sources & !(AnimSource::LOOP | AnimSource::ICON_ANIM)) != 0);
+            self.record_idle_paint_stamp(other_anim, self.animating, build_anim);
         }
         if let Some(at) = self.paint.icon_anim_wake() {
             self.wake_for_icon_anim(at);

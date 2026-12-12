@@ -235,7 +235,17 @@ fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_prese
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9BC5, "Intel(R) UHD Graphics 630", "31.0.101.2111"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics 630", ""),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics P630", ""),
-        // Legacy Haswell / Broadwell / Skylake / Ice Lake non-Xe iGPUs.
+        // Gen12 Xe-LP Intel UHD 7xx, bare UHD, Iris Xe, and non-Arc Intel Graphics iGPUs.
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4680, "Intel(R) UHD Graphics 770", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics 770", ""),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4C8A, "Intel(R) UHD Graphics 750", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4682, "Intel(R) UHD Graphics 730", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4693, "Intel(R) UHD Graphics 710", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics", ""),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x46A6, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) Graphics", ""),
+        // Legacy Haswell / Broadwell / Skylake / Ice Lake iGPUs.
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x0412, "Intel(R) HD Graphics 4600", "20.19.15.5126"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "27.20.100.9664"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x8A52, "Intel(R) Iris(R) Plus Graphics", "31.0.101.2111"),
@@ -254,6 +264,13 @@ fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_prese
         adapter(Backend::Gl, DeviceType::Other, 0, 0, "Apple Software Renderer", ""),
     ];
     for info in &low_fill_rate {
+        if info.vendor == INTEL_VENDOR_ID && info.device_type == DeviceType::IntegratedGpu {
+            assert!(
+                is_low_fill_rate_intel_igpu(info),
+                "expected Intel iGPU {} to classify as low-fill-rate",
+                info.name
+            );
+        }
         assert!(
             !outline_gliding_for_adapter_with(info, None),
             "expected outline_gliding=false for {} ({:?}, 0x{:04X}:0x{:04X})",
@@ -279,17 +296,13 @@ fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_prese
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", "32.0.15.6636"),
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX", "32.0.11037.4004"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, 0x1002, 0x13C0, "AMD Radeon(TM) Graphics", "31.0.24002.92"),
-        // Modern Intel Gen12+ UHD 7xx (Rocket/Alder/Raptor Lake Xe-LP), Arc, and Iris Xe.
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4680, "Intel(R) UHD Graphics 770", "32.0.101.6078"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics 770", ""),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4C8A, "Intel(R) UHD Graphics 750", "32.0.101.6078"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4682, "Intel(R) UHD Graphics 730", "32.0.101.6078"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4693, "Intel(R) UHD Graphics 710", "32.0.101.6078"),
+        // Discrete Intel Arc and high-tier Intel Arc / Xe2 / Xe3 integrated GPUs.
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, INTEL_VENDOR_ID, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x7D55, "Intel(R) Arc(TM) Graphics", "32.0.101.6078"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "32.0.101.6078"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x46A6, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Graphics (Xe2)", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Xe2 Graphics", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0xB080, "Intel(R) Xe3 Graphics", "32.0.101.6078"),
     ];
     for info in &fast_gpus {
         assert!(

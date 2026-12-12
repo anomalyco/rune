@@ -135,6 +135,8 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) pixels_build_skips: u64,
     #[cfg(test)]
     pub(in crate::runtime) active_shape_splices: u64,
+    #[cfg(test)]
+    pub(in crate::runtime) quiet_loop_patches: u64,
 }
 
 impl PaintFastState {

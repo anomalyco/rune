@@ -348,7 +348,9 @@ impl RuntimeCore {
             && !filled_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
-        if self.try_skip_idle_build(motion_clean) {
+        if let idle_paint::IdleBuildSkip::Skipped { animating } =
+            self.try_skip_idle_build(motion_clean)
+        {
             let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
                 .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
                 .flatten();
@@ -359,7 +361,7 @@ impl RuntimeCore {
             if scroll_hold_wake.is_some() {
                 self.wake_for_scroll_hold(scroll_hold_wake);
             }
-            return false;
+            return animating;
         }
         self.paint.begin_frame();
         let mut source = |on: bool, bit: u16| {
@@ -431,12 +433,17 @@ impl RuntimeCore {
         }
         self.motion
             .record_rewind(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+        let mut other_anim = animating || reveals;
         animating |= source(self.motion.loops_active(), AnimSource::LOOP);
-        animating |= source(self.paint.scale_settling(), AnimSource::SCALE_SETTLE);
-        animating |= source(self.paint.videos_active(), AnimSource::VIDEO);
+        let scale_settling = source(self.paint.scale_settling(), AnimSource::SCALE_SETTLE);
+        let videos_active = source(self.paint.videos_active(), AnimSource::VIDEO);
+        animating |= scale_settling | videos_active;
+        other_anim |= scale_settling | videos_active;
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
-        animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
-        animating |= source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
+        let shader_clocks = source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
+        let caret_pulsing = source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
+        animating |= shader_clocks | caret_pulsing;
+        other_anim |= shader_clocks | caret_pulsing;
         let had_flights = !self.motion.flights().is_empty();
         let before_flights_len = self.instances.len();
         let flights_active = self.paint.draw_text_flights(
@@ -455,15 +462,17 @@ impl RuntimeCore {
         if had_flights || flights_active || self.instances.len() != before_flights_len {
             self.paint.fast.invalidate_upload_prefix();
         }
-        animating |= source(flights_active, AnimSource::TEXT_FLIGHT);
+        let flights_source = source(flights_active, AnimSource::TEXT_FLIGHT);
         // A launch that lands fast still leaves its input's placeholder fading back in.
-        animating |= source(
+        let placeholder_fading = source(
             self.motion
                 .launches()
                 .placeholder_fading(self.t, self.reduced_motion),
             AnimSource::TEXT_FLIGHT,
         );
-        animating |= source(self.text_fill_due(), AnimSource::TEXT_FILL);
+        let text_fill_due = source(self.text_fill_due(), AnimSource::TEXT_FILL);
+        animating |= flights_source | placeholder_fading | text_fill_due;
+        other_anim |= flights_source | placeholder_fading | text_fill_due;
         if !animating && !self.paint.is_snapshot() && raster_check::on() {
             self.check_resting_raster();
         }
@@ -504,7 +513,7 @@ impl RuntimeCore {
             self.marks.resize(self.instances.len(), 0);
         }
         self.motion.set_anim_sources(sources);
-        self.record_idle_paint_stamp(animating, build_anim);
+        self.record_idle_paint_stamp(other_anim, animating, build_anim);
         animating
     }
 
