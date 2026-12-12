@@ -4,15 +4,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::*;
+use rune_render::damaged::{Drawn, KeptDraw, lock};
+
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pixels::ImageAtlas;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::render::OFFSCREEN_FORMAT;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::render::damaged::{KeptDraw, lock};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::render::{Gpu, Renderer};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::window::rest::{REST_AFTER, step as step_rest};
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,7 +184,7 @@ fn idle_rest_recovery_renders_pixel_identical_partial_frames_after_give_back_fal
                        rt: &mut Runtime<u8>,
                        renderer: &mut Renderer,
                        reference: &mut Renderer|
-     -> (crate::render::Drawn, Vec<u8>, Vec<u8>) {
+     -> (Drawn, Vec<u8>, Vec<u8>) {
         rt.update(|s, _| *s = phase);
         rt.frame(0.016);
         let clear = rt.clear_color();
