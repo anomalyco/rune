@@ -8,36 +8,79 @@ use crate::el::Align;
 use crate::{DisplayTarget, OverlayOptions, OverlayPlacement};
 
 /// Places an overlay on its target display. Edge and pointer placements (`None`,
-/// `OverlayPlacement::Edge`, and `OverlayPlacement::AtPointer`) anchor inside all four sides of
-/// the display's work area on Windows (excluding taskbars and docked app bars); `Rect` and
-/// `FullScreen` stay in full display coordinates.
+/// `OverlayPlacement::Edge`, `OverlayPlacement::AtPointer`, and
+/// `OverlayPlacement::FollowPointer`) anchor inside all four sides of the display's work area on
+/// Windows (excluding taskbars and docked app bars); `Rect` and `FullScreen` stay in full
+/// display coordinates.
 pub(super) fn position(
     event_loop: &ActiveEventLoop,
     at: Placement,
     options: &OverlayOptions,
 ) -> Option<PhysicalPosition<i32>> {
-    let monitor = monitor(event_loop, &options.display)?;
+    position_with_pointer(event_loop, at, options, None)
+}
+
+/// Like [`position`], reusing an already-sampled physical desktop `sampled` pointer coordinate
+/// when present instead of querying the OS again.
+pub(super) fn position_with_pointer(
+    event_loop: &ActiveEventLoop,
+    at: Placement,
+    options: &OverlayOptions,
+    sampled: Option<(i32, i32)>,
+) -> Option<PhysicalPosition<i32>> {
+    let monitor = monitor_at(event_loop, &options.display, sampled)?;
+    let pointer = if options
+        .placement
+        .is_some_and(|p| p.pointer_offset().is_some())
+    {
+        sampled.or_else(|| sample_pointer(event_loop))
+    } else {
+        None
+    };
+    Some(position_on_monitor(&monitor, at, options.placement, pointer))
+}
+
+/// Computes the physical desktop origin for an already-shown window, pinning a
+/// `DisplayTarget::UnderPointer` + `FollowPointer` overlay to `window.current_monitor()` when
+/// `options.follow_pointer` is `false` so moving onto another monitor clamps against the nearest
+/// edge instead of migrating displays.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) fn position_for_live_window(
+    event_loop: &ActiveEventLoop,
+    window: &winit::window::Window,
+    at: Placement,
+    options: &OverlayOptions,
+    sampled: Option<(i32, i32)>,
+) -> Option<PhysicalPosition<i32>> {
+    if options.display == DisplayTarget::UnderPointer
+        && !options.follow_pointer
+        && options
+            .placement
+            .is_some_and(OverlayPlacement::is_follow_pointer)
+        && let Some(monitor) = window.current_monitor()
+    {
+        let pointer = sampled.or_else(|| sample_pointer(event_loop));
+        return Some(position_on_monitor(&monitor, at, options.placement, pointer));
+    }
+    position_with_pointer(event_loop, at, options, sampled)
+}
+
+/// Places an overlay on a resolved `monitor` using an optional physical desktop `pointer`.
+pub(super) fn position_on_monitor(
+    monitor: &winit::monitor::MonitorHandle,
+    at: Placement,
+    placement: Option<OverlayPlacement>,
+    pointer: Option<(i32, i32)>,
+) -> PhysicalPosition<i32> {
     let scale = monitor.scale_factor();
     let (origin, area) = (monitor.position(), monitor.size());
     let display = ((origin.x, origin.y), (area.width, area.height));
     // Inside the taskbar and app bars of whichever Windows display it's on.
     #[cfg(target_os = "windows")]
-    let work = crate::platform::win32::work_area(&monitor).unwrap_or(display);
+    let work = crate::platform::win32::work_area(monitor).unwrap_or(display);
     #[cfg(not(target_os = "windows"))]
     let work = display;
-    let pointer = if matches!(options.placement, Some(OverlayPlacement::AtPointer { .. })) {
-        sample_pointer(event_loop)
-    } else {
-        None
-    };
-    Some(position_in_with_pointer(
-        display,
-        work,
-        scale,
-        at,
-        options.placement,
-        pointer,
-    ))
+    position_in_with_pointer(display, work, scale, at, placement, pointer)
 }
 
 /// The pointer in physical desktop pixels, read now, on hosts where overlays can sample it.
@@ -60,6 +103,27 @@ pub(in crate::overlay) fn sample_pointer(event_loop: &ActiveEventLoop) -> Option
     }
 }
 
+/// Projects any desktop physical `pointer` into logical points relative to `work_area` without
+/// rejecting coordinates outside the display. Used by `OverlayPlacement::FollowPointer` so a
+/// cursor on another monitor pins smoothly against the nearest edge instead of centering.
+pub(crate) fn project_pointer_to_work_area(
+    work_area: ((i32, i32), (u32, u32)),
+    scale: f64,
+    pointer: Option<(i32, i32)>,
+) -> Option<(f32, f32)> {
+    let (px, py) = pointer?;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let ((wx, wy), _) = work_area;
+    Some((
+        ((f64::from(px) - f64::from(wx)) / scale) as f32,
+        ((f64::from(py) - f64::from(wy)) / scale) as f32,
+    ))
+}
+
 /// Converts a desktop physical `pointer` into logical points relative to `work_area` when
 /// `pointer` lies within `display`, or `None` if absent or on another display.
 pub(crate) fn pointer_in_work_area(
@@ -77,16 +141,7 @@ pub(crate) fn pointer_in_work_area(
     {
         return None;
     }
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let ((wx, wy), _) = work_area;
-    Some((
-        ((f64::from(px) - f64::from(wx)) / scale) as f32,
-        ((f64::from(py) - f64::from(wy)) / scale) as f32,
-    ))
+    project_pointer_to_work_area(work_area, scale, Some((px, py)))
 }
 
 /// Computes an overlay's physical desktop origin from the display's full bounds and its usable
@@ -134,6 +189,19 @@ fn position_in_with_pointer(
             let ((wx, wy), (ww, wh)) = work_area;
             let area = logical_area_from((ww, wh), scale);
             let local_ptr = pointer_in_work_area(display, work_area, scale, pointer);
+            let (lx, ly) =
+                crate::overlay::options::clamp_at_pointer(at.size, offset, local_ptr, area);
+            let x = i64::from(wx) + (f64::from(lx) * scale).round() as i64;
+            let y = i64::from(wy) + (f64::from(ly) * scale).round() as i64;
+            return PhysicalPosition::new(
+                x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            );
+        }
+        Some(OverlayPlacement::FollowPointer { offset }) => {
+            let ((wx, wy), (ww, wh)) = work_area;
+            let area = logical_area_from((ww, wh), scale);
+            let local_ptr = project_pointer_to_work_area(work_area, scale, pointer);
             let (lx, ly) =
                 crate::overlay::options::clamp_at_pointer(at.size, offset, local_ptr, area);
             let x = i64::from(wx) + (f64::from(lx) * scale).round() as i64;
@@ -330,18 +398,34 @@ pub(crate) fn monitor_at(
             ]
         })
         .collect();
-    let pointer = (*target == DisplayTarget::UnderPointer)
-        .then(|| sample_pointer(event_loop))
-        .flatten();
-    let i = crate::overlay::options::choose_display(
+    let i = resolve_display_index(
         &bounds,
         primary,
         requested,
-        sampled
-            .or(pointer)
-            .map(|(x, y)| (f64::from(x), f64::from(y))),
+        *target == DisplayTarget::UnderPointer,
+        sampled,
+        || sample_pointer(event_loop),
     )?;
     Some(monitors[i].clone())
+}
+
+/// Resolves the monitor index for a `DisplayTarget`. Only `DisplayTarget::UnderPointer` consults
+/// the pointer, preferring an already-sampled desktop coordinate over calling `sample_fn` so
+/// fixed targets (`Primary`, `Id`, `Native`) never migrate and live pointer tracking avoids
+/// redundant OS cursor queries.
+pub(crate) fn resolve_display_index(
+    bounds: &[[f64; 4]],
+    primary: Option<usize>,
+    requested: Option<usize>,
+    under_pointer: bool,
+    sampled: Option<(i32, i32)>,
+    sample_fn: impl FnOnce() -> Option<(i32, i32)>,
+) -> Option<usize> {
+    let pointer = under_pointer
+        .then(|| sampled.or_else(sample_fn))
+        .flatten()
+        .map(|(x, y)| (f64::from(x), f64::from(y)));
+    crate::overlay::options::choose_display(bounds, primary, requested, pointer)
 }
 
 #[cfg(test)]

@@ -460,6 +460,10 @@ pub(in crate::overlay) struct OverlayCore {
     meter: crate::frame::surface_stats::SurfaceMeter,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     refollow_away: Option<winit::monitor::MonitorHandle>,
+    /// Most recent physical desktop pointer sample observed during continuous pointer tracking,
+    /// reused by live `ContentSizing::Fit*` resizes to re-clamp without waiting for another move.
+    #[cfg_attr(not(any(target_os = "windows", x11, test)), allow(dead_code))]
+    last_pointer: Option<(i32, i32)>,
     /// Whether placement requests or a user window drag owns this overlay's position.
     position_owner: input::PositionOwner,
     /// Interleaving ownership between native OS pointer events and `OverlayHandle::send_pointer`.
@@ -637,6 +641,10 @@ mod reveal_tests;
 #[cfg(test)]
 #[path = "overlay/wake_tests.rs"]
 mod wake_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "overlay/follow_pointer_tests.rs"]
+mod follow_pointer_tests;
 
 /// A Windows overlay's alpha (255 opaque) at `now`, fading out linearly over `length` until `end`.
 #[cfg(any(target_os = "windows", test))]

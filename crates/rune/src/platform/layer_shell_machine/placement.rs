@@ -120,7 +120,7 @@ pub(crate) fn compute_with(
                 origin: Some((left as f32, top as f32)),
             }
         }
-        Some(OverlayPlacement::AtPointer { offset }) => {
+        Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
             let w = if at.size.0.is_finite() { at.size.0.max(1.0) } else { 1.0 };
             let h = if at.size.1.is_finite() { at.size.1.max(1.0) } else { 1.0 };
             let size = (w.ceil() as u32, h.ceil() as u32);

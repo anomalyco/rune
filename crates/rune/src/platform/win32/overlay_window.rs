@@ -12,6 +12,7 @@ use super::{
     clicks, cloak, dark_mode, hwnd, last_error, layered, pointer_position, press_point,
     set_hwnd_exclude_from_capture, touch_input,
 };
+use crate::input::pointer_observer::FollowMode;
 use crate::{OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport};
 
 struct Input {
@@ -22,13 +23,16 @@ struct Input {
     captured: Cell<bool>,
     visible: Cell<bool>,
     input: Cell<OverlayInput>,
-    follow: Cell<bool>,
+    follow: Cell<FollowMode>,
     level: OverlayLevel,
     /// Fading out (`OverlayWindow::fade`): every click goes through.
     fading: Cell<bool>,
 }
 impl Input {
-    fn track(&self) -> bool { self.input.get() == OverlayInput::Regions || self.follow.get() }
+    fn track(&self) -> bool { self.input.get() == OverlayInput::Regions || self.follow.get().is_active() }
+    fn continuous_click_through(&self) -> bool {
+        self.input.get() == OverlayInput::None && self.follow.get() == FollowMode::Continuous
+    }
     #[allow(unsafe_code)]
     fn local(&self, mut point: POINT) -> (f32, f32) {
         // SAFETY: `self.hwnd` is a live window owned by this thread and `point` is a valid local `POINT`.
@@ -145,7 +149,7 @@ impl OverlayWindow {
         let exclusion = if options.exclude_from_capture {
             if set_hwnd_exclude_from_capture(hwnd, true) { OverlaySupport::Requested } else { OverlaySupport::Failed }
         } else { OverlaySupport::Unknown };
-        let input = Rc::new(Input { hwnd, regions: RefCell::default(), scale: Cell::new(window.scale_factor() as f32), clicks: RefCell::default(), captured: Cell::new(false), visible: Cell::new(false), input: Cell::new(mode), follow: Cell::new(options.follow_pointer), level: options.level, fading: Cell::new(false) });
+        let input = Rc::new(Input { hwnd, regions: RefCell::default(), scale: Cell::new(window.scale_factor() as f32), clicks: RefCell::default(), captured: Cell::new(false), visible: Cell::new(false), input: Cell::new(mode), follow: Cell::new(FollowMode::from_options(options)), level: options.level, fading: Cell::new(false) });
         let data = Rc::into_raw(input.clone());
         // SAFETY: `data` is reclaimed exactly once, either by `Drop` or by `WM_NCDESTROY`,
         // whichever succeeds in removing the subclass.
@@ -168,17 +172,23 @@ impl OverlayWindow {
         if self.input.track() && self.watch.as_ref().is_none_or(|w| !w.supported()) { OverlaySupport::Failed }
         else { OverlaySupport::Supported }
     }
-    pub fn take_pointer(&self) -> Option<(f32, f32)> {
+    pub fn take_pointer(&self) -> Option<(Option<(f32, f32)>, (i32, i32))> {
         let (x, y) = self.watch.as_ref()?.take()?;
+        if self.input.continuous_click_through() {
+            return Some((None, (x, y)));
+        }
         self.input.observe(POINT { x, y });
-        Some(self.input.local(POINT { x, y }))
+        Some((Some(self.input.local(POINT { x, y })), (x, y)))
     }
     pub fn set_input(&mut self, input: OverlayInput) {
         self.input.input.set(input);
         self.refresh_watch();
         self.observe_current();
     }
-    pub fn set_follow_pointer(&mut self, follow: bool) { self.input.follow.set(follow); self.refresh_watch(); }
+    pub fn set_follow_mode(&mut self, follow: FollowMode) {
+        self.input.follow.set(follow);
+        self.refresh_watch();
+    }
 
     fn current_pointer(&self) -> Option<(i32, i32)> {
         match &self.watch {
@@ -189,10 +199,18 @@ impl OverlayWindow {
     fn observe_current(&self) {
         if let Some((x, y)) = self.current_pointer() { self.input.observe(POINT { x, y }); }
     }
+    fn sync_watch_geometry(&self) {
+        let Some(watch) = &self.watch else { return };
+        if self.input.continuous_click_through() {
+            watch.geometry_continuous();
+        } else {
+            watch.geometry(self.input.hwnd, self.input.follow.get());
+        }
+    }
     fn refresh_watch(&mut self) {
         if self.input.visible.get() && self.input.track() {
             if self.watch.is_none() { self.watch = Some(crate::platform::win32::pointer::MouseWatch::new(self.wake.clone())); }
-            if let Some(watch) = &self.watch { watch.geometry(self.input.hwnd, self.input.follow.get()); }
+            self.sync_watch_geometry();
         } else { self.watch.take(); }
     }
     pub fn take_click(&self, down: bool) -> Option<(f32, f32)> {
@@ -205,13 +223,17 @@ impl OverlayWindow {
     }
     /// Refreshes the mouse hook's cached window rect and click-through state after a move or resize.
     pub fn update_geometry(&self) {
-        if let Some(watch) = &self.watch { watch.geometry(self.input.hwnd, self.input.follow.get()); }
+        if self.input.continuous_click_through() {
+            self.sync_watch_geometry();
+            return;
+        }
+        self.sync_watch_geometry();
         self.observe_current();
     }
     pub fn set_regions(&self, regions: &[[f32; 4]], scale: f32) {
         self.input.scale.set(scale);
         if self.input.regions.borrow().as_slice() != regions { *self.input.regions.borrow_mut() = regions.to_vec(); }
-        if let Some(watch) = &self.watch { watch.geometry(self.input.hwnd, self.input.follow.get()); }
+        self.sync_watch_geometry();
         if let Some((x, y)) = self.current_pointer() {
             self.input.observe(POINT { x, y });
             if let Some(watch) = &self.watch { watch.observe((x, y)); }

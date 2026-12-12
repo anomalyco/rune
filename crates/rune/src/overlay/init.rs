@@ -121,6 +121,7 @@ impl OverlayCore {
             slot_wake: None,
             meter,
             refollow_away: None,
+            last_pointer: None,
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,
             prewarm_effects: crate::PrewarmEffects::NONE,

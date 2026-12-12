@@ -246,7 +246,7 @@ impl OverlayCore {
         *self.shared.screen_transform.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = transform;
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn publish_screen_origin(&self, origin: (i32, i32), scale: f32) {
         let transform = (self.presence.shown() && scale.is_finite() && scale > 0.0).then_some((origin, scale));
         *self.shared.screen_transform.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = transform;
@@ -417,7 +417,7 @@ impl OverlayCore {
                         }
                         if source == InputSource::Native {
                             if !self.take_titlebar_action(app) {
-                                self.position_owner.step(input::PositionEvent::LeftReleased);
+                                self.step_position_owner(input::PositionEvent::LeftReleased);
                             }
                         } else {
                             self.refuse_injected_os_drags(app.rt_mut());
@@ -428,7 +428,7 @@ impl OverlayCore {
                         app.pointer_up(vx, vy);
                     }
                     if source == InputSource::Native {
-                        self.position_owner.step(input::PositionEvent::LeftReleased);
+                        self.step_position_owner(input::PositionEvent::LeftReleased);
                     }
                 }
             }

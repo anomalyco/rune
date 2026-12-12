@@ -33,7 +33,11 @@ pub(crate) fn pointer_display() -> Option<u32> {
 }
 
 pub(crate) fn place_window(window: &winit::window::Window, size: (f32, f32), request: &crate::windows::PlaceRequest) {
-    let options = OverlayOptions { display: request.display.clone(), placement: Some(request.placement), ..Default::default() };
+    let placement = match request.placement {
+        crate::OverlayPlacement::FollowPointer { offset } => crate::OverlayPlacement::AtPointer { offset },
+        other => other,
+    };
+    let options = OverlayOptions { display: request.display.clone(), placement: Some(placement), ..Default::default() };
     if let (Some(window), Some(rect)) = (ns_window(window), overlay_rect(crate::windows::PlaceRequest::at(size), &options))
         && window.frame() != rect {
         window.setFrame_display(rect, true);
@@ -262,18 +266,54 @@ fn contains_appkit_rect(r: NSRect, pointer: NSPoint) -> bool {
         && pointer.y > r.origin.y && pointer.y <= r.origin.y + r.size.height
 }
 
-fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc2::rc::Retained<NSScreen>> {
+/// Computes the AppKit bottom-up `NSRect` for a `FollowPointer` overlay of logical `size`
+/// clamped inside `screen_frame` for an event-time AppKit screen pointer `pt`. Projects points
+/// from adjacent screens into `screen_frame` before clamping so crossing monitors pins smoothly
+/// against the nearest edge instead of centering.
+pub(super) fn follow_rect_in_appkit_screen(
+    screen_frame: NSRect,
+    size: NSSize,
+    offset: (f32, f32),
+    pt: NSPoint,
+) -> NSRect {
+    let local = (
+        (pt.x - screen_frame.origin.x) as f32,
+        (screen_frame.origin.y + screen_frame.size.height - pt.y) as f32,
+    );
+    let (lx, ly) = crate::overlay::options::clamp_at_pointer(
+        (size.width as f32, size.height as f32),
+        offset,
+        Some(local),
+        (screen_frame.size.width as f32, screen_frame.size.height as f32),
+    );
+    NSRect::new(
+        NSPoint::new(
+            screen_frame.origin.x + f64::from(lx),
+            screen_frame.origin.y + screen_frame.size.height - f64::from(ly) - size.height,
+        ),
+        size,
+    )
+}
+
+fn target_screen(options: &OverlayOptions, previous: Option<u32>, prefer_previous: bool) -> Option<objc2::rc::Retained<NSScreen>> {
     use winit::platform::macos::MonitorHandleExtMacOS;
     let mtm = MainThreadMarker::new()?;
     let screens = NSScreen::screens(mtm);
     let found = match &options.display {
         DisplayTarget::Primary => None,
         DisplayTarget::UnderPointer => {
-            let pointer = NSEvent::mouseLocation();
-            screens
-                .iter()
-                .find(|screen| contains_pointer(screen, pointer))
-                .or_else(|| previous.and_then(|prev| screens.iter().find(|s| screen_id(s) == prev)))
+            if prefer_previous
+                && let Some(prev) = previous
+                && let Some(screen) = screens.iter().find(|s| screen_id(s) == prev)
+            {
+                Some(screen)
+            } else {
+                let pointer = NSEvent::mouseLocation();
+                screens
+                    .iter()
+                    .find(|screen| contains_pointer(screen, pointer))
+                    .or_else(|| previous.and_then(|prev| screens.iter().find(|s| screen_id(s) == prev)))
+            }
         }
         DisplayTarget::Id(id) => id.monitor().and_then(|m| {
             let want = m.native_id();
@@ -292,7 +332,7 @@ pub(crate) fn overlay_screen_area(options: &OverlayOptions) -> Option<(f32, f32)
 }
 
 pub(super) fn overlay_screen_area_on(options: &OverlayOptions, previous: Option<u32>) -> Option<(f32, f32)> {
-    let frame = target_screen(options, previous)?.frame();
+    let frame = target_screen(options, previous, false)?.frame();
     Some((frame.size.width as f32, frame.size.height as f32))
 }
 
@@ -301,14 +341,34 @@ pub(super) fn overlay_rect_on(at: crate::overlay::Placement, options: &OverlayOp
 }
 
 pub(super) fn overlay_rect_on_sized(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>, sizing: crate::ContentSizing) -> Option<NSRect> {
-    let frame = target_screen(options, previous)?.frame();
-    let pointer = matches!(options.placement, Some(crate::OverlayPlacement::AtPointer { .. })).then(|| {
-        let p = NSEvent::mouseLocation();
-        contains_appkit_rect(frame, p).then_some((
-            (p.x - frame.origin.x) as f32,
-            (frame.origin.y + frame.size.height - p.y) as f32,
-        ))
-    }).flatten();
+    overlay_rect_on_sized_with(at, options, previous, sizing, false)
+}
+
+pub(super) fn overlay_rect_on_sized_with(
+    at: crate::overlay::Placement,
+    options: &OverlayOptions,
+    previous: Option<u32>,
+    sizing: crate::ContentSizing,
+    prefer_previous: bool,
+) -> Option<NSRect> {
+    let frame = target_screen(options, previous, prefer_previous)?.frame();
+    let pointer = match options.placement {
+        Some(crate::OverlayPlacement::AtPointer { .. }) => {
+            let p = NSEvent::mouseLocation();
+            contains_appkit_rect(frame, p).then_some((
+                (p.x - frame.origin.x) as f32,
+                (frame.origin.y + frame.size.height - p.y) as f32,
+            ))
+        }
+        Some(crate::OverlayPlacement::FollowPointer { .. }) => {
+            let p = NSEvent::mouseLocation();
+            Some((
+                (p.x - frame.origin.x) as f32,
+                (frame.origin.y + frame.size.height - p.y) as f32,
+            ))
+        }
+        _ => None,
+    };
     let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer(
         at,
         options.placement,

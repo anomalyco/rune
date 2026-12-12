@@ -74,7 +74,8 @@ impl ExclusiveZone {
                 Some(
                     OverlayPlacement::Edge { .. }
                     | OverlayPlacement::Rect { .. }
-                    | OverlayPlacement::AtPointer { .. },
+                    | OverlayPlacement::AtPointer { .. }
+                    | OverlayPlacement::FollowPointer { .. },
                 )
                 | None => 0,
             },
@@ -217,7 +218,11 @@ impl CompositorSizedAxes {
     ) -> Self {
         match placement {
             Some(OverlayPlacement::FullScreen) => Self::BOTH,
-            Some(OverlayPlacement::Rect { .. } | OverlayPlacement::AtPointer { .. }) => Self::NONE,
+            Some(
+                OverlayPlacement::Rect { .. }
+                | OverlayPlacement::AtPointer { .. }
+                | OverlayPlacement::FollowPointer { .. },
+            ) => Self::NONE,
             Some(OverlayPlacement::Edge { edge, .. }) if span_edge => match edge {
                 ScreenEdge::Top | ScreenEdge::Bottom => Self::WIDTH,
                 ScreenEdge::Left | ScreenEdge::Right => Self::HEIGHT,

@@ -18,6 +18,7 @@ impl OverlayCore {
     }
 
     pub(in crate::overlay) fn hide_fading_inner(&mut self, app: &mut dyn OverlayApp, fade: Duration) {
+        self.last_pointer = None;
         self.reset_frame_hold();
         // Any Fn change the monitor saw reaches the view while it's still shown; the hide
         // then releases what it held.
@@ -82,6 +83,7 @@ impl OverlayCore {
 
     /// A hidden overlay draws nothing more: its display link, timer frames and live values stop.
     fn stop_drawing(&mut self, app: &mut dyn OverlayApp) {
+        self.last_pointer = None;
         if let Some(live) = self.surface.live_mut() {
             live.presented_once = false;
             live.reset_damage();

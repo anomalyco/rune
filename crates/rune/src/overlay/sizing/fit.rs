@@ -206,7 +206,7 @@ impl crate::overlay::OverlayCore {
                 #[cfg(target_os = "macos")]
                 if let Some(panel) = &self.panel {
                     if self.position_owner.is_managed() {
-                        panel.place_sized(self.at, &self.options, self.sizing.mode);
+                        panel.place_sized_live(self.at, &self.options, self.sizing.mode);
                     } else {
                         panel.resize(self.at.size);
                     }
@@ -223,7 +223,13 @@ impl crate::overlay::OverlayCore {
                 {
                     let phys = crate::overlay::surface::overlay_rescale_size(next, scale, self.max_phys_dim());
                     if let Some(el) = event_loop && self.position_owner.is_managed() {
-                        if let Some(pos) = crate::overlay::placement::position(el, self.at, &self.options) {
+                        if let Some(pos) = crate::overlay::placement::position_for_live_window(
+                            el,
+                            &window,
+                            self.at,
+                            &self.options,
+                            self.follow_pointer_sample(),
+                        ) {
                             crate::platform::win32::set_window_rect(&window, (pos.x, pos.y), phys);
                             self.origin = Some(pos);
                             self.sync_origin(app.rt_mut(), &window);
@@ -303,7 +309,13 @@ impl crate::overlay::OverlayCore {
         let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) else { return };
         if let Some(el) = event_loop
             && self.position_owner.is_managed()
-            && let Some(pos) = crate::overlay::placement::position(el, self.at, &self.options)
+            && let Some(pos) = crate::overlay::placement::position_for_live_window(
+                el,
+                &window,
+                self.at,
+                &self.options,
+                self.follow_pointer_sample(),
+            )
         {
             self.origin = Some(pos);
             let scale = self.cpu.as_ref().map_or(1.0, |c| c.scale);

@@ -213,7 +213,6 @@ impl<T: 'static> Overlay<T> {
         fn native_moved(pointer: &crate::platform::macos::PointerState, x: f32, y: f32);
         #[cfg(target_os = "macos")]
         fn turn_position(pointer: &crate::platform::macos::PointerState) -> Option<(f32, f32)>;
-        #[cfg(target_os = "macos")]
         fn observe_pointer(x: f32, y: f32);
     }
 
@@ -221,7 +220,6 @@ impl<T: 'static> Overlay<T> {
         fn accent_changed(accent: crate::SystemAccent);
         fn scroll_bars_changed(bars: crate::platform::scroll_bars::SystemScrollBars);
         fn theme_changed(dark: bool);
-        #[cfg(target_os = "macos")]
         fn origin_moved(origin: (f32, f32));
         fn take_window_requests();
         fn settle_before_reveal();

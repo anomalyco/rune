@@ -15,7 +15,7 @@ pub(crate) mod keymap;
 pub(crate) mod media_keys;
 pub(crate) mod physical_input;
 pub(crate) mod pointer_input;
-#[cfg(any(test, target_os = "windows", x11))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", x11))]
 pub(crate) mod pointer_observer;
 pub(crate) mod press_activation;
 #[cfg(not(target_arch = "wasm32"))]

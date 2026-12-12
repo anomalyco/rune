@@ -386,7 +386,11 @@ pub(crate) fn target_area_px(
 ) -> (u32, u32) {
     match placement {
         Some(OverlayPlacement::FullScreen | OverlayPlacement::Rect { .. }) => display_size,
-        Some(OverlayPlacement::Edge { .. } | OverlayPlacement::AtPointer { .. }) | None => {
+        Some(
+            OverlayPlacement::Edge { .. }
+            | OverlayPlacement::AtPointer { .. }
+            | OverlayPlacement::FollowPointer { .. },
+        ) | None => {
             work_area_size.unwrap_or(display_size)
         }
     }
