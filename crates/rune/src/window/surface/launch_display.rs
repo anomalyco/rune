@@ -2,11 +2,13 @@
 //!
 //! When a macOS window draws its first frame during creation (`first_frame_after_create`),
 //! AppKit may not have reported the window visible yet (`window.uncovered`). Presenting that
-//! frame with `presentsWithTransaction = YES` in the order-in transaction lets the window come
-//! on screen with its first drawable. If Metal still reports that pre-order-in drawable skipped
-//! (`presentedTime == 0.0`) or `window.uncovered` arrives before any drawable has displayed,
-//! [`LaunchDisplay`] requests one immediate redraw with urgent display-link admission so it
-//! never waits for the next display-link tick.
+//! frame with `presentsWithTransaction = YES` in the order-in transaction and flushing
+//! `CATransaction` immediately lets the window come on screen with its first drawable. When
+//! `window.uncovered` arrives before Metal's `addPresentedHandler` callback runs, [`LaunchDisplay`]
+//! stays in `AwaitingDisplay` instead of re-encoding a redundant second frame; if Metal reports
+//! the pre-order-in drawable skipped (`presentedTime == 0.0`), [`LaunchDisplay`] requests one
+//! immediate recovery redraw with urgent display-link admission so it never waits for the next
+//! display-link tick.
 //!
 //! [`should_attach_launch_hook`] and [`should_detach_temporary_hook`] govern attaching a
 //! lightweight `LayerHook` during launch even when no `App::on_frame_presented` hook or trace
@@ -81,7 +83,7 @@ impl LaunchDisplay {
                 *self = S::Settled;
                 Effects::none()
             }
-            (S::AwaitingDisplay { .. }, E::Uncovered) => {
+            (S::AwaitingDisplay { skipped: true }, E::Uncovered) => {
                 *self = S::RedrawnAfterUncover;
                 Effects::one(F::RedrawNow)
             }

@@ -63,15 +63,45 @@ fn pre_order_in_skipped_drawable_waits_for_uncovered_then_redraws_once_immediate
 }
 
 #[test]
-fn uncovered_before_any_drawable_displayed_triggers_immediate_redraw_once() {
+fn uncovered_while_awaiting_unskipped_drawable_suppresses_redundant_redraw_until_display() {
     let mut state = LaunchDisplay::Settled;
     assert!(state.step(LaunchDisplayEvent::LaunchFramePresented).is_empty());
 
-    let effects: Vec<_> = state.step(LaunchDisplayEvent::Uncovered).into_iter().collect();
+    // Occluded(false) arriving before Metal's addPresentedHandler must not re-encode Frame 2
+    // while Frame 1 has not been reported skipped.
+    assert!(state.step(LaunchDisplayEvent::Uncovered).is_empty());
+    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: false });
+    assert!(state.awaiting_display());
+    assert!(state.watches_skip());
+
+    // Once Frame 1 displays, return cleanly to steady state with zero recovery redraws.
+    assert!(state.step(LaunchDisplayEvent::DrawableDisplayed).is_empty());
+    assert_eq!(state, LaunchDisplay::Settled);
+    assert!(!state.awaiting_display());
+    assert!(!state.watches_skip());
+}
+
+#[test]
+fn uncovered_while_awaiting_unskipped_drawable_recovers_if_metal_later_reports_skipped() {
+    let mut state = LaunchDisplay::Settled;
+    assert!(state.step(LaunchDisplayEvent::LaunchFramePresented).is_empty());
+
+    // Uncovered before presented/skipped confirmation keeps watching skip notifications.
+    assert!(state.step(LaunchDisplayEvent::Uncovered).is_empty());
+    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: false });
+    assert!(state.watches_skip());
+
+    // If Metal later reports Frame 1 skipped on the now-uncovered window, redraw once immediately.
+    let effects: Vec<_> = state
+        .step(LaunchDisplayEvent::DrawableSkipped { uncovered: true })
+        .into_iter()
+        .collect();
     assert_eq!(effects, vec![LaunchDisplayEffect::RedrawNow]);
     assert_eq!(state, LaunchDisplay::RedrawnAfterUncover);
+    assert!(!state.watches_skip());
 
-    // A late skipped report for the pre-order-in drawable does not trigger another redraw.
+    // Duplicate uncover or skipped notices never fire a second recovery redraw.
+    assert!(state.step(LaunchDisplayEvent::Uncovered).is_empty());
     assert!(
         state
             .step(LaunchDisplayEvent::DrawableSkipped { uncovered: true })

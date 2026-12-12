@@ -46,6 +46,9 @@ static RAISED_QOS_FROM: AtomicU32 = AtomicU32::new(UNRAISED_QOS);
 static RAISED_QOS_REL: AtomicI32 = AtomicI32::new(0);
 /// Whether the event loop has read what the session thread found.
 static TAKEN: AtomicBool = AtomicBool::new(false);
+/// Ensures foreground task-role and main-thread QoS promotion runs at most once per process,
+/// whether triggered early from `crate::promote_launch_qos()` or from `launch::begin()`.
+static PROMOTE_ONCE: std::sync::Once = std::sync::Once::new();
 
 /// `struct auditinfo_addr` of `<bsm/audit.h>`.
 #[repr(C)]
@@ -56,6 +59,7 @@ unsafe extern "C" {
     fn task_policy_set(task: u32, flavor: u32, info: *const i32, count: u32) -> i32;
     fn task_policy_get(task: u32, flavor: u32, info: *mut i32, count: *mut u32, get_default: *mut i32) -> i32;
     fn getaudit_addr(info: *mut AuditInfo, length: i32) -> i32;
+    fn pthread_main_np() -> i32;
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
     fn pthread_get_qos_class_np(pthread: libc::pthread_t, qos_class: *mut u32, relative_priority: *mut i32) -> i32;
 }
@@ -88,6 +92,53 @@ impl Beside {
     }
 }
 
+/// Promotes a launching bundled `.app` process and its main thread onto Apple Silicon
+/// performance cores (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) once per
+/// process, without touching AppKit or SkyLight.
+///
+/// Apps can call `crate::promote_launch_qos()` at line 1 of `main()` so early startup work runs
+/// on P-cores before `EventLoop::build()`. Shares its `Once` latch with [`begin`] so calling both
+/// is a no-op after the first promotion; [`settle`] restores both task role and main-thread QoS
+/// 1 s after launch if the app stayed inactive.
+pub(crate) fn promote_launch_qos() {
+    promote_launch_qos_with(
+        crate::relaunch::bundled(),
+        graphic_session(),
+        std::env::var_os("RUNE_OPEN_INACTIVE").is_some(),
+        &PROMOTE_ONCE,
+    );
+}
+
+pub(super) fn promote_launch_qos_with(
+    is_bundled: bool,
+    graphic: bool,
+    inactive_env: bool,
+    once: &std::sync::Once,
+) {
+    if graphic
+        && !inactive_env
+        && super::launch_policy::should_promote_foreground(is_bundled, true)
+    {
+        promote_foreground_once_with(once);
+    }
+}
+
+pub(super) fn promote_foreground_once() {
+    promote_foreground_once_with(&PROMOTE_ONCE);
+}
+
+pub(super) fn promote_foreground_once_with(once: &std::sync::Once) {
+    if !is_main_thread() {
+        return;
+    }
+    once.call_once(promote_foreground);
+}
+
+fn is_main_thread() -> bool {
+    // SAFETY: Darwin libc query with no preconditions or side effects.
+    unsafe { pthread_main_np() != 0 }
+}
+
 /// As the event loop starts, before `NSApplication.shared`. `Err` when there is no window
 /// server session to launch in. `takes_activation`: the app comes to the front as it launches
 /// (not an accessory app, not a tool's inactive launch). Plain main-thread launch is the default
@@ -105,6 +156,7 @@ pub(crate) fn begin(takes_activation: bool, warm_launch: bool) -> Result<Beside,
         parallel_env,
         graphic_session(),
         window_server_session,
+        promote_foreground_once,
     )
 }
 
@@ -117,6 +169,7 @@ pub(super) fn begin_with(
     parallel_env: bool,
     graphic: bool,
     check_session: impl FnOnce() -> bool,
+    promote: impl FnOnce(),
 ) -> Result<Beside, String> {
     let should_promote =
         graphic && super::launch_policy::should_promote_foreground(is_bundled, takes_activation);
@@ -133,14 +186,18 @@ pub(super) fn begin_with(
         warm_launch,
     ) || !graphic
     {
-        if !check_session() {
+        // When `getaudit_addr` already confirmed `AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS` (~2 us),
+        // skip the synchronous `CGSessionCopyCurrentDictionary()` SkyLight RPC (~5 ms).
+        // Non-graphic sessions (headless SSH / LaunchDaemon) still probe WindowServer before
+        // `NSApplication.shared` can hang.
+        if !graphic && !check_session() {
             return Err(NO_SESSION.into());
         }
         // Session validated: promote bundled activating launches onto Apple Silicon P-cores
         // synchronously on the main thread before `NSApplication.shared` (zero AppKit/SkyLight
         // calls; `settle()` restores both task role and main-thread QoS 1 s later if inactive).
         if should_promote {
-            promote_foreground();
+            promote();
         }
         return Ok(Beside { session: None });
     }
@@ -158,16 +215,16 @@ pub(super) fn begin_with(
         }
     });
     if asked.is_err() {
-        if !check_session() {
+        if !graphic && !check_session() {
             return Err(NO_SESSION.into());
         }
         if should_promote {
-            promote_foreground();
+            promote();
         }
         return Ok(Beside { session: None });
     }
     if should_promote {
-        promote_foreground();
+        promote();
     }
     // The connection AppKit asks for once it has registered with Launch Services, 15,000 us in.
     std::thread::Builder::new().name("rune-launch-display".into()).spawn(|| {

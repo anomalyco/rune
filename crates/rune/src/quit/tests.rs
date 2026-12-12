@@ -267,6 +267,27 @@ fn scoped_quit_reports_request_and_quitting_and_restores_on_drop_or_panic() {
     assert!(!session_ending());
 }
 
+#[test]
+fn fast_exit_sequence_hides_before_last_by_default_and_after_last_when_deferred() {
+    let mut normal = Vec::new();
+    process::run_fast_exit_sequence(
+        false,
+        || normal.push("hide"),
+        || normal.push("teardown"),
+        || normal.push("last"),
+    );
+    assert_eq!(normal, vec!["hide", "teardown", "last"]);
+
+    let mut handoff = Vec::new();
+    process::run_fast_exit_sequence(
+        true,
+        || handoff.push("hide"),
+        || handoff.push("teardown"),
+        || handoff.push("last"),
+    );
+    assert_eq!(handoff, vec!["teardown", "last", "hide"]);
+}
+
 #[cfg(target_os = "macos")]
 mod mac_fast_exit_tests {
     use objc2::MainThreadMarker;
