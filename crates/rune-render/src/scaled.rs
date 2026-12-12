@@ -86,7 +86,8 @@ pub struct ScaledPaintParts {
 }
 
 /// Isolated, device-pixel UI paint stream built at an explicit scale factor
-/// (`Runtime::paint_at_scale`, `Runtime::paint_subtree_at_scale`, `Frame::paint_at_scale`).
+/// (`Runtime::paint_at_scale`, `Runtime::paint_rect_at_scale`, `Runtime::paint_subtree_at_scale`,
+/// `Frame::paint_at_scale`, `Frame::paint_rect_at_scale`).
 ///
 /// The layout stays in the runtime's existing point geometry (identical line breaks and element
 /// bounds) while boxes, borders, radii, shadows, clips, vector icons, shapes, and text glyphs
@@ -95,6 +96,7 @@ pub struct ScaledPaintParts {
 /// 3D-plane textures avoid RGB subpixel fringes.
 ///
 /// Draw directly into an app-owned texture with `Frame::draw_ui_at_scale`,
+/// `Frame::draw_ui_rect_at_scale`,
 /// `Frame::draw_scaled_range_with`, or [`Renderer::draw_scaled_target_range_with`], or pass
 /// [`Self::instances`] and [`Self::size`] to [`Renderer::prepare_scaled`] /
 /// [`Renderer::prepare_lists`].

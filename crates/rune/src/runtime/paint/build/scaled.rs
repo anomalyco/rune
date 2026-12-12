@@ -1,7 +1,8 @@
 //! Isolated scale-override paint pass for compositor targets (`Runtime::paint_at_scale`,
-//! `Runtime::paint_subtree_at_scale`, `Frame::paint_at_scale`, `Frame::draw_ui_at_scale`).
+//! `Runtime::paint_rect_at_scale`, `Runtime::paint_subtree_at_scale`, `Frame::paint_at_scale`,
+//! `Frame::paint_rect_at_scale`, `Frame::draw_ui_at_scale`, `Frame::draw_ui_rect_at_scale`).
 //!
-//! Repaints the live window's UI (or a keyed subtree) at an app-chosen device-pixel scale without
+//! Repaints the live window's UI (or a window-point region or keyed subtree) at an app-chosen device-pixel scale without
 //! mutating the runtime's `Env::scale`, layout, instances, marks, surfaces, hit regions,
 //! `PaintKeep`, or live text-quad caches. Layout in view points and line breaks stay identical;
 //! boxes, borders, radii, shadows, clips, vector icons, shapes, grids, and text glyphs rasterize
@@ -18,7 +19,8 @@ use super::subtree::{
 };
 use super::*;
 
-/// Minimum target pixel dimension accepted by `paint_at_scale` / `paint_subtree_at_scale`.
+/// Minimum target pixel dimension accepted by `paint_at_scale` / `paint_rect_at_scale` /
+/// `paint_subtree_at_scale`.
 const MIN_SCALE_DIM: f32 = 1.0;
 
 pub use rune_render::ScaledPaint;
@@ -62,6 +64,31 @@ fn validate_dims(w_f: f32, h_f: f32, label: fmt::Arguments<'_>) -> Result<(u32, 
         return Err(format!("{label} ({w_px}x{h_px}) exceeds max capture size limit"));
     }
     Ok((w_px, h_px))
+}
+
+/// Validates a window-point capture `rect` (`[x, y, width, height]`) at `scale` and returns
+/// its scaled device-pixel origin and validated target dimensions.
+fn validate_rect(rect: [f32; 4], scale: f32) -> Result<([f32; 2], (u32, u32)), String> {
+    let [x, y, w, h] = rect;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return Err(format!("scaled rect must have finite coordinates, got {rect:?}"));
+    }
+    if w <= 0.0 || h <= 0.0 {
+        return Err(format!("scaled rect must have positive width and height, got {rect:?}"));
+    }
+    let size = validate_dims(
+        (w * scale).round(),
+        (h * scale).round(),
+        format_args!("scaled rect target"),
+    )?;
+    let ox = if x == 0.0 { 0.0 } else { x * scale };
+    let oy = if y == 0.0 { 0.0 } else { y * scale };
+    let x1 = ox + size.0 as f32;
+    let y1 = oy + size.1 as f32;
+    if !ox.is_finite() || !oy.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return Err(format!("scaled rect {rect:?} at scale {scale} exceeds finite pixel bounds"));
+    }
+    Ok(([ox, oy], size))
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +167,7 @@ impl IsolatedScaleMode {
 }
 
 pub(super) enum WalkScope<'a> {
-    Window { size: (u32, u32) },
+    Window { origin_px: [f32; 2], size: (u32, u32) },
     Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pcold: InhCold },
 }
 
@@ -304,6 +331,32 @@ impl RuntimeCore {
             }));
         }
 
+        self.paint_window_region_at_scale([0.0; 2], size, scale, ratio)
+    }
+
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the last-built
+    /// window UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per
+    /// view point without modifying `self.env.scale` or live-frame state.
+    pub(crate) fn paint_rect_at_scale(
+        &mut self,
+        rect: [f32; 4],
+        scale: f32,
+    ) -> Result<ScaledPaint, String> {
+        if !self.tree.built {
+            return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
+        }
+        let ratio = validate_scale(scale, self.env.scale)?;
+        let (origin_px, size) = validate_rect(rect, scale)?;
+        self.paint_window_region_at_scale(origin_px, size, scale, ratio)
+    }
+
+    fn paint_window_region_at_scale(
+        &mut self,
+        origin_px: [f32; 2],
+        size: (u32, u32),
+        scale: f32,
+        ratio: f32,
+    ) -> Result<ScaledPaint, String> {
         let order: Vec<usize> = if !self.paint.layer_paint_order.is_empty() {
             self.paint.layer_paint_order.iter().map(|&idx| idx as usize).collect()
         } else {
@@ -313,7 +366,7 @@ impl RuntimeCore {
             return Ok(self.empty_scaled_paint(size, scale));
         }
 
-        self.run_scaled_walk(&order, scale, ratio, WalkScope::Window { size })
+        self.run_scaled_walk(&order, scale, ratio, WalkScope::Window { origin_px, size })
     }
 
     /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
@@ -386,6 +439,25 @@ impl<S: 'static> Runtime<S> {
     /// resulting pixel target is empty or exceeds capture limits.
     pub fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> {
         self.core_mut().paint_at_scale(scale)
+    }
+
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the last-built
+    /// window UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per
+    /// view point without modifying the window's scale or live-frame state.
+    ///
+    /// Unlike [`Self::paint_at_scale`], capture size limits are checked against the cropped
+    /// region's pixel size (`(rect[2] * scale, rect[3] * scale)`) rather than the full window,
+    /// allowing high-scale macro shots of small regions of large windows. Unlike
+    /// [`Self::paint_subtree_at_scale`], ancestor clips, rounded masks, surrounding siblings,
+    /// anchored overlays, and backdrop effects are preserved while geometry completely outside
+    /// `rect` is culled. The painted stream is translated so `rect`'s top-left sits at `(0, 0)`
+    /// within [`ScaledPaint::size`].
+    ///
+    /// Returns `Err` if no frame has been built yet, `scale` is not finite and positive, `rect`
+    /// has non-finite coordinates or non-positive size, or the cropped pixel target is empty or
+    /// exceeds capture limits.
+    pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> {
+        self.core_mut().paint_rect_at_scale(rect, scale)
     }
 
     /// Repaints the live mounted element subtree named `key` into an isolated, origin-translated
