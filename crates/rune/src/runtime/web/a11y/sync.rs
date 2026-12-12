@@ -4,13 +4,17 @@
 use serde_json::Value;
 
 use super::{A11yItem, A11yMirror, FrameStamp, RuntimeCore, schedule};
-use crate::runtime::AnimSource;
+use crate::runtime::{
+    AnimSource, P_GROUP_SCALE, P_H_FRAC, P_HOVER_SCALE, P_LIVE_H, P_LIVE_W, P_PRESS_OX, P_PRESS_OY,
+    P_PRESS_SCALE, P_SCALE, P_W_FRAC,
+};
 
-/// While spatial motion runs (a sheet sliding in, a panel opening, a growth stack expanding), how
-/// often the mirror follows what's drawn. Its boxes are the drawn ones, so a build at the commit
-/// alone keeps a sliding element where it started: off screen for a sheet, under a reader's focus
-/// ring. Purely visual motion (shimmers, spinners, opacity fades, pulsing carets, animated icons,
-/// shader clocks, video) never moves any box and triggers zero rebuilds.
+/// While spatial motion runs (a sheet sliding in, a panel opening, a growth stack expanding, a
+/// spatial loop, or a live spatial binding), how often the mirror follows what's drawn. Its boxes
+/// are the drawn ones, so a build at the commit alone keeps a sliding element where it started:
+/// off screen for a sheet, under a reader's focus ring. Purely visual motion (opacity shimmers,
+/// rotation spinners, opacity fades, pulsing carets, animated icons, shader clocks, video) never
+/// moves any box and triggers zero rebuilds.
 const MOVING_EVERY: f64 = 0.1;
 
 #[inline]
@@ -18,6 +22,43 @@ fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+/// Whether `prop_id` can move, resize, or rescale an element's drawn bounds.
+#[inline]
+fn is_spatial_prop(prop_id: rune_motion::PropId) -> bool {
+    use rune_motion::prop;
+    prop_id == prop::FRAME.id
+        || prop_id == prop::OFFSET.id
+        || prop_id == prop::SCALE.id
+        || prop_id == prop::SCROLL.id
+        || prop_id == prop::PRESENCE.id
+        || prop_id == prop::TRAVEL.id
+        || prop_id == P_PRESS_SCALE.id
+        || prop_id == P_HOVER_SCALE.id
+        || prop_id == P_GROUP_SCALE.id
+        || prop_id == P_PRESS_OX.id
+        || prop_id == P_PRESS_OY.id
+        || prop_id == P_SCALE.id
+        || prop_id == P_W_FRAC.id
+        || prop_id == P_H_FRAC.id
+        || prop_id == P_LIVE_W.id
+        || prop_id == P_LIVE_H.id
+}
+
+/// O(1) stamp covering every input that can affect `copy_text()` (selection revision, commits,
+/// live text/layout, scene geometry/exits, viewport, zoom, and scroll positions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyRevision {
+    pub(crate) sel_rev: u64,
+    pub(crate) commits: u64,
+    pub(crate) live_text_gen: u64,
+    pub(crate) live_layout_gen: u64,
+    pub(crate) scene_gen: u64,
+    pub(crate) exiting_len: usize,
+    pub(crate) viewport: (u32, u32),
+    pub(crate) zoom: u32,
+    pub(crate) scroll_digest: u64,
 }
 
 impl RuntimeCore {
@@ -71,24 +112,38 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn positioned_nodes_stamp(&self) -> (u64, u64, usize) {
+    fn tree_cache_stamp(&self) -> (u64, u64, usize) {
         (self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len())
     }
 
-    /// Refreshes `mirror.positioned_nodes` only when the committed node slice changed, keeping
-    /// per-rAF `positioned_digest` O(1) whenever no `positioned_text` nodes are mounted.
-    fn refresh_positioned_nodes(&self, mirror: &mut A11yMirror) {
-        let stamp = self.positioned_nodes_stamp();
-        if mirror.positioned_nodes_stamp == Some(stamp) {
-            return;
+    /// Refreshes `mirror.positioned_nodes` and `mirror.loop_nodes` only when the committed node
+    /// slice changes, keeping per-rAF checks O(1) when neither is mounted. Also observes direct
+    /// zero-spring spatial scene mutations (`live_offset`, `live_rect`, `live_scale`, `live_*_frac`)
+    /// by advancing `mirror.spatial_rev` whenever `Scene::mutation_gen()` changes and any touched
+    /// track is spatial.
+    fn refresh_mirror_caches(&self, mirror: &mut A11yMirror) {
+        let stamp = self.tree_cache_stamp();
+        if mirror.positioned_nodes_stamp != Some(stamp) {
+            mirror.positioned_nodes.clear();
+            mirror.loop_nodes.clear();
+            let has_loops = !self.motion.loops_is_empty();
+            for (i, n) in self.tree.nodes.iter().enumerate() {
+                if !n.is_secure() && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some() {
+                    mirror.positioned_nodes.push(i);
+                }
+                if has_loops && self.motion.has_loop(n.id) {
+                    mirror.loop_nodes.push(i);
+                }
+            }
+            mirror.positioned_nodes_stamp = Some(stamp);
         }
-        mirror.positioned_nodes.clear();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            if !n.is_secure() && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some() {
-                mirror.positioned_nodes.push(i);
+        let scene_gen = self.scene.mutation_gen();
+        if mirror.scene_mutation_gen != scene_gen {
+            mirror.scene_mutation_gen = scene_gen;
+            if self.scene.store().touched().any(|(_, p)| is_spatial_prop(p)) {
+                mirror.spatial_rev = mirror.spatial_rev.wrapping_add(1);
             }
         }
-        mirror.positioned_nodes_stamp = Some(stamp);
     }
 
     #[inline]
@@ -102,10 +157,9 @@ impl RuntimeCore {
     }
 
     /// Digest of `positioned_text` drawn sizes and `live_scale` factors so zero-commit zoom
-    /// updates invalidate the web mirror without marking scroll motion. Uses the per-commit
-    /// cached index list when fresh (O(1) when empty).
+    /// updates invalidate the web mirror without marking scroll motion.
     fn positioned_digest_for(&self, mirror: &A11yMirror) -> u64 {
-        if mirror.positioned_nodes_stamp == Some(self.positioned_nodes_stamp()) {
+        if mirror.positioned_nodes_stamp == Some(self.tree_cache_stamp()) {
             if mirror.positioned_nodes.is_empty() {
                 return 0;
             }
@@ -133,14 +187,47 @@ impl RuntimeCore {
         digest
     }
 
-    /// Whether active motion can move or resize any element's drawn box.
+    /// Whether any active loop drives spatial motion (`Slide`, `Scale`, or translating `Sequence`).
+    fn has_spatial_loop(&self, mirror: &A11yMirror) -> bool {
+        if self.motion.loops_is_empty() {
+            return false;
+        }
+        let reduced = self.reduced_motion;
+        let check_node = |n: &super::Node| -> bool {
+            if n.hidden() {
+                return false;
+            }
+            let Some(track) = self.motion.loop_track(n.id) else {
+                return false;
+            };
+            let now = self.scene.store().node_time(n.id);
+            if track.held_still(now, reduced) || !track.active(now) {
+                return false;
+            }
+            track.offset(now, reduced).is_some()
+                || track.scale(now, reduced).is_some()
+                || track.motion(now, reduced).is_some()
+        };
+        if mirror.positioned_nodes_stamp == Some(self.tree_cache_stamp()) {
+            mirror.loop_nodes.iter().any(|&i| self.tree.nodes.get(i).is_some_and(check_node))
+        } else {
+            self.tree.nodes.iter().any(check_node)
+        }
+    }
+
+    /// Whether active motion can move, resize, or rescale any element's drawn box.
     ///
-    /// Purely visual animations (`AnimSource::LOOP` shimmers/spinners, `AnimSource::REVEAL` word
-    /// opacity fades, `AnimSource::ICON_ANIM`, `AnimSource::SHADER_CLOCK`, `AnimSource::CARET_PULSE`,
-    /// `AnimSource::VIDEO`, and non-spatial tracks like `prop::OPACITY`, `prop::FILL`, `prop::BLUR`,
-    /// `prop::ROTATION`, `prop::RADIUS`, `prop::PRESENCE_OPACITY`) never move mirror rects and
-    /// return `false` so ambient indicators trigger zero a11y rebuilds.
-    pub(crate) fn web_a11y_spatial_moving(&self) -> bool {
+    /// Covers spatial `AnimSource` bits (`GROWTH`, `SCROLL`, `SCALE_SETTLE`, `TEXT_FLIGHT`),
+    /// spatial loops (`Slide`, `Scale`, translating `Sequence`), spatial live bindings
+    /// (`live_size_springs`, `drawn_rect_wrote`, direct spatial scene mutations), and all spatial
+    /// built-in + custom motion tracks (`FRAME`, `OFFSET`, `SCALE`, `SCROLL`, `PRESENCE`, `TRAVEL`,
+    /// `P_PRESS_SCALE`, `P_HOVER_SCALE`, `P_GROUP_SCALE`, `P_PRESS_OX`, `P_PRESS_OY`, `P_SCALE`,
+    /// `P_W_FRAC`, `P_H_FRAC`, `P_LIVE_W`, `P_LIVE_H`).
+    ///
+    /// Purely visual motion (opacity shimmers, rotation spinners, opacity fades, word reveals,
+    /// pulsing carets, animated icons, shader clocks, video) returns `false` so ambient indicators
+    /// trigger zero a11y rebuilds.
+    pub(crate) fn web_a11y_spatial_moving(&self, mirror: &A11yMirror) -> bool {
         if !self.animating {
             return false;
         }
@@ -150,30 +237,40 @@ impl RuntimeCore {
         if (sources & ALWAYS_SPATIAL) != 0 {
             return true;
         }
-        if (sources & AnimSource::LIVE) != 0 && (self.frame.live_size_springs || self.paint.drawn_rect_wrote) {
+        if (sources & AnimSource::LOOP) != 0 && self.has_spatial_loop(mirror) {
             return true;
         }
-        if (sources & AnimSource::TRACKS) != 0 {
-            use rune_motion::prop;
-            return self.scene.store().active().any(|(_, prop_id)| {
-                prop_id == prop::FRAME.id
-                    || prop_id == prop::OFFSET.id
-                    || prop_id == prop::SCALE.id
-                    || prop_id == prop::SCROLL.id
-                    || prop_id == prop::PRESENCE.id
-                    || prop_id == prop::TRAVEL.id
-            });
+        if (sources & AnimSource::LIVE) != 0
+            && (self.frame.live_size_springs
+                || self.paint.drawn_rect_wrote
+                || self.scene.store().touched().any(|(_, p)| is_spatial_prop(p)))
+        {
+            return true;
+        }
+        if (sources & AnimSource::TRACKS) != 0 && self.scene.store().active().any(|(_, p)| is_spatial_prop(p)) {
+            return true;
         }
         false
     }
 
     /// O(1) stamp covering every input that can affect `copy_text()`: returns `None` when no text
     /// selection exists at all (guaranteeing `copy_text()` is empty without scanning or allocating),
-    /// or `Some((selection_revision, commits, live_text_gen))` while a selection is active.
+    /// or `Some(CopyRevision)` including selection, commits, live text/layout, scene geometry/exits,
+    /// viewport, zoom, and scroll digest while a selection is active.
     #[inline]
-    pub(crate) fn web_copy_stamp(&self) -> Option<(u64, u64, u64)> {
+    pub(crate) fn web_copy_stamp(&self) -> Option<CopyRevision> {
         self.edit.selectable.phase.selection()?;
-        Some((self.edit.selectable.revision, self.commit.commits, self.frame.live_text_gen))
+        Some(CopyRevision {
+            sel_rev: self.edit.selectable.revision,
+            commits: self.commit.commits,
+            live_text_gen: self.frame.live_text_gen,
+            live_layout_gen: self.frame.live_layout_gen,
+            scene_gen: self.scene.mutation_gen(),
+            exiting_len: self.scene.exiting().len(),
+            viewport: (self.viewport.0.to_bits(), self.viewport.1.to_bits()),
+            zoom: self.zoom().to_bits(),
+            scroll_digest: self.scroll_digest(),
+        })
     }
 
     #[inline]
@@ -187,7 +284,11 @@ impl RuntimeCore {
         }
         let vp = self.mirror_viewport();
         let zoom = self.zoom().to_bits();
-        let follow = moving != mirror.moving || (moving && self.clock - mirror.built_at >= MOVING_EVERY);
+        // Follow spatial motion while it runs (MOVING_EVERY) AND once more when it settles
+        // (`moving != mirror.moving`), plus any direct zero-spring spatial property write.
+        let follow = moving != mirror.moving
+            || (moving && self.clock - mirror.built_at >= MOVING_EVERY)
+            || mirror.built_spatial_rev != mirror.spatial_rev;
         let root_dir = self.web_a11y_root_dir();
         let root_lang = self.web_a11y_root_lang();
         let focused = self.kbd.focus.path().unwrap_or_default();
@@ -204,38 +305,22 @@ impl RuntimeCore {
             || follow
     }
 
-    /// Cheap stamp check: true when the mirror has not been built yet or commits, live text/layout,
-    /// viewport, zoom, scroll offsets, or spatial motion moved since the last build.
-    pub(crate) fn web_a11y_needs_sync(&self, mirror: &A11yMirror) -> bool {
-        if !mirror.built {
-            return true;
-        }
-        let sd = self.scroll_digest();
-        let pd = self.positioned_digest_for(mirror);
-        let moving = self.web_a11y_spatial_moving();
-        self.web_a11y_needs_sync_with(mirror, sd, pd, moving)
-    }
-
     /// Whether any scroll viewport has ongoing scroll motion right now.
     pub(crate) fn web_a11y_scroll_active(&self) -> bool {
         self.a11y_scroll_active()
     }
 
     /// Builds the [`schedule::ScheduleEvent::Frame`] input for the web host and tests alike.
-    ///
-    /// Reports whether scroll motion is active or scroll / `CommitWhy::VIRTUAL` movement occurred
-    /// on *this* frame (compared against the previous frame's stamp), not how stale the unflushed
-    /// mirror is.
     pub(crate) fn web_a11y_frame_event(
         &self,
         mirror: &mut A11yMirror,
         now: crate::time::Instant,
         document: bool,
     ) -> schedule::ScheduleEvent {
-        self.refresh_positioned_nodes(mirror);
+        self.refresh_mirror_caches(mirror);
         let sd = self.scroll_digest();
         let pd = self.positioned_digest_for(mirror);
-        let moving = self.web_a11y_spatial_moving();
+        let moving = self.web_a11y_spatial_moving(mirror);
         let dirty = self.web_a11y_needs_sync_with(mirror, sd, pd, moving);
         let cur = FrameStamp {
             commits: self.commit.commits,
@@ -285,15 +370,16 @@ impl RuntimeCore {
     /// Builds and diffs the mirror against what was previously sent, returning a compact
     /// incremental patch JSON (`{ "p": 1, "d"?, "u"?, "o"? }`) or `None` when nothing changed.
     pub(crate) fn web_a11y_patch<'a>(&self, mirror: &'a mut A11yMirror) -> Option<&'a str> {
-        self.refresh_positioned_nodes(mirror);
+        self.refresh_mirror_caches(mirror);
         let sd = self.scroll_digest();
         let pd = self.positioned_digest_for(mirror);
-        let moving = self.web_a11y_spatial_moving();
+        let moving = self.web_a11y_spatial_moving(mirror);
         if !self.web_a11y_needs_sync_with(mirror, sd, pd, moving) {
             return None;
         }
         mirror.moving = moving;
         mirror.built_at = self.clock;
+        mirror.built_spatial_rev = mirror.spatial_rev;
         mirror.commits = self.commit.commits;
         mirror.non_virtual_commits = self.commit.non_virtual_commits;
         mirror.live_text_gen = self.frame.live_text_gen;
@@ -323,14 +409,16 @@ impl RuntimeCore {
     /// Returns updated full-snapshot JSON only when layout commits, viewport, zoom, scroll
     /// positions, or spatial motion changed.
     pub(crate) fn web_a11y<'a>(&self, mirror: &'a mut A11yMirror) -> Option<&'a str> {
-        self.refresh_positioned_nodes(mirror);
+        self.refresh_mirror_caches(mirror);
         let vp = self.mirror_viewport();
         let zoom = self.zoom().to_bits();
         let sd = self.scroll_digest();
         let pd = self.positioned_digest_for(mirror);
         // Spatial motion moves drawn boxes without a commit: follow it while it runs, and once more where it stops.
-        let moving = self.web_a11y_spatial_moving();
-        let follow = moving != mirror.moving || (moving && self.clock - mirror.built_at >= MOVING_EVERY);
+        let moving = self.web_a11y_spatial_moving(mirror);
+        let follow = moving != mirror.moving
+            || (moving && self.clock - mirror.built_at >= MOVING_EVERY)
+            || mirror.built_spatial_rev != mirror.spatial_rev;
         let focused = self.kbd.focus.path().unwrap_or_default();
         if mirror.commits == self.commit.commits
             && mirror.live_text_gen == self.frame.live_text_gen
@@ -347,6 +435,7 @@ impl RuntimeCore {
         }
         mirror.moving = moving;
         mirror.built_at = self.clock;
+        mirror.built_spatial_rev = mirror.spatial_rev;
         mirror.commits = self.commit.commits;
         mirror.non_virtual_commits = self.commit.non_virtual_commits;
         mirror.live_text_gen = self.frame.live_text_gen;

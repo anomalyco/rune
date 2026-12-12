@@ -1,10 +1,12 @@
 //! Explicit scheduling state machine for the web accessibility mirror.
 //!
 //! In app mode (`document == false`), scrolling defers all mirror builds until scrolling has
-//! rested for [`SCROLL_SETTLE`] (150 ms), bounded by [`SCROLL_MAX_DEFER`] (750 ms) so a pending
-//! update can never starve. Rapid non-scroll streaming commits coalesce with a minimum settle
-//! cadence of [`COMMIT_COALESCE`] (250 ms) between consecutive flushes, while isolated edits after
-//! quiet periods schedule an off-`rAF` idle task immediately (`requestIdleCallback` bounded by
+//! rested for [`SCROLL_SETTLE`] (150 ms), bounded by [`SCROLL_MAX_DEFER`] (750 ms) anchored at the
+//! original `dirty_since` across every deferral and idle transition so periodic scroll bursts
+//! (including Safari where `requestIdleCallback` falls back to a 250 ms timer) can never starve
+//! the mirror. Rapid non-scroll streaming commits coalesce with a minimum settle cadence of
+//! [`COMMIT_COALESCE`] (250 ms) between consecutive flushes, while isolated edits after quiet
+//! periods schedule an off-`rAF` idle task immediately (`requestIdleCallback` bounded by
 //! [`IDLE_TIMEOUT`] = 250 ms). Assistive-tech and browser consumer triggers (`a11y_press`,
 //! `a11y_link`, `focusin` inside the mirror, `beforeprint`, right-click `armMenu`, `Ctrl/Cmd+F`)
 //! flush immediately. Document mode (`App::web_document()`) keeps synchronous first-frame and
@@ -26,12 +28,12 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_millis(250);
 /// token updates) coalesce into bounded off-`rAF` patches instead of rebuilding every frame.
 pub(crate) const COMMIT_COALESCE: Duration = Duration::from_millis(250);
 
-/// Hard upper bound on how long a pending mirror update may stay deferred in [`ScheduleState::ScrollDefer`]
-/// before scheduling a forced off-`rAF` idle flush.
+/// Hard upper bound on how long a pending mirror update may stay deferred from its original
+/// `dirty_since` before refusing further deferral and forcing an off-`rAF` flush.
 ///
-/// A normal swipe (~480 ms) plus its 150 ms settle window completes inside this bound with zero
-/// mid-swipe mirror work, while continuous scrolling or a repeated `scrolling: true` signal can
-/// delay the mirror by at most `SCROLL_MAX_DEFER + IDLE_TIMEOUT` and never starve it.
+/// Carrying `dirty_since` across `CommitDefer`, `ScrollDefer`, and `IdlePending` guarantees that
+/// even repeating 200 ms scroll bursts on browsers without `requestIdleCallback` (250 ms fallback
+/// timer) flush within `SCROLL_MAX_DEFER + IDLE_TIMEOUT` and never reset the deadline.
 pub(crate) const SCROLL_MAX_DEFER: Duration = Duration::from_millis(750);
 
 /// Mode of the web accessibility mirror scheduler.
@@ -47,21 +49,25 @@ pub(crate) enum ScheduleState {
     /// until `due` before scheduling a single off-`rAF` idle flush.
     CommitDefer {
         attempt: Attempt,
-        /// Target settle deadline (`flushed_at + COMMIT_COALESCE`).
+        /// When this unflushed dirty cycle first began, anchoring [`SCROLL_MAX_DEFER`].
+        dirty_since: Instant,
+        /// Target settle deadline (`flushed_at + COMMIT_COALESCE`, capped at `dirty_since + SCROLL_MAX_DEFER`).
         due: Instant,
     },
     /// A scroll viewport is moving or settling; all mirror builds are held until `due`
-    /// (capped at `since + SCROLL_MAX_DEFER`) unless a consumer demands an immediate flush.
+    /// (capped at `dirty_since + SCROLL_MAX_DEFER`) unless a consumer demands an immediate flush.
     ScrollDefer {
         attempt: Attempt,
-        /// When this deferral cycle began, anchoring the [`SCROLL_MAX_DEFER`] bound.
-        since: Instant,
-        /// Next settle deadline (`<= since + SCROLL_MAX_DEFER`).
+        /// When this unflushed dirty cycle first began, anchoring [`SCROLL_MAX_DEFER`].
+        dirty_since: Instant,
+        /// Next settle deadline (`<= dirty_since + SCROLL_MAX_DEFER`).
         due: Instant,
     },
     /// The mirror is dirty and waiting for a post-frame idle callback to flush off `rAF`.
     IdlePending {
         attempt: Attempt,
+        /// When this unflushed dirty cycle first began, carried across `ScrollDefer <-> IdlePending`.
+        dirty_since: Instant,
         /// True once [`SCROLL_MAX_DEFER`] forced this off-`rAF` flush so incoming scroll signals
         /// cannot defer it again.
         forced: bool,
@@ -122,6 +128,25 @@ pub(crate) enum ScheduleEffect {
     CancelTimers,
 }
 
+fn schedule_scroll_defer(
+    seq: &mut Seq,
+    state: &mut ScheduleState,
+    dirty_since: Instant,
+    now: Instant,
+) -> Effects<ScheduleEffect> {
+    let cap = dirty_since + SCROLL_MAX_DEFER;
+    if now >= cap {
+        let next = seq.next();
+        *state = ScheduleState::IdlePending { attempt: next, dirty_since, forced: true };
+        return Effects::one(ScheduleEffect::ScheduleIdle { attempt: next, timeout: IDLE_TIMEOUT });
+    }
+    let due = (now + SCROLL_SETTLE).min(cap);
+    let delay = due.saturating_duration_since(now);
+    let next = seq.next();
+    *state = ScheduleState::ScrollDefer { attempt: next, dirty_since, due };
+    Effects::one(ScheduleEffect::ScheduleSettle { attempt: next, delay })
+}
+
 /// Pure transition for [`ScheduleState`].
 pub(crate) fn step(
     seq: &mut Seq,
@@ -153,30 +178,42 @@ pub(crate) fn step(
                 if !dirty && state.is_clean() {
                     return Effects::none();
                 }
-                if matches!(*state, ScheduleState::IdlePending { forced: true, .. }) {
-                    return Effects::none();
-                }
-                if let ScheduleState::ScrollDefer { attempt, since, due } = *state {
-                    let cap = since + SCROLL_MAX_DEFER;
-                    if now >= cap {
+                match *state {
+                    ScheduleState::IdlePending { forced: true, .. } => return Effects::none(),
+                    ScheduleState::IdlePending { attempt, dirty_since, forced: false } => {
+                        if now >= dirty_since + SCROLL_MAX_DEFER {
+                            // Refuse further deferral once max-defer elapsed; keep the already-armed
+                            // idle callback and upgrade it to forced so IdleDue flushes immediately.
+                            *state = ScheduleState::IdlePending { attempt, dirty_since, forced: true };
+                            return Effects::none();
+                        }
+                        return schedule_scroll_defer(seq, state, dirty_since, now);
+                    }
+                    ScheduleState::CommitDefer { dirty_since, .. } => {
+                        return schedule_scroll_defer(seq, state, dirty_since, now);
+                    }
+                    ScheduleState::ScrollDefer { attempt, dirty_since, due } => {
+                        let cap = dirty_since + SCROLL_MAX_DEFER;
+                        if now >= cap {
+                            let next = seq.next();
+                            *state = ScheduleState::IdlePending { attempt: next, dirty_since, forced: true };
+                            return Effects::one(ScheduleEffect::ScheduleIdle { attempt: next, timeout: IDLE_TIMEOUT });
+                        }
+                        let next_due = (now + SCROLL_SETTLE).min(cap);
+                        if now < due {
+                            // Extend the settle deadline up to the cap without churning JS timers on every rAF frame.
+                            *state = ScheduleState::ScrollDefer { attempt, dirty_since, due: next_due };
+                            return Effects::none();
+                        }
                         let next = seq.next();
-                        *state = ScheduleState::IdlePending { attempt: next, forced: true };
-                        return Effects::one(ScheduleEffect::ScheduleIdle { attempt: next, timeout: IDLE_TIMEOUT });
+                        let delay = next_due.saturating_duration_since(now);
+                        *state = ScheduleState::ScrollDefer { attempt: next, dirty_since, due: next_due };
+                        return Effects::one(ScheduleEffect::ScheduleSettle { attempt: next, delay });
                     }
-                    let next_due = (now + SCROLL_SETTLE).min(cap);
-                    if now < due {
-                        // Extend the settle deadline up to the cap without churning JS timers on every rAF frame.
-                        *state = ScheduleState::ScrollDefer { attempt, since, due: next_due };
-                        return Effects::none();
+                    ScheduleState::Clean | ScheduleState::Cooldown { .. } => {
+                        return schedule_scroll_defer(seq, state, now, now);
                     }
-                    let next = seq.next();
-                    let delay = next_due.saturating_duration_since(now);
-                    *state = ScheduleState::ScrollDefer { attempt: next, since, due: next_due };
-                    return Effects::one(ScheduleEffect::ScheduleSettle { attempt: next, delay });
                 }
-                let attempt = seq.next();
-                *state = ScheduleState::ScrollDefer { attempt, since: now, due: now + SCROLL_SETTLE };
-                return Effects::one(ScheduleEffect::ScheduleSettle { attempt, delay: SCROLL_SETTLE });
             }
             if !dirty {
                 return match *state {
@@ -198,40 +235,51 @@ pub(crate) fn step(
             match *state {
                 ScheduleState::Clean => {
                     let attempt = seq.next();
-                    *state = ScheduleState::IdlePending { attempt, forced: false };
+                    *state = ScheduleState::IdlePending { attempt, dirty_since: now, forced: false };
                     Effects::one(ScheduleEffect::ScheduleIdle { attempt, timeout: IDLE_TIMEOUT })
                 }
                 ScheduleState::Cooldown { flushed_at } => {
                     let due = flushed_at + COMMIT_COALESCE;
                     let attempt = seq.next();
                     if now >= due {
-                        *state = ScheduleState::IdlePending { attempt, forced: false };
+                        *state = ScheduleState::IdlePending { attempt, dirty_since: now, forced: false };
                         Effects::one(ScheduleEffect::ScheduleIdle { attempt, timeout: IDLE_TIMEOUT })
                     } else {
                         let delay = due.saturating_duration_since(now);
-                        *state = ScheduleState::CommitDefer { attempt, due };
+                        *state = ScheduleState::CommitDefer { attempt, dirty_since: now, due };
                         Effects::one(ScheduleEffect::ScheduleSettle { attempt, delay })
                     }
                 }
-                ScheduleState::CommitDefer { due, .. } => {
-                    if now >= due {
+                ScheduleState::CommitDefer { dirty_since, due, .. } => {
+                    let cap = dirty_since + SCROLL_MAX_DEFER;
+                    if now >= cap {
                         let attempt = seq.next();
-                        *state = ScheduleState::IdlePending { attempt, forced: false };
+                        *state = ScheduleState::IdlePending { attempt, dirty_since, forced: true };
+                        Effects::one(ScheduleEffect::ScheduleIdle { attempt, timeout: IDLE_TIMEOUT })
+                    } else if now >= due {
+                        let attempt = seq.next();
+                        *state = ScheduleState::IdlePending { attempt, dirty_since, forced: false };
                         Effects::one(ScheduleEffect::ScheduleIdle { attempt, timeout: IDLE_TIMEOUT })
                     } else {
                         Effects::none()
                     }
                 }
-                ScheduleState::IdlePending { .. } => Effects::none(),
-                ScheduleState::ScrollDefer { since, due, .. } => {
-                    let cap = since + SCROLL_MAX_DEFER;
+                ScheduleState::IdlePending { attempt, dirty_since, forced: false } => {
+                    if now >= dirty_since + SCROLL_MAX_DEFER {
+                        *state = ScheduleState::IdlePending { attempt, dirty_since, forced: true };
+                    }
+                    Effects::none()
+                }
+                ScheduleState::IdlePending { forced: true, .. } => Effects::none(),
+                ScheduleState::ScrollDefer { dirty_since, due, .. } => {
+                    let cap = dirty_since + SCROLL_MAX_DEFER;
                     if now >= cap {
                         let attempt = seq.next();
-                        *state = ScheduleState::IdlePending { attempt, forced: true };
+                        *state = ScheduleState::IdlePending { attempt, dirty_since, forced: true };
                         Effects::one(ScheduleEffect::ScheduleIdle { attempt, timeout: IDLE_TIMEOUT })
                     } else if non_virtual_commit || now >= due {
                         let attempt = seq.next();
-                        *state = ScheduleState::IdlePending { attempt, forced: false };
+                        *state = ScheduleState::IdlePending { attempt, dirty_since, forced: false };
                         Effects::one(ScheduleEffect::ScheduleIdle { attempt, timeout: IDLE_TIMEOUT })
                     } else {
                         Effects::none()
@@ -240,53 +288,50 @@ pub(crate) fn step(
             }
         }
         ScheduleEvent::SettleDue { attempt, now, scrolling } => match *state {
-            ScheduleState::CommitDefer { attempt: expected, due } if attempt == expected => {
-                if scrolling {
+            ScheduleState::CommitDefer { attempt: expected, dirty_since, due } if attempt == expected => {
+                let cap = dirty_since + SCROLL_MAX_DEFER;
+                if now >= cap {
                     let next = seq.next();
-                    *state = ScheduleState::ScrollDefer { attempt: next, since: now, due: now + SCROLL_SETTLE };
-                    Effects::one(ScheduleEffect::ScheduleSettle { attempt: next, delay: SCROLL_SETTLE })
+                    *state = ScheduleState::IdlePending { attempt: next, dirty_since, forced: true };
+                    Effects::one(ScheduleEffect::ScheduleIdle { attempt: next, timeout: IDLE_TIMEOUT })
+                } else if scrolling {
+                    schedule_scroll_defer(seq, state, dirty_since, now)
                 } else if now < due {
                     let remaining = due.saturating_duration_since(now);
                     let next = seq.next();
-                    *state = ScheduleState::CommitDefer { attempt: next, due };
+                    *state = ScheduleState::CommitDefer { attempt: next, dirty_since, due };
                     Effects::one(ScheduleEffect::ScheduleSettle { attempt: next, delay: remaining })
                 } else {
                     let next = seq.next();
-                    *state = ScheduleState::IdlePending { attempt: next, forced: false };
+                    *state = ScheduleState::IdlePending { attempt: next, dirty_since, forced: false };
                     Effects::one(ScheduleEffect::ScheduleIdle { attempt: next, timeout: IDLE_TIMEOUT })
                 }
             }
-            ScheduleState::ScrollDefer { attempt: expected, since, due } if attempt == expected => {
-                let cap = since + SCROLL_MAX_DEFER;
+            ScheduleState::ScrollDefer { attempt: expected, dirty_since, due } if attempt == expected => {
+                let cap = dirty_since + SCROLL_MAX_DEFER;
                 if now >= cap {
                     let next = seq.next();
-                    *state = ScheduleState::IdlePending { attempt: next, forced: true };
+                    *state = ScheduleState::IdlePending { attempt: next, dirty_since, forced: true };
                     Effects::one(ScheduleEffect::ScheduleIdle { attempt: next, timeout: IDLE_TIMEOUT })
                 } else if scrolling {
-                    let next_due = (now + SCROLL_SETTLE).min(cap);
-                    let delay = next_due.saturating_duration_since(now);
-                    let next = seq.next();
-                    *state = ScheduleState::ScrollDefer { attempt: next, since, due: next_due };
-                    Effects::one(ScheduleEffect::ScheduleSettle { attempt: next, delay })
+                    schedule_scroll_defer(seq, state, dirty_since, now)
                 } else if now < due {
                     let remaining = due.saturating_duration_since(now);
                     let next = seq.next();
-                    *state = ScheduleState::ScrollDefer { attempt: next, since, due };
+                    *state = ScheduleState::ScrollDefer { attempt: next, dirty_since, due };
                     Effects::one(ScheduleEffect::ScheduleSettle { attempt: next, delay: remaining })
                 } else {
                     let next = seq.next();
-                    *state = ScheduleState::IdlePending { attempt: next, forced: false };
+                    *state = ScheduleState::IdlePending { attempt: next, dirty_since, forced: false };
                     Effects::one(ScheduleEffect::ScheduleIdle { attempt: next, timeout: IDLE_TIMEOUT })
                 }
             }
             _ => Effects::none(),
         },
         ScheduleEvent::IdleDue { attempt, now, scrolling } => match *state {
-            ScheduleState::IdlePending { attempt: expected, forced } if attempt == expected => {
-                if scrolling && !forced {
-                    let next = seq.next();
-                    *state = ScheduleState::ScrollDefer { attempt: next, since: now, due: now + SCROLL_SETTLE };
-                    Effects::one(ScheduleEffect::ScheduleSettle { attempt: next, delay: SCROLL_SETTLE })
+            ScheduleState::IdlePending { attempt: expected, dirty_since, forced } if attempt == expected => {
+                if scrolling && !forced && now < dirty_since + SCROLL_MAX_DEFER {
+                    schedule_scroll_defer(seq, state, dirty_since, now)
                 } else {
                     *state = ScheduleState::Cooldown { flushed_at: now };
                     Effects::one(ScheduleEffect::FlushNow)

@@ -369,9 +369,9 @@ mod wasm {
 
     use wasm_bindgen::prelude::wasm_bindgen;
 
-    use crate::wasm_host::worker_bridge;
+    use crate::wasm_host::bridge;
     use crate::wasm_host::{self, DictHandle, GuestError};
-    use crate::wasm_state::WorkerCache;
+    use crate::wasm_state::{MAX_IN_FLIGHT_WORDS, MAX_WORDS_PER_BATCH, WorkerCache};
 
     use super::{CheckOutcome, DictStore, PendingDict, extend_waiters_dedup, misspelled_across, push_waiter};
 
@@ -403,51 +403,41 @@ mod wasm {
     }
 
     pub(crate) fn set_tags(tags: Vec<String>) {
-        STATE.with_borrow_mut(|s| {
-            s.tags = tags;
-            s.cache.invalidate();
-        });
+        STATE.with_borrow_mut(|s| { s.tags = tags; s.cache.invalidate(); });
         sync_active_languages();
     }
-
-    pub(crate) fn set_spell_url(url: &str) {
-        wasm_host::set_url(url);
-    }
-
-    pub(crate) fn sync_active_languages() {
-        evict_deselected(&crate::languages());
-    }
-
+    pub(crate) fn set_spell_url(url: &str) { wasm_host::set_url(url); }
+    pub(crate) fn sync_active_languages() { evict_deselected(&crate::languages()); }
     fn notify_waiters(waiters: &[Weak<rune_core::live::Wake>]) {
-        for w in waiters.iter().filter_map(Weak::upgrade) {
-            w.notify();
-        }
+        for w in waiters.iter().filter_map(Weak::upgrade) { w.notify(); }
     }
-
     fn notify_check_waiters() {
-        let waiters = STATE.with_borrow_mut(|s| {
-            s.check_waiters.retain(|w| w.strong_count() > 0);
-            s.check_waiters.clone()
-        });
+        let waiters = STATE.with_borrow_mut(|s| { s.check_waiters.retain(|w| w.strong_count() > 0); s.check_waiters.clone() });
         notify_waiters(&waiters);
     }
-
     fn on_guest_trapped(gen_id: u64) {
-        STATE.with_borrow_mut(|s| {
-            s.cache.invalidate();
-            s.store.handle_trap(|h| h.instance_gen == gen_id);
-        });
+        STATE.with_borrow_mut(|s| { s.cache.invalidate(); s.store.handle_trap(|h| h.instance_gen == gen_id); });
         crate::GENERATION.fetch_add(1, Ordering::AcqRel);
         notify_check_waiters();
     }
+    pub(crate) fn on_worker_trapped(gen_id: u64) { on_guest_trapped(gen_id); }
 
-    pub(crate) fn on_worker_trapped(gen_id: u64) {
-        on_guest_trapped(gen_id);
+    /// Called by `bridge` synchronously on `pagehide` after the Worker is terminated and all
+    /// pending requests are rejected, resetting ready handles so BFCache `pageshow` reloads cleanly.
+    pub(crate) fn on_worker_page_hide() {
+        let woken = STATE.with_borrow_mut(|s| {
+            s.store_gen = s.store_gen.wrapping_add(1);
+            s.cache.invalidate();
+            s.store.reset()
+        });
+        crate::GENERATION.fetch_add(1, Ordering::AcqRel);
+        notify_waiters(&woken);
+        notify_check_waiters();
     }
 
     fn free_handle(handle: DictHandle) {
-        if worker_bridge::is_worker_active() {
-            worker_bridge::free_dict(handle);
+        if bridge::is_worker_active() {
+            bridge::free_dict(handle);
         } else if let Err(GuestError::Trapped(gen_id)) = wasm_host::free_dict(handle) {
             on_guest_trapped(gen_id);
         }
@@ -469,15 +459,15 @@ mod wasm {
 
     fn load_fallback(tag: &str, payload: &PendingDict) -> Option<DictHandle> {
         let learned = STATE.with_borrow(|s| s.learned.clone());
-        match worker_bridge::load_dict_fallback(&payload.aff, &payload.dic, &learned) {
+        match bridge::load_dict_fallback(&payload.aff, &payload.dic, &learned) {
             Ok(handle) => Some(handle),
             Err(GuestError::Rejected) => {
-                worker_bridge::warn_dict_failed(tag, Some(&"invalid Hunspell dictionary or dictionary limit reached"));
+                bridge::warn_dict_failed(tag, Some(&"invalid Hunspell dictionary or dictionary limit reached"));
                 None
             }
             Err(GuestError::Trapped(gen_id)) => {
                 on_guest_trapped(gen_id);
-                worker_bridge::warn_dict_failed(tag, Some(&"spell.wasm trapped while loading dictionary"));
+                bridge::warn_dict_failed(tag, Some(&"spell.wasm trapped while loading dictionary"));
                 None
             }
             Err(GuestError::Unavailable) => None,
@@ -500,26 +490,36 @@ mod wasm {
     }
 
     fn start_dict_load(tag: String, store_gen: u64, payload: PendingDict) {
-        if worker_bridge::can_use_worker() {
-            let learned = STATE.with_borrow(|s| s.learned.clone());
-            let Some(encoded) = worker_bridge::encode_load_dict(&payload.aff, &payload.dic, &learned) else {
-                worker_bridge::warn_dict_failed(&tag, Some(&"invalid Hunspell dictionary or dictionary limit reached"));
+        if bridge::can_use_worker() {
+            let (learned, learned_len) = STATE.with_borrow(|s| (s.learned.clone(), s.learned.len()));
+            let Some(encoded) = bridge::encode_load_dict(&payload.aff, &payload.dic, &learned) else {
+                bridge::warn_dict_failed(&tag, Some(&"invalid Hunspell dictionary or dictionary limit reached"));
                 finish_dict(&tag, store_gen, None);
                 return;
             };
-            worker_bridge::load_dict_encoded(encoded, move |res| match res {
-                Ok(handle) => finish_dict(&tag, store_gen, Some(handle)),
-                Err(GuestError::Unavailable) if worker_bridge::is_fallback() => {
+            bridge::load_dict_encoded(encoded, move |res| match res {
+                Ok(handle) => {
+                    // Replay any words learned while this dictionary was loading asynchronously
+                    // onto the FIFO Worker port before publishing `handle` as ready.
+                    let delta: Vec<String> = STATE.with_borrow(|s| {
+                        s.learned.get(learned_len..).unwrap_or(&[]).to_vec()
+                    });
+                    for word in &delta {
+                        bridge::add_word(&[handle], word);
+                    }
+                    finish_dict(&tag, store_gen, Some(handle));
+                }
+                Err(GuestError::Unavailable) if bridge::is_fallback() => {
                     let handle = load_fallback(&tag, &payload);
                     finish_dict(&tag, store_gen, handle);
                 }
                 Err(GuestError::Rejected) => {
-                    worker_bridge::warn_dict_failed(&tag, Some(&"invalid Hunspell dictionary or dictionary limit reached"));
+                    bridge::warn_dict_failed(&tag, Some(&"invalid Hunspell dictionary or dictionary limit reached"));
                     finish_dict(&tag, store_gen, None);
                 }
                 Err(GuestError::Trapped(gen_id)) => {
                     on_guest_trapped(gen_id);
-                    worker_bridge::warn_dict_failed(&tag, Some(&"spell.wasm trapped while loading dictionary"));
+                    bridge::warn_dict_failed(&tag, Some(&"spell.wasm trapped while loading dictionary"));
                     finish_dict(&tag, store_gen, None);
                 }
                 Err(GuestError::Unavailable) => finish_dict(&tag, store_gen, None),
@@ -532,7 +532,7 @@ mod wasm {
 
     pub(crate) fn on_module_ready() {
         let (pending, store_gen) = STATE.with_borrow_mut(|s| (s.store.take_pending_for_module(), s.store_gen));
-        if worker_bridge::can_use_worker() {
+        if bridge::can_use_worker() {
             for (tag, payload) in pending {
                 if STATE.with_borrow(|s| s.store_gen != store_gen) { break; }
                 start_dict_load(tag, store_gen, payload);
@@ -557,20 +557,13 @@ mod wasm {
     }
 
     pub(crate) fn on_module_failed() {
-        let woken = STATE.with_borrow_mut(|s| {
-            s.cache.invalidate();
-            s.store.fail_all_pending()
-        });
+        let woken = STATE.with_borrow_mut(|s| { s.cache.invalidate(); s.store.fail_all_pending() });
         crate::GENERATION.fetch_add(1, Ordering::AcqRel);
         notify_waiters(&woken);
     }
 
     pub(crate) fn on_module_reset() {
-        let woken = STATE.with_borrow_mut(|s| {
-            s.store_gen = s.store_gen.wrapping_add(1);
-            s.cache.invalidate();
-            s.store.reset()
-        });
+        let woken = STATE.with_borrow_mut(|s| { s.store_gen = s.store_gen.wrapping_add(1); s.cache.invalidate(); s.store.reset() });
         crate::GENERATION.fetch_add(1, Ordering::AcqRel);
         notify_waiters(&woken);
     }
@@ -605,8 +598,8 @@ mod wasm {
             let decoded = match (aff, dic) {
                 (Some(aff), Some(dic)) => crate::hunspell::decode_pair(&aff, &dic)
                     .map(|(aff, dic)| PendingDict { aff, dic })
-                    .or_else(|| { worker_bridge::warn_dict_failed(&tag, Some(&"unsupported encoding or invalid UTF-8")); None }),
-                _ => { worker_bridge::warn_dict_failed(&tag, None); None }
+                    .or_else(|| { bridge::warn_dict_failed(&tag, Some(&"unsupported encoding or invalid UTF-8")); None }),
+                _ => { bridge::warn_dict_failed(&tag, None); None }
             };
             let Some(payload) = decoded else { finish_dict(&tag, store_gen, None); return; };
             if wasm_host::is_failed() { finish_dict(&tag, store_gen, None); return; }
@@ -626,7 +619,7 @@ mod wasm {
     fn dispatch_suggest_async(handles: &[DictHandle], word: String, dict_epoch: u64) {
         let per_dict_limit = (crate::MAX_SUGGESTIONS * 2 + 2) as u32;
         let key = word.clone();
-        worker_bridge::suggest(handles, &word, per_dict_limit, move |res| match res {
+        bridge::suggest(handles, &word, per_dict_limit, move |res| match res {
             Ok(list) => {
                 if STATE.with_borrow_mut(|s| {
                     (s.cache.dict_epoch == dict_epoch).then(|| s.cache.insert_suggest_result(&key, list)).is_some()
@@ -648,40 +641,52 @@ mod wasm {
         if handles.is_empty() {
             return Vec::new();
         }
-        if worker_bridge::is_worker_active() {
+        if bridge::is_worker_active() {
             let mut to_check: Vec<String> = Vec::new();
             let (found, dict_epoch) = STATE.with_borrow_mut(|s| {
+                let mut hit_budget = false;
                 let found = crate::hunspell::misspelled_with(text, |word| {
                     if let Some(&correct) = s.cache.words.get(word) {
                         return correct;
                     }
-                    if s.cache.in_flight_words.insert(Box::<str>::from(word)) {
-                        to_check.push(word.to_owned());
+                    if !s.cache.in_flight_words.contains(word) {
+                        if s.cache.in_flight_words.len() < MAX_IN_FLIGHT_WORDS {
+                            s.cache.in_flight_words.insert(Box::<str>::from(word));
+                            to_check.push(word.to_owned());
+                        } else {
+                            hit_budget = true;
+                        }
                     }
                     true
                 });
+                if hit_budget {
+                    s.cache.has_deferred_words = true;
+                }
                 (found, s.cache.dict_epoch)
             });
-            if !to_check.is_empty() {
-                let batch = to_check.clone();
+            let per_dict_limit = (crate::MAX_SUGGESTIONS * 2 + 2) as u32;
+            for chunk in to_check.chunks(MAX_WORDS_PER_BATCH) {
+                let batch = chunk.to_vec();
                 let prefetch_handles = handles.clone();
-                worker_bridge::check_words(&handles, &to_check, move |res| match res {
-                    Ok(statuses) => {
-                        let (any_bad, prefetch) = STATE.with_borrow_mut(|s| {
-                            s.cache.apply_check_statuses(dict_epoch, &batch, &statuses)
+                bridge::check_words(&handles, chunk, per_dict_limit, move |res| match res {
+                    Ok(reply) => {
+                        let (needs_wake, prefetch) = STATE.with_borrow_mut(|s| {
+                            s.cache.apply_check_reply(dict_epoch, &batch, reply)
                         });
                         for w in prefetch {
                             dispatch_suggest_async(&prefetch_handles, w, dict_epoch);
                         }
-                        if any_bad {
+                        if needs_wake {
                             crate::GENERATION.fetch_add(1, Ordering::AcqRel);
                             notify_check_waiters();
                         }
                     }
                     Err(GuestError::Trapped(gen_id)) => on_guest_trapped(gen_id),
                     Err(_) => {
-                        STATE.with_borrow_mut(|s| s.cache.clear_in_flight_words(dict_epoch, &batch));
-                        if worker_bridge::is_fallback() {
+                        let should_retry = STATE.with_borrow_mut(|s| {
+                            s.cache.clear_failed_batch(dict_epoch, &batch)
+                        });
+                        if should_retry || bridge::is_fallback() {
                             crate::GENERATION.fetch_add(1, Ordering::AcqRel);
                             notify_check_waiters();
                         }
@@ -708,7 +713,7 @@ mod wasm {
         if handles.is_empty() {
             return Vec::new();
         }
-        if worker_bridge::is_worker_active() {
+        if bridge::is_worker_active() {
             let (cached, epoch) = STATE.with_borrow_mut(|s| {
                 if let Some(found) = s.cache.suggests.get(word) {
                     return (Some(found.clone()), None);
@@ -719,13 +724,15 @@ mod wasm {
             if let Some(found) = cached {
                 return found;
             }
+            // Newly misspelled words already receive inline suggestions from `OP_CHECK_WORDS`;
+            // rare misses (e.g. >16th misspelled word in one batch) trigger an off-thread refresh.
             if let Some(epoch) = epoch {
                 dispatch_suggest_async(&handles, word.to_owned(), epoch);
             }
             return Vec::new();
         }
         let per_dict_limit = (crate::MAX_SUGGESTIONS * 2 + 2) as u32;
-        match worker_bridge::suggest_fallback(&handles, word, per_dict_limit) {
+        match bridge::suggest_fallback(&handles, word, per_dict_limit) {
             Ok(out) => out,
             Err(gen_id) => {
                 on_guest_trapped(gen_id);
@@ -746,8 +753,8 @@ mod wasm {
             s.cache.invalidate();
             s.store.all_ready().into_iter().copied().collect()
         });
-        if worker_bridge::is_worker_active() {
-            worker_bridge::add_word(&handles, word);
+        if bridge::is_worker_active() {
+            bridge::add_word(&handles, word);
             return;
         }
         for handle in handles {
@@ -762,8 +769,7 @@ mod wasm {
         STATE.with_borrow(|s| s.tags.clone())
     }
 
-    pub(crate) fn preferred() -> Vec<String> { worker_bridge::browser_preferred_languages() }
-
+    pub(crate) fn preferred() -> Vec<String> { bridge::browser_preferred_languages() }
     pub(crate) fn english_name(tag: &str) -> String { tag.to_owned() }
     pub(crate) fn name_in(_: &str, _: &str) -> Option<String> { None }
     pub(crate) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
@@ -772,6 +778,6 @@ mod wasm {
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(super) use wasm::{
     OFF_THREAD, available, english_name, learn, misspelled, name_in, on_module_failed,
-    on_module_ready, on_module_reset, on_worker_trapped, preferred, prepare, set_spell_url,
-    set_tags, sort_in, suggest, sync_active_languages,
+    on_module_ready, on_module_reset, on_worker_page_hide, on_worker_trapped, preferred, prepare,
+    set_spell_url, set_tags, sort_in, suggest, sync_active_languages,
 };

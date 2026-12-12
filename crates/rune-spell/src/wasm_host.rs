@@ -28,8 +28,8 @@ use web_sys::{
     Response, Window,
 };
 
-#[path = "worker_bridge.rs"]
-pub(crate) mod worker_bridge;
+#[path = "bridge.rs"]
+pub(crate) mod bridge;
 
 use crate::wasm_state::{
     ALL_EXPORTS_MASK, MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect, ModuleEvent, ModuleMachine,
@@ -235,17 +235,17 @@ fn run_effect(effect: Option<ModuleEffect>) {
         }
         Some(ModuleEffect::ModuleReady) => {
             if let Some(module) = LOADER.with(|cell| cell.borrow().ready_module().cloned()) {
-                worker_bridge::start_with_module(module);
+                bridge::start_with_module(module);
             }
             crate::web::on_module_ready();
         }
         Some(ModuleEffect::ModuleFailed) => {
-            worker_bridge::dispose();
+            bridge::dispose();
             clear_cached_instance();
             crate::web::on_module_failed();
         }
         Some(ModuleEffect::ResetForNewUrl) => {
-            worker_bridge::reset();
+            bridge::reset();
             clear_cached_instance();
             crate::web::on_module_reset();
         }

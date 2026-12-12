@@ -197,15 +197,21 @@ const SPELL_MAX_DECODED_BYTES = 64 * 1024 * 1024;
 const SPELL_MAX_WORD_BYTES = 512;
 const SPELL_MAX_LEARNED_BYTES = 256;
 const SPELL_MAX_WIRE_BYTES = 32 * 1024;
-const activeSpellWorkers = new Set();
-let unloadHookInstalled = false;
+const SPELL_MAX_INLINE_SUGGESTS = 16;
 
-function ensureUnloadHook() {
-    if (unloadHookInstalled || typeof globalThis.addEventListener !== 'function') return;
-    unloadHookInstalled = true;
+let pageHideCallback = null;
+let pageHideListenerInstalled = false;
+
+// Registers a Rust lifecycle callback invoked synchronously on browser `pagehide` so Rust's
+// `SpellWorkerMachine` owns deterministic teardown, request rejection, handle invalidation, and
+// clean BFCache `pageshow` recovery.
+export function registerSpellPageHide(onPageHide) {
+    pageHideCallback = typeof onPageHide === 'function' ? onPageHide : null;
+    if (pageHideListenerInstalled || typeof globalThis.addEventListener !== 'function') return;
+    pageHideListenerInstalled = true;
     globalThis.addEventListener('pagehide', () => {
-        for (const handle of Array.from(activeSpellWorkers)) {
-            terminateSpellWorker(handle);
+        if (typeof pageHideCallback === 'function') {
+            try { pageHideCallback(); } catch {}
         }
     });
 }
@@ -224,6 +230,7 @@ const MAX_DECODED = ${SPELL_MAX_DECODED_BYTES};
 const MAX_WORD = ${SPELL_MAX_WORD_BYTES};
 const MAX_LEARNED = ${SPELL_MAX_LEARNED_BYTES};
 const MAX_WIRE = ${SPELL_MAX_WIRE_BYTES};
+const MAX_INLINE_SUGGESTS = ${SPELL_MAX_INLINE_SUGGESTS};
 const OP_LOAD_DICT = 1;
 const OP_FREE_DICT = 2;
 const OP_CHECK_WORDS = 3;
@@ -334,6 +341,20 @@ function encodeWireSuggestions(items) {
   return out;
 }
 
+function suggestAcrossBuf(dicts, wb, maxPer) {
+  const merged = [];
+  for (const d of dicts) {
+    const outLen = ex.suggest(d, wb.ptr, wb.len, maxPer >>> 0) >>> 0;
+    if (outLen === 0) continue;
+    const op = ex.out_ptr() >>> 0;
+    const found = readWireSuggestions(op, outLen);
+    for (const s of found) {
+      if (!merged.includes(s)) merged.push(s);
+    }
+  }
+  return encodeWireSuggestions(merged);
+}
+
 function handleLoadDict(id, body) {
   if (body.byteLength < 13) return sendErr(id, ERR_REJECTED, false);
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
@@ -391,34 +412,36 @@ function handleFreeDict(id, body) {
 }
 
 function handleCheckWords(id, body) {
-  if (body.byteLength < 9) return sendErr(id, ERR_REJECTED, false);
+  if (body.byteLength < 13) return sendErr(id, ERR_REJECTED, false);
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
   const dc = dv.getUint32(1, true);
   let off = 5;
-  if (dc > 64 || body.byteLength - off < dc * 4 + 4) return sendErr(id, ERR_REJECTED, false);
+  if (dc > 64 || body.byteLength - off < dc * 4 + 8) return sendErr(id, ERR_REJECTED, false);
   const dicts = [];
   for (let i = 0; i < dc; i++) {
     dicts.push(dv.getInt32(off, true));
     off += 4;
   }
+  const maxSuggest = dv.getUint32(off, true); off += 4;
   const wc = dv.getUint32(off, true); off += 4;
   if (wc > 16384) return sendErr(id, ERR_REJECTED, false);
-  const out = new Uint8Array(4 + wc);
-  new DataView(out.buffer).setUint32(0, wc >>> 0, true);
+  const statuses = new Uint8Array(wc);
+  const inlineSuggests = [];
+  let inlineBytes = 0;
   for (let i = 0; i < wc; i++) {
     if (body.byteLength - off < 4) return sendErr(id, ERR_REJECTED, false);
     const wl = dv.getUint32(off, true); off += 4;
     if (body.byteLength - off < wl) return sendErr(id, ERR_REJECTED, false);
     const w = body.subarray(off, off + wl); off += wl;
     if (wl === 0 || wl > MAX_WORD || dicts.length === 0) {
-      out[4 + i] = WORD_SKIPPED;
+      statuses[i] = WORD_SKIPPED;
       continue;
     }
     let wb = null;
     try {
       wb = allocWrite(w);
       if (!wb) {
-        out[4 + i] = WORD_SKIPPED;
+        statuses[i] = WORD_SKIPPED;
         continue;
       }
       let checkedAny = false;
@@ -428,9 +451,31 @@ function handleCheckWords(id, body) {
         if (res === 1) { accepted = true; break; }
         if (res === 0) { checkedAny = true; }
       }
-      out[4 + i] = accepted ? WORD_CORRECT : (checkedAny ? WORD_MISSPELLED : WORD_SKIPPED);
+      const st = accepted ? WORD_CORRECT : (checkedAny ? WORD_MISSPELLED : WORD_SKIPPED);
+      statuses[i] = st;
+      if (st === WORD_MISSPELLED && maxSuggest > 0 && inlineSuggests.length < MAX_INLINE_SUGGESTS) {
+        const encoded = suggestAcrossBuf(dicts, wb, maxSuggest);
+        if (inlineBytes + 8 + encoded.byteLength <= 48 * 1024) {
+          inlineSuggests.push([i, encoded]);
+          inlineBytes += 8 + encoded.byteLength;
+        }
+      }
     } finally {
       if (wb) freeBuf(wb);
+    }
+  }
+  const total = 4 + wc + (inlineSuggests.length > 0 ? 4 + inlineBytes : 0);
+  const out = new Uint8Array(total);
+  const odv = new DataView(out.buffer);
+  odv.setUint32(0, wc >>> 0, true);
+  out.set(statuses, 4);
+  if (inlineSuggests.length > 0) {
+    let p = 4 + wc;
+    odv.setUint32(p, inlineSuggests.length >>> 0, true); p += 4;
+    for (const [idx, enc] of inlineSuggests) {
+      odv.setUint32(p, idx >>> 0, true); p += 4;
+      odv.setUint32(p, enc.byteLength >>> 0, true); p += 4;
+      out.set(enc, p); p += enc.byteLength;
     }
   }
   sendOk(id, out);
@@ -454,24 +499,16 @@ function handleSuggest(id, body) {
     return sendOk(id, null);
   }
   const w = body.subarray(off, off + wl);
-  const merged = [];
   let wb = null;
+  let encoded = null;
   try {
     wb = allocWrite(w);
     if (!wb) return sendOk(id, null);
-    for (const d of dicts) {
-      const outLen = ex.suggest(d, wb.ptr, wb.len, maxPer >>> 0) >>> 0;
-      if (outLen === 0) continue;
-      const op = ex.out_ptr() >>> 0;
-      const found = readWireSuggestions(op, outLen);
-      for (const s of found) {
-        if (!merged.includes(s)) merged.push(s);
-      }
-    }
+    encoded = suggestAcrossBuf(dicts, wb, maxPer);
   } finally {
     if (wb) freeBuf(wb);
   }
-  sendOk(id, encodeWireSuggestions(merged));
+  sendOk(id, encoded);
 }
 
 function handleAddWord(id, body) {
@@ -586,7 +623,6 @@ export function spawnSpellWorker(module, onReady, onInitErr, onReply, onError) {
         try { if (typeof onInitErr === 'function') onInitErr(); } catch {}
         return null;
     }
-    ensureUnloadHook();
     let url = null;
     try {
         const blob = new Blob([buildSpellWorkerScript()], { type: 'application/javascript' });
@@ -606,7 +642,6 @@ export function spawnSpellWorker(module, onReady, onInitErr, onReply, onError) {
     }
 
     const handle = { worker, url, revoked: false, terminated: false };
-    activeSpellWorkers.add(handle);
 
     worker.onmessage = (ev) => {
         if (handle.terminated) return;
@@ -670,7 +705,6 @@ export function postSpellWorkerRequest(handle, frame) {
 export function terminateSpellWorker(handle) {
     if (!handle || handle.terminated) return;
     handle.terminated = true;
-    activeSpellWorkers.delete(handle);
     if (handle.worker) {
         try { handle.worker.onmessage = null; } catch {}
         try { handle.worker.onerror = null; } catch {}

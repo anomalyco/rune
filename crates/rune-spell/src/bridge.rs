@@ -1,11 +1,12 @@
 //! Off-thread browser Web Worker client for zero-import `spell.wasm` using the `RW01`
 //! transferable `ArrayBuffer` framing protocol.
 //!
-//! Runs Hunspell dictionary parsing (`load_dict`), batched word checking (`check_words`),
-//! suggestion generation (`suggest`), learned-word updates (`add_word`), and slot frees
-//! (`free_dict`) inside a dedicated, deterministically terminable `Worker`. When `Worker`/`Blob`
-//! is unavailable or initialization fails, transitions cleanly to `SpellWorkerState::Fallback`
-//! so `web.rs` executes safely on the main-thread `wasm_host` instance.
+//! Runs Hunspell dictionary parsing (`load_dict`), batched word checking with inline suggestions
+//! (`check_words`), on-demand suggestions (`suggest`), learned-word updates (`add_word`), and slot
+//! frees (`free_dict`) inside a dedicated, terminable `Worker`. Routes browser `pagehide`
+//! synchronously through [`SpellWorkerMachine`] so BFCache `pageshow` restores cleanly. When
+//! `Worker`/`Blob` is unavailable or initialization fails, transitions to `Fallback` so `web.rs`
+//! executes safely on the main-thread `wasm_host` instance.
 
 #![forbid(unsafe_code)]
 
@@ -17,10 +18,10 @@ use rustc_hash::FxHashMap;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 
 use crate::wasm_state::{
-    ERR_REJECTED, ERR_TRAPPED, SpellWorkerEffect, SpellWorkerEvent, SpellWorkerMachine, WIRE_KIND_REPLY_ERR,
-    WIRE_KIND_REPLY_OK, decode_check_words_reply, decode_load_dict_reply, decode_rw01_reply,
-    encode_add_word_payload, encode_check_words_payload, encode_free_dict_payload,
-    encode_load_dict_payload, encode_rw01_request, encode_suggest_payload,
+    CheckWordsReply, ERR_REJECTED, ERR_TRAPPED, SpellWorkerEffect, SpellWorkerEvent,
+    SpellWorkerMachine, WIRE_KIND_REPLY_ERR, WIRE_KIND_REPLY_OK, decode_check_words_reply,
+    decode_load_dict_reply, decode_rw01_reply, encode_add_word_payload, encode_check_words_payload,
+    encode_free_dict_payload, encode_load_dict_payload, encode_rw01_request, encode_suggest_payload,
 };
 use crate::wire::{MAX_WIRE_BYTES, decode_suggestions};
 
@@ -30,10 +31,13 @@ const INIT_DEADLINE_MS: i32 = 5_000;
 const LOAD_DICT_DEADLINE_MS: i32 = 10_000;
 const OP_DEADLINE_MS: i32 = 2_000;
 const MAX_QUEUED_REQUESTS: usize = 128;
-const MAX_REPLY_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_REPLY_PAYLOAD_BYTES: usize = 96 * 1024;
 
 #[wasm_bindgen(module = "/src/web.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = registerSpellPageHide)]
+    fn register_spell_page_hide_js(on_page_hide: &js_sys::Function);
+
     #[wasm_bindgen(js_name = supportsSpellWorker)]
     fn supports_spell_worker_js() -> bool;
 
@@ -135,6 +139,7 @@ struct BridgeState {
     module: Option<WebAssembly::Module>,
     live: Option<LiveWorker>,
     init_timer: Option<ActiveTimer>,
+    page_hide_cb: Option<Closure<dyn FnMut()>>,
     next_req_id: u32,
     queued: VecDeque<QueuedReq>,
     in_flight: FxHashMap<u32, InFlightReq>,
@@ -165,6 +170,29 @@ thread_local! {
     static BRIDGE: RefCell<BridgeState> = RefCell::new(BridgeState::default());
 }
 
+fn ensure_page_hide_registered() {
+    let cb_ref = BRIDGE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.page_hide_cb.is_some() {
+            return None;
+        }
+        let cb = Closure::<dyn FnMut()>::new(|| {
+            on_page_hide();
+        });
+        let func: js_sys::Function = cb.as_ref().unchecked_ref::<js_sys::Function>().clone();
+        st.page_hide_cb = Some(cb);
+        Some(func)
+    });
+    if let Some(func) = cb_ref {
+        register_spell_page_hide_js(&func);
+    }
+}
+
+fn on_page_hide() {
+    let effect = BRIDGE.with(|cell| cell.borrow_mut().machine.step(SpellWorkerEvent::PageHide));
+    apply_effect(effect);
+}
+
 pub(crate) fn is_worker_active() -> bool {
     BRIDGE.with(|cell| cell.borrow().machine.is_worker_active())
 }
@@ -183,6 +211,7 @@ pub(crate) fn can_use_worker() -> bool {
 /// Registers the compiled `spell.wasm` module and starts the off-thread Web Worker if supported,
 /// or enters `SpellWorkerState::Fallback` when `Worker`/`Blob` is unavailable.
 pub(crate) fn start_with_module(module: WebAssembly::Module) {
+    ensure_page_hide_registered();
     let supports = supports_spell_worker_js();
     let effect = BRIDGE.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -231,39 +260,40 @@ fn fail_completions(completions: Vec<Completion>, err: GuestError) {
     }
 }
 
+fn take_live_and_pending() -> (Option<LiveWorker>, Option<ActiveTimer>, Vec<Completion>) {
+    BRIDGE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        (st.live.take(), st.init_timer.take(), st.drain_all_completions())
+    })
+}
+
 fn apply_effect(effect: Option<SpellWorkerEffect>) {
     match effect {
         None => {}
-        Some(SpellWorkerEffect::SpawnWorker { worker_id }) => {
-            spawn_worker(worker_id);
-        }
-        Some(SpellWorkerEffect::FlushQueued { .. }) => {
-            flush_queued();
-        }
+        Some(SpellWorkerEffect::SpawnWorker { worker_id }) => spawn_worker(worker_id),
+        Some(SpellWorkerEffect::FlushQueued { .. }) => flush_queued(),
         Some(SpellWorkerEffect::TerminateAndFallback { .. }) => {
-            let (old_live, old_timer, pending) = BRIDGE.with(|cell| {
-                let mut st = cell.borrow_mut();
-                (st.live.take(), st.init_timer.take(), st.drain_all_completions())
-            });
+            let (old_live, old_timer, pending) = take_live_and_pending();
             drop(old_timer);
             drop(old_live);
             fail_completions(pending, GuestError::Unavailable);
         }
         Some(SpellWorkerEffect::TerminateAndTrap { instance_gen, .. }) => {
-            let (old_live, old_timer, pending) = BRIDGE.with(|cell| {
-                let mut st = cell.borrow_mut();
-                (st.live.take(), st.init_timer.take(), st.drain_all_completions())
-            });
+            let (old_live, old_timer, pending) = take_live_and_pending();
             drop(old_timer);
             drop(old_live);
             fail_completions(pending, GuestError::Trapped(instance_gen));
             crate::web::on_worker_trapped(instance_gen);
         }
+        Some(SpellWorkerEffect::TerminateForPageHide { .. }) => {
+            let (old_live, old_timer, pending) = take_live_and_pending();
+            drop(old_timer);
+            drop(old_live);
+            fail_completions(pending, GuestError::Unavailable);
+            crate::web::on_worker_page_hide();
+        }
         Some(SpellWorkerEffect::TerminateAndDispose { .. }) => {
-            let (old_live, old_timer, pending) = BRIDGE.with(|cell| {
-                let mut st = cell.borrow_mut();
-                (st.live.take(), st.init_timer.take(), st.drain_all_completions())
-            });
+            let (old_live, old_timer, pending) = take_live_and_pending();
             drop(old_timer);
             drop(old_live);
             fail_completions(pending, GuestError::Unavailable);
@@ -450,7 +480,7 @@ fn send_live(worker_id: u64, payload: Vec<u8>, deadline_ms: i32, on_done: Comple
         apply_effect(eff);
     });
 
-    let inserted = BRIDGE.with(|cell| {
+    let rejected = BRIDGE.with(|cell| {
         let mut st = cell.borrow_mut();
         if st.live.as_ref().is_some_and(|w| w.worker_id == worker_id) {
             st.in_flight.insert(req_id, InFlightReq { _timer: timer, on_done });
@@ -460,7 +490,7 @@ fn send_live(worker_id: u64, payload: Vec<u8>, deadline_ms: i32, on_done: Comple
             Some(on_done)
         }
     });
-    if let Some(cb) = inserted {
+    if let Some(cb) = rejected {
         cb(Err(GuestError::Unavailable));
         return;
     }
@@ -523,13 +553,10 @@ fn filter_ready_dict_ids(handles: &[DictHandle]) -> Option<Vec<i32>> {
     (!ids.is_empty()).then_some(ids)
 }
 
-/// Encodes a Hunspell `.aff`/`.dic` + learned-words payload for [`load_dict_encoded`] so
-/// callers can retain ownership of the source strings for fallback without cloning them.
 pub(crate) fn encode_load_dict(aff: &str, dic: &str, learned: &[String]) -> Option<Vec<u8>> {
     encode_load_dict_payload(aff, dic, learned)
 }
 
-/// Parses an encoded Hunspell dictionary payload inside the off-thread `spell.wasm` Worker.
 pub(crate) fn load_dict_encoded(
     payload: Vec<u8>,
     on_done: impl FnOnce(Result<DictHandle, GuestError>) + 'static,
@@ -550,28 +577,26 @@ pub(crate) fn load_dict_encoded(
     );
 }
 
-/// Releases `handle` inside the off-thread Worker if its instance generation is still current.
 pub(crate) fn free_dict(handle: DictHandle) {
     let current = BRIDGE.with(|cell| cell.borrow().machine.ready_gen() == Some(handle.instance_gen));
     if !current {
         return;
     }
-    let payload = encode_free_dict_payload(handle.dict_id);
-    submit_raw(payload, OP_DEADLINE_MS, Box::new(|_| {}));
+    submit_raw(encode_free_dict_payload(handle.dict_id), OP_DEADLINE_MS, Box::new(|_| {}));
 }
 
-/// Checks a batch of words across active dictionaries inside the off-thread `spell.wasm` Worker.
 pub(crate) fn check_words(
     handles: &[DictHandle],
     words: &[String],
-    on_done: impl FnOnce(Result<Vec<u8>, GuestError>) + 'static,
+    max_per_dict_suggest: u32,
+    on_done: impl FnOnce(Result<CheckWordsReply, GuestError>) + 'static,
 ) {
     let Some(dict_ids) = filter_ready_dict_ids(handles) else {
         on_done(Err(GuestError::Unavailable));
         return;
     };
     let expected = words.len();
-    let Some(payload) = encode_check_words_payload(&dict_ids, words) else {
+    let Some(payload) = encode_check_words_payload(&dict_ids, words, max_per_dict_suggest) else {
         on_done(Err(GuestError::Rejected));
         return;
     };
@@ -580,7 +605,7 @@ pub(crate) fn check_words(
         OP_DEADLINE_MS,
         Box::new(move |res| match res {
             Ok(bytes) => match decode_check_words_reply(&bytes, expected) {
-                Some(statuses) => on_done(Ok(statuses)),
+                Some(reply) => on_done(Ok(reply)),
                 None => on_done(Err(GuestError::Rejected)),
             },
             Err(err) => on_done(Err(err)),
@@ -588,7 +613,6 @@ pub(crate) fn check_words(
     );
 }
 
-/// Computes replacement suggestions for `word` across active dictionaries off the UI thread.
 pub(crate) fn suggest(
     handles: &[DictHandle],
     word: &str,
@@ -624,7 +648,6 @@ pub(crate) fn suggest(
     );
 }
 
-/// Adds a learned word to every active ready dictionary inside the off-thread `spell.wasm` Worker.
 pub(crate) fn add_word(handles: &[DictHandle], word: &str) {
     let Some(dict_ids) = filter_ready_dict_ids(handles) else {
         return;
@@ -634,8 +657,7 @@ pub(crate) fn add_word(handles: &[DictHandle], word: &str) {
     };
     submit_raw(payload, OP_DEADLINE_MS, Box::new(|_| {}));
 }
-/// Synchronous main-thread fallback for `suggest` across active dictionary handles when `Worker`
-/// is unavailable or fell back.
+
 pub(crate) fn suggest_fallback(handles: &[DictHandle], word: &str, per_dict_limit: u32) -> Result<Vec<String>, u64> {
     let mut out = Vec::new();
     for &handle in handles {
@@ -654,7 +676,6 @@ pub(crate) fn suggest_fallback(handles: &[DictHandle], word: &str, per_dict_limi
     Ok(out)
 }
 
-/// Synchronous main-thread fallback for `load_dict` + learned-word replay.
 pub(crate) fn load_dict_fallback(
     aff: &str,
     dic: &str,
@@ -668,7 +689,7 @@ pub(crate) fn load_dict_fallback(
     }
     Ok(handle)
 }
-/// Reads `navigator.languages` from the browser global object.
+
 pub(crate) fn browser_preferred_languages() -> Vec<String> {
     let navigator = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()).ok();
     let languages = navigator.and_then(|n| js_sys::Reflect::get(&n, &"languages".into()).ok());
@@ -678,7 +699,6 @@ pub(crate) fn browser_preferred_languages() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Logs a cold dictionary load/parse warning to the browser console.
 #[cold]
 #[inline(never)]
 pub(crate) fn warn_dict_failed(tag: &str, error: Option<&dyn std::fmt::Display>) {

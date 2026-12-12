@@ -69,7 +69,7 @@ pub(crate) struct SentItem(A11yItem);
 
 impl SentItem {
     #[inline]
-    fn normalize_item(mut item: A11yItem, parent_origin: [f32; 2]) -> Self {
+    pub(crate) fn from_owned(mut item: A11yItem, parent_origin: [f32; 2]) -> Self {
         item.rect = [
             clean_zero(round1(item.rect[0] - parent_origin[0])),
             clean_zero(round1(item.rect[1] - parent_origin[1])),
@@ -79,59 +79,6 @@ impl SentItem {
         item.scroll = item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]);
         item.parent = None;
         Self(item)
-    }
-
-    pub(crate) fn from_owned(item: A11yItem, parent_origin: [f32; 2]) -> Self {
-        Self::normalize_item(item, parent_origin)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_item(item: &A11yItem, parent_origin: [f32; 2]) -> Self {
-        Self::normalize_item(item.clone(), parent_origin)
-    }
-
-    /// Compares a cached normalized `SentItem` against a borrowed `A11yItem` without cloning it.
-    #[cfg(test)]
-    fn matches_borrowed(&self, item: &A11yItem, parent_origin: [f32; 2]) -> bool {
-        let a = &self.0;
-        let rect = [
-            clean_zero(round1(item.rect[0] - parent_origin[0])),
-            clean_zero(round1(item.rect[1] - parent_origin[1])),
-            clean_zero(item.rect[2]),
-            clean_zero(item.rect[3]),
-        ];
-        let scroll = item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]);
-        a.kind == item.kind
-            && a.rect == rect
-            && a.scroll == scroll
-            && a.font_size == item.font_size
-            && a.level == item.level
-            && a.expanded == item.expanded
-            && a.tag == item.tag
-            && a.role == item.role
-            && a.selectable == item.selectable
-            && a.pressed == item.pressed
-            && a.selected == item.selected
-            && a.checked == item.checked
-            && a.set == item.set
-            && a.live == item.live
-            && a.range == item.range
-            && a.disabled == item.disabled
-            && a.busy == item.busy
-            && a.dir == item.dir
-            && a.secure == item.secure
-            && a.path == item.path
-            && a.text == item.text
-            && a.description == item.description
-            && a.value == item.value
-            && a.value_text == item.value_text
-            && a.id == item.id
-            && a.href == item.href
-            && a.custom_action == item.custom_action
-            && a.test_id == item.test_id
-            && a.font == item.font
-            && a.aria == item.aria
-            && a.runs == item.runs
     }
 
     pub(crate) fn to_patch_json(&self) -> Value {
@@ -252,6 +199,8 @@ struct DiffScratch {
     key_spans: Vec<(usize, usize)>,
     origins: Vec<[f32; 2]>,
     parent_spans: Vec<(usize, usize)>,
+    /// True only for the final occurrence of each key in `items` (handles duplicate keys cleanly).
+    is_final: Vec<bool>,
     /// Ordered list of distinct parent spans observed in this pass (`(start, len)` in `key_arena`).
     order_parents: Vec<(usize, usize)>,
     /// Per-parent child item indices (`key_spans` indices), reusing inner `Vec` capacities.
@@ -273,11 +222,11 @@ pub(crate) struct PatchState {
 }
 
 impl PatchState {
-    /// Diffs `items` against the previously sent state and updates the cache.
-    /// Returns `None` when nothing changed, or a patch object `{ "p": 1, "d"?, "u"?, "o"? }`.
+    /// Diffs `items` against the previously sent state through the exact production `diff_owned`
+    /// path and updates the cache. Returns `None` when nothing changed.
     #[cfg(test)]
     pub(crate) fn diff(&mut self, items: &[A11yItem]) -> Option<Value> {
-        self.diff_borrowed(items, None, None)
+        self.diff_owned(items.to_vec(), None, None)
     }
 
     /// Diffs owned `items` together with the mirror root's `dir` and optional BCP 47 `lang`,
@@ -308,11 +257,13 @@ impl PatchState {
         s.key_spans.clear();
         s.origins.clear();
         s.parent_spans.clear();
+        s.is_final.clear();
         s.order_parents.clear();
         s.upsert_order.clear();
         s.key_spans.reserve(items.len());
         s.origins.reserve(items.len());
         s.parent_spans.reserve(items.len());
+        s.is_final.resize(items.len(), true);
         for item in items {
             let span = push_item_key(&mut s.key_arena, item);
             s.key_spans.push(span);
@@ -341,20 +292,22 @@ impl PatchState {
                 key_spans,
                 origins,
                 parent_spans,
+                is_final,
                 order_parents,
                 order_lists,
                 upsert_order,
             } = &mut self.scratch;
             let key_arena: &str = key_arena.as_str();
             let mut parent_slot: HashMap<&str, usize> = HashMap::default();
-            let mut key_parent_slot: HashMap<&str, usize> = HashMap::default();
+            // Maps each seen key to `(last_item_idx, last_parent_slot)` so repeated keys are
+            // deduplicated once before comparing against `self.sent`.
+            let mut key_seen: HashMap<&str, (usize, usize)> = HashMap::default();
 
-            for (idx, item) in items.into_iter().enumerate() {
+            for idx in 0..items.len() {
                 let (ks, ke) = key_spans[idx];
                 let key = &key_arena[ks..ke];
                 let (ps, pe) = parent_spans[idx];
                 let parent_key = &key_arena[ps..pe];
-                let origin = origins[idx];
                 let slot = match parent_slot.get(parent_key).copied() {
                     Some(slot) => slot,
                     None => {
@@ -369,22 +322,28 @@ impl PatchState {
                         slot
                     }
                 };
-                let is_dup = if let Some(old_slot) = key_parent_slot.insert(key, slot) {
+                if let Some((prev_idx, old_slot)) = key_seen.insert(key, (idx, slot)) {
+                    is_final[prev_idx] = false;
                     order_lists[old_slot].retain(|&other| {
                         let (os, oe) = key_spans[other];
                         &key_arena[os..oe] != key
                     });
-                    true
                 } else {
                     upsert_order.push(idx);
-                    false
-                };
+                }
                 order_lists[slot].push(idx);
+            }
 
-                let normalized = SentItem::from_owned(item, origin);
+            for (idx, item) in items.into_iter().enumerate() {
+                if !is_final[idx] {
+                    continue;
+                }
+                let (ks, ke) = key_spans[idx];
+                let key = &key_arena[ks..ke];
+                let normalized = SentItem::from_owned(item, origins[idx]);
                 if let Some(entry) = self.sent.get_mut(key) {
                     entry.seen_epoch = epoch;
-                    if is_dup || entry.item != normalized {
+                    if entry.item != normalized {
                         entry.item = normalized;
                         entry.dirty_epoch = epoch;
                     }
@@ -392,82 +351,6 @@ impl PatchState {
                     self.sent.insert(
                         key.to_owned(),
                         SentEntry { item: normalized, seen_epoch: epoch, dirty_epoch: epoch },
-                    );
-                }
-            }
-        }
-
-        self.finish_diff(epoch, next_root_dir, next_root_lang)
-    }
-
-    #[cfg(test)]
-    fn diff_borrowed(
-        &mut self,
-        items: &[A11yItem],
-        next_root_dir: Option<&'static str>,
-        next_root_lang: Option<Option<&str>>,
-    ) -> Option<Value> {
-        let epoch = self.prepare_scratch(items);
-        {
-            let DiffScratch {
-                key_arena,
-                key_spans,
-                origins,
-                parent_spans,
-                order_parents,
-                order_lists,
-                upsert_order,
-            } = &mut self.scratch;
-            let key_arena: &str = key_arena.as_str();
-            let mut parent_slot: HashMap<&str, usize> = HashMap::default();
-            let mut key_parent_slot: HashMap<&str, usize> = HashMap::default();
-
-            for (idx, item) in items.iter().enumerate() {
-                let (ks, ke) = key_spans[idx];
-                let key = &key_arena[ks..ke];
-                let (ps, pe) = parent_spans[idx];
-                let parent_key = &key_arena[ps..pe];
-                let origin = origins[idx];
-                let slot = match parent_slot.get(parent_key).copied() {
-                    Some(slot) => slot,
-                    None => {
-                        let slot = order_parents.len();
-                        order_parents.push((ps, pe));
-                        if slot == order_lists.len() {
-                            order_lists.push(Vec::new());
-                        } else {
-                            order_lists[slot].clear();
-                        }
-                        parent_slot.insert(parent_key, slot);
-                        slot
-                    }
-                };
-                let is_dup = if let Some(old_slot) = key_parent_slot.insert(key, slot) {
-                    order_lists[old_slot].retain(|&other| {
-                        let (os, oe) = key_spans[other];
-                        &key_arena[os..oe] != key
-                    });
-                    true
-                } else {
-                    upsert_order.push(idx);
-                    false
-                };
-                order_lists[slot].push(idx);
-
-                if let Some(entry) = self.sent.get_mut(key) {
-                    entry.seen_epoch = epoch;
-                    if is_dup || !entry.item.matches_borrowed(item, origin) {
-                        entry.item = SentItem::from_item(item, origin);
-                        entry.dirty_epoch = epoch;
-                    }
-                } else {
-                    self.sent.insert(
-                        key.to_owned(),
-                        SentEntry {
-                            item: SentItem::from_item(item, origin),
-                            seen_epoch: epoch,
-                            dirty_epoch: epoch,
-                        },
                     );
                 }
             }

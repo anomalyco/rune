@@ -2,10 +2,10 @@
 //! governing lazy browser `spell.wasm` loading and off-thread Hunspell execution.
 //!
 //! Keeping the module loader state machine, worker lifecycle state machine, `RW01` binary framing,
-//! and bounded result caches in pure Rust lets native unit tests exercise every transition, stale
-//! attempt/worker guard, fallback path, disposal rejection, and wire boundary directly while
-//! `src/wasm_host.rs` and `src/worker_bridge.rs` drive the browser JS/WebAssembly APIs on
-//! `wasm32-unknown-unknown`.
+//! and bounded result caches in pure Rust lets native unit tests (`wasm_state_tests.rs`) exercise
+//! every transition, stale attempt/worker guard, `pagehide`/BFCache lifecycle, fallback path,
+//! disposal rejection, and wire boundary directly while `src/wasm_host.rs` and `src/bridge.rs`
+//! drive the browser JS/WebAssembly APIs on `wasm32-unknown-unknown`.
 
 #![forbid(unsafe_code)]
 
@@ -52,12 +52,18 @@ pub(crate) const WORD_MISSPELLED: u8 = 0;
 pub(crate) const WORD_CORRECT: u8 = 1;
 pub(crate) const WORD_SKIPPED: u8 = 2;
 
+/// Maximum words sent in one `OP_CHECK_WORDS` batch (well under the Worker's 16,384-word cap).
+pub(crate) const MAX_WORDS_PER_BATCH: usize = 4_096;
+/// Maximum total words tracked in flight concurrently across chunks before deferring the tail.
+pub(crate) const MAX_IN_FLIGHT_WORDS: usize = 16_384;
 /// Maximum words cached on the UI thread from off-thread `OP_CHECK_WORDS` replies.
 pub(crate) const MAX_WORKER_WORD_CACHE: usize = 16_384;
-/// Maximum suggestion lists cached on the UI thread from off-thread `OP_SUGGEST` replies.
+/// Maximum suggestion lists cached on the UI thread from off-thread replies.
 pub(crate) const MAX_WORKER_SUGGEST_CACHE: usize = 512;
-/// Maximum words prefetched for suggestions per completed check batch.
-pub(crate) const MAX_PREFETCH_SUGGESTS_PER_BATCH: usize = 8;
+/// Maximum misspelled words whose suggestions are computed inline during `OP_CHECK_WORDS`.
+pub(crate) const MAX_INLINE_SUGGESTS_PER_BATCH: usize = 16;
+/// Maximum transient check-batch retries per `dict_epoch` before settling without looping.
+pub(crate) const MAX_BATCH_RETRIES: u8 = 2;
 
 /// Validates the WebAssembly binary magic prefix (`\0asm`) and sane payload size bounds before
 /// handing fetched bytes to `WebAssembly.compile`.
@@ -104,13 +110,9 @@ pub(crate) enum ModuleState<M> {
 /// Inputs to [`ModuleMachine::step`].
 #[derive(Debug)]
 pub(crate) enum ModuleEvent<M> {
-    /// Spellcheck requested the compiled `spell.wasm` module.
     Request,
-    /// Fetch, compilation, and export/import validation for `attempt` succeeded with `module`.
     Loaded { attempt: u64, module: M },
-    /// Fetch, response validation, compilation, or export/import validation for `attempt` failed.
     LoadFailed { attempt: u64 },
-    /// Host configured a new URL for `spell.wasm`.
     SetUrl(String),
 }
 
@@ -118,21 +120,14 @@ pub(crate) enum ModuleEvent<M> {
 /// `RefCell` borrow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ModuleEffect {
-    /// Spawn an async fetch + compile task for `(attempt, url)`.
     StartFetch { attempt: u64, url: String },
-    /// Flush any dictionaries already fetched into the newly ready `spell.wasm` module and wake
-    /// waiting windows.
     ModuleReady,
-    /// Fail pending/loading dictionaries because `spell.wasm` could not load and wake waiting
-    /// windows so spellcheck settles cleanly.
     ModuleFailed,
-    /// Clear the cached guest instance and reset web dictionary state after a URL change so the
-    /// next spellcheck fetches cleanly from the new URL.
     ResetForNewUrl,
 }
 
 /// Pure-Rust explicit state machine owning the `spell.wasm` lifecycle, configured URL, and
-/// monotonic attempt counter. Shared between `src/wasm_host.rs` and native unit tests.
+/// monotonic attempt counter.
 #[derive(Debug)]
 pub(crate) struct ModuleMachine<M> {
     state: ModuleState<M>,
@@ -244,7 +239,8 @@ impl<M> ModuleMachine<M> {
 /// Explicit lifecycle state for the off-thread `spell.wasm` Web Worker host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SpellWorkerState {
-    /// No worker has been started for the current module lifecycle.
+    /// No worker is running; a cached `WebAssembly::Module` can spawn one on demand (including
+    /// after a BFCache `pagehide` -> `pageshow` restore).
     #[default]
     Idle,
     /// Inline `Blob` Web Worker spawned and initializing `spell.wasm`; requests queue safely.
@@ -260,28 +256,26 @@ pub(crate) enum SpellWorkerState {
 /// Inputs to [`SpellWorkerMachine::step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpellWorkerEvent {
-    /// Module is compiled; start the worker if `supports_worker`, else enter fallback.
     Start { supports_worker: bool },
-    /// Worker `worker_id` finished instantiating `spell.wasm` under `instance_gen`.
     Ready { worker_id: u64, instance_gen: u64 },
-    /// Worker `worker_id` failed init or hit its init deadline; fall back safely to main thread.
     InitFailed { worker_id: u64 },
-    /// Live worker `worker_id` crashed, trapped, emitted a malformed frame, or timed out.
     Faulted { worker_id: u64 },
-    /// Deterministic teardown (page unload, module failure, or explicit disposal).
+    /// Browser fired `pagehide`: terminate the Worker and clear handles while returning to `Idle`
+    /// so a BFCache `pageshow` restore cleanly re-spawns on demand.
+    PageHide,
     Dispose,
-    /// Reset for a new module URL so the next load starts cleanly from `Idle`.
     Reset,
 }
 
-/// Side effect returned by [`SpellWorkerMachine::step`] for `worker_bridge.rs` to perform outside
-/// any `RefCell` borrow.
+/// Side effect returned by [`SpellWorkerMachine::step`] for `bridge.rs` to perform outside any
+/// `RefCell` borrow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpellWorkerEffect {
     SpawnWorker { worker_id: u64 },
     FlushQueued { instance_gen: u64 },
     TerminateAndFallback { worker_id: u64 },
     TerminateAndTrap { worker_id: u64, instance_gen: u64 },
+    TerminateForPageHide { worker_id: u64 },
     TerminateAndDispose { worker_id: u64 },
     RejectPendingUnavailable,
 }
@@ -366,6 +360,13 @@ impl SpellWorkerMachine {
                 }
                 _ => None,
             },
+            SpellWorkerEvent::PageHide => match self.state {
+                SpellWorkerState::Starting { worker_id } | SpellWorkerState::Ready { worker_id, .. } => {
+                    self.state = SpellWorkerState::Idle;
+                    Some(SpellWorkerEffect::TerminateForPageHide { worker_id })
+                }
+                SpellWorkerState::Idle | SpellWorkerState::Fallback | SpellWorkerState::Disposed => None,
+            },
             SpellWorkerEvent::Dispose => match self.state {
                 SpellWorkerState::Starting { worker_id } | SpellWorkerState::Ready { worker_id, .. } => {
                     self.state = SpellWorkerState::Disposed;
@@ -390,6 +391,14 @@ impl SpellWorkerMachine {
             },
         }
     }
+}
+
+/// Decoded `OP_CHECK_WORDS` reply: per-word statuses plus inline suggestions for misspelled words.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) struct CheckWordsReply {
+    pub(crate) statuses: Vec<u8>,
+    pub(crate) suggestions: Vec<(usize, Vec<String>)>,
 }
 
 /// Encodes an `RW01` host->worker request frame (`request_id` must be non-zero).
@@ -477,10 +486,17 @@ pub(crate) fn encode_free_dict_payload(dict_id: i32) -> Vec<u8> {
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn encode_check_words_payload(dict_ids: &[i32], words: &[String]) -> Option<Vec<u8>> {
+pub(crate) fn encode_check_words_payload(
+    dict_ids: &[i32],
+    words: &[String],
+    max_per_dict_suggest: u32,
+) -> Option<Vec<u8>> {
     let dc = u32::try_from(dict_ids.len()).ok()?;
     let wc = u32::try_from(words.len()).ok()?;
-    let mut total = 1usize.checked_add(4)?.checked_add(dict_ids.len().checked_mul(4)?)?.checked_add(4)?;
+    let mut total = 1usize
+        .checked_add(4)?
+        .checked_add(dict_ids.len().checked_mul(4)?)?
+        .checked_add(8)?;
     for w in words {
         total = total.checked_add(4)?.checked_add(w.len())?;
     }
@@ -490,6 +506,7 @@ pub(crate) fn encode_check_words_payload(dict_ids: &[i32], words: &[String]) -> 
     for &id in dict_ids {
         out.extend_from_slice(&id.to_le_bytes());
     }
+    out.extend_from_slice(&max_per_dict_suggest.to_le_bytes());
     out.extend_from_slice(&wc.to_le_bytes());
     for w in words {
         let wlen = u32::try_from(w.len()).ok()?;
@@ -500,19 +517,51 @@ pub(crate) fn encode_check_words_payload(dict_ids: &[i32], words: &[String]) -> 
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn decode_check_words_reply(payload: &[u8], expected_count: usize) -> Option<Vec<u8>> {
-    if payload.len() != expected_count.checked_add(4)? {
+pub(crate) fn decode_check_words_reply(payload: &[u8], expected_count: usize) -> Option<CheckWordsReply> {
+    let statuses_end = 4usize.checked_add(expected_count)?;
+    if payload.len() < statuses_end {
         return None;
     }
     let count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
     if count != expected_count {
         return None;
     }
-    let statuses = &payload[4..];
+    let statuses = &payload[4..statuses_end];
     if !statuses.iter().all(|&b| matches!(b, WORD_MISSPELLED | WORD_CORRECT | WORD_SKIPPED)) {
         return None;
     }
-    Some(statuses.to_vec())
+    if payload.len() == statuses_end {
+        return Some(CheckWordsReply { statuses: statuses.to_vec(), suggestions: Vec::new() });
+    }
+    let mut off = statuses_end;
+    if payload.len() - off < 4 {
+        return None;
+    }
+    let sug_count = u32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]]) as usize;
+    off += 4;
+    if sug_count > MAX_INLINE_SUGGESTS_PER_BATCH {
+        return None;
+    }
+    let mut suggestions = Vec::with_capacity(sug_count);
+    for _ in 0..sug_count {
+        if payload.len() - off < 8 {
+            return None;
+        }
+        let idx = u32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]]) as usize;
+        off += 4;
+        let blen = u32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]]) as usize;
+        off += 4;
+        if idx >= expected_count || payload.len() - off < blen {
+            return None;
+        }
+        let list = crate::wire::decode_suggestions(&payload[off..off + blen]).ok()?;
+        off += blen;
+        suggestions.push((idx, list));
+    }
+    if off != payload.len() {
+        return None;
+    }
+    Some(CheckWordsReply { statuses: statuses.to_vec(), suggestions })
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -568,6 +617,9 @@ pub(crate) struct WorkerCache {
     pub(crate) in_flight_words: FxHashSet<Box<str>>,
     pub(crate) suggests: FxHashMap<Box<str>, Vec<String>>,
     pub(crate) in_flight_suggests: FxHashSet<Box<str>>,
+    /// True when a large document hit `MAX_IN_FLIGHT_WORDS` and still has deferred uncached words.
+    pub(crate) has_deferred_words: bool,
+    retries: u8,
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -578,6 +630,8 @@ impl WorkerCache {
         self.in_flight_words.clear();
         self.suggests.clear();
         self.in_flight_suggests.clear();
+        self.has_deferred_words = false;
+        self.retries = 0;
     }
 
     pub(crate) fn insert_word_result(&mut self, word: &str, correct: bool) {
@@ -596,24 +650,32 @@ impl WorkerCache {
         self.suggests.insert(Box::<str>::from(word), list);
     }
 
-    pub(crate) fn apply_check_statuses(
+    /// Applies a decoded `OP_CHECK_WORDS` reply (statuses + inline suggestions) and returns
+    /// `(needs_recheck_wake, extra_words_to_prefetch)` where `needs_recheck_wake` is true if any
+    /// word was misspelled OR deferred large-document words are waiting for the next wave.
+    pub(crate) fn apply_check_reply(
         &mut self,
         epoch: u64,
         words: &[String],
-        statuses: &[u8],
+        reply: CheckWordsReply,
     ) -> (bool, Vec<String>) {
         if self.dict_epoch != epoch {
             return (false, Vec::new());
         }
+        for (idx, list) in reply.suggestions {
+            if let Some(w) = words.get(idx) {
+                self.insert_suggest_result(w, list);
+            }
+        }
         let mut any_bad = false;
         let mut to_prefetch = Vec::new();
-        for (w, &status) in words.iter().zip(statuses) {
+        for (w, &status) in words.iter().zip(&reply.statuses) {
             match status {
                 WORD_CORRECT => self.insert_word_result(w, true),
                 WORD_MISSPELLED => {
                     self.insert_word_result(w, false);
                     any_bad = true;
-                    if to_prefetch.len() < MAX_PREFETCH_SUGGESTS_PER_BATCH
+                    if to_prefetch.len() < MAX_INLINE_SUGGESTS_PER_BATCH
                         && !self.suggests.contains_key(w.as_str())
                         && !self.in_flight_suggests.contains(w.as_str())
                     {
@@ -626,153 +688,29 @@ impl WorkerCache {
                 }
             }
         }
-        (any_bad, to_prefetch)
+        let wake_more = std::mem::take(&mut self.has_deferred_words);
+        (any_bad || wake_more, to_prefetch)
     }
 
-    pub(crate) fn clear_in_flight_words(&mut self, epoch: u64, words: &[String]) {
-        if self.dict_epoch == epoch {
-            for w in words {
-                self.in_flight_words.remove(w.as_str());
-            }
+    /// Clears `words` from `in_flight_words` after a non-trap batch failure and returns `true`
+    /// while bounded retries remain for this `dict_epoch` so the caller can invalidate provisional
+    /// unmarked results and re-check cleanly.
+    pub(crate) fn clear_failed_batch(&mut self, epoch: u64, words: &[String]) -> bool {
+        if self.dict_epoch != epoch {
+            return false;
+        }
+        for w in words {
+            self.in_flight_words.remove(w.as_str());
+        }
+        if self.retries < MAX_BATCH_RETRIES {
+            self.retries += 1;
+            true
+        } else {
+            false
         }
     }
 }
 
 #[cfg(test)]
-mod worker_state_tests {
-    use super::*;
-
-    #[test]
-    fn spell_worker_machine_lifecycle_fallback_fault_and_disposal() {
-        let mut m = SpellWorkerMachine::default();
-        assert_eq!(m.state(), SpellWorkerState::Idle);
-        assert!(!m.is_worker_active());
-        assert!(!m.is_fallback());
-
-        // Unavailable Worker enters Fallback cleanly without spawning.
-        let mut no_worker = SpellWorkerMachine::default();
-        assert_eq!(no_worker.step(SpellWorkerEvent::Start { supports_worker: false }), None);
-        assert!(no_worker.is_fallback());
-        assert_eq!(
-            no_worker.step(SpellWorkerEvent::Dispose),
-            Some(SpellWorkerEffect::RejectPendingUnavailable)
-        );
-        assert!(no_worker.is_disposed());
-
-        // Normal start -> Ready -> Faulted -> Reset.
-        assert_eq!(
-            m.step(SpellWorkerEvent::Start { supports_worker: true }),
-            Some(SpellWorkerEffect::SpawnWorker { worker_id: 1 })
-        );
-        assert!(m.is_worker_active());
-        // Stale worker_id events are ignored.
-        assert_eq!(m.step(SpellWorkerEvent::Ready { worker_id: 99, instance_gen: 7 }), None);
-        assert_eq!(m.step(SpellWorkerEvent::InitFailed { worker_id: 99 }), None);
-        assert_eq!(
-            m.step(SpellWorkerEvent::Ready { worker_id: 1, instance_gen: 7 }),
-            Some(SpellWorkerEffect::FlushQueued { instance_gen: 7 })
-        );
-        assert_eq!(m.ready_gen(), Some(7));
-
-        // Live worker fault terminates worker and reports Trap for instance_gen 7.
-        assert_eq!(
-            m.step(SpellWorkerEvent::Faulted { worker_id: 1 }),
-            Some(SpellWorkerEffect::TerminateAndTrap { worker_id: 1, instance_gen: 7 })
-        );
-        assert_eq!(m.state(), SpellWorkerState::Idle);
-
-        // Respawn -> InitFailed transitions safely to main-thread Fallback.
-        assert_eq!(
-            m.step(SpellWorkerEvent::Start { supports_worker: true }),
-            Some(SpellWorkerEffect::SpawnWorker { worker_id: 2 })
-        );
-        assert_eq!(
-            m.step(SpellWorkerEvent::InitFailed { worker_id: 2 }),
-            Some(SpellWorkerEffect::TerminateAndFallback { worker_id: 2 })
-        );
-        assert!(m.is_fallback());
-
-        // Reset restores Idle; Dispose while Starting terminates deterministically.
-        assert_eq!(m.step(SpellWorkerEvent::Reset), Some(SpellWorkerEffect::RejectPendingUnavailable));
-        assert_eq!(m.state(), SpellWorkerState::Idle);
-        assert_eq!(
-            m.step(SpellWorkerEvent::Start { supports_worker: true }),
-            Some(SpellWorkerEffect::SpawnWorker { worker_id: 3 })
-        );
-        assert_eq!(
-            m.step(SpellWorkerEvent::Dispose),
-            Some(SpellWorkerEffect::TerminateAndDispose { worker_id: 3 })
-        );
-        assert!(m.is_disposed());
-        assert_eq!(m.step(SpellWorkerEvent::Start { supports_worker: true }), None);
-    }
-
-    #[test]
-    fn rw01_spell_wire_codecs_roundtrip_and_reject_malformed_frames() {
-        let load = encode_load_dict_payload("SET UTF-8\n", "1\nhello\n", &["rune".to_owned()]).unwrap();
-        let req = encode_rw01_request(42, &load).unwrap();
-        assert_eq!(&req[..4], &WIRE_MAGIC);
-        assert_eq!(req[4], WIRE_VERSION);
-        assert_eq!(req[5], WIRE_KIND_REQUEST);
-        assert_eq!(u32::from_le_bytes(req[8..12].try_into().unwrap()), 42);
-        assert_eq!(u32::from_le_bytes(req[12..16].try_into().unwrap()) as usize, load.len());
-        assert!(encode_rw01_request(0, &load).is_none());
-
-        // Valid OK reply with dict_id = 3.
-        let mut reply = Vec::new();
-        reply.extend_from_slice(&WIRE_MAGIC);
-        reply.push(WIRE_VERSION);
-        reply.push(WIRE_KIND_REPLY_OK);
-        reply.extend_from_slice(&0u16.to_le_bytes());
-        reply.extend_from_slice(&42u32.to_le_bytes());
-        reply.extend_from_slice(&4u32.to_le_bytes());
-        reply.extend_from_slice(&3i32.to_le_bytes());
-        let (kind, id, body) = decode_rw01_reply(&reply, 64).unwrap();
-        assert_eq!((kind, id), (WIRE_KIND_REPLY_OK, 42));
-        assert_eq!(decode_load_dict_reply(body), Some(3));
-
-        // Reject bad magic, wrong kind, non-zero reserved, zero id, length mismatch, oversized.
-        let mut bad = reply.clone();
-        bad[0] = b'X';
-        assert!(decode_rw01_reply(&bad, 64).is_none());
-        let mut bad_kind = reply.clone();
-        bad_kind[5] = WIRE_KIND_REQUEST;
-        assert!(decode_rw01_reply(&bad_kind, 64).is_none());
-        let mut bad_res = reply.clone();
-        bad_res[6] = 1;
-        assert!(decode_rw01_reply(&bad_res, 64).is_none());
-        assert!(decode_rw01_reply(&reply, 2).is_none());
-
-        // Check-words reply codec validates count and status domain.
-        let mut cw = Vec::new();
-        cw.extend_from_slice(&3u32.to_le_bytes());
-        cw.extend_from_slice(&[WORD_CORRECT, WORD_MISSPELLED, WORD_SKIPPED]);
-        assert_eq!(decode_check_words_reply(&cw, 3), Some(vec![WORD_CORRECT, WORD_MISSPELLED, WORD_SKIPPED]));
-        assert!(decode_check_words_reply(&cw, 2).is_none());
-        cw[4] = 9;
-        assert!(decode_check_words_reply(&cw, 3).is_none());
-
-        // Remaining request payload encoders and WorkerCache epoch invalidation / prefetch cap.
-        assert_eq!(encode_free_dict_payload(2)[0], OP_FREE_DICT);
-        assert_eq!(encode_check_words_payload(&[0], &["teh".to_owned()]).unwrap()[0], OP_CHECK_WORDS);
-        assert_eq!(encode_suggest_payload(&[0], 5, "teh").unwrap()[0], OP_SUGGEST);
-        assert_eq!(encode_add_word_payload(&[0], "rune").unwrap()[0], OP_ADD_WORD);
-
-        let mut cache = WorkerCache::default();
-        let epoch0 = cache.dict_epoch;
-        let words = vec!["hello".to_owned(), "teh".to_owned()];
-        let (any_bad, prefetch) = cache.apply_check_statuses(epoch0, &words, &[WORD_CORRECT, WORD_MISSPELLED]);
-        assert!(any_bad);
-        assert_eq!(prefetch, vec!["teh".to_owned()]);
-        assert_eq!(cache.words.get("hello"), Some(&true));
-        assert_eq!(cache.words.get("teh"), Some(&false));
-        cache.insert_suggest_result("teh", vec!["the".to_owned()]);
-        assert_eq!(cache.suggests.get("teh"), Some(&vec!["the".to_owned()]));
-        // Stale epoch reply is ignored after invalidation.
-        cache.invalidate();
-        assert!(cache.words.is_empty() && cache.suggests.is_empty());
-        let (stale_bad, stale_pf) = cache.apply_check_statuses(epoch0, &words, &[WORD_MISSPELLED, WORD_MISSPELLED]);
-        assert!(!stale_bad && stale_pf.is_empty());
-        cache.clear_in_flight_words(cache.dict_epoch, &words);
-    }
-}
+#[path = "wasm_state_tests.rs"]
+mod tests;

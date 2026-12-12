@@ -250,13 +250,18 @@ fn streaming_provider_parser_handles_escapes_unknown_fields_and_rejects_trailing
     // duplicate keys (last wins).
     let pack = r#"{
         "stream-esc": {
+            "view": 32,
+            "body": "<path d=\"M0 0h2v2H0Z\"/>"
+        },
+        "stream-esc": {
             "extra": [1, true, null, {"nested": "ignored"}],
             "body": "\u003cpath d=\"M1 1h10v10H1Z\"/\u003e",
             "view": 1.6e1
         },
+        "stream-alias": "synthetic",
         "stream-alias": "stream-esc"
     }"#;
-    assert_eq!(register_into(&mut state, pack).expect("streaming escapes"), 2);
+    assert_eq!(register_into(&mut state, pack).expect("streaming escapes + duplicate keys"), 2);
     assert_eq!(state.icons["stream-esc"].view, 16.0);
     assert_eq!(state.icons["stream-esc"].body, r#"<path d="M1 1h10v10H1Z"/>"#);
     assert!(std::ptr::eq(state.icons["stream-alias"].body.as_ptr(), state.icons["stream-esc"].body.as_ptr()));

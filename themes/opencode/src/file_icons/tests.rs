@@ -224,7 +224,7 @@ fn streaming_file_parser_handles_reordered_sections_and_rejects_trailing_tokens(
     // Mappings appearing BEFORE "icons" resolve cleanly once the full object finishes streaming.
     let pack = r#"{
         "unknownSection": {"ignored": [1, 2, 3]},
-        "fileExtensions": { "strx": "stream-ext-icon" },
+        "fileExtensions": { "STRX": "document", "strx": "stream-ext-icon" },
         "folderNames": { "streamdir": ["stream-ext-icon", "folder-open"] },
         "icons": {
             "stream-ext-icon": { "body": "<path d=\"M0 0h16v16H0Z\"/>", "view": 16 }
