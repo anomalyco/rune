@@ -14,7 +14,8 @@ mod phase;
 mod poll;
 mod step;
 
-pub use phase::{PUBLISH_INTERVAL, PublishedPhase, WARMUP_INTERVAL, pick_frozen_process};
+pub(crate) use phase::pick_frozen_process;
+pub use phase::{PUBLISH_INTERVAL, PublishedPhase, WARMUP_INTERVAL};
 pub use step::step_lifecycle;
 
 /// Shared monotonic revision counters carried across `Hidden <-> Visible` transitions.
