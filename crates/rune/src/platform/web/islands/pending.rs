@@ -64,16 +64,20 @@ pub(crate) fn pending_from_app<S: 'static>(
     control: Arc<IslandControl>,
     independent_quit_unmounts: bool,
 ) -> Result<PendingIsland, String> {
-    IslandRegistry::validate_canvas_id(&canvas_id)?;
-    let shared_islands_unsupported = !app.web_islands.is_empty()
-        && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
-    if !app.web_overlays.is_empty() {
-        return Err("web inline islands do not support overlays yet; attach overlays to the main App".into());
+    if let Err(err) = IslandRegistry::validate_canvas_id(&canvas_id) {
+        control.fail(err.clone());
+        return Err(err);
     }
-    super::super::app::PendingApp::check(
-        !app.open || app.on_window.is_some() || app.on_window_released.is_some(),
-        shared_islands_unsupported,
-    )?;
+    if !app.web_overlays.is_empty() {
+        let err = "web inline islands do not support overlays yet; attach overlays to the main App";
+        control.fail(err);
+        super::super::web_math::islands::fail_pending_web_islands(&mut app, err);
+        return Err(err.into());
+    }
+    if let Err(err) = super::super::app::PendingApp::check(&mut app) {
+        control.fail(err.clone());
+        return Err(err);
+    }
     let raw_windows = std::mem::take(&mut app.windows);
     let mut extra_windows = Vec::with_capacity(raw_windows.len());
     for window in raw_windows {
@@ -162,6 +166,8 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
+    let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
+        island.on_frame_drawn.take().map(|f| f as crate::frame::encoded::OnFrameDrawn<S>);
     let shared_for_app = shared.clone();
     let spec_fonts = defaults.fonts;
     let start: StartFn = Box::new(move |_fonts, viewport, env, wake, live_wake| {
@@ -174,6 +180,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
                 rt: sibling,
                 shared_core: shared_for_app,
                 initial_shared: Vec::new(),
+                on_frame_drawn,
             }),
             menus,
             shortcuts,

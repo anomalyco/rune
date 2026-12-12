@@ -32,23 +32,26 @@ impl IslandManager {
             let extra = std::mem::take(&mut pending.extra_windows);
             if let Err(err) = self.registry.borrow_mut().register(pending.id, &pending.canvas_id) {
                 error(&err, None, true, false);
-                pending.control.mark_mounted(false);
+                pending.control.fail(err);
                 continue;
             }
             let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
                 self.registry.borrow_mut().unregister(pending.id);
+                pending.control.fail("document is unavailable");
                 continue;
             };
             let Some(el) = doc.get_element_by_id(&pending.canvas_id) else {
-                error(&format!("canvas #{} not found in document", pending.canvas_id), None, true, false);
+                let msg = format!("canvas #{} not found in document", pending.canvas_id);
+                error(&msg, None, true, false);
                 self.registry.borrow_mut().unregister(pending.id);
-                pending.control.mark_mounted(false);
+                pending.control.fail(msg);
                 continue;
             };
             let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
-                error(&format!("element #{} is not a <canvas>", pending.canvas_id), None, true, false);
+                let msg = format!("element #{} is not a <canvas>", pending.canvas_id);
+                error(&msg, None, true, false);
                 self.registry.borrow_mut().unregister(pending.id);
-                pending.control.mark_mounted(false);
+                pending.control.fail(msg);
                 continue;
             };
             let mut borrowed = page::Borrowed::default();
@@ -62,10 +65,11 @@ impl IslandManager {
             let window = match event_loop.create_window(attrs) {
                 Ok(w) => Arc::new(w),
                 Err(e) => {
-                    error(&e.to_string(), Some(&canvas), true, false);
+                    let msg = e.to_string();
+                    error(&msg, Some(&canvas), true, false);
                     borrowed.give_back();
                     self.registry.borrow_mut().unregister(pending.id);
-                    pending.control.mark_mounted(false);
+                    pending.control.fail(msg);
                     continue;
                 }
             };

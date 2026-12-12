@@ -204,7 +204,7 @@ fn shared_island_try_invoke_on_panic_runs_when_unborrowed_and_skips_when_borrowe
     // returns false cleanly instead of triggering a nested BorrowMutError panic.
     {
         let shared_state = Rc::clone(&island.state);
-        let _active_borrow = shared_state.state.borrow();
+        let _active_borrow = shared_state.borrow();
         assert!(!island.try_invoke_on_panic(&report));
     }
     assert!(seen_log.borrow().is_empty());
@@ -212,7 +212,7 @@ fn shared_island_try_invoke_on_panic_runs_when_unborrowed_and_skips_when_borrowe
     // When state is not borrowed, try_invoke_on_panic invokes App::on_panic with &mut S.
     assert!(island.try_invoke_on_panic(&report));
     assert_eq!(seen_log.borrow().as_slice(), &["[view] boom at src/app.rs:10:5"]);
-    assert_eq!(island.state.state.borrow().seen.as_slice(), &["[view] boom at src/app.rs:10:5"]);
+    assert_eq!(island.state.borrow().seen.as_slice(), &["[view] boom at src/app.rs:10:5"]);
 
     // Without on_panic registered, try_invoke_on_panic returns false cleanly.
     let plain_spec = AppSpec::new("Plain", (320.0, 200.0), State::default, |_, _| el());

@@ -10,6 +10,7 @@ use crate::runtime::Cx;
 static NEXT_ISLAND_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type OnIslandReady = Box<dyn FnMut(&crate::WindowHandle) + Send>;
+pub(crate) type OnIslandFrameDrawn<S> = Box<dyn FnMut(&crate::Runtime<S>) + Send>;
 
 pub(crate) struct IslandControl {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -19,6 +20,7 @@ pub(crate) struct IslandControl {
     unmount_requested: AtomicBool,
     redraw_requested: AtomicBool,
     wake: Mutex<Option<crate::Waker>>,
+    error: Mutex<Option<String>>,
 }
 
 impl IslandControl {
@@ -30,6 +32,7 @@ impl IslandControl {
             unmount_requested: AtomicBool::new(false),
             redraw_requested: AtomicBool::new(false),
             wake: Mutex::new(None),
+            error: Mutex::new(None),
         })
     }
 
@@ -52,7 +55,20 @@ impl IslandControl {
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn mark_mounted(&self, mounted: bool) {
+        if mounted {
+            *crate::sync::lock_unpoisoned(&self.error) = None;
+        }
         self.mounted.store(mounted, Ordering::Release);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn fail(&self, err: impl Into<String>) {
+        *crate::sync::lock_unpoisoned(&self.error) = Some(err.into());
+        self.mounted.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn mount_error(&self) -> Option<String> {
+        crate::sync::lock_unpoisoned(&self.error).clone()
     }
 
     pub(crate) fn is_mounted(&self) -> bool {
@@ -115,6 +131,12 @@ impl IslandHandle {
         self.inner.is_mounted()
     }
 
+    /// Why this island failed to mount (for example, an unsupported app mode, a missing or
+    /// duplicate `<canvas id="…">`, or window creation failure), if mounting failed.
+    pub fn mount_error(&self) -> Option<String> {
+        self.inner.mount_error()
+    }
+
     /// Schedules a redraw on this island's canvas without disturbing sibling islands.
     pub fn request_redraw(&self) {
         if self.inner.unmount_requested.load(Ordering::Acquire) {
@@ -153,6 +175,7 @@ pub struct WebIsland<S> {
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_ready: Option<OnIslandReady>,
+    pub(crate) on_frame_drawn: Option<OnIslandFrameDrawn<S>>,
 }
 
 impl<S: 'static> WebIsland<S> {
@@ -170,6 +193,7 @@ impl<S: 'static> WebIsland<S> {
             on_key: None,
             on_focus: None,
             on_ready: None,
+            on_frame_drawn: None,
         }
     }
 
@@ -227,6 +251,14 @@ impl<S: 'static> WebIsland<S> {
     /// Callback run once after this island presents its first frame.
     pub fn on_ready(mut self, f: impl FnMut(&crate::WindowHandle) + Send + 'static) -> Self {
         self.on_ready = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after each drawn frame of this island with its runtime
+    /// (`Runtime::window_key` identifies this island's `canvas_id`), like
+    /// [`crate::App::on_frame_drawn`].
+    pub fn on_frame_drawn(mut self, f: impl FnMut(&crate::Runtime<S>) + Send + 'static) -> Self {
+        self.on_frame_drawn = Some(Box::new(f));
         self
     }
 }

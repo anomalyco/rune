@@ -3,7 +3,7 @@
 //!
 //! Lives in `platform/web_math` so it compiles on both `wasm32` and native `cargo test`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,9 +13,13 @@ use crate::edit::KeyEvent;
 use crate::el::Tx;
 use crate::runtime::{AppDriver, AppRefMut, Runtime, RuntimeCore, RuntimeHooks};
 use crate::text::TextSystem;
-use crate::{Env, Waker};
+use crate::{App, Env, Waker};
 
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Error reported when a web app configures shared-state islands alongside an incompatible mode.
+pub(crate) const SHARED_ISLANDS_UNSUPPORTED_ERR: &str =
+    "web shared-state islands do not support custom compositors or playground";
 
 /// Single-threaded shared state cell owned by a primary web app and all of its shared-state
 /// [`WebIsland<S>`] canvases.
@@ -23,7 +27,7 @@ type MutateHook = Box<dyn Fn(u64)>;
 
 pub(crate) struct SharedStateCell<S: 'static> {
     group_id: u64,
-    pub(crate) state: RefCell<S>,
+    state: RefCell<Option<S>>,
     version: Cell<u64>,
     on_mutate: RefCell<Option<MutateHook>>,
 }
@@ -32,10 +36,39 @@ impl<S: 'static> SharedStateCell<S> {
     pub(crate) fn new(state: S) -> Self {
         Self {
             group_id: NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed),
-            state: RefCell::new(state),
+            state: RefCell::new(Some(state)),
             version: Cell::new(1),
             on_mutate: RefCell::new(None),
         }
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn borrow(&self) -> Ref<'_, S> {
+        Ref::map(self.state.borrow(), |opt| {
+            opt.as_ref().expect("shared island state is currently lent")
+        })
+    }
+
+    pub(crate) fn borrow_mut(&self) -> RefMut<'_, S> {
+        RefMut::map(self.state.borrow_mut(), |opt| {
+            opt.as_mut().expect("shared island state is currently lent")
+        })
+    }
+
+    pub(crate) fn try_borrow_mut(&self) -> Option<RefMut<'_, S>> {
+        let guard = self.state.try_borrow_mut().ok()?;
+        RefMut::filter_map(guard, Option::as_mut).ok()
+    }
+
+    pub(crate) fn take_state(&self) -> S {
+        self.state
+            .borrow_mut()
+            .take()
+            .expect("shared island state is currently lent")
+    }
+
+    pub(crate) fn restore_state(&self, state: S) {
+        *self.state.borrow_mut() = Some(state);
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -79,13 +112,13 @@ pub(crate) struct SharedIslandDefaults {
 
 /// One web island's retained `RuntimeCore` coupled to a shared `Rc<SharedStateCell<S>>`.
 pub(crate) struct SharedIslandRuntime<S: 'static> {
-    pub(crate) core: RuntimeCore,
+    core: Option<RuntimeCore>,
     pub(crate) state: Rc<SharedStateCell<S>>,
     seen_version: u64,
     poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
-    hooks: RuntimeHooks<S>,
+    hooks: Option<RuntimeHooks<S>>,
     shared: Option<Arc<Shared<S>>>,
     defaults: SharedIslandDefaults,
     #[cfg(debug_assertions)]
@@ -106,13 +139,13 @@ impl<S: 'static> SharedIslandRuntime<S> {
         let state = Rc::new(SharedStateCell::new(state));
         let seen_version = state.version();
         Self {
-            core,
+            core: Some(core),
             state,
             seen_version,
             poll,
             on_key,
             on_quit: None,
-            hooks,
+            hooks: Some(hooks),
             shared: Some(shared),
             defaults,
             #[cfg(debug_assertions)]
@@ -154,13 +187,13 @@ impl<S: 'static> SharedIslandRuntime<S> {
         hooks.on_focus = island.on_focus;
         let seen_version = state.version();
         Self {
-            core,
+            core: Some(core),
             state,
             seen_version,
             poll: None,
             on_key: island.on_key,
             on_quit: None,
-            hooks,
+            hooks: Some(hooks),
             shared: None,
             defaults,
             #[cfg(debug_assertions)]
@@ -192,26 +225,72 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 
     pub(crate) fn rt(&self) -> &RuntimeCore {
-        &self.core
+        self.core
+            .as_ref()
+            .expect("shared island core is lent to a temporary Runtime<S>")
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn rt_mut(&mut self) -> &mut RuntimeCore {
-        &mut self.core
+        self.core
+            .as_mut()
+            .expect("shared island core is lent to a temporary Runtime<S>")
+    }
+
+    /// Temporarily reassembles a `Runtime<S>` for APIs that require `&Runtime<S>`
+    /// (`App::on_frame_drawn`, `WebIsland::on_frame_drawn`) without allocating or building a
+    /// placeholder `TextSystem`, restoring `core`, `hooks`, and `state` even if `f` unwinds.
+    pub(crate) fn with_runtime_temporarily<R>(&mut self, f: impl FnOnce(&Runtime<S>) -> R) -> R {
+        struct Guard<'a, S: 'static> {
+            slot: &'a mut SharedIslandRuntime<S>,
+            rt: Option<Runtime<S>>,
+        }
+        impl<S: 'static> Drop for Guard<'_, S> {
+            fn drop(&mut self) {
+                if let Some(rt) = self.rt.take() {
+                    let (core, state, poll, on_key, hooks) = rt.into_parts();
+                    self.slot.core = Some(core);
+                    self.slot.poll = poll;
+                    self.slot.on_key = on_key;
+                    self.slot.hooks = Some(hooks);
+                    self.slot.state.restore_state(state);
+                }
+            }
+        }
+        // Take shared state before moving out this island's core and hooks: if a sibling already
+        // lent the shared state, `take_state` panics while leaving this island whole.
+        assert!(
+            self.core.is_some() && self.hooks.is_some(),
+            "shared island runtime is already lent",
+        );
+        let state = self.state.take_state();
+        let core = self.core.take().expect("shared island core is already lent");
+        let hooks = self.hooks.take().expect("shared island hooks are already lent");
+        let rt = Runtime::from_parts(core, state, self.poll, self.on_key, hooks);
+        let guard = Guard { slot: self, rt: Some(rt) };
+        f(guard.rt.as_ref().expect("temporary runtime present"))
     }
 
     pub(crate) fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         let mut mutated = false;
         {
-            let mut state = self.state.state.borrow_mut();
+            let core = self
+                .core
+                .as_mut()
+                .expect("shared island core is lent to a temporary Runtime<S>");
+            let hooks = self
+                .hooks
+                .as_mut()
+                .expect("shared island hooks are lent to a temporary Runtime<S>");
+            let mut state = self.state.borrow_mut();
             let mut driver = AppRefMut {
                 state: &mut *state,
                 poll: self.poll,
                 on_key: self.on_key,
-                hooks: &mut self.hooks,
+                hooks,
                 state_mutated: Some(&mut mutated),
             };
-            f(&mut self.core, &mut driver);
+            f(core, &mut driver);
         }
         if mutated {
             self.seen_version = self.state.bump();
@@ -228,31 +307,39 @@ impl<S: 'static> SharedIslandRuntime<S> {
             return false;
         }
         let mut any_changed = false;
+        let core = self
+            .core
+            .as_mut()
+            .expect("shared island core is lent to a temporary Runtime<S>");
+        let hooks = self
+            .hooks
+            .as_mut()
+            .expect("shared island hooks are lent to a temporary Runtime<S>");
         for update in updates {
-            let mut state = self.state.state.borrow_mut();
+            let mut state = self.state.borrow_mut();
             let mut mutated = false;
             let mut app = AppRefMut {
                 state: &mut *state,
                 poll: self.poll,
                 on_key: self.on_key,
-                hooks: &mut self.hooks,
+                hooks: &mut *hooks,
                 state_mutated: Some(&mut mutated),
             };
-            let (mut one, stall) = self.core.begin_update(&app);
-            if self.core.panic_recovery_enabled() {
-                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core.panic_location_capture_enabled());
+            let (mut one, stall) = core.begin_update(&app);
+            if core.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
-                    Ok(changed) => { self.core.finish_update(&mut app, stall, one, changed, false); }
+                    Ok(changed) => { core.finish_update(&mut app, stall, one, changed, false); }
                     Err(payload) => {
                         drop(one);
                         stall.end_named("an `update` closure");
-                        self.core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                        core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
                         mutated = true;
                     }
                 }
             } else {
                 let changed = update(app.state, &mut one);
-                self.core.finish_update(&mut app, stall, one, changed, false);
+                core.finish_update(&mut app, stall, one, changed, false);
             }
             if mutated {
                 any_changed = true;
@@ -267,20 +354,26 @@ impl<S: 'static> SharedIslandRuntime<S> {
     /// Invokes `App::on_panic` with `&mut S` and a fresh `Tx` when configured and when `S` is
     /// not currently borrowed on the panicking call stack. Returns `true` if the callback ran.
     pub(crate) fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
-        if self.hooks.on_panic.is_none() {
+        let Some(core) = self.core.as_mut() else {
+            return false;
+        };
+        let Some(hooks) = self.hooks.as_mut() else {
+            return false;
+        };
+        if hooks.on_panic.is_none() {
             return false;
         }
-        let Ok(mut state) = self.state.state.try_borrow_mut() else {
+        let Some(mut state) = self.state.try_borrow_mut() else {
             return false;
         };
         let mut app = AppRefMut {
             state: &mut *state,
             poll: self.poll,
             on_key: self.on_key,
-            hooks: &mut self.hooks,
+            hooks,
             state_mutated: None,
         };
-        self.core.invoke_on_panic(&mut app, report);
+        core.invoke_on_panic(&mut app, report);
         true
     }
 
@@ -292,7 +385,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             return false;
         }
         self.seen_version = cur;
-        self.core.invalidate();
+        self.rt_mut().invalidate();
         true
     }
 
@@ -307,32 +400,45 @@ impl<S: 'static> SharedIslandRuntime<S> {
     pub(crate) fn run_on_quit(&mut self) -> bool {
         let Some(f) = self.on_quit else { return false };
         let mut mutated = false;
-        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
-            let mut state = self.state.state.borrow_mut();
-            let mut app = AppRefMut {
-                state: &mut *state,
-                poll: self.poll,
-                on_key: self.on_key,
-                hooks: &mut self.hooks,
-                state_mutated: Some(&mut mutated),
-            };
-            let (mut one, stall) = self.core.begin_update(&app);
-            if self.core.panic_recovery_enabled() {
-                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core.panic_location_capture_enabled());
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
-                    Ok(()) => { self.core.finish_update(&mut app, stall, one, true, false); }
-                    Err(payload) => {
-                        drop(one);
-                        stall.end_named("an `on_quit` hook");
-                        self.core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
-                        mutated = true;
+        {
+            let core = self
+                .core
+                .as_mut()
+                .expect("shared island core is lent to a temporary Runtime<S>");
+            let hooks = self
+                .hooks
+                .as_mut()
+                .expect("shared island hooks are lent to a temporary Runtime<S>");
+            let state_cell = &self.state;
+            let poll = self.poll;
+            let on_key = self.on_key;
+            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
+                let mut state = state_cell.borrow_mut();
+                let mut app = AppRefMut {
+                    state: &mut *state,
+                    poll,
+                    on_key,
+                    hooks,
+                    state_mutated: Some(&mut mutated),
+                };
+                let (mut one, stall) = core.begin_update(&app);
+                if core.panic_recovery_enabled() {
+                    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
+                        Ok(()) => { core.finish_update(&mut app, stall, one, true, false); }
+                        Err(payload) => {
+                            drop(one);
+                            stall.end_named("an `on_quit` hook");
+                            core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                            mutated = true;
+                        }
                     }
+                } else {
+                    f(app.state, &mut one);
+                    core.finish_update(&mut app, stall, one, true, false);
                 }
-            } else {
-                f(app.state, &mut one);
-                self.core.finish_update(&mut app, stall, one, true, false);
-            }
-        });
+            });
+        }
         if mutated {
             self.seen_version = self.state.bump();
         }
@@ -346,8 +452,77 @@ impl<S: 'static> SharedIslandRuntime<S> {
     #[cfg(debug_assertions)]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn save_dev_state(&self) -> Option<Vec<u8>> {
-        self.dev_state.as_ref().map(|ds| ds.save(&self.state.state.borrow()))
+        self.dev_state.as_ref().map(|ds| ds.save(&self.state.borrow()))
     }
+}
+
+/// Whether a web `App<S>` should run through `SharedWebApp<S>` so `App::web_island` and
+/// `AppHandle::mount_web_island` share live state `S` across sibling canvases.
+pub(crate) fn app_uses_shared_islands<S: 'static>(app: &App<S>) -> bool {
+    app.compositor.is_none() && app.playground.is_none()
+}
+
+/// Human-readable reason an app running on `TypedWebApp<S>` cannot host shared-state islands.
+pub(crate) fn unsupported_islands_reason<S: 'static>(app: &App<S>) -> &'static str {
+    match (app.compositor.is_some(), app.playground.is_some()) {
+        (true, true) => "custom compositor and playground",
+        (true, false) => "custom compositor",
+        (false, true) => "playground",
+        (false, false) => "this app mode",
+    }
+}
+
+/// Marks every pre-queued shared-state island handle on `app` (both `App::web_island` and
+/// pre-startup `AppHandle::mount_web_island`) as failed with `err`.
+pub(crate) fn fail_pending_web_islands<S: 'static>(app: &mut App<S>, err: &str) {
+    for (_, handle) in &app.web_islands {
+        handle.inner.fail(err);
+    }
+    for (_, handle) in app.shared.take_web_islands() {
+        handle.inner.fail(err);
+    }
+}
+
+/// Validates that `app` can start on web, failing any pre-queued `IslandHandle`s when startup
+/// rejects shared-state islands or unsupported window modes.
+pub(crate) fn check_pending_web_app<S: 'static>(app: &mut App<S>) -> Result<(), String> {
+    let unsupported_window_mode =
+        !app.open || app.on_window.is_some() || app.on_window_released.is_some();
+    let shared_islands_unsupported =
+        (!app.web_islands.is_empty() || app.shared.has_web_islands())
+            && !app_uses_shared_islands(app);
+    let res = if unsupported_window_mode {
+        Err("web does not support windowless apps or native window hooks".into())
+    } else if shared_islands_unsupported {
+        Err(SHARED_ISLANDS_UNSUPPORTED_ERR.into())
+    } else {
+        Ok(())
+    };
+    if let Err(err) = &res {
+        fail_pending_web_islands(app, err);
+    }
+    res
+}
+
+/// Drains dynamically queued `WebIsland<S>` requests on an app whose mode (`custom compositor`
+/// or `playground`) cannot host shared-state islands, marks each handle failed, and invokes
+/// `report(canvas_id, message)` so the host surfaces the error loudly.
+pub(crate) fn reject_queued_web_islands<S: 'static>(
+    shared: &Shared<S>,
+    reason: &str,
+    mut report: impl FnMut(&str, &str),
+) -> usize {
+    let queued = shared.take_web_islands();
+    let count = queued.len();
+    for (island, handle) in queued {
+        let msg = format!(
+            "cannot mount web island #{}: web shared-state islands do not support {reason}",
+            island.canvas_id,
+        );
+        handle.inner.fail(msg.clone());
+        report(&island.canvas_id, &msg);
+    }
+    count
 }
 
 /// Pure-Rust registry tracking mounted web canvas IDs, duplicate-canvas rejection, and whether
