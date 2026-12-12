@@ -123,7 +123,7 @@ pub(super) trait WebApp {
     fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> { Vec::new() }
     fn run_on_quit(&mut self);
     #[cfg(debug_assertions)]
-    fn save_dev_state(&self) -> Option<Vec<u8>>;
+    fn save_dev_state(&mut self) -> Option<Vec<u8>>;
 }
 
 impl dyn WebApp + '_ {
@@ -140,8 +140,8 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.frame(app, dt))
     }
 
-    pub(super) fn covered_wake(&mut self) {
-        self.driver(|rt, app| { rt.covered_wake(app); });
+    pub(super) fn covered_wake(&mut self) -> bool {
+        self.driver(|rt, app| rt.covered_wake(app))
     }
 
     pub(super) fn poll_hidden(&mut self) -> bool {
@@ -375,7 +375,7 @@ impl<S: 'static> TypedWebApp<S> {
             rt.core_mut().host.web_automation = automation;
             let menus = crate::native_menu::MenuGuard::attach(&shared, false);
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
-            let boxed: Box<dyn WebApp> = if use_shared {
+            let mut boxed: Box<dyn WebApp> = if use_shared {
                 let shared_core = shared.core.clone();
                 let defaults = super::web_math::islands::SharedIslandDefaults {
                     fonts: spec_fonts,
@@ -411,6 +411,18 @@ impl<S: 'static> TypedWebApp<S> {
                     dev_state,
                 })
             };
+            // Drain updates queued before launch (matching native `Host::resume::drain_startup`)
+            // so initial state `S` and `Tx::wake_after` / `Tx::wake_at` deadlines land before
+            // Frame 0 commits for both primary web apps and web islands.
+            {
+                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                super::super::web_math::drain_web_startup_updates(
+                    &shortcuts,
+                    &mut *boxed,
+                    |app| app.drain_updates(),
+                    |app| app.rt_mut().schedule_pending_wakes(),
+                );
+            }
             StartedWebApp {
                 app: boxed,
                 menus,
@@ -518,26 +530,21 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
 
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let (core, mut driver) = self.rt.split_mut();
-        f(core, &mut driver);
+        self.rt.with_scoped_driver(|core, driver| f(core, driver));
     }
 
     fn drain_updates(&mut self) -> bool {
-        let updates = self.shared.take_updates();
-        let had_updates = !updates.is_empty();
-        for update in updates {
-            self.rt.update_if(update);
-        }
-        had_updates
+        super::super::web_math::drain_runtime_updates(&mut self.rt, &self.shared)
     }
 
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
-        let (core, mut driver) = self.rt.split_mut();
-        if !driver.has_on_panic() {
-            return false;
-        }
-        core.invoke_on_panic(&mut driver, report);
-        true
+        self.rt.with_scoped_driver(|core, driver| {
+            if !driver.has_on_panic() {
+                return false;
+            }
+            core.invoke_on_panic(driver, report);
+            true
+        })
     }
 
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
@@ -555,7 +562,8 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
-        crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
+        let compositor = self.compositor.as_deref_mut();
+        self.rt.in_turn_scope(|rt| crate::frame::compositor::render(compositor, rt, args))
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -566,7 +574,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn inspect_frame(&mut self) {
         if let Some(hook) = self.on_frame_drawn.as_mut() {
-            hook(&self.rt);
+            self.rt.in_turn_scope(|rt| hook(rt));
         }
     }
 
@@ -597,8 +605,9 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     #[cfg(debug_assertions)]
-    fn save_dev_state(&self) -> Option<Vec<u8>> {
-        self.dev_state.as_ref().map(|ds| ds.save(&self.rt.state))
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> {
+        let ds = self.dev_state.as_ref()?;
+        self.rt.in_turn_scope(|rt| Some(ds.save(&rt.state)))
     }
 }
 
@@ -651,5 +660,5 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
             .collect()
     }
     #[cfg(debug_assertions)]
-    fn save_dev_state(&self) -> Option<Vec<u8>> { self.rt.save_dev_state() }
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> { self.rt.save_dev_state() }
 }

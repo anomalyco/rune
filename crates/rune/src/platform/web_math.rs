@@ -513,7 +513,22 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     let spec_fonts = app.spec.fonts;
     let (spec, mut state, shared, runtime) = app.into_parts(None);
     if let (Some(ds), Some(bytes)) = (&dev_state, restored_dev_state) {
-        ds.restore(&mut state, bytes);
+        if let Some(scope) = runtime.turn_scope {
+            struct ScopeGuard<'a, S: 'static> {
+                state: &'a mut S,
+                scope: crate::app::TurnScope<S>,
+            }
+            impl<S: 'static> Drop for ScopeGuard<'_, S> {
+                fn drop(&mut self) {
+                    self.scope.leave(self.state, None);
+                }
+            }
+            scope.enter(&mut *state, None);
+            let guard = ScopeGuard { state: &mut *state, scope };
+            ds.restore(guard.state, bytes);
+        } else {
+            ds.restore(&mut state, bytes);
+        }
     }
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;
@@ -571,6 +586,41 @@ pub(crate) fn start_web_runtime<S: 'static>(
         rt.track_marks = compositor.is_some();
         (*rt, shared, compositor, on_frame_drawn, spec_fonts)
     }
+}
+
+/// Drains all queued `AppHandle::update` / `update_if` closures from `shared` into `rt`,
+/// returning whether any updates were present.
+pub(crate) fn drain_runtime_updates<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> bool {
+    let updates = shared.take_updates();
+    let had_updates = !updates.is_empty();
+    for update in updates {
+        rt.update_if(update);
+    }
+    had_updates
+}
+
+/// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on
+/// `target` under `shortcuts.receiving()`, then latches any pending `Tx::wake_after` /
+/// `Tx::wake_at` deadlines onto the runtime clock so they arm `ControlFlow::WaitUntil` before
+/// Frame 0 commits (matching native `Host::resume`'s `drain_startup`).
+pub(crate) fn drain_web_startup_updates<T: ?Sized>(
+    shortcuts: &crate::shortcuts::Guard,
+    target: &mut T,
+    drain_updates: impl FnOnce(&mut T) -> bool,
+    schedule_pending_wakes: impl FnOnce(&mut T),
+) -> bool {
+    shortcuts.drain();
+    let had_updates = {
+        let _receiving = shortcuts.receiving();
+        drain_updates(target)
+    };
+    if had_updates {
+        schedule_pending_wakes(target);
+    }
+    had_updates
 }
 
 /// Chooses the web touch hold policy from whether the browser dispatches live touch

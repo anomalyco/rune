@@ -551,3 +551,431 @@ fn start_web_runtime_honors_window_options_transparent() {
     assert!(via_builder.core().transparent, "App::transparent(true) propagates to web runtime");
     assert_eq!(via_builder.clear_color(), [0.0; 4], "App::transparent(true) clears to transparent black");
 }
+
+#[test]
+fn drain_web_startup_updates_applies_pre_start_state_and_latches_wake_after_before_frame_0() {
+    #[derive(Default)]
+    struct StartupState {
+        count: u32,
+        checked: bool,
+    }
+
+    let wake: crate::Waker = std::sync::Arc::new(|| {});
+    let make_app = || {
+        let spec = crate::AppSpec::new(
+            "Startup",
+            (320.0, 200.0),
+            StartupState::default,
+            |s, _| crate::el().w_full().h_full().child(crate::text(format!("count={}", s.count))),
+        );
+        crate::App::new(spec)
+    };
+
+    // 1. Plain Runtime<S> path (primary web app or independent island).
+    let app = make_app();
+    let handle = app.handle();
+    handle.update(|s, _| {
+        s.count += 3;
+    });
+    handle.update_if(|s, tx| {
+        s.checked = true;
+        tx.wake_after(std::time::Duration::from_millis(250));
+        false
+    });
+
+    let (mut rt, shared, _, _, _) = start_web_runtime(
+        app,
+        (320.0, 200.0),
+        crate::Env::new(true, 1.0),
+        wake.clone(),
+        wake.clone(),
+    );
+    let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.clone(), true, false);
+    assert_eq!(rt.state.count, 0, "pre-start updates wait until startup drain");
+    assert_eq!(rt.wake_deadline(), None);
+
+    let had = drain_web_startup_updates(
+        &shortcuts,
+        &mut rt,
+        |rt| drain_runtime_updates(rt, &shared),
+        |rt| rt.core_mut().schedule_pending_wakes(),
+    );
+    assert!(had, "startup drain must report queued pre-start updates");
+    assert_eq!(rt.state.count, 3, "pre-start AppHandle::update applies to initial state S before Frame 0");
+    assert!(rt.state.checked, "pre-start AppHandle::update_if(false) applies before Frame 0");
+    let due = rt
+        .wake_deadline()
+        .expect("pre-start Tx::wake_after must latch onto wake_deadline before Frame 0");
+    assert!((due - 0.25).abs() < 1e-6, "expected 0.25s deadline before Frame 0, got {due}");
+
+    assert!(
+        !drain_web_startup_updates(
+            &shortcuts,
+            &mut rt,
+            |rt| drain_runtime_updates(rt, &shared),
+            |rt| rt.core_mut().schedule_pending_wakes(),
+        ),
+        "second startup drain is a no-op once pre-start updates are consumed"
+    );
+
+    // Frame 0 renders with the pre-start state and keeps the future deadline armed.
+    rt.frame(0.0);
+    assert_eq!(rt.state.count, 3);
+    assert_eq!(rt.wake_deadline(), Some(due));
+
+    // 2. SharedIslandRuntime<S> path (primary app with shared web islands).
+    let shared_app = make_app();
+    let shared_handle = shared_app.handle();
+    shared_handle.update(|s, _| {
+        s.count += 7;
+    });
+    shared_handle.update_if(|s, tx| {
+        s.checked = true;
+        tx.wake_after(std::time::Duration::from_millis(400));
+        false
+    });
+
+    let (rt, shared, _, _, spec_fonts) = start_web_runtime(
+        shared_app,
+        (320.0, 200.0),
+        crate::Env::new(true, 1.0),
+        wake.clone(),
+        wake.clone(),
+    );
+    let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, true, false);
+    let defaults = islands::SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+    };
+    let mut primary = islands::SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    let had_shared = drain_web_startup_updates(
+        &shortcuts,
+        &mut primary,
+        |rt| rt.drain_updates(),
+        |rt| rt.rt_mut().schedule_pending_wakes(),
+    );
+    assert!(had_shared);
+    let (count, checked) = primary.with_runtime_temporarily(|rt| (rt.state.count, rt.state.checked));
+    assert_eq!(count, 7);
+    assert!(checked);
+    let shared_due = primary
+        .rt()
+        .wake_deadline()
+        .expect("shared island pre-start Tx::wake_after must latch before Frame 0");
+    assert!((shared_due - 0.4).abs() < 1e-6, "expected 0.4s deadline, got {shared_due}");
+}
+
+#[test]
+fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_in_canvas() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum At {
+        Home,
+        Out,
+    }
+
+    struct Vault {
+        at: At,
+        projects: Vec<u32>,
+        enters: u32,
+        leaves: u32,
+        seen_in_view: Vec<usize>,
+        seen_in_poll: Vec<usize>,
+        seen_in_quit: Option<usize>,
+    }
+
+    impl Vault {
+        fn new() -> Rc<RefCell<Self>> {
+            Rc::new(RefCell::new(Self {
+                at: At::Home,
+                projects: Vec::new(),
+                enters: 0,
+                leaves: 0,
+                seen_in_view: Vec::new(),
+                seen_in_poll: Vec::new(),
+                seen_in_quit: None,
+            }))
+        }
+    }
+
+    struct VaultState {
+        vault: Rc<RefCell<Vault>>,
+        projects: Vec<u32>,
+    }
+
+    thread_local! {
+        static TEST_VAULT: RefCell<Option<Rc<RefCell<Vault>>>> = const { RefCell::new(None) };
+    }
+
+    fn init_vault_state() -> VaultState {
+        let vault = TEST_VAULT.with(|slot| Rc::clone(slot.borrow().as_ref().expect("test vault")));
+        VaultState { vault, projects: Vec::new() }
+    }
+
+    fn enter_vault(s: &mut VaultState) {
+        let mut v = s.vault.borrow_mut();
+        assert_eq!(v.at, At::Home, "turn_scope enter must never nest or run while already Out");
+        std::mem::swap(&mut s.projects, &mut v.projects);
+        v.at = At::Out;
+        v.enters += 1;
+    }
+
+    fn leave_vault(s: &mut VaultState) {
+        let mut v = s.vault.borrow_mut();
+        assert_eq!(v.at, At::Out, "turn_scope leave must match an active enter");
+        std::mem::swap(&mut s.projects, &mut v.projects);
+        v.at = At::Home;
+        v.leaves += 1;
+    }
+
+    fn poll_load(s: &mut VaultState, _: f64, _: &mut crate::Tx) -> bool {
+        let mut v = s.vault.borrow_mut();
+        assert_eq!(v.at, At::Out, "poll must run inside turn_scope");
+        if s.projects.is_empty() {
+            s.projects.extend([1, 2, 3]);
+            v.seen_in_poll.push(s.projects.len());
+            true
+        } else {
+            v.seen_in_poll.push(s.projects.len());
+            false
+        }
+    }
+
+    fn view_vault(s: &VaultState, _: &mut crate::Cx<VaultState>) -> crate::El {
+        let mut v = s.vault.borrow_mut();
+        assert_eq!(v.at, At::Out, "view must run inside turn_scope");
+        v.seen_in_view.push(s.projects.len());
+        crate::el().w_full().h_full().child(crate::text(format!("n={}", s.projects.len())))
+    }
+
+    fn on_quit_vault(s: &mut VaultState, _: &mut crate::Tx) {
+        let mut v = s.vault.borrow_mut();
+        assert_eq!(v.at, At::Out, "on_quit must run inside turn_scope");
+        v.seen_in_quit = Some(s.projects.len());
+    }
+
+    let wake: crate::Waker = Arc::new(|| {});
+
+    // 1. TypedWebApp path: setup -> with_scoped_driver -> drain_runtime_updates -> with_scoped_driver.
+    {
+        let vault = Vault::new();
+        TEST_VAULT.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&vault)));
+        let mut spec = crate::AppSpec::new("Typed", (320.0, 200.0), init_vault_state, view_vault);
+        spec.setup = Some(|s, _| {
+            assert_eq!(s.vault.borrow().at, At::Out, "AppSpec::setup must run inside turn_scope");
+            s.projects.push(0);
+        });
+        spec.poll = Some(poll_load);
+        let app = crate::App::new(spec).turn_scope(enter_vault, leave_vault);
+        let handle = app.handle();
+        let (mut rt, shared, _, _, _) = start_web_runtime(
+            app,
+            (320.0, 200.0),
+            crate::Env::new(true, 1.0),
+            wake.clone(),
+            wake.clone(),
+        );
+        assert_eq!(vault.borrow().at, At::Home);
+        assert_eq!(vault.borrow().projects, [0], "setup() writes must land in Vault for Frame 0");
+
+        // Frame 0 via with_scoped_driver sees [0] from setup() and swaps back into Vault on leave.
+        rt.with_scoped_driver(|core, driver| {
+            core.frame(driver, 0.0);
+        });
+        assert_eq!(vault.borrow().at, At::Home);
+        assert_eq!(vault.borrow().projects, [0]);
+        assert!(rt.state.projects.is_empty(), "state swapped back to Vault between turns");
+
+        // update_if runs inside turn_scope, sees [0], pushes 4, swaps [0, 4] home.
+        handle.update_if(|s, _| {
+            assert_eq!(s.projects, [0]);
+            s.projects.push(4);
+            true
+        });
+        assert!(drain_runtime_updates(&mut rt, &shared));
+        assert_eq!(vault.borrow().at, At::Home);
+        assert_eq!(vault.borrow().projects, [0, 4]);
+
+        // Subsequent with_scoped_driver (Frame 1) sees [0, 4], never wiped empty!
+        rt.with_scoped_driver(|core, driver| {
+            core.frame(driver, 1.0 / 60.0);
+        });
+        let v = vault.borrow();
+        assert_eq!(v.at, At::Home);
+        assert_eq!(v.enters, v.leaves);
+        assert_eq!(v.enters, 4);
+        assert_eq!(v.projects, [0, 4]);
+        assert_eq!(v.seen_in_poll, [1, 2]);
+        assert_eq!(v.seen_in_view, [1, 2]);
+    }
+
+    // 2. SharedIslandRuntime path (default web host + sibling island):
+    //    with_driver -> drain_updates -> with_driver -> with_runtime_temporarily -> sibling -> on_quit.
+    {
+        let vault = Vault::new();
+        TEST_VAULT.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&vault)));
+        let mut spec = crate::AppSpec::new("Island", (320.0, 200.0), init_vault_state, view_vault);
+        spec.poll = Some(poll_load);
+        let app = crate::App::new(spec)
+            .turn_scope(enter_vault, leave_vault)
+            .on_quit(on_quit_vault);
+        let handle = app.handle();
+        let (rt, shared, _, _, spec_fonts) = start_web_runtime(
+            app,
+            (320.0, 200.0),
+            crate::Env::new(true, 1.0),
+            wake.clone(),
+            wake.clone(),
+        );
+        let defaults = islands::SharedIslandDefaults {
+            fonts: spec_fonts,
+            families: ("", ""),
+            srgb_blend: false,
+            test_id_attribute: None,
+            web_automation: false,
+            keep_awake: false,
+        };
+        let mut primary = islands::SharedIslandRuntime::from_primary(
+            rt,
+            shared,
+            defaults,
+            #[cfg(debug_assertions)]
+            None,
+        )
+        .with_on_quit(Some(on_quit_vault));
+        let sibling_spec = crate::WebIsland::new("sibling", view_vault).size((200.0, 100.0));
+        let mut sibling = primary.spawn_sibling(
+            &sibling_spec,
+            (200.0, 100.0),
+            crate::Env::new(true, 1.0),
+            wake.clone(),
+        );
+
+        primary.with_driver(&mut |core, driver| {
+            core.frame(driver, 0.0);
+        });
+        assert_eq!(vault.borrow().at, At::Home);
+        assert_eq!(vault.borrow().projects, [1, 2, 3]);
+
+        handle.update_if(|s, _| {
+            assert_eq!(s.projects, [1, 2, 3]);
+            s.projects.push(4);
+            true
+        });
+        assert!(primary.drain_updates());
+        assert_eq!(vault.borrow().at, At::Home);
+        assert_eq!(vault.borrow().projects, [1, 2, 3, 4]);
+
+        primary.with_driver(&mut |core, driver| {
+            core.frame(driver, 1.0 / 60.0);
+        });
+        primary.with_runtime_temporarily(|rt| {
+            assert_eq!(rt.state.projects, [1, 2, 3, 4]);
+        });
+        sibling.with_driver(&mut |core, driver| {
+            core.frame(driver, 0.0);
+        });
+        assert!(primary.run_on_quit());
+
+        let v = vault.borrow();
+        assert_eq!(v.at, At::Home);
+        assert_eq!(v.enters, v.leaves);
+        assert_eq!(v.enters, 6);
+        assert_eq!(v.projects, [1, 2, 3, 4]);
+        assert_eq!(v.seen_in_poll, [3, 4]);
+        assert_eq!(v.seen_in_view, [3, 4, 4]);
+        assert_eq!(v.seen_in_quit, Some(4));
+    }
+
+    // 3. InCanvasWindow + InCanvasOverlay paths inside InCanvasManager.
+    {
+        let mut mgr = in_canvas::InCanvasManager::new(
+            "main",
+            (600.0, 400.0),
+            1.0,
+            true,
+            wake.clone(),
+            wake.clone(),
+        );
+
+        let win_vault = Vault::new();
+        TEST_VAULT.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&win_vault)));
+        let mut win_spec = crate::AppSpec::new("SubWin", (240.0, 160.0), init_vault_state, view_vault);
+        win_spec.poll = Some(poll_load);
+        let win_app = crate::App::new(win_spec).turn_scope(enter_vault, leave_vault);
+        let win_handle = win_app.handle();
+        assert!(
+            mgr.open_spec(crate::AnyWindowSpec::from(crate::WindowSpec::from_app("sub", win_app)))
+                .is_some()
+        );
+
+        let ov_vault = Vault::new();
+        let mut ov_spec = crate::OverlaySpec::new("hud", (200.0, 80.0), view_vault);
+        ov_spec.setup = Some(|s, _| {
+            assert_eq!(s.vault.borrow().at, At::Out, "overlay setup must run inside turn_scope");
+            s.projects.push(99);
+        });
+        ov_spec.runtime.turn_scope = Some(crate::app::TurnScope::Simple {
+            enter: enter_vault,
+            leave: leave_vault,
+        });
+        let (pending_ov, ov_handle) = in_canvas::PendingWebOverlay::new(
+            ov_spec,
+            VaultState { vault: Rc::clone(&ov_vault), projects: Vec::new() },
+            &in_canvas::WebOverlayDefaults::default(),
+        );
+        mgr.add_overlay(pending_ov);
+        assert_eq!(ov_vault.borrow().at, At::Home);
+        assert_eq!(ov_vault.borrow().projects, [99]);
+
+        ov_handle.show();
+        ov_handle.update(|s, _| {
+            assert_eq!(s.projects, [99]);
+            s.projects.push(100);
+        });
+
+        let _ = mgr.drain_all(None);
+        let _ = mgr.step_all(0.0);
+        assert_eq!(win_vault.borrow().at, At::Home);
+        assert_eq!(win_vault.borrow().projects, [1, 2, 3]);
+        assert_eq!(ov_vault.borrow().at, At::Home);
+        assert_eq!(ov_vault.borrow().projects, [99, 100]);
+
+        win_handle.update_if(|s, _| {
+            assert_eq!(s.projects, [1, 2, 3]);
+            s.projects.push(4);
+            true
+        });
+        let _ = mgr.drain_all(None);
+        let _ = mgr.step_all(1.0 / 60.0);
+
+        let wv = win_vault.borrow();
+        assert_eq!(wv.at, At::Home);
+        assert_eq!(wv.enters, wv.leaves);
+        assert_eq!(wv.projects, [1, 2, 3, 4]);
+        assert_eq!(wv.seen_in_poll, [3, 4]);
+        assert_eq!(wv.seen_in_view, [3, 4]);
+
+        let ov = ov_vault.borrow();
+        assert_eq!(ov.at, At::Home);
+        assert_eq!(ov.enters, ov.leaves);
+        assert_eq!(ov.projects, [99, 100]);
+        assert!(!ov.seen_in_view.is_empty());
+        assert!(ov.seen_in_view.iter().all(|&n| n == 2));
+    }
+
+    TEST_VAULT.with(|slot| *slot.borrow_mut() = None);
+}

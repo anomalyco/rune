@@ -87,7 +87,7 @@ fn hidden_suspended_and_occluded_tabs_never_suppress_wait_until_timers() {
     // WindowEvent::Occluded(true) transitions Armed -> Occluded so timers are never suppressed
     // and timer expiry runs covered_wake() instead of requesting another paused rAF.
     assert!(step_web_raf(&mut state, WebRafEvent::Occluded(true)).is_empty());
-    assert_eq!(state, WebRafState::Occluded);
+    assert_eq!(state, WebRafState::Occluded { dirty: false });
     assert!(
         web_timer_wake_covered(state, false, false),
         "Occluded canvas must step expired timers via covered_wake() instead of paused rAF"
@@ -106,9 +106,9 @@ fn hidden_suspended_and_occluded_tabs_never_suppress_wait_until_timers() {
     // RequestRedraw while Occluded forwards the redraw request without leaving Occluded.
     let req = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
     assert_eq!(req, Effects::one(WebRafEffect::RequestRedraw));
-    assert_eq!(state, WebRafState::Occluded);
+    assert_eq!(state, WebRafState::Occluded { dirty: false });
 
-    // Un-occluding returns conservatively to Idle (never Armed), so a missed rAF never stalls timers.
+    // Un-occluding a clean canvas returns conservatively to Idle without a spurious redraw.
     assert!(step_web_raf(&mut state, WebRafEvent::Occluded(false)).is_empty());
     assert_eq!(state, WebRafState::Idle);
     assert!(!web_timer_wake_covered(state, false, false));
@@ -127,9 +127,18 @@ fn hidden_suspended_and_occluded_tabs_never_suppress_wait_until_timers() {
 #[test]
 fn hidden_or_occluded_startup_initializes_occluded_and_never_deadlocks_wait() {
     assert_eq!(initial_web_raf_state(false, false), WebRafState::Idle);
-    assert_eq!(initial_web_raf_state(true, false), WebRafState::Occluded);
-    assert_eq!(initial_web_raf_state(false, true), WebRafState::Occluded);
-    assert_eq!(initial_web_raf_state(true, true), WebRafState::Occluded);
+    assert_eq!(
+        initial_web_raf_state(true, false),
+        WebRafState::Occluded { dirty: false }
+    );
+    assert_eq!(
+        initial_web_raf_state(false, true),
+        WebRafState::Occluded { dirty: false }
+    );
+    assert_eq!(
+        initial_web_raf_state(true, true),
+        WebRafState::Occluded { dirty: false }
+    );
 
     // A canvas started while hidden or pre-occluded stays Occluded even after start_app()'s
     // initial RequestRedraw, so ControlFlow::WaitUntil still arms for background timers.
@@ -138,7 +147,7 @@ fn hidden_or_occluded_startup_initializes_occluded_and_never_deadlocks_wait() {
         step_web_raf(&mut hidden_start, WebRafEvent::RequestRedraw),
         Effects::one(WebRafEffect::RequestRedraw)
     );
-    assert_eq!(hidden_start, WebRafState::Occluded);
+    assert_eq!(hidden_start, WebRafState::Occluded { dirty: false });
     assert!(web_timer_wake_covered(hidden_start, true, false));
     assert_eq!(
         plan_canvas_wake(hidden_start, true, false, Some(2.0), 0.1, 0.0),
@@ -147,7 +156,7 @@ fn hidden_or_occluded_startup_initializes_occluded_and_never_deadlocks_wait() {
 
     let mut offscreen_start = initial_web_raf_state(true, false);
     let _ = step_web_raf(&mut offscreen_start, WebRafEvent::RequestRedraw);
-    assert_eq!(offscreen_start, WebRafState::Occluded);
+    assert_eq!(offscreen_start, WebRafState::Occluded { dirty: false });
     assert!(web_timer_wake_covered(offscreen_start, false, false));
     assert_eq!(
         plan_canvas_wake(offscreen_start, false, false, Some(2.0), 0.1, 0.0),
@@ -186,4 +195,64 @@ fn multi_island_deadlines_are_never_starved_by_primary_armed_raf() {
         Some(1.25),
         "idle island timer must still arm ControlFlow::WaitUntil while primary is rAF-armed"
     );
+}
+
+#[test]
+fn occluded_canvas_app_wake_runs_covered_while_visible_and_triggers_catch_up_redraw_on_dirty_reveal()
+ {
+    let mut state = WebRafState::Idle;
+    assert!(
+        !web_canvas_wake_covered(state, false, false),
+        "visible, unoccluded, non-suspended idle canvas should request rAF redraw"
+    );
+
+    let _ = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
+    assert_eq!(state, WebRafState::Armed);
+    assert!(!web_canvas_wake_covered(state, false, false));
+
+    // Offscreen / occluded canvas while document is still visible (!hidden) and non-suspended:
+    // browsers may pause rAF, so Wake::App and shared-state syncs must run covered_wake()
+    // immediately instead of stalling on request_redraw().
+    assert!(step_web_raf(&mut state, WebRafEvent::Occluded(true)).is_empty());
+    assert_eq!(state, WebRafState::Occluded { dirty: false });
+    assert!(
+        web_canvas_wake_covered(state, false, false),
+        "WebRafState::Occluded must treat canvas wake as covered even when visible and not suspended"
+    );
+
+    // Clean reveal (no dirty covered wake) restores Idle with no catch-up redraw effect.
+    assert!(step_web_raf(&mut state, WebRafEvent::Occluded(false)).is_empty());
+    assert_eq!(state, WebRafState::Idle);
+    assert!(
+        !web_canvas_wake_covered(state, false, false),
+        "unoccluding canvas restores Idle and resumes normal rAF redraws"
+    );
+
+    // Dirty update while occluded: CoveredDirty marks Occluded { dirty: true }, duplicate
+    // Occluded(true) preserves dirty, and Occluded(false) emits NeedsRedraw for catch-up paint.
+    assert!(step_web_raf(&mut state, WebRafEvent::Occluded(true)).is_empty());
+    assert!(step_web_raf(&mut state, WebRafEvent::CoveredDirty).is_empty());
+    assert_eq!(state, WebRafState::Occluded { dirty: true });
+    assert!(step_web_raf(&mut state, WebRafEvent::Occluded(true)).is_empty());
+    assert_eq!(state, WebRafState::Occluded { dirty: true });
+    assert_eq!(
+        step_web_raf(&mut state, WebRafEvent::Occluded(false)),
+        Effects::one(WebRafEffect::NeedsRedraw),
+        "uncovering a dirty occluded canvas must emit NeedsRedraw so changes paint on reveal"
+    );
+    assert_eq!(state, WebRafState::Idle);
+
+    // If a redraw actually delivered while occluded, dirty clears so later reveal does not double-draw.
+    assert!(step_web_raf(&mut state, WebRafEvent::Occluded(true)).is_empty());
+    assert!(step_web_raf(&mut state, WebRafEvent::CoveredDirty).is_empty());
+    assert!(step_web_raf(&mut state, WebRafEvent::RedrawDelivered).is_empty());
+    assert_eq!(state, WebRafState::Occluded { dirty: false });
+    assert!(step_web_raf(&mut state, WebRafEvent::Occluded(false)).is_empty());
+    assert_eq!(state, WebRafState::Idle);
+
+    // Hidden or suspended canvases always deliver wakes via covered_wake().
+    assert!(web_canvas_wake_covered(WebRafState::Idle, true, false));
+    assert!(web_canvas_wake_covered(WebRafState::Idle, false, true));
+    assert!(web_canvas_wake_covered(WebRafState::Armed, true, false));
+    assert!(web_canvas_wake_covered(WebRafState::Armed, false, true));
 }

@@ -43,14 +43,25 @@ impl super::Running {
         );
     }
 
-    /// Records `WindowEvent::Occluded(occluded)` so hidden/offscreen canvases never suppress
-    /// `ControlFlow::WaitUntil` timers.
+    /// Records that a covered wake dirtied view state while occluded so reveal triggers a
+    /// catch-up redraw.
     #[inline]
-    pub(super) fn note_occluded(&mut self, occluded: bool) {
+    pub(super) fn note_covered_dirty(&mut self) {
         let _ = web_math::raf_wake::step_web_raf(
             &mut self.raf_wake,
-            web_math::raf_wake::WebRafEvent::Occluded(occluded),
+            web_math::raf_wake::WebRafEvent::CoveredDirty,
         );
+    }
+
+    /// Records `WindowEvent::Occluded(occluded)` so hidden/offscreen canvases never suppress
+    /// `ControlFlow::WaitUntil` timers; returns whether revealing a dirty canvas needs a catch-up
+    /// redraw.
+    #[inline]
+    pub(super) fn note_occluded(&mut self, occluded: bool) -> bool {
+        use web_math::raf_wake::{WebRafEffect, WebRafEvent, step_web_raf};
+        step_web_raf(&mut self.raf_wake, WebRafEvent::Occluded(occluded))
+            .into_iter()
+            .any(|e| e == WebRafEffect::NeedsRedraw)
     }
 }
 
@@ -245,22 +256,35 @@ impl ApplicationHandler<Wake> for Browser {
                 return;
             }
             Wake::SyncGroup(group_id) => {
-                let needs_redraw = if self.window.is_some() {
+                let (mut needs_redraw, mut should_end) = (false, false);
+                if let Some(window) = self.window.as_ref() {
                     let mut running = self.running.borrow_mut();
                     if let Some(r) = &mut *running
                         && r.app.state_group() == Some(group_id)
                         && r.app.sync_shared_state()
                     {
                         r.frame_touch.mark_full();
-                        true
-                    } else {
-                        false
+                        if web_math::raf_wake::web_canvas_wake_covered(
+                            r.raf_wake,
+                            !self.shared.is_visible(),
+                            r.suspended,
+                        ) {
+                            if r.app.covered_wake() || r.app.rt().needs_commit() {
+                                r.note_covered_dirty();
+                            }
+                            r.commit_requests(window);
+                            should_end = r.app.rt_mut().shell_request.take().is_some();
+                        } else {
+                            needs_redraw = true;
+                        }
                     }
-                } else {
-                    false
-                };
+                }
                 if needs_redraw {
                     self.request_primary_redraw();
+                }
+                if should_end {
+                    self.retire_primary_or_end(event_loop);
+                    return;
                 }
                 self.islands.sync_shared_group(group_id);
                 return;
@@ -384,10 +408,16 @@ impl ApplicationHandler<Wake> for Browser {
                         should_end = true;
                     }
                     if !had_updates && !in_canvas_changed { r.app.rt_mut().invalidate(); }
-                    if web_math::web_wake_covered(!self.shared.is_visible(), r.suspended) {
-                        r.app.covered_wake();
+                    if web_math::raf_wake::web_canvas_wake_covered(
+                        r.raf_wake,
+                        !self.shared.is_visible(),
+                        r.suspended,
+                    ) {
+                        if r.app.covered_wake() || in_canvas_changed || r.app.rt().needs_commit() {
+                            r.note_covered_dirty();
+                        }
                         r.commit_requests(window);
-                        should_end = r.app.rt_mut().shell_request.take().is_some();
+                        should_end |= r.app.rt_mut().shell_request.take().is_some();
                     } else {
                         needs_redraw = true;
                     }
@@ -415,8 +445,13 @@ impl ApplicationHandler<Wake> for Browser {
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if let WindowEvent::Occluded(occluded) = event {
             self.occluded = occluded;
-            if let Some(r) = &mut *self.running.borrow_mut() {
-                r.note_occluded(occluded);
+            let needs_redraw = if let Some(r) = &mut *self.running.borrow_mut() {
+                r.note_occluded(occluded)
+            } else {
+                false
+            };
+            if needs_redraw {
+                self.request_primary_redraw();
             }
             return;
         }
@@ -424,7 +459,7 @@ impl ApplicationHandler<Wake> for Browser {
             && let Some(r) = &mut *self.running.borrow_mut()
         {
             if !self.occluded && self.shared.is_visible() {
-                r.note_occluded(false);
+                let _ = r.note_occluded(false);
             }
             r.note_redraw_delivered();
         }
@@ -539,6 +574,11 @@ impl ApplicationHandler<Wake> for Browser {
             });
             if covered {
                 self.covered_wake(event_loop);
+                if let Some(r) = &mut *self.running.borrow_mut()
+                    && (r.app.rt().needs_commit() || r.app.rt().live_pending())
+                {
+                    r.note_covered_dirty();
+                }
             } else {
                 self.request_primary_redraw();
             }
