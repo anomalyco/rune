@@ -33,10 +33,14 @@ pub(crate) struct A11yMirror {
     commits: u64,
     non_virtual_commits: u64,
     live_text_gen: u64,
+    live_layout_gen: u64,
     viewport: (u32, u32),
     zoom: u32,
     scroll_digest: u64,
     positioned_digest: u64,
+    /// Commit/tree stamp for `positioned_nodes` so `positioned_digest` avoids O(N) scans per rAF.
+    positioned_nodes_stamp: Option<(u64, u64, usize)>,
+    positioned_nodes: Vec<usize>,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
     last_frame: Option<FrameStamp>,
     /// Whether motion ran at the last build, and when (clock seconds) it was.

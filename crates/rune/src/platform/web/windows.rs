@@ -722,15 +722,26 @@ impl Running {
         if rt.web_context(&mut self.input.mirror) || reset {
             self.input.sync_mirror();
         }
-        let next_copy = self
-            .in_canvas
-            .manager
-            .with_focused_driver(|rt, app, _| rt.copy_text(app))
-            .flatten()
-            .unwrap_or_default();
-        if self.input.copy_cache != next_copy {
-            self.input.copy_cache = next_copy;
-            input::sync_copy(&self.input.handle, &self.input.copy_cache);
+        let owner = std::ptr::from_ref(&*rt) as usize;
+        let next_stamp = match rt.web_copy_stamp() {
+            Some(stamp) => input::CopyStamp::Active { owner, stamp },
+            None => input::CopyStamp::Empty,
+        };
+        if self.input.copy_stamp != next_stamp {
+            self.input.copy_stamp = next_stamp;
+            let next_copy = match next_stamp {
+                input::CopyStamp::Empty => String::new(),
+                input::CopyStamp::Active { .. } => self
+                    .in_canvas
+                    .manager
+                    .with_focused_driver(|rt, app, _| rt.copy_text(app))
+                    .flatten()
+                    .unwrap_or_default(),
+            };
+            if self.input.copy_cache != next_copy {
+                self.input.copy_cache = next_copy;
+                input::sync_copy(&self.input.handle, &self.input.copy_cache);
+            }
         }
         if focus {
             input::activate(&self.input.handle);

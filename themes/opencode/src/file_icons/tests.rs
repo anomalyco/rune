@@ -137,12 +137,12 @@ fn register_file_icons_enforces_size_caps_and_idempotent_skips() {
     for i in 0..1200 {
         m1.insert(format!("isoexta{i}"), serde_json::Value::String("document".to_owned()));
     }
-    assert_eq!(register_into(&mut state, &serde_json::json!({ "fileExtensions": m1 })).unwrap(), (0, 1200));
+    assert_eq!(register_into(&mut state, &serde_json::json!({ "fileExtensions": m1 }).to_string()).unwrap(), (0, 1200));
     assert_eq!(state.total_mappings(), 1200);
 
     // Re-registering same keys with different case adds 0 mappings (idempotent skip).
     let repeat = serde_json::json!({ "fileExtensions": { "ISOEXTA0": "folder" } });
-    assert_eq!(register_into(&mut state, &repeat).unwrap(), (0, 0));
+    assert_eq!(register_into(&mut state, &repeat.to_string()).unwrap(), (0, 0));
     assert_eq!(state.extensions.get("isoexta0").unwrap().name, "document");
 
     // Exceeding MAX_DYNAMIC_MAPPINGS rolls back atomically.
@@ -150,7 +150,7 @@ fn register_file_icons_enforces_size_caps_and_idempotent_skips() {
     for i in 0..900 {
         m2.insert(format!("isoextb{i}"), serde_json::Value::String("document".to_owned()));
     }
-    assert!(register_into(&mut state, &serde_json::json!({ "fileExtensions": m2 })).is_err());
+    assert!(register_into(&mut state, &serde_json::json!({ "fileExtensions": m2 }).to_string()).is_err());
     assert_eq!(state.total_mappings(), 1200);
 
     // Exceeding MAX_DYNAMIC_ICONS rolls back atomically.
@@ -158,13 +158,13 @@ fn register_file_icons_enforces_size_caps_and_idempotent_skips() {
     for i in 0..=MAX_DYNAMIC_ICONS {
         many_icons.insert(format!("iso-ic-{i}"), serde_json::json!({ "view": 16.0, "body": "<path d=\"M0 0h1\"/>" }));
     }
-    assert!(register_into(&mut state, &serde_json::json!({ "icons": many_icons })).is_err());
+    assert!(register_into(&mut state, &serde_json::json!({ "icons": many_icons }).to_string()).is_err());
     assert_eq!(state.icons.len(), 0);
 
     // Cumulative leaked-bytes cap blocks insertion exceeding MAX_LEAKED_BYTES.
     state.leaked_bytes = MAX_LEAKED_BYTES - 16;
     let one = serde_json::json!({ "icons": { "iso-bytes": { "view": 16.0, "body": "<path d=\"M0 0h1\"/>" } } });
-    assert!(register_into(&mut state, &one).is_err());
+    assert!(register_into(&mut state, &one.to_string()).is_err());
     assert!(state.icons.is_empty());
 }
 
@@ -194,7 +194,7 @@ fn full_catalog_lookup_tables_are_sorted_and_export_roundtrips() {
     // Every exported icon & mapping is already inline, so isolated registration adds (0, 0)
     // and leaves the lock-free fast path intact.
     let mut isolated = DynamicFileIcons::new();
-    assert_eq!(register_into(&mut isolated, &parsed).expect("skip inline catalog"), (0, 0));
+    assert_eq!(register_into(&mut isolated, &exported).expect("skip inline catalog"), (0, 0));
     assert_eq!(isolated.icons.len(), 0);
     assert_eq!(isolated.total_mappings(), 0);
     assert_eq!(register_file_icons_json(&exported).expect("round-trip"), 0);
@@ -216,4 +216,26 @@ fn slim_mode_falls_back_to_core_until_registered() {
     }"##;
     assert_eq!(register_file_icons_json(pack).expect("register"), 1);
     assert_eq!(file("src/main.rs").name, "rust");
+}
+
+#[test]
+fn streaming_file_parser_handles_reordered_sections_and_rejects_trailing_tokens() {
+    let mut state = DynamicFileIcons::new();
+    // Mappings appearing BEFORE "icons" resolve cleanly once the full object finishes streaming.
+    let pack = r#"{
+        "unknownSection": {"ignored": [1, 2, 3]},
+        "fileExtensions": { "strx": "stream-ext-icon" },
+        "folderNames": { "streamdir": ["stream-ext-icon", "folder-open"] },
+        "icons": {
+            "stream-ext-icon": { "body": "<path d=\"M0 0h16v16H0Z\"/>", "view": 16 }
+        }
+    }"#;
+    assert_eq!(register_into(&mut state, pack).expect("reordered streaming pack"), (1, 2));
+    assert_eq!(state.extensions.get("strx").unwrap().name, "stream-ext-icon");
+    assert_eq!(state.folder_names.get("streamdir").unwrap().0.name, "stream-ext-icon");
+    assert_eq!(state.folder_names.get("streamdir").unwrap().1.name, "folder-open");
+
+    // Trailing tokens and 3-element folder arrays are rejected atomically.
+    assert!(register_into(&mut state, r#"{"icons": {}} junk"#).is_err());
+    assert!(register_into(&mut state, r#"{"folderNames": {"bad": ["folder", "folder-open", "extra"]}}"#).is_err());
 }

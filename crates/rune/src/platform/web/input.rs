@@ -97,6 +97,14 @@ pub(super) struct Mode<'a> {
     pub test_id_attr: &'a str, pub automation: bool, pub click_through_empty: bool, pub preserve_host_focus: bool,
 }
 
+/// Cached O(1) stamp for `sync_copy` so steady frames skip `copy_text()` scans and allocations.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum CopyStamp {
+    #[default]
+    Empty,
+    Active { owner: usize, stamp: (u64, u64, u64) },
+}
+
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _callback: Closure<dyn FnMut(String)>,
@@ -105,7 +113,7 @@ pub(super) struct Bridge {
     pub(super) control_click: bool,
     pub(super) mirror: crate::runtime::web_runtime::Mirror,
     a11y: crate::runtime::web_a11y::A11yMirror,
-    pub(super) copy_cache: String, pub(super) fit_height: bool, pub(super) document: bool,
+    pub(super) copy_cache: String, pub(super) copy_stamp: CopyStamp, pub(super) fit_height: bool, pub(super) document: bool,
     /// The page height and control focus the page last heard.
     page: Option<(f32, bool)>,
     /// The horizontal offsets and RTL flags the mirror's containers were last set to.
@@ -169,7 +177,7 @@ impl Bridge {
         let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
-            mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
+            mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Empty, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty) }
@@ -241,10 +249,20 @@ impl Running {
         if !defer_touch_sync && (self.app.rt().web_context(&mut self.input.mirror) || reset) {
             self.input.sync_mirror();
         }
-        let next_copy = self.app.copy_text().unwrap_or_default();
-        if self.input.copy_cache != next_copy {
-            self.input.copy_cache = next_copy;
-            sync_copy(&self.input.handle, &self.input.copy_cache);
+        let next_stamp = match self.app.rt().web_copy_stamp() {
+            Some(stamp) => CopyStamp::Active { owner: 0, stamp },
+            None => CopyStamp::Empty,
+        };
+        if self.input.copy_stamp != next_stamp {
+            self.input.copy_stamp = next_stamp;
+            let next_copy = match next_stamp {
+                CopyStamp::Empty => String::new(),
+                CopyStamp::Active { .. } => self.app.copy_text().unwrap_or_default(),
+            };
+            if self.input.copy_cache != next_copy {
+                self.input.copy_cache = next_copy;
+                sync_copy(&self.input.handle, &self.input.copy_cache);
+            }
         }
         let rt = self.app.rt();
         let media_keys = rt.media_keys();

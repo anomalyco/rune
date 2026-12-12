@@ -159,20 +159,20 @@ fn register_provider_icons_enforces_size_and_cumulative_caps_atomically() {
     for i in 0..600 {
         batch1.insert(format!("iso-a-{i}"), serde_json::Value::String("synthetic".to_owned()));
     }
-    assert_eq!(register_into(&mut state, &serde_json::Value::Object(batch1)).unwrap(), 600);
+    assert_eq!(register_into(&mut state, &serde_json::Value::Object(batch1).to_string()).unwrap(), 600);
     assert_eq!(state.icons.len(), 600);
 
     let mut batch2 = serde_json::Map::new();
     for i in 0..500 {
         batch2.insert(format!("iso-b-{i}"), serde_json::Value::String("synthetic".to_owned()));
     }
-    assert!(register_into(&mut state, &serde_json::Value::Object(batch2)).is_err());
+    assert!(register_into(&mut state, &serde_json::Value::Object(batch2).to_string()).is_err());
     assert_eq!(state.icons.len(), 600);
 
     // Cumulative leaked-bytes cap blocks an insertion that would exceed MAX_LEAKED_BYTES.
     state.leaked_bytes = MAX_LEAKED_BYTES - 16;
     let one = serde_json::json!({ "iso-over-bytes": { "view": 24.0, "body": "<path d=\"M0 0h1v1Z\"/>" } });
-    assert!(register_into(&mut state, &one).is_err());
+    assert!(register_into(&mut state, &one.to_string()).is_err());
     assert!(!state.icons.contains_key("iso-over-bytes"));
 }
 
@@ -241,4 +241,33 @@ fn slim_mode_omits_non_core_until_registered() {
     assert_eq!(berget.name, "berget");
     assert_eq!(clone.name, "berget-clone");
     assert!(std::ptr::eq(berget.body.as_ptr(), clone.body.as_ptr()));
+}
+
+#[test]
+fn streaming_provider_parser_handles_escapes_unknown_fields_and_rejects_trailing_garbage() {
+    let mut state = DynamicProviderIcons::new();
+    // Out-of-order fields ("body" before "view"), unknown extra metadata, unicode escapes, and
+    // duplicate keys (last wins).
+    let pack = r#"{
+        "stream-esc": {
+            "extra": [1, true, null, {"nested": "ignored"}],
+            "body": "\u003cpath d=\"M1 1h10v10H1Z\"/\u003e",
+            "view": 1.6e1
+        },
+        "stream-alias": "stream-esc"
+    }"#;
+    assert_eq!(register_into(&mut state, pack).expect("streaming escapes"), 2);
+    assert_eq!(state.icons["stream-esc"].view, 16.0);
+    assert_eq!(state.icons["stream-esc"].body, r#"<path d="M1 1h10v10H1Z"/>"#);
+    assert!(std::ptr::eq(state.icons["stream-alias"].body.as_ptr(), state.icons["stream-esc"].body.as_ptr()));
+
+    // Trailing garbage, lone surrogates, and deeply nested unknown values are rejected cleanly.
+    assert!(register_into(&mut state, r#"{"a": "synthetic"} trailing"#).is_err());
+    assert!(register_into(&mut state, r#"{"a": "\uD800"}"#).is_err());
+    let deep_unknown = format!(
+        r#"{{"a": {{"view": 16, "body": "<path d=\"M0 0h1\"/>", "meta": {}{}}}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    assert!(register_into(&mut state, &deep_unknown).is_err());
 }
