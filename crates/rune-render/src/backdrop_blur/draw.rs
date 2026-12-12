@@ -227,7 +227,9 @@ impl Renderer {
             blur.batches.push(Batch { end: blur.batch_members.len() as u32 });
         }
         if !filtered.is_empty() {
-            let filter_gpu = blur.filter.get_or_insert_with(|| filter::BackdropFilterGpu::new(device, bind_layout));
+            let filter_gpu = blur.filter.get_or_insert_with(|| {
+                filter::BackdropFilterGpu::new(device, bind_layout, blur.warmed.uber_key)
+            });
             let cap = filter_gpu.ensure_capacity(device, filtered.len());
             filtered.truncate(cap);
             filter_gpu.ensure_composite(device, main_format);

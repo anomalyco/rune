@@ -2,6 +2,8 @@
 //! GPU buffer ownership, explicit [`CompactGpuSync`] state machine, incremental delta upload,
 //! and trim/shrink lifecycle for the `24 B` compact gray-glyph stream.
 
+mod pipelines;
+
 use std::num::NonZeroU64;
 use std::ops::Range;
 
@@ -10,12 +12,7 @@ use rune_staging::{GrowBuffer, Staging};
 use super::super::classify::{COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES};
 use super::COMPACT_GLYPH_BUFFER_MIN_BYTES;
 pub use super::build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
-use super::pipeline::{
-    build_lcd_gray_fallback_pipeline, get_or_build_base, get_or_build_lcd_pipeline,
-    get_or_build_pipeline, supports_compact_glyphs, supports_compact_lcd_glyphs,
-};
 use super::{COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphStyle};
-use crate::pipelines::cache::UberKey;
 
 /// Explicit synchronization state of the GPU compact glyph & style buffers relative to
 /// [`CompactGlyphGpu::plan`].
@@ -117,10 +114,15 @@ pub struct CompactGlyphGpu {
     style_capacity_blocks: u32,
     pub(super) pipeline_format: wgpu::TextureFormat,
     pub pipeline: wgpu::RenderPipeline,
+    /// Optional SIMD32 unfaded gray-glyph pipeline (`glyph_compact_unfaded.wgsl`) for `pipeline_format`.
+    pub unfaded_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(super) extra_unfaded_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub(crate) lcd_pipeline: CompactLcdPipeline,
-    /// Lazy single-source grayscale fallbacks (`fs_glyph_compact_lcd_gray`) allocated only when
-    /// `set_format` / `add_format` runs while `wide_skipped` holds active LCD compact runs.
+    /// Optional SIMD32 unfaded dual-source LCD pipeline (`glyph_compact_lcd_unfaded.wgsl`).
+    pub(crate) lcd_unfaded_pipeline: Option<wgpu::RenderPipeline>,
+    /// Precompiled/device-cached single-source grayscale fallbacks (`fs_glyph_compact_lcd_gray`)
+    /// for packed 3-texel LCD runs drawn onto non-LCD secondary targets.
     pub(super) lcd_gray_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     gauge: procwatch::Lease,
 }
@@ -169,13 +171,17 @@ impl CompactGlyphGpu {
         (buffer, bind_group)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_parts(
         device: &wgpu::Device,
         style_bgl: wgpu::BindGroupLayout,
         pipeline_format: wgpu::TextureFormat,
         pipeline: wgpu::RenderPipeline,
+        unfaded_pipeline: Option<wgpu::RenderPipeline>,
         extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+        extra_unfaded_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
         lcd_pipeline: CompactLcdPipeline,
+        lcd_unfaded_pipeline: Option<wgpu::RenderPipeline>,
     ) -> Self {
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(4);
         let style_block_stride = COMPACT_STYLE_BLOCK_BYTES.next_multiple_of(align);
@@ -211,54 +217,14 @@ impl CompactGlyphGpu {
             style_capacity_blocks,
             pipeline_format,
             pipeline,
+            unfaded_pipeline,
             extra_pipelines,
+            extra_unfaded_pipelines,
             lcd_pipeline,
+            lcd_unfaded_pipeline,
             lcd_gray_pipelines: Vec::new(),
             gauge: procwatch::Lease::empty(&crate::upload::UPLOADS_GAUGE),
         }
-    }
-
-    pub fn try_new(
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-        extra_formats: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-        want_lcd: bool,
-    ) -> Option<Self> {
-        if !supports_compact_glyphs(device) {
-            return None;
-        }
-        let mut base = get_or_build_base(device, uber_key, uber_bgl);
-        let pipeline = get_or_build_pipeline(device, uber_key, &mut base, format)?;
-        let lcd_pipeline = if want_lcd {
-            if !supports_compact_lcd_glyphs(device) {
-                CompactLcdPipeline::Unsupported
-            } else {
-                match get_or_build_lcd_pipeline(device, uber_key, &mut base, format) {
-                    Some(p) => CompactLcdPipeline::Built(p),
-                    None => CompactLcdPipeline::Unsupported,
-                }
-            }
-        } else {
-            CompactLcdPipeline::Unbuilt
-        };
-        let mut extra_pipelines = Vec::with_capacity(extra_formats.len());
-        for &(extra_fmt, _) in extra_formats {
-            if extra_fmt == format || extra_pipelines.iter().any(|(f, _)| *f == extra_fmt) {
-                continue;
-            }
-            let p = get_or_build_pipeline(device, uber_key, &mut base, extra_fmt)?;
-            extra_pipelines.push((extra_fmt, p));
-        }
-        Some(Self::from_parts(
-            device,
-            base.style_bgl,
-            format,
-            pipeline,
-            extra_pipelines,
-            lcd_pipeline,
-        ))
     }
 
     /// Drives [`CompactGpuSync::step`] and applies the returned cleanup effect.
@@ -298,228 +264,6 @@ impl CompactGlyphGpu {
             "compact glyph style dynamic offset {byte_offset} overflows u32"
         );
         byte_offset as u32
-    }
-
-    #[inline]
-    pub fn pipeline_for(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        if format == self.pipeline_format {
-            Some(&self.pipeline)
-        } else {
-            self.extra_pipelines
-                .iter()
-                .find(|(f, _)| *f == format)
-                .map(|(_, p)| p)
-        }
-    }
-
-    #[inline]
-    pub fn lcd_pipeline_for(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        if format != self.pipeline_format {
-            return None;
-        }
-        match &self.lcd_pipeline {
-            CompactLcdPipeline::Built(p) => Some(p),
-            CompactLcdPipeline::Unbuilt | CompactLcdPipeline::Unsupported => None,
-        }
-    }
-
-    #[inline]
-    pub fn lcd_gray_pipeline_for(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        self.lcd_gray_pipelines
-            .iter()
-            .find(|(f, _)| *f == format)
-            .map(|(_, p)| p)
-    }
-
-    #[inline]
-    pub fn can_draw_lcd(&self, format: wgpu::TextureFormat) -> bool {
-        self.lcd_pipeline_for(format).is_some()
-    }
-
-    #[inline]
-    pub fn lcd_needs_build(&self, want_lcd: bool) -> bool {
-        want_lcd && matches!(self.lcd_pipeline, CompactLcdPipeline::Unbuilt)
-    }
-
-    /// Synchronously builds the compact dual-source LCD pipeline for `self.pipeline_format`,
-    /// transitioning `lcd_pipeline` to `Built` or `Unsupported`.
-    pub fn ensure_lcd_format(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        if format != self.pipeline_format {
-            return false;
-        }
-        match self.lcd_pipeline {
-            CompactLcdPipeline::Built(_) => true,
-            CompactLcdPipeline::Unsupported => false,
-            CompactLcdPipeline::Unbuilt => {
-                if !supports_compact_lcd_glyphs(device) {
-                    self.lcd_pipeline = CompactLcdPipeline::Unsupported;
-                    return false;
-                }
-                let mut base = get_or_build_base(device, uber_key, uber_bgl);
-                match get_or_build_lcd_pipeline(device, uber_key, &mut base, format) {
-                    Some(p) => {
-                        self.lcd_pipeline = CompactLcdPipeline::Built(p);
-                        true
-                    }
-                    None => {
-                        self.lcd_pipeline = CompactLcdPipeline::Unsupported;
-                        false
-                    }
-                }
-            }
-        }
-    }
-
-    /// Ensures a lazy single-source grayscale fallback pipeline (`fs_glyph_compact_lcd_gray`)
-    /// exists for `format` when `wide_skipped` holds active compact LCD runs across a format
-    /// switch or secondary format registration.
-    pub fn ensure_lcd_gray_fallback(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        if self.lcd_gray_pipelines.iter().any(|(f, _)| *f == format) {
-            return true;
-        }
-        let Some(p) = build_lcd_gray_fallback_pipeline(device, uber_key, uber_bgl, format) else {
-            return false;
-        };
-        self.lcd_gray_pipelines.push((format, p));
-        true
-    }
-
-    /// Ensures a cached compact pipeline exists for `format`.
-    pub fn ensure_extra_format(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        if format == self.pipeline_format || self.extra_pipelines.iter().any(|(f, _)| *f == format)
-        {
-            return true;
-        }
-        let mut base = get_or_build_base(device, uber_key, uber_bgl);
-        let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, format) else {
-            return false;
-        };
-        self.extra_pipelines.push((format, p));
-        true
-    }
-
-    /// Promotes `new_primary` to `self.pipeline` (removing any duplicate from `extra_pipelines`)
-    /// and stashes the previous primary in `extra_pipelines`.
-    pub fn promote_format(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        new_primary: wgpu::TextureFormat,
-    ) -> bool {
-        if self.pipeline_format == new_primary {
-            return true;
-        }
-        let next = match self
-            .extra_pipelines
-            .iter()
-            .position(|(f, _)| *f == new_primary)
-        {
-            Some(i) => self.extra_pipelines.swap_remove(i).1,
-            None => {
-                let mut base = get_or_build_base(device, uber_key, uber_bgl);
-                let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, new_primary)
-                else {
-                    return false;
-                };
-                p
-            }
-        };
-        let old_primary = std::mem::replace(&mut self.pipeline_format, new_primary);
-        let old = std::mem::replace(&mut self.pipeline, next);
-        if !self.extra_pipelines.iter().any(|(f, _)| *f == old_primary) {
-            self.extra_pipelines.push((old_primary, old));
-        }
-        if !matches!(self.lcd_pipeline, CompactLcdPipeline::Unsupported) {
-            self.lcd_pipeline = CompactLcdPipeline::Unbuilt;
-        }
-        true
-    }
-
-    /// Ensures `primary` and every format present in `extra` (including formats inserted by
-    /// `breaker` or `effect_warm`) have compact pipelines before wide writes are skipped.
-    pub fn reconcile_extra_formats(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        primary: wgpu::TextureFormat,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-    ) -> bool {
-        if !self.promote_format(device, uber_key, uber_bgl, primary) {
-            return false;
-        }
-        for &(fmt, _) in extra {
-            if !self.ensure_extra_format(device, uber_key, uber_bgl, fmt) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Rebuilds pipelines after `Renderer::adopt` transitions `Classic -> Windfoil` (changing
-    /// group 0's `BindGroupLayout`). Preserves `style_buffer` and `vertex_buffer` contents.
-    pub fn rebuild_for_uber(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        primary: wgpu::TextureFormat,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-        want_lcd: bool,
-    ) -> bool {
-        let mut base = get_or_build_base(device, uber_key, uber_bgl);
-        let Some(primary_pipe) = get_or_build_pipeline(device, uber_key, &mut base, primary) else {
-            return false;
-        };
-        let lcd_pipeline = if want_lcd {
-            if !supports_compact_lcd_glyphs(device) {
-                CompactLcdPipeline::Unsupported
-            } else {
-                match get_or_build_lcd_pipeline(device, uber_key, &mut base, primary) {
-                    Some(p) => CompactLcdPipeline::Built(p),
-                    None => CompactLcdPipeline::Unsupported,
-                }
-            }
-        } else {
-            CompactLcdPipeline::Unbuilt
-        };
-        let mut next_extra = Vec::with_capacity(extra.len());
-        for &(fmt, _) in extra {
-            if fmt == primary || next_extra.iter().any(|(f, _)| *f == fmt) {
-                continue;
-            }
-            let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, fmt) else {
-                return false;
-            };
-            next_extra.push((fmt, p));
-        }
-        self.style_bgl = base.style_bgl;
-        self.style_bind_group = Self::style_bind(device, &self.style_bgl, &self.style_buffer);
-        self.pipeline_format = primary;
-        self.pipeline = primary_pipe;
-        self.extra_pipelines = next_extra;
-        self.lcd_pipeline = lcd_pipeline;
-        self.lcd_gray_pipelines.clear();
-        true
     }
 
     /// Ensures GPU capacities and uploads only the changed slice of `plan.glyphs` and each

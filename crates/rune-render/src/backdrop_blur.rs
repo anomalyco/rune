@@ -377,7 +377,7 @@ impl BackdropBlur {
     /// Drops the retained composite `ShaderModule` while keeping compiled composite pipelines.
     pub fn drop_shader_module(&mut self) {
         self.warmed.drop_shader_module();
-        if let Some(f) = &mut self.filter { f.shader = None; }
+        if let Some(f) = &mut self.filter { f.drop_shader_module(); }
     }
 
     /// Points the first down pass at the pooled backdrop of `format` (new or resized).

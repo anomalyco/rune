@@ -34,9 +34,7 @@ impl Default for Store {
             damage_clear: Default::default(),
             surface_alpha_base: Default::default(),
             surface_alpha: Default::default(),
-            compact_glyph_base: Default::default(),
-            compact_glyph_pipelines: Default::default(),
-            compact_glyph_lcd_pipelines: Default::default(),
+            compact: Default::default(),
             element_shader_base: None,
             element_shader_pipelines: Default::default(),
             element_shader_failed: Default::default(),
@@ -89,9 +87,7 @@ impl Store {
             .saturating_add(list_bytes(&self.damage_clear))
             .saturating_add(list_bytes(&self.surface_alpha_base))
             .saturating_add(list_bytes(&self.surface_alpha))
-            .saturating_add(list_bytes(&self.compact_glyph_base))
-            .saturating_add(list_bytes(&self.compact_glyph_pipelines))
-            .saturating_add(list_bytes(&self.compact_glyph_lcd_pipelines))
+            .saturating_add(self.compact.container_bytes())
             .saturating_add(lru_bytes(&self.element_shader_pipelines))
             .saturating_add(lru_bytes(&self.element_shader_failed))
             .saturating_add(
@@ -135,8 +131,7 @@ impl Store {
             + self.damage_blit.entries.len()
             + self.damage_clear.entries.len()
             + self.surface_alpha.entries.len()
-            + self.compact_glyph_pipelines.entries.len()
-            + self.compact_glyph_lcd_pipelines.entries.len()
+            + self.compact.pipeline_count()
             + self.element_shader_pipelines.entries.len();
         #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
         let pipelines = pipelines
@@ -182,15 +177,7 @@ impl Store {
                 .filter_map(|(_, b)| b.shaders.as_ref())
                 .map(shaders_module_count)
                 .sum::<usize>()
-            + self
-                .compact_glyph_base
-                .entries
-                .iter()
-                .map(|(_, b)| {
-                    b.shaders.as_ref().map_or(0, shaders_module_count)
-                        + b.lcd_shaders.as_ref().map_or(0, shaders_module_count)
-                })
-                .sum::<usize>()
+            + self.compact.shader_module_count(shaders_module_count)
             + usize::from(self.backdrop_blit_base.as_ref().is_some_and(|b| b.module.is_some()))
             + usize::from(self.damage_blit_base.as_ref().is_some_and(|b| b.module.is_some()))
             + usize::from(self.damage_clear_base.as_ref().is_some_and(|b| b.module.is_some()));
@@ -205,7 +192,7 @@ impl Store {
             + usize::from(self.damage_blit_base.is_some()) * 2
             + usize::from(self.damage_clear_base.is_some())
             + self.surface_alpha_base.entries.len() * 2
-            + self.compact_glyph_base.entries.len() * 2
+            + self.compact.layout_count()
             + usize::from(self.element_shader_base.is_some()) * 2;
 
         let samplers = self.layer_blur.entries.len()

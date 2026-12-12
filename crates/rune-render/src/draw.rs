@@ -388,7 +388,7 @@ impl Renderer {
                                 (Some(_), RunPipeline::General) => &self.pipeline,
                                 (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
                             };
-                            if state.set_pipeline(renderer_id, std::ptr::from_ref(pipeline).addr()) {
+                            if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(pipeline).addr()) {
                                 raw_pass.set_pipeline(pipeline);
                                 if let Some(stats) = &mut local_glyph_pack {
                                     stats.pipeline_binds += 1;
@@ -413,20 +413,20 @@ impl Renderer {
                             is_split |= wide_split;
                         });
                     }
-                    compact_glyph::DrawSegment::Compact { wide, compact, style_block, is_lcd } => {
+                    compact_glyph::DrawSegment::Compact { wide, compact, style_block, is_lcd, unfaded } => {
                         let Some(cg) = compact_active else { return };
                         let compact_pipe = if is_lcd {
                             if is_lcd_pass {
-                                cg.lcd_pipeline_for(format)
+                                cg.lcd_pipeline_for_run(format, unfaded)
                             } else {
                                 cg.lcd_gray_pipeline_for(format)
                             }
                         } else {
-                            cg.pipeline_for(format)
+                            cg.pipeline_for_run(format, unfaded)
                         };
                         let Some(compact_pipe) = compact_pipe else { return };
                         is_split = true;
-                        if state.set_pipeline(renderer_id, std::ptr::from_ref(compact_pipe).addr()) {
+                        if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(compact_pipe).addr()) {
                             raw_pass.set_pipeline(compact_pipe);
                             if let Some(stats) = &mut local_glyph_pack {
                                 stats.pipeline_binds += 1;
@@ -679,6 +679,26 @@ impl Renderer {
             .with_unscaled_viewport(unscaled);
         self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
     }
+}
+
+/// Switches pipeline on `state` while preserving `bound_style_block` across compatible switches
+/// within the same renderer (identical group-0 layout; WebGPU/DX12/Metal preserve bind group 1).
+#[inline]
+fn set_pipeline_preserving_style_block(
+    state: &mut pass::PassRenderState,
+    renderer_id: u64,
+    pipeline_addr: usize,
+) -> bool {
+    let key = (renderer_id, pipeline_addr);
+    if state.bound_pipeline == Some(key) {
+        return false;
+    }
+    let same_renderer = state.bound_style_block.is_some_and(|(id, _, _)| id == renderer_id);
+    state.bound_pipeline = Some(key);
+    if !same_renderer {
+        state.bound_style_block = None;
+    }
+    true
 }
 
 /// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).
