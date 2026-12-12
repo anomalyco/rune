@@ -31,50 +31,55 @@ pub(crate) enum SyncOutcome {
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-static DEAD_DISPLAYS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+type LiveDisplayMap =
+    rustc_hash::FxHashMap<usize, std::sync::Arc<std::sync::atomic::AtomicBool>>;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-const MAX_DEAD_DISPLAYS: usize = 64;
+static LIVE_DISPLAYS: std::sync::OnceLock<std::sync::Mutex<LiveDisplayMap>> =
+    std::sync::OnceLock::new();
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-fn record_display_dead(display_ptr: usize) {
-    if display_ptr == 0 {
-        return;
-    }
-    let mut dead = DEAD_DISPLAYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !dead.contains(&display_ptr) {
-        if dead.len() >= MAX_DEAD_DISPLAYS {
-            dead.remove(0);
-        }
-        dead.push(display_ptr);
-    }
+fn live_displays() -> &'static std::sync::Mutex<LiveDisplayMap> {
+    LIVE_DISPLAYS.get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
 }
 
-/// True after [`mark_display_dead`] has been recorded for `display_ptr` (until a fresh display
-/// opened at the same address clears it via [`clear_display_dead`]).
+/// Returns the generation-scoped liveness token (`true` while alive, flipped to `false` by
+/// [`mark_display_dead`]) for the currently live Wayland `wl_display` at `display_ptr`.
 ///
-/// Needed alongside [`crate::platform::wayland::foreign_connection_is_dead`] because a clean
-/// `wl_display_disconnect` leaves `conn.backend().last_error() == None`.
+/// Foreign-display proxy holders capture this token at bind time so a clean
+/// `wl_display_disconnect` (where `conn.backend().last_error()` stays `None`) marks every
+/// holder for that generation dead permanently, even if a later `wl_display` reuses the same
+/// heap address.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) fn is_display_dead(display_ptr: usize) -> bool {
-    display_ptr != 0
-        && DEAD_DISPLAYS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&display_ptr)
+pub(crate) fn display_liveness(display_ptr: usize) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    if display_ptr == 0 {
+        return std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+    let mut map = live_displays().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(display_ptr)
+        .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)))
+        .clone()
 }
 
-/// Clears a previously marked `display_ptr` when a fresh `EventLoop` (or test) opens a new
-/// `wl_display` that may reuse a freed heap address.
+/// Registers a freshly opened live Wayland `wl_display` at `display_ptr` with a brand-new
+/// `Arc<AtomicBool>(true)` generation token. Any prior token at the same address is flipped to
+/// `false` so stale holders never resurrect across address reuse.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) fn clear_display_dead(display_ptr: usize) {
+pub(crate) fn mark_display_live(
+    display_ptr: usize,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     if display_ptr == 0 {
-        return;
+        return std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     }
-    DEAD_DISPLAYS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|&ptr| ptr != display_ptr);
+    let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let prev = {
+        let mut map = live_displays().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(display_ptr, token.clone())
+    };
+    if let Some(old) = prev {
+        old.store(false, std::sync::atomic::Ordering::Release);
+    }
+    token
 }
 
 /// Marks every global Wayland helper installed for `display_ptr` dead so `Drop` and surviving
@@ -82,7 +87,15 @@ pub(crate) fn clear_display_dead(display_ptr: usize) {
 /// `wl_display`.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn mark_display_dead(display_ptr: usize) {
-    record_display_dead(display_ptr);
+    if display_ptr != 0 {
+        let removed = {
+            let mut map = live_displays().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&display_ptr)
+        };
+        if let Some(token) = removed {
+            token.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     crate::platform::layer_shell::SharedGlobals::mark_display_dead(display_ptr);
     crate::platform::wayland::drop::mark_display_dead(display_ptr);
     crate::platform::wayland::popup::wire::mark_display_dead(display_ptr);

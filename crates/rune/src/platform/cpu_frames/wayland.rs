@@ -35,7 +35,7 @@ const _: () = assert!(MISSED <= u8::MAX as usize);
 const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";
 
 pub(crate) struct Frames {
-    display_ptr: usize,
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     queue: EventQueue<State>,
     state: State,
@@ -291,10 +291,7 @@ impl Frames {
     pub(super) fn has_alpha(&self) -> bool { self.format == wl_shm::Format::Argb8888 }
 
     pub(super) fn new(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void, size: (u32, u32), alpha: bool) -> Option<Frames> {
-        let display_ptr = display as usize;
-        if crate::platform::wayland::teardown::is_display_dead(display_ptr) {
-            return None;
-        }
+        let liveness = crate::platform::wayland::teardown::display_liveness(display as usize);
         // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
         // outlives every window; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display.cast()) };
@@ -309,7 +306,7 @@ impl Frames {
         // Both formats are ones every compositor takes.
         let format = shm_format(alpha);
         let mut frames = Frames {
-            display_ptr,
+            liveness,
             conn,
             queue,
             state: State::default(),
@@ -328,7 +325,7 @@ impl Frames {
 
     fn is_dead(&self) -> bool {
         self.dead
-            || crate::platform::wayland::teardown::is_display_dead(self.display_ptr)
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
             || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
     }
 

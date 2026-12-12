@@ -55,9 +55,6 @@ pub(super) fn wayland_connection_from_window(window: &Window) -> Option<(Connect
     ) else {
         return None;
     };
-    if crate::platform::wayland::teardown::is_display_dead(display.display.as_ptr() as usize) {
-        return None;
-    }
     // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
     // outlives every window; a foreign backend never closes it.
     let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
@@ -144,7 +141,7 @@ impl RegistryWire for BindWire<'_> {
 }
 
 struct PendingBindInner {
-    display_ptr: usize,
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     registry: Option<WlRegistry>,
     sync: Option<WlCallback>,
@@ -159,7 +156,7 @@ struct PendingBindInner {
 impl PendingBindInner {
     fn is_dead(&self) -> bool {
         self.dead
-            || crate::platform::wayland::teardown::is_display_dead(self.display_ptr)
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
             || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
     }
 
@@ -211,12 +208,13 @@ impl PendingBind {
         now: Instant,
         latch: Latch,
     ) -> Option<Self> {
-        let display_ptr = conn.backend().display_ptr() as usize;
+        let liveness =
+            crate::platform::wayland::teardown::display_liveness(conn.backend().display_ptr() as usize);
         if wait.is_zero()
-            || crate::platform::wayland::teardown::is_display_dead(display_ptr)
+            || !liveness.load(std::sync::atomic::Ordering::Acquire)
             || conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
         {
-            if crate::platform::wayland::teardown::is_display_dead(display_ptr)
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
                 || crate::platform::wayland::foreign_connection_is_dead(&conn)
             {
                 crate::platform::wayland::forget_foreign_connection(&conn);
@@ -252,7 +250,7 @@ impl PendingBind {
         let fatal = wire.fatal;
         drop(wire);
         if fatal || !started {
-            if crate::platform::wayland::teardown::is_display_dead(display_ptr)
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
                 || crate::platform::wayland::foreign_connection_is_dead(&conn)
             {
                 crate::platform::wayland::forget_foreign_connection(&conn);
@@ -262,7 +260,7 @@ impl PendingBind {
         let (registry, sync) = match (registry, sync) {
             (Some(registry), Some(sync)) => (registry, sync),
             (registry, sync) => {
-                if crate::platform::wayland::teardown::is_display_dead(display_ptr)
+                if !liveness.load(std::sync::atomic::Ordering::Acquire)
                     || crate::platform::wayland::foreign_connection_is_dead(&conn)
                 {
                     crate::platform::wayland::forget_foreign_connection(&conn);
@@ -282,7 +280,7 @@ impl PendingBind {
         };
         Some(Self {
             inner: Some(PendingBindInner {
-                display_ptr,
+                liveness,
                 conn,
                 registry: Some(registry),
                 sync: Some(sync),
@@ -348,7 +346,7 @@ impl PendingBind {
                 FlashState::idle_for(inner.flash_machine.latch())
             };
             let mut activator = Activator::from_bound(BoundParts {
-                display_ptr: inner.display_ptr,
+                liveness: inner.liveness,
                 conn: inner.conn,
                 registry,
                 queue: inner.queue,

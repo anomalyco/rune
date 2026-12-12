@@ -252,33 +252,64 @@ mod wire_tests {
         assert!(destroys2.load(Ordering::Acquire) >= 2, "live display must destroy imported + importer");
 
         drop((surf1, comp1, g1, q1, host1, surf2, comp2, g2, q2, host2));
-        super::super::clear_display_dead(ptr1);
         t1.join().unwrap();
         t2.join().unwrap();
         Ok(())
     }
 
     #[test]
-    fn is_display_dead_tracks_marked_displays_and_clears_on_rebind() {
-        use super::super::{clear_display_dead, is_display_dead, mark_display_dead};
+    fn display_liveness_survives_address_reuse_and_over_64_cycles() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use super::super::{display_liveness, mark_display_dead, mark_display_live};
 
-        let ptr_a = 0xdead_0001_usize;
-        let ptr_b = 0xdead_0002_usize;
-        clear_display_dead(ptr_a);
-        clear_display_dead(ptr_b);
-
-        assert!(!is_display_dead(0));
+        // Null display pointer is always dead.
+        assert!(!display_liveness(0).load(Ordering::Acquire));
+        assert!(!mark_display_live(0).load(Ordering::Acquire));
         mark_display_dead(0);
-        assert!(!is_display_dead(0));
 
-        assert!(!is_display_dead(ptr_a));
-        assert!(!is_display_dead(ptr_b));
-        mark_display_dead(ptr_a);
-        assert!(is_display_dead(ptr_a));
-        assert!(!is_display_dead(ptr_b));
+        let reused_ptr = 0xdead_0001_usize;
+        let sibling_ptr = 0xdead_0002_usize;
+        let sibling_token = mark_display_live(sibling_ptr);
+        let mut dead_tokens = Vec::new();
 
-        clear_display_dead(ptr_a);
-        assert!(!is_display_dead(ptr_a));
+        // Exercise > 64 display lifetimes reusing the exact same heap address.
+        for cycle in 0..80 {
+            let live = if cycle % 2 == 0 {
+                mark_display_live(reused_ptr)
+            } else {
+                display_liveness(reused_ptr)
+            };
+            let shared = display_liveness(reused_ptr);
+            assert!(Arc::ptr_eq(&live, &shared));
+            assert!(live.load(Ordering::Acquire));
+            assert!(sibling_token.load(Ordering::Acquire));
+            for old in &dead_tokens {
+                assert!(
+                    !old.load(Ordering::Acquire),
+                    "reusing display address on cycle {cycle} must never resurrect prior dead tokens",
+                );
+            }
+            mark_display_dead(reused_ptr);
+            assert!(!live.load(Ordering::Acquire));
+            assert!(sibling_token.load(Ordering::Acquire));
+            dead_tokens.push(live);
+        }
+
+        // Replacing an unmarked live entry with `mark_display_live` also retires the old token.
+        let prev = display_liveness(reused_ptr);
+        assert!(prev.load(Ordering::Acquire));
+        let fresh = mark_display_live(reused_ptr);
+        assert!(!prev.load(Ordering::Acquire));
+        assert!(fresh.load(Ordering::Acquire));
+        for old in &dead_tokens {
+            assert!(!old.load(Ordering::Acquire));
+        }
+
+        mark_display_dead(reused_ptr);
+        mark_display_dead(sibling_ptr);
+        assert!(!fresh.load(Ordering::Acquire));
+        assert!(!sibling_token.load(Ordering::Acquire));
     }
 
     /// Mock Wayland compositor advertising globals for all foreign-display holders:
@@ -364,7 +395,8 @@ mod wire_tests {
         use wayland_client::{Dispatch, Proxy, QueueHandle};
         use winit::raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
 
-        use super::super::{clear_display_dead, is_display_dead, mark_display_dead, shutdown_globals};
+        use super::super::{mark_display_dead, mark_display_live, shutdown_globals};
+        use crate::open_url::Link;
         use crate::platform::activation::{Activator, ActivatorSlot};
         use crate::platform::wayland::{output::OutputWatch, presentation, primary_selection};
 
@@ -394,7 +426,8 @@ mod wire_tests {
 
         let display_raw_ptr = host.backend().display_ptr();
         let display_ptr = display_raw_ptr as usize;
-        clear_display_dead(display_ptr);
+        let liveness = mark_display_live(display_ptr);
+        assert!(liveness.load(Ordering::Acquire));
         let disp = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
             NonNull::new(display_raw_ptr.cast()).expect("non-null wl_display"),
         ));
@@ -414,15 +447,23 @@ mod wire_tests {
         // 3. wayland::output::OutputWatch
         let output_watch = OutputWatch::new(disp).expect("output watch bound");
 
-        // 4a. platform::activation::Activator
+        // 4a. platform::activation::Activator (with a pending external-link token for FlushAll)
         // SAFETY: `host` owns the live `wl_display` while binding; `mark_display_dead` runs
         // before `host` drops so teardown never touches freed display memory.
         let guest_act = Connection::from_backend(unsafe { Backend::from_foreign_display(display_raw_ptr) });
+        let guest_act_backend = guest_act.backend();
         // SAFETY: `surf` is a live `wl_surface` created on `host` and alive across binding.
         let surf_id_1 = unsafe { ObjectId::from_ptr(WlSurface::interface(), surf.id().as_ptr()) }
             .expect("surface id 1");
         let guest_surf_1 = WlSurface::from_id(&guest_act, surf_id_1).expect("guest surf 1");
-        let activator = Activator::from_connection(guest_act, guest_surf_1).expect("activator bound");
+        let mut activator = Activator::from_connection(guest_act, guest_surf_1).expect("activator bound");
+        let pending_launch = activator.request_external_link(
+            Link { url: "https://example.com/teardown".into(), same_tab: false, redact_logs: false, opened: None },
+            None,
+            true,
+            crate::time::now(),
+        );
+        assert!(pending_launch.is_empty(), "external link token request should stay pending");
 
         // 4b. platform::activation::bind::PendingBind (via ActivatorSlot::Binding)
         // SAFETY: `host` owns the live `wl_display` while binding; `mark_display_dead` runs
@@ -459,25 +500,25 @@ mod wire_tests {
         assert!(host.backend().last_error().is_none(), "clean live display has no last_error");
 
         mark_display_dead(display_ptr);
-        assert!(is_display_dead(display_ptr));
+        assert!(!liveness.load(Ordering::Acquire));
 
         if disconnect_host_first {
             // Simulate a clean `wl_display_disconnect` while every foreign holder still survives.
             drop((surf, comp, globals, host_queue, host));
             comp_thread.join().expect("compositor thread panicked");
 
-            shutdown_globals();
-            assert!(!primary_selection::wire::has_controller(display_ptr));
-            assert!(!presentation::wire::has_controller(display_ptr));
-            drop(surf_pres);
-            drop(output_watch);
-            drop(activator);
-            drop(pending_slot);
-            #[cfg(target_os = "linux")]
-            drop(cpu_frames);
-            clear_display_dead(display_ptr);
-        } else {
-            armed.store(true, Ordering::Release);
+            // Prove `foreign_connection_is_dead` stays `false` after a clean disconnect, so the
+            // generation-scoped liveness token is what prevents post-disconnect libwayland calls.
+            assert!(
+                guest_act_backend.last_error().is_none(),
+                "clean host wl_display_disconnect leaves guest backend last_error == None",
+            );
+
+            // Simulate `Host::drop` flushing pending activation links before `Activator::drop`.
+            let flushed = activator.flush_external_links();
+            assert_eq!(flushed.len(), 1);
+            assert!(flushed[0].1.is_none());
+            activator.cancel();
 
             shutdown_globals();
             assert!(!primary_selection::wire::has_controller(display_ptr));
@@ -485,6 +526,25 @@ mod wire_tests {
             drop(surf_pres);
             drop(output_watch);
             drop(activator);
+            drop(guest_act_backend);
+            drop(pending_slot);
+            #[cfg(target_os = "linux")]
+            drop(cpu_frames);
+        } else {
+            armed.store(true, Ordering::Release);
+
+            let flushed = activator.flush_external_links();
+            assert_eq!(flushed.len(), 1);
+            assert!(flushed[0].1.is_none());
+            activator.cancel();
+
+            shutdown_globals();
+            assert!(!primary_selection::wire::has_controller(display_ptr));
+            assert!(!presentation::wire::has_controller(display_ptr));
+            drop(surf_pres);
+            drop(output_watch);
+            drop(activator);
+            drop(guest_act_backend);
             drop(pending_slot);
             #[cfg(target_os = "linux")]
             drop(cpu_frames);
@@ -493,11 +553,10 @@ mod wire_tests {
             assert_eq!(
                 post_mark_msgs.load(Ordering::Acquire),
                 0,
-                "marked-dead foreign holders must send zero protocol requests on drop",
+                "marked-dead foreign holders must send zero protocol requests on flush/drop",
             );
 
             drop((surf, comp, globals, host_queue, host));
-            clear_display_dead(display_ptr);
             comp_thread.join().expect("compositor thread panicked");
         }
         Ok(())

@@ -342,7 +342,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         });
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if let Some(ptr) = wayland_display_ptr {
-        crate::platform::wayland::teardown::clear_display_dead(ptr);
+        let _ = crate::platform::wayland::teardown::mark_display_live(ptr);
         crate::platform::wayland::popup::wire::register_display_thread(ptr);
     }
     // Declared after `windows` so on panic unwind out of `run_app` foreign-display handles are

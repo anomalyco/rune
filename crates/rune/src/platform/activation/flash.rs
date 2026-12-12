@@ -98,6 +98,11 @@ impl Activator {
         if !self.pending_flash_token.as_ref().is_some_and(|(cur, _)| *cur == expected) {
             return;
         }
+        if self.is_dead() {
+            self.dead = true;
+            self.pending_flash_token = None;
+            return;
+        }
         if !drain_queue(&mut self.queue, &mut self.state) {
             self.dead = true;
         }
@@ -112,6 +117,11 @@ impl Activator {
 
     fn destroy_pending_flash_sync(&mut self, expected: Attempt) {
         if !self.pending_flash_sync.as_ref().is_some_and(|(cur, _)| *cur == expected) {
+            return;
+        }
+        if self.is_dead() {
+            self.dead = true;
+            self.pending_flash_sync = None;
             return;
         }
         if !drain_queue(&mut self.queue, &mut self.state) {
@@ -232,8 +242,12 @@ impl Activator {
             FlashEvent::RegistryDone { supported: true, now },
         );
         self.apply_flash_effects(effects);
-        let flush_err = self.queue.flush().err();
-        if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+        if !self.is_dead() {
+            let flush_err = self.queue.flush().err();
+            if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+                self.dead = true;
+            }
+        } else {
             self.dead = true;
         }
     }
@@ -289,8 +303,12 @@ impl Activator {
         if !self.flash_machine.is_pending() {
             return;
         }
-        let flush_err = self.queue.flush().err();
-        if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+        if !self.is_dead() {
+            let flush_err = self.queue.flush().err();
+            if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+                self.dead = true;
+            }
+        } else {
             self.dead = true;
         }
         if !self.can_request_token() {
@@ -325,7 +343,7 @@ impl Activator {
 
     /// True when this window has a live, non-latched `flash(true)` confirmation in flight.
     pub(crate) fn flash_blocks_close(&self) -> bool {
-        !self.dead && self.flash_machine.blocks_close()
+        !self.is_dead() && self.flash_machine.blocks_close()
     }
 
     pub(super) fn drop_flash_proxies(&mut self) {

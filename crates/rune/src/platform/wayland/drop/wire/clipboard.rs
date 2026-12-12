@@ -44,8 +44,20 @@ thread_local! {
 }
 
 pub(super) fn clear_probe_caches() {
-    DATA_CONTROL.try_with(|m| m.borrow_mut().clear()).ok();
-    UNAVAILABLE_CLIPBOARD.try_with(|m| m.borrow_mut().clear()).ok();
+    DATA_CONTROL
+        .try_with(|m| {
+            if let Ok(mut map) = m.try_borrow_mut() {
+                map.clear();
+            }
+        })
+        .ok();
+    UNAVAILABLE_CLIPBOARD
+        .try_with(|m| {
+            if let Ok(mut set) = m.try_borrow_mut() {
+                set.clear();
+            }
+        })
+        .ok();
 }
 
 /// The clipboard worker's way to the data device a window holds for the clipboard: the display,

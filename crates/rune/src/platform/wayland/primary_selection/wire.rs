@@ -438,6 +438,7 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, SourceId> for QueueState {
 
 struct Controller {
     display_ptr: usize,
+    liveness: Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
@@ -449,9 +450,7 @@ struct Controller {
 impl Controller {
     #[allow(unsafe_code)]
     fn open(display_ptr: usize) -> Option<DisplaySlot> {
-        if crate::platform::wayland::teardown::is_display_dead(display_ptr) {
-            return None;
-        }
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr);
         // SAFETY: winit owns `wl_display` while the event loop runs, and `shutdown()` clears
         // every controller strictly before winit closes `wl_display`.
         let backend = unsafe { Backend::from_foreign_display((display_ptr as *mut std::ffi::c_void).cast()) };
@@ -488,6 +487,7 @@ impl Controller {
         queue.flush().ok();
         Some(DisplaySlot::Live(Box::new(Self {
             display_ptr,
+            liveness,
             conn,
             globals: Some(globals),
             queue,
@@ -499,7 +499,7 @@ impl Controller {
 
     fn is_dead(&self) -> bool {
         self.dead
-            || crate::platform::wayland::teardown::is_display_dead(self.display_ptr)
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
             || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
     }
 

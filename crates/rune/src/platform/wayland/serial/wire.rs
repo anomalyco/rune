@@ -520,7 +520,7 @@ impl Dispatch<WlKeyboard, u32> for QueueState {
 }
 
 struct SerialListener {
-    display_ptr: usize,
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
@@ -534,10 +534,7 @@ struct SerialListener {
 impl SerialListener {
     #[allow(unsafe_code)]
     fn new(display_ptr: *mut std::ffi::c_void) -> Option<Self> {
-        let display_key = display_ptr as usize;
-        if crate::platform::wayland::teardown::is_display_dead(display_key) {
-            return None;
-        }
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr as usize);
         // SAFETY: winit owns `wl_display` while windows are open; `SerialGuard`s drop before
         // winit closes `wl_display` and `shutdown()` clears any remaining listeners on exit.
         let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
@@ -554,7 +551,7 @@ impl SerialListener {
         state.needs_flush = false;
         queue.flush().ok();
         Some(Self {
-            display_ptr: display_key,
+            liveness,
             conn,
             globals: Some(globals),
             queue,
@@ -568,7 +565,7 @@ impl SerialListener {
 
     fn is_dead(&self) -> bool {
         self.dead
-            || crate::platform::wayland::teardown::is_display_dead(self.display_ptr)
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
             || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
     }
 

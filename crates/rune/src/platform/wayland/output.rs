@@ -386,9 +386,6 @@ mod wayland {
         let RawDisplayHandle::Wayland(display) = display else {
             return FxHashMap::default();
         };
-        if crate::platform::wayland::teardown::is_display_dead(display.display.as_ptr() as usize) {
-            return FxHashMap::default();
-        }
         // SAFETY: winit owns this `wl_display` for the life of the event loop, which outlives
         // this synchronous query; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
@@ -614,7 +611,7 @@ mod wayland {
     /// position changes on a private `EventQueue`; driven from `Windows::about_to_wait` while
     /// `window::wayland_wake` enables winit's wake-on-read flag.
     pub(crate) struct OutputWatch {
-        display_ptr: usize,
+        liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
         conn: Connection,
         globals: Option<GlobalList>,
         queue: EventQueue<WatchState>,
@@ -628,10 +625,8 @@ mod wayland {
             let RawDisplayHandle::Wayland(display) = display else {
                 return None;
             };
-            let display_ptr = display.display.as_ptr() as usize;
-            if crate::platform::wayland::teardown::is_display_dead(display_ptr) {
-                return None;
-            }
+            let liveness =
+                crate::platform::wayland::teardown::display_liveness(display.display.as_ptr() as usize);
             // SAFETY: winit owns this `wl_display` for the life of the event loop, and
             // `DisplayWatch::shutdown` drops `OutputWatch` strictly before teardown closes it.
             let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
@@ -667,18 +662,18 @@ mod wayland {
             }
 
             if !state.outputs.is_empty() && queue.roundtrip(&mut state).is_err() {
-                let watch = Self { display_ptr, conn, globals: Some(globals), queue, state, dead: false };
+                let watch = Self { liveness, conn, globals: Some(globals), queue, state, dead: false };
                 drop(watch);
                 return None;
             }
             state.tracker.finish_initial_roundtrip();
             state.needs_flush = false;
-            Some(Self { display_ptr, conn, globals: Some(globals), queue, state, dead: false })
+            Some(Self { liveness, conn, globals: Some(globals), queue, state, dead: false })
         }
 
         fn is_dead(&self) -> bool {
             self.dead
-                || crate::platform::wayland::teardown::is_display_dead(self.display_ptr)
+                || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
                 || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
         }
 
