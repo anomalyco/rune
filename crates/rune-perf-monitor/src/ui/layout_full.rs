@@ -10,7 +10,7 @@ use crate::ui::dock::PerfLayout;
 use crate::ui::layout_tape::{BOTTOM_CTL_RIGHT, BOTTOM_CTL_SIZE, RIGHT_CTL_RIGHT};
 use crate::ui::memory_section::render_memory_section;
 use crate::ui::sections::render_frame_section;
-use crate::ui::stage_section::render_stage_section;
+use crate::ui::stage_section::{render_stage_section, required_stages_h};
 use crate::ui::theme::CARD_CORNER_RADIUS;
 use crate::ui::{
     PanelViewCtx, bottom_dock_width, h_rule, pinned_bottom_dock, pinned_right_dock,
@@ -120,7 +120,11 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .child(fixed("bf-c3", mem_w, memory));
     } else if show_stages {
         let avail = (card_w - 0.5).max(200.0);
-        let stage_w = (avail * 0.45).floor().clamp(210.0, 310.0);
+        // Reserve enough width for Stages title + Avg/Spike + right dock controls without clipping.
+        let stage_w = (avail * 0.48)
+            .floor()
+            .clamp(264.0, 320.0)
+            .min((avail - 160.0).max(210.0));
         let frame_w = (avail - stage_w).max(160.0);
         let frame = col()
             .key("bf-c1")
@@ -193,23 +197,41 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let inner_h = (card_h - 2.0).max(198.0);
     let dock_reserve = (right_full_dock_width(ctx) + RIGHT_CTL_RIGHT - 12.0 + 4.0).max(0.0);
 
-    let show_stages = inner_h >= 270.0;
-    // Frame (132) + Stages(1 span, 162) + Memory min (144) + dividers (1) = 439 -> show Memory at >= 448.
-    let show_mem = show_stages && inner_h >= 448.0;
+    let stages_min_1 = required_stages_h(1);
+    let stages_min_3 = required_stages_h(3);
+    // Gate Stages & span count on exact remaining vertical budget so Stages never overlaps its footer.
+    let show_stages = inner_h >= 124.0 + 0.5 + stages_min_1;
+    let show_mem = show_stages && inner_h >= 132.0 + 1.0 + stages_min_1 + 144.0;
     let has_lower = show_stages || show_mem;
-    let max_spans: usize = if inner_h >= 540.0 { 3 } else { 1 };
+    let max_spans: usize = if show_mem {
+        if inner_h >= 132.0 + 1.0 + stages_min_3 + 144.0 + 60.0 {
+            3
+        } else {
+            1
+        }
+    } else if inner_h >= 124.0 + 0.5 + stages_min_3 {
+        3
+    } else {
+        1
+    };
 
+    // Lock Stages height strictly to viewport max_spans so blame slot changes never shift Memory.
+    let stages_h = required_stages_h(max_spans);
     let frame_h = if show_mem {
         132.0f32
     } else if show_stages {
-        (inner_h * 0.42).floor().clamp(124.0, 180.0)
+        let max_frame = (inner_h - stages_h - 0.5).max(124.0);
+        (inner_h * 0.42).floor().clamp(124.0, max_frame.min(180.0))
     } else {
         inner_h
     };
     let hist_tray_h = (frame_h - 60.5).clamp(52.0, 104.0);
-    // Lock Stages height strictly to viewport max_spans so blame slot changes never shift Memory.
-    let stages_h = 162.0 + (max_spans.saturating_sub(1) as f32) * 12.5;
-    let stage_body_h = (stages_h - 58.5).max(104.0);
+    let stages_avail_h = if show_mem {
+        stages_h
+    } else {
+        (inner_h - frame_h - 0.5).max(stages_h)
+    };
+    let stage_body_h = (stages_avail_h - 52.5).max(103.0);
     let mem_avail_h = (inner_h - frame_h - stages_h - 1.0).max(144.0);
     let spark_h = (mem_avail_h - 106.0).clamp(40.0, 96.0);
 

@@ -119,7 +119,15 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .items_center()
         .shrink_by(0.0)
         .child(render_pace_cluster(
-            "bt", ctx.pace, w.activity, l.breaches, w.capture, theme, true, show_notes,
+            "bt",
+            ctx.pace,
+            l.budget_ms,
+            w.activity,
+            l.breaches,
+            w.capture,
+            theme,
+            true,
+            show_notes,
         ));
     if show_quantiles {
         let p50_s = format_bin_short(l.p50, vsync_ms);

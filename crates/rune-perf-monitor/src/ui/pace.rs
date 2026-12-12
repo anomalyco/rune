@@ -102,13 +102,28 @@ pub(crate) fn format_pace_primary(pace: DisplayPace) -> String {
 }
 
 /// Formats the concise multi-line hover tooltip explaining refresh-anchored pace and cadence.
+#[cfg(test)]
 pub(crate) fn format_pace_tooltip(
     pace: DisplayPace,
     activity: Activity,
     breaches: usize,
     capture: Capture,
 ) -> String {
-    let mut out = String::with_capacity(144);
+    format_pace_tooltip_with_budget(pace, pace.vsync_ms, activity, breaches, capture)
+}
+
+/// Formats the pace tooltip while keeping display vsync interval and configured work-budget
+/// breach threshold explicitly distinct whenever they differ.
+pub(crate) fn format_pace_tooltip_with_budget(
+    pace: DisplayPace,
+    work_budget_ms: f64,
+    activity: Activity,
+    breaches: usize,
+    capture: Capture,
+) -> String {
+    let valid_wb = work_budget_ms.is_finite() && work_budget_ms > 0.0;
+    let distinct_wb = valid_wb && (work_budget_ms - pace.vsync_ms).abs() >= 0.05;
+    let mut out = String::with_capacity(160);
     match pace.tier {
         PaceTier::Calm => {
             write!(out, "Display pace · {} Hz (full refresh)", pace.target_hz).ok();
@@ -131,6 +146,9 @@ pub(crate) fn format_pace_tooltip(
         }
     }
     write!(out, "\nVsync {} ms", format_1(Some(pace.vsync_ms))).ok();
+    if distinct_wb {
+        write!(out, " · Work {} ms", format_1(Some(work_budget_ms))).ok();
+    }
     if let Some(p95) = pace.p95_ms {
         write!(out, " · p95 {} ms", format_1(Some(p95))).ok();
     }
@@ -162,18 +180,31 @@ pub(crate) fn format_pace_tooltip(
         Capture::ArmedTrigger => Some("Armed"),
         Capture::Live => None,
     };
-    match (breaches > 0, capture_tag) {
-        (true, Some(tag)) => {
-            write!(out, "\n{breaches} over budget · {tag}").ok();
+    let breach_label = if breaches > 0 {
+        if distinct_wb {
+            Some(format!(
+                "{breaches} over {} ms work budget",
+                format_1(Some(work_budget_ms))
+            ))
+        } else {
+            Some(format!("{breaches} over budget"))
         }
-        (true, None) => {
-            write!(out, "\n{breaches} over budget").ok();
+    } else {
+        None
+    };
+    match (breach_label, capture_tag) {
+        (Some(b), Some(tag)) => {
+            write!(out, "\n{b} · {tag}").ok();
         }
-        (false, Some(tag)) => {
+        (Some(b), None) => {
+            out.push('\n');
+            out.push_str(&b);
+        }
+        (None, Some(tag)) => {
             out.push('\n');
             out.push_str(tag);
         }
-        (false, None) => {}
+        (None, None) => {}
     }
     out
 }
@@ -193,6 +224,7 @@ fn ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
 pub(crate) fn render_pace_cluster(
     key_prefix: &str,
     pace: DisplayPace,
+    work_budget_ms: f64,
     activity: Activity,
     breaches: usize,
     capture: Capture,
@@ -210,7 +242,7 @@ pub(crate) fn render_pace_cluster(
     } else {
         (typo::HEADER_VALUE, typo::HEADER_NOTE_MED)
     };
-    let tip = format_pace_tooltip(pace, activity, breaches, capture);
+    let tip = format_pace_tooltip_with_budget(pace, work_budget_ms, activity, breaches, capture);
     let mut cluster = row()
         .key([key_prefix, "-pace"].concat())
         .gap(HEADER_NOTE_GAP)

@@ -650,7 +650,7 @@ fn tooltips_are_concise_multiline_and_deduplicate_gfx_prefixes() {
     use crate::ui::memory_section::resolve_gfx_gauge;
     use rune::{Env, RendererKind, Runtime};
 
-    // Deduplicates redundant host detail prefixes while preserving custom detail.
+    // Strips redundant host detail prefixes while preserving unique suffixes like (wgpu).
     let dup = [PerfByteGauge::new("gpu.logical", 16 * 1024 * 1024)
         .with_detail("Logical GPU textures & buffers (wgpu)")];
     let gpu = resolve_gfx_gauge(RendererKind::Gpu, &dup);
@@ -660,9 +660,23 @@ fn tooltips_are_concise_multiline_and_deduplicate_gfx_prefixes() {
         gpu.tooltip
     );
     assert!(
-        !gpu.tooltip.contains("(wgpu)"),
-        "redundant Logical GPU detail must be deduplicated: {:?}",
+        gpu.tooltip.contains("(wgpu)"),
+        "unique suffix (wgpu) must be preserved: {:?}",
         gpu.tooltip
+    );
+    assert!(
+        !gpu.tooltip.contains("Logical GPU textures & buffers"),
+        "redundant prefix must be stripped: {:?}",
+        gpu.tooltip
+    );
+    let fully_redundant = [PerfByteGauge::new("gpu.logical", 16 * 1024 * 1024)
+        .with_detail("Logical GPU textures & buffers")];
+    assert_eq!(
+        resolve_gfx_gauge(RendererKind::Gpu, &fully_redundant)
+            .tooltip
+            .lines()
+            .count(),
+        2
     );
     let custom =
         [PerfByteGauge::new("rune.cpu_atlas", 512 * 1024).with_detail("Tile raster cache")];
@@ -759,4 +773,224 @@ fn tooltips_are_concise_multiline_and_deduplicate_gfx_prefixes() {
             );
         }
     }
+}
+
+#[test]
+fn stages_geometry_is_invariant_across_unattr_empty_and_responsive_edge_viewports() {
+    use crate::ui::memory_section::{format_heap_tooltip, format_native_tooltip};
+    use crate::ui::pace::{compute_display_pace, format_pace_tooltip_with_budget};
+    use crate::ui::stage_section::{format_host_spans_tooltip, rank_host_spans};
+    use crate::{Activity, Capture};
+    use rune::{Env, Runtime};
+
+    // 1. Toggling has_unattr false <-> true and empty <-> populated keeps Runtime..Encode & blame slot locked.
+    let mut panel = PerfPanelState::default().with_layout(PerfLayout::BottomFull);
+    let snap_no_unattr = seeded_polish_snapshot(false);
+    let snap_with_unattr = seeded_polish_snapshot(true);
+    let mut snap_empty = (*snap_no_unattr).clone();
+    snap_empty.window.mean_stages = None;
+    snap_empty.window.latency.mean_ms = None;
+
+    panel.install_seeded(snap_no_unattr.clone());
+    let mut rt = Runtime::new(
+        PolishHarness {
+            panel,
+            spans: vec![PerfSpanEntry::new("app.tick", 420).with_stage("runtime")],
+        },
+        polish_view,
+        (1_280.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let e_base = rt.elements();
+    let base_wf_ys: Vec<f32> = (0..6)
+        .map(|i| elem_key(&e_base, &format!("bf-wf-{i}")).target[1])
+        .collect();
+    let base_hspans = elem_key(&e_base, "bf-hspans").target;
+
+    // Flip has_unattr = true: zero drift on Runtime..Encode and bf-hspans Y/height.
+    rt.state.panel.install_seeded(snap_with_unattr);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let e_unattr = rt.elements();
+    assert!(rt.find("bf-wf-unattr").is_some(), "Unattr row must render");
+    for (i, &by) in base_wf_ys.iter().enumerate() {
+        let y = elem_key(&e_unattr, &format!("bf-wf-{i}")).target[1];
+        assert!(
+            (y - by).abs() < 1e-3,
+            "bf-wf-{i} drifted when has_unattr flipped: {y} vs {by}"
+        );
+    }
+    let unattr_hspans = elem_key(&e_unattr, "bf-hspans").target;
+    assert!(
+        (unattr_hspans[1] - base_hspans[1]).abs() < 1e-3
+            && (unattr_hspans[3] - base_hspans[3]).abs() < 1e-3,
+        "bf-hspans geometry changed on has_unattr toggle: {unattr_hspans:?} vs {base_hspans:?}"
+    );
+
+    // Flip to empty waterfall: blame slot stays at the exact same Y and height.
+    rt.state.panel.install_seeded(std::rc::Rc::new(snap_empty));
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    let e_empty = rt.elements();
+    let empty_hspans = elem_key(&e_empty, "bf-hspans").target;
+    assert!(
+        (empty_hspans[1] - base_hspans[1]).abs() < 1e-3
+            && (empty_hspans[3] - base_hspans[3]).abs() < 1e-3,
+        "bf-hspans geometry changed when waterfall emptied: {empty_hspans:?} vs {base_hspans:?}"
+    );
+
+    // Restore populated snapshot for narrow & short viewport invariant checks.
+    rt.state.panel.install_seeded(snap_no_unattr.clone());
+
+    let mount = |layout: PerfLayout, size: (f32, f32)| {
+        let mut p = PerfPanelState::default().with_layout(layout);
+        p.install_seeded(snap_no_unattr.clone());
+        let mut r = Runtime::new(
+            PolishHarness {
+                panel: p,
+                spans: vec![PerfSpanEntry::new("app.tick", 420).with_stage("runtime")],
+            },
+            polish_view,
+            size,
+            Env::new(true, 1.0),
+        );
+        r.frame(0.0);
+        r
+    };
+
+    // 2. Short RightFull (280 pt height): Stages never intrudes into cache footer.
+    let short_rf = mount(PerfLayout::RightFull, (1_040.0, 280.0));
+    let srf_elems = short_rf.elements();
+    if let Some(hspans) = srf_elems
+        .iter()
+        .find(|e| e.key.as_deref() == Some("rf-hspans"))
+    {
+        let rule = elem_key(&srf_elems, "rf-cr");
+        assert!(
+            hspans.target[1] + hspans.target[3] <= rule.target[1] + 0.5,
+            "short RightFull blame slot overlapped cache footer: {hspans:?} vs {rule:?}"
+        );
+    }
+
+    // 3. Narrow 2-column BottomFull (556 pt width): Stages header title must not clip.
+    let narrow_bf = mount(PerfLayout::BottomFull, (556.0, 680.0));
+    let nbf_elems = narrow_bf.elements();
+    let shdr_l = elem_key(&nbf_elems, "bf-shdr-l");
+    for t in descendant_texts(&nbf_elems, "bf-shdr-l") {
+        assert!(
+            t.target[0] + t.target[2] <= shdr_l.target[0] + shdr_l.target[2] + 0.5,
+            "narrow BottomFull Stages header clipped {:?}: text={:?} box={:?}",
+            t.text,
+            t.target,
+            shdr_l.target
+        );
+    }
+
+    // 4. Narrow RightFull (card_w = 220 pt at viewport_w = 508 pt): Frame quantiles must not clip.
+    let narrow_rf = mount(PerfLayout::RightFull, (508.0, 680.0));
+    let nrf_elems = narrow_rf.elements();
+    let qfoot = elem_key(&nrf_elems, "rf-qfoot");
+    let controls = elem_key(&nrf_elems, "perf-controls");
+    assert!(
+        qfoot.target[0] + qfoot.target[2] <= controls.target[0] + 0.5,
+        "narrow RightFull quantiles overlapped controls: q={:?} ctl={:?}",
+        qfoot.target,
+        controls.target
+    );
+    for t in descendant_texts(&nrf_elems, "rf-qfoot") {
+        assert!(
+            t.target[0] + t.target[2] <= qfoot.target[0] + qfoot.target[2] + 0.5,
+            "narrow RightFull quantile text clipped {:?}: text={:?} box={:?}",
+            t.text,
+            t.target,
+            qfoot.target
+        );
+    }
+
+    // 5. Long span tooltips stay <= 72 chars/line and skip empty span/system names.
+    let long_spans = [
+        PerfSpanEntry::new("", 9_000).with_stage("runtime"),
+        PerfSpanEntry::new(
+            "workspace.timeline.markdown.render_very_long_blamed_host_span_identifier_name_that_exceeds_72_chars",
+            4_200,
+        )
+        .with_stage("runtime")
+        .with_share_pct(68.0),
+    ];
+    assert_eq!(rank_host_spans(&long_spans, 3).len(), 1);
+    let span_tip = format_host_spans_tooltip(
+        &long_spans,
+        Some((
+            "super_long_host_system_subsystem_identifier_exceeding_seventy_two_characters",
+            3_100,
+        )),
+    );
+    for line in span_tip.lines() {
+        assert!(
+            line.chars().count() <= 72,
+            "span tooltip line exceeded 72 chars ({}): {line:?}",
+            line.chars().count()
+        );
+    }
+
+    // 6. Frame pace tooltip separates vsync interval from distinct work-budget threshold.
+    let pace_60 = compute_display_pace(
+        Some(60.0),
+        240,
+        Some(BinMetrics {
+            lower_ms: 3.45,
+            upper_exclusive_ms: Some(3.50),
+        }),
+    );
+    let pace_tip = format_pace_tooltip_with_budget(
+        pace_60,
+        5.0,
+        Activity::Active { drawn_hz: 120.0 },
+        2,
+        Capture::Live,
+    );
+    assert!(pace_tip.contains("Vsync 16.7 ms"), "tip={pace_tip:?}");
+    assert!(pace_tip.contains("Work 5.0 ms"), "tip={pace_tip:?}");
+    assert!(
+        pace_tip.contains("2 over 5.0 ms work budget"),
+        "must separate work budget from vsync: {pace_tip:?}"
+    );
+
+    // 7. Platform-accurate Native wording & missing-heap handling.
+    let linux_pm = primary_memory(
+        &MemoryPoint {
+            resident_bytes: Some(160 * 1024 * 1024),
+            heap_live_bytes: Some(60 * 1024 * 1024),
+            ..MemoryPoint::default()
+        },
+        false,
+    );
+    let linux_native = format_native_tooltip(&linux_pm);
+    assert!(
+        !linux_native.contains("Non-heap private"),
+        "Linux RSS residual must not be labeled private: {linux_native:?}"
+    );
+    assert!(linux_native.contains("Resident outside Rust heap"));
+
+    let mac_pm = primary_memory(
+        &MemoryPoint {
+            footprint_bytes: Some(150 * 1024 * 1024),
+            heap_live_bytes: Some(75 * 1024 * 1024),
+            ..MemoryPoint::default()
+        },
+        false,
+    );
+    assert!(format_native_tooltip(&mac_pm).contains("Process footprint outside Rust heap"));
+
+    let no_heap_pm = primary_memory(
+        &MemoryPoint {
+            resident_bytes: Some(160 * 1024 * 1024),
+            heap_live_bytes: None,
+            ..MemoryPoint::default()
+        },
+        false,
+    );
+    assert!(format_heap_tooltip(&no_heap_pm).contains("unavailable"));
+    assert!(format_native_tooltip(&no_heap_pm).contains("unavailable"));
 }

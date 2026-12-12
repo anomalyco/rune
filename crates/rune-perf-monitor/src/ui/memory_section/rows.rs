@@ -12,8 +12,10 @@ use crate::ui::format::{
 use crate::ui::snapshot::{
     PrimaryMemory, PrimaryMemoryKind, is_heap_exceeding_primary, memory_breakdown,
 };
+use crate::ui::stage_section::elide_middle_chars;
 
 const HEAP_EXCEEDS_WS_NOTE: &str = "Live heap exceeds resident WS (pages trimmed/paged out)";
+const MAX_TOOLTIP_LINE_CHARS: usize = 72;
 
 /// Shared multi-line tooltip for UI frame allocation rate (`*-v-alloc` and `bt-alloc`).
 pub(crate) const ALLOC_TOOLTIP: &str =
@@ -49,8 +51,58 @@ pub(crate) fn format_heap_tooltip(pm: &PrimaryMemory) -> String {
         None if is_heap_exceeding_primary(pm) => {
             "Live Rust heap\nExceeds resident WS (pages trimmed/paged out)".to_owned()
         }
+        None if pm.heap_bytes.is_none() => {
+            "Live Rust heap\nRust heap measurement unavailable".to_owned()
+        }
         None => "Live Rust heap\nCounted Rust allocations".to_owned(),
     }
+}
+
+/// Formats a platform-accurate multi-line tooltip for the `Native` residual vital cell.
+pub(crate) fn format_native_tooltip(pm: &PrimaryMemory) -> String {
+    let (title, sources) = match pm.kind {
+        PrimaryMemoryKind::PrivateWs => ("Non-heap private memory", "allocator, driver, stacks"),
+        PrimaryMemoryKind::Footprint => (
+            "Process footprint outside Rust heap",
+            "allocator, driver, stacks",
+        ),
+        PrimaryMemoryKind::Rss => ("Resident outside Rust heap", "shared, driver, stacks"),
+    };
+    match memory_breakdown(pm) {
+        Some(b) => format!(
+            "{title}\n{} ({}% — {sources})",
+            format_bytes_mb(Some(b.non_heap_bytes), false),
+            b.overhead_pct,
+        ),
+        None if pm.heap_bytes.is_none() => format!("{title}\nRust heap measurement unavailable"),
+        None => format!("{title}\nIncludes {sources}"),
+    }
+}
+
+/// Strips redundant leading `"Logical GPU ..."` / `"Rune CPU ..."` phrases from host gauge detail
+/// strings while preserving unique suffixes such as `"(wgpu)"` or backend notes.
+fn strip_redundant_gfx_prefix(detail: &str) -> Option<&str> {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = if let Some(rest) = trimmed.strip_prefix("Logical GPU") {
+        let r = rest.trim_start();
+        r.strip_prefix("textures & buffers")
+            .or_else(|| r.strip_prefix("memory"))
+            .unwrap_or(r)
+    } else if let Some(rest) = trimmed.strip_prefix("Rune CPU") {
+        let r = rest.trim_start();
+        r.strip_prefix("glyph & image atlas")
+            .or_else(|| r.strip_prefix("atlas"))
+            .unwrap_or(r)
+    } else {
+        return Some(trimmed);
+    };
+    let clean = stripped
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | '—' | ':' | '/'))
+        .trim();
+    (!clean.is_empty()).then_some(clean)
 }
 
 /// Resolves the `GPU` or `CPU atlas` cell from `renderer_kind` and `attribution.gauges`,
@@ -87,7 +139,7 @@ pub(crate) fn resolve_gfx_gauge(
             evict_fallback = Some(g);
         } else if cpu_fallback.is_none() && g.name.contains("cpu_atlas") {
             cpu_fallback = Some(g);
-        } else {
+        } else if !g.name.trim().is_empty() {
             extras.push(g);
         }
     }
@@ -148,23 +200,33 @@ pub(crate) fn resolve_gfx_gauge(
     tooltip.push('\n');
     tooltip.push_str(subtitle);
     if let Some(g) = primary
-        && let Some(detail) = g.detail.filter(|d| {
-            !d.is_empty() && !d.starts_with("Logical GPU") && !d.starts_with("Rune CPU")
-        })
+        && let Some(detail) = g.detail.and_then(strip_redundant_gfx_prefix)
     {
         tooltip.push('\n');
-        tooltip.push_str(detail);
+        tooltip.push_str(&elide_middle_chars(detail, MAX_TOOLTIP_LINE_CHARS));
     }
     if !use_cpu && let Some(ev) = gpu_evictable {
         write!(tooltip, "\n{} evictable", format_bytes_gauge(ev.bytes)).ok();
     }
     for g in extras {
-        write!(tooltip, "\n{}: {}", g.name, format_bytes_gauge(g.bytes)).ok();
-        if let Some(detail) = g.detail.filter(|d| !d.is_empty()) {
-            tooltip.push_str(" (");
-            tooltip.push_str(detail);
-            tooltip.push(')');
+        let gname = g.name.trim();
+        if gname.is_empty() {
+            continue;
         }
+        let val = format_bytes_gauge(g.bytes);
+        let head = format!("{gname}: {val}");
+        let mut line = elide_middle_chars(&head, MAX_TOOLTIP_LINE_CHARS);
+        if let Some(detail) = g.detail.map(str::trim).filter(|d| !d.is_empty()) {
+            let used = line.chars().count() + 3; // " (" + ")"
+            if used + 6 <= MAX_TOOLTIP_LINE_CHARS {
+                let d_bounded = elide_middle_chars(detail, MAX_TOOLTIP_LINE_CHARS - used);
+                line.push_str(" (");
+                line.push_str(&d_bounded);
+                line.push(')');
+            }
+        }
+        tooltip.push('\n');
+        tooltip.push_str(&line);
     }
 
     GfxGaugeReadout {
@@ -235,6 +297,8 @@ pub(crate) fn format_memory_tooltip(
                 out.push('\n');
                 out.push_str(HEAP_EXCEEDS_WS_NOTE);
             }
+        } else {
+            out.push_str("\nHeap live unavailable");
         }
     };
 

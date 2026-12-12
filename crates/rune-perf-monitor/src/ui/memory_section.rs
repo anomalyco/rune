@@ -12,7 +12,7 @@ use rune::{Color, Direction, El, Shape, Side, TextStyle, col, el, row, text};
 
 pub(crate) use self::rows::{
     ALLOC_TOOLTIP, build_memory_footer, format_heap_tooltip, format_memory_tooltip,
-    resolve_gfx_gauge,
+    format_native_tooltip, resolve_gfx_gauge,
 };
 
 use crate::Capture;
@@ -450,21 +450,10 @@ pub(crate) fn render_memory_section<S: 'static>(
                     if bd.is_none() && trimmed {
                         heap_val.push('*');
                     }
-                    let native_bytes = bd
-                        .map(|b| b.non_heap_bytes)
-                        .or_else(|| if heap_u64.is_none() { pm.bytes } else { None });
+                    let native_bytes = bd.map(|b| b.non_heap_bytes);
                     let native_val = format_bytes_mb(native_bytes, false);
                     let heap_tip = format_heap_tooltip(&pm);
-                    let native_tip = match bd {
-                        Some(b) => format!(
-                            "Non-heap private memory\n{} ({}% — allocator, driver, stacks)",
-                            format_bytes_mb(Some(b.non_heap_bytes), false),
-                            b.overhead_pct
-                        ),
-                        None => {
-                            "Non-heap private memory\nAllocator pages, driver, stacks".to_owned()
-                        }
-                    };
+                    let native_tip = format_native_tooltip(&pm);
 
                     let surf2 = theme.surface_2();
                     let hatch = theme.hatch_stroke();

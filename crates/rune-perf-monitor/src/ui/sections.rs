@@ -82,6 +82,7 @@ struct FrameColKey {
     renderer: rune::RendererKind,
     ceil_bits: u32,
     budget_bits: u32,
+    work_budget_bits: u64,
     p50: Option<(u64, bool)>,
     p95: Option<(u64, bool)>,
     p99: Option<(u64, bool)>,
@@ -90,6 +91,7 @@ struct FrameColKey {
     input_present: bool,
     input_key: u64,
     show_input: bool,
+    q_tier: u8,
 }
 
 /// No-wrap left-to-right text in `font` and `color`.
@@ -231,7 +233,18 @@ pub(crate) fn render_frame_section<S: 'static>(
         .input_to_frame_p95_ms
         .filter(|v| v.is_finite())
         .or_else(|| w.latest_input_ms.filter(|v| v.is_finite()));
-    let show_input = !stacked && inner_w >= 310.0 && input_ms.is_some();
+    // Footer controls take 64 pt + 6 pt gap = 70 pt; shed quantiles explicitly before clipping.
+    let q_avail = (inner_w - 70.0).max(0.0);
+    let q_tier: u8 = if q_avail >= 178.0 {
+        3
+    } else if q_avail >= 112.0 {
+        2
+    } else if q_avail >= 52.0 {
+        1
+    } else {
+        0
+    };
+    let show_input = !stacked && q_tier == 3 && inner_w >= 310.0 && input_ms.is_some();
     let (p50_k, p95_k, p99_k, p995_k) = (
         bin_key(l.p50),
         bin_key(l.p95),
@@ -241,6 +254,8 @@ pub(crate) fn render_frame_section<S: 'static>(
     let max_key = format_1_key(l.max_ms);
     let input_key = format_1_key(input_ms);
     let vsync_bits = f64_canon_bits(vsync_ms);
+    let work_budget_ms = l.budget_ms;
+    let work_budget_bits = f64_canon_bits(work_budget_ms);
 
     let frame_ver = FrameColKey {
         theme: *theme,
@@ -264,6 +279,7 @@ pub(crate) fn render_frame_section<S: 'static>(
         renderer: ctx.renderer_kind,
         ceil_bits: f32_canon_bits(ceil),
         budget_bits: f32_canon_bits(ctx.budget_ms),
+        work_budget_bits,
         p50: p50_k,
         p95: p95_k,
         p99: p99_k,
@@ -272,14 +288,24 @@ pub(crate) fn render_frame_section<S: 'static>(
         input_present: input_ms.is_some(),
         input_key,
         show_input,
+        q_tier,
     };
 
     rune::memo(frame_key, frame_ver, || {
         // Header (25 pt): `Frame` + baseline-locked pace cluster left; neutral `[GPU]`/`[CPU]` chip right.
-        let show_title = !stacked || (inner_w - trailing_reserve) >= 135.0;
-        let show_notes = (inner_w - trailing_reserve) >= 175.0;
+        let hdr_left_avail = (inner_w - trailing_reserve - 40.0).max(0.0);
+        let show_title = !stacked || hdr_left_avail >= 96.0;
+        let show_notes = hdr_left_avail >= 150.0;
         let pace_cluster = render_pace_cluster(
-            key_prefix, ctx.pace, w.activity, l.breaches, w.capture, theme, false, show_notes,
+            key_prefix,
+            ctx.pace,
+            work_budget_ms,
+            w.activity,
+            l.breaches,
+            w.capture,
+            theme,
+            false,
+            show_notes,
         );
         let hdr_left = header_left_cluster(
             [key_prefix, "-fhdr-l"].concat(),
@@ -307,6 +333,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             f32_canon_bits(ceil),
             f32_canon_bits(ctx.budget_ms),
             format_1_key(Some(vsync_ms)),
+            format_1_key(Some(work_budget_ms)),
             ctx.pace.target_hz,
             exact_tray_h as i32,
             *theme,
@@ -355,11 +382,25 @@ pub(crate) fn render_frame_section<S: 'static>(
             chart_tray(tray_key, theme, 5.0, 3.0, chart_box)
                 .w_full()
                 .h(exact_tray_h)
-                .help(format!(
-                    "Frame work histogram\nVsync budget: {} ms ({} Hz)\nBars above budget highlighted",
-                    format_1(Some(vsync_ms)),
-                    ctx.pace.target_hz,
-                ))
+                .help({
+                    let distinct_wb = work_budget_ms.is_finite()
+                        && work_budget_ms > 0.0
+                        && (work_budget_ms - vsync_ms).abs() >= 0.05;
+                    if distinct_wb {
+                        format!(
+                            "Frame work histogram\nVsync: {} ms ({} Hz) · Work budget: {} ms\nBars above vsync highlighted",
+                            format_1(Some(vsync_ms)),
+                            ctx.pace.target_hz,
+                            format_1(Some(work_budget_ms)),
+                        )
+                    } else {
+                        format!(
+                            "Frame work histogram\nVsync budget: {} ms ({} Hz)\nBars above budget highlighted",
+                            format_1(Some(vsync_ms)),
+                            ctx.pace.target_hz,
+                        )
+                    }
+                })
                 .help_delay(0.0)
                 .help_side(Side::Top)
         });
@@ -387,6 +428,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             input_key,
             vsync_bits,
             show_input,
+            q_tier,
             *theme,
         );
         let quantiles = rune::memo(qfoot_key, q_ver, || {
@@ -405,30 +447,44 @@ pub(crate) fn render_frame_section<S: 'static>(
                 .clip_soft(0.0)
                 .help(tip)
                 .help_delay(0.0)
-                .help_side(Side::Top)
-                .child(metric_pair(
-                    [key_prefix, "-p50"].concat(),
-                    "p50",
-                    p50_s,
-                    theme.text_chrome,
-                    theme,
-                ))
-                .child(sep_dot(&[key_prefix, "-qs1"].concat(), theme))
-                .child(metric_pair(
+                .help_side(Side::Top);
+            if q_tier >= 2 {
+                q = q
+                    .child(metric_pair(
+                        [key_prefix, "-p50"].concat(),
+                        "p50",
+                        p50_s,
+                        theme.text_chrome,
+                        theme,
+                    ))
+                    .child(sep_dot(&[key_prefix, "-qs1"].concat(), theme))
+                    .child(metric_pair(
+                        [key_prefix, "-p95"].concat(),
+                        "p95",
+                        p95_s,
+                        theme.text_chrome,
+                        theme,
+                    ));
+                if q_tier >= 3 {
+                    q = q
+                        .child(sep_dot(&[key_prefix, "-qs2"].concat(), theme))
+                        .child(metric_pair(
+                            [key_prefix, "-p995"].concat(),
+                            "p99.5",
+                            p995_s,
+                            theme.text_chrome,
+                            theme,
+                        ));
+                }
+            } else if q_tier == 1 {
+                q = q.child(metric_pair(
                     [key_prefix, "-p95"].concat(),
                     "p95",
                     p95_s,
                     theme.text_chrome,
                     theme,
-                ))
-                .child(sep_dot(&[key_prefix, "-qs2"].concat(), theme))
-                .child(metric_pair(
-                    [key_prefix, "-p995"].concat(),
-                    "p99.5",
-                    p995_s,
-                    theme.text_chrome,
-                    theme,
                 ));
+            }
             if show_input && let Some(v) = input_ms {
                 q = q
                     .child(sep_dot(&[key_prefix, "-qs3"].concat(), theme))

@@ -9,6 +9,8 @@ use crate::ui::PerfSpanEntry;
 use crate::ui::format::{format_1, format_2};
 use crate::ui::waterfall::{WATERFALL_STAGE_LABELS, WaterfallData};
 
+const MAX_TOOLTIP_LINE_CHARS: usize = 72;
+
 #[inline]
 pub(super) fn pct_of(ms: f64, denom: f64) -> u32 {
     if denom > 0.0 {
@@ -16,6 +18,32 @@ pub(super) fn pct_of(ms: f64, denom: f64) -> u32 {
     } else {
         0
     }
+}
+
+/// Middle-elides `s` to at most `max_chars` Unicode scalar values using `'…'`.
+pub(crate) fn elide_middle_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    let keep = max_chars - 1;
+    let head_len = keep.div_ceil(2);
+    let tail_len = keep - head_len;
+    let mut out = String::with_capacity(trimmed.len().min(max_chars * 4));
+    for ch in trimmed.chars().take(head_len) {
+        out.push(ch);
+    }
+    out.push('…');
+    if tail_len > 0 {
+        for ch in trimmed.chars().skip(count - tail_len) {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Concise multi-line hover tooltip summarizing waterfall stage totals and budget culprits.
@@ -107,12 +135,16 @@ pub(crate) fn format_cache_tooltip(name: &str, counts: CacheCounts) -> String {
     }
 }
 
-/// Ranks spans descending by duration (stable on original index).
+/// Ranks non-empty spans descending by duration (stable on original index).
 pub(crate) fn rank_host_spans<'a>(
     spans: &'a [PerfSpanEntry<'a>],
     limit: usize,
 ) -> Vec<&'a PerfSpanEntry<'a>> {
-    let mut indexed: Vec<(usize, &'a PerfSpanEntry<'a>)> = spans.iter().enumerate().collect();
+    let mut indexed: Vec<(usize, &'a PerfSpanEntry<'a>)> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, sp)| !sp.name.trim().is_empty())
+        .collect();
     if limit == 0 || indexed.is_empty() {
         return Vec::new();
     }
@@ -126,7 +158,21 @@ pub(crate) fn rank_host_spans<'a>(
     indexed.into_iter().map(|(_, sp)| sp).collect()
 }
 
-/// Multi-line tooltip listing Top 5 host spans and optional `Top system` attribution.
+/// Bounded single-line formatter for `"Top system: {sys} ({ms:.2} ms)"` (`<= 72` chars).
+pub(super) fn format_top_system_line(sys: &str, ms: f64) -> Option<String> {
+    let clean = sys.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let prefix = "Top system: ";
+    let suffix = format!(" ({ms:.2} ms)");
+    let budget =
+        MAX_TOOLTIP_LINE_CHARS.saturating_sub(prefix.chars().count() + suffix.chars().count());
+    let name = elide_middle_chars(clean, budget.max(8));
+    Some(format!("{prefix}{name}{suffix}"))
+}
+
+/// Multi-line tooltip listing Top 5 host spans and optional `Top system` attribution (`<= 72` chars/line).
 pub(crate) fn format_host_spans_tooltip(
     spans: &[PerfSpanEntry<'_>],
     top_system: Option<(&'static str, u32)>,
@@ -135,41 +181,47 @@ pub(crate) fn format_host_spans_tooltip(
     let mut out = String::with_capacity(192);
     out.push_str("Top host spans");
     for sp in &top5 {
-        out.push('\n');
-        if let Some(st) = sp.stage {
-            out.push_str(st);
-            out.push('/');
+        let mut label = String::new();
+        if let Some(st) = sp.stage.map(str::trim).filter(|s| !s.is_empty()) {
+            label.push_str(st);
+            label.push('/');
         }
-        out.push_str(sp.name);
-        write!(out, " — {:.2} ms", sp.duration_ms()).ok();
+        label.push_str(sp.name.trim());
+        let mut suffix = format!(" — {:.2} ms", sp.duration_ms());
         if let Some(pct) = sp.share_pct.filter(|v| v.is_finite()) {
-            write!(out, " ({}%)", pct.round().clamp(0.0, 100.0) as u32).ok();
+            write!(suffix, " ({}%)", pct.round().clamp(0.0, 100.0) as u32).ok();
         }
+        let budget = MAX_TOOLTIP_LINE_CHARS
+            .saturating_sub(suffix.chars().count())
+            .max(8);
+        let bounded = elide_middle_chars(&label, budget);
+        out.push('\n');
+        out.push_str(&bounded);
+        out.push_str(&suffix);
     }
-    if let Some((sys, us)) = top_system.filter(|(s, _)| !s.is_empty()) {
-        write!(
-            out,
-            "\nTop system: {sys} ({:.2} ms)",
-            f64::from(us) / 1_000.0
-        )
-        .ok();
+    if let Some((sys, us)) = top_system
+        && let Some(line) = format_top_system_line(sys, f64::from(us) / 1_000.0)
+    {
+        out.push('\n');
+        out.push_str(&line);
     }
     out
 }
 
-/// Display name for the top span row, appending `› {top_system}` when distinct.
+/// Display name for the top span row, appending `› {top_system}` when distinct and non-empty.
 pub(crate) fn format_top_span_label(
     name: &str,
     idx: usize,
     top_system: Option<(&'static str, u32)>,
 ) -> String {
+    let clean_name = name.trim();
     if idx == 0
         && let Some((sys, _)) = top_system
-        && !sys.is_empty()
-        && sys != name
-        && !name.contains(sys)
     {
-        return format!("{name} › {sys}");
+        let clean_sys = sys.trim();
+        if !clean_sys.is_empty() && clean_sys != clean_name && !clean_name.contains(clean_sys) {
+            return format!("{clean_name} › {clean_sys}");
+        }
     }
-    name.to_owned()
+    clean_name.to_owned()
 }
