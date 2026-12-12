@@ -135,7 +135,7 @@ fn moving_canvas_under_stationary_pointer_wakes_with_fresh_hook_point() {
     assert_eq!(observer.take(), Some((50, 50)));
 
     // Moving the overlay changes its canvas and resets Observer's dedup state.
-    observer.configure([20, 20, 120, 120], vec![[0, 0, 200, 200]], false);
+    observer.configure([20, 20, 120, 120], vec![[0, 0, 200, 200]], FollowMode::None);
     let resolved = resolve_pointer(&tracker, || Some((10, 10)), t0 + Duration::from_millis(1)).unwrap();
     observer.observe(resolved);
     assert_eq!(observer.take(), Some((50, 50)));
