@@ -1,0 +1,117 @@
+use super::{
+    DescriptorCommit, DescriptorCtx, DescriptorSlot, PROJECTION_BYTES, QUAD_BYTES,
+    TrackedDescriptorRegistry,
+};
+
+#[test]
+fn confirm_pending_synchronously_confirms_and_respects_fail_closed_ctx() {
+    let ctx0 = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: false };
+    let ctx_err = DescriptorCtx { lost_gen: 0, error_gen: 1, device_lost: false };
+    let ctx_lost = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: true };
+
+    let mut commit = DescriptorCommit::default();
+    let mut slot = DescriptorSlot::<PROJECTION_BYTES>::new();
+    let a = [7u8; PROJECTION_BYTES];
+    let b = [9u8; PROJECTION_BYTES];
+
+    // Empty commit is a fast no-op.
+    assert!(!commit.confirm_pending());
+
+    // First write stages pending; unconfirmed until confirm_pending runs.
+    assert!(slot.needs_upload(&a, ctx0, &mut commit));
+    assert!(!slot.is_confirmed_for(ctx0));
+    assert!(commit.has_pending());
+
+    // Synchronous confirmation (wasm32 path) drains pending and confirms slot immediately.
+    assert!(commit.confirm_pending());
+    assert!(!commit.has_pending());
+    assert!(!commit.confirm_pending());
+    assert!(slot.is_confirmed_for(ctx0));
+    assert!(!slot.needs_upload(&a, ctx0, &mut commit));
+
+    // Mutating bytes requires re-upload until confirmed again.
+    assert!(slot.needs_upload(&b, ctx0, &mut commit));
+    assert!(!slot.is_confirmed_for(ctx0));
+    assert!(commit.confirm_pending());
+    assert!(slot.is_confirmed_for(ctx0));
+
+    // Uncaptured error or device loss still fails closed even after synchronous confirmation.
+    assert!(!slot.is_confirmed_for(ctx_err));
+    assert!(slot.needs_upload(&b, ctx_err, &mut commit));
+    assert!(commit.confirm_pending());
+    assert!(slot.is_confirmed_for(ctx_err));
+
+    assert!(slot.needs_upload(&b, ctx_lost, &mut commit));
+    assert!(!slot.is_confirmed_for(ctx_err));
+}
+
+#[test]
+fn tracked_descriptor_registry_confirms_on_submit_drops_on_abandon_and_detects_late_conflicts() {
+    let ctx0 = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: false };
+    let mut commit = DescriptorCommit::default();
+    let mut reg = TrackedDescriptorRegistry::<u64>::default();
+    let mut slot = DescriptorSlot::<QUAD_BYTES>::new();
+    let a = [1u8; QUAD_BYTES];
+    let b = [2u8; QUAD_BYTES];
+
+    // 1. External unregistered encoder returns Err(guard) for fallback callback attachment.
+    assert!(slot.needs_upload(&a, ctx0, &mut commit));
+    let guard = commit.take_pending().expect("pending batch");
+    let mut returned = reg.try_park(&999, guard).expect_err("unregistered key must fall back");
+    assert!(!slot.is_confirmed_for(ctx0));
+    returned.complete();
+    assert!(slot.is_confirmed_for(ctx0));
+
+    // 2. Registered tracked encoder parks guard; confirms synchronously on submit.
+    reg.register(1);
+    reg.register(1); // idempotent
+    assert_eq!(reg.len(), 1);
+    assert!(slot.needs_upload(&b, ctx0, &mut commit));
+    let guard_b = commit.take_pending().expect("pending b");
+    assert!(reg.try_park(&1, guard_b).is_ok());
+    assert!(!slot.is_confirmed_for(ctx0), "held tracked encoder must not confirm before submit");
+    for mut g in reg.take(&1) {
+        g.complete();
+    }
+    assert_eq!(reg.len(), 0);
+    assert!(slot.is_confirmed_for(ctx0));
+    assert!(!slot.needs_upload(&b, ctx0, &mut commit));
+
+    // 3. Abandoned/unwound tracked encoder drops parked guard without confirming.
+    reg.register(2);
+    assert!(slot.needs_upload(&a, ctx0, &mut commit));
+    let guard_a = commit.take_pending().expect("pending a");
+    assert!(reg.try_park(&2, guard_a).is_ok());
+    drop(reg.take(&2));
+    assert_eq!(reg.len(), 0);
+    assert!(!slot.is_confirmed_for(ctx0), "abandoned tracked encoder must fail closed");
+
+    // 4. Held conflicting tracked encoder B blocks A confirmation and invalidates A if submitted late.
+    reg.register(10);
+    reg.register(11);
+    assert!(slot.needs_upload(&b, ctx0, &mut commit));
+    assert!(reg.try_park(&10, commit.take_pending().expect("held b")).is_ok());
+
+    assert!(slot.needs_upload(&a, ctx0, &mut commit));
+    assert!(reg.try_park(&11, commit.take_pending().expect("live a")).is_ok());
+    for mut g in reg.take(&11) {
+        g.complete();
+    }
+    assert!(!slot.is_confirmed_for(ctx0), "held conflicting tracked encoder B must block A");
+
+    // Late submit of B completes out of order -> invalidates A so next A re-uploads.
+    for mut g in reg.take(&10) {
+        g.complete();
+    }
+    assert!(!slot.is_confirmed_for(ctx0), "late-submitted conflicting B must invalidate A");
+    assert!(slot.needs_upload(&a, ctx0, &mut commit));
+
+    // Clean follow-up A reconverges synchronously.
+    reg.register(12);
+    assert!(reg.try_park(&12, commit.take_pending().expect("fresh a")).is_ok());
+    for mut g in reg.take(&12) {
+        g.complete();
+    }
+    assert!(slot.is_confirmed_for(ctx0));
+    assert!(!slot.needs_upload(&a, ctx0, &mut commit));
+}

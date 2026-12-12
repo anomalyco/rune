@@ -185,15 +185,51 @@ impl DescriptorCommit {
         wrote
     }
 
+    /// Synchronously drains and confirms any staged descriptor batch without attaching an
+    /// `encoder.on_submitted_work_done` callback.
+    ///
+    /// Sound on `wasm32` (where `Staging::write_buffer` dispatches straight to
+    /// `GPUQueue.writeBuffer` in submission order ahead of `submit_tracked`) and whenever
+    /// synchronous queue submission order already guarantees write visibility.
+    #[inline]
+    pub fn confirm_pending(&self) -> bool {
+        if let Some(mut guard) = self.take_pending() {
+            guard.complete();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Drains any staged descriptor batch, stamps monotonic `submit_seq` + `last_submitted_epoch`
-    /// synchronously, and attaches a [`BatchGuard`] to `encoder.on_submitted_work_done`.
+    /// synchronously, and settles it without redundant completion callbacks:
+    /// - On `wasm32`, confirms synchronously (writes already landed in queue order via
+    ///   `GPUQueue.writeBuffer`), emitting zero `GPUQueue.onSubmittedWorkDone` JS Promises.
+    /// - On native, parks the [`BatchGuard`] on the active `TrackedEncoder` so
+    ///   `Renderer::submit_tracked` confirms it synchronously after `Queue::submit` (and
+    ///   `TrackedEncoder::drop` aborts it if dropped unsubmitted), avoiding per-frame
+    ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. External
+    ///   raw `wgpu::CommandEncoder`s fall back to `encoder.on_submitted_work_done`.
     /// Steady frames with zero staged descriptor writes return after one atomic load.
     #[inline]
     pub fn attach_to_encoder(&self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(mut guard) = self.take_pending() {
-            encoder.on_submitted_work_done(move || {
-                guard.complete();
-            });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = encoder;
+            self.confirm_pending();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(guard) = self.take_pending() {
+            let key = super::encode::EncoderKey::from_encoder(encoder);
+            let parked = {
+                let mut reg = TRACKED_DESCRIPTORS.lock().unwrap_or_else(|e| e.into_inner());
+                reg.try_park(&key, guard)
+            };
+            if let Err(mut guard) = parked {
+                encoder.on_submitted_work_done(move || {
+                    guard.complete();
+                });
+            }
         }
     }
 
@@ -339,3 +375,93 @@ impl Renderer {
         );
     }
 }
+
+/// Per-encoder table parking native [`BatchGuard`]s for live `TrackedEncoder` instances so
+/// `Renderer::submit_tracked` confirms them synchronously after `Queue::submit` (and
+/// `TrackedEncoder::drop` drops them unconfirmed on unwind or abandonment) without spawning
+/// `encoder.on_submitted_work_done` callbacks.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) struct TrackedDescriptorRegistry<K> {
+    entries: Vec<(K, Vec<BatchGuard>)>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl<K> Default for TrackedDescriptorRegistry<K> {
+    #[inline]
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl<K: Eq> TrackedDescriptorRegistry<K> {
+    #[inline]
+    pub(crate) fn register(&mut self, key: K) {
+        if !self.entries.iter().any(|(k, _)| *k == key) {
+            self.entries.push((key, Vec::new()));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_park(&mut self, key: &K, guard: BatchGuard) -> Result<(), BatchGuard> {
+        if let Some((_, guards)) = self.entries.iter_mut().find(|(k, _)| k == key) {
+            guards.push(guard);
+            Ok(())
+        } else {
+            Err(guard)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take(&mut self, key: &K) -> Vec<BatchGuard> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            self.entries.swap_remove(pos).1
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static TRACKED_DESCRIPTORS: std::sync::LazyLock<
+    Mutex<TrackedDescriptorRegistry<super::encode::EncoderKey>>,
+> = std::sync::LazyLock::new(|| Mutex::new(TrackedDescriptorRegistry::default()));
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn register_tracked_encoder(key: super::encode::EncoderKey) {
+    let mut reg = TRACKED_DESCRIPTORS.lock().unwrap_or_else(|e| e.into_inner());
+    reg.register(key);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn confirm_tracked_encoder(key: &super::encode::EncoderKey) {
+    let guards = {
+        let mut reg = TRACKED_DESCRIPTORS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.take(key)
+    };
+    for mut guard in guards {
+        guard.complete();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn drop_tracked_encoder(key: &super::encode::EncoderKey) {
+    let guards = {
+        let mut reg = TRACKED_DESCRIPTORS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.take(key)
+    };
+    drop(guards);
+}
+
+#[cfg(test)]
+#[path = "descriptor_tests.rs"]
+mod descriptor_tests;

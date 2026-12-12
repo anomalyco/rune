@@ -210,6 +210,7 @@ impl Renderer {
             pass.set_scissor(Some(scissor), size);
             hook(EffectPhase::Draw(pass), &EffectSite { index: *at, instance, mark: effect_mark(instance), data: instance.uv, scale: instance.params[3],
                 opacity: instance.fill[3], slant: instance.border[2], format, origin, size, scissor, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
+            pass.reset_render_state();
             pass.mark_translucent();
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(outer, size);
@@ -219,12 +220,13 @@ impl Renderer {
     }
 
     pub fn draw_instances(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
-        self.draw_instances_inner(pass, format, range, target, cull_end, false);
+        let mut active = ActivePass::borrowed(pass);
+        self.draw_instances_inner(&mut active, format, range, target, cull_end, false);
     }
 
     fn draw_instances_inner(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut ActivePass<'_, '_>,
         format: wgpu::TextureFormat,
         range: std::ops::Range<u32>,
         target: Option<usize>,
@@ -302,16 +304,8 @@ impl Renderer {
             }
             _ => &[],
         };
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum BoundVertex {
-            None,
-            Wide,
-            Compact,
-        }
-        let mut bound: Option<&wgpu::RenderPipeline> = None;
-        let mut bound_group: Option<BatchBind> = None;
-        let mut bound_vertex = BoundVertex::None;
-        let mut bound_style_block: Option<u32> = None;
+        let mut fallback_state = pass::PassRenderState::default();
+        let (raw_pass, state) = pass.pass_and_state(&mut fallback_state);
         let mut local_draws: u32 = 0;
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
@@ -324,25 +318,24 @@ impl Renderer {
                 if vis.is_empty() {
                     return;
                 }
-                if bound_group != Some(*bind_kind) {
-                    let bind = match (*bind_kind, target) {
-                        (BatchBind::Image(page), Some(index)) => {
-                            let t = self.layers.targets[index].as_ref().unwrap();
-                            t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                        }
-                        (BatchBind::Image(page), None) => {
-                            self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, bind)| bind)
-                        }
-                        (BatchBind::Glyph(page), Some(index)) => {
-                            let t = self.layers.targets[index].as_ref().unwrap();
-                            t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                        }
-                        (BatchBind::Glyph(page), None) => {
-                            self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)
-                        }
-                    };
-                    pass.set_bind_group(0, bind, &[]);
-                    bound_group = Some(*bind_kind);
+                let bind = match (*bind_kind, target) {
+                    (BatchBind::Image(page), Some(index)) => {
+                        let t = self.layers.targets[index].as_ref().unwrap();
+                        t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
+                    }
+                    (BatchBind::Image(page), None) => {
+                        self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, bind)| bind)
+                    }
+                    (BatchBind::Glyph(page), Some(index)) => {
+                        let t = self.layers.targets[index].as_ref().unwrap();
+                        t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
+                    }
+                    (BatchBind::Glyph(page), None) => {
+                        self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)
+                    }
+                };
+                if state.set_group0(std::ptr::from_ref(bind).addr()) {
+                    raw_pass.set_bind_group(0, bind, &[]);
                     if let Some(stats) = &mut local_glyph_pack {
                         stats.bind_group_binds += 1;
                     }
@@ -353,9 +346,8 @@ impl Renderer {
                     compact_glyph::DrawSegment::Wide(sub) => {
                         compact_glyph::for_each_excluding(sub.start as usize..sub.end as usize, wide_skipped_guard, |safe| {
                             let safe_sub = safe.start as u32..safe.end as u32;
-                            if bound_vertex != BoundVertex::Wide {
-                                pass.set_vertex_buffer(0, self.instances.slice(..));
-                                bound_vertex = BoundVertex::Wide;
+                            if state.set_vertex(pass::BoundVertex::Wide) {
+                                raw_pass.set_vertex_buffer(0, self.instances.slice(..));
                                 if let Some(stats) = &mut local_glyph_pack {
                                     stats.vertex_buffer_binds += 1;
                                 }
@@ -394,10 +386,8 @@ impl Renderer {
                                 (Some(_), RunPipeline::General) => &self.pipeline,
                                 (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
                             };
-                            if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
-                                pass.set_pipeline(pipeline);
-                                bound = Some(pipeline);
-                                bound_style_block = None;
+                            if state.set_pipeline(std::ptr::from_ref(pipeline).addr()) {
+                                raw_pass.set_pipeline(pipeline);
                                 if let Some(stats) = &mut local_glyph_pack {
                                     stats.pipeline_binds += 1;
                                 }
@@ -416,7 +406,7 @@ impl Renderer {
                                 }
                             }
                                 local_draws = local_draws.saturating_add(1);
-                                pass.draw(0..4, run);
+                                raw_pass.draw(0..4, run);
                             });
                             is_split |= wide_split;
                         });
@@ -434,24 +424,20 @@ impl Renderer {
                         };
                         let Some(compact_pipe) = compact_pipe else { return };
                         is_split = true;
-                        if !bound.is_some_and(|b| std::ptr::eq(b, compact_pipe)) {
-                            pass.set_pipeline(compact_pipe);
-                            bound = Some(compact_pipe);
-                            bound_style_block = None;
+                        if state.set_pipeline(std::ptr::from_ref(compact_pipe).addr()) {
+                            raw_pass.set_pipeline(compact_pipe);
                             if let Some(stats) = &mut local_glyph_pack {
                                 stats.pipeline_binds += 1;
                             }
                         }
-                        if bound_vertex != BoundVertex::Compact {
-                            pass.set_vertex_buffer(0, cg.vertex_buffer.slice(..));
-                            bound_vertex = BoundVertex::Compact;
+                        if state.set_vertex(pass::BoundVertex::Compact) {
+                            raw_pass.set_vertex_buffer(0, cg.vertex_buffer.slice(..));
                             if let Some(stats) = &mut local_glyph_pack {
                                 stats.vertex_buffer_binds += 1;
                             }
                         }
-                        if bound_style_block != Some(style_block) {
-                            pass.set_bind_group(1, &cg.style_bind_group, &[cg.dynamic_offset(style_block)]);
-                            bound_style_block = Some(style_block);
+                        if state.set_style_block(style_block) {
+                            raw_pass.set_bind_group(1, &cg.style_bind_group, &[cg.dynamic_offset(style_block)]);
                             if let Some(stats) = &mut local_glyph_pack {
                                 stats.bind_group_binds += 1;
                             }
@@ -477,7 +463,7 @@ impl Renderer {
                             }
                         }
                         local_draws = local_draws.saturating_add(1);
-                        pass.draw(0..4, compact);
+                        raw_pass.draw(0..4, compact);
                     }
                 });
                 if let Some(stats) = &mut local_glyph_pack
@@ -566,7 +552,7 @@ impl Renderer {
         };
         #[cfg(not(feature = "media"))]
         let index = queue.submit([encoder.finish()]);
-        drop(tracked);
+        tracked.settle_submitted();
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
         self.uploads.pinned_budget_atlases.unpin_all();
         index
@@ -685,7 +671,10 @@ impl Renderer {
 /// abandoned unsubmitted.
 pub struct TrackedEncoder {
     key: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    descriptor_key: crate::layers::encode::EncoderKey,
     encoder: Option<wgpu::CommandEncoder>,
+    settled: bool,
 }
 
 impl TrackedEncoder {
@@ -699,7 +688,19 @@ impl TrackedEncoder {
     #[inline]
     pub fn from_encoder(encoder: wgpu::CommandEncoder) -> Self {
         let key = rune_staging::OwnedBuffer::register_guarded_encoder(&encoder);
-        Self { key, encoder: Some(encoder) }
+        #[cfg(not(target_arch = "wasm32"))]
+        let descriptor_key = {
+            let dk = crate::layers::encode::EncoderKey::from_encoder(&encoder);
+            crate::layers::descriptor::register_tracked_encoder(dk.clone());
+            dk
+        };
+        Self {
+            key,
+            #[cfg(not(target_arch = "wasm32"))]
+            descriptor_key,
+            encoder: Some(encoder),
+            settled: false,
+        }
     }
 
     /// Borrows the underlying `wgpu::CommandEncoder` for encoding render passes and copies.
@@ -711,6 +712,14 @@ impl TrackedEncoder {
     #[inline]
     fn take(&mut self) -> wgpu::CommandEncoder {
         self.encoder.take().expect("TrackedEncoder already consumed")
+    }
+
+    #[inline]
+    fn settle_submitted(mut self) {
+        self.settled = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::layers::descriptor::confirm_tracked_encoder(&self.descriptor_key);
+        rune_staging::flush_retired_for_encoder(self.key);
     }
 }
 
@@ -733,8 +742,13 @@ impl std::ops::DerefMut for TrackedEncoder {
 impl Drop for TrackedEncoder {
     #[inline]
     fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
         // Drop any unsubmitted encoder first, then settle its retired resources synchronously.
         drop(self.encoder.take());
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::layers::descriptor::drop_tracked_encoder(&self.descriptor_key);
         rune_staging::flush_retired_for_encoder(self.key);
     }
 }
