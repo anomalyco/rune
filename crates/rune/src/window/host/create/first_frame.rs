@@ -70,7 +70,6 @@ impl Host {
                 if let Some(w) = &self.win { sync_chrome_core(self.app.rt_mut(), w, self.chrome, self.titlebar); }
                 if self.app.rt().stale() {
                     self.draw(true);
-                    if let Some(l) = self.win.as_mut() && !crate::platform::macos::in_live_resize(&l.window) { l.set_live_resize(false); }
                 }
             }
             self.ime_waits = false;

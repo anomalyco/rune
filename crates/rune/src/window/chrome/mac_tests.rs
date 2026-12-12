@@ -325,3 +325,12 @@ fn detached_titlebar_and_kvo_observers_only_wake_in_settled_full_screen() {
     assert!(!kvo_changed.get());
     assert_eq!(kvo_redraws.get(), 1);
 }
+
+#[test]
+fn deferred_zoom_guard_requires_visible_non_minimized_windowed_state() {
+    assert!(should_run_deferred_zoom(true, false, false));
+    assert!(!should_run_deferred_zoom(false, false, false));
+    assert!(!should_run_deferred_zoom(true, true, false));
+    assert!(!should_run_deferred_zoom(true, false, true));
+    assert!(!should_run_deferred_zoom(false, true, true));
+}

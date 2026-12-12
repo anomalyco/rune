@@ -298,10 +298,13 @@ pub(in crate::window) fn titlebar_double_click(window: &Window) {
 /// button (one that isn't resizable) only restores. Adopted macOS panels ignore it.
 pub(in crate::window) fn toggle_maximized(window: &Window) {
     #[cfg(target_os = "macos")]
-    if crate::platform::macos::is_panel(window) { return; }
-    let maximized = window.is_maximized();
-    if maximized || window.enabled_buttons().contains(winit::window::WindowButtons::MAXIMIZE) {
-        window.set_maximized(!maximized);
+    mac::toggle_maximized(window);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let maximized = window.is_maximized();
+        if maximized || window.enabled_buttons().contains(winit::window::WindowButtons::MAXIMIZE) {
+            window.set_maximized(!maximized);
+        }
     }
 }
 

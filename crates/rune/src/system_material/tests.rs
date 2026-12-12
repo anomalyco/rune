@@ -248,6 +248,23 @@ fn live_resize_end_notification_turns_off_transactions_unless_materials_or_move_
     let mut f = flag.get();
     assert_eq!(f.materials(false), Some(false));
     flag.set(f);
+
+    // An active synchronous non-live resize (`sync_resize`) also keeps transactions on across a
+    // live-resize-end notification, and clearing `sync_resize` restores async presentation.
+    let mut f = flag.get();
+    assert_eq!(f.sync_resize(true), Some(true));
+    assert_eq!(f.live(true), None);
+    flag.set(f);
+    // SAFETY: `layer` is a live `CAMetalLayer` owned by this test; `setPresentsWithTransaction:` takes `BOOL`.
+    unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::YES]; }
+    post_end();
+    assert!(sync(), "sync_resize keeps transactions on across live-resize-end notification");
+    let mut f = flag.get();
+    assert_eq!(f.sync_resize(false), Some(false));
+    flag.set(f);
+    // SAFETY: `layer` is a live `CAMetalLayer` owned by this test; `setPresentsWithTransaction:` takes `BOOL`.
+    unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::NO]; }
+    assert!(!sync());
     macos::unwatch_live_end(&token);
 }
 
