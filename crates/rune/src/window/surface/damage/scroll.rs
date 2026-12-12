@@ -128,7 +128,7 @@ fn vote_axis(
     s: &mut ScrollScratch,
     axis: Axis,
 ) -> Option<(i32, i32, [u32; 4])> {
-    let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect));
+    let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect | Kind::Image));
     s.by_key.clear();
     s.by_key.extend(
         old.iter()
@@ -217,6 +217,7 @@ pub(super) fn plan_scroll(
     old: &[Instance],
     new: &[Instance],
     size: (u32, u32),
+    extra_dirty: &[[u32; 4]],
     s: &mut ScrollScratch,
 ) -> Option<ScrollPlan> {
     s.idle_frames = 0;
@@ -473,6 +474,16 @@ pub(super) fn plan_scroll(
         }
         if s.dirty.len() > MAX_SCROLL_DIRTY_RECTS {
             return None;
+        }
+    }
+
+    let viewport = [0, 0, size.0, size.1];
+    for &r in extra_dirty {
+        if let Some(clamped) = intersect_rect(r, viewport) {
+            s.dirty.push(clamped);
+            if s.dirty.len() > MAX_SCROLL_DIRTY_RECTS {
+                return None;
+            }
         }
     }
 

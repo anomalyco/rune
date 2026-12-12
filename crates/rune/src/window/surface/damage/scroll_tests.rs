@@ -6,7 +6,7 @@ use bytemuck::Zeroable;
 
 use super::*;
 use crate::pixels::DirtyAtlasRect;
-use crate::render::{KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_RECT, LayerSpec, NO_CLIP};
+use crate::render::{KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP};
 
 fn rect(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], fill: [f32; 4], clip: [f32; 4]) -> Instance {
     Instance {
@@ -254,12 +254,23 @@ fn scroll_blit_fails_closed_on_hazards_inplace_atlas_dirty_images_and_fractional
         Plan::ScrollBlit { .. },
     ));
 
-    // 6. Non-empty `dirty_images` -> fail closed (no `ScrollBlit`).
+    // 6. Dirty image inside an `El::cache` (`params[3] == 1.0`) layer -> `ImageDamage::Whole` -> fail closed.
+    let mut cache_layer = Instance::begin_layer([0.0, 48.0, 1280.0, 672.0], NO_CLIP, LayerSpec::default());
+    cache_layer.params[3] = 1.0;
+    let cached_img = image_tile(64.0, 96.0, 64.0, 64.0, 0.0, [0.0, 0.0, 64.0, 64.0], NO_CLIP);
+    let mut c0 = frame0.clone();
+    c0.push(cache_layer);
+    c0.push(cached_img);
+    c0.push(Instance::end_layer());
+    let mut c1 = frame1.clone();
+    c1.push(cache_layer);
+    c1.push(image_tile(64.0, 72.0, 64.0, 64.0, 0.0, [0.0, 0.0, 64.0, 64.0], NO_CLIP));
+    c1.push(Instance::end_layer());
     let mut dmg = Damage::default();
-    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, clean, [0.0; 2], true, false, &[]);
-    let dirty_img = [DirtyAtlasRect { page: 0, rect: [0, 0, 16, 16], slot: [0, 0, 16, 16] }];
+    let _ = dmg.plan_with_images_and_whole(None, &c0, size, clear, 1, clean, [0.0; 2], true, false, &[]);
+    let dirty_img = [DirtyAtlasRect { page: 0, rect: [0, 0, 64, 64], slot: [0, 0, 64, 64] }];
     assert!(matches!(
-        dmg.plan_with_images_and_whole(Some(&frame0), &frame1, size, clear, 1, clean, [0.0; 2], true, false, &dirty_img).plan,
+        dmg.plan_with_images_and_whole(Some(&c0), &c1, size, clear, 1, clean, [0.0; 2], true, false, &dirty_img).plan,
         Plan::All(_),
     ));
 
@@ -373,5 +384,167 @@ fn shifted_layer_with_moving_clip_dirties_scope_exterior_outside_dst_rect() {
     assert!(
         ext_covered,
         "shifted layer exterior pixel (250, 20) on stationary child above vp_clip must be in draw={draw:?}",
+    );
+}
+
+fn image_tile(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    page: f32,
+    uv: [f32; 4],
+    clip: [f32; 4],
+) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        params: [page, KIND_IMAGE, 0.0, 0.0],
+        uv,
+        clip,
+        ..Instance::zeroed()
+    }
+}
+
+fn build_photo_grid_scene(scroll_y: f32) -> Vec<Instance> {
+    let vp_clip = [0.0, 0.0, 1080.0, 1920.0];
+    let mut out = Vec::new();
+    // Pure `Kind::Image` 4-column photo grid (`0` rects, `0` glyphs).
+    for row in 0..12usize {
+        let y = row as f32 * 240.0 - scroll_y;
+        if y + 240.0 <= 0.0 || y >= 1920.0 {
+            continue;
+        }
+        for col in 0..4usize {
+            let x = 24.0 + col as f32 * 260.0;
+            let tile_id = row * 4 + col;
+            let page = (tile_id / 16) as f32;
+            let slot_idx = tile_id % 16;
+            let ux = (slot_idx % 4) as f32 * 256.0;
+            let uy = (slot_idx / 4) as f32 * 256.0;
+            out.push(image_tile(
+                x,
+                y + 4.0,
+                252.0,
+                232.0,
+                page,
+                [ux, uy, 256.0, 256.0],
+                vp_clip,
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn pure_image_photo_grid_emits_scroll_blit_without_rects_or_glyphs() {
+    let size = (1080u32, 1920u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let atlas = GlyphAtlas::default();
+    let frame0 = build_photo_grid_scene(0.0);
+    let frame1 = build_photo_grid_scene(48.0);
+    assert!(
+        frame0.iter().all(|i| i.kind() == Some(Kind::Image)) && frame0.len() >= 8,
+        "photo grid must contain only Kind::Image tiles (>= 8)",
+    );
+
+    let mut dmg = Damage::default();
+    assert!(matches!(
+        dmg.plan_with(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false),
+        Plan::All(_),
+    ));
+    let Plan::ScrollBlit { blit, draw, present } =
+        dmg.plan_with(Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], true, false)
+    else {
+        panic!("pure Kind::Image photo grid must emit Plan::ScrollBlit on integer scroll");
+    };
+    assert!(blit.is_valid_for(size));
+    assert_eq!(blit.delta(), (0, -48));
+    assert!(blit.height >= 1600, "blit must span most of the photo grid: {blit:?}");
+    let draw_area: u64 = draw.iter().map(|&[_, _, w, h]| u64::from(w) * u64::from(h)).sum();
+    let viewport_area = u64::from(size.0) * u64::from(size.1);
+    assert!(
+        (draw_area as f32) < 0.15 * viewport_area as f32,
+        "photo-grid scroll draw strip must stay narrow (< 15%), got {draw_area} / {viewport_area} ({draw:?})",
+    );
+    assert!(!present.is_empty());
+}
+
+#[test]
+fn scroll_blit_unions_dirty_image_tiles_and_fails_closed_on_whole_or_large_dirty() {
+    let size = (1080u32, 1920u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let atlas = GlyphAtlas::default();
+    let frame0 = build_photo_grid_scene(0.0);
+    let frame1 = build_photo_grid_scene(48.0);
+
+    // 1. Single visible thumbnail uploading (`DirtyAtlasRect` on page 0, row 2 col 1 -> slot 9)
+    //    stays on `Plan::ScrollBlit` and includes that tile's new screen bounds in `draw`.
+    let dirty_tile = [DirtyAtlasRect {
+        page: 0,
+        rect: [256, 512, 256, 256],
+        slot: [256, 512, 256, 256],
+    }];
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false, &[]);
+    let planned = dmg.plan_with_images_and_whole(
+        Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], true, false, &dirty_tile,
+    );
+    let Plan::ScrollBlit { blit, draw, .. } = planned.plan else {
+        panic!("single dirty thumbnail during photo-grid scroll must emit Plan::ScrollBlit, got {:?}", planned.plan);
+    };
+    assert_eq!(blit.delta(), (0, -48));
+    assert!(planned.first_dirty_image.is_some());
+    // Row 2 col 1 at `scroll_y = 48.0`: `x = 284..536`, `y = 436..668`.
+    let tile_rect = [284u32, 436, 536, 668];
+    let tile_covered = draw.iter().any(|&[x, y, w, h]| {
+        rect_contains([x, y, x + w, y + h], tile_rect)
+    });
+    assert!(
+        tile_covered,
+        "dirty thumbnail rect {tile_rect:?} must be included in scroll draw={draw:?}",
+    );
+
+    // 2. Dirty rect on an unrelated page (`page: 7`, not sampled by any visible quad) still blits.
+    let unrelated = [DirtyAtlasRect {
+        page: 7,
+        rect: [0, 0, 1024, 1024],
+        slot: [0, 0, 1024, 1024],
+    }];
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false, &[]);
+    let planned_unrelated = dmg.plan_with_images_and_whole(
+        Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], true, false, &unrelated,
+    );
+    assert!(matches!(planned_unrelated.plan, Plan::ScrollBlit { .. }));
+    assert_eq!(planned_unrelated.first_dirty_image, None);
+
+    // 3. Combined dirty image area `>= 45%` of viewport (all of page 0 + page 1 = 32 visible tiles)
+    //    fails closed to `Plan::All`.
+    let large_dirty = [
+        DirtyAtlasRect { page: 0, rect: [0, 0, 1024, 1024], slot: [0, 0, 1024, 1024] },
+        DirtyAtlasRect { page: 1, rect: [0, 0, 1024, 1024], slot: [0, 0, 1024, 1024] },
+    ];
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false, &[]);
+    let planned_large = dmg.plan_with_images_and_whole(
+        Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], true, false, &large_dirty,
+    );
+    assert!(
+        matches!(planned_large.plan, Plan::All(_)),
+        "dirty image area >= 45% must fail closed to Plan::All, got {:?}",
+        planned_large.plan,
+    );
+
+    // 4. Whole-atlas invalidation (`in_place = false`, matching `DirtyImages::Whole`) fails closed.
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false, &[]);
+    let planned_whole = dmg.plan_with_images_and_whole(
+        Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], false, false, &[],
+    );
+    assert!(
+        matches!(planned_whole.plan, Plan::All(_)),
+        "in_place=false (DirtyImages::Whole) must fail closed to Plan::All, got {:?}",
+        planned_whole.plan,
     );
 }

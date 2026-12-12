@@ -1,9 +1,10 @@
 use super::{
-    INTEL_VENDOR_ID, MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, OUTLINE_GLIDE_ENV,
-    dx12_handover_swapchain_kind, forces_whole_frames, is_dx12_warp, is_intel_haswell_device_id,
-    is_legacy_intel_dx12, is_legacy_intel_dx12_driver, is_low_fill_rate_intel_igpu,
-    outline_gliding_for_adapter_with, parse_dx12_driver_version, parse_outline_glide_override,
-    warp_handover_prefers_hwnd, whole_frames_reason,
+    ARM_VENDOR_ID, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID, MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR,
+    OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID, dx12_handover_swapchain_kind, forces_whole_frames,
+    is_dx12_warp, is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
+    is_low_fill_rate_intel_igpu, is_mobile_gpu, outline_gliding_for_adapter_with,
+    parse_dx12_driver_version, parse_outline_glide_override, warp_handover_prefers_hwnd,
+    whole_frames_reason,
 };
 
 fn adapter(
@@ -310,9 +311,10 @@ fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_prese
             "fast GPU {} must not classify as legacy Intel iGPU",
             info.name
         );
-        assert!(
+        assert_eq!(
             outline_gliding_for_adapter_with(info, None),
-            "expected outline_gliding=true for {} ({:?}, 0x{:04X}:0x{:04X})",
+            !cfg!(any(target_os = "android", target_os = "ios")),
+            "unexpected outline_gliding default for {} ({:?}, 0x{:04X}:0x{:04X})",
             info.name, info.device_type, info.vendor, info.device
         );
         assert!(
@@ -339,5 +341,48 @@ fn parse_outline_glide_override_handles_explicit_values_and_ignores_unknown() {
     }
     for ignored in [None, Some(""), Some("   "), Some("auto"), Some("2")] {
         assert_eq!(parse_outline_glide_override(ignored), None, "expected None for {ignored:?}");
+    }
+}
+
+#[test]
+fn outline_gliding_disables_mobile_gpus_by_default_and_honors_override() {
+    use wgpu::{Backend, DeviceType};
+
+    let mobile_gpus = [
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0x0701_0000, "Adreno (TM) 710", "512.744.0"),
+        adapter(Backend::Gl, DeviceType::IntegratedGpu, 0, 0, "Adreno (TM) 750", ""),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "Unknown Mobile GPU", ""),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0x9202_0010, "Mali-G78", "r38p1"),
+        adapter(Backend::Gl, DeviceType::IntegratedGpu, 0, 0, "ARM Mali-G610 MC6", ""),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0, "Immortalis-G715", "r44p0"),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, IMAGINATION_VENDOR_ID, 0, "PowerVR BXM-8-256", ""),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, 0x144D, 0, "Samsung Xclipse 940", ""),
+    ];
+    for info in &mobile_gpus {
+        assert!(is_mobile_gpu(info), "expected mobile GPU classification for {}", info.name);
+        assert!(
+            !outline_gliding_for_adapter_with(info, None),
+            "mobile GPU {} must default outline_gliding to false",
+            info.name
+        );
+        assert!(
+            outline_gliding_for_adapter_with(info, Some(true)),
+            "RUNE_OUTLINE_GLIDE=1 must force outline_gliding=true on {}",
+            info.name
+        );
+        assert!(
+            !outline_gliding_for_adapter_with(info, Some(false)),
+            "RUNE_OUTLINE_GLIDE=0 must keep outline_gliding=false on {}",
+            info.name
+        );
+    }
+
+    // Desktop adapters must not false-positive as mobile GPUs.
+    for desktop in [
+        adapter(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, 0x0000, "Apple M4", ""),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", ""),
+        adapter(Backend::Vulkan, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX", ""),
+    ] {
+        assert!(!is_mobile_gpu(&desktop), "desktop GPU {} must not classify as mobile", desktop.name);
     }
 }
