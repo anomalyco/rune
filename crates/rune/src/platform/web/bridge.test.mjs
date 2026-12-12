@@ -11249,12 +11249,28 @@ test('phase-tagged 256-slot touchRing matches Ended/Cancelled timestamps, drains
         assert.equal(bridge.takeTouchTelemetry(h, 12, out, PHASE_CANCEL), 2090);
         assert.equal(h.touchLen, 0);
 
-        // 3. Missing pointerup returns NaN (never a stale move timestamp) and drains leading moves without eating a later down.
+        // 3. Evicted/missing UP1 with full second tap (DOWN2 -> MOVE2 -> UP2) reusing pointerId 15:
+        // Ended1 must stop at DOWN2 (returning NaN), drain only MOVE1, and leave DOWN2/MOVE2/UP2 intact!
         win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'touch', pointerId: 15, button: -1, timeStamp: 3000 });
         win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'touch', pointerId: 15, button: -1, timeStamp: 3010 });
         win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 15, timeStamp: 3200 });
+        win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'touch', pointerId: 15, button: -1, timeStamp: 3210 });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: 15, timeStamp: 3250 });
         assert.ok(Number.isNaN(bridge.takeTouchTelemetry(h, 15, out, PHASE_UP)));
         assert.equal(bridge.takeTouchTelemetry(h, 15, out, PHASE_DOWN), 3200);
+        assert.equal(bridge.takeTouchTelemetry(h, 15, out, PHASE_MOVE), 3210);
+        assert.equal(bridge.takeTouchTelemetry(h, 15, out, PHASE_UP), 3250);
+        assert.equal(h.touchLen, 0);
+
+        // 4. Opposite terminal boundary: CANCEL1 followed by DOWN2/UP2 must not let Ended1 steal UP2.
+        win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'touch', pointerId: 16, button: -1, timeStamp: 4000 });
+        win.dispatchEvent({ type: 'pointercancel', target: canvas, pointerType: 'touch', pointerId: 16, timeStamp: 4050 });
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 16, timeStamp: 4100 });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: 16, timeStamp: 4150 });
+        assert.ok(Number.isNaN(bridge.takeTouchTelemetry(h, 16, out, PHASE_UP)));
+        assert.equal(bridge.takeTouchTelemetry(h, 16, out, PHASE_CANCEL), 4050);
+        assert.equal(bridge.takeTouchTelemetry(h, 16, out, PHASE_DOWN), 4100);
+        assert.equal(bridge.takeTouchTelemetry(h, 16, out, PHASE_UP), 4150);
         assert.equal(h.touchLen, 0);
     } finally {
         Object.defineProperty(globalThis, 'performance', { value: origPerf, configurable: true });
@@ -11306,8 +11322,14 @@ test('Safari GestureEvent forwards incremental scale/rotation phases, suppresses
         assert.equal(out[4], 75);
         assert.equal(out[5], 0);
 
-        // Concurrent Safari Ctrl+wheel during active gesture is prevented and omitted from wheelMetaQueue.
+        // Concurrent Safari Ctrl+wheel during active gesture is stopped at DOM capture
+        // (preventDefault + stopImmediatePropagation) so bubble listeners (winit) never see it.
         let ctrlWheelPrevented = false;
+        let ctrlWheelReachedBubble = false;
+        const bubbleSpy = ev => {
+            if (ev.ctrlKey && ev.deltaY === -12) ctrlWheelReachedBubble = true;
+        };
+        canvas.addEventListener('wheel', bubbleSpy);
         canvas.dispatchEvent({
             type: 'wheel',
             target: canvas,
@@ -11318,7 +11340,9 @@ test('Safari GestureEvent forwards incremental scale/rotation phases, suppresses
             altKey: false,
             preventDefault() { ctrlWheelPrevented = true; },
         });
+        canvas.removeEventListener('wheel', bubbleSpy);
         assert.equal(ctrlWheelPrevented, true);
+        assert.equal(ctrlWheelReachedBubble, false, 'duplicate Ctrl+wheel stopped at capture before winit');
         assert.equal(bridge.takeWheelMeta(h, 0, 12, metaOut), false);
 
         assert.equal(dispatchGesture('gesturechange', canvas, { clientX: 70, clientY: 100, scale: 1.5, rotation: 25 }), true);
@@ -11341,16 +11365,74 @@ test('Safari GestureEvent forwards incremental scale/rotation phases, suppresses
         assert.deepEqual([...out], [2, 0, 0, 60, 80, 0]);
         assert.equal(bridge.takeWebGesture(h, out), false);
 
-        // 2. Window blur during an active trackpad gesture emits a cancelled Ended event.
-        assert.equal(dispatchGesture('gesturestart', canvas, { clientX: 50, clientY: 50, scale: 1.0, rotation: 0 }), true);
+        // 2. Window blur during an active trackpad gesture emits a cancelled Ended event preserving lastX/lastY.
+        assert.equal(dispatchGesture('gesturestart', canvas, { clientX: 50, clientY: 55, scale: 1.0, rotation: 0 }), true);
         assert.equal(bridge.takeWebGesture(h, out), true); // drain Began
+        assert.equal(dispatchGesture('gesturechange', canvas, { clientX: 85, clientY: 95, scale: 1.1, rotation: 0 }), true);
+        assert.equal(bridge.takeWebGesture(h, out), true); // drain Changed (updates lastX=75, lastY=75)
         win.dispatchEvent({ type: 'blur' });
         assert.equal(bridge.isWebGestureActive(h), false);
         assert.equal(bridge.takeWebGesture(h, out), true);
-        assert.equal(out[0], 2);
-        assert.equal(out[5], 1); // cancelled
+        assert.deepEqual([...out], [2, 0, 0, 75, 75, 1]);
 
-        // 3. Active touchscreen contacts suppress GestureEvent forwarding (Touch recognizer owns pinch/rotate)
+        // 3. Mid-gesture touchscreen pointerdown cancels trackpad forwarding cleanly at lastX/lastY.
+        assert.equal(dispatchGesture('gesturestart', canvas, { clientX: 90, clientY: 110, scale: 1.0, rotation: 0 }), true);
+        assert.equal(bridge.takeWebGesture(h, out), true); // drain Began (lastX=80, lastY=90)
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 40, timeStamp: 90 });
+        assert.equal(bridge.isWebGestureActive(h), false);
+        assert.equal(bridge.takeWebGesture(h, out), true);
+        assert.deepEqual([...out], [2, 0, 0, 80, 90, 1]);
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: 40, timeStamp: 95 });
+
+        // 4. Bounded inactivity timeout (1500 ms, reset on gesturechange) cancels a missed gestureend.
+        const origSetTimeout = globalThis.setTimeout;
+        const origClearTimeout = globalThis.clearTimeout;
+        const timers = new Map();
+        let nextTimerId = 1;
+        globalThis.setTimeout = (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, ms });
+            return id;
+        };
+        globalThis.clearTimeout = id => { timers.delete(id); };
+        try {
+            assert.equal(dispatchGesture('gesturestart', canvas, { clientX: 70, clientY: 80, scale: 1.0, rotation: 0 }), true);
+            assert.equal(bridge.takeWebGesture(h, out), true); // drain Began (lastX=60, lastY=60)
+            assert.equal(timers.size, 1);
+            const firstId = [...timers.keys()][0];
+            assert.equal(timers.get(firstId).ms, 1500);
+            // gesturechange resets the inactivity timer.
+            assert.equal(dispatchGesture('gesturechange', canvas, { clientX: 74, clientY: 84, scale: 1.2, rotation: 0 }), true);
+            assert.equal(bridge.takeWebGesture(h, out), true); // drain Changed (lastX=64, lastY=64)
+            assert.equal(timers.has(firstId), false, 'old watchdog timer cleared on gesturechange');
+            assert.equal(timers.size, 1);
+            const secondId = [...timers.keys()][0];
+            // Firing watchdog cancels forwarding at lastX/lastY and restores idle (Ctrl+wheel unsuppressed).
+            timers.get(secondId).fn();
+            assert.equal(bridge.isWebGestureActive(h), false);
+            assert.equal(bridge.takeWebGesture(h, out), true);
+            assert.deepEqual([...out], [2, 0, 0, 64, 64, 1]);
+            let postTimeoutBubble = false;
+            const postSpy = () => { postTimeoutBubble = true; };
+            canvas.addEventListener('wheel', postSpy);
+            canvas.dispatchEvent({
+                type: 'wheel',
+                target: canvas,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: -12,
+                ctrlKey: true,
+                altKey: false,
+                preventDefault() {},
+            });
+            canvas.removeEventListener('wheel', postSpy);
+            assert.equal(postTimeoutBubble, true, 'Ctrl+wheel reaches winit again once inactivity watchdog fires');
+        } finally {
+            globalThis.setTimeout = origSetTimeout;
+            globalThis.clearTimeout = origClearTimeout;
+        }
+
+        // 5. Active touchscreen contacts suppress GestureEvent forwarding (Touch recognizer owns pinch/rotate)
         // while still preventing Safari native page zoom.
         win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 41, timeStamp: 100 });
         assert.equal(dispatchGesture('gesturestart', canvas, { clientX: 80, clientY: 80, scale: 1.0, rotation: 0 }), true);
@@ -11361,7 +11443,7 @@ test('Safari GestureEvent forwards incremental scale/rotation phases, suppresses
         dispatchGesture('gestureend', canvas, { clientX: 80, clientY: 80, scale: 1.3, rotation: 15 });
         win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: 41, timeStamp: 200 });
 
-        // 4. Unclaimed gesturestart neither prevents default nor forwards phases.
+        // 6. Unclaimed gesturestart neither prevents default nor forwards phases.
         shouldClaim = false;
         assert.equal(dispatchGesture('gesturestart', canvas, { clientX: 80, clientY: 80, scale: 1.0, rotation: 0 }), false);
         assert.equal(bridge.isWebGestureActive(h), false);

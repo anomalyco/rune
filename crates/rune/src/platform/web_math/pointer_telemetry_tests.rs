@@ -219,6 +219,31 @@ fn web_gesture_dispatches_incremental_scale_and_rotation_phases_and_suppresses_c
         ]
     );
 
+    // Began -> pointer_leave -> cancelled Ended at preserved last coordinates delivers exactly one
+    // cancelled Ended to both handlers even when rt.pointer() was cleared by pointer_leave().
+    rt.state.magnifies.clear();
+    rt.state.rotates.clear();
+    rt.pointer_move(100.0, 100.0);
+    assert!(web_gesture(
+        rt.core_mut(),
+        WebGestureEvent { phase: GesturePhase::Began, scale_delta: 0.0, rotation_deg: 0.0, point: pt, cancelled: false },
+    ));
+    rt.pointer_leave();
+    assert_eq!(rt.core().pointer(), None);
+    assert!(web_gesture(
+        rt.core_mut(),
+        WebGestureEvent { phase: GesturePhase::Ended, scale_delta: 0.0, rotation_deg: 0.0, point: pt, cancelled: true },
+    ));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.magnifies,
+        vec![(GesturePhase::Began, 0.0, false), (GesturePhase::Ended, 0.0, true)]
+    );
+    assert_eq!(
+        rt.state.rotates,
+        vec![(GesturePhase::Began, 0.0, false), (GesturePhase::Ended, 0.0, true)]
+    );
+
     // Concurrent Ctrl+wheel suppression only applies when gesture_active && Ctrl (without Alt).
     let ctrl = Mods { ctrl: true, ..Mods::default() };
     let ctrl_alt = Mods { ctrl: true, alt: true, ..Mods::default() };

@@ -14,6 +14,7 @@ const WHEEL_META_DELTA_EPS = 0.05;
 const GESTURE_PHASE_BEGAN = 0;
 const GESTURE_PHASE_CHANGED = 1;
 const GESTURE_PHASE_ENDED = 2;
+const GESTURE_INACTIVITY_MS = 1500;
 // Matches `KeyPlatform::from_browser_platform` (`crates/rune-edit/src/keys.rs`): prefers
 // `navigator.userAgentData.platform` (skipping empty or case-insensitive "unknown"), falling back
 // to `navigator.platform`.
@@ -497,7 +498,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         forwarding: false, forwardedWheelSource: null, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
         visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, resettingScroll: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
-        pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false, gestureForwarding: false, gesturePrevScale: 1, gesturePrevRotation: 0, gestureQueue: [], syntheticGestureWheel: false,
+        pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gesture: { kind: 'idle' }, gestureQueue: [], syntheticGestureWheel: false,
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
         pointerLocked: false, pointerLockPending: false, pointerLockSeq: 0, pointerLockHasPromise: false, pointerLockCalling: false, pointerLockSyncError: false, pointerLockUnadjustedFailed: false,
@@ -708,17 +709,137 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         try { canvas.dispatchEvent(wake); }
         finally { h.syntheticGestureWheel = false; }
     };
-    const cancelActiveGesture = () => {
-        const wasForwarding = h.gestureForwarding;
-        h.gestureUsed = false;
-        h.gestureActive = false;
-        h.gestureForwarding = false;
-        h.gesturePrevScale = 1;
-        h.gesturePrevRotation = 0;
-        if (wasForwarding) {
-            pushWebGesture(GESTURE_PHASE_ENDED, 0, 0, Number.NaN, Number.NaN, true, null);
+    const gesturePoint = event => {
+        if (event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+            const r = canvas.getBoundingClientRect();
+            return [event.clientX - r.left, event.clientY - r.top];
+        }
+        return [Number.NaN, Number.NaN];
+    };
+    const clearGestureTimer = state => {
+        if (state?.kind === 'forwarding' && state.cancelTimer) {
+            clearTimeout(state.cancelTimer);
+            state.cancelTimer = 0;
         }
     };
+    const armGestureWatchdog = state => {
+        clearGestureTimer(state);
+        state.cancelTimer = setTimeout(() => {
+            if (h.gesture === state) {
+                state.cancelTimer = 0;
+                stepGesture({ kind: 'cancel' });
+            }
+        }, GESTURE_INACTIVITY_MS);
+    };
+    // Explicit Safari/WebKit GestureEvent state machine:
+    //   idle | probing { claimed } | touch | forwarding { lastX, lastY, prevScale, prevRotation, cancelTimer }
+    const stepGesture = ev => {
+        const cur = h.gesture;
+        switch (ev.kind) {
+            case 'start': {
+                if (!ownsTarget(ev.target)) return false;
+                if (cur.kind === 'forwarding') {
+                    clearGestureTimer(cur);
+                    h.gesture = { kind: 'idle' };
+                    pushWebGesture(GESTURE_PHASE_ENDED, 0, 0, cur.lastX, cur.lastY, true, null);
+                }
+                const [gx, gy] = gesturePoint(ev.domEvent);
+                const payload = { kind: 'gesture_start' };
+                if (Number.isFinite(gx) && Number.isFinite(gy)) {
+                    payload.x = gx;
+                    payload.y = gy;
+                }
+                const probe = { kind: 'probing', claimed: false };
+                h.gesture = probe;
+                send(payload);
+                const claimed = h.gesture === probe && probe.claimed;
+                if (!claimed) {
+                    if (h.gesture === probe) h.gesture = { kind: 'idle' };
+                    return false;
+                }
+                if (h.activeTouchIds.size > 0) {
+                    h.gesture = { kind: 'touch' };
+                    return true;
+                }
+                const next = {
+                    kind: 'forwarding',
+                    lastX: gx,
+                    lastY: gy,
+                    prevScale: Number.isFinite(ev.domEvent?.scale) && ev.domEvent.scale > 0 ? ev.domEvent.scale : 1,
+                    prevRotation: Number.isFinite(ev.domEvent?.rotation) ? ev.domEvent.rotation : 0,
+                    cancelTimer: 0,
+                };
+                h.gesture = next;
+                armGestureWatchdog(next);
+                pushWebGesture(GESTURE_PHASE_BEGAN, 0, 0, gx, gy, false, ev.domEvent);
+                return true;
+            }
+            case 'change': {
+                if ((cur.kind !== 'touch' && cur.kind !== 'forwarding') || !ownsTarget(ev.target)) return false;
+                if (cur.kind === 'touch') return true;
+                armGestureWatchdog(cur);
+                const [gx, gy] = gesturePoint(ev.domEvent);
+                if (Number.isFinite(gx) && Number.isFinite(gy)) {
+                    cur.lastX = gx;
+                    cur.lastY = gy;
+                }
+                let scaleDelta = 0;
+                if (Number.isFinite(ev.domEvent?.scale) && ev.domEvent.scale > 0) {
+                    if (cur.prevScale > 0) scaleDelta = (ev.domEvent.scale / cur.prevScale) - 1;
+                    cur.prevScale = ev.domEvent.scale;
+                }
+                let rotDelta = 0;
+                if (Number.isFinite(ev.domEvent?.rotation)) {
+                    // Safari GestureEvent.rotation is clockwise-positive degrees; Rune RotateEvent is CCW-positive.
+                    const rawRot = ev.domEvent.rotation - cur.prevRotation;
+                    rotDelta = rawRot !== 0 ? -rawRot : 0;
+                    cur.prevRotation = ev.domEvent.rotation;
+                }
+                if (scaleDelta !== 0 || rotDelta !== 0) {
+                    pushWebGesture(GESTURE_PHASE_CHANGED, scaleDelta, rotDelta, cur.lastX, cur.lastY, false, ev.domEvent);
+                }
+                return true;
+            }
+            case 'end': {
+                clearGestureTimer(cur);
+                h.gesture = { kind: 'idle' };
+                if (cur.kind === 'forwarding') {
+                    const [gx, gy] = gesturePoint(ev.domEvent);
+                    const ex = Number.isFinite(gx) && Number.isFinite(gy) ? gx : cur.lastX;
+                    const ey = Number.isFinite(gx) && Number.isFinite(gy) ? gy : cur.lastY;
+                    let scaleDelta = 0;
+                    if (Number.isFinite(ev.domEvent?.scale) && ev.domEvent.scale > 0 && cur.prevScale > 0) {
+                        scaleDelta = (ev.domEvent.scale / cur.prevScale) - 1;
+                    }
+                    let rotDelta = 0;
+                    if (Number.isFinite(ev.domEvent?.rotation)) {
+                        const rawRot = ev.domEvent.rotation - cur.prevRotation;
+                        rotDelta = rawRot !== 0 ? -rawRot : 0;
+                    }
+                    pushWebGesture(GESTURE_PHASE_ENDED, scaleDelta, rotDelta, ex, ey, false, ev.domEvent);
+                }
+                return false;
+            }
+            case 'cancel': {
+                clearGestureTimer(cur);
+                h.gesture = { kind: 'idle' };
+                if (cur.kind === 'forwarding') {
+                    pushWebGesture(GESTURE_PHASE_ENDED, 0, 0, cur.lastX, cur.lastY, true, null);
+                }
+                return false;
+            }
+            case 'touch_down': {
+                if (cur.kind === 'forwarding') {
+                    clearGestureTimer(cur);
+                    h.gesture = { kind: 'idle' };
+                    pushWebGesture(GESTURE_PHASE_ENDED, 0, 0, cur.lastX, cur.lastY, true, null);
+                }
+                return false;
+            }
+        }
+        return false;
+    };
+    h.clearGestureTimer = () => clearGestureTimer(h.gesture);
     const clearPointerEndTimer = pid => {
         const id = h.pointerEndTimers.get(pid);
         if (id) {
@@ -741,6 +862,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         }
         if (event.pointerType === 'touch' && typeof event.pointerId === 'number') {
             h.activeTouchIds.add(event.pointerId);
+            stepGesture({ kind: 'touch_down' });
         }
         if (event.target === canvas && event.pointerType === 'touch' && h.activeTouchId === null) {
             h.activeTouchId = event.pointerId;
@@ -928,11 +1050,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.ctClientY = NaN;
         updateClickThrough(h, false);
     };
-    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; cancelActiveGesture(); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); });
+    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); });
     listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); });
     listen(document, 'visibilitychange', () => {
         if (document.hidden) {
-            h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; cancelActiveGesture(); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
+            h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
         } else if (h.key && h.domFocused && !isFieldFocused(h)) {
             scheduleReconcile(false);
         }
@@ -1802,11 +1924,17 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // `stopImmediatePropagation()` before winit saw the event).
     listen(canvas, 'wheel', event => {
         if (h.syntheticGestureWheel) return;
-        if (h.gestureForwarding && event.ctrlKey && !event.altKey) return;
         const source = h.forwardedWheelSource;
         h.forwardedWheelSource = null;
+        // Suppress Safari's concurrent Ctrl+wheel directly at DOM capture while trackpad
+        // GestureEvent forwarding is active so winit never buffers a duplicate pinch wheel.
+        if (h.gesture.kind === 'forwarding' && event.ctrlKey && !event.altKey) {
+            event.preventDefault();
+            event.stopImmediatePropagation?.();
+            return;
+        }
         recordWheelMeta(h, source ?? event, event);
-    }, { capture: true, passive: true });
+    }, { capture: true, passive: fitHeight });
     if (!fitHeight) {
         // Ctrl+wheel (a touchpad's pinch) is the browser's zoom unless Rune pinched something with
         // it: Rune hears the wheel first (winit's listener is older) and says so (`syncWheel`).
@@ -1826,7 +1954,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     return;
                 }
             }
-            if (event.ctrlKey && !event.altKey && !used && !h.gestureForwarding) return;
+            if (event.ctrlKey && !event.altKey && !used && h.gesture.kind !== 'forwarding') return;
             event.preventDefault();
         }, { passive: false });
         // Safari/WebKit trackpad and touchscreen pinch/rotation: leave browser zoom alone in
@@ -1835,80 +1963,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // touchscreen contacts) forward incremental scale & counterclockwise rotation deltas and
         // Began/Changed/Ended phases to Rust while suppressing Safari's duplicate `Ctrl+wheel`.
         if (!page) {
-            const gesturePoint = event => {
-                if (event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
-                    const r = canvas.getBoundingClientRect();
-                    return [event.clientX - r.left, event.clientY - r.top];
-                }
-                return [Number.NaN, Number.NaN];
-            };
             listen(document, 'gesturestart', event => {
-                if (!ownsTarget(event.target)) return;
-                if (h.gestureForwarding) {
-                    pushWebGesture(GESTURE_PHASE_ENDED, 0, 0, Number.NaN, Number.NaN, true, null);
-                    h.gestureForwarding = false;
-                }
-                h.gestureUsed = false;
-                const payload = { kind: 'gesture_start' };
-                const [gx, gy] = gesturePoint(event);
-                if (Number.isFinite(gx) && Number.isFinite(gy)) {
-                    payload.x = gx;
-                    payload.y = gy;
-                }
-                send(payload);
-                h.gestureActive = !!h.gestureUsed;
-                h.gestureUsed = false;
-                if (h.gestureActive) {
-                    event.preventDefault();
-                    if (h.activeTouchIds.size === 0) {
-                        h.gestureForwarding = true;
-                        h.gesturePrevScale = Number.isFinite(event.scale) && event.scale > 0 ? event.scale : 1;
-                        h.gesturePrevRotation = Number.isFinite(event.rotation) ? event.rotation : 0;
-                        pushWebGesture(GESTURE_PHASE_BEGAN, 0, 0, gx, gy, false, event);
-                    }
-                }
+                if (stepGesture({ kind: 'start', target: event.target, domEvent: event })) event.preventDefault();
             }, { passive: false });
             listen(document, 'gesturechange', event => {
-                if (!h.gestureActive || !ownsTarget(event.target)) return;
-                event.preventDefault();
-                if (!h.gestureForwarding) return;
-                const [gx, gy] = gesturePoint(event);
-                let scaleDelta = 0;
-                if (Number.isFinite(event.scale) && event.scale > 0) {
-                    if (h.gesturePrevScale > 0) scaleDelta = (event.scale / h.gesturePrevScale) - 1;
-                    h.gesturePrevScale = event.scale;
-                }
-                let rotDelta = 0;
-                if (Number.isFinite(event.rotation)) {
-                    // Safari GestureEvent.rotation is clockwise-positive degrees; Rune RotateEvent is CCW-positive.
-                    const rawRot = event.rotation - h.gesturePrevRotation;
-                    rotDelta = rawRot !== 0 ? -rawRot : 0;
-                    h.gesturePrevRotation = event.rotation;
-                }
-                if (scaleDelta !== 0 || rotDelta !== 0) {
-                    pushWebGesture(GESTURE_PHASE_CHANGED, scaleDelta, rotDelta, gx, gy, false, event);
-                }
+                if (stepGesture({ kind: 'change', target: event.target, domEvent: event })) event.preventDefault();
             }, { passive: false });
             listen(document, 'gestureend', event => {
-                const wasForwarding = h.gestureForwarding;
-                h.gestureActive = false;
-                h.gestureUsed = false;
-                h.gestureForwarding = false;
-                if (wasForwarding) {
-                    const [gx, gy] = gesturePoint(event);
-                    let scaleDelta = 0;
-                    if (Number.isFinite(event?.scale) && event.scale > 0 && h.gesturePrevScale > 0) {
-                        scaleDelta = (event.scale / h.gesturePrevScale) - 1;
-                    }
-                    let rotDelta = 0;
-                    if (Number.isFinite(event?.rotation)) {
-                        const rawRot = event.rotation - h.gesturePrevRotation;
-                        rotDelta = rawRot !== 0 ? -rawRot : 0;
-                    }
-                    h.gesturePrevScale = 1;
-                    h.gesturePrevRotation = 0;
-                    pushWebGesture(GESTURE_PHASE_ENDED, scaleDelta, rotDelta, gx, gy, false, event);
-                }
+                stepGesture({ kind: 'end', domEvent: event });
             }, { passive: true });
         }
     } else {
@@ -3345,7 +3407,7 @@ export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
 
 // Whether a Rune `on_magnify` or `on_rotate` handler claimed the Safari `gesturestart` it just heard.
 export function syncGesture(h, used) {
-    h.gestureUsed = !!used;
+    if (h?.gesture?.kind === 'probing') h.gesture.claimed = !!used;
 }
 
 // Whether a Rune handler consumed the keydown it just heard.
@@ -4826,14 +4888,17 @@ export function takeTouchTimestamp(h, id, phase = TOUCH_PHASE_ANY) {
 
 // Pops the matching captured touch sample for `id` and `phase` (0=any, 1=down, 2=move, 3=up,
 // 4=cancel), writing its 10-lane W3C Pointer Events Level 3 telemetry vector into `out` (when
-// provided) and returning the clamped timestamp (or NaN). When `phase` is `up` or `cancel`,
-// drains any stale `move` (or unconsumed `down`) samples for `id` ahead of the terminal entry
-// without touching samples after it (subsequent taps reusing `id`) or other pointers.
+// provided) and returning the clamped timestamp (or NaN). Enforces strict contact lifecycle
+// boundaries per `pointerId`: `down` and `move` never cross another phase for `id`, and `up` /
+// `cancel` never cross a `down` or opposite terminal boundary (so a missed/evicted `up` can never
+// steal a subsequent contact's samples when `pointerId` is reused), draining only stale `move`
+// samples belonging to the same contact.
 export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
     const len = h.touchLen;
     const ring = h.touchRing;
     const head = h.touchHead;
     const wantPhase = typeof phase === 'number' ? phase : TOUCH_PHASE_ANY;
+    const isTerminal = wantPhase === TOUCH_PHASE_UP || wantPhase === TOUCH_PHASE_CANCEL;
     let match = -1;
     for (let k = 0; k < len; k++) {
         const base = ((head + k) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
@@ -4843,16 +4908,18 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
             match = k;
             break;
         }
-        // Never skip past an end/cancel boundary to steal a move sample from a later touch reusing `id`.
-        if (wantPhase === TOUCH_PHASE_MOVE && (entryPhase === TOUCH_PHASE_UP || entryPhase === TOUCH_PHASE_CANCEL)) {
-            break;
+        // Terminal lookup may skip only `move` samples of the current contact; any `down` or
+        // opposite terminal marks a contact boundary and stops the search.
+        if (isTerminal) {
+            if (entryPhase !== TOUCH_PHASE_MOVE) break;
+            continue;
         }
+        // `down` and `move` must match the contact's leading entry for `id`.
+        break;
     }
-    const isTerminal = wantPhase === TOUCH_PHASE_UP || wantPhase === TOUCH_PHASE_CANCEL;
-    const isDown = wantPhase === TOUCH_PHASE_DOWN;
     if (match < 0) {
         if (isTerminal && len > 0) {
-            // Drain any stale leading `move` samples for `id` before a later touch boundary.
+            // Drain only leading stale `move` samples for `id` before any contact boundary.
             let write = 0;
             let stopDrain = false;
             for (let read = 0; read < len; read++) {
@@ -4882,17 +4949,12 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
     if (match === 0) {
         h.touchHead = (head + 1) & TOUCH_RING_MASK;
         h.touchLen = len - 1;
-    } else if (isTerminal || isDown) {
+    } else if (isTerminal) {
         let write = 0;
         for (let read = 0; read < len; read++) {
             const src = ((head + read) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
-            let drop = read === match;
-            if (!drop && read < match && ring[src + 10] === id) {
-                const entryPhase = ring[src + 12];
-                drop = isTerminal
-                    ? (entryPhase === TOUCH_PHASE_MOVE || entryPhase === TOUCH_PHASE_DOWN)
-                    : entryPhase === TOUCH_PHASE_MOVE;
-            }
+            const drop = read === match
+                || (read < match && ring[src + 10] === id && ring[src + 12] === TOUCH_PHASE_MOVE);
             if (drop) continue;
             if (write !== read) {
                 const dst = ((head + write) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
@@ -4931,7 +4993,7 @@ export function takeWebGesture(h, out) {
 
 // Whether a Safari/WebKit trackpad GestureEvent is actively forwarding phases to Rust.
 export function isWebGestureActive(h) {
-    return !!h?.gestureForwarding;
+    return h?.gesture?.kind === 'forwarding';
 }
 
 // Reads the latest captured 10-lane W3C Pointer Events Level 3 telemetry vector for non-touch
@@ -6440,11 +6502,8 @@ export function destroy(h) {
     h.forwardedWheelSource = null;
     h.activeTouchId = null;
     h.activeTouchIds?.clear();
-    h.gestureActive = false;
-    h.gestureUsed = false;
-    h.gestureForwarding = false;
-    h.gesturePrevScale = 1;
-    h.gesturePrevRotation = 0;
+    h.clearGestureTimer?.();
+    h.gesture = { kind: 'idle' };
     h.gestureQueue.length = 0;
     h.syntheticGestureWheel = false;
     cancelA11y(h);
