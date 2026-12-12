@@ -14,8 +14,8 @@ use super::hash::{
     InhState, input_focus_hash, live_geom_hash, node_geom_hash, node_has_relation, step_child_inh,
 };
 use super::{
-    A11yWalkOutcome, F_CARET_BROWSE, F_DYNAMIC, F_EMITTED, F_HAD_TAIL_CHILD, F_HAS_RELATION, F_VIRTUAL_LIST,
-    F_VIRTUAL_ROW, NONE, WalkCache,
+    A11yWalkOutcome, F_CARET_BROWSE, F_DYNAMIC, F_EMITTED, F_HAD_TAIL_CHILD, F_HAS_RELATION,
+    F_SUBTREE_GONE, F_VIRTUAL_LIST, F_VIRTUAL_ROW, NONE, WalkCache,
 };
 use crate::runtime::semantic::SemanticView;
 
@@ -58,6 +58,8 @@ pub(in crate::a11y::tree) fn walk_cached(
     // Step 1: Match `old[i]`, compute contiguous subtree `end[i]`, scalar `geom_hash[i]`, and node flags.
     cache.reset_scan_scratch(n_nodes);
     let (mut cursor, mut has_any_exiting, mut has_non_contiguous) = (0usize, false, false);
+    #[cfg(test)]
+    let mut geom_hashed = 0usize;
     for (i, n) in nodes.iter().enumerate() {
         let parent = n.parent();
         while let Some(&r) = cache.open.last()
@@ -117,7 +119,20 @@ pub(in crate::a11y::tree) fn walk_cached(
                 flags |= F_VIRTUAL_ROW;
             }
         }
-        let geom = node_geom_hash(view, i, n, modal_mask, has_sticky, is_exiting);
+        let anc_gone = parent.is_some_and(|p| (cache.node_flags[p] & F_SUBTREE_GONE) != 0);
+        let subtree_gone = anc_gone || n.a11y.hidden || n.hidden() || n.vis.opacity <= 0.01;
+        if subtree_gone {
+            flags |= F_SUBTREE_GONE;
+        }
+        let geom = if subtree_gone {
+            0
+        } else {
+            #[cfg(test)]
+            {
+                geom_hashed += 1;
+            }
+            node_geom_hash(view, i, n, modal_mask, has_sticky, is_exiting)
+        };
         cache.geom_hashes.push(geom);
         cache.node_flags.push(flags);
 
@@ -153,6 +168,7 @@ pub(in crate::a11y::tree) fn walk_cached(
         }
         let combined = flags | r.flags;
         if same_epoch
+            && (flags & F_SUBTREE_GONE) == (r.flags & F_SUBTREE_GONE)
             && r.geom_hash == geom
             && (combined & F_DYNAMIC) == 0
             && !(relations_dirty && (combined & F_HAS_RELATION) != 0)
@@ -196,7 +212,7 @@ pub(in crate::a11y::tree) fn walk_cached(
 
     // Step 3: Incremental `content_prints` (hashes only `!own_clean[i]`).
     #[cfg(test)]
-    let mut stats = A11yWalkStats::default();
+    let mut stats = A11yWalkStats { geom_hashed, ..Default::default() };
     cache.compute_content_prints(
         nodes,
         has_non_contiguous,

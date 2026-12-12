@@ -697,9 +697,9 @@ fn export_residency_stays_separate_from_heap_breakdown_and_os_rows() {
 fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_drop() {
     use crate::export_ring::ExportFrameParts;
 
-    assert!(std::mem::size_of::<ExportFrame>() <= 152);
+    assert!(std::mem::size_of::<ExportFrame>() <= 160);
 
-    // 1. Packed ExportFrame round-trips all 20 24-bit stages (including 2s and max 16.78s),
+    // 1. Packed ExportFrame round-trips all 21 24-bit stages (including 2s and max 16.78s),
     //    8 packed host spans, top_system index, and scalars without setting SATURATED.
     let mut stages = [0u32; EXPORT_STAGE_COUNT];
     for (i, slot) in stages.iter_mut().enumerate() {
@@ -708,7 +708,7 @@ fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_d
             1 => 1,
             2 => 2_000_000, // 2.0 s: lossless in 24-bit stage slots
             3 => 0xAB_CDEF,
-            19 => 0x00FF_FFFF, // 16.777 s exact max
+            20 => 0x00FF_FFFF, // 16.777 s exact max
             n => (n as u32) * 1_337,
         };
     }

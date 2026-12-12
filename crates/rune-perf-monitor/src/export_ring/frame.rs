@@ -33,7 +33,7 @@ const MAX_HOST_SPAN_US: u32 = (1 << 23) - 1;
 /// Maximum 24-bit microsecond value for packed stage and scalar fields (`16,777,215 us` ≈ `16.777 s`).
 const MAX_U24_US: u32 = 0x00FF_FFFF;
 
-const _: () = assert!(EXPORT_STAGE_COUNT == 20);
+const _: () = assert!(EXPORT_STAGE_COUNT == 21);
 const _: () = assert!(EXPORT_STAGE_COUNT <= 32);
 const _: () = assert!(MAX_HOST_SPANS <= 16);
 
@@ -167,7 +167,7 @@ pub(crate) struct ExportFrameParts {
     pub(crate) damage_pct: Option<u8>,
 }
 
-/// Compact microsecond record retained inside the lazy rolling export ring (`<= 152 B`).
+/// Compact microsecond record retained inside the lazy rolling export ring (`<= 160 B`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportFrame {
     pub seq: u64,
@@ -207,10 +207,10 @@ pub struct ExportFrame {
     runtime_uninstrumented_us_raw: [u8; 3],
     /// Rounded duration of the resolved top system in 24-bit microseconds.
     top_system_us_raw: [u8; 3],
-    /// Exclusive Rune [`rune::FrameStage`] durations packed as 20 × 24-bit microsecond slots (`<= 16.78 s`).
+    /// Exclusive Rune [`rune::FrameStage`] durations packed as 21 × 24-bit microsecond slots (`<= 16.78 s`).
     stages_us_raw: [[u8; 3]; EXPORT_STAGE_COUNT],
 }
-const _: () = assert!(std::mem::size_of::<ExportFrame>() <= 152);
+const _: () = assert!(std::mem::size_of::<ExportFrame>() <= 160);
 
 impl ExportFrame {
     pub(crate) fn from_parts(p: ExportFrameParts) -> Self {
@@ -352,6 +352,19 @@ impl ExportFrame {
     #[inline]
     pub fn stage_us(&self, idx: usize) -> u32 {
         self.stages_us_raw.get(idx).copied().map_or(0, unpack_u24)
+    }
+    #[inline]
+    pub(crate) fn add_stage_us(&mut self, idx: usize, add_us: u32) {
+        let Some(slot) = self.stages_us_raw.get_mut(idx) else {
+            return;
+        };
+        let next = unpack_u24(*slot).saturating_add(add_us);
+        let mut saturated = false;
+        *slot = pack_u24(next, &mut saturated);
+        self.flags |= EXPORT_FLAG_STAGE_VALID;
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
     }
     #[inline]
     pub fn stages_us(&self) -> [u32; EXPORT_STAGE_COUNT] {

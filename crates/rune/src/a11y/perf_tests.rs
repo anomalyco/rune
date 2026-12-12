@@ -562,17 +562,23 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
         "Tx::announce must flush immediately during active scroll",
     );
 
-    // Commit inside cooldown must flush immediately.
+    // Non-urgent commit inside cooldown is paced during active scroll, then flushes on deadline.
     let t_ann = t_focus + Duration::from_millis(10);
     rt.update(|s, _| s.tag += 1);
     rt.frame(1.0 / 60.0);
     assert!(
-        link.update_paced(rt.core_mut(), &mut throttle, t_ann + Duration::from_millis(10)).is_some(),
-        "commit must flush immediately during active scroll",
+        link.update_paced(rt.core_mut(), &mut throttle, t_ann + Duration::from_millis(10)).is_none(),
+        "non-urgent commit during active scroll must be paced to SYNC_INTERVAL",
     );
+    assert_eq!(throttle.deadline(), Some(t_ann + SYNC_INTERVAL));
+    let t_commit = t_ann + SYNC_INTERVAL;
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_commit).is_some(),
+        "deadline must flush paced commit during active scroll",
+    );
+    assert_eq!(throttle.deadline(), None);
 
     // Headless `Runtime::a11y_update()` stays synchronous even while scroll is active.
-    let t_commit = t_ann + Duration::from_millis(10);
     rt.touch(1, TouchPhase::Moved, 150.0, 20.0, 0.14);
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_scroll_active());
@@ -584,11 +590,12 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
     // allow up to 360 frames (6 s) so even higher fling velocities settle naturally.
     for _ in 0..360 {
         rt.frame(1.0 / 60.0);
-        if !rt.core().a11y_scroll_active() {
+        if !rt.core().a11y_motion_active() {
             break;
         }
     }
     assert!(!rt.core().a11y_scroll_active());
+    assert!(!rt.core().a11y_motion_active());
     let _ = link.update_paced(rt.core_mut(), &mut throttle, t_commit + Duration::from_millis(16));
     assert_eq!(throttle, State::Rest);
     assert_eq!(throttle.deadline(), None);

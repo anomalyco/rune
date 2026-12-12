@@ -372,9 +372,34 @@ where
     true
 }
 
+fn notify_events(
+    changes: super::tree::Changes,
+    animating: bool,
+    pending_moved: &Cell<bool>,
+    mut emit: impl FnMut(u32),
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
+    };
+    if changes.structure {
+        emit(EVENT_OBJECT_REORDER);
+    }
+    if animating {
+        if changes.moved {
+            pending_moved.set(true);
+        }
+    } else {
+        let had_pending = pending_moved.replace(false);
+        if changes.moved || had_pending {
+            emit(EVENT_OBJECT_LOCATIONCHANGE);
+        }
+    }
+}
+
 pub(super) struct Adapter {
     hwnd: isize,
     shared: Rc<SharedState>,
+    pending_moved: Cell<bool>,
 }
 
 unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize, _: usize, data: usize) -> isize {
@@ -444,20 +469,34 @@ impl Adapter {
             unsafe { drop(Rc::from_raw(data)); }
             return None;
         }
-        Some(Adapter { hwnd, shared })
+        Some(Adapter { hwnd, shared, pending_moved: Cell::new(false) })
     }
 
     /// Announces what UIA events from AccessKit don't: children added, removed or reordered
-    /// (`EVENT_OBJECT_REORDER`) and boxes moved by a scroll (`EVENT_OBJECT_LOCATIONCHANGE`), on
-    /// the window's client object, as Win32 controls do.
-    pub(super) fn notify(&self, changes: super::tree::Changes) {
+    /// (`EVENT_OBJECT_REORDER`) and boxes moved by a scroll/animation
+    /// (`EVENT_OBJECT_LOCATIONCHANGE`), on the window's client object, as Win32 controls do.
+    /// While `animating` is true, location changes latch into `pending_moved` and flush once on
+    /// settle so UIA clients are not flooded with per-tick WinEvents.
+    pub(super) fn notify(&self, changes: super::tree::Changes, animating: bool) {
         use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, OBJID_CLIENT};
-        // SAFETY: plain notifications about a live window this thread owns.
-        unsafe {
-            if changes.structure { NotifyWinEvent(EVENT_OBJECT_REORDER, self.hwnd as _, OBJID_CLIENT, CHILDID_SELF as i32); }
-            if changes.moved { NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, self.hwnd as _, OBJID_CLIENT, CHILDID_SELF as i32); }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CLIENT};
+        notify_events(changes, animating, &self.pending_moved, |event| {
+            // SAFETY: plain notifications about a live window this thread owns.
+            unsafe {
+                NotifyWinEvent(event, self.hwnd as _, OBJID_CLIENT, CHILDID_SELF as i32);
+            }
+        });
+    }
+
+    pub(super) fn flush_pending_moved(&self) {
+        if !self.pending_moved.get() {
+            return;
         }
+        self.notify(super::tree::Changes::default(), false);
+    }
+
+    pub(super) fn clear_pending_moved(&self) {
+        self.pending_moved.set(false);
     }
 
     pub(super) fn update(&mut self, update: accesskit::TreeUpdate) {
