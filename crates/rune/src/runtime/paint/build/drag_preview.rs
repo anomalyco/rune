@@ -729,7 +729,7 @@ impl RuntimeCore {
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
-                dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn, turned_layer_idx,
+                dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn, gpu_presence_k: None, turned_layer_idx,
                 node_turn: node_turn.as_ref(), next, scale_motion: ScaleMotion::Still, vp,
                 paint_state_hash: 0, glyph_count, clip: &mut clip, fade: &mut fade,
                 fade_origin: &mut fade_origin, rounded: &mut rounded, isolate: &mut isolate,

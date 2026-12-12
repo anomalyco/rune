@@ -4,7 +4,9 @@ use super::*;
 
 mod drop_shadow;
 mod motion_blur;
+mod presence_blur;
 mod scroll_fade_blur;
+pub(super) use presence_blur::record_presence_blur_cohort_node;
 pub(super) use scroll_fade_blur::maybe_isolate_flight_fade_stops;
 
 #[derive(Clone, Copy)]
@@ -83,6 +85,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) is_flight: bool,
     pub(super) allow_cache: bool,
     pub(super) own_turn: Option<crate::render::LayerTransform>,
+    pub(super) gpu_presence_k: Option<f32>,
     pub(super) turned_layer_idx: Option<usize>,
     pub(super) node_turn: Option<&'a Turn>,
     pub(super) next: Option<usize>,
@@ -210,7 +213,7 @@ impl RuntimeCore {
         let NodeLayers {
             i, s, now, p, pinh, pinh_clips, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
             base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-            additive_parent, is_flight, allow_cache, own_turn, turned_layer_idx, node_turn, next, scale_motion, vp,
+            additive_parent, is_flight, allow_cache, own_turn, gpu_presence_k, turned_layer_idx, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             mixed_mask_fade, layers, active_cache,
         } = node;
@@ -538,19 +541,13 @@ impl RuntimeCore {
         }
         if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
         let o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
-        let folded_turn_opacity = !skip_paint
-            && *isolate
-            && !own_layer_is_non_opacity
-            && !effect_emitted
-            && blur_hole.is_none()
-            && rounded.is_none()
-            && *fade == [0.0; 4]
-            && turned_layer_idx.is_some_and(|t_idx| {
-                layers.last().is_some_and(|&(owner, idx, _)| owner == i && idx == t_idx)
-            });
-        if folded_turn_opacity {
-            let t_idx = turned_layer_idx.unwrap();
-            self.instances[t_idx].fill[3] = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
+        let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
+        if presence_blur::try_fold_turn_layer(
+            &mut self.instances, layers, i, skip_paint, *isolate, gpu_presence_k, p.blur, p.blur * sc * s,
+            paint_own * pinh.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
+            rounded.is_some(), *fade != [0.0; 4], turned_layer_idx,
+        ) {
+            // Folded opacity (and presence blur when gpu_presence_k is active) onto turned_layer_idx.
         } else if !skip_paint && *isolate {
             let start_idx = self.instances.len();
             layers.push((i, start_idx, self.surfaces.len()));

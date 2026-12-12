@@ -28,7 +28,7 @@ fn gaussian_pixels_support_offscreen_saturation_and_pooling() {
         let mut content = filtered(bounds, sigma);
         if additive { content[0].params[0] = 1.0; content.insert(2, rect(bounds, [1.0; 4])); }
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (64, 48));
-        assert_eq!(renderer.layer_stats().extra_passes, 3);
+        assert_eq!(renderer.layer_stats().extra_passes, 2);
         let out = pixels(&gpu, &renderer, &target);
         for y in 0..48 { for x in 0..64 {
             let c = coverage(x, left, left + 20, sigma) * coverage(y, top, top + 16, sigma);
@@ -157,7 +157,7 @@ fn nested_blur_and_capsule_mask_apply_to_completed_output() {
     all.extend(filtered([0.0, 0.0, 64.0, 48.0], 2.0));
     all.push(Instance::end_layer());
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &all, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 6);
+    assert_eq!(renderer.layer_stats().extra_passes, 4);
     let out = pixels(&gpu, &renderer, &target);
     for (x, y, c) in [(8, 8, 0.0), (55, 39, 0.0), (32, 24, 0.5), (32, 9, 0.5), (4, 24, 0.0)] {
         let at = (y * 64 + x) * 4;
@@ -213,17 +213,16 @@ fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let mut writes = 0;
-    // Exercise `layer_blur::Scratch` uniform-write caching on the own-target fallback path (turned layer).
+    // Exercise uniform/quad write caching directly on the active `BlurAtlas` path (including `Blend::PlusLighter`).
     for (width, sigma, additive, changed) in [(20.0, 2.0, false, true), (20.0, 2.0, false, false),
         (20.0, 2.5, false, true), (22.0, 2.5, false, true), (22.0, 2.5, true, true),
         (22.0, 4.0, true, true), (22.0, 4.0, true, false), (22.0, 2.0, true, true)] {
         let mut content = filtered([12.0, 10.0, width, 16.0], sigma);
-        content[0] = content[0].turned(0.1, [20.0, 18.0]);
         content[0].params[0] = if additive { 1.0 } else { 0.0 };
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (64, 48));
-        let blur = renderer.layers.targets[0].as_ref().unwrap().blur.as_ref().unwrap();
-        let expected = writes + if changed { blur.passes() } else { 0 };
-        assert_eq!(blur.uniform_writes, expected);
+        assert!(renderer.layers.blur_atlas.has_active(), "width={width} sigma={sigma} additive={additive} stays on BlurAtlas");
+        let expected = writes + if changed { renderer.blur_passes() } else { 0 };
+        assert_eq!(renderer.layers.blur_atlas.uniform_writes, expected);
         writes = expected;
     }
 }
@@ -520,6 +519,7 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     use crate::pixels::{ImageAtlas, Pixels};
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 64, 48, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let bounds = [10.0, 10.0, 20.0, 16.0];
@@ -543,13 +543,13 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
         inst
     };
 
-    // Frame 1 (Direct mode, sigma = 2.0): cold render runs 1 offscreen pass + 2 blur passes.
+    // Frame 1 (Direct mode, sigma = 2.0): cold render runs 1 sharp capture + 1 Direct-H pass.
     let f1 = make_scene(4.0, 1.0, 2.0, [1.0, 0.2, 0.1, 1.0], false);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f1, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 3, "cold direct blur runs 1 + 2 passes");
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "cold direct blur runs 1 + 1 passes");
     // Preparing again before encoding must NOT skip an unencoded target.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f1, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 3, "unencoded blur target must not be skipped");
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "unencoded blur target must not be skipped");
     let out1 = pixels(&gpu, &renderer, &target);
     assert_eq!(out1, render_fresh(&f1, &mut atlas));
     let allocs = renderer.layer_stats().allocations;
@@ -568,22 +568,22 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     assert_eq!(renderer.layer_stats().allocations, allocs);
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f3, &mut atlas));
 
-    // Frame 4: changing blur sigma into Reduced mode (sigma = 6.0) invalidates and runs 1 + 4 passes.
+    // Frame 4: growing blur sigma into Reduced mode (sigma = 6.0) expands halo and runs 1 + 3 passes.
     let f4 = make_scene(24.0, 0.5, 6.0, [1.0, 0.2, 0.1, 1.0], true);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f4, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 5, "sigma change invalidates and runs 1 + 4 passes");
+    assert_eq!(renderer.layer_stats().extra_passes, 4, "sigma growth runs 1 + 3 passes");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f4, &mut atlas));
 
     // Frame 5: sibling animates while Reduced blur stays static -> 0 extra passes.
     let f5 = make_scene(30.0, 0.5, 6.0, [1.0, 0.2, 0.1, 1.0], true);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f5, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 0, "static reduced blur skips all 5 passes");
+    assert_eq!(renderer.layer_stats().extra_passes, 0, "static reduced blur skips all passes");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f5, &mut atlas));
 
     // Frame 6: changing child content invalidates and re-renders cleanly.
     let f6 = make_scene(30.0, 0.5, 6.0, [0.1, 0.3, 1.0, 1.0], true);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f6, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 5, "child content mutation invalidates blur target");
+    assert_eq!(renderer.layer_stats().extra_passes, 4, "child content mutation invalidates blur target");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f6, &mut atlas));
 
     // Frame 7: glyph atlas mutation invalidates even with identical instances.
@@ -591,7 +591,7 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     atlas.data[0] = 255;
     atlas.dirty = Some((0, 1));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f6, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 5, "glyph atlas mutation invalidates blur target");
+    assert_eq!(renderer.layer_stats().extra_passes, 4, "glyph atlas mutation invalidates blur target");
     drop(pixels(&gpu, &renderer, &target));
 
     // Frame 8: unrelated image upload must NOT invalidate a non-image blurred layer.
@@ -612,7 +612,7 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f_unblur, &mut atlas));
     let f_reblur = make_scene(30.0, 0.5, 2.0, [0.1, 0.3, 1.0, 1.0], true);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f_reblur, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 3, "re-enabling blur invalidates and blurs again");
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "re-enabling blur invalidates and blurs again");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f_reblur, &mut atlas));
 
     // Image-bearing blurred layer reuses when unchanged and invalidates on image update.
@@ -631,7 +631,7 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
         ]
     };
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_img_blur(0.6), (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 3);
+    assert_eq!(renderer.layer_stats().extra_passes, 2);
     drop(pixels(&gpu, &renderer, &target));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_img_blur(0.9), (64, 48));
     assert_eq!(renderer.layer_stats().extra_passes, 0, "image blur reuses when images unchanged");
@@ -642,7 +642,7 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let img_frame = make_img_blur(0.9);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &img_frame, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 3, "image upload invalidates image-bearing blur");
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "image upload invalidates image-bearing blur");
     let out_img = pixels(&gpu, &renderer, &target);
     let mut fresh_images = ImageAtlas::default();
     let fresh_px = Pixels::new();
@@ -660,6 +660,7 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
 fn nested_static_blur_reuses_both_targets_and_invalidates_on_child_blur_change() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 64, 48, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let outer_bounds = [8.0, 6.0, 36.0, 24.0];
@@ -683,10 +684,10 @@ fn nested_static_blur_reuses_both_targets_and_invalidates_on_child_blur_change()
         ]
     };
 
-    // Frame 1: cold nested direct blurs run 3 + 3 = 6 passes.
+    // Frame 1: cold nested direct blurs run (1 cap + 1 Direct-H) * 2 = 4 passes.
     let f1 = make_nested(4.0, 0.75, [1.0, 0.0, 0.0, 1.0], 2.0);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f1, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 6, "cold nested blurs run 3 + 3 passes");
+    assert_eq!(renderer.layer_stats().extra_passes, 4, "cold nested blurs run 2 + 2 passes");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f1, &mut atlas));
 
     // Frame 2: sibling animates -> both outer and inner blurred layers are skipped (0 passes).
@@ -701,10 +702,10 @@ fn nested_static_blur_reuses_both_targets_and_invalidates_on_child_blur_change()
     assert_eq!(renderer.layer_stats().extra_passes, 0, "outer opacity fade reuses nested blur targets");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f3, &mut atlas));
 
-    // Frame 4: child blur sigma changes (2.0 -> 4.0) -> invalidates both parent (3) and child (5).
+    // Frame 4: child blur sigma changes (2.0 -> 4.0) -> invalidates both parent (2) and child (4).
     let f4 = make_nested(20.0, 0.5, [1.0, 0.0, 0.0, 1.0], 4.0);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f4, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 8, "child sigma change invalidates parent and child");
+    assert_eq!(renderer.layer_stats().extra_passes, 6, "child sigma change invalidates parent and child");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f4, &mut atlas));
 
     // Frame 5: sibling animates -> both reused again (0 passes).
@@ -713,9 +714,9 @@ fn nested_static_blur_reuses_both_targets_and_invalidates_on_child_blur_change()
     assert_eq!(renderer.layer_stats().extra_passes, 0);
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f5, &mut atlas));
 
-    // Frame 6: parent fill changes while blurred child stays identical -> only parent re-renders (3 passes).
+    // Frame 6: parent fill changes while blurred child stays identical -> only parent re-renders (2 passes).
     let f6 = make_nested(36.0, 0.5, [0.0, 0.0, 1.0, 1.0], 4.0);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f6, (64, 48));
-    assert_eq!(renderer.layer_stats().extra_passes, 3, "parent re-renders while unchanged blurred child stays reused");
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "parent re-renders while unchanged blurred child stays reused");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f6, &mut atlas));
 }

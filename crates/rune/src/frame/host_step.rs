@@ -351,6 +351,7 @@ pub(crate) fn sync_effect_slices(renderer: &mut Renderer, rt: &RuntimeCore) {
         rt.layer_drop_shadows(),
         rt.backdrop_filters(),
     );
+    renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
 }
 
 /// Uploads dirty images and prepares native surfaces (with async build and frame wake when

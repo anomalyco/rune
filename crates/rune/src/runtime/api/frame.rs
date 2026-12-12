@@ -142,6 +142,10 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.core().backdrop_filters()
     }
+    #[inline]
+    pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
+        self.core().presence_blur_cohort()
+    }
 
     /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
     /// live-subscription counters.

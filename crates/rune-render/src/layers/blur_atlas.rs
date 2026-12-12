@@ -1,23 +1,26 @@
 //! Batched per-frame Gaussian blur atlas for all eligible blurred layers (including `N = 1`,
-//! explicit `El::blur`, `Transition::blur`, and nested blurred layers).
+//! explicit `El::blur`, `Transition::blur`, non-plain children, and nested blurred layers).
 //!
-//! Three blur tiers share one atlas texture per nesting depth:
+//! Three blur tiers share one **immutable** sharp-capture atlas texture per nesting depth:
 //! - **Small σ (`<= 1.33 px`):** 0 blur passes — captured crisp and blurred inline via the exact
 //!   2D tensor product of paired linear taps (3×3 or 5×5) during compositing.
-//! - **Direct (`1.33 < σ <= 3.0 px`):** 2 instanced passes (H into `ScratchPool::primary`, V back
-//!   into the atlas with `LoadOp::Load`) using precomputed paired taps (at most 6 taps).
-//! - **Reduced (`σ > 3.0 px`):** 4 instanced passes (area box prefilter -> reduced H -> reduced V
-//!   -> bilinear reconstruct back into the atlas with `LoadOp::Load`) through `ScratchPool`.
+//! - **Direct (`1.33 < σ <= 3.0 px`):** 1 instanced Direct-H pass (`page.view -> scratch`) with
+//!   1D vertical Gaussian evaluated inline in `blur_atlas_composite.wgsl`.
+//! - **Reduced (`σ > 3.0 px`):** 3 reduced-resolution passes (`Prefilter -> H -> V` into scratch)
+//!   with direct bilinear upscale in `blur_atlas_composite.wgsl` (zero Pass 4 reconstruction).
 //!
-//! Pass 0 capture shifts tile instances into atlas pixel space via `Instance::translate` and binds
-//! ONE page-level `projection = [0, 0, page_w, page_h]` per atlas page, keeping capture pipeline
-//! and bind-group switches O(pages) instead of O(N).
+//! `page.texture` / `page.view` is NEVER overwritten by blur passes in any configuration. Single-page
+//! frames share `ScratchPool::primary` / `ScratchPool::work` with zero extra per-page allocations;
+//! multi-page or mixed frames use dedicated per-page output scratch so pages never clobber each
+//! other while keeping `page.texture` immutable and blur passes strictly 0 / 1 / 3.
 
 mod capture;
 pub mod encode;
 pub mod gpu;
 pub mod pack;
+pub mod pipelines;
 pub mod plan;
+mod rebind;
 pub mod wgsl;
 
 use std::mem::{offset_of, size_of};
@@ -28,22 +31,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytemuck::{Pod, Zeroable};
 
 use super::*;
-pub use pack::{BlurAtlasPlan, PackInput, PackedPage, PackedTile, atlas_page_size, pack_depth_pages, pack_reduced_layout};
+pub use pack::{
+    BlurAtlasPlan, BlurCohortSlot, CohortSlotPlacement, PackInput, PackedPage, PackedTile,
+    atlas_page_size, pack_depth_pages, pack_reduced_layout,
+};
+pub use pipelines::{
+    BlurAtlasPipelines, blur_atlas_abi_hash, make_blur_quad, make_blur_quad_ex,
+    make_reduced_quads, make_reduced_quads_ex, make_small_taps, write_direct_v_taps,
+};
 
 /// Maximum sigma in device pixels that composites inline via 2D tap product with 0 blur passes.
 pub const SMALL_SIGMA_MAX: f32 = 1.33;
 
-/// Maximum sigma in device pixels that runs 2-pass Direct separable Gaussian; wider sigmas run
-/// 4-pass Reduced Gaussian matching `layer_blur::Mode::Reduced`.
+/// Maximum sigma in device pixels that runs 1-pass Direct separable Gaussian; wider sigmas run
+/// 3-pass Reduced Gaussian matching `layer_blur::Mode::Reduced`.
 pub const DIRECT_SIGMA_MAX: f32 = 3.0;
 
 /// Maximum atlas page side in device pixels; entries exceeding the atlas side fall back to their
 /// own `Disposition::Render` target and still blur.
 pub const MAX_ATLAS_DIM: u32 = 8192;
 
-/// Sentinel parent identity distinguishing nested `BlurAtlas`-in-`BlurAtlas` composite bind groups
-/// from `Target::identity` (which starts at 1).
+/// Sentinel parent identity distinguishing `BlurAtlas` capture/composite bind groups from
+/// `Target::identity` (which starts at 1).
 pub const ATLAS_PARENT_ID: u64 = u64::MAX;
+
+/// Composite shader mode values stored in `Instance::params[3]`.
+pub const COMPOSITE_MODE_SMALL_2D: f32 = 1.0;
+pub const COMPOSITE_MODE_DIRECT_V: f32 = 2.0;
+pub const COMPOSITE_MODE_REDUCED: f32 = 3.0;
+pub const COMPOSITE_MODE_DIRECT_V_LOOP: f32 = 4.0;
 
 /// Which blur execution tier a tile's sigma selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +67,28 @@ pub enum BlurTier {
     Small,
     Direct,
     Reduced,
+}
+
+/// Which texture a `BlurAtlas` tile's composite draw binds at `@group(0) @binding(2)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlurCompositeSource {
+    /// Immutable sharp `AtlasPage::texture` (Small-σ 2D inline blur).
+    AtlasPage,
+    /// Direct-H output (`ScratchPool::primary` when exclusive, or `page.direct_scratch`).
+    DirectOut,
+    /// Finished Reduced output (`ScratchPool::work` when exclusive, or `page.reduced_scratch`).
+    ReducedOut,
+}
+
+/// How an `AtlasPage` runs Pass 0 sharp capture on the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageCaptureMode {
+    /// All tiles already have confirmed sharp captures in `page.texture`; skip Pass 0 completely.
+    Skip,
+    /// Clear the entire page (`LoadOp::Clear`) and capture all active tiles.
+    Full,
+    /// Preserve existing captured tiles (`LoadOp::Load`) and capture only newly woken virgin tiles.
+    Incremental,
 }
 
 #[inline]
@@ -67,9 +105,30 @@ pub fn blur_tier(sigma: f32, size: [u32; 2]) -> BlurTier {
     }
 }
 
-/// Per-tile instanced vertex record for blur-atlas H/V, prefilter, and reconstruct passes (80 B).
+/// Returns `[sx, sy, tx, ty]` if `turn` is an axis-aligned positive scale + translate that can
+/// composite directly on `BlurAtlas` without falling back to an own-target `affine` pass.
+#[inline]
+pub fn axis_aligned_positive_scale(turn: Option<LayerTransform>) -> Option<[f32; 4]> {
+    match turn {
+        Some(LayerTransform::Affine([sx, b, c, sy, tx, ty]))
+            if b == 0.0
+                && c == 0.0
+                && sx > 0.0
+                && sy > 0.0
+                && sx.is_finite()
+                && sy.is_finite()
+                && tx.is_finite()
+                && ty.is_finite() =>
+        {
+            Some([sx, sy, tx, ty])
+        }
+        _ => None,
+    }
+}
+
+/// Per-tile instanced vertex record for blur-atlas H/V and prefilter passes (80 B).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct BlurAtlasQuad {
     pub dst_rect: [f32; 4],
     pub src_rect: [f32; 4],
@@ -80,9 +139,9 @@ pub struct BlurAtlasQuad {
 
 /// Uniform buffer for one blur-atlas pass (16 bytes).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct BlurPassUniform {
-    /// `[target_w, target_h, mode (0=H, 1=V, 2=Prefilter, 3=Reconstruct), 0.0]`.
+    /// `[target_w, target_h, mode (0=H, 1=V, 2=Prefilter), 0.0]`.
     pub config: [f32; 4],
 }
 
@@ -95,328 +154,6 @@ const _: () = {
     assert!(offset_of!(BlurAtlasQuad, taps2) == 64);
     assert!(size_of::<BlurPassUniform>() == 16);
 };
-
-const BLUR_QUAD_ATTRS: [wgpu::VertexAttribute; 5] = [
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 1 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 2 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 3 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 64, shader_location: 4 },
-];
-
-/// Deterministic ABI hash of `blur_atlas.wgsl`'s bind-group layout and `BlurAtlasQuad` vertex layout
-/// for DX12 precompiled bytecode freshness checks.
-pub const fn blur_atlas_abi_hash() -> u64 {
-    const fn mix(acc: u64, v: u64) -> u64 {
-        (acc ^ v).wrapping_mul(0x0000_0100_0000_01b3)
-    }
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = mix(h, 0x424c_5552_4154_4c53);
-    h = mix(h, size_of::<BlurAtlasQuad>() as u64);
-    h = mix(h, size_of::<BlurPassUniform>() as u64);
-    h = mix(h, BLUR_QUAD_ATTRS.len() as u64);
-    let mut i = 0;
-    while i < BLUR_QUAD_ATTRS.len() {
-        h = mix(h, BLUR_QUAD_ATTRS[i].offset);
-        h = mix(h, BLUR_QUAD_ATTRS[i].shader_location as u64);
-        i += 1;
-    }
-    h
-}
-
-/// Computes exact paired linear taps `(w0, [o1, w1, o2, w2])` for Small-σ (`<= 1.33 px`)
-/// 2D-product compositing, matching `layer_blur::kernel`.
-#[inline]
-pub fn make_small_taps(sigma: f32) -> (f32, [f32; 4]) {
-    let s = sigma.clamp(0.001, SMALL_SIGMA_MAX);
-    let radius = ((3.0 * s).ceil() as usize).min(4);
-    let weight = |x: usize| {
-        let d = x as f32 / s;
-        (-0.5 * d * d).exp()
-    };
-    let sum = 1.0 + 2.0 * (1..=radius).map(weight).sum::<f32>();
-    let w0 = 1.0 / sum;
-    let mut out = [0.0f32; 4];
-    let mut pair = 0usize;
-    for x in (1..=radius).step_by(2) {
-        let a = weight(x);
-        let b = if x < radius { weight(x + 1) } else { 0.0 };
-        let w = a + b;
-        if w > 0.0 && pair < 2 {
-            out[pair * 2] = x as f32 + b / w;
-            out[pair * 2 + 1] = w / sum;
-            pair += 1;
-        }
-    }
-    (w0, out)
-}
-
-/// Computes one [`BlurAtlasQuad`] for a 1D separable Gaussian pass with `sigma`.
-#[inline]
-pub fn make_blur_quad(dst_rect: [f32; 4], src_rect: [f32; 4], sigma: f32) -> BlurAtlasQuad {
-    let s = sigma.clamp(0.001, layer_blur::MAX_SIGMA);
-    let radius = ((3.0 * s).ceil() as usize).min(48);
-    let inv_2sigma2 = -0.5 / (s * s);
-    let weight = |x: usize| {
-        let xf = x as f32;
-        (xf * xf * inv_2sigma2).exp()
-    };
-    let sum = 1.0 + 2.0 * (1..=radius).map(weight).sum::<f32>();
-    if radius > 10 {
-        return BlurAtlasQuad {
-            dst_rect,
-            src_rect,
-            taps0: [inv_2sigma2, 1.0 / sum, radius as f32, 0.0],
-            taps1: [0.0; 4],
-            taps2: [0.0, 0.0, 0.0, -1.0],
-        };
-    }
-    let mut pairs = [[0.0f32; 2]; 5];
-    let mut count = 0usize;
-    for x in (1..=radius).step_by(2) {
-        let a = weight(x);
-        let b = if x < radius { weight(x + 1) } else { 0.0 };
-        let w = a + b;
-        if w > 0.0 && count < 5 {
-            pairs[count] = [x as f32 + b / w, w / sum];
-            count += 1;
-        }
-    }
-    BlurAtlasQuad {
-        dst_rect,
-        src_rect,
-        taps0: [1.0 / sum, pairs[0][0], pairs[0][1], pairs[1][0]],
-        taps1: [pairs[1][1], pairs[2][0], pairs[2][1], pairs[3][0]],
-        taps2: [pairs[3][1], pairs[4][0], pairs[4][1], count as f32],
-    }
-}
-
-/// Computes the 4 quads `[prefilter, reduced_h, reduced_v, reconstruct]` for one Reduced tile,
-/// matching `layer_blur::Scratch::prepare_uniforms_cold` variance subtraction exactly.
-#[inline]
-pub fn make_reduced_quads(
-    full_rect: [f32; 4],
-    red_rect: [f32; 4],
-    sigma: f32,
-) -> [BlurAtlasQuad; 4] {
-    let s = sigma.clamp(0.001, layer_blur::MAX_SIGMA);
-    let sx = full_rect[2] / red_rect[2].max(1.0);
-    let sy = full_rect[3] / red_rect[3].max(1.0);
-    let vx = (sx * sx - 1.0) * 0.25;
-    let vy = (sy * sy - 1.0) * 0.25;
-    let sig_x = (s * s - vx).max(1e-6).sqrt() / sx;
-    let sig_y = (s * s - vy).max(1e-6).sqrt() / sy;
-    let pre = BlurAtlasQuad { dst_rect: red_rect, src_rect: full_rect, ..BlurAtlasQuad::zeroed() };
-    let h = make_blur_quad(red_rect, red_rect, sig_x);
-    let v = make_blur_quad(red_rect, red_rect, sig_y);
-    let rec = BlurAtlasQuad { dst_rect: full_rect, src_rect: red_rect, ..BlurAtlasQuad::zeroed() };
-    [pre, h, v, rec]
-}
-
-/// Lazily compiled pipelines for batched blur passes and atlas compositing.
-pub struct BlurAtlasPipelines {
-    blur_bind_layout: wgpu::BindGroupLayout,
-    blur_pipeline_layout: wgpu::PipelineLayout,
-    blur_sampler: wgpu::Sampler,
-    blur_shader: Option<crate::dxbc::Shaders>,
-    blur_entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    composite_layout: wgpu::PipelineLayout,
-    composite_shader: Option<crate::dxbc::Shaders>,
-    composite_entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-}
-
-impl BlurAtlasPipelines {
-    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
-        let blur_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("blur atlas inputs"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(size_of::<BlurPassUniform>() as u64),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("blur atlas"),
-            bind_group_layouts: &[Some(&blur_bind_layout)],
-            immediate_size: 0,
-        });
-        let blur_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("blur atlas linear"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("blur atlas composite"),
-            bind_group_layouts: &[Some(bind_layout)],
-            immediate_size: 0,
-        });
-        Self {
-            blur_bind_layout,
-            blur_pipeline_layout,
-            blur_sampler,
-            blur_shader: None,
-            blur_entries: Vec::new(),
-            composite_layout,
-            composite_shader: None,
-            composite_entries: Vec::new(),
-        }
-    }
-
-    pub fn drop_shader_modules(&mut self) {
-        self.blur_shader = None;
-        self.composite_shader = None;
-    }
-
-    pub fn bind_blur_input(
-        &self,
-        device: &wgpu::Device,
-        label: &'static str,
-        view: &wgpu::TextureView,
-        uniform: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &self.blur_bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blur_sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
-            ],
-        })
-    }
-
-    pub fn ensure_blur(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.blur_entries.iter().any(|(f, _)| *f == format) {
-            return;
-        }
-        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let make = |shaders: &crate::dxbc::Shaders| {
-            let vbuf = wgpu::VertexBufferLayout {
-                array_stride: size_of::<BlurAtlasQuad>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &BLUR_QUAD_ATTRS,
-            };
-            shaders.create_render_pipeline(
-                device,
-                &crate::dxbc::RenderPipelineSpec {
-                    label: Some("blur atlas pass"),
-                    layout: Some(&self.blur_pipeline_layout),
-                    vertex_entry: Some("vs_blur_atlas"),
-                    vertex_buffers: &[Some(vbuf)],
-                    primitive: super::super::metallib::uber_primitive(),
-                    fragment_entry: Some("fs_blur_atlas"),
-                    fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    cache: pipeline_cache.as_deref(),
-                },
-            )
-        };
-        let pipeline = if let Some(s) = self.blur_shader.as_ref() {
-            make(s)
-        } else {
-            #[cfg(target_os = "windows")]
-            let precompiled = super::super::dxbc::blur_atlas(device, wgsl::BLUR_WGSL, &make);
-            #[cfg(not(target_os = "windows"))]
-            let precompiled: Option<(crate::dxbc::Shaders, wgpu::RenderPipeline)> = None;
-            if let Some((s, p)) = precompiled {
-                self.blur_shader = Some(s);
-                p
-            } else {
-                let s = crate::dxbc::Shaders::from_wgsl(device, Some("blur atlas pass"), wgsl::BLUR_WGSL);
-                let p = make(&s);
-                self.blur_shader = Some(s);
-                p
-            }
-        };
-        super::super::pipelines::cache::note_pipeline_compiled(device);
-        self.blur_entries.push((format, pipeline));
-    }
-
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.composite_entries.iter().any(|(f, _)| *f == format) {
-            return;
-        }
-        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let make = |shaders: &crate::dxbc::Shaders| {
-            shaders.create_render_pipeline(
-                device,
-                &crate::dxbc::RenderPipelineSpec {
-                    label: Some("blur atlas composite"),
-                    layout: Some(&self.composite_layout),
-                    vertex_entry: Some("vs_blur_atlas_composite"),
-                    vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-                    primitive: super::super::metallib::uber_primitive(),
-                    fragment_entry: Some("fs_blur_atlas_composite"),
-                    fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(super::super::blend_mode_state(BlendMode::Normal)),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    cache: pipeline_cache.as_deref(),
-                },
-            )
-        };
-        let pipeline = if let Some(s) = self.composite_shader.as_ref() {
-            make(s)
-        } else {
-            let src = wgsl::composite_source();
-            #[cfg(target_os = "windows")]
-            let precompiled = super::super::dxbc::blur_atlas_composite(device, src, &make);
-            #[cfg(not(target_os = "windows"))]
-            let precompiled: Option<(crate::dxbc::Shaders, wgpu::RenderPipeline)> = None;
-            if let Some((s, p)) = precompiled {
-                self.composite_shader = Some(s);
-                p
-            } else {
-                let s = crate::dxbc::Shaders::from_wgsl(device, Some("blur atlas composite"), src);
-                let p = make(&s);
-                self.composite_shader = Some(s);
-                p
-            }
-        };
-        super::super::pipelines::cache::note_pipeline_compiled(device);
-        self.composite_entries.push((format, pipeline));
-    }
-
-    #[inline]
-    pub fn get_blur(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        self.blur_entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
-    }
-
-    #[inline]
-    pub fn get_composite(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        self.composite_entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
-    }
-}
 
 /// Shared per-page projection slab lease (`[0, 0, page_w, page_h]`) and image/glyph page bind
 /// groups for Pass 0 capture (O(pages) bind groups, never O(N)).
@@ -449,6 +186,27 @@ impl AtlasCaptureSlot {
     }
 }
 
+/// Per-tile projection slab lease (`[capture_rect.x - atlas_pos.x, capture_rect.y - atlas_pos.y,
+/// page_w, page_h]`) allocated lazily ONLY for tiles hosting non-plain `ChildLayer` or
+/// `InlineCutout` descendants.
+pub struct TileCaptureSlot {
+    pub slab_slot: slab::SlabSlot,
+    pub slab_gen: u64,
+    pub binding: u64,
+    pub base: wgpu::BindGroup,
+    pub images: Vec<Option<wgpu::BindGroup>>,
+    pub bound_images: Vec<(usize, u64)>,
+    pub needed_images: Vec<usize>,
+}
+
+impl TileCaptureSlot {
+    #[inline]
+    pub fn clear_bound_images(&mut self) {
+        self.images.clear();
+        self.bound_images.clear();
+    }
+}
+
 /// One ordered draw command inside an atlas page's Pass 0 capture.
 #[derive(Clone, Copy, Debug)]
 pub enum CaptureCmd {
@@ -457,13 +215,38 @@ pub enum CaptureCmd {
         bind: BatchBind,
         scissor: [u32; 4],
         range: (u32, u32),
+        additive: bool,
     },
     /// Composites an already-blurred inner-depth `BlurAtlas` child tile into this outer page.
     NestedChild {
         child_page: u16,
         nested_quad_idx: u32,
+        source: BlurCompositeSource,
         scissor: [u32; 4],
     },
+    /// Composites a non-atlas offscreen child `Target` using the hosting tile's `TileCaptureSlot`.
+    ChildLayer {
+        child_index: u32,
+        tile_blend: Blend,
+        scissor: [u32; 4],
+    },
+    /// Draws an `InlineCutout` leaf directly into the hosting tile using its `TileCaptureSlot`.
+    InlineCutout {
+        slot: u32,
+        tile_slot: u32,
+        scissor: [u32; 4],
+    },
+}
+
+/// Sharp capture metadata retained per tile on an `AtlasPage` so subsequent frames with identical
+/// static content (even while outer scale, opacity, or blur σ animate) skip Pass 0 completely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedTileRecord {
+    pub atlas_pos: [u32; 2],
+    pub size: [u32; 2],
+    pub captured_rect: [i32; 4],
+    pub capture_sig: (u64, u64),
+    pub image_mask: u64,
 }
 
 /// One active tile inside an [`AtlasPage`].
@@ -471,41 +254,61 @@ pub enum CaptureCmd {
 pub struct ActiveAtlasTile {
     pub layer_index: usize,
     pub rect: [f32; 4],
+    pub capture_rect: [i32; 4],
     pub atlas_pos: [u32; 2],
     pub size: [u32; 2],
+    pub sub_offset: [u32; 2],
+    pub sub_size: [u32; 2],
     pub tier: BlurTier,
+    pub source: BlurCompositeSource,
     /// Pre-built composite quad (also read when compositing this tile into an outer blur atlas).
     pub composite_quad: Instance,
 }
 
-/// One physical blur-atlas page texture plus its shared capture slot, Direct/Reduced blur passes,
-/// and composite buffers.
+/// One physical blur-atlas page texture (immutable sharp capture cache) plus its shared capture
+/// slot, lazy per-tile child slots, Direct (1-pass) / Reduced (3-pass) blur passes, and composite
+/// buffers/bind groups.
 pub struct AtlasPage {
     pub depth: u16,
     pub format: wgpu::TextureFormat,
     pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
     pub active_size: [u32; 2],
-    /// Single page-level capture projection (`[0, 0, active_size[0], active_size[1]]`) + page binds.
+    pub pool_exclusive: bool,
+    /// Dedicated Direct-H output texture allocated ONLY when `!pool_exclusive && direct_count > 0`
+    /// so `page.texture` stays 100% immutable without multi-page `ScratchPool` clobbering.
+    pub direct_scratch: Option<(rune_staging::OwnedTexture, wgpu::TextureView)>,
+    pub direct_scratch_gen: u64,
+    /// Dedicated Reduced output texture allocated ONLY when `!pool_exclusive && reduced_count > 0`
+    /// so `page.texture` stays 100% immutable without multi-page `ScratchPool` clobbering.
+    pub reduced_scratch: Option<(rune_staging::OwnedTexture, wgpu::TextureView)>,
+    pub reduced_scratch_bind: Option<wgpu::BindGroup>,
+    pub reduced_scratch_gen: u64,
     pub capture: AtlasCaptureSlot,
+    pub tile_slots: Vec<Option<TileCaptureSlot>>,
     pub capture_instances: rune_staging::OwnedBuffer,
     pub capture_instances_cap: usize,
     pub nested_quads: rune_staging::OwnedBuffer,
     pub nested_quads_cap: usize,
     pub capture_cmds: Vec<CaptureCmd>,
+    pub capture_mode: PageCaptureMode,
+    pub skip_blur: bool,
+    pub capture_valid: bool,
+    pub occupied_tiles: Vec<CapturedTileRecord>,
+    pub cohort_layout: Vec<CohortSlotPlacement>,
     pub direct_extent: [u32; 2],
     pub direct_count: u32,
     pub reduced_extent: [u32; 2],
     pub reduced_count: u32,
-    /// [0] Direct H, [1] Direct V, [2] Reduced Pre, [3] Reduced H, [4] Reduced V, [5] Reduced Rec.
-    pub pass_uniforms: [rune_staging::OwnedBuffer; 6],
-    /// [0] Direct H, [1] Reduced Pre (both reading `self.view`).
+    /// [0] Direct H, [1] Reduced Pre, [2] Reduced H, [3] Reduced V.
+    pub pass_uniforms: [rune_staging::OwnedBuffer; 4],
+    /// [0] Direct H, [1] Reduced Pre (both reading immutable `self.view`).
     pub atlas_binds: [wgpu::BindGroup; 2],
-    /// [0] Direct V, [1] Reduced H, [2] Reduced Rec (all reading `ScratchPool::primary`).
-    pub primary_binds: Option<[wgpu::BindGroup; 3]>,
+    /// Reduced V reading `ScratchPool::primary` with `pass_uniforms[3]`.
+    pub primary_v_bind: Option<wgpu::BindGroup>,
     pub primary_gen: u64,
-    /// Reduced V reading `ScratchPool::work`.
-    pub work_bind: Option<wgpu::BindGroup>,
+    /// Reduced H reading `ScratchPool::work` with `pass_uniforms[2]` (exclusive mode).
+    pub work_h_bind: Option<wgpu::BindGroup>,
     pub work_gen: u64,
     pub direct_quads: rune_staging::OwnedBuffer,
     pub direct_quads_cap: usize,
@@ -515,68 +318,132 @@ pub struct AtlasPage {
     pub composite_quads_cap: usize,
     pub main_composite: wgpu::BindGroup,
     pub parent_composites: Vec<((u64, u32), wgpu::BindGroup)>,
+    pub direct_main_composite: Option<wgpu::BindGroup>,
+    pub direct_parent_composites: Vec<((u64, u32), wgpu::BindGroup)>,
+    pub direct_comp_gen: u64,
+    pub direct_comp_uses_pool: bool,
+    pub reduced_main_composite: Option<wgpu::BindGroup>,
+    pub reduced_parent_composites: Vec<((u64, u32), wgpu::BindGroup)>,
+    pub reduced_comp_gen: u64,
+    pub reduced_comp_uses_pool: bool,
     pub composite_binding: u64,
     pub composite_slab_gen: u64,
     pub tiles: Vec<ActiveAtlasTile>,
-    pub rendered_sig: Option<(u64, u64)>,
+    pub last_direct_quads: Vec<BlurAtlasQuad>,
+    pub last_direct_extent: [u32; 2],
+    pub last_reduced_quads: Vec<BlurAtlasQuad>,
+    pub last_reduced_extent: [u32; 2],
+    pub last_composite_quads: Vec<Instance>,
+    pub last_tier_mask: u8,
     pub rendered_fade_stops: [u32; 2],
     pub rendered_image_mask: u64,
     pub encoded_lost_gen: u64,
     pub encoded_error_gen: u64,
     pub encode_sync: Arc<super::encode::TargetEncodeSync>,
-    pub skip_render: bool,
 }
 
 impl AtlasPage {
     #[inline]
     pub fn texture_bytes(&self) -> u64 {
-        super::super::residency::texture_logical_bytes(&self.texture)
+        let mut b = super::super::residency::texture_logical_bytes(&self.texture);
+        if let Some((t, _)) = &self.direct_scratch {
+            b = b.saturating_add(super::super::residency::texture_logical_bytes(t));
+        }
+        if let Some((t, _)) = &self.reduced_scratch {
+            b = b.saturating_add(super::super::residency::texture_logical_bytes(t));
+        }
+        b
     }
 
     #[inline]
     pub fn blur_passes(&self) -> usize {
-        if self.skip_render || self.tiles.is_empty() {
+        if self.skip_blur || self.tiles.is_empty() {
             return 0;
         }
-        (if self.direct_count > 0 { 2 } else { 0 })
-            + (if self.reduced_count > 0 { 4 } else { 0 })
+        usize::from(self.direct_count > 0) + if self.reduced_count > 0 { 3 } else { 0 }
     }
 
     #[inline]
     pub fn invalidate_render_reuse(&mut self) {
-        self.rendered_sig = None;
+        self.capture_valid = false;
+        self.capture_mode = PageCaptureMode::Full;
+        self.skip_blur = false;
+        self.occupied_tiles.clear();
         self.rendered_fade_stops = [0; 2];
         self.rendered_image_mask = 0;
-        self.skip_render = false;
         self.encode_sync.invalidate();
     }
 
     #[inline]
     pub fn clear_pool_bindings(&mut self) {
-        self.primary_binds = None;
+        self.primary_v_bind = None;
         self.primary_gen = 0;
-        self.work_bind = None;
+        self.work_h_bind = None;
         self.work_gen = 0;
+        if self.direct_comp_uses_pool {
+            self.direct_main_composite = None;
+            self.direct_parent_composites.clear();
+            self.direct_comp_gen = 0;
+            self.direct_comp_uses_pool = false;
+        }
+        if self.reduced_comp_uses_pool {
+            self.reduced_main_composite = None;
+            self.reduced_parent_composites.clear();
+            self.reduced_comp_gen = 0;
+            self.reduced_comp_uses_pool = false;
+        }
     }
 
     #[inline]
     pub fn clear_stale_pool_bindings(&mut self, pool: &layer_blur::ScratchPool) {
         if pool.primary_view().is_none() || self.primary_gen != pool.primary_gen() {
-            self.primary_binds = None;
+            self.primary_v_bind = None;
             self.primary_gen = 0;
         }
+        if self.direct_comp_uses_pool
+            && (pool.primary_texture().is_none() || self.direct_comp_gen != pool.primary_gen())
+        {
+            self.direct_main_composite = None;
+            self.direct_parent_composites.clear();
+            self.direct_comp_gen = 0;
+            self.direct_comp_uses_pool = false;
+        }
         if pool.work_view().is_none() || self.work_gen != pool.work_gen() {
-            self.work_bind = None;
+            self.work_h_bind = None;
             self.work_gen = 0;
+        }
+        if self.reduced_comp_uses_pool
+            && (pool.work_texture().is_none() || self.reduced_comp_gen != pool.work_gen())
+        {
+            self.reduced_main_composite = None;
+            self.reduced_parent_composites.clear();
+            self.reduced_comp_gen = 0;
+            self.reduced_comp_uses_pool = false;
         }
     }
 
     #[inline]
-    pub fn composite_bind_for(&self, parent_key: Option<(u64, u32)>) -> Option<&wgpu::BindGroup> {
-        match parent_key {
-            None => Some(&self.main_composite),
-            Some(key) => self
+    pub fn composite_bind_for(
+        &self,
+        source: BlurCompositeSource,
+        parent_key: Option<(u64, u32)>,
+    ) -> Option<&wgpu::BindGroup> {
+        match (source, parent_key) {
+            (BlurCompositeSource::AtlasPage, None) => Some(&self.main_composite),
+            (BlurCompositeSource::AtlasPage, Some(key)) => self
                 .parent_composites
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, bg)| bg),
+            (BlurCompositeSource::DirectOut, None) => self.direct_main_composite.as_ref(),
+            (BlurCompositeSource::DirectOut, Some(key)) => self
+                .direct_parent_composites
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, bg)| bg),
+            (BlurCompositeSource::ReducedOut, None) => self.reduced_main_composite.as_ref(),
+            (BlurCompositeSource::ReducedOut, Some(key)) => self
+                .reduced_parent_composites
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map(|(_, bg)| bg),
@@ -591,8 +458,17 @@ pub struct BlurAtlasState {
     pub pages: Vec<AtlasPage>,
     pub active_pages: usize,
     pub layer_map: Vec<Option<(u16, u32)>>,
+    /// Viewport-visible entering/exiting presence-blur cohort reservations for Frame-1 pre-sizing.
+    pub cohort: Vec<BlurCohortSlot>,
+    /// True when the previous frame had a non-atlas `ScratchPool` writer or >1 scratch page.
+    pub prev_pool_clobbered: bool,
+    pub next_scratch_gen: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub max_atlas_dim_override: Option<u32>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub uniform_writes: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub capture_passes_encoded: AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_bind_switches: AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -600,6 +476,28 @@ pub struct BlurAtlasState {
 }
 
 impl BlurAtlasState {
+    /// Whether validated `BlurAtlasPipelines` exist for `layer_fmt`, `main_fmt`, and every extra format.
+    #[inline]
+    pub fn has_pipelines_for(
+        &self,
+        layer_fmt: wgpu::TextureFormat,
+        main_fmt: wgpu::TextureFormat,
+        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
+    ) -> bool {
+        self.pipelines.as_ref().is_some_and(|p| {
+            p.get_blur(layer_fmt).is_some()
+                && p.get_composite(main_fmt).is_some()
+                && p.get_composite(layer_fmt).is_some()
+                && extra.iter().all(|&(fmt, _)| p.get_composite(fmt).is_some())
+        })
+    }
+
+    #[inline]
+    pub fn alloc_scratch_gen(&mut self) -> u64 {
+        self.next_scratch_gen = self.next_scratch_gen.wrapping_add(1).max(1);
+        self.next_scratch_gen
+    }
+
     #[inline]
     pub fn has_targets(&self) -> bool {
         !self.pages.is_empty()
@@ -614,7 +512,7 @@ impl BlurAtlasState {
     pub fn has_active_scratch_blur(&self) -> bool {
         self.pages[..self.active_pages]
             .iter()
-            .any(|p| !p.skip_render && (p.direct_count > 0 || p.reduced_count > 0))
+            .any(|p| p.direct_count > 0 || p.reduced_count > 0)
     }
 
     #[inline]
@@ -660,6 +558,17 @@ impl BlurAtlasState {
             .map(|(p, s)| (usize::from(p), s as usize))
     }
 
+    #[inline]
+    pub fn tile_slab_slot_for(&self, layer_index: usize) -> Option<u32> {
+        let (page_idx, slot_idx) = self.lookup(layer_index)?;
+        self.pages
+            .get(page_idx)?
+            .tile_slots
+            .get(slot_idx)?
+            .as_ref()
+            .map(|ts| ts.slab_slot.index())
+    }
+
     pub fn bytes(&self) -> u64 {
         self.pages
             .iter()
@@ -695,15 +604,19 @@ impl BlurAtlasState {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_pool_bindings(&self) -> bool {
-        self.pages
-            .iter()
-            .any(|p| p.primary_binds.is_some() || p.work_bind.is_some())
+        self.pages.iter().any(|p| {
+            p.primary_v_bind.is_some()
+                || p.work_h_bind.is_some()
+                || p.direct_comp_uses_pool
+                || p.reduced_comp_uses_pool
+        })
     }
 
     pub fn release_targets(&mut self) {
         self.pages.clear();
         self.active_pages = 0;
         self.layer_map.clear();
+        self.prev_pool_clobbered = false;
     }
 
     pub fn clear_all(&mut self) {
@@ -715,8 +628,9 @@ impl BlurAtlasState {
         for p in &self.pages[..self.active_pages] {
             stats.targets += 1;
             stats.bytes += p.texture_bytes();
-            if !p.skip_render && !p.tiles.is_empty() {
-                stats.extra_passes += 1 + p.blur_passes();
+            if !p.tiles.is_empty() || !p.cohort_layout.is_empty() {
+                let cap = usize::from(p.capture_mode != PageCaptureMode::Skip);
+                stats.extra_passes += cap + p.blur_passes();
             }
         }
     }
@@ -744,7 +658,10 @@ impl BlurAtlasState {
             } else {
                 K::LayerTargetsSpare
             };
-            out.kind_mut(kind).add(p.texture_bytes(), 1);
+            let tex_count = 1u32
+                + u32::from(p.direct_scratch.is_some())
+                + u32::from(p.reduced_scratch.is_some());
+            out.kind_mut(kind).add(p.texture_bytes(), tex_count);
             let u_bytes: u64 = p.pass_uniforms.iter().map(|b| b.size()).sum();
             out.kind_mut(K::UniformBuffers)
                 .add(u_bytes, p.pass_uniforms.len() as u32);

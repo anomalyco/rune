@@ -345,6 +345,8 @@ impl RuntimeCore {
             }
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
+            let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu();
+            layers::record_presence_blur_cohort_node(&mut self.paint.presence_blur_cohort, &self.tree.nodes, &self.scene, self.commit.memo.present_len, cohort_ok, i, raw_edges, pinh.scale, pcold.anchor, pcold.anchor_to, clip, vp, s, p.blur);
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
                 pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, Some(self.pointer.flight_rests_mut()))
@@ -680,7 +682,7 @@ impl RuntimeCore {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, turned_layer_idx,
+                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, gpu_presence_k, turned_layer_idx,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash, glyph_count,
                 clip: &mut clip,

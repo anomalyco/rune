@@ -509,7 +509,7 @@ impl Renderer {
         if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
         if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
         if let Some(ds) = &mut self.layers.drop_shadow.pipelines { ds.ensure_for_format(device, format); }
-        if let Some(ba) = &mut self.layers.blur_atlas.pipelines { ba.ensure_for_format(device, format); }
+        self.ensure_blur_atlas_format_checked(device, format);
         self.ensure_blend_modes_for_format(device, format);
     }
 
@@ -532,6 +532,22 @@ impl Renderer {
     fn layer_target(&self, mut layer: Option<usize>) -> Option<usize> {
         while let Some(index) = layer {
             if self.layers.targets[index].is_some() { return Some(index); }
+            layer = self.layers.plan[index].parent;
+        }
+        None
+    }
+
+    /// Nearest materialized offscreen parent composite key `(parent_identity, slab_slot)`,
+    /// matching either an enclosing `Target` or an enclosing `BlurAtlas` tile hosting non-plain
+    /// child layers.
+    pub(crate) fn layer_parent_key(&self, mut layer: Option<usize>) -> Option<(u64, u32)> {
+        while let Some(index) = layer {
+            if let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) {
+                return Some((t.identity, t.slab_slot.index()));
+            }
+            if let Some(slot) = self.layers.blur_atlas.tile_slab_slot_for(index) {
+                return Some((blur_atlas::ATLAS_PARENT_ID, slot));
+            }
             layer = self.layers.plan[index].parent;
         }
         None

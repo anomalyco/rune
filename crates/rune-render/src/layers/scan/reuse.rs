@@ -343,7 +343,7 @@ impl Renderer {
             let slot_idx = self.layers.blur_atlas.pages[page_idx].capture.slab_slot.index();
             let proj_ok = self.layers.slabs.projection_is_submitted(slot_idx, ctx);
             let page = &mut self.layers.blur_atlas.pages[page_idx];
-            let valid = page.rendered_sig.is_some()
+            let valid = page.capture_valid
                 && page.rendered_fade_stops == fade_stops
                 && page.composite_binding == bindings;
             let confirmed = valid
@@ -354,9 +354,11 @@ impl Renderer {
                 && page.encoded_lost_gen == ctx.lost_gen
                 && page.encoded_error_gen == ctx.error_gen;
             if confirmed {
-                page.skip_render = true;
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Skip;
+                page.skip_blur = true;
             } else if valid {
-                page.skip_render = false;
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Full;
+                page.skip_blur = false;
                 page.encoded_lost_gen = ctx.lost_gen;
                 page.encoded_error_gen = ctx.error_gen;
                 page.encode_sync.invalidate();
@@ -372,6 +374,15 @@ impl Renderer {
                     ctx,
                     &mut self.layers.descriptor_commit,
                 );
+            }
+            for ts in self.layers.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
+                if self.layers.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
+                    self.layers.slabs.reupload_projection_if_unconfirmed(
+                        ts.slab_slot.index(),
+                        ctx,
+                        &mut self.layers.descriptor_commit,
+                    );
+                }
             }
         }
         self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);

@@ -411,6 +411,7 @@ fn headless_core(
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
             renderer.set_layer_drop_shadows(core.layer_drop_shadows());
+            renderer.set_presence_blur_cohort(core.presence_blur_cohort());
             renderer.set_backdrop_filters(core.backdrop_filters());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
