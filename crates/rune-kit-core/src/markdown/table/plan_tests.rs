@@ -405,9 +405,12 @@ fn large_table_samples_boundedly_and_catches_deep_wide_cell_while_small_tables_s
         narrow_plan.column_widths()[1],
     );
 
-    // Repeating with the same content hits TableMetricCaches::widths with 0 rows measured.
+    assert!(measure::last_tail_scanned(), "cache miss on >32-row table scans tail rows once");
+
+    // Repeating with the same content hits TableMetricCaches::widths in O(1) BEFORE scanning tail rows.
     let cached_plan = Markdown::new(&wide_src).table_plan(0, &style).unwrap();
     assert_eq!(measure::last_sampled_body_rows(), 0, "cached table widths skip re-measuring rows");
+    assert!(!measure::last_tail_scanned(), "O(1) width cache hit must return before tail-row scan");
     assert_eq!(cached_plan.column_widths(), wide_plan.column_widths());
 
     // 3. Mounted row heights inside virtual_rows still override estimates cleanly when row 85 wraps.

@@ -16,11 +16,17 @@ const SAMPLE_TOP_WIDE_PER_COL: usize = 8;
 #[cfg(test)]
 thread_local! {
     static LAST_SAMPLED_BODY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_TAIL_SCANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 pub(super) fn last_sampled_body_rows() -> usize {
     LAST_SAMPLED_BODY_ROWS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn last_tail_scanned() -> bool {
+    LAST_TAIL_SCANNED.with(std::cell::Cell::get)
 }
 
 /// Picks deduplicated, ascending body row indices for large settled tables: the first
@@ -201,6 +207,7 @@ impl Renderer<'_> {
     pub(super) fn columns(
         &self,
         t: &Table,
+        pre_block: Option<&super::memo::PreBlock>,
         pre: Option<&super::memo::PreTable>,
         head_maps: &[SpanMap],
         row_maps: &[Vec<SpanMap>],
@@ -210,12 +217,11 @@ impl Renderer<'_> {
         let settled = if t.open && self.streaming { t.rows.len().saturating_sub(1) } else { t.rows.len() };
         let rows = &t.rows[..settled];
         let sampled = !self.streaming && rows.len() > SAMPLE_ROW_THRESHOLD;
-        let sample_indices: Option<Vec<usize>> = sampled.then(|| sampled_body_indices(rows, n));
-        let measured_body_len = sample_indices.as_ref().map_or(rows.len(), Vec::len);
         let cap = self.s.table_min_column;
+        let head_pad = self.head_pad();
         let can_cache = self.can_memo_inline_text();
         let caches = table_caches_slot();
-        let (key, head_rkey, body_rkeys) = if can_cache {
+        let (epoch, inline_code_key, fast_key) = if can_cache {
             let epoch = rune::text::font_epoch();
             let inline_code_key = (
                 self.s.inline_code_scale.to_bits(),
@@ -226,6 +232,50 @@ impl Renderer<'_> {
                 self.s.body.family,
                 self.s.code_block.features,
             );
+            // Check the O(1) pre-digest width cache BEFORE scanning tail rows so repeat lookups
+            // avoid O(rows * cols) byte-length scans and per-row hashing.
+            let fast_key = (settled == t.rows.len())
+                .then_some(pre_block)
+                .flatten()
+                .filter(|pb| pb.table().is_some_and(|pt| pt.rows.len() == rows.len()))
+                .and_then(|pb| {
+                    self.table_widths_fast_key(
+                        pb,
+                        n,
+                        sampled,
+                        rows.len(),
+                        head,
+                        body,
+                        inline_code_key,
+                        epoch,
+                        cap,
+                        head_pad,
+                    )
+                });
+            if let Some(fk) = fast_key
+                && let Some(hit) = caches
+                    .borrow_mut()
+                    .widths
+                    .get(&fk)
+                    .cloned()
+                    .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n)
+            {
+                #[cfg(test)]
+                {
+                    LAST_SAMPLED_BODY_ROWS.with(|c| c.set(0));
+                    LAST_TAIL_SCANNED.with(|c| c.set(false));
+                }
+                return hit;
+            }
+            (epoch, inline_code_key, fast_key)
+        } else {
+            (0, (0, 0, 0, 0, false, self.s.body.family, ""), None)
+        };
+        #[cfg(test)]
+        LAST_TAIL_SCANNED.with(|c| c.set(sampled));
+        let sample_indices: Option<Vec<usize>> = sampled.then(|| sampled_body_indices(rows, n));
+        let measured_body_len = sample_indices.as_ref().map_or(rows.len(), Vec::len);
+        let (key, head_rkey, body_rkeys) = if can_cache {
             let head_rkey = self.table_row_width_key(
                 &t.head,
                 pre.map(|p| &p.head),
@@ -248,32 +298,38 @@ impl Renderer<'_> {
                 Some(indices) => indices.iter().map(|&i| row_key(i)).collect(),
                 None => (0..rows.len()).map(row_key).collect(),
             };
-            let mut kh = super::memo::PairHasher::new();
-            (
-                n,
-                sampled,
-                rows.len(),
-                sample_indices.as_deref(),
-                head_rkey,
-                &body_rkeys,
-                cap.to_bits(),
-                self.s.table_pad.map(f32::to_bits),
-                self.head_pad().map(f32::to_bits),
-                self.s.table_flush_left,
-            )
-                .hash(&mut kh);
-            let key = kh.finish128();
-            let hit = caches
-                .borrow_mut()
-                .widths
-                .get(&key)
-                .cloned()
-                .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n);
-            if let Some(hit) = hit {
-                #[cfg(test)]
-                LAST_SAMPLED_BODY_ROWS.with(|c| c.set(0));
-                return hit;
-            }
+            let key = if let Some(fk) = fast_key {
+                fk
+            } else {
+                let mut kh = super::memo::PairHasher::new();
+                (
+                    0u8,
+                    n,
+                    sampled,
+                    rows.len(),
+                    sample_indices.as_deref(),
+                    head_rkey,
+                    &body_rkeys,
+                    cap.to_bits(),
+                    self.s.table_pad.map(f32::to_bits),
+                    head_pad.map(f32::to_bits),
+                    self.s.table_flush_left,
+                )
+                    .hash(&mut kh);
+                let key = kh.finish128();
+                let hit = caches
+                    .borrow_mut()
+                    .widths
+                    .get(&key)
+                    .cloned()
+                    .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n);
+                if let Some(hit) = hit {
+                    #[cfg(test)]
+                    LAST_SAMPLED_BODY_ROWS.with(|c| c.set(0));
+                    return hit;
+                }
+                key
+            };
             (key, head_rkey, body_rkeys)
         } else {
             ((0, 0), (0, 0), vec![(0, 0); measured_body_len])
@@ -436,13 +492,13 @@ impl Geometry {
 
 impl Renderer<'_> {
     pub(super) fn table_geometry(&self, data: Rows<'_>, top_level: bool) -> Geometry {
-        let Rows { t, pre, head_maps, row_maps } = data;
+        let Rows { t, pre_block, pre, head_maps, row_maps } = data;
         let s = self.s;
         // Only a top-level table under a prose measure centres and breaks out; one in a quote or
         // list stays flush at its indent, inside the measure that caps its container.
         let center = top_level && s.prose_center && s.prose_width.is_some();
         let n = t.align.len().max(t.head.len()).max(1);
-        let cols = self.columns(t, pre, head_maps, row_maps, n);
+        let cols = self.columns(t, pre_block, pre, head_maps, row_maps, n);
         let total: f32 = cols.natural.iter().sum();
         // Without an outline the corners stay square, so the rules run the full width, and no
         // border inset moves the cells off the text around the table. Either way columns too

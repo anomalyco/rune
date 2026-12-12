@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) struct Rows<'a> {
     pub(super) t: &'a Table,
+    pub(super) pre_block: Option<&'a memo::PreBlock>,
     pub(super) pre: Option<&'a memo::PreTable>,
     pub(super) head_maps: &'a [SpanMap],
     pub(super) row_maps: &'a [Vec<SpanMap>],

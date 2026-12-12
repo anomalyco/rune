@@ -493,3 +493,83 @@ fn fresh_unpinned_instant_open_and_retry_stay_bounded_on_frame1_and_hydrate_via_
         "settled post-retry window reaches full 3.0 vp overscan",
     );
 }
+
+#[test]
+fn fresh_virtual_rows_extreme_overestimate_converges_without_forcing_all_rows() {
+    struct App {
+        passes: Rc<std::cell::Cell<usize>>,
+        built: Rc<RefCell<Vec<usize>>>,
+    }
+
+    const TOTAL: usize = 500;
+    const VIEW_H: f32 = 600.0;
+    const ESTIMATE: f32 = 400.0;
+    const ACTUAL: f32 = 20.0;
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let passes = s.passes.clone();
+        let built = s.built.clone();
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                TOTAL,
+                ESTIMATE,
+                |_: &App, i| Cow::Owned(format!("r{i}")),
+                move |_: &App, i| {
+                    if i == 0 {
+                        passes.set(passes.get() + 1);
+                    }
+                    let built = built.clone();
+                    memo(format!("r{i}"), 0u32, move || {
+                        built.borrow_mut().push(i);
+                        el().w_full().h(ACTUAL).fill(Color::WHITE)
+                    })
+                },
+            );
+        col()
+            .key("scroll")
+            .size(300.0, VIEW_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    let passes = Rc::new(std::cell::Cell::new(0));
+    let built = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        App {
+            passes: passes.clone(),
+            built: built.clone(),
+        },
+        view,
+        (300.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let path = "scroll/rows";
+    let (range, uncovered) = {
+        let v = &rt.core().commit.virtuals[path];
+        let (off, pin) = rt
+            .core()
+            .tree
+            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+        (v.range.clone(), v.viewport_uncovered(off, pin))
+    };
+    assert!(!uncovered, "viewport must be 100% covered on Frame 1");
+    assert!(
+        passes.get() <= 4,
+        "20x overestimate must converge in <= 4 passes instead of hitting Pass::Forced, took {}",
+        passes.get(),
+    );
+    assert!(
+        range.len() < 60 && built.borrow().len() < 60,
+        "must NEVER mount all {TOTAL} rows: range={range:?} built={}",
+        built.borrow().len(),
+    );
+    assert!(
+        range.len() >= 30,
+        "must mount at least the 30 visible 20 pt rows for a 600 pt viewport: {range:?}",
+    );
+}
