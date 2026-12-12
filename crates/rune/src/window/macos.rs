@@ -238,7 +238,10 @@ mod live {
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
             if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
-            if !self.announce_created(false) { return Ok(()); }
+            if !self.announce_created(false) {
+                self.finish_macos_post_frame_setup();
+                return Ok(());
+            }
             self.first_frame_after_create(event_loop, visible, launcher);
             Ok(())
         }

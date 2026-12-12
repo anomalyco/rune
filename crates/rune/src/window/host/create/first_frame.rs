@@ -150,8 +150,9 @@ impl Host {
     }
 
     /// Runs right after `window.uncovered` on macOS: if a pre-order-in drawable was already
-    /// reported skipped (`skipped == true`), redraws immediately with urgent display-link
-    /// admission instead of waiting for the next tick. Leaves an unskipped launch drawable
+    /// reported skipped (`skipped == true`) or no `LayerHook` confirmation is attached
+    /// (`has_confirmation == false`), redraws immediately with urgent display-link admission
+    /// instead of waiting for the next tick. Leaves an unskipped confirmed launch drawable
     /// awaiting Metal's `addPresentedHandler` callback without re-encoding a redundant Frame 2.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn on_macos_window_uncovered(&mut self, event_loop: &ActiveEventLoop) {

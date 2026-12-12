@@ -666,7 +666,11 @@ impl Host {
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]
         if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
-        if !self.announce_created(true) { return Ok(()); }
+        if !self.announce_created(true) {
+            #[cfg(target_os = "macos")]
+            self.finish_macos_post_frame_setup();
+            return Ok(());
+        }
         self.first_frame_after_create(event_loop, visible, launcher);
         Ok(())
     }
