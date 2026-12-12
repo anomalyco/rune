@@ -177,7 +177,44 @@ impl PointerState {
     }
 }
 
-pub(super) struct MouseMonitors { tokens: Vec<Retained<AnyObject>> }
+pub(crate) struct MouseMonitors { tokens: Vec<Retained<AnyObject>> }
+
+impl MouseMonitors {
+    /// Installs a non-consuming global + local `NSEvent` monitor pair for `mask` on the AppKit
+    /// main thread. `on_local` observes events targeted at this process without swallowing them
+    /// (the local monitor always returns the incoming event pointer unchanged).
+    #[allow(unsafe_code)]
+    pub(crate) fn install(
+        mask: NSEventMask,
+        on_global: impl Fn(&NSEvent) + 'static,
+        on_local: impl Fn(&NSEvent) + 'static,
+    ) -> Self {
+        let global = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: AppKit passes a live `NSEvent` for the monitor callback on the main thread.
+                on_global(unsafe { event.as_ref() });
+            }));
+        });
+        let local = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: AppKit passes a live `NSEvent` for the monitor callback on the main thread.
+                on_local(unsafe { event.as_ref() });
+            }));
+            event.as_ptr()
+        });
+        let mut tokens = Vec::with_capacity(2);
+        tokens.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global));
+        // SAFETY: `local` returns the live incoming `event` pointer; AppKit copies the block and
+        // `MouseMonitors::drop` removes the returned token.
+        tokens.extend(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) });
+        Self { tokens }
+    }
+
+    /// Returns `true` when both the global and local `NSEvent` monitors were installed.
+    pub(crate) fn both_installed(&self) -> bool {
+        self.tokens.len() == 2
+    }
+}
 
 impl Drop for MouseMonitors {
     #[allow(unsafe_code)]
@@ -192,7 +229,7 @@ impl Drop for MouseMonitors {
 impl Panel {
     pub fn global_pointer(&self) -> OverlaySupport {
         if (self.follow_pointer.get() || self.pointer.input.get() == OverlayInput::Regions)
-            && self.monitors.borrow().as_ref().is_none_or(|m| m.tokens.len() != 2) { OverlaySupport::Failed }
+            && self.monitors.borrow().as_ref().is_none_or(|m| !m.both_installed()) { OverlaySupport::Failed }
         else { OverlaySupport::Supported }
     }
     pub(crate) fn pointer_state(&self) -> std::rc::Rc<PointerState> { self.pointer.clone() }
@@ -257,7 +294,6 @@ impl Panel {
             || self.pointer.cursor.get().is_some()
     }
 
-    #[allow(unsafe_code)]
     fn start_monitors(&self) {
         if self.monitors.borrow().is_some() || !self.needs_monitors() { return; }
         // Monitors wake the loop; position/button state is sampled there. A local down
@@ -268,16 +304,13 @@ impl Panel {
             | NSEventMask::OtherMouseDragged;
         let mask = movement | NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
         let (pointer, panel, wake) = (self.pointer.clone(), self.panel.clone(), self.wake.clone());
-        let global = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
-            // SAFETY: AppKit passes a live `NSEvent` for the monitor callback on the main thread.
-            pointer.trace(&panel, "global", Some(unsafe { event.as_ref() }));
+        let global = move |ev: &NSEvent| {
+            pointer.trace(&panel, "global", Some(ev));
             pointer.reapply_cursor(&panel);
             if let Some(wake) = &wake { wake(); }
-        });
+        };
         let (pointer, panel, wake) = (self.pointer.clone(), self.panel.clone(), self.wake.clone());
-        let local = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            // SAFETY: AppKit passes a live `NSEvent` for the monitor callback on the main thread.
-            let ev = unsafe { event.as_ref() };
+        let local = move |ev: &NSEvent| {
             pointer.trace(&panel, "local", Some(ev));
             pointer.reapply_cursor(&panel);
             let kind = ev.r#type();
@@ -287,7 +320,7 @@ impl Panel {
                 && ev.window(panel.mtm()).as_deref().is_some_and(|w| std::ptr::eq(w, panel_win))
             {
                 if is_down && crate::popup_menu::will_suppress_left_mouse_down(ev) {
-                    return event.as_ptr();
+                    return;
                 }
                 let point = ev.locationInWindow();
                 let frame = panel.frame();
@@ -295,14 +328,8 @@ impl Panel {
                 pointer.record_click(is_down, x, y);
             }
             if let Some(wake) = &wake { wake(); }
-            event.as_ptr()
-        });
-        let mut tokens = Vec::with_capacity(2);
-        tokens.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global));
-        // SAFETY: `local` returns the live incoming `event` pointer; AppKit copies the block and
-        // `MouseMonitors::drop` removes the returned token.
-        tokens.extend(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) });
-        *self.monitors.borrow_mut() = Some(MouseMonitors { tokens });
+        };
+        *self.monitors.borrow_mut() = Some(MouseMonitors::install(mask, global, local));
         self.pointer.observe(&self.panel, self.wake.as_ref());
     }
 

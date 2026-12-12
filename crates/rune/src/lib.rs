@@ -39,6 +39,7 @@ pub mod clipboard;
 pub mod clock;
 pub mod compose;
 pub mod credentials;
+pub mod desktop_pointer;
 pub mod drag_out;
 pub mod el;
 pub mod file_dialog;
@@ -105,6 +106,10 @@ pub use color::{Color, hex, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapp
 pub use compose::{
     Compositor, EffectCompositor, EffectPainter, EffectRegistry, EffectSlot, Frame, GpuHandle,
     OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint, StatelessCompositor,
+};
+pub use desktop_pointer::{
+    DesktopPointerError, DesktopPointerEvent, DesktopPointerKind, DesktopPointerSubscription,
+    desktop_pointer_supported, observe_desktop_pointer,
 };
 pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
 pub use edit::{

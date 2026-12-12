@@ -40,6 +40,12 @@ pub(crate) fn place_window(window: &winit::window::Window, size: (f32, f32), req
     }
 }
 
+/// Primary screen height in AppKit logical points (`NSScreen::screens()[0].frame().size.height`),
+/// used to flip bottom-up AppKit coordinates into top-down global Rune points.
+pub(crate) fn primary_screen_height(mtm: MainThreadMarker) -> Option<f64> {
+    NSScreen::screens(mtm).iter().next().map(|s| s.frame().size.height)
+}
+
 /// A window's outer frame, the visible area of its screen and its backing scale, in
 /// top-down global points (AppKit's are bottom-up from the primary screen).
 pub(crate) fn window_geometry(window: &winit::window::Window) -> Option<([f32; 4], [f32; 4], f32)> {

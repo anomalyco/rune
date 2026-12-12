@@ -347,9 +347,22 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         crate::render::set_linux_display_handle(Some(event_loop.owned_display_handle()));
         Guard
     };
+    #[cfg(target_os = "linux")]
+    let desktop_pointer_wayland =
+        winit::platform::wayland::EventLoopExtWayland::is_wayland(&event_loop);
+    #[cfg(not(target_os = "linux"))]
+    let desktop_pointer_wayland = false;
+    let desktop_pointer_proxy = windows.proxy.clone();
+    let _desktop_pointer_guard = crate::desktop_pointer::enter_running(
+        desktop_pointer_wayland,
+        std::sync::Arc::new(move || {
+            desktop_pointer_proxy.send_event(WakeEvent::DesktopPointer).is_ok()
+        }),
+    );
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
+    drop(_desktop_pointer_guard);
     // Winit owns `wl_display` and has closed it now that `run_app` returned. Mark every surviving
     // `SharedGlobals` (including evicted entries) and wire controller dead, and detach any
     // surviving `SessionLockWire` directly without relying on `DisplayPool` or `wl_display` ptr.

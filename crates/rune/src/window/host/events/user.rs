@@ -311,6 +311,7 @@ impl Host {
             | WakeEvent::DisplaysChanged
             | WakeEvent::Power(_)
             | WakeEvent::ClipboardChange
+            | WakeEvent::DesktopPointer
             | WakeEvent::MemoryWarning
             | WakeEvent::NetworkStatus(_)
             | WakeEvent::ClockChange(_) => {}

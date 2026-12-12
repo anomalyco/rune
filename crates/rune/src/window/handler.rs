@@ -281,6 +281,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
+                WakeEvent::DesktopPointer => {
+                    crate::desktop_pointer::drain();
+                    this.cleanup(event_loop);
+                    return;
+                }
                 WakeEvent::MemoryWarning => {
                     this.memory_warning(event_loop);
                     this.cleanup(event_loop);

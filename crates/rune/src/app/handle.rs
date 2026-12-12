@@ -244,4 +244,21 @@ impl<S: 'static> AppHandle<S> {
         let _ = spec;
         handle
     }
+
+    /// Opts in to non-consuming desktop-wide pointer motion and mouse button observation while
+    /// this app is running.
+    ///
+    /// Returns [`DesktopPointerError::NotRunning`](crate::DesktopPointerError::NotRunning) if this
+    /// app has not started yet or has already closed. See
+    /// [`observe_desktop_pointer`](crate::observe_desktop_pointer) for coordinate, threading, and
+    /// platform details.
+    pub fn observe_desktop_pointer(
+        &self,
+        on_event: impl FnMut(crate::DesktopPointerEvent) + Send + 'static,
+    ) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
+        if !self.shared.core.is_running() {
+            return Err(crate::DesktopPointerError::NotRunning);
+        }
+        crate::desktop_pointer::observe_desktop_pointer(on_event)
+    }
 }

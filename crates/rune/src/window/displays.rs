@@ -4,6 +4,7 @@
 //! Rune makes is tracked here (weakly), so `displays()` asks the first one still open. With no
 //! window open (a tray-only app, a headless run) it gives the displays last read.
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use winit::event_loop::ActiveEventLoop;
@@ -28,11 +29,71 @@ thread_local! {
     static LAST: RefCell<Vec<Display>> = const { RefCell::new(Vec::new()) };
 }
 
+static PRIMARY_ORIGIN_PX: AtomicU64 = AtomicU64::new(0);
+static PRIMARY_SCALE_BITS: AtomicU64 = AtomicU64::new(1.0_f64.to_bits());
+
+/// Atomic primary-display origin (physical px) and scale snapshot published whenever displays are
+/// read, allowing off-thread pointer hooks to convert physical coordinates with zero syscalls.
+#[cfg_attr(
+    not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PrimaryDisplayMetrics {
+    pub(crate) origin_px: (i32, i32),
+    pub(crate) scale: f64,
+}
+
+fn pack_origin(origin: (i32, i32)) -> u64 {
+    ((origin.0 as u32 as u64) << 32) | (origin.1 as u32 as u64)
+}
+
+#[cfg_attr(
+    not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+    allow(dead_code)
+)]
+fn unpack_origin(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
+}
+
+fn publish_primary_metrics(displays: &[Display]) {
+    let Some(primary) = displays.iter().find(|d| d.primary).or_else(|| displays.first()) else {
+        return;
+    };
+    let scale = if primary.scale.is_finite() && primary.scale > 0.0 {
+        primary.scale
+    } else {
+        1.0
+    };
+    PRIMARY_ORIGIN_PX.store(pack_origin(primary.position), Ordering::Release);
+    PRIMARY_SCALE_BITS.store(scale.to_bits(), Ordering::Release);
+}
+
+fn reset_primary_metrics() {
+    PRIMARY_ORIGIN_PX.store(0, Ordering::Release);
+    PRIMARY_SCALE_BITS.store(1.0_f64.to_bits(), Ordering::Release);
+}
+
+/// Reads the latest atomic primary-display `(origin_px, scale)` snapshot without syscalls.
+#[cfg_attr(
+    not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+    allow(dead_code)
+)]
+pub(crate) fn primary_display_metrics() -> PrimaryDisplayMetrics {
+    let scale = f64::from_bits(PRIMARY_SCALE_BITS.load(Ordering::Acquire));
+    let origin_px = unpack_origin(PRIMARY_ORIGIN_PX.load(Ordering::Acquire));
+    PrimaryDisplayMetrics {
+        origin_px,
+        scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 },
+    }
+}
+
 /// Forgets the previous run's windows and displays, at the start of a run.
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
 pub(crate) fn reset() {
     WINDOWS.with(|windows| windows.borrow_mut().clear());
     LAST.with(|last| last.borrow_mut().clear());
+    reset_primary_metrics();
 }
 
 /// Lets `displays()` read monitors from `window` while it is open.
@@ -46,6 +107,7 @@ pub(crate) fn track(window: &Arc<Window>) {
 
 /// Keeps `displays` as the displays last read (the headless run's virtual desktop).
 pub(crate) fn remember(displays: &[Display]) {
+    publish_primary_metrics(displays);
     // Reuses `LAST`'s buffer (as `Vec::clone_from` does) instead of allocating a fresh one on
     // every display change.
     LAST.with(|last| {
@@ -77,6 +139,11 @@ impl DisplaysGuard {
 impl Drop for DisplaysGuard {
     fn drop(&mut self) {
         let prev = std::mem::take(&mut self.prev);
+        if prev.is_empty() {
+            reset_primary_metrics();
+        } else {
+            publish_primary_metrics(&prev);
+        }
         LAST.with(|last| *last.borrow_mut() = prev);
     }
 }
