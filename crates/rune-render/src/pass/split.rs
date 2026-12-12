@@ -52,6 +52,14 @@ impl SplitFailure {
     }
 }
 
+/// Computes the scissor rect `finish_split` applies to the freshly re-opened render pass
+/// (and seeds into its fresh [`PassRenderState`]), or `None` when `src_size` is empty.
+#[inline]
+pub(super) fn reopen_scissor(scissor: Option<[u32; 4]>, src_size: [u32; 2]) -> Option<[u32; 4]> {
+    let [vw, vh] = src_size;
+    (vw > 0 && vh > 0).then(|| scissor.unwrap_or([0, 0, vw, vh]))
+}
+
 struct SplitPlan<'r, 'c> {
     bd: &'r Backdrop,
     bd_size: [u32; 2],
@@ -259,7 +267,17 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
     ) -> &'r Backdrop {
         let SplitPlan { bd, bd_size, src_size, size, plan, path } = split;
-        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, unscaled_viewport, blur_batch: _ } = open;
+        let OpenPass {
+            pass,
+            encoder,
+            view,
+            scissor,
+            timestamps,
+            opaque,
+            unscaled_viewport,
+            blur_batch: _,
+            render_state: _,
+        } = open;
         // The pass ends here: the encoder is free until it re-opens below.
         drop(pass);
         let src_tex = view.texture();
@@ -325,12 +343,11 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             multiview_mask: None,
         }).forget_lifetime();
         let [vw, vh] = src_size;
-        if vw > 0 && vh > 0 {
+        let mut render_state = PassRenderState::default();
+        if let Some(applied) = reopen_scissor(scissor, src_size) {
             next.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
-            match scissor {
-                Some([x, y, w, h]) => next.set_scissor_rect(x, y, w, h),
-                None => next.set_scissor_rect(0, 0, vw, vh),
-            }
+            next.set_scissor_rect(applied[0], applied[1], applied[2], applied[3]);
+            render_state.set_scissor(applied);
         }
         let unscaled_viewport = unscaled_viewport && src_size == size && size[0] > 0 && size[1] > 0;
         *self = ActivePass::Owned(OpenPass {
@@ -342,6 +359,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             opaque,
             unscaled_viewport,
             blur_batch: None,
+            render_state,
         });
         bd
     }

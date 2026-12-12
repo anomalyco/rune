@@ -10,8 +10,8 @@ use super::capture::{find_matching_occupied, tiles_overlap};
 use super::rebind::scratch_size_fits;
 use super::{
     ActiveAtlasTile, BlurAtlasPlan, BlurAtlasQuad, BlurCompositeSource, BlurPassUniform, BlurTier,
-    COMPOSITE_MODE_REDUCED, COMPOSITE_MODE_SMALL_2D, CaptureCmd, CapturedTileRecord,
-    PageCaptureMode, atlas_page_size, axis_aligned_positive_scale, blur_tier, make_blur_quad_ex,
+    COMPOSITE_MODE_REDUCED, COMPOSITE_MODE_SMALL_2D, CapturedTileRecord, PageCaptureMode,
+    atlas_page_size, axis_aligned_positive_scale, blur_tier, make_blur_quad_ex,
     make_reduced_quads_ex, make_small_taps, write_direct_v_taps,
 };
 
@@ -26,6 +26,29 @@ fn quads_bytes_eq(a: &[BlurAtlasQuad], b: &[BlurAtlasQuad]) -> bool {
     a.len() == b.len()
         && bytemuck::cast_slice::<BlurAtlasQuad, u8>(a)
             == bytemuck::cast_slice::<BlurAtlasQuad, u8>(b)
+}
+
+/// Byte-exact equality of `cached` against the concatenation `[a..., b..., c...]` with zero
+/// temporary allocation.
+#[inline]
+pub(super) fn quads_bytes_eq_3(
+    cached: &[BlurAtlasQuad],
+    a: &[BlurAtlasQuad],
+    b: &[BlurAtlasQuad],
+    c: &[BlurAtlasQuad],
+) -> bool {
+    let Some(ab) = a.len().checked_add(b.len()) else {
+        return false;
+    };
+    let Some(total) = ab.checked_add(c.len()) else {
+        return false;
+    };
+    if cached.len() != total {
+        return false;
+    }
+    let (c0, rest) = cached.split_at(a.len());
+    let (c1, c2) = rest.split_at(b.len());
+    quads_bytes_eq(c0, a) && quads_bytes_eq(c1, b) && quads_bytes_eq(c2, c)
 }
 
 impl Renderer {
@@ -51,6 +74,8 @@ impl Renderer {
         {
             if self.layers.blur_atlas.has_targets() {
                 self.layers.blur_atlas.release_targets();
+            } else {
+                self.layers.blur_atlas.scratch.clear_and_shrink();
             }
             self.layers.blur_atlas.prev_pool_clobbered = has_own_target_blur;
             return;
@@ -64,8 +89,10 @@ impl Renderer {
         let pool_exclusive = scratch_pages <= 1 && !has_own_target_blur;
         let prev_pool_clobbered = self.layers.blur_atlas.prev_pool_clobbered;
 
+        let mut scratch = std::mem::take(&mut self.layers.blur_atlas.scratch);
         self.layers.blur_atlas.pages.truncate(plan.pages.len());
-        let mut page_reused = vec![false; plan.pages.len()];
+        scratch.page_reused.clear();
+        scratch.page_reused.resize(plan.pages.len(), false);
         for (page_idx, packed) in plan.pages.iter().enumerate() {
             let need = packed.size;
             let have = self
@@ -80,7 +107,7 @@ impl Renderer {
                 let p = &mut self.layers.blur_atlas.pages[page_idx];
                 p.depth = packed.depth;
                 p.active_size = need;
-                page_reused[page_idx] = true;
+                scratch.page_reused[page_idx] = true;
             } else {
                 let new_page = self.make_atlas_page(
                     device,
@@ -112,16 +139,8 @@ impl Renderer {
             crate::damaged::f32_bits(self.fade_stops[1]),
         ];
 
-        let mut inner_sigs: Vec<Option<(u64, u64)>> = vec![None; self.layers.plan.len()];
-        let mut capture_inst_scratch: Vec<Instance> = Vec::new();
-        let mut nested_quad_scratch: Vec<Instance> = Vec::new();
-        let mut capture_cmd_scratch: Vec<CaptureCmd> = Vec::new();
-        let mut direct_scratch: Vec<BlurAtlasQuad> = Vec::new();
-        let mut red_pre: Vec<BlurAtlasQuad> = Vec::new();
-        let mut red_h: Vec<BlurAtlasQuad> = Vec::new();
-        let mut red_v: Vec<BlurAtlasQuad> = Vec::new();
-        let mut comp_scratch: Vec<Instance> = Vec::new();
-        let mut active_tiles: Vec<ActiveAtlasTile> = Vec::new();
+        scratch.inner_sigs.clear();
+        scratch.inner_sigs.resize(self.layers.plan.len(), None);
 
         for (page_idx, packed) in plan.pages.iter().enumerate() {
             let page_w = packed.size[0] as f32;
@@ -136,24 +155,25 @@ impl Renderer {
                 ctx,
                 &mut self.layers.descriptor_commit,
             );
-            let proj_submitted =
-                page_reused[page_idx] && self.layers.slabs.projection_is_submitted(page_slab_idx, ctx);
+            let proj_submitted = scratch.page_reused[page_idx]
+                && self.layers.slabs.projection_is_submitted(page_slab_idx, ctx);
 
             // Step 1: Compute per-tile static capture sigs (page.texture is ALWAYS immutable).
-            let mut tile_sigs = Vec::with_capacity(packed.tiles.len());
+            scratch.tile_sigs.clear();
+            scratch.tile_sigs.reserve(packed.tiles.len());
             let mut page_image_mask = 0u64;
             for tile in &packed.tiles {
                 let (csig, imask, needs_slot) = self.compute_tile_capture_sig(
                     tile.layer_index,
                     tile.capture_rect,
                     instances,
-                    &inner_sigs,
+                    &scratch.inner_sigs,
                 );
                 page_image_mask |= imask;
-                tile_sigs.push((csig, imask, needs_slot));
+                scratch.tile_sigs.push((csig, imask, needs_slot));
             }
 
-            let base_sync_ok = page_reused[page_idx]
+            let base_sync_ok = scratch.page_reused[page_idx]
                 && proj_submitted
                 && self.layers.blur_atlas.pages[page_idx].capture_valid
                 && self.layers.blur_atlas.pages[page_idx].rendered_fade_stops == fade_stops
@@ -163,15 +183,16 @@ impl Renderer {
                 && self.layers.blur_atlas.pages[page_idx].encoded_lost_gen == ctx.lost_gen
                 && self.layers.blur_atlas.pages[page_idx].encoded_error_gen == ctx.error_gen;
 
-            let mut tile_dirty = vec![true; packed.tiles.len()];
+            scratch.tile_dirty.clear();
+            scratch.tile_dirty.resize(packed.tiles.len(), true);
             let capture_mode = if base_sync_ok {
                 let occupied = &self.layers.blur_atlas.pages[page_idx].occupied_tiles;
                 let mut any_dirty = false;
                 let mut need_full = false;
                 for (si, tile) in packed.tiles.iter().enumerate() {
-                    let (csig, _, _) = tile_sigs[si];
+                    let (csig, _, _) = scratch.tile_sigs[si];
                     if find_matching_occupied(occupied, tile.atlas_pos, tile.size, tile.capture_rect, csig) {
-                        tile_dirty[si] = false;
+                        scratch.tile_dirty[si] = false;
                     } else {
                         any_dirty = true;
                         let overlaps_existing = occupied
@@ -184,7 +205,7 @@ impl Renderer {
                     }
                 }
                 if need_full {
-                    tile_dirty.fill(true);
+                    scratch.tile_dirty.fill(true);
                     PageCaptureMode::Full
                 } else if any_dirty {
                     PageCaptureMode::Incremental
@@ -201,7 +222,7 @@ impl Renderer {
                 .tile_slots
                 .resize_with(packed.tiles.len(), || None);
             for (si, tile) in packed.tiles.iter().enumerate() {
-                if tile_sigs[si].2 {
+                if scratch.tile_sigs[si].2 {
                     if self.layers.blur_atlas.pages[page_idx].tile_slots[si].is_none() {
                         let ts = self.make_tile_capture_slot(device);
                         self.layers.blur_atlas.pages[page_idx].tile_slots[si] = Some(ts);
@@ -228,25 +249,28 @@ impl Renderer {
                 }
             }
 
-            let mut red_rect_by_slot: Vec<Option<[f32; 4]>> = vec![None; packed.tiles.len()];
-            for &(tile_slot, red_pos, red_size) in &packed.reduced_tiles {
-                red_rect_by_slot[tile_slot] = Some([
-                    red_pos[0] as f32,
-                    red_pos[1] as f32,
-                    red_size[0] as f32,
-                    red_size[1] as f32,
-                ]);
+            if !packed.reduced_tiles.is_empty() {
+                scratch.red_rect_by_slot.clear();
+                scratch.red_rect_by_slot.resize(packed.tiles.len(), None);
+                for &(tile_slot, red_pos, red_size) in &packed.reduced_tiles {
+                    scratch.red_rect_by_slot[tile_slot] = Some([
+                        red_pos[0] as f32,
+                        red_pos[1] as f32,
+                        red_size[0] as f32,
+                        red_size[1] as f32,
+                    ]);
+                }
             }
 
-            capture_inst_scratch.clear();
-            nested_quad_scratch.clear();
-            capture_cmd_scratch.clear();
-            direct_scratch.clear();
-            red_pre.clear();
-            red_h.clear();
-            red_v.clear();
-            comp_scratch.clear();
-            active_tiles.clear();
+            scratch.capture_inst_scratch.clear();
+            scratch.nested_quad_scratch.clear();
+            scratch.capture_cmd_scratch.clear();
+            scratch.direct_scratch.clear();
+            scratch.red_pre.clear();
+            scratch.red_h.clear();
+            scratch.red_v.clear();
+            scratch.comp_scratch.clear();
+            scratch.active_tiles.clear();
 
             let mut cur_bind = BatchBind::Image(0);
             for (slot_idx, tile) in packed.tiles.iter().enumerate() {
@@ -279,7 +303,7 @@ impl Renderer {
                     tile.sub_size[1] as f32,
                 ];
                 if tier == BlurTier::Direct {
-                    direct_scratch.push(make_blur_quad_ex(
+                    scratch.direct_scratch.push(make_blur_quad_ex(
                         direct_dst_rect,
                         sub_src_rect,
                         l.blur,
@@ -309,14 +333,18 @@ impl Renderer {
                         BlurCompositeSource::DirectOut
                     }
                     BlurTier::Reduced => {
-                        quad.uv = red_rect_by_slot[slot_idx].unwrap_or(sub_src_rect);
+                        quad.uv = if packed.reduced_tiles.is_empty() {
+                            sub_src_rect
+                        } else {
+                            scratch.red_rect_by_slot[slot_idx].unwrap_or(sub_src_rect)
+                        };
                         quad.params[2] = 0.0;
                         quad.params[3] = COMPOSITE_MODE_REDUCED;
                         BlurCompositeSource::ReducedOut
                     }
                 };
-                comp_scratch.push(quad);
-                let (csig, _, _) = tile_sigs[slot_idx];
+                scratch.comp_scratch.push(quad);
+                let (csig, _, _) = scratch.tile_sigs[slot_idx];
                 let (mut oh1, mut oh2) = csig;
                 crate::damaged::mix_words(
                     &mut oh1,
@@ -326,9 +354,9 @@ impl Renderer {
                         crate::damaged::f32_bits(l.opacity),
                     ],
                 );
-                inner_sigs[tile.layer_index] = Some((oh1, oh2));
+                scratch.inner_sigs[tile.layer_index] = Some((oh1, oh2));
 
-                active_tiles.push(ActiveAtlasTile {
+                scratch.active_tiles.push(ActiveAtlasTile {
                     layer_index: tile.layer_index,
                     rect: dst_rect,
                     capture_rect: tile.capture_rect,
@@ -341,7 +369,7 @@ impl Renderer {
                     composite_quad: quad,
                 });
 
-                if tile_dirty[slot_idx] {
+                if scratch.tile_dirty[slot_idx] {
                     let dx = tile.atlas_pos[0] as f32 - tile.capture_rect[0] as f32;
                     let dy = tile.atlas_pos[1] as f32 - tile.capture_rect[1] as f32;
                     let tile_scissor = [tile.atlas_pos[0], tile.atlas_pos[1], tile.size[0], tile.size[1]];
@@ -356,9 +384,9 @@ impl Renderer {
                         tile_scissor,
                         tile_scissor,
                         &mut cur_bind,
-                        &mut capture_inst_scratch,
-                        &mut nested_quad_scratch,
-                        &mut capture_cmd_scratch,
+                        &mut scratch.capture_inst_scratch,
+                        &mut scratch.nested_quad_scratch,
+                        &mut scratch.capture_cmd_scratch,
                     );
                 } else {
                     self.mark_skipped_tile_descendants(tile.layer_index);
@@ -388,22 +416,22 @@ impl Renderer {
                     l.blur,
                     l.blend == Blend::PlusLighter,
                 );
-                red_pre.push(p);
-                red_h.push(h);
-                red_v.push(v);
+                scratch.red_pre.push(p);
+                scratch.red_h.push(h);
+                scratch.red_v.push(v);
             }
 
             let pool_primary_gen = self.layers.blur_pool.primary_gen();
             let pool_work_gen = self.layers.blur_pool.work_gen();
             let new_direct_extent = packed.direct_extent.unwrap_or([0, 0]);
             let new_reduced_extent = packed.reduced_extent.unwrap_or([0, 0]);
-            let tier_mask = u8::from(!direct_scratch.is_empty())
-                | (u8::from(!red_pre.is_empty()) << 1);
+            let tier_mask = u8::from(!scratch.direct_scratch.is_empty())
+                | (u8::from(!scratch.red_pre.is_empty()) << 1);
 
             // Ensure dedicated output scratch textures ONLY when `!pool_exclusive` so `page.view`
             // stays 100% immutable without multi-page `ScratchPool` clobbering.
             let mut scratch_reallocated = false;
-            if !pool_exclusive && !direct_scratch.is_empty() {
+            if !pool_exclusive && !scratch.direct_scratch.is_empty() {
                 let fits = self.layers.blur_atlas.pages[page_idx]
                     .direct_scratch
                     .as_ref()
@@ -432,7 +460,7 @@ impl Renderer {
                     scratch_reallocated = true;
                 }
             }
-            if !pool_exclusive && !red_pre.is_empty() {
+            if !pool_exclusive && !scratch.red_pre.is_empty() {
                 let fits = self.layers.blur_atlas.pages[page_idx]
                     .reduced_scratch
                     .as_ref()
@@ -478,21 +506,21 @@ impl Renderer {
 
             let page = &mut self.layers.blur_atlas.pages[page_idx];
             let switched_mode = page.pool_exclusive != pool_exclusive;
-            let direct_same = quads_bytes_eq(&page.last_direct_quads, &direct_scratch)
+            let direct_same = quads_bytes_eq(&page.last_direct_quads, &scratch.direct_scratch)
                 && page.last_direct_extent == new_direct_extent
                 && (page.last_tier_mask & 1) == (tier_mask & 1);
-            let mut reduced_all = Vec::with_capacity(red_pre.len() * 3);
-            reduced_all.extend_from_slice(&red_pre);
-            reduced_all.extend_from_slice(&red_h);
-            reduced_all.extend_from_slice(&red_v);
-            let reduced_same = quads_bytes_eq(&page.last_reduced_quads, &reduced_all)
-                && page.last_reduced_extent == new_reduced_extent
+            let reduced_same = quads_bytes_eq_3(
+                &page.last_reduced_quads,
+                &scratch.red_pre,
+                &scratch.red_h,
+                &scratch.red_v,
+            ) && page.last_reduced_extent == new_reduced_extent
                 && (page.last_tier_mask & 2) == (tier_mask & 2);
             let outputs_intact = if pool_exclusive {
                 !prev_pool_clobbered
-                    && (direct_scratch.is_empty()
+                    && (scratch.direct_scratch.is_empty()
                         || (page.direct_comp_uses_pool && page.direct_comp_gen == pool_primary_gen))
-                    && (red_pre.is_empty()
+                    && (scratch.red_pre.is_empty()
                         || (page.primary_gen == pool_primary_gen
                             && page.work_gen == pool_work_gen
                             && page.reduced_comp_uses_pool
@@ -510,18 +538,18 @@ impl Renderer {
             page.capture_mode = capture_mode;
             page.skip_blur = can_skip_blur;
             page.tiles.clear();
-            page.tiles.extend_from_slice(&active_tiles);
+            page.tiles.extend_from_slice(&scratch.active_tiles);
             page.capture_cmds.clear();
-            page.capture_cmds.extend_from_slice(&capture_cmd_scratch);
+            page.capture_cmds.extend_from_slice(&scratch.capture_cmd_scratch);
             page.cohort_layout.clone_from(&packed.cohort_slots);
             page.direct_extent = new_direct_extent;
-            page.direct_count = direct_scratch.len() as u32;
+            page.direct_count = scratch.direct_scratch.len() as u32;
             page.reduced_extent = new_reduced_extent;
-            page.reduced_count = red_pre.len() as u32;
+            page.reduced_count = scratch.red_pre.len() as u32;
 
-            if !instances_bytes_eq(&page.last_composite_quads, &comp_scratch) {
-                if comp_scratch.len() > page.composite_quads_cap {
-                    let next_cap = comp_scratch.len().next_power_of_two();
+            if !instances_bytes_eq(&page.last_composite_quads, &scratch.comp_scratch) {
+                if scratch.comp_scratch.len() > page.composite_quads_cap {
+                    let next_cap = scratch.comp_scratch.len().next_power_of_two();
                     page.composite_quads = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("blur atlas composite quads"),
                         size: (next_cap * size_of::<Instance>()) as u64,
@@ -530,11 +558,15 @@ impl Renderer {
                     }).into();
                     page.composite_quads_cap = next_cap;
                 }
-                if !comp_scratch.is_empty() {
-                    staging.write_buffer(&page.composite_quads, 0, bytemuck::cast_slice(&comp_scratch));
+                if !scratch.comp_scratch.is_empty() {
+                    staging.write_buffer(
+                        &page.composite_quads,
+                        0,
+                        bytemuck::cast_slice(&scratch.comp_scratch),
+                    );
                 }
                 page.last_composite_quads.clear();
-                page.last_composite_quads.extend_from_slice(&comp_scratch);
+                page.last_composite_quads.extend_from_slice(&scratch.comp_scratch);
             }
 
             if capture_mode != PageCaptureMode::Skip {
@@ -542,8 +574,8 @@ impl Renderer {
                     page.occupied_tiles.clear();
                 }
                 for (si, tile) in packed.tiles.iter().enumerate() {
-                    if tile_dirty[si] {
-                        let (csig, imask, _) = tile_sigs[si];
+                    if scratch.tile_dirty[si] {
+                        let (csig, imask, _) = scratch.tile_sigs[si];
                         page.occupied_tiles.push(CapturedTileRecord {
                             atlas_pos: tile.atlas_pos,
                             size: tile.size,
@@ -553,8 +585,8 @@ impl Renderer {
                         });
                     }
                 }
-                if capture_inst_scratch.len() > page.capture_instances_cap {
-                    let next_cap = capture_inst_scratch.len().next_power_of_two();
+                if scratch.capture_inst_scratch.len() > page.capture_instances_cap {
+                    let next_cap = scratch.capture_inst_scratch.len().next_power_of_two();
                     page.capture_instances = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("blur atlas capture instances"),
                         size: (next_cap * size_of::<Instance>()) as u64,
@@ -563,15 +595,15 @@ impl Renderer {
                     }).into();
                     page.capture_instances_cap = next_cap;
                 }
-                if !capture_inst_scratch.is_empty() {
+                if !scratch.capture_inst_scratch.is_empty() {
                     staging.write_buffer(
                         &page.capture_instances,
                         0,
-                        bytemuck::cast_slice(&capture_inst_scratch),
+                        bytemuck::cast_slice(&scratch.capture_inst_scratch),
                     );
                 }
-                if nested_quad_scratch.len() > page.nested_quads_cap {
-                    let next_cap = nested_quad_scratch.len().next_power_of_two();
+                if scratch.nested_quad_scratch.len() > page.nested_quads_cap {
+                    let next_cap = scratch.nested_quad_scratch.len().next_power_of_two();
                     page.nested_quads = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("blur atlas nested quads"),
                         size: (next_cap * size_of::<Instance>()) as u64,
@@ -580,11 +612,11 @@ impl Renderer {
                     }).into();
                     page.nested_quads_cap = next_cap;
                 }
-                if !nested_quad_scratch.is_empty() {
+                if !scratch.nested_quad_scratch.is_empty() {
                     staging.write_buffer(
                         &page.nested_quads,
                         0,
-                        bytemuck::cast_slice(&nested_quad_scratch),
+                        bytemuck::cast_slice(&scratch.nested_quad_scratch),
                     );
                 }
             }
@@ -603,55 +635,70 @@ impl Renderer {
 
             // Upload Direct-H quad + uniform only when changed (always 1 pass!).
             let mut added_writes = 0usize;
-            if !direct_scratch.is_empty() && !direct_same {
-                if direct_scratch.len() > page.direct_quads_cap {
-                    let next_cap = direct_scratch.len().next_power_of_two();
-                    page.direct_quads = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("blur atlas direct quads"),
-                        size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }).into();
-                    page.direct_quads_cap = next_cap;
+            if !direct_same {
+                if !scratch.direct_scratch.is_empty() {
+                    if scratch.direct_scratch.len() > page.direct_quads_cap {
+                        let next_cap = scratch.direct_scratch.len().next_power_of_two();
+                        page.direct_quads = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("blur atlas direct quads"),
+                            size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }).into();
+                        page.direct_quads_cap = next_cap;
+                    }
+                    staging.write_buffer(
+                        &page.direct_quads,
+                        0,
+                        bytemuck::cast_slice(&scratch.direct_scratch),
+                    );
+                    let dh = BlurPassUniform {
+                        config: [page.direct_extent[0] as f32, page.direct_extent[1] as f32, 0.0, 0.0],
+                    };
+                    staging.write_buffer(&page.pass_uniforms[0], 0, bytemuck::bytes_of(&dh));
+                    added_writes += 1;
                 }
-                staging.write_buffer(&page.direct_quads, 0, bytemuck::cast_slice(&direct_scratch));
-                let dh = BlurPassUniform {
-                    config: [page.direct_extent[0] as f32, page.direct_extent[1] as f32, 0.0, 0.0],
-                };
-                staging.write_buffer(&page.pass_uniforms[0], 0, bytemuck::bytes_of(&dh));
-                added_writes += 1;
+                page.last_direct_quads.clear();
+                page.last_direct_quads.extend_from_slice(&scratch.direct_scratch);
+                page.last_direct_extent = new_direct_extent;
             }
-            page.last_direct_quads.clear();
-            page.last_direct_quads.extend_from_slice(&direct_scratch);
-            page.last_direct_extent = new_direct_extent;
 
             // Upload Reduced Pre/H/V quads + uniforms only when changed (always 3 passes!).
-            if !red_pre.is_empty() && !reduced_same {
-                let total_red = reduced_all.len();
-                if total_red > page.reduced_quads_cap {
-                    let next_cap = total_red.next_power_of_two();
-                    page.reduced_quads = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("blur atlas reduced quads"),
-                        size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }).into();
-                    page.reduced_quads_cap = next_cap;
+            if !reduced_same {
+                page.last_reduced_quads.clear();
+                let total_red = scratch.red_pre.len() + scratch.red_h.len() + scratch.red_v.len();
+                page.last_reduced_quads.reserve(total_red);
+                page.last_reduced_quads.extend_from_slice(&scratch.red_pre);
+                page.last_reduced_quads.extend_from_slice(&scratch.red_h);
+                page.last_reduced_quads.extend_from_slice(&scratch.red_v);
+                page.last_reduced_extent = new_reduced_extent;
+                if !scratch.red_pre.is_empty() {
+                    if total_red > page.reduced_quads_cap {
+                        let next_cap = total_red.next_power_of_two();
+                        page.reduced_quads = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("blur atlas reduced quads"),
+                            size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }).into();
+                        page.reduced_quads_cap = next_cap;
+                    }
+                    staging.write_buffer(
+                        &page.reduced_quads,
+                        0,
+                        bytemuck::cast_slice(&page.last_reduced_quads),
+                    );
+                    let rw = page.reduced_extent[0] as f32;
+                    let rh = page.reduced_extent[1] as f32;
+                    let u_pre = BlurPassUniform { config: [rw, rh, 2.0, 0.0] };
+                    let u_rh = BlurPassUniform { config: [rw, rh, 0.0, 0.0] };
+                    let u_rv = BlurPassUniform { config: [rw, rh, 1.0, 0.0] };
+                    staging.write_buffer(&page.pass_uniforms[1], 0, bytemuck::bytes_of(&u_pre));
+                    staging.write_buffer(&page.pass_uniforms[2], 0, bytemuck::bytes_of(&u_rh));
+                    staging.write_buffer(&page.pass_uniforms[3], 0, bytemuck::bytes_of(&u_rv));
+                    added_writes += 3;
                 }
-                staging.write_buffer(&page.reduced_quads, 0, bytemuck::cast_slice(&reduced_all));
-                let rw = page.reduced_extent[0] as f32;
-                let rh = page.reduced_extent[1] as f32;
-                let u_pre = BlurPassUniform { config: [rw, rh, 2.0, 0.0] };
-                let u_rh = BlurPassUniform { config: [rw, rh, 0.0, 0.0] };
-                let u_rv = BlurPassUniform { config: [rw, rh, 1.0, 0.0] };
-                staging.write_buffer(&page.pass_uniforms[1], 0, bytemuck::bytes_of(&u_pre));
-                staging.write_buffer(&page.pass_uniforms[2], 0, bytemuck::bytes_of(&u_rh));
-                staging.write_buffer(&page.pass_uniforms[3], 0, bytemuck::bytes_of(&u_rv));
-                added_writes += 3;
             }
-            page.last_reduced_quads.clear();
-            page.last_reduced_quads.extend_from_slice(&reduced_all);
-            page.last_reduced_extent = new_reduced_extent;
             page.last_tier_mask = tier_mask;
             let need_primary_v = page.reduced_count > 0;
             let need_work_h = pool_exclusive && page.reduced_count > 0;
@@ -708,6 +755,7 @@ impl Renderer {
                 page.work_gen = 0;
             }
         }
+        self.layers.blur_atlas.scratch = scratch;
         self.layers.blur_atlas.prev_pool_clobbered = !pool_exclusive;
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.watch_peak();

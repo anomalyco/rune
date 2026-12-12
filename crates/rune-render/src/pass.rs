@@ -180,7 +180,7 @@ pub enum ActivePass<'a, 'p> {
 
 /// An owned pass, with everything a re-opened pass restores.
 pub struct OpenPass<'a, 'p> {
-    pub pass: wgpu::RenderPass<'p>,
+    pass: wgpu::RenderPass<'p>,
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub view: &'a wgpu::TextureView,
     /// The scissor a scope set (`None`: the whole target), restored when the pass re-opens.
@@ -195,6 +195,8 @@ pub struct OpenPass<'a, 'p> {
     /// ID of the `backdrop_blur` batch whose shared pyramid was most recently encoded in this
     /// pass. Cleared whenever the pass splits again (for another blur batch or an effect hook).
     pub blur_batch: Option<u32>,
+    /// Tracked GPU bindings and last applied scissor for pass-wide deduplication.
+    render_state: PassRenderState,
 }
 
 impl<'a, 'p> ActivePass<'a, 'p> {
@@ -250,6 +252,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             opaque: false,
             unscaled_viewport: false,
             blur_batch: None,
+            render_state: PassRenderState::default(),
         })
     }
 
@@ -335,8 +338,10 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// `wgpu::RenderPass` directly, and exposed explicitly for external/layer-composite helpers.
     #[inline]
     pub fn reset_render_state(&mut self) {
-        if let ActivePass::Borrowed { state } = self {
-            state.render_state.reset();
+        match self {
+            ActivePass::Borrowed { state } => state.render_state.reset(),
+            ActivePass::Owned(owned) => owned.render_state.reset(),
+            ActivePass::Parked => {}
         }
     }
 
@@ -345,11 +350,10 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     #[inline]
     pub(crate) fn pass_and_state<'s>(
         &'s mut self,
-        fallback: &'s mut PassRenderState,
     ) -> (&'s mut wgpu::RenderPass<'p>, &'s mut PassRenderState) {
         match self {
             ActivePass::Borrowed { state } => (&mut *state.pass, &mut state.render_state),
-            ActivePass::Owned(owned) => (&mut owned.pass, fallback),
+            ActivePass::Owned(owned) => (&mut owned.pass, &mut owned.render_state),
             ActivePass::Parked => parked_pass(),
         }
     }
@@ -367,7 +371,9 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             }
             ActivePass::Owned(owned) => {
                 owned.scissor = rect;
-                owned.pass.set_scissor_rect(raw[0], raw[1], raw[2], raw[3]);
+                if owned.render_state.set_scissor(raw) {
+                    owned.pass.set_scissor_rect(raw[0], raw[1], raw[2], raw[3]);
+                }
             }
             ActivePass::Parked => parked_pass(),
         }
@@ -428,7 +434,10 @@ impl<'p> std::ops::DerefMut for ActivePass<'_, 'p> {
                 state.render_state.reset();
                 state.pass
             }
-            ActivePass::Owned(owned) => &mut owned.pass,
+            ActivePass::Owned(owned) => {
+                owned.render_state.reset();
+                &mut owned.pass
+            }
             ActivePass::Parked => parked_pass(),
         }
     }

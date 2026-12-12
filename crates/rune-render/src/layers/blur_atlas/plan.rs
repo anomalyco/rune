@@ -25,6 +25,17 @@ fn rect_contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
         && inner[1].saturating_add(inner[3]) <= outer[1].saturating_add(outer[3])
 }
 
+/// Fast-path gate for [`Renderer::plan_blur_atlas`]: returns `false` when there is neither a
+/// pending cohort reservation nor any inline layer with a positive finite blur sigma, so steady
+/// non-blurred frames exit before touching or resizing pooled scratch buffers.
+#[inline]
+pub(super) fn has_blur_atlas_candidate(plan: &[Layer], has_cohort: bool) -> bool {
+    has_cohort
+        || plan
+            .iter()
+            .any(|l| l.planned == Planned::Inline && l.blur > 0.0 && l.blur.is_finite())
+}
+
 impl Renderer {
     #[inline]
     fn effective_atlas_max_dim(&self) -> u32 {
@@ -42,13 +53,14 @@ impl Renderer {
         &mut self,
         mut page: PackedPage,
         atlas_max_dim: u32,
+        red_inputs: &mut Vec<PackInput>,
         out: &mut Vec<PackedPage>,
     ) {
         if page.tiles.is_empty() && page.cohort_slots.is_empty() {
             return;
         }
         let mut direct_max = [0u32; 2];
-        let mut red_inputs: Vec<PackInput> = Vec::new();
+        red_inputs.clear();
         for (slot_idx, tile) in page.tiles.iter().enumerate() {
             let sigma = self.layers.plan[tile.layer_index].blur;
             match blur_tier(sigma, tile.sub_size) {
@@ -69,7 +81,9 @@ impl Renderer {
             }
         }
         if !red_inputs.is_empty() {
-            if let Some((red_packed, red_size)) = pack_reduced_layout(&red_inputs, atlas_max_dim) {
+            if let Some((red_packed, red_size)) =
+                pack_reduced_layout(red_inputs.as_slice(), atlas_max_dim)
+            {
                 debug_assert_eq!(red_packed.len(), red_inputs.len());
                 page.reduced_tiles = red_packed;
                 page.reduced_extent = Some(red_size);
@@ -99,7 +113,7 @@ impl Renderer {
                     .into_iter()
                     .chain(make_sub(&page.tiles[mid..]))
                 {
-                    self.finalize_depth_page(sub, atlas_max_dim, out);
+                    self.finalize_depth_page(sub, atlas_max_dim, red_inputs, out);
                 }
                 return;
             } else {
@@ -465,14 +479,17 @@ impl Renderer {
             return BlurAtlasPlan::default();
         }
         let atlas_max_dim = self.effective_atlas_max_dim();
-        if atlas_max_dim == 0 {
+        if atlas_max_dim == 0 || !has_blur_atlas_candidate(&self.layers.plan, has_cohort) {
             return BlurAtlasPlan::default();
         }
-        let plan = &self.layers.plan;
-        let n = plan.len();
+        let n = self.layers.plan.len();
         let has_additive = self.layers.additive.is_some();
-        let mut eligible = vec![false; n];
-        let mut rects = vec![[0i32; 4]; n];
+        let mut scratch = std::mem::take(&mut self.layers.blur_atlas.scratch);
+        scratch.eligible.clear();
+        scratch.eligible.resize(n, false);
+        scratch.rects.clear();
+        scratch.rects.resize(n, [0i32; 4]);
+        let plan = &self.layers.plan;
 
         for index in (0..n).rev() {
             let l = plan[index];
@@ -546,56 +563,72 @@ impl Renderer {
                     continue;
                 }
             }
-            eligible[index] = true;
-            rects[index] = rect_to_i32(rect);
+            scratch.eligible[index] = true;
+            scratch.rects[index] = rect_to_i32(rect);
         }
 
-        let mut by_depth: Vec<Vec<(usize, [i32; 4])>> = Vec::new();
+        for bucket in &mut scratch.by_depth {
+            bucket.clear();
+        }
+        let mut active_depths = 0usize;
         for index in 0..n {
-            if !eligible[index] {
+            if !scratch.eligible[index] {
                 continue;
             }
             let mut depth = 0usize;
             let mut p = self.layers.plan[index].parent;
             while let Some(pi) = p {
-                if eligible[pi] || self.isolates(pi) {
+                if scratch.eligible[pi] || self.isolates(pi) {
                     depth += 1;
                 }
                 p = self.layers.plan[pi].parent;
             }
-            if by_depth.len() <= depth {
-                by_depth.resize_with(depth + 1, Vec::new);
+            if scratch.by_depth.len() <= depth {
+                scratch.by_depth.resize_with(depth + 1, Vec::new);
             }
-            by_depth[depth].push((index, rects[index]));
+            scratch.by_depth[depth].push((index, scratch.rects[index]));
+            active_depths = active_depths.max(depth + 1);
         }
-        if by_depth.is_empty() && has_cohort {
-            by_depth.push(Vec::new());
-        }
-        if by_depth.is_empty() {
-            return BlurAtlasPlan::default();
+        if active_depths == 0 && has_cohort {
+            if scratch.by_depth.is_empty() {
+                scratch.by_depth.push(Vec::new());
+            }
+            active_depths = 1;
         }
 
         let mut pages = Vec::new();
-        for depth in (0..by_depth.len()).rev() {
+        for depth in (0..active_depths).rev() {
             if depth == 0 {
-                if by_depth[0].is_empty() && !has_cohort {
+                if scratch.by_depth[0].is_empty() && !has_cohort {
                     continue;
                 }
-                if let Some(reused) = self.try_reuse_depth0_pages(&by_depth[0], atlas_max_dim) {
+                if let Some(reused) =
+                    self.try_reuse_depth0_pages(&scratch.by_depth[0], atlas_max_dim)
+                {
                     for rp in reused {
-                        self.finalize_depth_page(rp, atlas_max_dim, &mut pages);
+                        self.finalize_depth_page(
+                            rp,
+                            atlas_max_dim,
+                            &mut scratch.red_inputs,
+                            &mut pages,
+                        );
                     }
                     continue;
                 }
-                for page in self.pack_depth0_with_cohort(&by_depth[0], atlas_max_dim) {
-                    self.finalize_depth_page(page, atlas_max_dim, &mut pages);
+                for page in self.pack_depth0_with_cohort(&scratch.by_depth[0], atlas_max_dim) {
+                    self.finalize_depth_page(
+                        page,
+                        atlas_max_dim,
+                        &mut scratch.red_inputs,
+                        &mut pages,
+                    );
                 }
                 continue;
             }
-            if by_depth[depth].is_empty() {
+            if scratch.by_depth[depth].is_empty() {
                 continue;
             }
-            let inputs: Vec<PackInput> = by_depth[depth]
+            let inputs: Vec<PackInput> = scratch.by_depth[depth]
                 .iter()
                 .map(|&(li, r)| PackInput {
                     layer_index: li,
@@ -605,14 +638,20 @@ impl Renderer {
                 .collect();
             for mut page in pack_depth_pages(&inputs, depth as u16, atlas_max_dim) {
                 for tile in &mut page.tiles {
-                    let r = rects[tile.layer_index];
+                    let r = scratch.rects[tile.layer_index];
                     tile.capture_rect = r;
                     tile.sub_offset = [0, 0];
                     tile.sub_size = [r[2] as u32, r[3] as u32];
                 }
-                self.finalize_depth_page(page, atlas_max_dim, &mut pages);
+                self.finalize_depth_page(
+                    page,
+                    atlas_max_dim,
+                    &mut scratch.red_inputs,
+                    &mut pages,
+                );
             }
         }
+        self.layers.blur_atlas.scratch = scratch;
         BlurAtlasPlan { pages }
     }
 
