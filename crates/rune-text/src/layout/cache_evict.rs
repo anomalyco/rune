@@ -90,13 +90,14 @@ impl LayoutCxScratch {
 
 /// Heap bytes of `layouts` (entry payloads plus hashbrown `map_bytes()`) kept after the commit
 /// that used them, so recently visited tabs stay warm on back-and-forth return without hoarding
-/// unbounded inactive tabs while active. Native desktop budgets 2 MiB (`3 MiB` combined across
-/// all four active stale caches); `wasm32`, `ios`, and `android` keep a tighter 384 KiB
+/// unbounded inactive tabs while active. Native desktop budgets 5 MiB (`6 MiB` combined across
+/// all four active stale caches) so cycling across 7–8 open tabs re-links cached
+/// `Rc<Layout<Ink>>` in O(1); `wasm32`, `ios`, and `android` keep a tighter 384 KiB
 /// (`672 KiB` combined) ceiling for mobile/Safari memory headroom. Live entries used in the
 /// current commit (or still held by mounted nodes via `touch_kept_layouts`) are never evicted
 /// regardless of budget, and `TextSystem::rest` still evicts every stale entry to 0 on idle.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const STALE_BYTES: usize = 2 << 20;
+pub(crate) const STALE_BYTES: usize = 5 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_BYTES: usize = 384 << 10;
 
@@ -120,7 +121,7 @@ pub(crate) const STALE_RUN_BYTES: usize = 96 << 10;
 
 /// Stale byte floor for `layouts` during an explicit post-close cold trim
 /// (`TextSystem::trim_after_view_close` / `Tx::request_cold_trim`): immediately reclaims
-/// closed views below the `2 MiB` desktop `STALE_BYTES` ceiling while keeping a compact `512 KiB`
+/// closed views below the `5 MiB` desktop `STALE_BYTES` ceiling while keeping a compact `512 KiB`
 /// warm cushion for recent labels.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const COLD_TRIM_STALE_BYTES: usize = 512 << 10;

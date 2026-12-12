@@ -140,6 +140,10 @@ pub(crate) struct VirtualList {
     pub reveal_selected: Option<String>,
     pub scroll_path: String,
     pub viewport: f32,
+    /// Last committed non-zero scroll viewport main-axis extent (points), preserved across
+    /// [`VirtualList::prepare_for_park`] alongside `heights_cache.measured_env` so returning to
+    /// a parked tab seeds the scrollport extent before layout instead of the full window extent.
+    pub(crate) last_measured_viewport: f32,
     pub top: f32,
     /// The list lies in a row of another virtual list with the same scroll viewport (an open
     /// section of a long list, itself long): it windows against that viewport where the row

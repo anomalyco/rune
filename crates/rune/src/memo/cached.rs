@@ -238,21 +238,31 @@ fn ensure_digest_prefix(
     built
 }
 
-/// Writes the active nesting prefix (`<parent>/` or `\0r<region>/`) into `scratch`; returns
-/// `true` when a prefix was written. `public_memo_id` strips `\0`-prefixed segments.
+/// Writes the active nesting prefix (`<parent>/`, `\0r<region>/`, and/or `\0v<row>/`) into
+/// `scratch`; returns `true` when a prefix was written. `public_memo_id` strips `\0`-prefixed
+/// segments.
 fn write_scope_prefix(
     scratch: &mut String,
     path: &mut [ScopeFrame],
     retained_region: u64,
+    virtual_row: u64,
     extra: usize,
 ) -> bool {
     scratch.clear();
     if path.is_empty() {
+        let mut prefixed = false;
         if retained_region != 0 {
             write!(scratch, "\0r{retained_region}/").ok();
-            return true;
+            prefixed = true;
         }
-        return false;
+        if virtual_row != 0 {
+            write!(scratch, "\0v{virtual_row}/").ok();
+            prefixed = true;
+        }
+        if prefixed {
+            scratch.reserve(extra);
+        }
+        return prefixed;
     }
     let needs_digest_prefix = match path.last() {
         Some(ScopeFrame::Named { id, .. }) => {
@@ -299,6 +309,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                     &mut s.cache.id_scratch,
                     &mut s.path,
                     s.retained_region,
+                    s.virtual_row,
                     key.as_str().len(),
                 );
                 let hit_entry = if prefixed {

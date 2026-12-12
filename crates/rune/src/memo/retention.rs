@@ -111,10 +111,11 @@ pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries (including dynamic
 /// handler closure excess) across inactive tabs/subtrees before oldest-first LRU eviction drops
-/// them alongside `COLD_MAX_ENTRIES`. Paired with `ParkedSubtrees`'s `2 MiB` `MAX_PARKED_BYTES`
-/// so `rune.runtime.memo.cold` shares a strict `4 MiB` combined ceiling.
+/// them alongside `COLD_MAX_ENTRIES`. Paired with `ParkedSubtrees`'s `3 MiB` `MAX_PARKED_BYTES`
+/// on native desktop so `rune.runtime.memo.cold` shares a `6 MiB` combined ceiling (`4 MiB` on
+/// mobile/web).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const COLD_MAX_BYTES: u64 = 2 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 3 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const COLD_MAX_BYTES: u64 = 2 << 20;
 

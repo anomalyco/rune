@@ -59,7 +59,7 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
     let style = TextStyle::new(14.0, 400.0);
 
     // Commit 0: keep one mounted layout Rc alive and drop enough stale paragraphs to fit cleanly
-    // inside each target's STALE_BYTES (desktop 2 MiB / mobile+wasm 384 KiB).
+    // inside each target's STALE_BYTES (desktop 5 MiB / mobile+wasm 384 KiB).
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let stale_count = 300usize;
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -280,16 +280,27 @@ fn active_soft_clears_layout_hints_and_aux_caches_attribute_to_caches_gauge() {
         assert!(super::super::CACHES_GAUGE.get() >= aux_sum as i64);
     }
 
-    // ActiveSoft clears LayoutHints and family_stacks on desktop as well as mobile/web.
+    // ActiveSoft keeps LayoutHints warm on desktop while still clearing family_stacks,
+    // and clears LayoutHints immediately on mobile/web.
     text.trim_unused();
-    assert!(!text.layouts.has_hints(), "ActiveSoft must clear LayoutHints on desktop");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(text.layouts.has_hints(), "desktop ActiveSoft must keep LayoutHints warm");
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert!(!text.layouts.has_hints(), "mobile/web ActiveSoft must clear LayoutHints");
     assert_eq!(text.family_stacks.gauge_bytes(), 0);
     if procwatch::gauges_enabled() {
         assert!(text.feature_cache.gauge_bytes() > 0, "soft trim keeps feature cache warm");
     }
 
-    // Idle rest drops feature_cache; release_hidden drops shapes to 0 B.
+    // ColdTrim clears LayoutHints on all targets.
+    text.trim_after_view_close();
+    assert!(!text.layouts.has_hints(), "ColdTrim must clear LayoutHints");
+
+    // Repopulate LayoutHints and verify IdleRest drops both LayoutHints and feature_cache.
+    let _ = text.content_widths("Probe hint text before idle rest", &[], style);
+    assert!(text.layouts.has_hints());
     text.rest();
+    assert!(!text.layouts.has_hints(), "IdleRest must clear LayoutHints");
     assert_eq!(text.feature_cache.gauge_bytes(), 0);
     text.release_hidden();
     assert_eq!(text.shapes.gauge_bytes(), 0);
@@ -388,8 +399,23 @@ fn parley_layout_recycle_pool_accounts_gauge_and_clears_on_trim_and_rest() {
     assert!(text.layouts.recycled_gauge_bytes() > 0);
 
     text.trim_unused();
-    assert_eq!(text.layouts.recycled_count(), 0, "trim_unused must drop recycled buffers");
-    assert_eq!(text.layouts.recycled_gauge_bytes(), 0);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        assert_eq!(
+            text.layouts.recycled_count(),
+            2,
+            "desktop ActiveSoft must keep bounded LayoutPool warm",
+        );
+        assert!(text.layouts.recycled_gauge_bytes() > 0);
+        text.trim_after_view_close();
+        assert_eq!(text.layouts.recycled_count(), 0, "ColdTrim must drop recycled buffers");
+        assert_eq!(text.layouts.recycled_gauge_bytes(), 0);
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    {
+        assert_eq!(text.layouts.recycled_count(), 0, "mobile/web trim_unused must drop recycled buffers");
+        assert_eq!(text.layouts.recycled_gauge_bytes(), 0);
+    }
 
     // Repopulate and verify rest() also drops the pool.
     let s3 = "Rest pool check ".repeat(20);
