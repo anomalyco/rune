@@ -381,9 +381,9 @@ impl RuntimeCore {
         k.has_outlines = false;
         k.cycles.begin(self.commit.commits);
         std::mem::swap(&mut self.instances, &mut k.instances);
-        // Reserve quantized 1.125× headroom (via `reserve_exact` when slack drops below ~3.125%)
-        // so `+1` streamed glyphs never trigger `RawVec` 2× doubling across both twins while never
-        // copying stale peak capacity across swaps.
+        // Reserve twin headroom (`1.125×` below 128 KiB, coarse power-of-two buckets at >= 128 KiB)
+        // so small views avoid `RawVec` 2× doubling, large scenes avoid `Malloc Large` VM-region
+        // churn, and swaps never copy stale peak capacity.
         self.instances.clear();
         reserve_twin_headroom(&mut self.instances, k.instances.len(), 64);
         use std::mem::swap;
@@ -402,7 +402,7 @@ impl RuntimeCore {
         swap(&mut self.scroll.sticky_frame, &mut k.sticky_frame);
         swap(&mut k.recs, &mut k.prev);
         swap(&mut k.shift, &mut k.prev_shift);
-        // Reserve quantized 1.125× headroom across twin buffers (never stale peak capacity).
+        // Reserve twin headroom across swap buffers (never copying stale peak capacity).
         swap_twin(&mut k.rec_extras, &mut k.prev_rec_extras, true, 64);
         swap_twin(&mut self.hit.hits, &mut k.hits, false, 64);
         swap_twin(&mut self.hit.wheel_hits, &mut k.wheel, false, 32);
@@ -717,15 +717,19 @@ mod shift;
 mod slide;
 pub(in crate::runtime) use reclip::shrink_live_vec;
 pub(in crate::runtime::paint) use reclip::{
-    headroom_1_125, rest_paint_state, shrink_tight_clear, shrink_tight_vec,
+    rest_paint_state, shrink_tight_clear, shrink_tight_vec,
 };
+use reclip::headroom_for;
+#[cfg(test)]
+use reclip::{LARGE_ALLOC_BYTES, headroom_1_125};
 pub(in crate::runtime::paint) use scan::NodeImage;
 pub(in crate::runtime) use scan::upload_prefix::UploadPrefixTracker;
 pub(in crate::runtime) use shift::ShiftNode;
 
-/// Ensures `now` has room for `was_len` plus refill slack without hitting `RawVec`'s 2× doubling:
-/// when remaining capacity drops below `was_len + max(was_len >> 5, 16)`, allocates exact `1.125×`
-/// quantized headroom via `reserve_exact`.
+/// Ensures `now` has room for `was_len` plus refill slack: when remaining capacity drops below
+/// `was_len + max(was_len >> 5, min(floor / 4, 16))`, reserves `headroom_for::<T>(was_len, floor)`
+/// (`1.125×` quantized below `128 KiB` to avoid `RawVec` 2× doubling, coarse power-of-two buckets at
+/// or above `128 KiB` to avoid `Malloc Large` VM-region churn).
 #[inline]
 pub(in crate::runtime::paint) fn reserve_twin_headroom<T>(
     now: &mut Vec<T>,
@@ -737,17 +741,15 @@ pub(in crate::runtime::paint) fn reserve_twin_headroom<T>(
     }
     let low_water = was_len.saturating_add((was_len >> 5).max((floor >> 2).min(16)));
     if now.capacity() < low_water {
-        let target = headroom_1_125(was_len, floor);
-        let add = target.saturating_sub(now.len());
-        if add > 0 {
-            now.reserve_exact(add);
+        let target = headroom_for::<T>(was_len, floor);
+        if target > now.capacity() {
+            let _res = now.try_reserve_exact(target - now.len());
         }
     }
 }
 
-/// Swaps `now` and `was`, optionally clears `now`, and reserves quantized `1.125×` headroom for
-/// `was`'s live length (never copying stale peak `was.capacity()`, and avoiding 2× `RawVec`
-/// doubling on `+1` streamed growth).
+/// Swaps `now` and `was`, optionally clears `now`, and reserves `headroom_for` capacity for
+/// `was`'s live length (never copying stale peak `was.capacity()`).
 fn swap_twin<T>(now: &mut Vec<T>, was: &mut Vec<T>, clear: bool, floor: usize) {
     std::mem::swap(now, was);
     if clear { now.clear(); }

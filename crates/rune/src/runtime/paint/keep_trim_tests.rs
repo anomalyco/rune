@@ -818,3 +818,120 @@ fn bitpacked_scan_flags_preserve_fits_stamp_and_match_fresh_paint() {
         );
     }
 }
+
+#[test]
+fn large_instance_twins_settle_in_one_power_of_two_bucket_during_pan_and_trim() {
+    assert_eq!(std::mem::size_of::<Instance>(), 128);
+    assert_eq!(LARGE_ALLOC_BYTES, 128 * 1024);
+
+    // 1. Small/medium allocations (< 128 KiB) keep tight 1.125x headroom; large allocations
+    //    (>= 128 KiB) snap to coarse power-of-two buckets, remain monotonically non-decreasing,
+    //    and strictly obey Vec's isize::MAX byte cap without overflowing on 32-bit or huge inputs.
+    assert_eq!(headroom_for::<Instance>(500, 64), headroom_1_125(500, 64));
+    assert_eq!(headroom_for::<u32>(4_500, 64), headroom_1_125(4_500, 64));
+    assert_eq!(headroom_for::<Instance>(1_024, 64), 2_048);
+    for len in [140_000usize, 170_000, 195_000, 198_848] {
+        assert_eq!(headroom_for::<Instance>(len, 64), 262_144);
+    }
+    let mut prev_target = 0usize;
+    for len in 800..=1_200usize {
+        let target = headroom_for::<Instance>(len, 64);
+        let low_water = len + (len >> 5).max(16);
+        assert!(target >= prev_target, "headroom_for dipped at len={len}: {target} < {prev_target}");
+        assert!(target >= low_water, "headroom_for({len})={target} fell below low_water={low_water}");
+        prev_target = target;
+    }
+    let max_inst = (isize::MAX as usize) / std::mem::size_of::<Instance>();
+    let near_max = (max_inst / 2) + 1;
+    let capped_near = headroom_for::<Instance>(near_max, 64);
+    assert!(capped_near >= near_max && capped_near <= max_inst);
+    assert!(capped_near.checked_mul(std::mem::size_of::<Instance>()).is_some_and(|b| b <= isize::MAX as usize));
+    assert_eq!(headroom_for::<Instance>(usize::MAX, 64), max_inst);
+
+    // 2. Simulate a 120-frame pan populating real Instance and overlay/help/drop twins while
+    //    interleaving active trim_unused ticks every 30 frames. After both twins warm up (frame 2),
+    //    instances stay pinned at 262,144 and overlay/help/drop stay pinned at 256 with 0 reallocs.
+    let zero: Instance = bytemuck::Zeroable::zeroed();
+    let mut cur_inst: Vec<Instance> = Vec::new();
+    let mut cur_overlay: Vec<[f32; 4]> = Vec::new();
+    let mut cur_help: Vec<(NodeId, [f32; 4], usize, Option<usize>)> = Vec::new();
+    let mut cur_drop: Vec<(NodeId, [f32; 4], usize)> = Vec::new();
+    let mut k = PaintKeep::default();
+
+    cur_inst.resize(140_000, zero);
+    cur_overlay.resize(180, [0.0; 4]);
+    cur_help.resize(180, (NodeId(1), [0.0; 4], 0, None));
+    cur_drop.resize(180, (NodeId(1), [0.0; 4], 0));
+
+    let mut warmed_ptrs = None;
+    let mut post_warmup_reallocs = 0usize;
+    for frame in 1..=120usize {
+        let frame_len = if frame < 60 {
+            140_000 + (58_848 * frame) / 59
+        } else {
+            let phase = (frame - 60) % 20;
+            let tri = if phase <= 10 { phase } else { 20 - phase };
+            145_000 + tri * 5_000
+        };
+        let hit_len = 180 + (frame % 21);
+
+        std::mem::swap(&mut cur_inst, &mut k.instances);
+        cur_inst.clear();
+        reserve_twin_headroom(&mut cur_inst, k.instances.len(), 64);
+        swap_twin(&mut cur_overlay, &mut k.overlay, false, 32);
+        swap_twin(&mut cur_help, &mut k.help, false, 32);
+        swap_twin(&mut cur_drop, &mut k.drop, false, 32);
+        cur_overlay.clear();
+        cur_help.clear();
+        cur_drop.clear();
+
+        cur_inst.resize(frame_len, zero);
+        cur_overlay.resize(hit_len, [0.0; 4]);
+        cur_help.resize(hit_len, (NodeId(1), [0.0; 4], 0, None));
+        cur_drop.resize(hit_len, (NodeId(1), [0.0; 4], 0));
+
+        if frame % 30 == 0 {
+            shrink_live_vec(&mut cur_inst, 64, false);
+            let live_hits = [0, 0, cur_overlay.len(), cur_help.len(), cur_drop.len()];
+            k.rest_with_side_tables(64, cur_inst.len(), live_hits, 0, (0, 0, 0), false);
+        }
+
+        if frame >= 2 {
+            assert_eq!((cur_inst.capacity(), k.instances.capacity()), (262_144, 262_144));
+            assert_eq!((cur_overlay.capacity(), k.overlay.capacity()), (256, 256));
+            assert_eq!((cur_help.capacity(), k.help.capacity()), (256, 256));
+            assert_eq!((cur_drop.capacity(), k.drop.capacity()), (256, 256));
+            let pair = |a: usize, b: usize| if a <= b { (a, b) } else { (b, a) };
+            let ptrs = (
+                pair(cur_inst.as_ptr() as usize, k.instances.as_ptr() as usize),
+                pair(cur_overlay.as_ptr() as usize, k.overlay.as_ptr() as usize),
+                pair(cur_help.as_ptr() as usize, k.help.as_ptr() as usize),
+                pair(cur_drop.as_ptr() as usize, k.drop.as_ptr() as usize),
+            );
+            if let Some(expected) = warmed_ptrs {
+                if ptrs != expected {
+                    post_warmup_reallocs += 1;
+                }
+            } else {
+                warmed_ptrs = Some(ptrs);
+            }
+        }
+    }
+    assert_eq!(post_warmup_reallocs, 0, "expected 0 ping-pong reallocations across 120-frame pan + active trims");
+
+    // 3. Post-spike overshoot (524,288 -> 262,144) reclaims cleanly on active trim, and idle rest
+    //    (idle_rest = true) shrinks live instances to 1.0x and drops cleared twins to tight floors.
+    let live_len = cur_inst.len();
+    let live_hits = [0, 0, cur_overlay.len(), cur_help.len(), cur_drop.len()];
+    cur_inst.reserve_exact(524_288 - live_len);
+    k.instances.reserve_exact(524_288);
+    shrink_live_vec(&mut cur_inst, 64, false);
+    k.rest_with_side_tables(64, live_len, live_hits, 0, (0, 0, 0), false);
+    assert_eq!((cur_inst.capacity(), k.instances.capacity()), (262_144, 262_144));
+
+    shrink_live_vec(&mut cur_inst, 64, true);
+    k.rest_with_side_tables(64, live_len, live_hits, 0, (0, 0, 0), true);
+    assert_eq!(cur_inst.capacity(), live_len);
+    assert!(k.instances.capacity() <= 64);
+    assert!(k.overlay.capacity() <= 32 && k.help.capacity() <= 32 && k.drop.capacity() <= 32);
+}

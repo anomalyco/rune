@@ -251,7 +251,13 @@ impl RuntimeCore {
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
-        let live_hits = (self.hit.hits.len(), self.hit.wheel_hits.len());
+        let live_hits = [
+            self.hit.hits.len(),
+            self.hit.wheel_hits.len(),
+            self.hit.overlay_hits.len(),
+            self.hit.help_hits.len(),
+            self.hit.drop_hits.len(),
+        ];
         paint_keep::shrink_live_vec(&mut self.instances, 64, idle_rest);
         if self.track_marks && !self.marks.is_empty() {
             paint_keep::shrink_live_vec(&mut self.marks, 64, idle_rest);
