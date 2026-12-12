@@ -12,6 +12,7 @@ use super::{Area, InlineArea, MANY, MOST, RECTS, RectList, SCRATCH_MIN_CAP, SCRA
 mod fast;
 pub(super) mod flat_rect;
 mod layers;
+mod many_flat;
 #[path = "primitive_clusters.rs"]
 mod primitive_clusters;
 

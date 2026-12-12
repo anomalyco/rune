@@ -35,7 +35,8 @@ impl RuntimeCore {
             return;
         };
         let keep_rearm = bridge.wants_lazy_pose_arm()
-            && self.passthrough_scrollport_virtual_filling(&bridge);
+            && (self.passthrough_scrollport_virtual_filling(&bridge)
+                || self.passthrough_scrollport_sticky_clamped(&bridge));
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
             bridge.clear_base_stream();

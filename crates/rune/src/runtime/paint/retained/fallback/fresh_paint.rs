@@ -77,7 +77,7 @@ impl RuntimeCore {
             if let Some(c) = node.cold.get()
                 && (c.native_view.is_some()
                     || c.material.is_some()
-                    || c.sticky.is_some()
+                    || (c.sticky.is_some() && !self.is_phase_a_sticky_top_candidate(root_idx, j))
                     || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
                     || c.input
                         .as_deref()
