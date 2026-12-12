@@ -13,7 +13,7 @@ mod plan;
 mod solve;
 use eligibility::{
     arr_close, el_splice_blocker, move_slice_preserving_inputs, node_has_external_layout_dep,
-    rect_close, repair_child_keys,
+    node_subtree_spliceable, rect_close, repair_child_keys,
 };
 use solve::{
     UntouchedScan, has_definite_size, is_independent_subtree_container, mark_plans_dirty_to_root,
@@ -292,6 +292,7 @@ impl Measurement<'_> {
         let mut spine_nodes: Vec<(usize, usize)> = Vec::new();
         let mut spine_siblings: Vec<(usize, usize)> = Vec::new();
         let mut too_many_siblings = false;
+        let mut post_flatten_blocker: Option<RetainedFallbackReason> = None;
 
         let mut plan_cursor = 0usize;
         let mut old_idx = 0usize;
@@ -395,17 +396,33 @@ impl Measurement<'_> {
                 debug_assert_eq!(synced_slot, container_taffy);
                 plan.dirty = dirty;
                 plan.new_subtree_end = nodes.len();
-                if can_subtree {
-                    for n in &nodes[(new_container_idx + 1)..plan.new_subtree_end] {
-                        if node_has_external_layout_dep(n)
+                // Re-check newly flattened descendants because `bind_path` callbacks run during
+                // flatten and can inject children (such as virtual lists, inputs, or portals)
+                // that were not visible to `el_splice_blocker`.
+                for n in &nodes[(new_container_idx + 1)..plan.new_subtree_end] {
+                    if !node_subtree_spliceable(n)
+                        || n.text().is_some_and(|t| t.redacted)
+                        || self.retained.path_to_id.contains_key(n.path.as_str())
+                    {
+                        post_flatten_blocker.get_or_insert_with(|| {
+                            if n.input.is_some() || n.ime_cursor() {
+                                RetainedFallbackReason::FocusOrIme
+                            } else if self.retained.path_to_id.contains_key(n.path.as_str()) {
+                                RetainedFallbackReason::NestedRetained
+                            } else {
+                                RetainedFallbackReason::UnsupportedSubtree
+                            }
+                        });
+                        break;
+                    }
+                    if can_subtree
+                        && (node_has_external_layout_dep(n)
                             || n.text_spec().is_some_and(|t| {
                                 t.cold.trailing_last_line.is_some()
                                     || inline::has_auto_line_widgets(t)
-                            })
-                        {
-                            can_subtree = false;
-                            break;
-                        }
+                            }))
+                    {
+                        can_subtree = false;
                     }
                 }
                 old_idx = plan.subtree_end;
@@ -456,6 +473,23 @@ impl Measurement<'_> {
         self.memo.path_scratch = path_buf;
 
         taffy.finish_flatten();
+        if let Some(reason) = post_flatten_blocker {
+            mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, true);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            self.node_index.rebuild(self.nodes.len());
+            for (i, n) in self.nodes.iter().enumerate() {
+                self.node_index.insert(n.id, i);
+            }
+            nodes.clear();
+            *self.spare_nodes = nodes;
+            pending.clear();
+            reused.clear();
+            self.memo.pending_scratch = pending;
+            self.memo.reused_scratch = reused;
+            *self.layout = taffy;
+            self.retained.note_fallback(reason);
+            return SpliceOutcome::Fallback;
+        }
         let root_id = nodes[0].taffy;
         let can_subtree = can_subtree
             && !scan.has_external_dep

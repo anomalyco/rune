@@ -12,7 +12,7 @@ use rune_taffy::prelude::{CompactStyle, Position, Style};
 use crate::present::{ScrollChromeDriver, VerticalNativeBarSnapshot, VerticalNativeChromeSpec};
 use crate::{
     Anim, Color, Cx, Direction, El, Env, GrowthSpec, Live, RetainedFallbackReason, RetainedRegion,
-    Runtime, ScrollPos, ScrollSpec, Spring, TextStyle, col, el, row, text,
+    Runtime, ScrollPos, ScrollSpec, Spring, TextStyle, VirtualItems, col, el, row, text,
 };
 
 const DT: f64 = 1.0 / 60.0;
@@ -75,12 +75,45 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
         assert_eq!(a.scrolled.map(f32::to_bits), b.scrolled.map(f32::to_bits), "{label}: element scrolled at {i} ({:?})", a.path);
     }
 
+    // Rendered output parity: painted GPU instances must match byte-for-byte.
+    let (iso_inst, full_inst) = (rt_iso.instances(), rt_full.instances());
+    assert_eq!(iso_inst.len(), full_inst.len(), "{label}: painted instance count mismatch");
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(iso_inst),
+        bytemuck::cast_slice::<_, u8>(full_inst),
+        "{label}: painted instances mismatch",
+    );
+
+    // Hit-test parity across a viewport grid and visible element centers.
+    let (vw, vh) = iso_core.viewport;
+    let check_hit = |px: f32, py: f32| {
+        let (ha, hb) = (rt_iso.element_at(px, py), rt_full.element_at(px, py));
+        assert_eq!(ha, hb, "{label}: hit-test mismatch at ({px}, {py})");
+        if let (Some(pa), Some(pb)) = (ha, hb) {
+            assert_eq!(pa.rect().map(f32::to_bits), pb.rect().map(f32::to_bits), "{label}: hit rect at ({px}, {py})");
+            assert_eq!(pa.local().map(f32::to_bits), pb.local().map(f32::to_bits), "{label}: hit local at ({px}, {py})");
+        }
+    };
+    for gx in 0..5usize {
+        for gy in 0..5usize {
+            check_hit(vw * (gx as f32 + 0.5) / 5.0, vh * (gy as f32 + 0.5) / 5.0);
+        }
+    }
+    for e in &iso_els {
+        if e.rect[2] > 1.0 && e.rect[3] > 1.0 {
+            let (cx, cy) = (e.rect[0] + e.rect[2] * 0.5, e.rect[1] + e.rect[3] * 0.5);
+            if cx >= 0.0 && cx < vw && cy >= 0.0 && cy < vh {
+                check_hit(cx, cy);
+            }
+        }
+    }
+
     assert_eq!(rt_iso.a11y_json(), rt_full.a11y_json(), "{label}: a11y_json mismatch");
     assert_eq!(rt_iso.paint_keep_mismatches(), 0, "{label}: rt_iso PaintKeep mismatch");
     assert_eq!(rt_full.paint_keep_mismatches(), 0, "{label}: rt_full PaintKeep mismatch");
 }
 
-fn node_epoch_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> u64 {
+fn node_epoch_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> u32 {
     rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}")).epoch
 }
@@ -386,7 +419,6 @@ fn scroll_view_and_scroll_bar_splice_updates_thumb_metrics_wheel_routing_and_liv
     let thumb_h_12 = rt_iso.state.bar.thumb.get()[3];
     assert!(thumb_h_12 > 32.0, "12-row thumb should exceed min height: {thumb_h_12}");
 
-    // Launch smoothed `live_width` spring so `old_present_len` preservation is exercised mid-flight.
     rt_iso.state.bar.slot_w.set(24.0);
     rt_full.state.bar.slot_w.set(24.0);
     for _ in 0..2 {
@@ -410,7 +442,6 @@ fn scroll_view_and_scroll_bar_splice_updates_thumb_metrics_wheel_routing_and_liv
     assert!(mid_w > 8.0 && mid_w < 24.0, "smoothed live_width must keep in-flight Taffy length, got {mid_w}");
     assert_full_parity(&rt_iso, &rt_full, "bar grown");
 
-    // Wheel over `Position::Absolute` scrollbar track at x = 295 routes into the interior viewport.
     rt_iso.wheel(295.0, 100.0, -180.0);
     rt_full.wheel(295.0, 100.0, -180.0);
     for _ in 0..6 {
@@ -517,9 +548,10 @@ fn sticky_headers_splice_add_mutate_remove_and_rtl_preserve_paint_keep_and_layer
     assert_full_parity(&rt_iso, &rt_full, "sticky post-removal wheel");
 }
 
-// 5. `El::scroll_anchor` & `ScrollSpec::stick_bottom` + `.growth()` stack inside `RetainedRegion`.
+// 5. `El::scroll_anchor`, explicit `Keep`/`Hold` (`Tx::keep_on_screen`), `Reveal`
+//    (`Tx::scroll_into_view`), and `ScrollSpec::stick_bottom` + `.growth()` stack.
 #[test]
-fn scroll_anchor_and_stick_bottom_growth_stack_splice_matches_rebuild() {
+fn scroll_anchor_keep_reveal_and_stick_bottom_growth_stack_splice_matches_rebuild() {
     struct State {
         prepended: usize,
         expand_top: bool,
@@ -584,6 +616,7 @@ fn scroll_anchor_and_stick_bottom_growth_stack_splice_matches_rebuild() {
     assert_full_parity(&rt_iso, &rt_full, "anchor+growth settled");
 
     let views_before = views_iso.load(Ordering::Relaxed);
+    // Splice 1: automatic `El::scroll_anchor` + `stick_bottom` `.growth()` append.
     rt_iso.update_retained(|s, _| {
         s.prepended = 4;
         s.expand_top = true;
@@ -597,7 +630,6 @@ fn scroll_anchor_and_stick_bottom_growth_stack_splice_matches_rebuild() {
         rt_full.frame(DT);
         assert_full_parity(&rt_iso, &rt_full, &format!("anchor+growth frame {step}"));
     }
-
     assert_eq!(rt_iso.retained_stats().splices, 1);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
     assert_eq!(views_iso.load(Ordering::Relaxed), views_before);
@@ -606,12 +638,59 @@ fn scroll_anchor_and_stick_bottom_growth_stack_splice_matches_rebuild() {
     let g_state = scroll_state_by_key(&rt_iso, "growth-vp");
     assert!(g_state.pinned(), "stick_bottom growth stack must stay pinned");
     assert!((g_state.offset - g_state.max).abs() < 0.5);
+
+    // Splice 2: explicit `Tx::keep_on_screen` (Keep/Hold) overrides default top anchor across splice.
+    let kept_y_before = el_rect_by_key(&rt_iso, "a-10")[1];
+    rt_iso.update_retained(|s, tx| {
+        s.prepended = 6;
+        tx.keep_on_screen("a-10");
+        s.anchor_region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.prepended = 6;
+        tx.keep_on_screen("a-10");
+    });
+    for step in 0..8 {
+        rt_iso.frame(DT);
+        rt_full.frame(DT);
+        assert_full_parity(&rt_iso, &rt_full, &format!("keep_on_screen frame {step}"));
+    }
+    assert_eq!(rt_iso.retained_stats().splices, 2);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+    let kept_y_after = el_rect_by_key(&rt_iso, "a-10")[1];
+    assert!((kept_y_after - kept_y_before).abs() < 0.5, "kept a-10 y drifted: {kept_y_before} -> {kept_y_after}");
+
+    // Splice 3: explicit `Tx::scroll_into_view` (Reveal) scrolls offscreen tail row into view.
+    rt_iso.update_retained(|s, tx| {
+        tx.scroll_into_view("a-23");
+        s.anchor_region.invalidate();
+    });
+    rt_full.update(|_, tx| tx.scroll_into_view("a-23"));
+    for step in 0..45 {
+        rt_iso.frame(DT);
+        rt_full.frame(DT);
+        assert_full_parity(&rt_iso, &rt_full, &format!("reveal frame {step}"));
+    }
+    assert_eq!(rt_iso.retained_stats().splices, 3);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+    assert_eq!(views_iso.load(Ordering::Relaxed), views_before);
+    let rev = el_rect_by_key(&rt_iso, "a-23");
+    assert!(rev[1] >= -0.5 && rev[1] + rev[3] <= 200.5, "revealed a-23 must be inside viewport: {rev:?}");
+}
+
+struct StubItems(Cell<u64>);
+
+impl VirtualItems for StubItems {
+    fn version(&self) -> u64 { self.0.get() }
+    fn keys(&self) -> Vec<String> { vec!["i0".to_owned(), "i1".to_owned()] }
+    fn build(&self, key: &str) -> El { el().size(40.0, 20.0).child(text(key.to_owned())) }
 }
 
 // 6. Fail-closed negative guards: host `.scroll()`, host `.sticky_top()`, `Position::Static` host
-//    with absolute child, unscrolled auto-height bounds escape, and interior `virtual_rows`.
+//    with absolute child, unscrolled auto-height bounds escape, direct `virtual_rows` /
+//    `virtual_items`, and `bind_path`-injected virtual lists.
 #[test]
-fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_virtual_rows() {
+fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_virtuals() {
     for host_sticky in [false, true] {
         struct HostGuardState { tick: u32, host_sticky: bool, region: RetainedRegion }
         fn host_view(s: &HostGuardState, _: &mut Cx<HostGuardState>) -> El {
@@ -629,6 +708,7 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
         rt.update_retained(|s, tx| { s.tick = 1; tx.instant(); s.region.invalidate(); });
         rt.frame(DT);
         assert_eq!(rt.retained_stats().splices, 0, "host_sticky={host_sticky} must not splice");
+        assert_eq!(rt.retained_stats().fallbacks, 1);
         assert_eq!(rt.retained_stats().last_fallback, Some(RetainedFallbackReason::UnsupportedSubtree));
     }
 
@@ -665,6 +745,8 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
         assert_full_parity(&rt_iso, &rt_full, "static host abs child");
     }
 
+    // Unscrolled auto-height RetainedRegion inside a column: growing child height (30 -> 90)
+    // shifts sibling scroll viewport and forces LayoutBoundsChanged without mutating ScrollState.
     {
         struct AutoState { tall: bool, region: RetainedRegion }
         fn auto_view(s: &AutoState, _: &mut Cx<AutoState>) -> El {
@@ -673,38 +755,74 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
             }).w(200.0);
             let sib_scroll = col().key("sib-vp").size(200.0, 120.0).scroll(ScrollSpec::default())
                 .children((0..20usize).map(|i| el().key(format!("sr-{i}")).w_full().h(24.0)));
-            row().size(420.0, 200.0).child(auto_host).child(sib_scroll)
+            col().size(240.0, 260.0).child(auto_host).child(sib_scroll)
         }
-        let mut rt = Runtime::new(AutoState { tall: false, region: RetainedRegion::new() }, auto_view, (420.0, 200.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(AutoState { tall: false, region: RetainedRegion::new() }, auto_view, (240.0, 260.0), Env::new(true, 1.0));
         rt.frame(0.0);
+        assert_eq!(el_rect_by_key(&rt, "sib-vp")[1], 30.0);
         rt.update(|_, tx| tx.scroll_to_instant("sib-vp", 0.0, 150.0));
         rt.frame(DT);
         let offset_before = scroll_state_by_key(&rt, "sib-vp").offset;
         rt.update_retained(|s, tx| { s.tall = true; tx.instant(); s.region.invalidate(); });
         rt.frame(DT);
+        assert_eq!(rt.retained_stats().splices, 0);
+        assert_eq!(rt.retained_stats().fallbacks, 1);
         assert_eq!(rt.retained_stats().last_fallback, Some(RetainedFallbackReason::LayoutBoundsChanged));
+        assert_eq!(el_rect_by_key(&rt, "sib-vp")[1], 90.0, "auto-height host must actually grow and shift sibling");
         assert_eq!(scroll_state_by_key(&rt, "sib-vp").offset.to_bits(), offset_before.to_bits());
     }
 
-    {
-        struct VirtState { count: usize, region: RetainedRegion }
+    // Interior `virtual_rows`, `virtual_items`, and `bind_path`-injected virtual lists all fail
+    // closed with UnsupportedSubtree until Phase 2.
+    for mode in 0u8..4 {
+        struct VirtState { mode: u8, active: bool, items: Rc<StubItems>, region: RetainedRegion }
+        fn make_vrows() -> El {
+            col().key("vlist").w_full().virtual_rows(
+                40, 24.0,
+                |_: &VirtState, i| Cow::Owned(format!("vr-{i}")),
+                |_: &VirtState, i| el().w_full().h(24.0).child(text(format!("V{i}"))),
+            )
+        }
         fn virt_view(s: &VirtState, _: &mut Cx<VirtState>) -> El {
             let host = s.region.view("virt-host", |s: &VirtState, _| {
-                col().key("vvp").w_full().h_full().scroll(ScrollSpec::default()).child(
-                    col().key("vlist").w_full().virtual_rows(
-                        s.count, 24.0,
-                        |_: &VirtState, i| Cow::Owned(format!("vr-{i}")),
-                        |_: &VirtState, i| el().w_full().h(24.0).child(text(format!("V{i}"))),
-                    ),
-                )
+                match s.mode {
+                    0 => col().key("vvp").w_full().h_full().scroll(ScrollSpec::default()).child(make_vrows()),
+                    1 => el().key("vitems").w_full().h_full().virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>),
+                    2 => {
+                        let inject = s.active;
+                        col().key("bvp").w_full().h_full().scroll(ScrollSpec::default()).bind_path(move |_, patch| {
+                            if inject { patch.child(make_vrows()); }
+                        })
+                    }
+                    _ => {
+                        let (inject, items) = (s.active, Rc::clone(&s.items));
+                        col().key("bivp").w_full().h_full().bind_path(move |_, patch| {
+                            if inject {
+                                patch.child(el().key("bvitems").w_full().h_full().virtual_items(Rc::clone(&items) as Rc<dyn VirtualItems>));
+                            }
+                        })
+                    }
+                }
             }).size(240.0, 160.0);
             col().size(300.0, 200.0).child(host)
         }
-        let mut rt = Runtime::new(VirtState { count: 40, region: RetainedRegion::new() }, virt_view, (300.0, 200.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            VirtState { mode, active: false, items: Rc::new(StubItems(Cell::new(1))), region: RetainedRegion::new() },
+            virt_view, (300.0, 200.0), Env::new(true, 1.0),
+        );
         rt.frame(0.0);
-        rt.update_retained(|s, tx| { s.count = 45; tx.instant(); s.region.invalidate(); });
+        rt.update_retained(|s, tx| {
+            s.active = true;
+            tx.instant();
+            s.region.invalidate();
+        });
         rt.frame(DT);
-        assert_eq!(rt.retained_stats().splices, 0);
-        assert_eq!(rt.retained_stats().last_fallback, Some(RetainedFallbackReason::UnsupportedSubtree));
+        assert_eq!(rt.retained_stats().splices, 0, "mode={mode} must not splice");
+        assert_eq!(rt.retained_stats().fallbacks, 1, "mode={mode} must record fallback");
+        assert_eq!(
+            rt.retained_stats().last_fallback,
+            Some(RetainedFallbackReason::UnsupportedSubtree),
+            "mode={mode} must fail closed with UnsupportedSubtree",
+        );
     }
 }
