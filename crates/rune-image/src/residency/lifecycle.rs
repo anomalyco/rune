@@ -25,11 +25,11 @@ pub fn touch_or_promote_head(
     let key = HeadKey { scope, source_id };
     let promote_ctrl = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = c
+        let Some((state, alloc_id)) = c
             .heads
             .get(&key)
             .filter(|r| r.generation == generation)
-            .map(|r| r.state)
+            .map(|r| (r.state, r.alloc_id))
         else {
             return HeadLookup::Missing;
         };
@@ -38,7 +38,7 @@ pub fn touch_or_promote_head(
                 let touch = c.next_clock();
                 c.set_head_state(key, HeadState::Resident, Some(touch));
                 c.note_drawn(key, atlas_id);
-                return HeadLookup::Resident;
+                return HeadLookup::Resident(alloc_id);
             }
             HeadState::Volatile => {
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -63,13 +63,17 @@ pub fn touch_or_promote_head(
     let result = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if intact {
-            let matches = c.heads.get(&key).is_some_and(|r| r.generation == generation);
-            if matches {
+            let alloc_id = c
+                .heads
+                .get(&key)
+                .filter(|r| r.generation == generation)
+                .map(|r| r.alloc_id);
+            if let Some(alloc_id) = alloc_id {
                 let touch = c.next_clock();
                 c.set_head_state(key, HeadState::Resident, Some(touch));
                 c.note_drawn(key, atlas_id);
                 let _excess = c.enforce_locked(Some(key), &mut actions);
-                HeadLookup::Resident
+                HeadLookup::Resident(alloc_id)
             } else {
                 HeadLookup::Missing
             }

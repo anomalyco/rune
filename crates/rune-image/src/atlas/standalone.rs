@@ -119,6 +119,7 @@ impl ImageAtlas {
         mh: u32,
         limit: u32,
         generation: u64,
+        gpu_alloc_id: u64,
         gamut: ColorGamut,
         data: Option<FrameData>,
         pre_uploaded: bool,
@@ -134,6 +135,7 @@ impl ImageAtlas {
             mip_count: mip_count as u32,
             gamut,
             generation,
+            gpu_alloc_id,
             level_bytes,
         };
         let key = (pixels.id, level);
@@ -166,6 +168,7 @@ impl ImageAtlas {
                     w: mw,
                     h: mh,
                     generation: 0,
+                    gpu_alloc_id: 0,
                     upload_rev: 0,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
@@ -182,7 +185,7 @@ impl ImageAtlas {
         let meta_changed = self.pages[page_idx].standalone_meta() != Some(meta);
         let need_update = {
             let slot = self.slots.get(&key).unwrap();
-            slot.generation != generation || meta_changed
+            slot.generation != generation || slot.gpu_alloc_id != gpu_alloc_id || meta_changed
         };
         if need_update {
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
@@ -190,6 +193,7 @@ impl ImageAtlas {
             let slot = self.slots.get_mut(&key).unwrap();
             slot.upload_rev = upload_rev;
             slot.generation = generation;
+            slot.gpu_alloc_id = gpu_alloc_id;
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
@@ -235,7 +239,7 @@ impl ImageAtlas {
             gamut,
             linear: false,
         };
-        let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+        let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id, limit, placed });
         self.sync_gauge();
         Some((placed, None, held))
     }
@@ -272,7 +276,7 @@ impl ImageAtlas {
                 gamut,
                 linear: false,
             };
-            let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+            let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
             return Some((placed, None, held));
         }
@@ -286,6 +290,7 @@ impl ImageAtlas {
                 mh,
                 limit,
                 generation,
+                0,
                 gamut,
                 None,
                 true,

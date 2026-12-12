@@ -93,6 +93,7 @@ impl ImageAtlas {
                     w: mw,
                     h: mh,
                     generation: 0,
+                    gpu_alloc_id: 0,
                     upload_rev: 0,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
@@ -109,7 +110,7 @@ impl ImageAtlas {
         let meta_changed = self.pages[page_idx].block_meta() != Some(meta);
         let need_update = {
             let slot = self.slots.get(&key).unwrap();
-            slot.generation != generation || meta_changed
+            slot.generation != generation || slot.gpu_alloc_id != meta.gpu_alloc_id || meta_changed
         };
         if need_update {
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
@@ -117,6 +118,7 @@ impl ImageAtlas {
             let slot = self.slots.get_mut(&key).unwrap();
             slot.upload_rev = upload_rev;
             slot.generation = generation;
+            slot.gpu_alloc_id = meta.gpu_alloc_id;
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
@@ -162,7 +164,7 @@ impl ImageAtlas {
             gamut,
             linear: !meta.srgb,
         };
-        let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+        let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: meta.gpu_alloc_id, limit, placed });
         self.sync_gauge();
         Some((placed, None, held))
     }
@@ -212,6 +214,7 @@ impl ImageAtlas {
             level_bytes,
             total_block_bytes: blocks.total_bytes,
             generation,
+            gpu_alloc_id: 0,
             max_alloc: blocks.max_alloc,
         };
         let key = (pixels.id, level);
@@ -239,6 +242,7 @@ impl ImageAtlas {
                     w: mw,
                     h: mh,
                     generation: 0,
+                    gpu_alloc_id: 0,
                     upload_rev: 0,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
@@ -255,7 +259,7 @@ impl ImageAtlas {
         let meta_changed = self.pages[page_idx].block_meta() != Some(meta);
         let need_update = {
             let slot = self.slots.get(&key).unwrap();
-            slot.generation != generation || meta_changed
+            slot.generation != generation || slot.gpu_alloc_id != meta.gpu_alloc_id || meta_changed
         };
         if need_update {
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
@@ -263,6 +267,7 @@ impl ImageAtlas {
             let slot = self.slots.get_mut(&key).unwrap();
             slot.upload_rev = upload_rev;
             slot.generation = generation;
+            slot.gpu_alloc_id = meta.gpu_alloc_id;
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
@@ -301,7 +306,7 @@ impl ImageAtlas {
             gamut,
             linear: !blocks.srgb,
         };
-        let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+        let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         self.sync_gauge();
         Some((placed, None, held))
     }
@@ -354,7 +359,7 @@ impl ImageAtlas {
                 gamut,
                 linear: !bmeta.srgb,
             };
-            let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+            let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
             return Some((placed, None, held));
         }
@@ -371,6 +376,7 @@ impl ImageAtlas {
                 level_bytes: bmeta.level_byte_len(handle.meta.size, level),
                 total_block_bytes: bmeta.total_block_bytes,
                 generation,
+                gpu_alloc_id: 0,
                 max_alloc: bmeta.max_alloc,
             };
             let page = self.allocate_block_page(mw, mh, meta);
@@ -387,6 +393,7 @@ impl ImageAtlas {
                     w: mw,
                     h: mh,
                     generation,
+                    gpu_alloc_id: 0,
                     upload_rev,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
@@ -405,7 +412,7 @@ impl ImageAtlas {
                 gamut,
                 linear: !bmeta.srgb,
             };
-            let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+            let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
             return Some((placed, None, held));
         }

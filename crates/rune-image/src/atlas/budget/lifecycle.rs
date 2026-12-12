@@ -53,9 +53,9 @@ impl ImageAtlas {
         }
 
         // Unmanaged `Pixels` shelves stay governed by the legacy atlas slot/byte/page caps even
-        // while a process-wide GPU residency budget is active; skip completely in O(1) when none
-        // exist (e.g. a pure `ImageCache` photo grid).
-        if self.unmanaged_slot_count > 0 {
+        // while a process-wide GPU residency budget is active; iterate ONLY the disjoint
+        // `unmanaged_slots` / `unmanaged_pages` indices so budgeted slots/pages are never scanned.
+        if !self.unmanaged_slots.is_empty() || !self.unmanaged_pages.is_empty() {
             self.reap_unmanaged_slots(frame, &mut maybe_empty);
             self.enforce_unmanaged_bounds(&mut maybe_empty);
         }
@@ -194,13 +194,20 @@ impl ImageAtlas {
     }
 
     fn reap_unmanaged_slots(&mut self, frame: u64, maybe_empty: &mut Vec<usize>) {
+        if self.unmanaged_slots.is_empty() {
+            return;
+        }
         let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
-        let Self { pages, slots, .. } = self;
-        let mut removed_unmanaged = 0usize;
-        slots.retain(pages, |_, s, pages| {
-            let page = &pages[s.page];
+        let mut to_remove: Vec<crate::slots::SlotKey> = Vec::new();
+        for &key in &self.unmanaged_slots {
+            let Some(s) = self.slots.get(&key) else {
+                to_remove.push(key);
+                continue;
+            };
+            let page = &self.pages[s.page];
             if page.is_standalone_image() || page.is_tail_page() {
-                return true;
+                to_remove.push(key);
+                continue;
             }
             let keep = s.touched
                 || (s.live.strong_count() > 0
@@ -211,17 +218,19 @@ impl ImageAtlas {
                         page.touched
                     });
             if !keep {
-                pages[s.page].free_rect(s.x, s.y, s.w);
-                removed_unmanaged += 1;
-                if pages[s.page].live_slots == 0 {
+                to_remove.push(key);
+            }
+        }
+        for key in to_remove {
+            self.unmanaged_slots.remove(&key);
+            if let Some(s) = self.slots.remove(&mut self.pages, &key) {
+                let page = &mut self.pages[s.page];
+                page.free_rect(s.x, s.y, s.w);
+                if page.live_slots == 0 {
                     maybe_empty.push(s.page);
                 }
+                self.budget_pages_dirty = true;
             }
-            keep
-        });
-        if removed_unmanaged > 0 {
-            self.unmanaged_slot_count = self.unmanaged_slot_count.saturating_sub(removed_unmanaged);
-            self.budget_pages_dirty = true;
         }
     }
 
@@ -253,6 +262,7 @@ impl ImageAtlas {
             }
             keep
         });
+        self.rebuild_budget_indices();
         let mut maybe_empty = Vec::new();
         self.enforce_unmanaged_bounds(&mut maybe_empty);
         self.retain_starts();
@@ -297,10 +307,20 @@ impl ImageAtlas {
     }
 
     fn enforce_unmanaged_bounds(&mut self, maybe_empty: &mut Vec<usize>) {
-        let is_unmanaged = |p: &ImagePage| !p.is_standalone_image() && !p.is_tail_page();
-        let mut slots: usize = self.pages.iter().filter(|p| is_unmanaged(p)).map(|p| p.live_slots).sum();
-        let mut bytes: usize = self.pages.iter().filter(|p| is_unmanaged(p)).map(ImagePage::pixel_bytes).sum();
-        let mut active: usize = self.pages.iter().filter(|p| is_unmanaged(p) && p.is_active()).count();
+        if self.unmanaged_pages.is_empty() && self.unmanaged_slots.is_empty() {
+            return;
+        }
+        let mut slots = 0usize;
+        let mut bytes = 0usize;
+        let mut active = 0usize;
+        for &idx in &self.unmanaged_pages {
+            let Some(p) = self.pages.get(idx) else { continue };
+            if !p.is_standalone_image() && !p.is_tail_page() {
+                slots += p.live_slots;
+                bytes += p.pixel_bytes();
+                active += usize::from(p.is_active());
+            }
+        }
         let over = |slots: usize, bytes: usize, active: usize| {
             slots > IMAGE_ATLAS_MAX_SLOTS
                 || bytes > IMAGE_ATLAS_MAX_BYTES
@@ -309,11 +329,13 @@ impl ImageAtlas {
         if !over(slots, bytes, active) {
             return;
         }
-        let mut evictable: Vec<((u64, usize), u64)> = self
-            .slots
+        let mut evictable: Vec<(crate::slots::SlotKey, u64)> = self
+            .unmanaged_slots
             .iter()
-            .filter(|(_, s)| !s.touched && is_unmanaged(&self.pages[s.page]))
-            .map(|(&k, s)| (k, s.last_frame))
+            .filter_map(|&k| {
+                let s = self.slots.get(&k)?;
+                (!s.touched).then_some((k, s.last_frame))
+            })
             .collect();
         evictable.sort_unstable_by_key(|&(k, last)| (last, k));
         let deferred = self.deferred_pages();
@@ -322,35 +344,42 @@ impl ImageAtlas {
                 break;
             }
             if let Some(s) = self.remove_indexed_slot(&key) {
-                slots -= 1;
+                slots = slots.saturating_sub(1);
                 let page = &mut self.pages[s.page];
                 page.free_rect(s.x, s.y, s.w);
                 if !deferred.get(s.page).copied().unwrap_or(false) && page.live_slots == 0 {
-                    bytes -= page.pixel_bytes();
-                    active -= usize::from(page.is_active());
+                    bytes = bytes.saturating_sub(page.pixel_bytes());
+                    active = active.saturating_sub(usize::from(page.is_active()));
                     maybe_empty.push(s.page);
                 }
             }
         }
         if bytes > IMAGE_ATLAS_MAX_BYTES {
-            for i in 0..self.pages.len() {
-                if is_unmanaged(&self.pages[i]) {
-                    let prev_h = self.pages[i].height;
-                    self.pages[i].shrink_to_fit_rows();
-                    if self.pages[i].height != prev_h {
+            let page_indices: Vec<usize> = self.unmanaged_pages.iter().copied().collect();
+            for i in page_indices {
+                if let Some(page) = self.pages.get_mut(i)
+                    && !page.is_standalone_image()
+                    && !page.is_tail_page()
+                {
+                    let prev_h = page.height;
+                    page.shrink_to_fit_rows();
+                    if page.height != prev_h {
                         self.mark_page_dirty(i);
                         self.budget_pages_dirty = true;
                     }
                 }
             }
         }
-        if self.pages.len() > IMAGE_ATLAS_MAX_PAGES
-            && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
+        if self.unmanaged_pages.len() > IMAGE_ATLAS_MAX_PAGES
+            && self
+                .unmanaged_pages
+                .iter()
+                .filter(|&&i| i < IMAGE_ATLAS_MAX_PAGES)
+                .any(|&i| self.pages.get(i).is_some_and(ImagePage::has_free_space))
         {
-            for slot in self.slots.values_mut() {
-                if slot.page >= IMAGE_ATLAS_MAX_PAGES
-                    && !self.pages[slot.page].is_standalone_image()
-                    && !self.pages[slot.page].is_tail_page()
+            for &key in &self.unmanaged_slots {
+                if let Some(slot) = self.slots.get_mut(&key)
+                    && slot.page >= IMAGE_ATLAS_MAX_PAGES
                 {
                     slot.relocate = true;
                 }

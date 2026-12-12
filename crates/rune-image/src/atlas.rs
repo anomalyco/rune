@@ -1,6 +1,6 @@
 //! CPU/GPU page-backed RGBA atlas (`ImageAtlas`) placing `Pixels` slots across frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -12,6 +12,7 @@ use crate::slots::{Slot, Slots};
 mod allocate;
 mod blocks;
 mod budget;
+mod index;
 mod lifecycle;
 mod standalone;
 mod tail;
@@ -90,6 +91,7 @@ pub struct Held {
     id: u64,
     level: usize,
     generation: u64,
+    gpu_alloc_id: u64,
     limit: u32,
     placed: Placed,
 }
@@ -160,8 +162,11 @@ pub struct ImageAtlas {
     pub(super) shared_tail_pages: HashMap<(u64, u64), usize>,
     /// Per-atlas cursor into `residency`'s monotonic eviction/drop event ring.
     pub(super) residency_event_cursor: u64,
-    /// Count of live unmanaged (`Pixels` / non-head / non-tail) slots in this atlas.
-    pub(super) unmanaged_slot_count: usize,
+    /// Disjoint index of live unmanaged (`Pixels` / non-head / non-tail) slots so budgeted
+    /// `end_frame` never scans budgeted slots even when unmanaged shelf images coexist (#6505).
+    pub(super) unmanaged_slots: HashSet<crate::slots::SlotKey>,
+    /// Disjoint index of active unmanaged page indices.
+    pub(super) unmanaged_pages: HashSet<usize>,
     /// Whether fallback per-atlas tail pages or unmanaged pages changed since last `sync_budget_pages`.
     pub(super) budget_pages_dirty: bool,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
@@ -198,225 +203,6 @@ impl ImageAtlas {
     #[inline]
     pub fn animated_images_paused(&self) -> bool {
         self.anim_clock.is_paused()
-    }
-
-    /// Queues `index` in `self.dirty_pages` (deduplicated) and advances `dirty_epoch`.
-    #[inline]
-    pub(super) fn mark_page_dirty(&mut self, index: usize) {
-        if let Some(page) = self.pages.get_mut(index) {
-            if !page.dirty_queued {
-                page.dirty_queued = true;
-                self.dirty_pages.push(index);
-            }
-            self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
-        }
-    }
-
-    /// Monotonic epoch advanced whenever any page's content, binding, or active state changes.
-    #[doc(hidden)]
-    #[inline]
-    pub fn dirty_epoch(&self) -> u64 {
-        self.dirty_epoch
-    }
-
-    /// Monotonic epoch advanced on `invalidate()`, `clear()`, or full-atlas resyncs.
-    #[doc(hidden)]
-    #[inline]
-    pub fn full_sync_epoch(&self) -> u64 {
-        self.full_sync_epoch
-    }
-
-    /// Drains the page indices changed since the last GPU upload into `out` in O(dirty) time.
-    #[doc(hidden)]
-    pub fn take_dirty_pages(&mut self, out: &mut Vec<usize>) {
-        out.clear();
-        for index in self.dirty_pages.drain(..) {
-            if let Some(page) = self.pages.get_mut(index) {
-                page.dirty_queued = false;
-                out.push(index);
-            }
-        }
-    }
-
-    /// Total slot-table scan visits performed on this atlas (test hook for O(visible) assertions).
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub fn slot_visits(&self) -> usize {
-        self.slots.visits()
-    }
-
-    #[inline]
-    pub(super) fn touch_page(&mut self, page_idx: usize) {
-        if let Some(page) = self.pages.get_mut(page_idx)
-            && !page.touched
-        {
-            page.touched = true;
-            self.touched_pages.push(page_idx);
-        }
-    }
-
-    #[inline]
-    pub(super) fn touch_slot_key(&mut self, key: crate::slots::SlotKey) -> Option<usize> {
-        let frame = self.frame;
-        let (was_touched, page_idx) = {
-            let slot = self.slots.get_mut(&key)?;
-            let was = slot.touched;
-            slot.touched = true;
-            slot.last_frame = frame;
-            (was, slot.page)
-        };
-        if !was_touched {
-            self.touched_slots.push(key);
-        }
-        self.touch_page(page_idx);
-        Some(page_idx)
-    }
-
-    fn index_slot_kind(&mut self, key: crate::slots::SlotKey, page_idx: usize) {
-        let Some(page) = self.pages.get(page_idx) else { return };
-        if page.is_standalone_image() {
-            let list = self.head_slots_by_source.entry(key.0).or_default();
-            if !list.contains(&key.1) {
-                list.push(key.1);
-            }
-        } else if page.is_tail_page() {
-            let list = self.tail_slots_by_source.entry(key.0).or_default();
-            if !list.contains(&key.1) {
-                list.push(key.1);
-            }
-        } else {
-            self.unmanaged_slot_count = self.unmanaged_slot_count.saturating_add(1);
-            self.budget_pages_dirty = true;
-        }
-    }
-
-    fn unindex_slot_kind(&mut self, key: crate::slots::SlotKey, page_idx: usize) {
-        let Some(page) = self.pages.get(page_idx) else { return };
-        if page.is_standalone_image() {
-            if let Some(list) = self.head_slots_by_source.get_mut(&key.0) {
-                list.retain(|&lv| lv != key.1);
-                if list.is_empty() {
-                    self.head_slots_by_source.remove(&key.0);
-                }
-            }
-        } else if page.is_tail_page() {
-            if let Some(list) = self.tail_slots_by_source.get_mut(&key.0) {
-                list.retain(|&lv| lv != key.1);
-                if list.is_empty() {
-                    self.tail_slots_by_source.remove(&key.0);
-                }
-            }
-        } else {
-            self.unmanaged_slot_count = self.unmanaged_slot_count.saturating_sub(1);
-            self.budget_pages_dirty = true;
-        }
-    }
-
-    pub(super) fn insert_indexed_slot(&mut self, key: crate::slots::SlotKey, slot: Slot) {
-        let new_page = slot.page;
-        let touched = slot.touched;
-        if let Some(old) = self.slots.remove(&mut self.pages, &key) {
-            self.unindex_slot_kind(key, old.page);
-        }
-        self.slots.insert(&mut self.pages, key, slot);
-        self.index_slot_kind(key, new_page);
-        if touched {
-            self.touched_slots.push(key);
-            self.touch_page(new_page);
-        }
-    }
-
-    pub(super) fn remove_indexed_slot(&mut self, key: &crate::slots::SlotKey) -> Option<Slot> {
-        let old = self.slots.remove(&mut self.pages, key)?;
-        self.unindex_slot_kind(*key, old.page);
-        Some(old)
-    }
-
-    pub(super) fn pop_free_page(&mut self) -> Option<usize> {
-        while let Some(idx) = self.free_pages.pop() {
-            if idx < self.pages.len()
-                && !self.pages[idx].is_active()
-                && !self.is_budget_page_deferred(idx)
-            {
-                return Some(idx);
-            }
-        }
-        None
-    }
-
-    pub(super) fn empty_page_at(&mut self, index: usize) {
-        let Some(page) = self.pages.get(index) else { return };
-        if !page.is_active() {
-            return;
-        }
-        if let Some(shared) = page.shared_tail_ref() {
-            let key = (shared.device_key, shared.tail_page_id);
-            if self.shared_tail_pages.get(&key).copied() == Some(index) {
-                self.shared_tail_pages.remove(&key);
-            }
-        } else if page.is_tail_page() || !page.is_standalone_image() {
-            self.budget_pages_dirty = true;
-        }
-        self.pages[index].empty();
-        self.free_pages.push(index);
-        self.mark_page_dirty(index);
-    }
-
-    /// Rebuilds the O(1) source/free/shown indices after a full-retain maintenance pass
-    /// (`rest`, `trim_unused`, non-budgeted `end_frame`, or event-ring overflow resync).
-    pub(super) fn rebuild_budget_indices(&mut self) {
-        self.head_slots_by_source.clear();
-        self.tail_slots_by_source.clear();
-        self.shared_tail_pages.clear();
-        self.free_pages.clear();
-        self.shown_slots.clear();
-        self.touched_slots.clear();
-        self.shown_pages.clear();
-        self.touched_pages.clear();
-        self.unmanaged_slot_count = 0;
-        self.has_cpu_page_data = false;
-        for (idx, page) in self.pages.iter().enumerate() {
-            if !page.is_active() {
-                self.free_pages.push(idx);
-                continue;
-            }
-            if !page.data().is_empty() || !page.deferred_gpu_only_releases.is_empty() {
-                self.has_cpu_page_data = true;
-            }
-            if let Some(shared) = page.shared_tail_ref() {
-                self.shared_tail_pages
-                    .insert((shared.device_key, shared.tail_page_id), idx);
-            }
-            if page.shown {
-                self.shown_pages.push(idx);
-            }
-            if page.touched {
-                self.touched_pages.push(idx);
-            }
-        }
-        for (&key, slot) in self.slots.iter() {
-            let page = &self.pages[slot.page];
-            if page.is_standalone_image() {
-                let list = self.head_slots_by_source.entry(key.0).or_default();
-                if !list.contains(&key.1) {
-                    list.push(key.1);
-                }
-            } else if page.is_tail_page() {
-                let list = self.tail_slots_by_source.entry(key.0).or_default();
-                if !list.contains(&key.1) {
-                    list.push(key.1);
-                }
-            } else {
-                self.unmanaged_slot_count = self.unmanaged_slot_count.saturating_add(1);
-            }
-            if slot.shown {
-                self.shown_slots.push(key);
-            }
-            if slot.touched {
-                self.touched_slots.push(key);
-            }
-        }
-        self.budget_pages_dirty = true;
     }
 
     /// Associates this atlas with a live off-UI-thread GPU upload worker (`Some(device_key)`) or
@@ -514,7 +300,7 @@ impl ImageAtlas {
                 slot.last_frame = self.frame;
                 let page_idx = slot.page;
                 let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: page_idx, premultiplied: false, gamut: slot.gamut, linear: false };
-                let held = Some(Held { id: pixels.id, level: 0, generation: slot.generation, limit, placed });
+                let held = Some(Held { id: pixels.id, level: 0, generation: slot.generation, gpu_alloc_id: 0, limit, placed });
                 if !was_touched {
                     self.touched_slots.push((pixels.id, 0));
                 }
@@ -685,6 +471,7 @@ impl ImageAtlas {
                         mh,
                         limit,
                         generation,
+                        0,
                         decoded.gamut,
                         Some(data),
                         pre,
@@ -706,6 +493,7 @@ impl ImageAtlas {
                         mh,
                         limit,
                         generation,
+                        0,
                         decoded.gamut,
                         Some(data),
                         pre,
@@ -808,7 +596,7 @@ impl ImageAtlas {
                         slot.last_frame = self.frame;
                         let page_idx = slot.page;
                         let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: true, gamut, linear: false };
-                        let held = (!slot.relocate).then_some(Held { id: pixels.id, level, generation, limit, placed });
+                        let held = (!slot.relocate).then_some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
                         if !was_touched {
                             self.touched_slots.push(key);
                         }
@@ -849,7 +637,7 @@ impl ImageAtlas {
                     }
                 }
                 self.insert_indexed_slot(key, Slot {
-                    page, x, y, w, h, generation: 0, upload_rev: 0, frame: 0,
+                    page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                     live: Arc::downgrade(&pixels.inner),
                     shown: false, touched: false, last_frame: self.frame, relocate: false,
                     gamut: crate::ColorGamut::Srgb, static_rgba: false,
@@ -861,7 +649,7 @@ impl ImageAtlas {
         if !self.slots.contains_key(&key) {
             let (page, x, y) = self.allocate(w, h);
             self.insert_indexed_slot(key, Slot {
-                page, x, y, w, h, generation: 0, upload_rev: 0, frame: 0,
+                page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                 live: Arc::downgrade(&pixels.inner),
                 shown: false, touched: false, last_frame: self.frame, relocate: false,
                 gamut: crate::ColorGamut::Srgb, static_rgba: false,
@@ -937,7 +725,7 @@ impl ImageAtlas {
         }
         let slot = self.slots.get(&key).unwrap();
         let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut, linear: false };
-        let held = (!animated).then_some(Held { id: pixels.id, level, generation, limit, placed });
+        let held = (!animated).then_some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         self.sync_gauge();
         Some((placed, next, held))
     }
@@ -1000,9 +788,10 @@ impl ImageAtlas {
         slot.page == held.placed.page
             && [slot.x, slot.y, slot.w, slot.h] == held.placed.rect
             && slot.generation == held.generation
+            && slot.gpu_alloc_id == held.gpu_alloc_id
             && slot.frame == 0
             && !slot.relocate
-            && self.is_held_budget_valid(held.id, slot.page, held.generation)
+            && self.is_held_budget_valid(held.id, slot.page, held.generation, held.gpu_alloc_id)
             && slot.live.upgrade().is_some_and(|i| i.generation.load(Ordering::Acquire) == held.generation)
     }
 
@@ -1083,7 +872,8 @@ impl ImageAtlas {
         self.tail_slots_by_source.clear();
         self.shared_tail_pages.clear();
         self.residency_event_cursor = crate::residency::current_event_seq();
-        self.unmanaged_slot_count = 0;
+        self.unmanaged_slots.clear();
+        self.unmanaged_pages.clear();
         self.budget_pages_dirty = false;
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();

@@ -120,6 +120,7 @@ impl ImageAtlas {
                     w,
                     h,
                     generation: tail.generation,
+                    gpu_alloc_id: 0,
                     upload_rev,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
@@ -146,6 +147,7 @@ impl ImageAtlas {
             id: pixels.id,
             level: tail.level,
             generation: tail.generation,
+            gpu_alloc_id: 0,
             limit,
             placed,
         });
@@ -209,10 +211,21 @@ impl ImageAtlas {
         if w == 0 || h == 0 || w > limit || h > limit {
             return None;
         }
-        if let Some(tail) = self.lookup_published_tail(pixels, generation)
-            && tail.level == level
-        {
+        // Route EVERY `<= 64 px` tail mip level through the device-shared tail pool when
+        // available (or defer off-thread if a live device uploader is active), so smaller tail
+        // mips never fall back to per-window UI-thread tail uploads (#6505).
+        if let Some(tail) = self.lookup_published_tail(pixels, generation) {
             return self.place_published_tail(pixels, tail, limit, mark_drawn);
+        }
+        if self.backing == Backing::Gpu
+            && let Some(device_key) = self.gpu_device_key
+            && crate::gpu_upload::has_live_uploader(device_key)
+        {
+            let _ = crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key);
+            if let Some(tail) = self.lookup_published_tail(pixels, generation) {
+                return self.place_published_tail(pixels, tail, limit, mark_drawn);
+            }
+            return None;
         }
         let key = (pixels.id, level);
         let hit = self
@@ -240,7 +253,7 @@ impl ImageAtlas {
                 gamut: slot_gamut,
                 linear: false,
             };
-            let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+            let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
             return Some((placed, None, held));
         }
@@ -276,6 +289,7 @@ impl ImageAtlas {
                 w,
                 h,
                 generation,
+                gpu_alloc_id: 0,
                 upload_rev,
                 frame: 0,
                 live: Arc::downgrade(&pixels.inner),
@@ -320,7 +334,7 @@ impl ImageAtlas {
         self.sync_budget_pages();
         self.sync_gauge();
         let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied: true, gamut, linear: false };
-        let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+        let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         Some((placed, None, held))
     }
 
@@ -347,10 +361,21 @@ impl ImageAtlas {
         if w == 0 || h == 0 || w > limit || h > limit {
             return None;
         }
-        if let Some(tail) = self.lookup_published_tail(pixels, generation)
-            && tail.level == level
-        {
+        // Route EVERY `<= 64 px` tail mip level through the device-shared tail pool when
+        // available (or defer off-thread if a live device uploader is active), so smaller tail
+        // mips never fall back to per-window UI-thread tail uploads (#6505).
+        if let Some(tail) = self.lookup_published_tail(pixels, generation) {
             return self.place_published_tail(pixels, tail, limit, mark_drawn);
+        }
+        if self.backing == Backing::Gpu
+            && let Some(device_key) = self.gpu_device_key
+            && crate::gpu_upload::has_live_uploader(device_key)
+        {
+            let _ = crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key);
+            if let Some(tail) = self.lookup_published_tail(pixels, generation) {
+                return self.place_published_tail(pixels, tail, limit, mark_drawn);
+            }
+            return None;
         }
         let meta = TailPageMeta::Block { format, srgb, premultiplied };
         let key = (pixels.id, level);
@@ -376,7 +401,7 @@ impl ImageAtlas {
                 gamut: slot_gamut,
                 linear: !srgb,
             };
-            let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+            let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
             return Some((placed, None, held));
         }
@@ -420,6 +445,7 @@ impl ImageAtlas {
                 w,
                 h,
                 generation,
+                gpu_alloc_id: 0,
                 upload_rev,
                 frame: 0,
                 live: Arc::downgrade(&pixels.inner),
@@ -454,7 +480,7 @@ impl ImageAtlas {
         self.sync_budget_pages();
         self.sync_gauge();
         let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied, gamut, linear: !srgb };
-        let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+        let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         Some((placed, None, held))
     }
 
@@ -475,6 +501,12 @@ impl ImageAtlas {
         gpu_only: Option<&Arc<GpuOnlyImage>>,
     ) {
         if self.lookup_published_tail(pixels, generation).is_some() {
+            return;
+        }
+        if self.backing == Backing::Gpu
+            && let Some(device_key) = self.gpu_device_key
+            && crate::gpu_upload::has_live_uploader(device_key)
+        {
             return;
         }
         let Some((tail_lv, tw, th)) = crate::residency::first_tail_level(base_size, mip_count) else {
@@ -518,6 +550,12 @@ impl ImageAtlas {
         gpu_only: Option<&Arc<GpuOnlyImage>>,
     ) {
         if self.lookup_published_tail(pixels, generation).is_some() {
+            return;
+        }
+        if self.backing == Backing::Gpu
+            && let Some(device_key) = self.gpu_device_key
+            && crate::gpu_upload::has_live_uploader(device_key)
+        {
             return;
         }
         let Some((tail_lv, tw, th)) = crate::residency::first_tail_level(base_size, mip_count) else {

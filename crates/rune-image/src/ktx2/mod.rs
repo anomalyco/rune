@@ -505,6 +505,30 @@ pub(crate) struct Ktx2FileHeader {
     pub(crate) level_count: usize,
 }
 
+/// Reads only the 80-byte KTX2 header of a regular file (zero body I/O) so cold concurrent
+/// `file_scaled*` calls at different widths picking the same start level resolve to one `Image`
+/// and one decode immediately (#6505). Returns `None` for non-KTX2, missing, or invalid files.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn probe_ktx2_file_header(path: &std::path::Path) -> Option<Ktx2FileHeader> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() < HEADER_BYTES as u64 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hdr_arr = [0u8; HEADER_BYTES];
+    file.read_exact(&mut hdr_arr).ok()?;
+    if hdr_arr[..12] != KTX2_IDENTIFIER {
+        return None;
+    }
+    let hdr = parse_header(&hdr_arr).ok()?;
+    Some(Ktx2FileHeader {
+        width: hdr.width,
+        height: hdr.height,
+        level_count: hdr.level_count,
+    })
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) enum FileOrKtx2 {
     Ktx2 {

@@ -361,11 +361,11 @@ impl Renderer {
             let mismatch = if let Some(meta) = page.block_meta() {
                 !page.is_active()
                     || self.uploads.block_images.keys.get(index).copied().flatten()
-                        != Some((meta.source_id, meta.mip_level, meta.generation))
+                        != Some((meta.source_id, meta.mip_level, meta.generation, meta.gpu_alloc_id))
             } else if let Some(meta) = page.standalone_meta() {
                 !page.is_active()
                     || self.uploads.block_images.keys.get(index).copied().flatten()
-                        != Some((meta.source_id, meta.mip_level, meta.generation))
+                        != Some((meta.source_id, meta.mip_level, meta.generation, meta.gpu_alloc_id))
             } else if let Some(shared) = page.shared_tail_ref() {
                 #[cfg(not(target_arch = "wasm32"))]
                 {

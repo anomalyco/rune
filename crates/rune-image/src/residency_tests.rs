@@ -557,30 +557,19 @@ fn per_frame_work_is_o_visible_at_10000_tracked_images() {
     let measure_steady_visits = |total: usize| -> usize {
         reset_residency_for_test();
         set_mock_purgeable_for_test(true);
-        ImageCache::set_gpu_budget(Some(GpuBudget {
-            resident: 48 * 1024 * 1024,
-            volatile: 192 * 1024 * 1024,
-        }));
+        ImageCache::set_gpu_budget(Some(GpuBudget { resident: 48 * 1024 * 1024, volatile: 192 * 1024 * 1024 }));
         let cache = ImageCache::new(Arc::new(|| {}));
-        // Build `total` distinct lightweight 64×36 / 512×288 block-compressed images.
-        let mut imgs = Vec::with_capacity(total);
         let shared_levels = make_astc_512x288_chain(7).levels;
-        for i in 0..total {
-            let mut key = [0u8; 32];
-            key[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-            let img = cache.blocks(
-                key,
-                Blocks {
-                    format: BlockFormat::Astc { w: 4, h: 4 },
-                    size: [512, 288],
-                    levels: shared_levels.clone(),
-                    gamut: ColorGamut::Srgb,
-                    srgb: true,
-                    premultiplied: true,
-                },
-            );
-            imgs.push(img);
-        }
+        let imgs: Vec<Image> = (0..total)
+            .map(|i| {
+                let mut key = [0u8; 32];
+                key[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                cache.blocks(key, Blocks {
+                    format: BlockFormat::Astc { w: 4, h: 4 }, size: [512, 288],
+                    levels: shared_levels.clone(), gamut: ColorGamut::Srgb, srgb: true, premultiplied: true,
+                })
+            })
+            .collect();
         let mut atlas = ImageAtlas::default();
         atlas.set_backing(Backing::Gpu);
         // Touch all `total` images in batches of 100 so both heads (up to budget) and tails
@@ -857,12 +846,16 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
     win_a.set_gpu_device_key(Some(DEV_KEY));
     win_b.set_gpu_device_key(Some(DEV_KEY));
 
-    let pa = win_a.place(img.pixels(), [64.0, 64.0]).expect("win A draws shared tail");
-    let pb = win_b.place(img.pixels(), [64.0, 64.0]).expect("win B draws shared tail");
-    assert!(win_a.pages[pa.page].shared_tail_ref().is_some());
-    assert!(win_b.pages[pb.page].shared_tail_ref().is_some());
-    assert!(win_a.pages[pa.page].dirty.is_none());
-    assert!(win_b.pages[pb.page].dirty.is_none());
+    // Both the primary 64×64 tail AND smaller tail mips (32×32, 16×16) route through the
+    // device-shared tail pool with zero per-window UI-thread tail pages or dirty writes!
+    for size in [[64.0, 64.0], [32.0, 32.0], [16.0, 16.0]] {
+        let pa = win_a.place(img.pixels(), size).expect("win A draws shared tail");
+        let pb = win_b.place(img.pixels(), size).expect("win B draws shared tail");
+        assert!(win_a.pages[pa.page].shared_tail_ref().is_some());
+        assert!(win_b.pages[pb.page].shared_tail_ref().is_some());
+        assert!(win_a.pages[pa.page].dirty.is_none());
+        assert!(win_b.pages[pb.page].dirty.is_none());
+    }
     assert_eq!(
         ImageCache::gpu_stats().tail_bytes,
         TAIL_PAGE_BYTES,
@@ -876,4 +869,123 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
 
     uploader.alive.store(false, Ordering::Release);
     unregister_gpu_uploader(DEV_KEY);
+}
+
+/// Regression test (#6505): one unmanaged `Pixels` shelf image coexisting with 1,000 budgeted
+/// images keeps steady-frame slot-table scans at 0 (never falls back to scanning budgeted slots).
+#[test]
+fn unmanaged_shelf_alongside_budgeted_library_keeps_zero_budgeted_scans() {
+    let _guard = BudgetGuard::lock();
+    set_mock_purgeable_for_test(true);
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 48 * 1024 * 1024,
+        volatile: 192 * 1024 * 1024,
+    }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let shared_levels = make_astc_512x288_chain(3).levels;
+    let imgs: Vec<Image> = (0..1_000u32)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[0..4].copy_from_slice(&i.to_le_bytes());
+            cache.blocks(key, Blocks {
+                format: BlockFormat::Astc { w: 4, h: 4 }, size: [512, 288],
+                levels: shared_levels.clone(), gamut: ColorGamut::Srgb, srgb: true, premultiplied: true,
+            })
+        })
+        .collect();
+    let unmanaged = crate::Pixels::from_rgba(32, 32, [200, 100, 50, 255].repeat(32 * 32));
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    assert!(atlas.place(&unmanaged, [32.0, 32.0]).is_some());
+    for chunk in imgs.chunks(100) {
+        for img in chunk {
+            let _ = atlas.place(img.pixels(), [454.0, 255.0]);
+        }
+        let _ = atlas.place(&unmanaged, [32.0, 32.0]);
+        atlas.end_frame();
+    }
+    for _ in 0..2 {
+        assert!(atlas.place(&unmanaged, [32.0, 32.0]).is_some());
+        for img in &imgs[..24] {
+            assert!(atlas.place(img.pixels(), [454.0, 255.0]).is_some());
+        }
+        atlas.end_frame();
+    }
+
+    let visits_before = atlas.slot_visits();
+    assert!(atlas.place(&unmanaged, [32.0, 32.0]).is_some());
+    for img in &imgs[..24] {
+        assert!(atlas.place(img.pixels(), [454.0, 255.0]).is_some());
+    }
+    atlas.end_frame();
+    assert_eq!(
+        atlas.slot_visits() - visits_before,
+        0,
+        "steady frame with unmanaged shelf + 1,000 budgeted images must perform 0 slot-table scans"
+    );
+}
+
+/// Regression test (#6505): after a head is evicted and re-uploaded at the SAME pixel generation
+/// in Window A, Window B detects the new `gpu_alloc_id` (invalidating `PaintKeep::can_hold` and
+/// advancing `dirty_epoch`) so it never retains a stale destroyed-texture binding.
+#[test]
+fn cross_window_evict_and_same_generation_reload_invalidates_stale_binding() {
+    let _guard = BudgetGuard::lock();
+    const DEV_KEY: u64 = 0x7000_6509;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: HEAD_BYTES, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let img_a = load_192_gpu_only(&cache, 1);
+    let img_b = load_192_gpu_only(&cache, 2);
+
+    let mut win_a = ImageAtlas::default();
+    let mut win_b = ImageAtlas::default();
+    win_a.set_backing(Backing::Gpu);
+    win_b.set_backing(Backing::Gpu);
+    win_a.set_gpu_device_key(Some(DEV_KEY));
+    win_b.set_gpu_device_key(Some(DEV_KEY));
+
+    // Both windows place `img_a` (generation 1 -> alloc_id #1).
+    let (pa, _, _) = win_a
+        .place_at_filtered_held(img_a.pixels(), [192.0, 192.0], None, crate::ImageFilter::Linear)
+        .expect("win A places img_a");
+    let (pb, _, held_b) = win_b
+        .place_at_filtered_held(img_a.pixels(), [192.0, 192.0], None, crate::ImageFilter::Linear)
+        .expect("win B places img_a");
+    let held_b = held_b.expect("held token");
+    let alloc1 = win_b.pages[pb.page].standalone_meta().unwrap().gpu_alloc_id;
+    assert_ne!(alloc1, 0);
+    assert_eq!(win_a.pages[pa.page].standalone_meta().unwrap().gpu_alloc_id, alloc1);
+    win_a.end_frame();
+    win_b.end_frame();
+
+    // Window A evicts `img_a` by placing `img_b`, then re-registers `img_a` at the SAME pixel
+    // generation (alloc_id #2) while Window B stays idle!
+    assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    assert_eq!(head_state_for_test(img_a.pixels().id), None);
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    assert_eq!(head_state_for_test(img_a.pixels().id), Some(HeadState::Resident));
+
+    // Window B MUST reject the stale `Held` token and mark its page dirty with the new `alloc_id`.
+    assert!(
+        !win_b.can_hold(&held_b),
+        "PaintKeep must reject a Held token whose head was evicted and reallocated"
+    );
+    let epoch_before = win_b.dirty_epoch();
+    let placed_again = win_b.place(img_a.pixels(), [192.0, 192.0]).expect("win B re-places img_a");
+    let alloc2 = win_b.pages[placed_again.page]
+        .standalone_meta()
+        .unwrap()
+        .gpu_alloc_id;
+    assert_ne!(alloc2, alloc1, "reloaded head must carry a strictly new gpu_alloc_id");
+    assert_ne!(
+        win_b.dirty_epoch(),
+        epoch_before,
+        "Window B must mark the page dirty so Renderer rebinds the replacement GPU texture"
+    );
 }

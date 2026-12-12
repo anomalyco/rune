@@ -614,24 +614,23 @@ fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
     let cache = ImageCache::new(Arc::new(|| {}));
     let limits = ImageLimits::new().with_gpu_only(true);
 
-    // First load reads the header and caches `(512, 341, 10)` -> level 0.
-    let first = cache.file_scaled_with_limits(&path, 200.0, 2.0, limits);
-    assert_eq!(first.wait(), Ok([512, 341]));
-
-    // 20 distinct widths from 400 to 512 px all pick level 0 and MUST resolve to the exact same Image!
-    let mut held = vec![first.clone()];
+    // Cold concurrent requests across 20 distinct widths (400..=512 px) WITHOUT waiting in
+    // between MUST converge on the exact same Image and decode once!
+    let mut held = Vec::with_capacity(20);
     for step in 0..20u32 {
         let px = 400.0 + (step as f32) * (112.0 / 19.0);
-        let img = cache.file_scaled_with_limits(&path, px * 0.5, 2.0, limits);
+        held.push(cache.file_scaled_with_limits(&path, px * 0.5, 2.0, limits));
+    }
+    let first = held[0].clone();
+    for (step, img) in held.iter().enumerate() {
         assert_eq!(
             img.id(),
             first.id(),
-            "width {px} px must share level-0 Image identity with 400 px"
+            "cold request step {step} must share level-0 Image identity before decode finishes"
         );
         assert_eq!(img.pixels().id, first.pixels().id);
-        assert!(img.is_ready());
-        held.push(img);
     }
+    assert_eq!(first.wait(), Ok([512, 341]));
 
     // Resizing into level 1 (129..=256 px) loads level 1 ONCE and shares it across widths in that range.
     let lv1_a = cache.file_scaled_with_limits(&path, 128.0, 2.0, limits);
@@ -647,7 +646,14 @@ fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
         assert_eq!(lv1_b.pixels().id, lv1_a.pixels().id);
     }
 
-    drop(held);
+    // Dropping level 1 while level 0 is still alive MUST retain the cached KTX2 header so a
+    // subsequent level-0 width still deduplicates to `first`!
     drop(lv1_a);
+    let still_lv0 = cache.file_scaled_with_limits(&path, 230.0, 2.0, limits);
+    assert_eq!(still_lv0.id(), first.id());
+    assert_eq!(still_lv0.pixels().id, first.pixels().id);
+
+    drop(still_lv0);
+    drop(held);
     std::fs::remove_dir_all(&dir).ok();
 }

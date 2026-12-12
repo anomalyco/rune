@@ -109,14 +109,20 @@ impl ImageAtlas {
 
     /// Checks whether `held` (from `PaintKeep`) still references a non-volatile resident head when
     /// a budget is active. Non-head slots (tails and unmanaged shelves) always return `true`.
-    pub(super) fn is_held_budget_valid(&self, source_id: u64, page: usize, generation: u64) -> bool {
+    pub(super) fn is_held_budget_valid(
+        &self,
+        source_id: u64,
+        page: usize,
+        generation: u64,
+        gpu_alloc_id: u64,
+    ) -> bool {
         if !residency::gpu_budget_active() {
             return true;
         }
         if !self.pages.get(page).is_some_and(ImagePage::is_standalone_image) {
             return true;
         }
-        residency::is_head_resident(self.budget_scope(), source_id, generation)
+        residency::is_head_resident(self.budget_scope(), source_id, generation, gpu_alloc_id)
     }
 
     /// Refreshes global LRU recency and `drawn_this_frame` pinning when `PaintKeep::hold` reuses a
@@ -290,7 +296,7 @@ impl ImageAtlas {
 
         // 3. Probe / promote an existing resident or volatile head in global LRU order.
         match residency::touch_or_promote_head(scope, pixels.id, generation, self.atlas_id) {
-            HeadLookup::Resident => {
+            HeadLookup::Resident(alloc_id) => {
                 let key = (pixels.id, level);
                 let hit = self
                     .slots
@@ -299,6 +305,7 @@ impl ImageAtlas {
                         s.w == mw
                             && s.h == mh
                             && s.generation == generation
+                            && s.gpu_alloc_id == alloc_id
                             && s.frame == 0
                             && self.pages.get(s.page).is_some_and(ImagePage::is_block)
                     })
@@ -312,7 +319,14 @@ impl ImageAtlas {
                         gamut,
                         linear: !srgb,
                     };
-                    let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+                    let held = Some(Held {
+                        id: pixels.id,
+                        level,
+                        generation,
+                        gpu_alloc_id: alloc_id,
+                        limit,
+                        placed,
+                    });
                     self.sync_gauge();
                     return Some((placed, None, held));
                 }
@@ -328,6 +342,7 @@ impl ImageAtlas {
                     level_bytes: format.level_byte_len(mw, mh).unwrap_or(0),
                     total_block_bytes: head_bytes as usize,
                     generation,
+                    gpu_alloc_id: alloc_id,
                     max_alloc: block_chain.map_or_else(
                         || bmeta.map_or(crate::MAX_ALLOC, |m| m.max_alloc),
                         |b| b.max_alloc,
@@ -385,7 +400,7 @@ impl ImageAtlas {
                         .map(|p| (p, None, None));
                 }
             }
-            residency::register_head(HeadRegistration {
+            let alloc_id = residency::register_head(HeadRegistration {
                 scope,
                 source_id: pixels.id,
                 generation,
@@ -407,6 +422,7 @@ impl ImageAtlas {
                 level_bytes: bc.level_bytes(level).map_or(0, |b| b.len()),
                 total_block_bytes: head_bytes as usize,
                 generation,
+                gpu_alloc_id: alloc_id,
                 max_alloc: bc.max_alloc,
             };
             return self.place_budgeted_block_head_slot(
@@ -508,7 +524,7 @@ impl ImageAtlas {
 
         // 3. Probe / promote an existing resident or volatile head in global LRU order.
         match residency::touch_or_promote_head(scope, pixels.id, generation, self.atlas_id) {
-            HeadLookup::Resident => {
+            HeadLookup::Resident(alloc_id) => {
                 let key = (pixels.id, level);
                 let hit = self
                     .slots
@@ -517,6 +533,7 @@ impl ImageAtlas {
                         s.w == mw
                             && s.h == mh
                             && s.generation == generation
+                            && s.gpu_alloc_id == alloc_id
                             && s.frame == 0
                             && self.pages.get(s.page).is_some_and(ImagePage::is_standalone_rgba)
                     })
@@ -530,7 +547,14 @@ impl ImageAtlas {
                         gamut,
                         linear: false,
                     };
-                    let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+                    let held = Some(Held {
+                        id: pixels.id,
+                        level,
+                        generation,
+                        gpu_alloc_id: alloc_id,
+                        limit,
+                        placed,
+                    });
                     self.sync_gauge();
                     return Some((placed, None, held));
                 }
@@ -543,6 +567,7 @@ impl ImageAtlas {
                     mh,
                     limit,
                     generation,
+                    alloc_id,
                     gamut,
                     None,
                     true,
@@ -567,7 +592,7 @@ impl ImageAtlas {
                     .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, true)
                     .map(|p| (p, None, None));
             }
-            residency::register_head(HeadRegistration {
+            let alloc_id = residency::register_head(HeadRegistration {
                 scope,
                 source_id: pixels.id,
                 generation,
@@ -586,6 +611,7 @@ impl ImageAtlas {
                 mh,
                 limit,
                 generation,
+                alloc_id,
                 gamut,
                 (!pre).then_some(data),
                 pre,

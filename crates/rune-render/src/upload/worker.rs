@@ -8,6 +8,8 @@
 //! binds it in O(1) with zero texture creation, clearing, or pixel writes on the UI thread.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod batch;
+#[cfg(not(target_arch = "wasm32"))]
 mod encode;
 
 #[cfg(not(target_arch = "wasm32"))]

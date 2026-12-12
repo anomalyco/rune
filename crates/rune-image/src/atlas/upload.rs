@@ -131,7 +131,8 @@ impl Default for ImageAtlas {
             tail_slots_by_source: HashMap::new(),
             shared_tail_pages: HashMap::new(),
             residency_event_cursor: crate::residency::current_event_seq(),
-            unmanaged_slot_count: 0,
+            unmanaged_slots: std::collections::HashSet::new(),
+            unmanaged_pages: std::collections::HashSet::new(),
             budget_pages_dirty: false,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(debug_assertions)]
