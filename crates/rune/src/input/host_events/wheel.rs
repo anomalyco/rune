@@ -521,6 +521,25 @@ pub(crate) fn web_gesture_start(
     point.or_else(|| rt.pointer()).is_some_and(|(x, y)| rt.has_magnify_or_rotate(x, y))
 }
 
+/// Suppresses Safari's concurrent `Ctrl+wheel` pinch while a trackpad `GestureEvent` is active.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn web_wheel_suppressed_by_gesture(mods: crate::Mods, gesture_active: bool) -> bool {
+    gesture_active && is_pinch_wheel_mods(mods)
+}
+
+/// Forwards a Safari/WebKit `GestureEvent` (`Began` / `Moved` / `Ended`) at `point` (or `rt.pointer()`).
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn web_gesture(rt: &mut RuntimeCore, ev: crate::platform::web_math::pointer_telemetry::WebGestureEvent) -> bool {
+    let Some((x, y)) = ev.point.or_else(|| rt.pointer()) else { return false };
+    let moved = ev.phase == crate::GesturePhase::Moved;
+    let d = if ev.scale_delta.is_finite() { ev.scale_delta } else { 0.0 };
+    let r = if ev.rotation_deg.is_finite() { ev.rotation_deg } else { 0.0 };
+    let (send_m, send_r) = (!moved || d != 0.0, !moved || r != 0.0);
+    if send_m { rt.magnify_event(crate::MagnifyEvent::new(d).at(x, y).phase(ev.phase).cancelled(ev.cancelled)); }
+    if send_r { rt.rotate_event(crate::RotateEvent::new(r).at(x, y).phase(ev.phase).cancelled(ev.cancelled)); }
+    send_m || send_r
+}
+
 /// Translates a browser wheel delta in window points through [`wheel_core`], applying browser
 /// policies: Ctrl+wheel only pinches outside document mode (unclaimed Ctrl+wheel stays with
 /// browser zoom), and `fit_height` canvases leave vertical wheel to the page.
