@@ -17,7 +17,7 @@ pub use split::SplitFailure;
 
 pub struct Backdrop {
     pub format: wgpu::TextureFormat,
-    pub texture: wgpu::Texture,
+    pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
     /// Where its first texel sits in the window, in device pixels: `[0, 0]` for a copy of the
     /// whole target, the corner of the frame's blurred regions for one that holds only those.
@@ -383,7 +383,7 @@ impl Renderer {
             _ => blit::BackdropCopyMode::CopyTexture,
         };
         let (width, height) = (size[0].max(1), size[1].max(1));
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("effect backdrop"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -392,7 +392,7 @@ impl Renderer {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         if let Some(blur) = &mut self.backdrop_blur { blur.bind_backdrop(device, format, &view); }
         let entry = Backdrop {

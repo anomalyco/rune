@@ -11,7 +11,7 @@ use rune_text::QueuedFill;
 pub struct FillPass {
     pipeline: wgpu::RenderPipeline,
     /// One 16-byte projection uniform per page height (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`).
-    projections: Vec<wgpu::Buffer>,
+    projections: Vec<rune_staging::OwnedBuffer>,
     /// Bind group paired with each entry in `projections`.
     binds: Vec<wgpu::BindGroup>,
     instances: rune_staging::GrowBuffer,
@@ -53,7 +53,7 @@ impl FillPass {
     pub fn from_pipeline(device: &wgpu::Device, pipeline: wgpu::RenderPipeline, bindings: FillBindings<'_>) -> FillPass {
         // One projection uniform + bind group per page height a page can have (`ATLAS_START_ROWS`
         // doubling up to `ATLAS_SIZE`): selecting by height avoids `copy_buffer_to_buffer` blits.
-        let projections: Vec<wgpu::Buffer> = std::iter::successors(Some(ATLAS_START_ROWS), |h| (*h < ATLAS_SIZE).then_some(h * 2))
+        let projections: Vec<rune_staging::OwnedBuffer> = std::iter::successors(Some(ATLAS_START_ROWS), |h| (*h < ATLAS_SIZE).then_some(h * 2))
             .map(|h| {
                 let buf = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("atlas fill projection"),
@@ -66,7 +66,7 @@ impl FillPass {
                     range.copy_from_slice(bytemuck::cast_slice(&vals));
                 }
                 buf.unmap();
-                buf
+                rune_staging::OwnedBuffer::from(buf)
             })
             .collect();
         let binds = projections.iter().map(|p| Self::bind(device, &bindings, p)).collect();
@@ -340,7 +340,7 @@ impl Renderer {
                 && self.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC)
             {
                 self.submit_fills();
-                let shrunk = Self::atlas_texture(&device, filled, target0);
+                let shrunk = rune_staging::OwnedTexture::from(Self::atlas_texture(&device, filled, target0));
                 let old = std::mem::replace(&mut self.atlas, shrunk);
                 if used0 > 0 {
                     staging.copy_texture_rows(&old, &self.atlas, used0);
@@ -356,7 +356,7 @@ impl Renderer {
                 && self.atlas_pages[index].0.usage().contains(wgpu::TextureUsages::COPY_SRC)
             {
                 self.submit_fills();
-                let texture = Self::atlas_texture(&device, filled, target);
+                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(&device, filled, target));
                 let bind = Self::bind_group(
                     &device,
                     &self.bind_layout,
@@ -430,7 +430,7 @@ impl Renderer {
             self.layers.prune_stale_glyph_bindings();
         }
         if shrink_page0 {
-            self.atlas = Self::atlas_texture(&device, filled, ATLAS_START_ROWS);
+            self.atlas = Self::atlas_texture(&device, filled, ATLAS_START_ROWS).into();
             self.uploads.atlas_external_rows.clear();
             self.rebind_all(&device);
             self.rebind_spare_targets_for_shrink(&device);
@@ -487,7 +487,7 @@ impl Renderer {
         let variant::Uber::Windfoil { fill, .. } = &self.uber else { return };
         let _glyph_atlas = rune_present::timing::stage::StageGuard::enter(rune_present::timing::stage::FrameStage::GlyphAtlas);
         let pages: Vec<(&wgpu::Texture, std::ops::Range<u32>)> = pending.pages.iter().filter_map(|(page, range)| {
-            let texture = if *page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| &p.0) };
+            let texture: Option<&wgpu::Texture> = if *page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| p.0.as_ref()) };
             texture.map(|t| (t, range.clone()))
         }).collect();
         fill.encode(encoder, &pages);
@@ -539,7 +539,7 @@ impl Renderer {
             "Renderer::fill_drift requires RUNE_FILL_DRIFT=1 (or #[cfg(test)]) so atlas pages include COPY_SRC",
         );
         self.submit_uploads();
-        let pages: Vec<&wgpu::Texture> = std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|(t, _)| t)).collect();
+        let pages: Vec<&wgpu::Texture> = std::iter::once(self.atlas.as_ref()).chain(self.atlas_pages.iter().map(|(t, _)| t.as_ref())).collect();
         let read = |texture: &wgpu::Texture| -> Vec<u8> {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("fill drift"), size: u64::from(ATLAS_SIZE * ATLAS_SIZE), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
             let rows = texture.height();

@@ -67,7 +67,7 @@ pub struct ArmedPoseDraw {
 
 /// Lazily allocated GPU resources for one armed retained pose layer on [`Renderer`](crate::Renderer).
 pub struct PoseGpuState {
-    pub projection_buf: wgpu::Buffer,
+    pub projection_buf: rune_staging::OwnedBuffer,
     pub base_bind: wgpu::BindGroup,
     pub image_binds: Vec<Option<wgpu::BindGroup>>,
     pub glyph_binds: Vec<Option<wgpu::BindGroup>>,

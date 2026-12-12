@@ -430,7 +430,7 @@ impl Renderer {
             self.add_format(device, target_format);
         }
 
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("subtree capture"),
             size: wgpu::Extent3d {
                 width: w,
@@ -443,7 +443,7 @@ impl Renderer {
             format: target_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         let readback = rune_staging::Readback::new(device, "subtree capture readback", w, h, 4);
 

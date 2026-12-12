@@ -35,6 +35,7 @@ impl Renderer {
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         owns_ring: bool,
     ) -> bool {
+        rune_staging::track_encoder(encoder);
         let (hook, asked) = match hook { Some((hook, clear)) => (Some(hook), Some(clear)), None => (None, None) };
         let mut none = |_: EffectPhase<'_, '_>, _: &EffectSite<'_>| {};
         let slots = hook.is_some();
@@ -151,11 +152,11 @@ impl Renderer {
                 d.drawn = Some(Err("scroll blit"));
                 return false;
             };
-            Some((blit, back.texture.clone(), back.view.clone()))
+            Some((blit, back.texture.clone_handle(), back.view.clone()))
         } else {
             None
         };
-        let (kept_texture, kept_view, blit_bind) = (kept.texture.clone(), kept.view.clone(), kept.blit_bind.clone());
+        let (kept_texture, kept_view, blit_bind) = (kept.texture.clone_handle(), kept.view.clone(), kept.blit_bind.clone());
         let cached_blur_epoch = if partial { kept.hazards.pyramid_epoch } else { None };
         let blur_epoch_before = (!partial).then(|| self.backdrop_blur_pyramid_epoch());
         let copy_plan = if can_copy {

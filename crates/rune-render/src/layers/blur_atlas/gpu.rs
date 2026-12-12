@@ -47,7 +47,7 @@ impl Renderer {
         format: wgpu::TextureFormat,
         tile_count: usize,
     ) -> AtlasPage {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("blur atlas"),
             size: wgpu::Extent3d {
                 width: tex_size[0],
@@ -60,7 +60,7 @@ impl Renderer {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         let slab_slot = self.layers.slabs.alloc_slot(device);
         let slab_gen = self.layers.slabs.generation();
@@ -88,12 +88,12 @@ impl Renderer {
             needed_glyphs: Vec::new(),
         };
         let pass_uniforms = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
+            rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("blur atlas pass uniform"),
                 size: size_of::<BlurPassUniform>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            })
+            }))
         });
         let pipelines = self
             .layers
@@ -107,36 +107,36 @@ impl Renderer {
         ];
         let quad_cap = tile_count.max(INITIAL_QUAD_CAP).next_power_of_two();
         let inst_cap = (tile_count * 2).max(INITIAL_QUAD_CAP).next_power_of_two();
-        let capture_instances = device.create_buffer(&wgpu::BufferDescriptor {
+        let capture_instances = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blur atlas capture instances"),
             size: (inst_cap * size_of::<Instance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let nested_quads = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let nested_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blur atlas nested quads"),
             size: (INITIAL_QUAD_CAP * size_of::<Instance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let direct_quads = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let direct_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blur atlas direct quads"),
             size: (quad_cap * size_of::<BlurAtlasQuad>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let reduced_quads = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let reduced_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blur atlas reduced quads"),
             size: (quad_cap * 4 * size_of::<BlurAtlasQuad>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let composite_quads = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let composite_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blur atlas composite quads"),
             size: (quad_cap * size_of::<Instance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let main_composite = Self::bind_group(
             device,
             &self.bind_layout,
@@ -411,7 +411,7 @@ impl Renderer {
                     size: (next_cap * size_of::<Instance>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
+                }).into();
                 page.composite_quads_cap = next_cap;
             }
             if !comp_scratch.is_empty() {
@@ -442,7 +442,7 @@ impl Renderer {
                     size: (next_cap * size_of::<Instance>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
+                }).into();
                 page.capture_instances_cap = next_cap;
             }
             if !capture_inst_scratch.is_empty() {
@@ -459,7 +459,7 @@ impl Renderer {
                     size: (next_cap * size_of::<Instance>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
+                }).into();
                 page.nested_quads_cap = next_cap;
             }
             if !nested_quad_scratch.is_empty() {
@@ -478,7 +478,7 @@ impl Renderer {
                         size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
-                    });
+                    }).into();
                     page.direct_quads_cap = next_cap;
                 }
                 staging.write_buffer(&page.direct_quads, 0, bytemuck::cast_slice(&direct_scratch));
@@ -499,7 +499,7 @@ impl Renderer {
                         size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
-                    });
+                    }).into();
                     page.reduced_quads_cap = next_cap;
                 }
                 let qbytes = size_of::<BlurAtlasQuad>() as u64;

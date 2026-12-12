@@ -245,6 +245,8 @@ impl SurfaceImporter {
             entry.direct = true;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
             { entry.exported = true; }
+            #[cfg(target_arch = "wasm32")]
+            entry.imported.mark_exported();
             entry.last_direct_gen = current_gen;
             let imported = entry.imported.clone();
             self.record_pending(&imported);
@@ -255,6 +257,8 @@ impl SurfaceImporter {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
                 self.deferred.cancel(key);
+                #[cfg(target_arch = "wasm32")]
+                imported.mark_exported();
                 let imported = Arc::new(imported);
                 self.replace_cached(key, CachedImport {
                     imported: imported.clone(),

@@ -287,6 +287,7 @@ pub struct ElementShaderBase {
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub sampler: wgpu::Sampler,
+    pub _empty_texture: std::sync::Arc<rune_staging::OwnedTexture>,
     pub empty_view: wgpu::TextureView,
 }
 

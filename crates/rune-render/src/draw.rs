@@ -545,6 +545,7 @@ impl Renderer {
         };
         #[cfg(not(feature = "media"))]
         let index = queue.submit([encoder.finish()]);
+        rune_staging::flush_retired_after_submit();
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
         self.uploads.pinned_budget_atlases.unpin_all();
         index
@@ -605,6 +606,7 @@ impl Renderer {
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         owns_ring: bool,
     ) {
+        rune_staging::track_encoder(encoder);
         #[cfg(feature = "media")]
         let timestamps = timestamps.or_else(|| self.surfaces.as_ref().and_then(|s| s.timestamp_writes()));
         let layers_wrote_begin = self.encode_layers_timed_inner(encoder, timestamps.as_ref(), &mut |_, _| {});

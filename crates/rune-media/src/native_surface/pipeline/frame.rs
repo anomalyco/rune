@@ -359,11 +359,11 @@ impl SurfaceRenderer {
                 p.surface = d.surface.clone();
                 p.filter = filter;
             } else {
-                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let uniform = rune_staging::OwnedBuffer::from(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("video node"),
                     contents: &uniform_bytes,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                });
+                }));
                 let bind = bind_group(device, &self.layout, sampler, &uniform, &imported.textures);
                 let p = Prepared {
                     drawn: std::sync::atomic::AtomicBool::new(false),

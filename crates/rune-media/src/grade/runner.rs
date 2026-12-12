@@ -81,7 +81,7 @@ pub struct GradeRunner {
     pipelines: PipelineCache,
     sampler_linear: wgpu::Sampler,
     sampler_lut: wgpu::Sampler,
-    uniform_buffers: Vec<wgpu::Buffer>,
+    uniform_buffers: Vec<rune_staging::OwnedBuffer>,
     lut_cache: LutTextureCache,
 }
 

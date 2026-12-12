@@ -319,14 +319,14 @@ fn make_uniform_slab(
     mask_layout: &wgpu::BindGroupLayout,
     stride: u32,
     capacity: usize,
-) -> (wgpu::Buffer, wgpu::BindGroup) {
+) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
     let bytes = u64::from(stride) * (capacity.max(1) as u64);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("linear mask uniforms"),
         size: bytes,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
+    }));
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("linear mask uniforms"),
         layout: mask_layout,
@@ -351,7 +351,7 @@ pub struct MaskPipelines {
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
-    uniforms: wgpu::Buffer,
+    uniforms: rune_staging::OwnedBuffer,
     pub bind_group: wgpu::BindGroup,
     upload_meta: super::descriptor::SlotMeta,
 }

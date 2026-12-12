@@ -1,5 +1,45 @@
 use super::super::*;
 
+/// Reference-counted web GPU plane owner shared by a `ByteSlot` and/or `Imported` entries
+/// reusing the same underlying texture(s). Once the last strong holder drops, destroys each
+/// distinct plane via `rune_staging::retire_texture` unless disarmed by `mark_exported`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct OwnedPlanes {
+    textures: [wgpu::Texture; 2],
+    exported: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl OwnedPlanes {
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    pub(crate) fn new(textures: [wgpu::Texture; 2], exported: bool) -> Arc<Self> {
+        Arc::new(Self {
+            textures,
+            exported: std::sync::atomic::AtomicBool::new(exported),
+        })
+    }
+
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    pub(crate) fn mark_exported(&self) {
+        self.exported.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for OwnedPlanes {
+    fn drop(&mut self) {
+        if self.exported.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let [t0, t1] = self.textures.clone();
+        let same = t0 == t1;
+        rune_staging::retire_texture(t0);
+        if !same {
+            rune_staging::retire_texture(t1);
+        }
+    }
+}
+
 pub(crate) struct Imported {
     pub(super) frame: Arc<Frame>,
     pub(super) textures: [wgpu::Texture; 2],
@@ -11,6 +51,20 @@ pub(crate) struct Imported {
     /// Keeps a pooled copy target reserved while this `Imported` is live (in `cache`,
     /// `Prepared`, `ImportedSurface`, or an in-flight submission callback).
     pub(super) _lease: Option<Arc<()>>,
+    /// Explicit `wasm32` GPU texture owner destroyed when zero strong holders remain (unless
+    /// exported to an external caller via `ImportedSurface`).
+    #[cfg(target_arch = "wasm32")]
+    pub(super) owned: Option<Arc<OwnedPlanes>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Imported {
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    pub(super) fn mark_exported(&self) {
+        if let Some(owned) = &self.owned {
+            owned.mark_exported();
+        }
+    }
 }
 
 /// A [`NativeSurface`]'s current frame imported onto a `wgpu::Device` as GPU texture plane(s).

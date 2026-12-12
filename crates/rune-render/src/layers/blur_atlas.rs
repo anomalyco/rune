@@ -483,14 +483,14 @@ pub struct ActiveAtlasTile {
 pub struct AtlasPage {
     pub depth: u16,
     pub format: wgpu::TextureFormat,
-    pub texture: wgpu::Texture,
+    pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
     pub active_size: [u32; 2],
     /// Single page-level capture projection (`[0, 0, active_size[0], active_size[1]]`) + page binds.
     pub capture: AtlasCaptureSlot,
-    pub capture_instances: wgpu::Buffer,
+    pub capture_instances: rune_staging::OwnedBuffer,
     pub capture_instances_cap: usize,
-    pub nested_quads: wgpu::Buffer,
+    pub nested_quads: rune_staging::OwnedBuffer,
     pub nested_quads_cap: usize,
     pub capture_cmds: Vec<CaptureCmd>,
     pub direct_extent: [u32; 2],
@@ -498,7 +498,7 @@ pub struct AtlasPage {
     pub reduced_extent: [u32; 2],
     pub reduced_count: u32,
     /// [0] Direct H, [1] Direct V, [2] Reduced Pre, [3] Reduced H, [4] Reduced V, [5] Reduced Rec.
-    pub pass_uniforms: [wgpu::Buffer; 6],
+    pub pass_uniforms: [rune_staging::OwnedBuffer; 6],
     /// [0] Direct H, [1] Reduced Pre (both reading `self.view`).
     pub atlas_binds: [wgpu::BindGroup; 2],
     /// [0] Direct V, [1] Reduced H, [2] Reduced Rec (all reading `ScratchPool::primary`).
@@ -507,11 +507,11 @@ pub struct AtlasPage {
     /// Reduced V reading `ScratchPool::work`.
     pub work_bind: Option<wgpu::BindGroup>,
     pub work_gen: u64,
-    pub direct_quads: wgpu::Buffer,
+    pub direct_quads: rune_staging::OwnedBuffer,
     pub direct_quads_cap: usize,
-    pub reduced_quads: wgpu::Buffer,
+    pub reduced_quads: rune_staging::OwnedBuffer,
     pub reduced_quads_cap: usize,
-    pub composite_quads: wgpu::Buffer,
+    pub composite_quads: rune_staging::OwnedBuffer,
     pub composite_quads_cap: usize,
     pub main_composite: wgpu::BindGroup,
     pub parent_composites: Vec<((u64, u32), wgpu::BindGroup)>,
@@ -745,7 +745,7 @@ impl BlurAtlasState {
                 K::LayerTargetsSpare
             };
             out.kind_mut(kind).add(p.texture_bytes(), 1);
-            let u_bytes: u64 = p.pass_uniforms.iter().map(wgpu::Buffer::size).sum();
+            let u_bytes: u64 = p.pass_uniforms.iter().map(|b| b.size()).sum();
             out.kind_mut(K::UniformBuffers)
                 .add(u_bytes, p.pass_uniforms.len() as u32);
             let v_bytes = p

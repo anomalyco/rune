@@ -179,12 +179,12 @@ impl Renderer {
                         }
                     }
                     None => {
-                        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("layer fade globals"),
                             size: std::mem::size_of::<Globals>() as u64,
                             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                             mapped_at_creation: false,
-                        });
+                        }));
                         staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
                         t.composite_globals = Some((buf, words));
                         t.composite_globals_state = CompositeGlobalsState::Stale;
