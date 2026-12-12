@@ -348,29 +348,64 @@ impl El {
     /// On a non-`text_input`, [`El::single_line`], [`El::secure`], non-positive or non-finite
     /// `height`, or an out-of-range / non-char-boundary `at`, this is a no-op.
     ///
-    /// Pass an `f32` (or [`LineWidgetHeight::Fixed`](crate::LineWidgetHeight::Fixed)) for an
-    /// explicit fixed height, or [`LineWidgetHeight::Auto`](crate::LineWidgetHeight::Auto) (or
-    /// [`El::line_widget_auto`]) to measure `child` at the field's current content width and
-    /// reserve its exact laid-out height automatically.
+    /// For content whose height depends on the field's width (such as Markdown tables or wrapped
+    /// layouts), use [`El::line_widget_auto`] or [`El::line_widget_with_height`].
     ///
     /// ```
-    /// # use rune::{Color, LineWidgetHeight, TextEdit, TextStyle, col, el, text, text_input};
+    /// # use rune::{Color, TextEdit, TextStyle, el, text_input};
     /// let edit = TextEdit::new("![diagram](chart.svg)\nNext paragraph");
     /// let body = TextStyle::new(14.0, 400.0);
     /// let preview = el().key("chart-0").fill(Color::WHITE.alpha(0.08));
-    /// let table = col().key("tbl-0").child(text("Wrapped table cell").font(body).wrap());
+    /// let _field = text_input(&edit, body).w(320.0).line_widget(0, 120.0, preview);
+    /// ```
+    #[inline]
+    pub fn line_widget(self, at: usize, height: f32, child: El) -> Self {
+        self.line_widget_with_height(at, crate::text::LineWidgetHeight::Fixed(height), child)
+    }
+
+    /// Like [`El::line_widget`], measuring `child` at the text field's available content width
+    /// ([`LineWidgetHeight::Auto`](crate::LineWidgetHeight::Auto)) and reserving its exact
+    /// laid-out height immediately below the visual line holding UTF-8 byte offset `at`.
+    ///
+    /// Whenever the field's width, display scale, fonts, or `child`'s content changes, `child` is
+    /// re-measured on the same frame so following lines, carets, selection rectangles, hit-testing,
+    /// and scroll bounds stay aligned with zero overlap.
+    ///
+    /// On a non-`text_input`, [`El::single_line`], [`El::secure`], or an out-of-range /
+    /// non-char-boundary `at`, this is a no-op.
+    ///
+    /// ```
+    /// # use rune::{TextEdit, TextStyle, col, text, text_input};
+    /// let edit = TextEdit::new("| A | B |\nNext paragraph");
+    /// let body = TextStyle::new(14.0, 400.0);
+    /// let table = col().key("tbl-0").child(text("Rendered table").font(body).wrap());
+    /// let _field = text_input(&edit, body).w(320.0).line_widget_auto(0, table);
+    /// ```
+    #[inline]
+    pub fn line_widget_auto(self, at: usize, child: El) -> Self {
+        self.line_widget_with_height(at, crate::text::LineWidgetHeight::Auto, child)
+    }
+
+    /// Like [`El::line_widget`], selecting between a fixed height
+    /// ([`LineWidgetHeight::Fixed`](crate::LineWidgetHeight::Fixed)) and automatic layout-measured
+    /// height ([`LineWidgetHeight::Auto`](crate::LineWidgetHeight::Auto)).
+    ///
+    /// ```
+    /// # use rune::{LineWidgetHeight, TextEdit, TextStyle, col, text, text_input};
+    /// let edit = TextEdit::new("| A | B |\nNext paragraph");
+    /// let body = TextStyle::new(14.0, 400.0);
+    /// let table = col().key("tbl-0").child(text("Rendered table").font(body).wrap());
     /// let _field = text_input(&edit, body)
     ///     .w(320.0)
-    ///     .line_widget(0, 120.0, preview)
-    ///     .line_widget(0, LineWidgetHeight::Auto, table);
+    ///     .line_widget_with_height(0, LineWidgetHeight::Auto, table);
     /// ```
-    pub fn line_widget(
+    pub fn line_widget_with_height(
         mut self,
         at: usize,
-        height: impl Into<crate::text::LineWidgetHeight>,
+        height: crate::text::LineWidgetHeight,
         child: El,
     ) -> Self {
-        let (fixed_height, auto) = match height.into() {
+        let (fixed_height, auto) = match height {
             crate::text::LineWidgetHeight::Fixed(h) => {
                 if !h.is_finite() || h <= 0.0 {
                     return self;
@@ -408,29 +443,6 @@ impl El {
             t.clear_shape();
         }
         self
-    }
-
-    /// Shorthand for [`El::line_widget`] with [`LineWidgetHeight::Auto`](crate::LineWidgetHeight::Auto):
-    /// measures `child` at the text field's available content width and reserves its exact
-    /// laid-out height immediately below the visual line holding UTF-8 byte offset `at`.
-    ///
-    /// Whenever the field's width, display scale, fonts, or `child`'s content changes, `child` is
-    /// re-measured on the same frame so following lines, carets, selection rectangles, hit-testing,
-    /// and scroll bounds stay aligned with zero overlap.
-    ///
-    /// On a non-`text_input`, [`El::single_line`], [`El::secure`], or an out-of-range /
-    /// non-char-boundary `at`, this is a no-op.
-    ///
-    /// ```
-    /// # use rune::{TextEdit, TextStyle, col, text, text_input};
-    /// let edit = TextEdit::new("| A | B |\nNext paragraph");
-    /// let body = TextStyle::new(14.0, 400.0);
-    /// let table = col().key("tbl-0").child(text("Rendered table").font(body).wrap());
-    /// let _field = text_input(&edit, body).w(320.0).line_widget_auto(0, table);
-    /// ```
-    #[inline]
-    pub fn line_widget_auto(self, at: usize, child: El) -> Self {
-        self.line_widget(at, crate::text::LineWidgetHeight::Auto, child)
     }
 
     pub(crate) fn drop_widget_children(&mut self, mut ords: Vec<usize>) {

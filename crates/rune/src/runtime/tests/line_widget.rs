@@ -614,7 +614,7 @@ fn line_widget_auto_caret_selection_hit_test_scroll_dynamic_content_and_guards()
         if s.with_fixed_above {
             field = field.line_widget(0, 30.0, el().key("fixed-w").fill(BTN_BG));
         }
-        field = field.line_widget(0, LineWidgetHeight::Auto, widget);
+        field = field.line_widget_with_height(0, LineWidgetHeight::Auto, widget);
 
         col()
             .key("scroller")
@@ -665,7 +665,7 @@ fn line_widget_auto_caret_selection_hit_test_scroll_dynamic_content_and_guards()
     let sel_boxes = flow.range_boxes(3, on_l1, false);
     assert_eq!(sel_boxes.len(), 2);
     assert!(
-        sel_boxes[1].0.y0 - sel_boxes[0].0.y1 >= auto_r[3] - 1.0,
+        sel_boxes[1].0.y0 - sel_boxes[0].0.y1 >= f64::from(auto_r[3]) - 1.0,
         "selection skips measured gap cleanly: sel={sel_boxes:?} gap_h={}",
         auto_r[3],
     );
@@ -734,9 +734,9 @@ fn line_widget_auto_caret_selection_hit_test_scroll_dynamic_content_and_guards()
     assert!(text_input(&e_plain, body_style()).line_widget_auto(0, el()).single_line().children.is_empty());
     assert!(text_input(&e_plain, body_style()).secure().line_widget_auto(0, el()).children.is_empty());
     assert!(text_input(&e_plain, body_style()).line_widget_auto(0, el()).secure().children.is_empty());
-    assert!(text_input(&e_plain, body_style()).line_widget(0, LineWidgetHeight::Fixed(0.0), el()).children.is_empty());
-    assert!(text_input(&e_plain, body_style()).line_widget(0, LineWidgetHeight::Fixed(-5.0), el()).children.is_empty());
-    assert!(text_input(&e_plain, body_style()).line_widget(0, LineWidgetHeight::Fixed(f32::INFINITY), el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_with_height(0, LineWidgetHeight::Fixed(0.0), el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_with_height(0, LineWidgetHeight::Fixed(-5.0), el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_with_height(0, LineWidgetHeight::Fixed(f32::INFINITY), el()).children.is_empty());
 }
 
 #[test]
@@ -786,5 +786,94 @@ fn line_widget_auto_remeasures_during_live_width_resize() {
         tbl_narrow[3],
     );
     assert!((bot_narrow[1] - (tbl_narrow[1] + tbl_narrow[3])).abs() < 0.5);
+    assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+}
+
+#[test]
+fn line_widget_auto_nested_inside_fixed_height_outer_widget() {
+    struct S {
+        outer_edit: TextEdit,
+        inner_edit: TextEdit,
+        width: f32,
+    }
+    const OUTER_DOC: &str = "Outer top\nOuter bottom";
+    const INNER_DOC: &str = "Inner line 0\nInner line 1";
+    const INNER_L1: usize = 13;
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let inner_field = text_input(&s.inner_edit, body_style())
+            .key("inner-field")
+            .w_full()
+            .padding(6.0)
+            .line_widget_auto(0, sample_table_widget(2));
+        let outer_widget = col()
+            .key("outer-w")
+            .fill(BTN_BG)
+            .padding(8.0)
+            .gap(6.0)
+            .child(inner_field)
+            .child(el().key("inner-sib").w_full().h(20.0).fill(WIDGET_BG));
+        let outer_field = text_input(&s.outer_edit, body_style())
+            .key("outer-field")
+            .w(s.width)
+            .padding(8.0)
+            .line_widget(0, 480.0, outer_widget);
+        col().key("root").padding(10.0).child(outer_field)
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            outer_edit: TextEdit::new(OUTER_DOC),
+            inner_edit: TextEdit::new(INNER_DOC),
+            width: 340.0,
+        },
+        view,
+        (420.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let outer_w = find_rect(&rt, "outer-w").expect("outer fixed widget mounted");
+    let inner_field = find_rect(&rt, "inner-field").expect("nested text_input mounted");
+    let inner_sib = find_rect(&rt, "inner-sib").expect("sibling below nested field mounted");
+    let inner_tbl = find_rect(&rt, "tbl").expect("nested auto table mounted");
+    let inner_l0 = rt.text_line("inner-field", 0).unwrap().rect;
+    let inner_l1 = rt.text_line("inner-field", INNER_L1).unwrap().rect;
+
+    let expected_inner_content_w = outer_w[2] - 16.0 - 12.0;
+    assert!(
+        (inner_tbl[2] - expected_inner_content_w).abs() < 0.5,
+        "nested auto table measured at inner field width: tbl={inner_tbl:?} expected_w={expected_inner_content_w}",
+    );
+    assert!(inner_tbl[3] > 40.0, "nested auto table measured positive height: {inner_tbl:?}");
+    assert!((inner_tbl[1] - (inner_l0[1] + inner_l0[3])).abs() < 0.5);
+    assert!(
+        (inner_l1[1] - (inner_tbl[1] + inner_tbl[3])).abs() < 0.5,
+        "inner line 1 sits below nested auto table with zero overlap: l1={inner_l1:?} tbl={inner_tbl:?}",
+    );
+    assert!(
+        (inner_sib[1] - (inner_field[1] + inner_field[3] + 6.0)).abs() < 0.5,
+        "sibling inside fixed outer widget sits below expanded inner field: sib={inner_sib:?} field={inner_field:?}",
+    );
+    assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+
+    // Narrow the outer field: inner auto table wraps taller and pushes both inner line 1 and sibling down.
+    let h_wide = inner_tbl[3];
+    rt.update(|s, tx| {
+        s.width = 180.0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let inner_field_n = find_rect(&rt, "inner-field").unwrap();
+    let inner_sib_n = find_rect(&rt, "inner-sib").unwrap();
+    let inner_tbl_n = find_rect(&rt, "tbl").unwrap();
+    let inner_l1_n = rt.text_line("inner-field", INNER_L1).unwrap().rect;
+    assert!(
+        inner_tbl_n[3] > h_wide + 20.0,
+        "narrowing outer field re-measured nested auto table taller: {h_wide} -> {}",
+        inner_tbl_n[3],
+    );
+    assert!((inner_l1_n[1] - (inner_tbl_n[1] + inner_tbl_n[3])).abs() < 0.5);
+    assert!((inner_sib_n[1] - (inner_field_n[1] + inner_field_n[3] + 6.0)).abs() < 0.5);
     assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
 }

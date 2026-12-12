@@ -124,11 +124,11 @@ pub struct InlineBoxRun {
 }
 
 /// Height mode for a full-width block widget attached to a multi-line text field via
-/// `El::line_widget` or `El::line_widget_auto`.
+/// `El::line_widget_with_height` (or `El::line_widget` / `El::line_widget_auto`).
 ///
-/// Implements `From<f32>` so fixed-height calls (`field.line_widget(at, 120.0, child)`) remain
-/// source-compatible while [`LineWidgetHeight::Auto`] measures `child` at the field's content
-/// width and reserves its exact laid-out height automatically.
+/// [`LineWidgetHeight::Fixed`] reserves an explicit height in logical points, while
+/// [`LineWidgetHeight::Auto`] measures `child` at the field's content width and reserves its
+/// exact laid-out height automatically.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineWidgetHeight {
     /// Reserves an explicit fixed height in logical points and sizes the child to that height.
