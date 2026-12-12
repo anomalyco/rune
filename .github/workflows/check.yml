@@ -107,7 +107,10 @@ jobs:
 
   motion-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_QUICK_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -130,11 +133,11 @@ jobs:
         run: |
           python3 scripts/motion-audit/test_analyze.py
           python3 scripts/motion-audit/test_retargets.py
-      - name: Install Linux link libraries
+      - name: Install Linux link libraries and mold
         if: steps.paths.outputs.run == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev mold
       - name: Rust toolchain
         if: steps.paths.outputs.run == 'true'
         run: rustup toolchain install
@@ -146,5 +149,5 @@ jobs:
       - name: Motion stability and gate tests
         if: steps.paths.outputs.run == 'true'
         run: |
-          cargo test --profile test-quick -p rune --test nested_fold_stability --no-fail-fast
-          cargo test --profile test-quick -p rune --lib --no-fail-fast -- runtime::tests::thought_sticky runtime::tests::fold_glide motion_gate
+          cargo test --profile test-quick --config 'profile.test-quick.debug=0' -p rune --test nested_fold_stability --no-fail-fast
+          cargo test --profile test-quick --config 'profile.test-quick.debug=0' -p rune --lib --no-fail-fast -- runtime::tests::thought_sticky runtime::tests::fold_glide runtime::paint::pixel_snap::rigid_glide_tests motion_gate

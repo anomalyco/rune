@@ -54,6 +54,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
         let mut prev_run: Option<(f32, f32, usize)> = None;
         let mut cur_dir = 0.0f32;
         let mut cur_travel = 0.0f32;
+        let mut cur_last_frame = 0usize;
 
         for w in samples.windows(2) {
             let ((k0, prev), (k1, cur)) = (w[0], w[1]);
@@ -62,6 +63,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 prev_run = None;
                 cur_dir = 0.0;
                 cur_travel = 0.0;
+                cur_last_frame = 0;
                 continue;
             }
             let d_max = cur.max_y - prev.max_y;
@@ -88,12 +90,14 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 if cur_dir == 0.0 || sgn == cur_dir {
                     cur_dir = sgn;
                     cur_travel += d_off.abs();
+                    cur_last_frame = k1;
                 } else {
                     if cur_travel >= flip_pt {
-                        prev_run = Some((cur_dir, cur_travel, k0));
+                        prev_run = Some((cur_dir, cur_travel, cur_last_frame));
                     }
                     cur_dir = sgn;
                     cur_travel = d_off.abs();
+                    cur_last_frame = k1;
                 }
                 if cur_travel >= flip_pt
                     && let Some((p_dir, p_travel, p_end)) = prev_run

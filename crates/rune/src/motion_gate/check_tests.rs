@@ -570,6 +570,30 @@ fn scroll_fight_catches_opposing_deltas_and_rapid_sign_flip() {
         }]);
     }
     assert!(kinds(&flip).contains(&"scroll-fight"), "{:?}", check(&flip));
+
+    // +250 pt followed by > 0.5 s idle (80 frames @ 120 Hz) then -25 pt must NOT trigger scroll-fight.
+    let mut delayed = Recording::new((400.0, 300.0), 120.0);
+    delayed.frames = 140;
+    for k in 0..140 {
+        let off = if k < 10 {
+            500.0
+        } else if k < 35 {
+            500.0 + (k - 9) as f32 * 10.0
+        } else if k < 115 {
+            750.0
+        } else if k < 120 {
+            750.0 - (k - 114) as f32 * 5.0
+        } else {
+            725.0
+        };
+        delayed.scroll_tracks.push(vec![ScrollSample {
+            path: "scroll".into(),
+            offset_y: off,
+            max_y: off,
+            pinned: true,
+        }]);
+    }
+    assert!(!kinds(&delayed).contains(&"scroll-fight"), "{:?}", check(&delayed));
 }
 
 #[test]
