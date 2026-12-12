@@ -152,13 +152,16 @@ fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
         (tab, s.tab_outer_ver),
         || build_tab_body(tab, s.use_memo),
     );
-    col()
+    let mut root = col()
         .key("root")
         .w_full()
         .h_full()
         .gap(6.0)
-        .inert(s.inert)
-        .children([text(format!("tick {}", s.tick)).key("hdr"), body])
+        .children([text(format!("tick {}", s.tick)).key("hdr"), body]);
+    if s.inert {
+        root = root.inert();
+    }
+    root
 }
 
 #[test]
