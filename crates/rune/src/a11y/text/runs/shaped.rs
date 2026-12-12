@@ -6,7 +6,7 @@ use super::{Line, push_span_chunks};
 /// `u8` before binary-searching `Node::word_starts(&[u8])`.
 const A11Y_MAX_CHARS: usize = 255;
 
-pub(super) fn strip_trailing_break<'a>(text: &'a str, lengths: &'a [u8]) -> (&'a str, &'a [u8]) {
+pub(in crate::a11y::text) fn strip_trailing_break<'a>(text: &'a str, lengths: &'a [u8]) -> (&'a str, &'a [u8]) {
     if let Some(p) = text.strip_suffix("\r\n") && lengths.last() == Some(&2) {
         return (p, &lengths[..lengths.len() - 1]);
     }
@@ -39,7 +39,7 @@ fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
 }
 
 /// Splits any `Line` in `lines` exceeding [`A11Y_MAX_CHARS`] characters into linked chunks.
-pub(super) fn chunk_lines(content: &str, lines: Vec<Line>) -> Vec<Line> {
+pub(in crate::a11y::text) fn chunk_lines(content: &str, lines: Vec<Line>) -> Vec<Line> {
     if lines.iter().all(|l| l.lengths.len() <= A11Y_MAX_CHARS) {
         return lines;
     }
@@ -52,7 +52,7 @@ pub(super) fn chunk_lines(content: &str, lines: Vec<Line>) -> Vec<Line> {
 
 /// Pushes `line` into `out`, splitting runs exceeding [`A11Y_MAX_CHARS`] into linked chunks after
 /// computing full-run Unicode word starts once and rebasing them into each chunk.
-pub(super) fn push_chunked_line(line: Line, content: &str, out: &mut Vec<Line>) {
+pub(in crate::a11y::text) fn push_chunked_line(line: Line, content: &str, out: &mut Vec<Line>) {
     if line.lengths.len() <= A11Y_MAX_CHARS {
         out.push(line);
         return;
