@@ -10303,10 +10303,10 @@ test('focusA11y wraps context-owned proxies in persistent semantic container/row
         assert.equal(active.getAttribute('aria-hidden'), null);
         assert.equal(inactive.getAttribute('aria-hidden'), 'true');
 
-        // 3. 2-level cell roles (`gridcell` / `columnheader` / `rowheader` / `cell`): sets table/grid
-        //    container + rowcount/colcount AND role="row" + aria-rowindex on focusRow.
+        // 3. 2-level cell roles (`cell` in `table`, `gridcell` in `grid`, `columnheader`, `rowheader`):
+        //    sets table/grid container + rowcount/colcount AND role="row" + aria-rowindex on focusRow.
         bridge.focusA11y(h, JSON.stringify({
-            o: 'gridcell', t: 'Q1', co: 'table', cl: 'Summary', crc: 10, ccc: 4, rri: 3, ci: 2,
+            o: 'cell', t: 'Total', co: 'table', cl: 'Summary', crc: 10, ccc: 4, rri: 3, ci: 2,
         }));
         active = h.focusProxies[h.focusTurn];
         assert.equal(h.focusContainer.getAttribute('role'), 'table');
@@ -10317,8 +10317,18 @@ test('focusA11y wraps context-owned proxies in persistent semantic container/row
         assert.equal(h.focusContainer.getAttribute('aria-orientation'), null, 'stale container attrs cleared');
         assert.equal(h.focusRow.getAttribute('role'), 'row');
         assert.equal(h.focusRow.getAttribute('aria-rowindex'), '3');
-        assert.equal(active.getAttribute('role'), 'gridcell');
+        assert.equal(active.getAttribute('role'), 'cell');
         assert.equal(active.getAttribute('aria-colindex'), '2');
+
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'gridcell', t: 'Q1', co: 'grid', cl: 'Budget', crc: 12, ccc: 4, rri: 2, ci: 1,
+        }));
+        active = h.focusProxies[h.focusTurn];
+        assert.equal(h.focusContainer.getAttribute('role'), 'grid');
+        assert.equal(h.focusContainer.getAttribute('aria-label'), 'Budget');
+        assert.equal(h.focusRow.getAttribute('role'), 'row');
+        assert.equal(h.focusRow.getAttribute('aria-rowindex'), '2');
+        assert.equal(active.getAttribute('role'), 'gridcell');
 
         // 4. WAI-ARIA required-parent fallback map when JSON omits `co`.
         for (const [role, expectedContainer, expectRow] of [
@@ -10331,7 +10341,7 @@ test('focusA11y wraps context-owned proxies in persistent semantic container/row
             ['menuitemradio', 'menu', false],
             ['row', 'grid', false],
             ['gridcell', 'grid', true],
-            ['cell', 'grid', true],
+            ['cell', 'table', true],
             ['columnheader', 'grid', true],
             ['rowheader', 'grid', true],
         ]) {

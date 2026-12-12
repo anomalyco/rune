@@ -4204,7 +4204,7 @@ const FOCUS_REQUIRED_CONTAINER = Object.freeze({
     menuitemradio: 'menu',
     row: 'grid',
     gridcell: 'grid',
-    cell: 'grid',
+    cell: 'table',
     columnheader: 'grid',
     rowheader: 'grid',
 });

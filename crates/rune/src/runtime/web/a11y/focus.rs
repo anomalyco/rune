@@ -182,7 +182,16 @@ impl RuntimeCore {
             return Value::Object(o);
         }
         let role = self.a11y_role(i);
-        let focus_role = role.map_or("group", roles::focus_role);
+        let base_focus_role = role.map_or("group", roles::focus_role);
+        let (container, row_ancestor) = self.resolve_focus_container(i, base_focus_role);
+        let focus_role = if role == Some(accesskit::Role::Cell)
+            && container
+                .is_some_and(|c| matches!(c.ak_role, accesskit::Role::Grid | accesskit::Role::TreeGrid))
+        {
+            "gridcell"
+        } else {
+            base_focus_role
+        };
         let mut o = serde_json::Map::new();
         o.insert("o".into(), json!(focus_role));
         let desc = self.descendant_label(i, self.subtree_end(i));
@@ -207,7 +216,6 @@ impl RuntimeCore {
             .any(|j| self.tree.nodes[j].is_secure());
         if let Some(s) = selected { o.insert("s".into(), json!(s)); }
         if !in_secure && let Some(open) = n.a11y.expanded { o.insert("x".into(), json!(open)); }
-        let (container, row_ancestor) = self.resolve_focus_container(i, focus_role);
         if let Some(c) = container {
             o.insert("co".into(), json!(c.aria_role));
             let c_secure = std::iter::successors(Some(c.node), |&j| self.tree.nodes[j].parent())
@@ -318,6 +326,27 @@ impl RuntimeCore {
         (None, row_ancestor)
     }
 
+    fn is_semantic_tree_group(&self, p: usize, p_role: Option<accesskit::Role>) -> bool {
+        if !matches!(p_role, None | Some(accesskit::Role::Group)) {
+            return false;
+        }
+        let n = &self.tree.nodes[p];
+        n.role() == "group"
+            && (n.a11y.explicit_group
+                || n.a11y.expanded.is_some()
+                || n.label.as_deref().is_some_and(|l| !l.trim().is_empty())
+                || n.a11y
+                    .more
+                    .as_deref()
+                    .and_then(|m| m.labelled_by.as_deref())
+                    .is_some_and(|k| !k.trim().is_empty()))
+    }
+
+    fn is_semantic_tree_branch(&self, p: usize) -> bool {
+        let p_role = self.a11y_role(p);
+        p_role == Some(accesskit::Role::TreeItem) || self.is_semantic_tree_group(p, p_role)
+    }
+
     fn focus_node_pruned(&self, j: usize) -> bool {
         let n = &self.tree.nodes[j];
         n.inert()
@@ -357,21 +386,16 @@ impl RuntimeCore {
         }
 
         let target_level = self.tree.nodes[i].a11y.level;
-        // For unlevelled nested `treeitem`s (inside `role("group")` or nested `treeitem`),
-        // scope peer counting to the nearest enclosing `group`/`treeitem` inside `container`.
+        // For unlevelled nested `treeitem`s, scope peer counting to the nearest intentional
+        // semantic branch (`El::role("group")`, labelled/expanded group, or enclosing `treeitem`),
+        // ignoring ordinary keyed layout wrappers (`col().key(...)`).
         let scope_root = if target_level.is_none() && focus_role == "treeitem" {
             std::iter::successors(self.tree.nodes[i].parent(), |&p| {
                 (p != container.node)
                     .then(|| self.tree.nodes[p].parent())
                     .flatten()
             })
-            .find(|&p| {
-                p != container.node
-                    && matches!(
-                        self.a11y_role(p),
-                        Some(accesskit::Role::Group | accesskit::Role::TreeItem)
-                    )
-            })
+            .find(|&p| p != container.node && self.is_semantic_tree_branch(p))
             .unwrap_or(container.node)
         } else {
             container.node
@@ -387,7 +411,15 @@ impl RuntimeCore {
                 j = self.subtree_end(j).min(end);
                 continue;
             }
-            if let Some(j_role) = self.a11y_role(j) {
+            let j_role = self.a11y_role(j);
+            if target_level.is_none()
+                && focus_role == "treeitem"
+                && self.is_semantic_tree_group(j, j_role)
+            {
+                j = self.subtree_end(j).min(end);
+                continue;
+            }
+            if let Some(j_role) = j_role {
                 if is_nested_set_container(j_role) {
                     j = self.subtree_end(j).min(end);
                     continue;

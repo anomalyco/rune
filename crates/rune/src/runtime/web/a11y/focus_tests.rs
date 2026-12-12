@@ -105,10 +105,18 @@ fn web_focus_proxy_projects_container_roles_and_attributes() {
                                     .size(80.0, 24.0),
                             )
                             .child(
+                                el().key("grid-plain-cell")
+                                    .role("cell")
+                                    .label("Q2")
+                                    .column_index(2)
+                                    .focusable(true)
+                                    .size(80.0, 24.0),
+                            )
+                            .child(
                                 el().key("col-hdr")
                                     .role("columnheader")
                                     .label("Amount")
-                                    .column_index(2)
+                                    .column_index(3)
                                     .focusable(true)
                                     .size(80.0, 24.0),
                             ),
@@ -214,13 +222,18 @@ fn web_focus_proxy_projects_container_roles_and_attributes() {
     assert_eq!(cell["ci"], json!(1));
     assert_eq!(cell.get("n"), None);
 
+    let grid_plain_cell = focus_of(&mut rt, &mut mirror, "grid-plain-cell");
+    assert_eq!(grid_plain_cell["o"], json!("gridcell"));
+    assert_eq!(grid_plain_cell["co"], json!("grid"));
+    assert_eq!(grid_plain_cell["rri"], json!(2));
+
     let col_hdr = focus_of(&mut rt, &mut mirror, "col-hdr");
     assert_eq!(col_hdr["o"], json!("columnheader"));
     assert_eq!(col_hdr["co"], json!("grid"));
     assert_eq!(col_hdr["rri"], json!(2));
 
     let tbl_cell = focus_of(&mut rt, &mut mirror, "tbl-cell");
-    assert_eq!(tbl_cell["o"], json!("gridcell"));
+    assert_eq!(tbl_cell["o"], json!("cell"));
     assert_eq!(tbl_cell["co"], json!("table"));
     assert_eq!(tbl_cell["cl"], json!("Summary"));
     assert_eq!(tbl_cell["crc"], json!(5));
@@ -284,6 +297,44 @@ fn web_focus_proxy_counts_live_non_virtual_peers_and_levelled_tree_branches() {
                     .child(el().key("doc-hid").role("treeitem").label("draft.md").level(2).a11y_hidden().size(120.0, 20.0))
                     .child(el().key("doc-0").role("treeitem").label("guide.md").level(2).focusable(true).size(120.0, 20.0)),
             )
+            // Unlevelled tree with keyed layout wrappers (`col().key(...)`) vs intentional semantic
+            // `role("group")` branch: keyed wrappers must not fragment peers into 1 of 1.
+            .child(
+                col()
+                    .key("keyed-tree")
+                    .role("tree")
+                    .label("Project")
+                    .child(
+                        col()
+                            .key("wrap-0")
+                            .child(el().key("kt-0").role("treeitem").label("Cargo.toml").focusable(true).size(120.0, 20.0)),
+                    )
+                    .child(
+                        col()
+                            .key("wrap-1")
+                            .child(el().key("kt-1").role("treeitem").label("src").focusable(true).size(120.0, 20.0)),
+                    )
+                    .child(
+                        col()
+                            .key("src-branch")
+                            .role("group")
+                            .child(
+                                col()
+                                    .key("sub-wrap-0")
+                                    .child(el().key("kt-sub-0").role("treeitem").label("main.rs").focusable(true).size(120.0, 20.0)),
+                            )
+                            .child(
+                                col()
+                                    .key("sub-wrap-1")
+                                    .child(el().key("kt-sub-1").role("treeitem").label("lib.rs").focusable(true).size(120.0, 20.0)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("wrap-2")
+                            .child(el().key("kt-2").role("treeitem").label("README.md").focusable(true).size(120.0, 20.0)),
+                    ),
+            )
     }
 
     let mut rt = Runtime::new((), view, (480.0, 800.0), Env::new(true, 1.0));
@@ -319,6 +370,20 @@ fn web_focus_proxy_counts_live_non_virtual_peers_and_levelled_tree_branches() {
     // Level 2 under `docs`: 1 of 1 (hidden sibling excluded, earlier `src` branch excluded).
     let doc0 = focus_of(&mut rt, &mut mirror, "doc-0");
     assert_eq!((&doc0["l"], &doc0["n"]), (&json!(2), &json!([1, 1])));
+
+    // Unlevelled tree with keyed layout wrappers counts all 3 root items together (excluding
+    // items inside the explicit semantic `role("group")` branch).
+    let kt0 = focus_of(&mut rt, &mut mirror, "kt-0");
+    assert_eq!((kt0["co"].as_str(), kt0["cl"].as_str(), &kt0["n"]), (Some("tree"), Some("Project"), &json!([1, 3])));
+    let kt2 = focus_of(&mut rt, &mut mirror, "kt-2");
+    assert_eq!((kt2["co"].as_str(), &kt2["n"]), (Some("tree"), &json!([3, 3])));
+
+    // Items inside the explicit semantic `role("group")` branch count within that branch (even
+    // when individually wrapped in keyed layout containers).
+    let kt_sub0 = focus_of(&mut rt, &mut mirror, "kt-sub-0");
+    assert_eq!((kt_sub0["co"].as_str(), &kt_sub0["n"]), (Some("tree"), &json!([1, 2])));
+    let kt_sub1 = focus_of(&mut rt, &mut mirror, "kt-sub-1");
+    assert_eq!((kt_sub1["co"].as_str(), &kt_sub1["n"]), (Some("tree"), &json!([2, 2])));
 }
 
 #[test]
