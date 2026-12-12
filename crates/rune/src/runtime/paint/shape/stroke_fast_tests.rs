@@ -1,7 +1,8 @@
 use super::{
-    MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, MAX_CACHE_ENTRY_PTS, MAX_CACHE_TRIS_TOTAL,
-    MAX_CACHE_VERTS_TOTAL, STROKE_CACHE_STALE_FRAMES, begin_stroke_frame, clear_stroke_cache,
-    end_stroke_frame, paint_stroke_scratch_bytes, push_expanded_stroke, stroke_cache_detail_stats,
+    CachedStroke, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, MAX_CACHE_ENTRY_BYTES, MAX_CACHE_ENTRY_PTS,
+    MAX_CACHE_TRIS_TOTAL, MAX_CACHE_VERTS_TOTAL, STROKE_CACHE_STALE_FRAMES, StrokeCache,
+    begin_stroke_frame, clear_stroke_cache, end_stroke_frame, paint_stroke_scratch_bytes,
+    push_expanded_stroke, stroke_cache_detail_stats, stroke_cache_max_entry_bytes,
     stroke_cache_stats, trim_stroke_cache,
 };
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
@@ -9,7 +10,7 @@ use crate::render::{Instance, KIND_SEGMENT, KIND_TRIANGLE};
 use crate::runtime::paint::blend::premul;
 use crate::runtime::paint::pixel_snap::quantize_px;
 use super::super::push_triangles;
-use crate::{Color, Env, LineCap, LineJoin, Path, Runtime, Shape, StrokeStyle, canvas, el};
+use crate::{Color, Env, LineCap, LineJoin, Path, Runtime, Shape, ShapeGradient, StrokeStyle, canvas, el};
 
 fn instance_bytes(instances: &[Instance]) -> &[u8] {
     bytemuck::cast_slice(instances)
@@ -422,13 +423,17 @@ fn continuous_pan_of_200_gradient_style_miter_strokes_keeps_cache_and_scratch_bo
         "unused stroke cache entries must evict after STROKE_CACHE_STALE_FRAMES continuous frames"
     );
 
-    // End-to-end Runtime continuous pan of 200 miter-joined translucent bezier paths without rest.
+    // End-to-end 120-frame continuous pan (never idling) of 200 smooth bezier paths with
+    // stroke = rgba(0.1,0.1,0.1,1), stroke_w = 4, miter join, and a 2-stop stroke gradient
+    // (rgba(0.05,0.6,1,1) at 0.0 -> rgba(0.8,0.15,0.7,0.4) at 1.0).
     let mut rt = Runtime::new(
         0usize,
         |&frame, _| {
-            let color = Color { r: 0.05, g: 0.6, b: 1.0, a: 0.7 };
             let pan_x = 10.0 + (frame as f32 * 0.2).sin() * 40.0;
             let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+            let base_stroke = Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 };
+            let stop0 = Color { r: 0.05, g: 0.6, b: 1.0, a: 1.0 };
+            let stop1 = Color { r: 0.8, g: 0.15, b: 0.7, a: 0.4 };
             let mut shape = Shape::new();
             for idx in 0..200usize {
                 let col = (idx % 20) as f32;
@@ -439,23 +444,135 @@ fn continuous_pan_of_200_gradient_style_miter_strokes_keeps_cache_and_scratch_bo
                 let path = Path::new()
                     .move_to([ox, oy + 14.0])
                     .cubic_to([ox + 10.0, oy + skew], [ox + 20.0, oy + 28.0 - skew], [ox + 30.0, oy + 14.0]);
-                shape = shape.stroke_path_styled(&path, 4.0, &style, color);
+                shape = shape.stroke_path_styled(&path, 4.0, &style, base_stroke);
+                let grad = ShapeGradient::linear([ox, oy + 14.0], [ox + 30.0, oy + 14.0], [(0.0, stop0), (1.0, stop1)]);
+                let ribbon = vec![
+                    [ox, oy + 12.0],
+                    [ox + 15.0, oy + 12.0 + skew * 0.25],
+                    [ox + 30.0, oy + 12.0],
+                    [ox + 30.0, oy + 16.0],
+                    [ox + 15.0, oy + 16.0 + skew * 0.25],
+                    [ox, oy + 16.0],
+                ];
+                shape = shape.fill_gradient(ribbon, grad);
             }
-            el().w_full().h_full().child(canvas(shape).size(800.0, 400.0))
+            el().w_full().h_full().fill(Color::BLACK).child(canvas(shape).size(800.0, 400.0))
         },
         (800.0, 400.0),
         Env::new(true, 1.0),
     );
-    for frame in 0..16usize {
+    for frame in 0..120usize {
         rt.update(|s, _| *s = frame);
         rt.frame(1.0 / 60.0);
+        assert!(rt.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
         assert_eq!(
             stroke_cache_detail_stats(),
             (0, 0, 0, 0),
-            "Runtime pan frame {frame} must not retain dead thrashed stroke cache entries"
+            "Runtime 200-path gradient-stroke pan frame {frame} must not retain dead thrashed entries"
         );
+        assert!(
+            stroke_cache_max_entry_bytes() <= MAX_CACHE_ENTRY_BYTES,
+            "single cached entry exceeded per-entry byte ceiling on frame {frame}"
+        );
+        assert!(
+            paint_stroke_scratch_bytes() <= MAX_CACHE_BYTES,
+            "paint stroke scratch exceeded 1 MiB ceiling on frame {frame}"
+        );
+        if frame % 40 == 39 {
+            rt.core_mut().trim_unused();
+            assert_eq!(stroke_cache_detail_stats(), (0, 0, 0, 0));
+        }
     }
-    rt.core_mut().trim_unused();
-    assert_eq!(stroke_cache_detail_stats(), (0, 0, 0, 0));
+
+    // Verify rendered 2-stop gradient-stroke output matches the expected start (cyan-blue, a=1.0)
+    // and end (translucent magenta, a=0.4 over dark base stroke) color stops.
+    let mut grad_rt = Runtime::new(
+        (),
+        |_, _| {
+            let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+            let base_stroke = Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 };
+            let stop0 = Color { r: 0.05, g: 0.6, b: 1.0, a: 1.0 };
+            let stop1 = Color { r: 0.8, g: 0.15, b: 0.7, a: 0.4 };
+            let path = Path::new().move_to([20.0, 24.0]).cubic_to([60.0, 24.0], [100.0, 24.0], [140.0, 24.0]);
+            let grad = ShapeGradient::linear([20.0, 24.0], [140.0, 24.0], [(0.0, stop0), (1.0, stop1)]);
+            let ribbon = vec![[20.0, 22.0], [140.0, 22.0], [140.0, 26.0], [20.0, 26.0]];
+            let shape = Shape::new()
+                .stroke_path_styled(&path, 4.0, &style, base_stroke)
+                .fill_gradient(ribbon, grad);
+            el().w_full().h_full().fill(Color::BLACK).child(canvas(shape).size(160.0, 48.0))
+        },
+        (160.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    grad_rt.frame(0.0);
+    let scene = Scene::new(&grad_rt.instances, &grad_rt.text.atlas, &grad_rt.images, (160, 48), grad_rt.clear_color());
+    let mut buf = vec![0u8; 160 * 48 * 4];
+    let mut painter = CpuPainter::new(1);
+    painter.paint(&scene, &mut Target::new(&mut buf, 160, 48)).expect("CPU paint succeeds");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let off = ((y * 160 + x) * 4) as usize;
+        [buf[off + 2], buf[off + 1], buf[off], buf[off + 3]]
+    };
+    let start_rgba = px(24, 24);
+    let end_rgba = px(136, 24);
+    assert!(
+        start_rgba[2] > 200 && start_rgba[1] > 100 && start_rgba[2] > start_rgba[0] + 100,
+        "start stop must render cyan-blue (rgba(0.05,0.6,1,1)), got {start_rgba:?}"
+    );
+    assert!(
+        end_rgba[0] > end_rgba[1] + 25 && end_rgba[2] > end_rgba[1] + 20 && end_rgba[0] < 220,
+        "end stop must render translucent magenta (rgba(0.8,0.15,0.7,0.4)) over base stroke, got {end_rgba:?}"
+    );
+    assert!(
+        end_rgba[0] > start_rgba[0] + 20 && start_rgba[2] > end_rgba[2] + 30,
+        "gradient must transition from cyan-blue to translucent magenta: start={start_rgba:?}, end={end_rgba:?}"
+    );
     clear_stroke_cache();
+}
+
+#[test]
+fn stroke_cache_enforces_per_entry_byte_ceiling_on_recycled_capacity() {
+    let mut cache = StrokeCache::new();
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+
+    // Seed a slot whose `tris` capacity (24,000 * 32 B = 768 KiB) exceeds MAX_CACHE_ENTRY_BYTES
+    // (512 KiB), then force it to be evicted and recycled by a 12,500-tri stroke (400 KiB;
+    // 768 + 400 = 1,168 KiB > MAX_CACHE_BYTES): 24,000 <= 2 * 12,500, so `copy_bounded_vec`
+    // alone would keep the 768 KiB buffer unless `insert` enforces `MAX_CACHE_ENTRY_BYTES` on
+    // recycled capacity via `shrink_to_exact`.
+    let bloated_tris = Vec::with_capacity(24_000);
+    let bloated = CachedStroke {
+        hash: 1,
+        closed: false,
+        width_bits: 4.0f32.to_bits(),
+        cap: LineCap::Butt,
+        join: LineJoin::Miter,
+        miter_bits: style.miter_limit().to_bits(),
+        dash_offset_bits: 0.0f32.to_bits(),
+        last_frame: 0,
+        dash_array: Vec::new(),
+        points: vec![[0.0, 0.0], [10.0, 0.0]],
+        verts: vec![[0.0, 0.0]; 4],
+        tris: bloated_tris,
+    };
+    let bloated_bytes = bloated.heap_bytes();
+    assert!(bloated_bytes > MAX_CACHE_ENTRY_BYTES);
+    cache.total_verts = bloated.verts.len();
+    cache.total_tris = bloated.tris.len();
+    cache.total_bytes = bloated_bytes;
+    cache.entries.push(bloated);
+
+    let pts = vec![[0.0, 0.0]; 128];
+    let verts = vec![[0.0, 0.0]; 256];
+    let tris = vec![([0, 1, 2], 0u32); 12_500];
+    cache.insert(2, &pts, false, 4.0f32.to_bits(), &style, &verts, &tris);
+
+    assert_eq!(cache.entries.len(), 1);
+    let kept_bytes = cache.entries[0].heap_bytes();
+    assert!(
+        kept_bytes <= MAX_CACHE_ENTRY_BYTES,
+        "recycled slot exceeded MAX_CACHE_ENTRY_BYTES: kept={kept_bytes} B > {MAX_CACHE_ENTRY_BYTES} B"
+    );
+    assert_eq!(cache.total_bytes, kept_bytes);
+    assert!(cache.total_bytes <= MAX_CACHE_BYTES);
 }

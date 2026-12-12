@@ -200,6 +200,21 @@ impl CachedStroke {
         copy_bounded_vec(&mut self.verts, verts, MIN_RETAINED_SLOT_MESH);
         copy_bounded_vec(&mut self.tris, tris, MIN_RETAINED_SLOT_MESH);
     }
+
+    fn shrink_to_exact(&mut self) {
+        if self.dash_array.capacity() > self.dash_array.len() {
+            self.dash_array = self.dash_array.to_vec();
+        }
+        if self.points.capacity() > self.points.len() {
+            self.points = self.points.to_vec();
+        }
+        if self.verts.capacity() > self.verts.len() {
+            self.verts = self.verts.to_vec();
+        }
+        if self.tris.capacity() > self.tris.len() {
+            self.tris = self.tris.to_vec();
+        }
+    }
 }
 
 struct StrokeCache {
@@ -333,7 +348,7 @@ impl StrokeCache {
                 recycled = Some(evicted);
             }
         }
-        let entry = match recycled {
+        let mut entry = match recycled {
             Some(mut slot) => {
                 slot.overwrite(hash, points, closed, width_bits, style, verts, tris, self.frame_gen);
                 slot
@@ -353,7 +368,14 @@ impl StrokeCache {
                 tris: tris.to_vec(),
             },
         };
-        let entry_bytes = entry.heap_bytes();
+        let mut entry_bytes = entry.heap_bytes();
+        if entry_bytes > MAX_CACHE_ENTRY_BYTES {
+            entry.shrink_to_exact();
+            entry_bytes = entry.heap_bytes();
+        }
+        if entry_bytes > MAX_CACHE_ENTRY_BYTES {
+            return;
+        }
         while !self.entries.is_empty() && self.total_bytes.saturating_add(entry_bytes) > MAX_CACHE_BYTES {
             let _ = self.evict_oldest();
         }
@@ -480,6 +502,11 @@ pub(super) fn stroke_cache_detail_stats() -> (usize, usize, usize, usize) {
         let cache = cell.borrow();
         (cache.entries.len(), cache.total_verts, cache.total_tris, cache.total_bytes)
     })
+}
+
+#[cfg(test)]
+pub(super) fn stroke_cache_max_entry_bytes() -> usize {
+    STROKE_CACHE.with(|cell| cell.borrow().entries.iter().map(CachedStroke::heap_bytes).max().unwrap_or(0))
 }
 
 #[cfg(test)]
