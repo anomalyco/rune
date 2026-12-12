@@ -17,6 +17,7 @@ mod sync;
 mod text;
 mod tree;
 
+pub(crate) use sync::CopyRevision;
 pub(crate) use text::clean_slice;
 
 /// Per-frame scroll/commit snapshot used to detect whether scroll or virtual-window movement
@@ -33,10 +34,20 @@ pub(crate) struct A11yMirror {
     commits: u64,
     non_virtual_commits: u64,
     live_text_gen: u64,
+    live_layout_gen: u64,
     viewport: (u32, u32),
     zoom: u32,
     scroll_digest: u64,
     positioned_digest: u64,
+    /// Commit/tree stamp for `positioned_nodes` and `loop_nodes` so per-rAF checks stay O(1) when empty.
+    positioned_nodes_stamp: Option<(u64, u64, usize)>,
+    positioned_nodes: Vec<usize>,
+    loop_nodes: Vec<usize>,
+    /// Last observed `Scene::mutation_gen()` and monotonic counter bumped when a direct spatial
+    /// scene property (e.g. zero-spring `live_offset`, `live_rect`, `live_scale`) is touched.
+    scene_mutation_gen: u64,
+    spatial_rev: u64,
+    built_spatial_rev: u64,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
     last_frame: Option<FrameStamp>,
     /// Whether motion ran at the last build, and when (clock seconds) it was.

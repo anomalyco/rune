@@ -4760,11 +4760,15 @@ export function cancelA11y(h) {
     }
 }
 
-// Schedules a post-frame idle mirror flush off `rAF` (`requestIdleCallback` with bounded timeout,
-// paired with a one-frame `setTimeout` backstop because Blink can stall `requestIdleCallback`
-// past `{ timeout }` after an idle WebGL2 frame with no next `rAF`; falls back to
-// `setTimeout(..., 0)` where `requestIdleCallback` is absent).
-export function scheduleA11yIdle(h, attempt = 0, timeoutMs = 100) {
+const A11Y_IDLE_MIN_FALLBACK_MS = 250;
+const A11Y_IDLE_BACKSTOP_GRACE_MS = 50;
+
+// Schedules a post-frame idle mirror flush off `rAF` (`requestIdleCallback` with bounded timeout).
+// When `requestIdleCallback` is available, only arm a backstop timer at `>= timeoutMs` (at least
+// 250-300 ms) in case Blink stalls `requestIdleCallback` past `{ timeout }` after an idle WebGL2
+// frame — never clamping to 16 ms while busy. Where `requestIdleCallback` is absent, fall back
+// to a bounded `setTimeout` at `>= timeoutMs` (at least 250 ms).
+export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLBACK_MS) {
     cancelA11y(h);
     const due = () => {
         const cur = h.a11yIdle;
@@ -4774,12 +4778,17 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = 100) {
         if (cur.timerId) clearTimeout(cur.timerId);
         if (!h.disposed) h.send({ kind: 'a11y_idle', attempt });
     };
+    const idleTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : A11Y_IDLE_MIN_FALLBACK_MS;
     if (globalThis.requestIdleCallback) {
-        const timerId = setTimeout(due, Math.max(0, Math.min(timeoutMs, 16)));
-        const idleId = requestIdleCallback(due, { timeout: timeoutMs });
+        const backstopMs = Math.max(idleTimeoutMs + A11Y_IDLE_BACKSTOP_GRACE_MS, A11Y_IDLE_MIN_FALLBACK_MS);
+        const timerId = setTimeout(due, backstopMs);
+        const idleId = requestIdleCallback(due, { timeout: idleTimeoutMs });
         h.a11yIdle = { idleId, timerId };
     } else {
-        h.a11yIdle = { idleId: 0, timerId: setTimeout(due, 0) };
+        const fallbackMs = Math.max(idleTimeoutMs, A11Y_IDLE_MIN_FALLBACK_MS);
+        h.a11yIdle = { idleId: 0, timerId: setTimeout(due, fallbackMs) };
     }
 }
 
