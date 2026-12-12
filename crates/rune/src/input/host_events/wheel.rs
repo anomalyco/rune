@@ -401,15 +401,25 @@ pub(crate) fn web_pixel_delta_notch(
     if is_mac || s >= 1.0 - 1e-6 {
         matched |= record_zoom_notch_counts(ai, 1.0, &mut unique);
     }
+    // Note: without browser-exposed OS scale vs. page zoom, `(dy = 50, wd = -60, dpr = 2)` on
+    // Windows/Linux (`1×` OS `200%` zoom full 3-line notch vs. `2×` HiDPI `100%` zoom half-notch)
+    // and `(dy = 30, wd = -60, dpr = 2)` on macOS (AppKit discrete clicks span `[4..4000]` DIPs)
+    // are bit-for-bit identical in the DOM; a high-res wheel's next non-matching delta latches
+    // `WheelLock::DeltaKind::Precise` for the rest of the run.
     if is_mac {
         for os in [1.0, 2.0, 3.0] {
             let raw = s / os;
             if let Some(z) = snap_browser_zoom(raw) {
                 matched |= record_zoom_notch_counts(ai, z, &mut unique);
             }
+            // Keep un-snapped `raw` as an ambiguity detector only so arbitrary Retina/non-Retina
+            // splits cannot manufacture false matches while still catching ambiguous `k`.
             let _ = record_zoom_notch_counts(ai, raw, &mut unique);
         }
     } else {
+        // Support direct `1×`-OS custom zoom factors (e.g. `115%` -> `wd = -104`); discrete
+        // Windows/Linux line-step geometry is already enforced by `is_plausible_discrete_step_dips`.
+        matched |= record_zoom_notch_counts(ai, s, &mut unique);
         for n in 8..=40 {
             let os = f64::from(n) * 0.125;
             if let Some(z) = snap_browser_zoom(s / os) {

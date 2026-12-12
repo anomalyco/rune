@@ -560,6 +560,41 @@ fn web_zoom_matrix_and_compound_hidpi_notches_recover_unambiguous_ticks() {
         );
     }
 
+    // Direct 1x-OS custom non-preset browser zoom (115%: `trunc(-120 / 1.15) = -104`).
+    let custom_115 = web_px_input(0.0, 100.0 / 1.15, Some(0.0), Some(-104.0), 1.15, plain, false);
+    assert!(
+        custom_115.notch && !custom_115.precise && custom_115.ticks == Some(-1.0),
+        "expected discrete notch with ticks=-1.0 at 115% custom zoom: {custom_115:?}",
+    );
+
+    // Documented unavoidable DOM ties at `scale = 2.0`:
+    // - Windows/Linux `(dy = 50, wdy = -60)` is bit-for-bit identical between a 1x OS 200% zoom
+    //   full 3-line notch and a 2x HiDPI 100% zoom half-notch wheel.
+    // - macOS `(dy = 30, wdy = -60)` falls inside AppKit's `[4..4000]` DIP discrete click span.
+    // When a high-res wheel follows with any non-matching delta, `WheelLock::DeltaKind::Precise`
+    // latches immediately so subsequent `(50, -60)` events in the run stay 1:1 with zero ease.
+    let dom_tie_win = web_px_input(0.0, 50.0, Some(0.0), Some(-60.0), 2.0, plain, false);
+    assert!(dom_tie_win.notch && !dom_tie_win.precise && dom_tie_win.ticks == Some(-1.0));
+    let dom_tie_mac = web_px_input(0.0, 30.0, Some(0.0), Some(-60.0), 2.0, plain, true);
+    assert!(dom_tie_mac.notch && !dom_tie_mac.precise && dom_tie_mac.ticks == Some(-1.0));
+
+    let mut tie_rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 2.0));
+    tie_rt.frame(0.0);
+    tie_rt.pointer_move(100.0, 100.0);
+    assert_eq!(web_wheel(tie_rt.core_mut(), dom_tie_win, false, false), (true, None));
+    assert!(tie_rt.frame(DT), "isolated 200% zoom / DOM-tie event starts WheelEase");
+    let high_res = web_px_input(0.0, 25.0, Some(0.0), Some(-30.0), 2.0, plain, false);
+    assert!(high_res.precise && !high_res.notch && high_res.ticks.is_none());
+    assert_eq!(web_wheel(tie_rt.core_mut(), high_res, false, false), (true, None));
+    assert!(!tie_rt.frame(DT), "non-matching high-res delta cancels ease and latches Precise");
+    let after_high_res = scroll_offset(&tie_rt, "board").0;
+    assert_eq!(web_wheel(tie_rt.core_mut(), dom_tie_win, false, false), (true, None));
+    assert!(
+        (scroll_offset(&tie_rt, "board").0 - (after_high_res + 50.0)).abs() < 1e-2,
+        "latched Precise run must scroll subsequent (50, -60) 1:1 immediately",
+    );
+    assert!(!tie_rt.frame(DT), "latched Precise run must schedule zero WheelEase frames");
+
     // Horizontal Shift+wheel at 140% zoom (`wdx = -85`) classifies as a horizontal notch
     // (`ticks = Some(0.0)`) and eases horizontally.
     let shift = Mods { shift: true, ..Mods::default() };
