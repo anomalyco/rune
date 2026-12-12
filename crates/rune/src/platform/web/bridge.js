@@ -4707,6 +4707,12 @@ function ensureTouchHandles(h) {
         const anchor = { x: 0, top: 0, bottom: 0 };
         el.addEventListener('pointerdown', event => {
             if (h.disposed) return;
+            if (event.pointerType !== 'touch') {
+                cancelTouchHandleDrag(h, false);
+                syncTouchHandles(h, false, 0, 0, 0, false, 0, 0, 0, false);
+                forwardPointerToCanvas(h, 'pointerdown', event);
+                return;
+            }
             event.preventDefault();
             event.stopPropagation();
             try { el.setPointerCapture(event.pointerId); } catch {}
@@ -4737,6 +4743,7 @@ function ensureTouchHandles(h) {
         };
         el.addEventListener('pointerup', event => finish(event, false));
         el.addEventListener('pointercancel', event => finish(event, true));
+        el.addEventListener('lostpointercapture', event => finish(event, true));
         root.append(el);
         return { el, stem, anchor };
     };
@@ -4747,10 +4754,27 @@ function ensureTouchHandles(h) {
     return state;
 }
 
+function cancelTouchHandleDrag(h, deferSend) {
+    const ui = h.touchHandles;
+    const drag = ui?.drag;
+    if (!drag) return;
+    ui.drag = null;
+    const handleEl = drag.which === 'start' ? ui.start?.el : ui.end?.el;
+    try { if (handleEl?.hasPointerCapture?.(drag.pointerId)) handleEl.releasePointerCapture(drag.pointerId); } catch {}
+    if (h.disposed) return;
+    if (deferSend) {
+        queueMicrotask(() => {
+            if (!h.disposed) h.send({ kind: 'touch_handle_release', cancelled: true });
+        });
+    } else {
+        h.send({ kind: 'touch_handle_release', cancelled: true });
+    }
+}
+
 export function syncTouchHandles(h, visible, sx, sy0, sy1, sVis, ex, ey0, ey1, eVis) {
     if (!visible || (!sVis && !eVis)) {
         if (h.touchHandles) {
-            h.touchHandles.drag = null;
+            cancelTouchHandleDrag(h, true);
             h.touchHandles.root.style.display = 'none';
             h.touchHandles.start.el.style.display = 'none';
             h.touchHandles.end.el.style.display = 'none';
@@ -4758,6 +4782,9 @@ export function syncTouchHandles(h, visible, sx, sy0, sy1, sVis, ex, ey0, ey1, e
         return;
     }
     const ui = ensureTouchHandles(h);
+    if (ui.drag && ((ui.drag.which === 'start' && !sVis) || (ui.drag.which === 'end' && !eVis))) {
+        cancelTouchHandleDrag(h, true);
+    }
     const box = h.canvas.getBoundingClientRect();
     ui.root.style.display = '';
     if (sVis) {

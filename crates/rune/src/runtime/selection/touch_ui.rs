@@ -190,7 +190,7 @@ impl RuntimeCore {
     }
 
     fn selectable_touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
-        if self.is_selection_ui_hidden() { return None; }
+        if self.is_selection_ui_hidden() || self.pointer.touch_in_select_drag() { return None; }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;

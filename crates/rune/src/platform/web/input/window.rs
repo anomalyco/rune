@@ -25,6 +25,7 @@ impl Running {
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
+        let mut touch_end_range_before: Option<(bool, Option<u64>, bool)> = None;
         match event {
             WindowEvent::ModifiersChanged(mods) => {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
@@ -165,6 +166,14 @@ impl Running {
                 };
                 let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
                 let was_select_drag = self.app.rt().touch_in_select_drag();
+                if matches!(touch.phase, TouchPhase::Ended) {
+                    let before = self.app.rt().touch_selection_snapshot();
+                    let had_range = before.is_some_and(|s| matches!(
+                        s.kind,
+                        crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
+                    ));
+                    touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
+                }
                 let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
                 self.app.touch_at_with(touch, event_time, telemetry);
                 self.sync_touch_hold();
@@ -206,6 +215,16 @@ impl Running {
                 }
             }
             self.commit_requests(window);
+            if let Some((had_range, rev_before, ended_select_drag)) = touch_end_range_before {
+                let after = self.app.rt().touch_selection_snapshot();
+                let has_range = after.is_some_and(|s| matches!(
+                    s.kind,
+                    crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
+                ));
+                if has_range && (ended_select_drag || !had_range || after.map(|s| s.revision) != rev_before) {
+                    self.input.touch_selection.note_touch_selection();
+                }
+            }
             let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
             self.sync_input(focus);
             self.sync_native_views();

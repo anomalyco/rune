@@ -363,6 +363,7 @@ pub(crate) fn step_field_touch(
                 effects.push(FieldTouchEffect::ReleaseHandle);
             }
 
+            let lost_range = state.had_range && !now_has_range;
             // If a touch interaction (e.g. double-tap word selection) just created a new range
             // selection while idle, ask for the edit menu.
             let newly_selected_by_touch =
@@ -372,6 +373,9 @@ pub(crate) fn step_field_touch(
                     && (state.touch_active || rev_bumped);
             state.had_range = now_has_range;
 
+            if lost_range {
+                effects.push(FieldTouchEffect::HideEditMenu);
+            }
             effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
             if newly_selected_by_touch {
                 effects.push(FieldTouchEffect::RequestEditMenu);

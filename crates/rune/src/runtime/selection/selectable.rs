@@ -600,6 +600,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn begin_hold_selection_drag(&mut self) {
         self.dismiss_front_text_menu();
         self.select_step(phase::Event::ResumeDrag { unit: Unit::Word });
+        self.edit.bump_touch_selection_rev();
+        self.commit.dirty = true;
     }
 
     /// Updates a hold-then-drag touch selection as the finger moves to view point `(x, y)`.

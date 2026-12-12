@@ -110,6 +110,17 @@ impl WebTouchSelectionState {
         } else {
             WebTouchHandlesPose::default()
         };
+        if let Some(active) = self.dragging {
+            let active_visible = next.visible
+                && match active {
+                    Handle::Start => next.start.visible,
+                    Handle::End => next.end.visible,
+                    Handle::Caret => false,
+                };
+            if !active_visible {
+                self.dragging = None;
+            }
+        }
         self.commit_pose(next)
     }
 

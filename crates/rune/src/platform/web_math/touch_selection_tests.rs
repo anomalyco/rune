@@ -97,6 +97,14 @@ fn handle_grab_release_clear_and_blur_lifecycle() {
         [0.0; 4],
     );
     assert_eq!(state.sync(Some(offscreen), true, false), None);
+
+    // If the actively dragged handle scrolls out of view, dragging clears so Rust can release capture.
+    state.on_handle_grab(Handle::End);
+    assert!(state.sync(Some(snap), true, false).is_some());
+    assert!(state.is_dragging());
+    let end_hidden = range_snap(TouchSelectionKind::FieldRange, s, HandleAnchor::hidden(), [15.0, 40.0, 120.0, 76.0]);
+    assert!(state.sync(Some(end_hidden), true, false).is_some());
+    assert!(!state.is_dragging(), "hiding the actively dragged handle must clear drag state");
 }
 
 #[test]

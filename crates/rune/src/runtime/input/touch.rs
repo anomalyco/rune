@@ -140,9 +140,10 @@ impl capture::PointerState {
     pub(in crate::runtime) fn touch_pending_pos(&self) -> Option<(f32, f32)> { self.touch.pending_pos() }
 
     #[inline]
-    pub(in crate::runtime) fn set_touch_hold_selected_text(&mut self, on: bool) {
-        self.touch.hold_selected_text = on;
-    }
+    pub(in crate::runtime) fn set_touch_hold_selected_text(&mut self, on: bool) { self.touch.hold_selected_text = on; }
+
+    #[inline]
+    pub(in crate::runtime) fn touch_in_select_drag(&self) -> bool { self.touch.state.in_select_drag() }
 }
 
 impl RuntimeCore {
@@ -629,7 +630,7 @@ impl RuntimeCore {
             // or image menu, no selectable text), the finger stays pending: lifted it still taps,
             // moved it still pans or drags. The hold sub-machine is already Fired, so it will not
             // fire again for this finger.
-            if secondary && let Some((origin, _)) = pending && rt.secondary_target(origin.0, origin.1).is_none() {
+            if secondary && let Some((origin, _)) = pending && rt.secondary_target_for(origin.0, origin.1, true).is_none() {
                 return false;
             }
             rt.dispatch_touch(app, TouchInput::HoldFired { lift_drag, secondary });

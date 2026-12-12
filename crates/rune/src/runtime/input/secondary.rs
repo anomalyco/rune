@@ -113,6 +113,13 @@ impl RuntimeCore {
     /// (x, y), else the selectable text there (its Copy menu): an app's context menu on a row
     /// wins over its text's.
     pub(in crate::runtime) fn secondary_target(&self, x: f32, y: f32) -> Option<&str> {
+        self.secondary_target_for(x, y, false)
+    }
+
+    /// Like [`Self::secondary_target`], enabling the `selection_group` descendant fallback only
+    /// for touch long-presses (`from_touch == true`) so desktop mouse right-clicks on untargeted
+    /// wrappers keep unchanged targeting behavior.
+    pub(in crate::runtime) fn secondary_target_for(&self, x: f32, y: f32, from_touch: bool) -> Option<&str> {
         let id = self.top_hit_id_at(x, y)?;
         let start = *self.tree.node_index.get(&id)?;
         let mut text = None;
@@ -141,7 +148,7 @@ impl RuntimeCore {
                 text = Some(n.path.as_str());
             }
         }
-        if text.is_some() {
+        if text.is_some() || !from_touch {
             return text;
         }
         let g = group?;
@@ -149,11 +156,12 @@ impl RuntimeCore {
         Some(self.tree.nodes[child].path.as_str())
     }
 
-    /// Fallback for `secondary_target` when the top hit `start` is a non-selectable wrapper
-    /// inside selection group `g` (for example a `virtual_rows` row wrapper): returns the topmost
-    /// shown selectable descendant of `start` belonging to `g` whose visible clipped bounds cover
-    /// `(x, y)`. Requiring `node_holds(start, j)` guarantees opaque sibling overlays never leak
-    /// secondary presses to text painted beneath them.
+    /// Touch-only fallback for `secondary_target_for` when the top hit `start` is a non-selectable
+    /// wrapper inside selection group `g` (for example a `virtual_rows` row wrapper): returns the
+    /// topmost unoccluded shown selectable descendant of `start` belonging to `g` whose visible
+    /// clipped bounds cover `(x, y)`. Requiring `node_holds(start, j)` and checking paint-order
+    /// surface occlusion guarantees neither sibling `.hit()` overlays nor non-selectable painted
+    /// overlays inside the same wrapper leak secondary presses to text painted beneath them.
     fn secondary_group_selectable_at(&self, g: usize, start: usize, x: f32, y: f32) -> Option<usize> {
         let mut hits: Vec<usize> = Vec::new();
         for j in self.group_texts(g) {
@@ -175,7 +183,7 @@ impl RuntimeCore {
             } else {
                 x >= r[0] && x < r[2] && y >= r[1] && y < r[3] && self.node_contains(j, x, y)
             };
-            if inside {
+            if inside && !self.secondary_candidate_occluded_at(j, x, y) {
                 hits.push(j);
             }
         }
@@ -193,6 +201,20 @@ impl RuntimeCore {
                 }
             }
         }
+    }
+
+    /// Whether any visible painted surface drawn strictly above `candidate` in paint order
+    /// occludes view point `(x, y)` (such as a non-selectable opaque sibling overlay inside the
+    /// same wrapper).
+    fn secondary_candidate_occluded_at(&self, candidate: usize, x: f32, y: f32) -> bool {
+        let probe = [x, y, x + 1e-3, y + 1e-3];
+        self.drawn_above_node(candidate, probe).into_iter().any(|occ| {
+            occ.alpha > 0.001
+                && x >= occ.rect[0]
+                && x < occ.rect[0] + occ.rect[2]
+                && y >= occ.rect[1]
+                && y < occ.rect[1] + occ.rect[3]
+        })
     }
 
     /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a non-modal direct
@@ -288,7 +310,7 @@ impl RuntimeCore {
         }
         self.tint_down(x, y, crate::PointerButton::Secondary);
         let secondary_drag = self.secondary_drag_down(x, y, touch, activation);
-        let path = self.secondary_target(x, y).map(str::to_owned);
+        let path = self.secondary_target_for(x, y, touch).map(str::to_owned);
         let i = path.as_ref().and_then(|p| self.tree.find_path(p, |_| true));
         self.pointer.set_secondary(match path {
             Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_kind_at(i, x, y)), left: false, activation, touch },
@@ -452,7 +474,7 @@ impl RuntimeCore {
         };
         if !dragged
             && let Some(path) = path
-            && self.secondary_target(x, y) == Some(path.as_str())
+            && self.secondary_target_for(x, y, from_touch) == Some(path.as_str())
         {
             let i = self.tree.find_path(&path, |_| true);
             let point = i.map_or(
