@@ -58,7 +58,7 @@ impl Running {
             side.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
             let _ = side.renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
             if web_math::needs_device_poll(side.backend) {
-                let _ = side.gpu.device.poll(wgpu::PollType::Poll);
+                side.gpu.device.poll(wgpu::PollType::Poll).ok();
             }
             let atlas = &mut rt.text.atlas;
             let resident = &atlas.resident_caches;
@@ -93,7 +93,7 @@ impl Running {
             side.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
             side.renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
             if web_math::needs_device_poll(side.backend) {
-                let _ = side.gpu.device.poll(wgpu::PollType::Poll);
+                side.gpu.device.poll(wgpu::PollType::Poll).ok();
             }
             let atlas = &mut rt.text.atlas;
             let resident = &atlas.resident_caches;

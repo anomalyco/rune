@@ -209,7 +209,7 @@ fn idle_rest_recovery_renders_pixel_identical_partial_frames_after_give_back_fal
         reference.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
         let mut enc_r = gpu.device.create_command_encoder(&Default::default());
         reference.draw(&mut enc_r, &view_ref, clear);
-        let _ = reference.damage_drawn();
+        assert_eq!(reference.damage_drawn(), Err("not armed"));
         rb_ref.copy_from(&mut enc_r, &tex_ref);
         reference.submit(&gpu.queue, enc_r);
 
