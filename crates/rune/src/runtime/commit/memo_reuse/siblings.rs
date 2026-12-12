@@ -44,7 +44,18 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
     }
     let committed_siblings = ctx.committed_siblings;
     let Some(flat) = committed_siblings.and_then(|m| m.get(&key)) else {
-        return false;
+        return super::parked::try_splice_parked_sibling_range(
+            key,
+            children_slice,
+            first_child_idx,
+            parent,
+            parent_path,
+            inherited,
+            hover_within,
+            taffy,
+            nodes,
+            ctx,
+        );
     };
     let Some(end) = flat.start.checked_add(flat.len) else {
         return false;

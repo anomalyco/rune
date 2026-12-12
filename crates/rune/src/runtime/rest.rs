@@ -374,6 +374,7 @@ impl RuntimeCore {
         self.prune_path_ids();
         self.tree.rest(true, !self.commit.memo.is_empty());
         self.commit.rest();
+        self.commit.memo.clear_parked();
         self.touch_visible_glyph_cache();
         self.text.rest();
         if unseen_budgeted {

@@ -109,6 +109,12 @@ use reads::Seen;
 #[cfg(test)]
 use reads::dedup_states;
 
+/// Shared `rune.runtime.memo.cold` gauge leased by cold memo entries and parked subtrees.
+#[inline]
+pub(crate) fn cold_gauge() -> &'static procwatch::Gauge {
+    &retention::MEMO_COLD_GAUGE
+}
+
 #[cfg(test)]
 /// Whether the innermost active memo scope is running a debug stale-`region` verification pass.
 pub(crate) fn is_verifying() -> bool {
@@ -183,6 +189,8 @@ pub(crate) struct MemoCache {
     pub(crate) flattened: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) flattened_lists: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) flattened_siblings: crate::runtime::HashMap<crate::runtime::memo_reuse::SiblingSpanKey, crate::runtime::memo_reuse::FlattenedMemo>,
+    pub(crate) parked: crate::runtime::memo_reuse::ParkedSubtrees,
+    pub(crate) park_staging: Vec<crate::runtime::memo_reuse::ParkedFlatSubtree>,
     pub(crate) pending_scratch: Vec<crate::runtime::memo_reuse::PendingFlat>,
     pub(crate) reused_scratch: Vec<crate::runtime::memo_reuse::ReusedSpan>,
     pub(crate) skip_scratch: Vec<crate::runtime::memo_reuse::CleanApplySpan>,
@@ -223,9 +231,36 @@ impl MemoCache {
         self.flattened.clear();
         self.flattened_lists.clear();
         self.flattened_siblings.clear();
+        self.parked.clear();
+        self.park_staging.clear();
         self.present_len = 0;
         self.last_since = 0;
         self.gauges.clear();
+    }
+
+    /// Flushes all parked flattened subtrees and staged snapshots (called on rest/hide).
+    #[inline]
+    pub(crate) fn clear_parked(&mut self) {
+        self.parked.clear();
+        self.park_staging.clear();
+    }
+
+    /// Drops parked flattened subtrees whose owning `Built::id` is no longer present in
+    /// `self.entries` or `self.digest_entries`.
+    pub(crate) fn prune_parked(&mut self) {
+        if self.parked.is_empty() {
+            return;
+        }
+        self.live_ids_scratch.clear();
+        self.live_ids_scratch.extend(
+            self.entries
+                .values()
+                .chain(self.digest_entries.values())
+                .map(|e| e.built.id),
+        );
+        let live = &self.live_ids_scratch;
+        self.parked.retain_built_ids(|id| live.contains(&id));
+        self.live_ids_scratch.clear();
     }
 
     #[inline]
@@ -323,6 +358,7 @@ impl MemoCache {
         }
         if self.entries.len() + self.digest_entries.len() < before {
             self.prune_flattened();
+            self.prune_parked();
             self.flattened_lists.clear();
             self.sync_gauges();
         }

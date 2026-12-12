@@ -334,6 +334,7 @@ impl Measurement<'_> {
                     committed: &empty_committed,
                     committed_lists: &empty_committed,
                     committed_siblings: None,
+                    parked: None,
                     retained: None,
                     pending,
                     reused,
