@@ -781,11 +781,12 @@ mod tests {
         assert!(vk_chips_split);
         assert_eq!(vk_chips_draws.len(), 60);
 
-        // 2. HybridTier::Full with short 3-glyph labels + large card + dense tiny tail:
+        // 2. HybridTier::Full with 32 short 3-glyph labels + large card + dense tiny tail:
         //    Standard enforces MIN_RUN (8) so 3-glyph runs are NOT promoted onto PinnedGlyphAtlas,
-        //    whereas VulkanWide enforces MIN_VULKAN_RUN (2) and promotes all 30 3-glyph runs.
+        //    whereas VulkanWide enforces MIN_VULKAN_RUN (2) and promotes all 32 3-glyph runs
+        //    (1 + 31*2 + 1 + 1 = 65 draws > MAX_RUNS).
         let mut hybrid_short = vec![RunKind::RectLarge];
-        for _ in 0..30 {
+        for _ in 0..32 {
             hybrid_short.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 3));
             hybrid_short.push(RunKind::Rect);
         }
@@ -810,16 +811,19 @@ mod tests {
         );
         let (vk_hs_split, vk_hs_draws) = collect(&hybrid_short, mask, SpanRunPolicy::VulkanWide);
         assert!(vk_hs_split);
+        assert_eq!(vk_hs_draws.len(), 65);
         assert!(vk_hs_draws.len() > MAX_RUNS && vk_hs_draws.len() <= MAX_IMAGE_SPAN_RUNS);
         assert_eq!(
             vk_hs_draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedGlyphAtlas).count(),
-            30
+            32
         );
 
-        // 3. Code-diff workload: 1 large background + 50 alternating [Rect, AtlasGlyph*10] rows
-        //    (101 runs > MAX_RUNS (64), <= MAX_IMAGE_SPAN_RUNS (256), each glyph run >= MIN_RUN).
+        // 3. Code-diff workload: 1 large background + 50 alternating [Rect, AtlasGlyph*10] rows.
+        //    The leading RectLarge and first Rect coalesce into (0..2, PinnedRect), leaving 100
+        //    coalesced runs (> MAX_RUNS (64), <= MAX_IMAGE_SPAN_RUNS (256), each glyph run >= 8).
         //    Standard rejects both few_pipeline_runs and HybridTier::Full at MAX_RUNS (64) and
-        //    falls back to FillHeavy (2 draws <= 64); VulkanWide splits all 101 runs (<= 256).
+        //    falls back to FillHeavy (2 draws: 0..2 PinnedRect + 2..551 General); VulkanWide
+        //    splits all 100 runs (<= 256).
         let mut diff_rows = vec![RunKind::RectLarge];
         for _ in 0..50 {
             diff_rows.push(RunKind::Rect);
@@ -834,13 +838,13 @@ mod tests {
         assert_eq!(
             std_diff_draws,
             vec![
-                (0..1, RunPipeline::PinnedRect),
-                (1..diff_rows.len() as u32, RunPipeline::General),
+                (0..2, RunPipeline::PinnedRect),
+                (2..diff_rows.len() as u32, RunPipeline::General),
             ]
         );
         let (vk_diff_split, vk_diff_draws) = collect(&diff_rows, mask, SpanRunPolicy::VulkanWide);
         assert!(vk_diff_split);
-        assert_eq!(vk_diff_draws.len(), 101);
+        assert_eq!(vk_diff_draws.len(), 100);
         assert!(vk_diff_draws.len() <= MAX_IMAGE_SPAN_RUNS);
     }
 }
