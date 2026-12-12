@@ -251,3 +251,70 @@ fn bottom_pinned_vertical_fold_inline_image_keeps_horizontal_and_vertical_snap()
         }
     }
 }
+
+#[test]
+fn horizontal_scroll_inline_image_glides_subpixel_on_x_and_keeps_y_snapped() {
+    fn hscroll_view(px: &Pixels, _: &mut Cx<Pixels>) -> El {
+        col().key("strip").size(300.0, 80.0).scroll_x().child(
+            row()
+                .w(900.0)
+                .h(80.0)
+                .pl(80.0)
+                .center_y()
+                .child(
+                    text("Prefix = img")
+                        .inline_image(9..12, InlineImage::new(px.clone(), 24.0, 13.25, 2.75)),
+                ),
+        )
+    }
+
+    let mut r = Runtime::new(
+        make_checker_pixels(),
+        hscroll_view,
+        (300.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    r.frame(0.0);
+    for _ in 0..30 {
+        r.frame(1.0 / 60.0);
+    }
+    let before = kind_rects(&r, KIND_IMAGE);
+    assert_eq!(before.len(), 1, "expected one inline image");
+    let img0 = before[0];
+    assert_eq!(img0[0], img0[0].round(), "resting x must be integer-snapped: {img0:?}");
+    assert_eq!(img0[1], img0[1].round(), "resting y must be integer-snapped: {img0:?}");
+    assert_eq!((img0[2], img0[3]), (24.0, 16.0), "native size preserved at rest: {img0:?}");
+
+    r.update(|_, tx| tx.scroll_to("strip", 60.0, 0.0));
+    let mut saw_fractional_x = false;
+    let mut prev_x = img0[0];
+    for f in 0..180 {
+        r.frame(if f == 0 { 0.0 } else { 1.0 / 120.0 });
+        let cur = kind_rects(&r, KIND_IMAGE);
+        assert_eq!(cur.len(), 1, "frame {f}: expected inline image");
+        let img = cur[0];
+        assert_eq!(img[1], img0[1], "frame {f}: y shifted during horizontal scroll: {img:?}");
+        assert_eq!((img[2], img[3]), (24.0, 16.0), "frame {f}: size changed during horizontal scroll: {img:?}");
+        assert!(
+            img[0] <= prev_x + 1e-3,
+            "frame {f}: horizontal scroll jumped backward ({prev_x} -> {})",
+            img[0]
+        );
+        if (img[0] - img[0].round()).abs() > 1e-3 {
+            saw_fractional_x = true;
+        }
+        prev_x = img[0];
+    }
+    assert!(
+        saw_fractional_x,
+        "expected inline image to glide through fractional horizontal positions while scrolling"
+    );
+    let after = kind_rects(&r, KIND_IMAGE)[0];
+    assert_eq!(after[0], after[0].round(), "settled x must land on integer grid: {after:?}");
+    assert!(
+        (after[0] - (img0[0] - 60.0)).abs() <= 1e-3,
+        "settled x mismatch: expected {}, got {}",
+        img0[0] - 60.0,
+        after[0]
+    );
+}

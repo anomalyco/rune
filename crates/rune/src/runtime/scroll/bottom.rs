@@ -535,16 +535,15 @@ impl RuntimeCore {
         {
             return true;
         }
-        self.motion.stacks.len() > 1
-            && self.motion.stacks.iter().any(|(id, st)| {
-                (st.moving || st.growing || st.slides.shifts().next().is_some())
-                    && self
-                        .tree
-                        .node_index
-                        .get(id)
-                        .copied()
-                        .is_some_and(|c| self.viewport_of(c) == Some(s))
-            })
+        self.motion.stacks.iter().any(|(id, st)| {
+            (st.moving || st.growing || st.slides.shifts().next().is_some())
+                && self
+                    .tree
+                    .node_index
+                    .get(id)
+                    .copied()
+                    .is_some_and(|c| self.viewport_of(c) == Some(s))
+        })
     }
 
     /// How much further content `c` of viewport `i` has to travel to its layout than the

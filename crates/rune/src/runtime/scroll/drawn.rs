@@ -567,6 +567,9 @@ impl RuntimeCore {
             while let Some(cur_j) = tail_node
                 && let Some(cur_entry) = last
             {
+                if self.tree.nodes[cur_j].scroll.is_some() {
+                    break;
+                }
                 let mut probe = cur_j;
                 let mut extra_y64 = f64::from(self.tree.nodes[cur_j].local.y);
                 if self.tree.nodes[cur_j].virtual_list()
