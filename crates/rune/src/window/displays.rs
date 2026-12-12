@@ -4,8 +4,7 @@
 //! Rune makes is tracked here (weakly), so `displays()` asks the first one still open. With no
 //! window open (a tray-only app, a headless run) it gives the displays last read.
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
@@ -29,11 +28,9 @@ thread_local! {
     static LAST: RefCell<Vec<Display>> = const { RefCell::new(Vec::new()) };
 }
 
-static PRIMARY_ORIGIN_PX: AtomicU64 = AtomicU64::new(0);
-static PRIMARY_SCALE_BITS: AtomicU64 = AtomicU64::new(1.0_f64.to_bits());
-
-/// Atomic primary-display origin (physical px) and scale snapshot published whenever displays are
-/// read, allowing off-thread pointer hooks to convert physical coordinates with zero syscalls.
+/// Synchronized primary-display origin (physical px) and scale snapshot published whenever
+/// displays are read, allowing off-thread pointer hooks to convert physical coordinates with
+/// zero syscalls and zero torn reads across `origin_px` and `scale`.
 #[cfg_attr(
     not(any(test, target_os = "windows", all(target_os = "linux", x11))),
     allow(dead_code)
@@ -44,48 +41,40 @@ pub(crate) struct PrimaryDisplayMetrics {
     pub(crate) scale: f64,
 }
 
-fn pack_origin(origin: (i32, i32)) -> u64 {
-    ((origin.0 as u32 as u64) << 32) | (origin.1 as u32 as u64)
+impl PrimaryDisplayMetrics {
+    const DEFAULT: Self = Self { origin_px: (0, 0), scale: 1.0 };
 }
 
-#[cfg_attr(
-    not(any(test, target_os = "windows", all(target_os = "linux", x11))),
-    allow(dead_code)
-)]
-fn unpack_origin(packed: u64) -> (i32, i32) {
-    ((packed >> 32) as u32 as i32, packed as u32 as i32)
-}
+static PRIMARY_METRICS: Mutex<PrimaryDisplayMetrics> = Mutex::new(PrimaryDisplayMetrics::DEFAULT);
 
-fn publish_primary_metrics(displays: &[Display]) {
-    let Some(primary) = displays.iter().find(|d| d.primary).or_else(|| displays.first()) else {
-        return;
-    };
+pub(crate) fn primary_metrics_from(displays: &[Display]) -> Option<PrimaryDisplayMetrics> {
+    let primary = displays.iter().find(|d| d.primary).or_else(|| displays.first())?;
     let scale = if primary.scale.is_finite() && primary.scale > 0.0 {
         primary.scale
     } else {
         1.0
     };
-    PRIMARY_ORIGIN_PX.store(pack_origin(primary.position), Ordering::Release);
-    PRIMARY_SCALE_BITS.store(scale.to_bits(), Ordering::Release);
+    Some(PrimaryDisplayMetrics { origin_px: primary.position, scale })
+}
+
+fn publish_primary_metrics(displays: &[Display]) {
+    let Some(metrics) = primary_metrics_from(displays) else {
+        return;
+    };
+    *crate::sync::lock_unpoisoned(&PRIMARY_METRICS) = metrics;
 }
 
 fn reset_primary_metrics() {
-    PRIMARY_ORIGIN_PX.store(0, Ordering::Release);
-    PRIMARY_SCALE_BITS.store(1.0_f64.to_bits(), Ordering::Release);
+    *crate::sync::lock_unpoisoned(&PRIMARY_METRICS) = PrimaryDisplayMetrics::DEFAULT;
 }
 
-/// Reads the latest atomic primary-display `(origin_px, scale)` snapshot without syscalls.
+/// Reads the latest synchronized primary-display `(origin_px, scale)` snapshot without syscalls.
 #[cfg_attr(
     not(any(test, target_os = "windows", all(target_os = "linux", x11))),
     allow(dead_code)
 )]
 pub(crate) fn primary_display_metrics() -> PrimaryDisplayMetrics {
-    let scale = f64::from_bits(PRIMARY_SCALE_BITS.load(Ordering::Acquire));
-    let origin_px = unpack_origin(PRIMARY_ORIGIN_PX.load(Ordering::Acquire));
-    PrimaryDisplayMetrics {
-        origin_px,
-        scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 },
-    }
+    *crate::sync::lock_unpoisoned(&PRIMARY_METRICS)
 }
 
 /// Forgets the previous run's windows and displays, at the start of a run.

@@ -11,6 +11,12 @@
 //! to the primary display's top-left corner (`+X` right, `+Y` down). Coordinates can be negative
 //! on secondary monitors positioned to the left of or above the primary display.
 //!
+//! On macOS and Windows, coordinates are exact OS event-time coordinates (`NSEvent` screen
+//! location and `MSLLHOOKSTRUCT::pt`). On X11, `XI2` raw events (`XIRawEvent`) do not carry
+//! root screen coordinates in the protocol, so Rune seeds the root position on connect, refreshes
+//! it on `RAW_MOTION`, and reuses that cached root position on `RAW_BUTTON_PRESS` /
+//! `RAW_BUTTON_RELEASE` (avoiding a post-click roundtrip race).
+//!
 //! # Threading & lifetime
 //!
 //! - Subscriptions may be created and dropped from any thread once a native desktop Rune event
@@ -53,7 +59,7 @@ use crate::PointerButton;
 use hub::{DispatchMode, Hub, PointerBackend, SampleSink};
 use hub::Unsubscribe;
 #[cfg(test)]
-use hub::SampleRing;
+use hub::{SampleRing, StampedEvent};
 
 /// Kind of desktop-wide pointer event observed by [`observe_desktop_pointer`].
 #[non_exhaustive]
@@ -171,7 +177,7 @@ impl DesktopPointerSubscription {
         not(any(test, target_os = "macos", target_os = "windows", all(target_os = "linux", x11))),
         allow(dead_code)
     )]
-    pub(super) fn new(id: u64, hub: Arc<dyn Unsubscribe>) -> Self {
+    pub(in crate::desktop_pointer) fn new(id: u64, hub: Arc<dyn Unsubscribe>) -> Self {
         Self { id, hub }
     }
 }
@@ -306,6 +312,12 @@ pub(crate) fn drain() {
     global_hub().drain();
 }
 
+/// Returns `true` while at least one active X11 desktop pointer subscriber is registered.
+#[cfg(all(target_os = "linux", x11))]
+pub(crate) fn has_active_subscribers() -> bool {
+    global_hub().has_live_subscribers()
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
 struct PlatformBackend;
 
@@ -324,6 +336,18 @@ impl PointerBackend for PlatformBackend {
 
     fn stop(&self, handle: Self::Handle) {
         macos::stop(handle);
+    }
+
+    fn can_drive_pending_start(&self) -> bool {
+        macos::is_main_thread()
+    }
+
+    fn drive_pending_start(&self) -> bool {
+        macos::drive_pending_on_main()
+    }
+
+    fn shutdown_backend(&self) {
+        macos::shutdown();
     }
 }
 

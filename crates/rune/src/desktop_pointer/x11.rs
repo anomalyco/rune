@@ -9,9 +9,9 @@ pub(crate) struct X11Handle {
 }
 
 pub(crate) fn is_supported(wayland_loop: bool) -> bool {
-    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
-    let display = std::env::var("DISPLAY").ok();
+    let session_type = crate::env::var("XDG_SESSION_TYPE");
+    let wayland_display = crate::env::var("WAYLAND_DISPLAY");
+    let display = crate::env::var("DISPLAY");
     LinuxSessionEnv {
         wayland_loop,
         session_type: session_type.as_deref(),

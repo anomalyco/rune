@@ -312,6 +312,15 @@ impl DisplayWatch {
     /// X11's winit-cached monitor list without extra threads or roundtrips.
     pub(crate) fn poll(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         if self.hooks.is_empty() {
+            #[cfg(all(target_os = "linux", x11))]
+            if !crate::window::is_wayland(event_loop)
+                && crate::desktop_pointer::has_active_subscribers()
+            {
+                let current = super::read(event_loop);
+                super::remember(&current);
+            }
+            #[cfg(not(all(target_os = "linux", x11)))]
+            let _ = event_loop;
             return;
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -331,8 +340,9 @@ impl DisplayWatch {
         let _ = event_loop;
     }
 
-    /// Driven from `WakeEvent::DisplaysChanged` (Windows / macOS) to re-query displays and notify
-    /// hooks of any removals, changes, or additions.
+    /// Driven from `WakeEvent::DisplaysChanged` (Windows / macOS) to re-query displays, refresh
+    /// the synchronized primary-display metrics snapshot (even with zero `on_displays` hooks),
+    /// and notify hooks of any removals, changes, or additions.
     pub(crate) fn refresh(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         #[cfg(target_os = "windows")]
         if let PlatformWatch::Win32(watch) = &self.platform {
@@ -342,10 +352,12 @@ impl DisplayWatch {
         if let PlatformWatch::MacOS(watch) = &self.platform {
             watch.clear_queued();
         }
+        let current = super::read(event_loop);
         if self.hooks.is_empty() {
+            super::remember(&current);
+            self.last = current;
             return;
         }
-        let current = super::read(event_loop);
         self.apply_snapshot(current);
     }
 

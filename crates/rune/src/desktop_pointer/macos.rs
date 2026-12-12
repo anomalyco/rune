@@ -1,7 +1,9 @@
 //! macOS desktop pointer observation via non-consuming `NSEvent` global + local mouse monitors.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
@@ -14,12 +16,20 @@ use super::{DesktopPointerError, DesktopPointerEvent, DesktopPointerKind, Sample
 /// Opaque generation handle for a main-thread-owned macOS `MouseMonitors` pair.
 ///
 /// The underlying Objective-C monitor tokens never leave the main thread; cross-thread teardown
-/// marshals removal onto the main run loop via `platform::macos::run_later`.
+/// marshals removal onto the main run loop via `platform::macos::run_later`, while `shutdown()`
+/// flushes and removes all live or deferred monitors synchronously on the main thread.
 pub(crate) struct MacMonitorHandle {
     generation: u64,
 }
 
+struct PendingInstall {
+    generation: u64,
+    on_sample: SampleSink,
+    reply: SyncSender<Result<MacMonitorHandle, DesktopPointerError>>,
+}
+
 static WANTED_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PENDING_INSTALL: Mutex<Option<PendingInstall>> = Mutex::new(None);
 
 thread_local! {
     static MONITORS: RefCell<Option<(u64, MouseMonitors)>> = const { RefCell::new(None) };
@@ -130,28 +140,79 @@ fn remove_on_main(generation: u64) {
     drop(removed);
 }
 
+fn remove_all_on_main() {
+    let removed = MONITORS.with(|slot| slot.borrow_mut().take());
+    drop(removed);
+}
+
+pub(crate) fn is_main_thread() -> bool {
+    MainThreadMarker::new().is_some()
+}
+
+/// Drives any pending off-thread install directly on the AppKit main thread.
+pub(crate) fn drive_pending_on_main() -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let job = crate::sync::lock_unpoisoned(&PENDING_INSTALL).take();
+    if let Some(job) = job {
+        let res = install_on_main(job.generation, job.on_sample);
+        job.reply.send(res).ok();
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn start(
     generation: u64,
     on_sample: SampleSink,
 ) -> Result<MacMonitorHandle, DesktopPointerError> {
-    WANTED_GENERATION.store(generation, Ordering::Release);
     if MainThreadMarker::new().is_some() {
-        install_on_main(generation, on_sample)
-    } else {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        run_later("desktop pointer monitor install", move || {
-            let _ = tx.send(install_on_main(generation, on_sample));
-        });
-        rx.recv().unwrap_or(Err(DesktopPointerError::NotRunning))
+        WANTED_GENERATION.store(generation, Ordering::Release);
+        return install_on_main(generation, on_sample);
     }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    {
+        let mut slot = crate::sync::lock_unpoisoned(&PENDING_INSTALL);
+        if !super::global_is_running() {
+            return Err(DesktopPointerError::NotRunning);
+        }
+        WANTED_GENERATION.store(generation, Ordering::Release);
+        *slot = Some(PendingInstall { generation, on_sample, reply: tx });
+    }
+    run_later("desktop pointer monitor install", || {
+        drive_pending_on_main();
+    });
+    rx.recv().unwrap_or(Err(DesktopPointerError::NotRunning))
 }
 
 pub(crate) fn stop(handle: MacMonitorHandle) {
     let generation = handle.generation;
-    let _ = WANTED_GENERATION.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+    WANTED_GENERATION
+        .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
+        .ok();
     if MainThreadMarker::new().is_some() && !IN_CALLBACK.with(Cell::get) {
         remove_on_main(generation);
     } else {
         run_later("desktop pointer monitor removal", move || remove_on_main(generation));
+    }
+}
+
+/// Cancels any pending off-thread install and synchronously removes all live or deferred
+/// `NSEvent` monitors on the main thread before `App::on_display_close`.
+pub(crate) fn shutdown() {
+    let cancelled = {
+        let mut slot = crate::sync::lock_unpoisoned(&PENDING_INSTALL);
+        WANTED_GENERATION.store(0, Ordering::Release);
+        slot.take()
+    };
+    if let Some(job) = cancelled {
+        job.reply.send(Err(DesktopPointerError::NotRunning)).ok();
+    }
+    if MainThreadMarker::new().is_some() {
+        remove_all_on_main();
+    } else {
+        run_later("desktop pointer monitor shutdown", remove_all_on_main);
     }
 }

@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use super::*;
 
@@ -7,6 +8,7 @@ use super::*;
 struct MockState {
     installs: AtomicUsize,
     teardowns: AtomicUsize,
+    shutdown_calls: AtomicUsize,
     fail_next: Mutex<Option<DesktopPointerError>>,
     sink: Mutex<Option<SampleSink>>,
 }
@@ -34,6 +36,10 @@ impl PointerBackend for MockDirectBackend {
         *self.0.sink.lock().unwrap() = None;
         self.0.teardowns.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn shutdown_backend(&self) {
+        self.0.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 struct MockQueuedBackend(Arc<MockState>);
@@ -59,11 +65,19 @@ impl PointerBackend for MockQueuedBackend {
         *self.0.sink.lock().unwrap() = None;
         self.0.teardowns.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn shutdown_backend(&self) {
+        self.0.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 fn emit_mock(state: &MockState, event: DesktopPointerEvent) {
     let sink = state.sink.lock().unwrap().clone().expect("backend must be running");
     sink(event);
+}
+
+fn stamped(seq: u64, event: DesktopPointerEvent) -> StampedEvent {
+    StampedEvent { seq, event }
 }
 
 #[test]
@@ -101,15 +115,15 @@ fn error_display_and_std_error_impl() {
 #[test]
 fn sample_ring_preserves_all_moves_below_capacity_and_coalesces_only_at_capacity() {
     let mut ring = SampleRing::with_capacity(4);
-    ring.push(DesktopPointerEvent::move_to(1.0, 0.0));
-    ring.push(DesktopPointerEvent::move_to(2.0, 0.0));
-    ring.push(DesktopPointerEvent::move_to(3.0, 0.0));
-    ring.push(DesktopPointerEvent::move_to(4.0, 0.0));
+    ring.push(stamped(1, DesktopPointerEvent::move_to(1.0, 0.0)));
+    ring.push(stamped(2, DesktopPointerEvent::move_to(2.0, 0.0)));
+    ring.push(stamped(3, DesktopPointerEvent::move_to(3.0, 0.0)));
+    ring.push(stamped(4, DesktopPointerEvent::move_to(4.0, 0.0)));
     assert_eq!(ring.len(), 4);
 
     // At capacity: consecutive Moves coalesce in place on the tail.
-    ring.push(DesktopPointerEvent::move_to(5.0, 0.0));
-    ring.push(DesktopPointerEvent::move_to(6.0, 0.0));
+    ring.push(stamped(5, DesktopPointerEvent::move_to(5.0, 0.0)));
+    ring.push(stamped(6, DesktopPointerEvent::move_to(6.0, 0.0)));
     assert_eq!(ring.len(), 4);
 
     let mut out = Vec::new();
@@ -117,42 +131,50 @@ fn sample_ring_preserves_all_moves_below_capacity_and_coalesces_only_at_capacity
     assert_eq!(
         out,
         vec![
-            DesktopPointerEvent::move_to(1.0, 0.0),
-            DesktopPointerEvent::move_to(2.0, 0.0),
-            DesktopPointerEvent::move_to(3.0, 0.0),
-            DesktopPointerEvent::move_to(6.0, 0.0),
+            stamped(1, DesktopPointerEvent::move_to(1.0, 0.0)),
+            stamped(2, DesktopPointerEvent::move_to(2.0, 0.0)),
+            stamped(3, DesktopPointerEvent::move_to(3.0, 0.0)),
+            stamped(6, DesktopPointerEvent::move_to(6.0, 0.0)),
         ]
     );
 }
 
 #[test]
-fn sample_ring_never_drops_down_or_up_edges_at_capacity() {
+fn sample_ring_enforces_hard_capacity_bound_and_prefers_button_edges_over_moves() {
     let mut ring = SampleRing::with_capacity(4);
-    ring.push(DesktopPointerEvent::move_to(1.0, 0.0));
-    ring.push(DesktopPointerEvent::move_to(2.0, 0.0));
-    ring.push(DesktopPointerEvent::down(2.0, 0.0, PointerButton::Primary));
-    ring.push(DesktopPointerEvent::move_to(3.0, 0.0));
+    ring.push(stamped(1, DesktopPointerEvent::move_to(1.0, 0.0)));
+    ring.push(stamped(2, DesktopPointerEvent::move_to(2.0, 0.0)));
+    ring.push(stamped(3, DesktopPointerEvent::down(2.0, 0.0, PointerButton::Primary)));
+    ring.push(stamped(4, DesktopPointerEvent::move_to(3.0, 0.0)));
     assert_eq!(ring.len(), 4);
 
-    // Pushing Up at capacity coalesces the oldest adjacent Move pair and preserves Down + Up.
-    ring.push(DesktopPointerEvent::up(3.0, 0.0, PointerButton::Primary));
+    // Up at capacity coalesces oldest adjacent Move pair and preserves Down + Up.
+    ring.push(stamped(5, DesktopPointerEvent::up(3.0, 0.0, PointerButton::Primary)));
     assert_eq!(ring.len(), 4);
 
-    // Pushing more Down/Up edges evicts remaining Moves first, then keeps every Down/Up intact.
-    ring.push(DesktopPointerEvent::down(4.0, 0.0, PointerButton::Secondary));
-    ring.push(DesktopPointerEvent::up(4.0, 0.0, PointerButton::Secondary));
-    ring.push(DesktopPointerEvent::down(5.0, 0.0, PointerButton::Middle));
-    // Move arriving when all slots hold Down/Up must never evict a button transition.
-    ring.push(DesktopPointerEvent::move_to(99.0, 99.0));
-    ring.push(DesktopPointerEvent::up(5.0, 0.0, PointerButton::Middle));
+    // More Down/Up evict remaining Moves first while never exceeding capacity.
+    ring.push(stamped(6, DesktopPointerEvent::down(4.0, 0.0, PointerButton::Secondary)));
+    assert_eq!(ring.len(), 4);
+    ring.push(stamped(7, DesktopPointerEvent::up(4.0, 0.0, PointerButton::Secondary)));
+    assert_eq!(ring.len(), 4);
+
+    // Now all 4 slots hold Down/Up edges. An incoming Move must be skipped rather than evicting a
+    // button edge or growing past capacity.
+    ring.push(stamped(8, DesktopPointerEvent::move_to(99.0, 99.0)));
+    assert_eq!(ring.len(), 4);
+
+    // Under pure-edge overload (every slot already holds Down/Up), the ring enforces the hard
+    // capacity cap by dropping the oldest entry at the front and never allocating past cap.
+    ring.push(stamped(9, DesktopPointerEvent::down(5.0, 0.0, PointerButton::Middle)));
+    assert_eq!(ring.len(), 4);
+    ring.push(stamped(10, DesktopPointerEvent::up(5.0, 0.0, PointerButton::Middle)));
+    assert_eq!(ring.len(), 4);
 
     let mut out = Vec::new();
     ring.drain_into(&mut out);
     assert_eq!(
-        out,
+        out.into_iter().map(|s| s.event).collect::<Vec<_>>(),
         vec![
-            DesktopPointerEvent::down(2.0, 0.0, PointerButton::Primary),
-            DesktopPointerEvent::up(3.0, 0.0, PointerButton::Primary),
             DesktopPointerEvent::down(4.0, 0.0, PointerButton::Secondary),
             DesktopPointerEvent::up(4.0, 0.0, PointerButton::Secondary),
             DesktopPointerEvent::down(5.0, 0.0, PointerButton::Middle),
@@ -166,23 +188,17 @@ fn hub_lazy_install_teardown_and_not_running_lifecycle() {
     let state = Arc::new(MockState::default());
     let hub = Hub::new(MockDirectBackend(Arc::clone(&state)));
 
-    // Before enter_running: NotRunning, zero backend installs.
-    assert_eq!(
-        hub.subscribe(Box::new(|_| {})).unwrap_err(),
-        DesktopPointerError::NotRunning
-    );
+    assert_eq!(hub.subscribe(Box::new(|_| {})).unwrap_err(), DesktopPointerError::NotRunning);
     assert_eq!(state.installs.load(Ordering::SeqCst), 0);
 
     hub.enter_running(Arc::new(|| true));
 
-    // 0 -> 1 installs once.
     let seen_a = Arc::new(Mutex::new(Vec::new()));
     let seen_a_cb = Arc::clone(&seen_a);
     let sub_a = hub.subscribe(Box::new(move |ev| seen_a_cb.lock().unwrap().push(ev))).unwrap();
     assert_eq!(state.installs.load(Ordering::SeqCst), 1);
     assert_eq!(state.teardowns.load(Ordering::SeqCst), 0);
 
-    // 1 -> 2 reuses the live backend.
     let seen_b = Arc::new(Mutex::new(Vec::new()));
     let seen_b_cb = Arc::clone(&seen_b);
     let sub_b = hub.subscribe(Box::new(move |ev| seen_b_cb.lock().unwrap().push(ev))).unwrap();
@@ -193,7 +209,6 @@ fn hub_lazy_install_teardown_and_not_running_lifecycle() {
     assert_eq!(*seen_a.lock().unwrap(), vec![ev1]);
     assert_eq!(*seen_b.lock().unwrap(), vec![ev1]);
 
-    // 2 -> 1 keeps backend running.
     drop(sub_a);
     assert_eq!(state.teardowns.load(Ordering::SeqCst), 0);
     let ev2 = DesktopPointerEvent::down(12.0, 34.0, PointerButton::Primary);
@@ -201,22 +216,16 @@ fn hub_lazy_install_teardown_and_not_running_lifecycle() {
     assert_eq!(*seen_a.lock().unwrap(), vec![ev1]);
     assert_eq!(*seen_b.lock().unwrap(), vec![ev1, ev2]);
 
-    // 1 -> 0 tears down immediately.
     drop(sub_b);
     assert_eq!(state.teardowns.load(Ordering::SeqCst), 1);
 
-    // Second 0 -> 1 -> 0 cycle installs and tears down cleanly again.
     let sub_c = hub.subscribe(Box::new(|_| {})).unwrap();
     assert_eq!(state.installs.load(Ordering::SeqCst), 2);
     drop(sub_c);
     assert_eq!(state.teardowns.load(Ordering::SeqCst), 2);
 
-    // After shutdown: NotRunning.
     hub.shutdown();
-    assert_eq!(
-        hub.subscribe(Box::new(|_| {})).unwrap_err(),
-        DesktopPointerError::NotRunning
-    );
+    assert_eq!(hub.subscribe(Box::new(|_| {})).unwrap_err(), DesktopPointerError::NotRunning);
 }
 
 #[test]
@@ -252,7 +261,6 @@ fn hub_reentrant_drop_inside_callback_tombstones_and_tears_down_without_deadlock
     let sub = hub
         .subscribe(Box::new(move |_| {
             calls_cb.fetch_add(1, Ordering::SeqCst);
-            // Drop our own DesktopPointerSubscription re-entrantly inside the callback!
             let own = slot_cb.lock().unwrap().take();
             drop(own);
         }))
@@ -261,42 +269,337 @@ fn hub_reentrant_drop_inside_callback_tombstones_and_tears_down_without_deadlock
 
     emit_mock(&state, DesktopPointerEvent::move_to(5.0, 6.0));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(state.teardowns.load(Ordering::SeqCst), 1, "1 -> 0 teardown after re-entrant drop");
+    assert_eq!(state.teardowns.load(Ordering::SeqCst), 1);
 
-    // Further dispatch must not reach the tombstoned subscriber.
     hub.dispatch(DesktopPointerEvent::move_to(7.0, 8.0));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn hub_cross_thread_drop_during_callback_tombstones_and_stops_after_callback() {
+fn hub_cross_thread_drop_waits_for_inflight_callback_and_closure_drop() {
     let state = Arc::new(MockState::default());
     let hub = Hub::new(MockDirectBackend(Arc::clone(&state)));
     hub.enter_running(Arc::new(|| true));
 
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
-    let (dropped_tx, dropped_rx) = std::sync::mpsc::sync_channel(1);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_cb = Arc::clone(&calls);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let callback_finished = Arc::new(AtomicBool::new(false));
+    let closure_dropped = Arc::new(AtomicBool::new(false));
 
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let flag = DropFlag(Arc::clone(&closure_dropped));
+    let cb_done = Arc::clone(&callback_finished);
     let sub = hub
         .subscribe(Box::new(move |_| {
-            calls_cb.fetch_add(1, Ordering::SeqCst);
-            let _ = entered_tx.send(());
-            let _ = dropped_rx.recv();
+            let _ = &flag;
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            cb_done.store(true, Ordering::SeqCst);
         }))
         .unwrap();
 
+    let (drop_returned_tx, drop_returned_rx) = std::sync::mpsc::sync_channel(1);
     let dropper = std::thread::spawn(move || {
         entered_rx.recv().unwrap();
+        // Must block until the active callback and its closure Drop both complete.
         drop(sub);
-        let _ = dropped_tx.send(());
+        drop_returned_tx.send(()).unwrap();
     });
 
-    emit_mock(&state, DesktopPointerEvent::move_to(1.0, 1.0));
+    let hub_dispatch = Arc::clone(&hub);
+    let dispatch_thread = std::thread::spawn(move || {
+        hub_dispatch.dispatch(DesktopPointerEvent::move_to(1.0, 1.0));
+    });
+
+    // Give dropper a brief window to enter drop(sub) while callback is blocked.
+    assert!(
+        drop_returned_rx.recv_timeout(std::time::Duration::from_millis(30)).is_err(),
+        "cross-thread drop must not return while callback is still executing"
+    );
+    assert!(!callback_finished.load(Ordering::SeqCst));
+
+    // Allow the active callback to finish; dropper must now unblock only after completion + drop.
+    release_tx.send(()).unwrap();
+    drop_returned_rx.recv().unwrap();
+    assert!(callback_finished.load(Ordering::SeqCst), "callback must finish before drop returns");
+    assert!(closure_dropped.load(Ordering::SeqCst), "closure must drop before drop returns");
+    assert_eq!(state.teardowns.load(Ordering::SeqCst), 1, "1 -> 0 teardown must finish before drop returns");
+
     dropper.join().unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(state.teardowns.load(Ordering::SeqCst), 1);
+    dispatch_thread.join().unwrap();
+}
+
+#[test]
+fn hub_resubscription_never_receives_stale_queued_or_mid_drain_events() {
+    let state = Arc::new(MockState::default());
+    let hub = Hub::new(MockQueuedBackend(Arc::clone(&state)));
+    hub.enter_running(Arc::new(|| true));
+
+    // 1. Queued events captured before 1 -> 0 teardown are cleared and never reach a new sub.
+    let sub_old = hub.subscribe(Box::new(|_| {})).unwrap();
+    emit_mock(&state, DesktopPointerEvent::move_to(1.0, 1.0));
+    emit_mock(&state, DesktopPointerEvent::down(1.0, 1.0, PointerButton::Primary));
+    drop(sub_old);
+
+    let seen_fresh = Arc::new(Mutex::new(Vec::new()));
+    let seen_fresh_cb = Arc::clone(&seen_fresh);
+    let sub_fresh = hub
+        .subscribe(Box::new(move |ev| seen_fresh_cb.lock().unwrap().push(ev)))
+        .unwrap();
+    hub.drain();
+    assert!(seen_fresh.lock().unwrap().is_empty(), "post-teardown sub must see zero stale events");
+    drop(sub_fresh);
+
+    // 2. Mid-drain resubscription: even events already popped into drain()'s local batch must not
+    // reach a subscriber created while an earlier event in that batch is running.
+    let sub_b_holder: Arc<Mutex<Option<DesktopPointerSubscription>>> = Arc::new(Mutex::new(None));
+    let sub_b_events = Arc::new(Mutex::new(Vec::new()));
+    let sub_a_holder: Arc<Mutex<Option<DesktopPointerSubscription>>> = Arc::new(Mutex::new(None));
+
+    let hub_cb = Arc::clone(&hub);
+    let holder_a_cb = Arc::clone(&sub_a_holder);
+    let holder_b_cb = Arc::clone(&sub_b_holder);
+    let events_b_cb = Arc::clone(&sub_b_events);
+    let sub_a = hub
+        .subscribe(Box::new(move |_| {
+            // Subscribe B while batch [e1, e2, e3] is mid-drain, and drop A.
+            let b_seen = Arc::clone(&events_b_cb);
+            let sub_b = hub_cb
+                .subscribe(Box::new(move |ev| b_seen.lock().unwrap().push(ev)))
+                .unwrap();
+            *holder_b_cb.lock().unwrap() = Some(sub_b);
+            let own = holder_a_cb.lock().unwrap().take();
+            drop(own);
+        }))
+        .unwrap();
+    *sub_a_holder.lock().unwrap() = Some(sub_a);
+
+    emit_mock(&state, DesktopPointerEvent::move_to(10.0, 0.0));
+    emit_mock(&state, DesktopPointerEvent::move_to(20.0, 0.0));
+    emit_mock(&state, DesktopPointerEvent::down(20.0, 0.0, PointerButton::Primary));
+    hub.drain();
+
+    assert!(
+        sub_b_events.lock().unwrap().is_empty(),
+        "mid-drain subscriber must not receive pre-subscription events from the same drain batch"
+    );
+
+    // Events emitted AFTER sub_b subscribed DO reach sub_b.
+    let after = DesktopPointerEvent::up(20.0, 0.0, PointerButton::Primary);
+    emit_mock(&state, after);
+    hub.drain();
+    assert_eq!(*sub_b_events.lock().unwrap(), vec![after]);
+}
+
+#[test]
+fn hub_concurrent_worker_and_main_thread_install_never_deadlocks() {
+    struct PendingJob {
+        generation: u64,
+        sink: SampleSink,
+        reply: std::sync::mpsc::SyncSender<Result<u64, DesktopPointerError>>,
+    }
+
+    struct MockMainThreadBackend {
+        main_tid: ThreadId,
+        pending: Mutex<Option<PendingJob>>,
+        worker_entered: std::sync::mpsc::SyncSender<()>,
+        installs: AtomicUsize,
+        teardowns: AtomicUsize,
+        sink: Mutex<Option<SampleSink>>,
+    }
+
+    impl PointerBackend for MockMainThreadBackend {
+        type Handle = u64;
+        const MODE: DispatchMode = DispatchMode::Direct;
+
+        fn start(
+            &self,
+            generation: u64,
+            on_sample: SampleSink,
+        ) -> Result<Self::Handle, DesktopPointerError> {
+            if std::thread::current().id() == self.main_tid {
+                self.installs.fetch_add(1, Ordering::SeqCst);
+                *self.sink.lock().unwrap() = Some(on_sample);
+                return Ok(generation);
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            *self.pending.lock().unwrap() = Some(PendingJob { generation, sink: on_sample, reply: tx });
+            self.worker_entered.send(()).ok();
+            rx.recv().unwrap_or(Err(DesktopPointerError::NotRunning))
+        }
+
+        fn stop(&self, _handle: Self::Handle) {
+            *self.sink.lock().unwrap() = None;
+            self.teardowns.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn can_drive_pending_start(&self) -> bool {
+            std::thread::current().id() == self.main_tid
+        }
+
+        fn drive_pending_start(&self) -> bool {
+            if std::thread::current().id() != self.main_tid {
+                return false;
+            }
+            let job = self.pending.lock().unwrap().take();
+            if let Some(job) = job {
+                self.installs.fetch_add(1, Ordering::SeqCst);
+                *self.sink.lock().unwrap() = Some(job.sink);
+                job.reply.send(Ok(job.generation)).ok();
+                true
+            } else {
+                false
+            }
+        }
+
+        fn shutdown_backend(&self) {
+            if let Some(job) = self.pending.lock().unwrap().take() {
+                job.reply.send(Err(DesktopPointerError::NotRunning)).ok();
+            }
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let installs = Arc::new(AtomicUsize::new(0));
+    let teardowns = Arc::new(AtomicUsize::new(0));
+    struct SharedMainBackend {
+        inner: MockMainThreadBackend,
+        installs: Arc<AtomicUsize>,
+        teardowns: Arc<AtomicUsize>,
+    }
+    impl PointerBackend for SharedMainBackend {
+        type Handle = u64;
+        const MODE: DispatchMode = DispatchMode::Direct;
+        fn start(&self, g: u64, s: SampleSink) -> Result<Self::Handle, DesktopPointerError> {
+            self.inner.start(g, s)
+        }
+        fn stop(&self, h: Self::Handle) {
+            self.inner.stop(h);
+            self.teardowns.store(self.inner.teardowns.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        fn can_drive_pending_start(&self) -> bool {
+            self.inner.can_drive_pending_start()
+        }
+        fn drive_pending_start(&self) -> bool {
+            let drove = self.inner.drive_pending_start();
+            self.installs.store(self.inner.installs.load(Ordering::SeqCst), Ordering::SeqCst);
+            drove
+        }
+        fn shutdown_backend(&self) {
+            self.inner.shutdown_backend();
+        }
+    }
+    let backend = SharedMainBackend {
+        inner: MockMainThreadBackend {
+            main_tid: std::thread::current().id(),
+            pending: Mutex::new(None),
+            worker_entered: entered_tx,
+            installs: AtomicUsize::new(0),
+            teardowns: AtomicUsize::new(0),
+            sink: Mutex::new(None),
+        },
+        installs: Arc::clone(&installs),
+        teardowns: Arc::clone(&teardowns),
+    };
+    let hub = Hub::new(backend);
+    hub.enter_running(Arc::new(|| true));
+
+    // Worker initiates 0 -> 1 install and waits for main thread.
+    let worker_seen = Arc::new(Mutex::new(Vec::new()));
+    let worker_seen_cb = Arc::clone(&worker_seen);
+    let hub_worker = Arc::clone(&hub);
+    let worker = std::thread::spawn(move || {
+        hub_worker
+            .subscribe(Box::new(move |ev| worker_seen_cb.lock().unwrap().push(ev)))
+            .unwrap()
+    });
+
+    // Wait until worker is parked waiting on main thread, then subscribe on main thread!
+    entered_rx.recv().unwrap();
+    let main_seen = Arc::new(Mutex::new(Vec::new()));
+    let main_seen_cb = Arc::clone(&main_seen);
+    let sub_main = hub
+        .subscribe(Box::new(move |ev| main_seen_cb.lock().unwrap().push(ev)))
+        .unwrap();
+    let sub_worker = worker.join().unwrap();
+
+    let ev = DesktopPointerEvent::down(42.0, 24.0, PointerButton::Primary);
+    hub.dispatch(ev);
+    assert_eq!(*worker_seen.lock().unwrap(), vec![ev]);
+    assert_eq!(*main_seen.lock().unwrap(), vec![ev]);
+
+    assert_eq!(installs.load(Ordering::SeqCst), 1, "shared backend must install exactly once");
+    drop(sub_main);
+    assert_eq!(teardowns.load(Ordering::SeqCst), 0);
+    drop(sub_worker);
+    assert_eq!(teardowns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn hub_shutdown_cancels_pending_install_and_flushes_deferred_teardown() {
+    struct PendingJob {
+        reply: std::sync::mpsc::SyncSender<Result<u64, DesktopPointerError>>,
+    }
+
+    struct DeferredState {
+        pending: Mutex<Option<PendingJob>>,
+        deferred_monitors_alive: AtomicBool,
+        entered_tx: std::sync::mpsc::SyncSender<()>,
+    }
+
+    struct DeferredBackend(Arc<DeferredState>);
+
+    impl PointerBackend for DeferredBackend {
+        type Handle = u64;
+        const MODE: DispatchMode = DispatchMode::Direct;
+
+        fn start(
+            &self,
+            _generation: u64,
+            _on_sample: SampleSink,
+        ) -> Result<Self::Handle, DesktopPointerError> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            *self.0.pending.lock().unwrap() = Some(PendingJob { reply: tx });
+            self.0.entered_tx.send(()).ok();
+            rx.recv().unwrap_or(Err(DesktopPointerError::NotRunning))
+        }
+
+        fn stop(&self, _handle: Self::Handle) {
+            // Simulate an off-thread macOS drop leaving deferred monitor cleanup pending.
+            self.0.deferred_monitors_alive.store(true, Ordering::SeqCst);
+        }
+
+        fn shutdown_backend(&self) {
+            if let Some(job) = self.0.pending.lock().unwrap().take() {
+                job.reply.send(Err(DesktopPointerError::NotRunning)).ok();
+            }
+            self.0.deferred_monitors_alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let state = Arc::new(DeferredState {
+        pending: Mutex::new(None),
+        deferred_monitors_alive: AtomicBool::new(true),
+        entered_tx,
+    });
+    let hub = Hub::new(DeferredBackend(Arc::clone(&state)));
+    hub.enter_running(Arc::new(|| true));
+
+    let hub_worker = Arc::clone(&hub);
+    let worker = std::thread::spawn(move || hub_worker.subscribe(Box::new(|_| {})));
+
+    entered_rx.recv().unwrap();
+    // shutdown() must synchronously cancel the pending install AND clear deferred monitors.
+    hub.shutdown();
+    assert!(!state.deferred_monitors_alive.load(Ordering::SeqCst));
+    assert_eq!(worker.join().unwrap().unwrap_err(), DesktopPointerError::NotRunning);
 }
 
 #[test]
@@ -330,7 +633,6 @@ fn hub_queued_mode_coalesces_wakes_and_drains_in_fifo_order() {
     let seen_cb = Arc::clone(&seen);
     let _sub = hub.subscribe(Box::new(move |ev| seen_cb.lock().unwrap().push(ev))).unwrap();
 
-    // Push a burst of samples: WakeGate must coalesce them into a single wake.
     for i in 0..50 {
         emit_mock(&state, DesktopPointerEvent::move_to(i as f32, 0.0));
     }
@@ -338,7 +640,6 @@ fn hub_queued_mode_coalesces_wakes_and_drains_in_fifo_order() {
     assert_eq!(wakes.load(Ordering::SeqCst), 1, "burst must coalesce to one WakeEvent");
     assert!(seen.lock().unwrap().is_empty(), "callbacks must wait until event-loop drain");
 
-    // Draining delivers every event in FIFO order and clears the gate for the next burst.
     hub.drain();
     assert_eq!(seen.lock().unwrap().len(), 51);
     assert_eq!(seen.lock().unwrap()[0], DesktopPointerEvent::move_to(0.0, 0.0));
@@ -347,7 +648,6 @@ fn hub_queued_mode_coalesces_wakes_and_drains_in_fifo_order() {
         DesktopPointerEvent::down(50.0, 0.0, PointerButton::Primary)
     );
 
-    // Next sample after drain posts a fresh wake.
     emit_mock(&state, DesktopPointerEvent::up(50.0, 0.0, PointerButton::Primary));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
     hub.drain();
@@ -375,36 +675,56 @@ fn hub_shutdown_drops_closures_tears_down_backend_and_allows_late_sub_drop() {
         .unwrap();
 
     hub.shutdown();
-    assert!(closure_dropped.load(Ordering::SeqCst), "shutdown must drop subscriber closures immediately");
+    assert!(closure_dropped.load(Ordering::SeqCst));
     assert_eq!(state.teardowns.load(Ordering::SeqCst), 1);
+    assert_eq!(state.shutdown_calls.load(Ordering::SeqCst), 1);
 
-    // Dropping the surviving guard after shutdown must be a safe no-op.
     drop(sub);
     assert_eq!(state.teardowns.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn coordinate_flip_and_physical_to_logical_scaling() {
-    // macOS AppKit bottom-up flip relative to 900pt primary height:
     assert_eq!(flip_appkit_y(0.0, 900.0, 900.0), (0.0, 0.0));
     assert_eq!(flip_appkit_y(1440.0, 0.0, 900.0), (1440.0, 900.0));
-    // Secondary monitor above and left of primary -> negative X and Y:
     assert_eq!(flip_appkit_y(-320.0, 1050.0, 900.0), (-320.0, -150.0));
 
-    // Windows / X11 physical px -> top-down global logical points:
     assert_eq!(physical_to_logical(400, 300, (0, 0), 2.0), (200.0, 150.0));
     assert_eq!(physical_to_logical(-300, -150, (0, 0), 1.5), (-200.0, -100.0));
-    // Non-zero X11 primary origin (secondary 1920px wide to the left of primary):
     assert_eq!(physical_to_logical(1920, 0, (1920, 0), 1.0), (0.0, 0.0));
     assert_eq!(physical_to_logical(960, 540, (1920, 0), 1.0), (-960.0, 540.0));
-    // Defensive fallback for invalid scale:
     assert_eq!(physical_to_logical(100, 50, (0, 0), 0.0), (100.0, 50.0));
     assert_eq!(physical_to_logical(100, 50, (0, 0), f64::NAN), (100.0, 50.0));
 }
 
 #[test]
+fn primary_display_metrics_extracts_primary_origin_and_scale_together() {
+    let displays = vec![
+        crate::Display {
+            id: None,
+            name: Some("Left".into()),
+            position: (-1920, 0),
+            size: (1920, 1080),
+            scale: 1.0,
+            primary: false,
+        },
+        crate::Display {
+            id: None,
+            name: Some("Primary".into()),
+            position: (1920, 100),
+            size: (2560, 1440),
+            scale: 2.0,
+            primary: true,
+        },
+    ];
+    let metrics = crate::window::displays::primary_metrics_from(&displays).unwrap();
+    assert_eq!(metrics.origin_px, (1920, 100));
+    assert_eq!(metrics.scale, 2.0);
+    assert!(crate::window::displays::primary_metrics_from(&[]).is_none());
+}
+
+#[test]
 fn button_mapping_across_macos_win32_and_x11() {
-    // macOS NSEvent::buttonNumber
     assert_eq!(macos_button(0), PointerButton::Primary);
     assert_eq!(macos_button(1), PointerButton::Secondary);
     assert_eq!(macos_button(2), PointerButton::Middle);
@@ -412,7 +732,11 @@ fn button_mapping_across_macos_win32_and_x11() {
     assert_eq!(macos_button(4), PointerButton::Forward);
     assert_eq!(macos_button(5), PointerButton::Other(5));
 
-    // Win32 WH_MOUSE_LL messages + HIWORD(mouseData)
+    assert!(is_win32_pointer_message(WIN32_WM_MOUSEMOVE));
+    assert!(is_win32_pointer_message(WIN32_WM_LBUTTONDOWN));
+    assert!(is_win32_pointer_message(WIN32_WM_XBUTTONUP));
+    assert!(!is_win32_pointer_message(0x020A));
+
     assert_eq!(win32_message_kind(WIN32_WM_MOUSEMOVE, 0), Some(DesktopPointerKind::Move));
     assert_eq!(
         win32_message_kind(WIN32_WM_LBUTTONDOWN, 0),
@@ -450,9 +774,8 @@ fn button_mapping_across_macos_win32_and_x11() {
         win32_message_kind(WIN32_WM_XBUTTONDOWN, 3 << 16),
         Some(DesktopPointerKind::Down(PointerButton::Other(3)))
     );
-    assert_eq!(win32_message_kind(0x020A, 0), None); // WM_MOUSEWHEEL ignored
+    assert_eq!(win32_message_kind(0x020A, 0), None);
 
-    // X11 / XI2 raw buttons (4..=7 scroll wheels skipped)
     assert_eq!(x11_button(0), None);
     assert_eq!(x11_button(1), Some(PointerButton::Primary));
     assert_eq!(x11_button(2), Some(PointerButton::Middle));
@@ -482,7 +805,6 @@ fn win32_message_constants_match_windows_sys() {
 
 #[test]
 fn linux_session_env_rejects_wayland_and_xwayland_and_accepts_pure_x11() {
-    // Native Wayland event loop
     assert!(
         !LinuxSessionEnv {
             wayland_loop: true,
@@ -492,7 +814,6 @@ fn linux_session_env_rejects_wayland_and_xwayland_and_accepts_pure_x11() {
         }
         .x11_supported()
     );
-    // XWayland inside Wayland session (XDG_SESSION_TYPE=wayland)
     assert!(
         !LinuxSessionEnv {
             wayland_loop: false,
@@ -502,7 +823,6 @@ fn linux_session_env_rejects_wayland_and_xwayland_and_accepts_pure_x11() {
         }
         .x11_supported()
     );
-    // XWayland inside Wayland session (unset XDG_SESSION_TYPE, WAYLAND_DISPLAY set)
     assert!(
         !LinuxSessionEnv {
             wayland_loop: false,
@@ -512,7 +832,6 @@ fn linux_session_env_rejects_wayland_and_xwayland_and_accepts_pure_x11() {
         }
         .x11_supported()
     );
-    // Pure X11 session (explicit XDG_SESSION_TYPE=x11 wins over stale WAYLAND_DISPLAY)
     assert!(
         LinuxSessionEnv {
             wayland_loop: false,
@@ -522,7 +841,6 @@ fn linux_session_env_rejects_wayland_and_xwayland_and_accepts_pure_x11() {
         }
         .x11_supported()
     );
-    // No DISPLAY set
     assert!(
         !LinuxSessionEnv {
             wayland_loop: false,

@@ -1,5 +1,5 @@
-//! Subscriber registry, bounded FIFO sample ring, and event-loop dispatch hub for desktop pointer
-//! observation.
+//! Subscriber registry, strictly bounded FIFO sample ring, and event-loop dispatch hub for desktop
+//! pointer observation.
 
 #![cfg_attr(
     not(any(test, target_os = "macos", target_os = "windows", all(target_os = "linux", x11))),
@@ -7,7 +7,10 @@
 )]
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
+use std::time::Duration;
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use crate::window::WakeGate;
@@ -16,8 +19,8 @@ use super::{
     DesktopPointerError, DesktopPointerEvent, DesktopPointerKind, DesktopPointerSubscription,
 };
 
-/// Maximum queued events buffered between an off-thread OS hook/reader (Windows / X11) and
-/// Rune's event-loop thread before adjacent [`DesktopPointerKind::Move`] samples coalesce.
+/// Hard upper bound on events buffered between an off-thread OS hook/reader (Windows / X11) and
+/// Rune's event-loop thread.
 pub(crate) const RING_CAPACITY: usize = 1024;
 
 pub(super) trait Unsubscribe: Send + Sync {
@@ -30,6 +33,7 @@ pub(super) type Callback = Box<dyn FnMut(DesktopPointerEvent) + Send + 'static>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DispatchMode {
     /// Backend invokes callbacks directly on Rune's event-loop thread (macOS `NSEvent` monitors).
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     Direct,
     /// Backend pushes from an OS hook/reader thread into [`SampleRing`] and wakes the event loop.
     Queued,
@@ -48,17 +52,46 @@ pub(crate) trait PointerBackend: Send + Sync + 'static {
         on_sample: SampleSink,
     ) -> Result<Self::Handle, DesktopPointerError>;
     fn stop(&self, handle: Self::Handle);
+
+    /// Returns `true` when the calling thread can drive a pending main-thread install directly
+    /// (for example macOS when `observe_desktop_pointer` is called on the main thread while a
+    /// background worker is waiting for the main thread to finish `0 -> 1` install).
+    fn can_drive_pending_start(&self) -> bool {
+        false
+    }
+
+    /// Attempts to complete any pending main-thread install job synchronously on the calling
+    /// thread. Returns `true` if a pending install was driven.
+    fn drive_pending_start(&self) -> bool {
+        false
+    }
+
+    /// Cancels any in-progress installation and synchronously removes any native monitors
+    /// (including deferred removals) during [`Hub::shutdown`].
+    fn shutdown_backend(&self) {}
 }
 
-/// Bounded FIFO ring buffer for off-thread OS pointer samples.
+/// Event stamped with a monotonic sequence number at capture/ingest time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StampedEvent {
+    pub(crate) seq: u64,
+    pub(crate) event: DesktopPointerEvent,
+}
+
+/// Strictly bounded FIFO ring buffer for off-thread OS pointer samples.
 ///
-/// Below `capacity`, every sample is preserved in exact arrival order without coalescing.
-/// At capacity:
-/// - Adjacent [`DesktopPointerKind::Move`] samples coalesce so continuous motion stays bounded.
-/// - [`DesktopPointerKind::Down`] and [`DesktopPointerKind::Up`] button transitions are **never**
-///   dropped.
+/// Hard invariant: `self.buf.len() <= self.capacity` at all times (never grows past `capacity`).
+///
+/// Overload policy at `capacity`:
+/// 1. For [`DesktopPointerKind::Move`]: coalesce in place onto the tail when the tail is `Move`;
+///    otherwise coalesce the oldest adjacent `Move` pair (or evict the oldest `Move`); if every
+///    slot holds a button edge, drop the incoming `Move`.
+/// 2. For [`DesktopPointerKind::Down`] / [`DesktopPointerKind::Up`]: first free a slot by
+///    coalescing the oldest adjacent `Move` pair (or evicting the oldest `Move`); if every slot
+///    already holds a button edge (pure-edge overload), drop the oldest entry at the front so the
+///    ring stays strictly bounded at `capacity`.
 pub(crate) struct SampleRing {
-    buf: VecDeque<DesktopPointerEvent>,
+    buf: VecDeque<StampedEvent>,
     capacity: usize,
 }
 
@@ -68,27 +101,29 @@ impl SampleRing {
         Self { buf: VecDeque::with_capacity(cap.min(64)), capacity: cap }
     }
 
-    pub(crate) fn push(&mut self, event: DesktopPointerEvent) {
+    pub(crate) fn push(&mut self, stamped: StampedEvent) {
         if self.buf.len() < self.capacity {
-            self.buf.push_back(event);
+            self.buf.push_back(stamped);
             return;
         }
-        match event.kind {
+        match stamped.event.kind {
             DesktopPointerKind::Move => {
                 if let Some(last) = self.buf.back_mut()
-                    && matches!(last.kind, DesktopPointerKind::Move)
+                    && matches!(last.event.kind, DesktopPointerKind::Move)
                 {
-                    *last = event;
+                    *last = stamped;
                     return;
                 }
                 if self.make_room_from_move() {
-                    self.buf.push_back(event);
+                    self.buf.push_back(stamped);
                 }
             }
             DesktopPointerKind::Down(_) | DesktopPointerKind::Up(_) => {
-                let _ = self.make_room_from_move();
-                // Never drop button press/release edges even if every slot holds Down/Up.
-                self.buf.push_back(event);
+                if !self.make_room_from_move() {
+                    // Pure-edge overload: drop oldest entry to enforce the hard capacity cap.
+                    self.buf.pop_front();
+                }
+                self.buf.push_back(stamped);
             }
         }
     }
@@ -100,7 +135,9 @@ impl SampleRing {
             self.buf.remove(idx);
             return true;
         }
-        if let Some(idx) = self.buf.iter().position(|e| matches!(e.kind, DesktopPointerKind::Move)) {
+        if let Some(idx) =
+            self.buf.iter().position(|e| matches!(e.event.kind, DesktopPointerKind::Move))
+        {
             self.buf.remove(idx);
             return true;
         }
@@ -113,8 +150,8 @@ impl SampleRing {
             return None;
         }
         for i in 0..(len - 1) {
-            if matches!(self.buf[i].kind, DesktopPointerKind::Move)
-                && matches!(self.buf[i + 1].kind, DesktopPointerKind::Move)
+            if matches!(self.buf[i].event.kind, DesktopPointerKind::Move)
+                && matches!(self.buf[i + 1].event.kind, DesktopPointerKind::Move)
             {
                 return Some(i);
             }
@@ -126,7 +163,7 @@ impl SampleRing {
         not(any(test, target_os = "windows", all(target_os = "linux", x11))),
         allow(dead_code)
     )]
-    pub(crate) fn drain_into(&mut self, out: &mut Vec<DesktopPointerEvent>) {
+    pub(crate) fn drain_into(&mut self, out: &mut Vec<StampedEvent>) {
         out.extend(self.buf.drain(..));
     }
 
@@ -142,9 +179,13 @@ impl SampleRing {
 
 struct Slot {
     id: u64,
-    /// `None` while this subscriber's callback is executing on the event-loop thread.
+    /// Minimum event sequence number eligible for delivery to this subscriber.
+    since_seq: u64,
+    /// `None` while this subscriber's callback is executing on `invoking_thread`.
     callback: Option<Callback>,
-    /// Set atomically when the subscription drops while executing (re-entrantly or off-thread).
+    /// Thread currently executing or dropping this slot's callback, or `None` when idle.
+    invoking_thread: Option<ThreadId>,
+    /// Set atomically when the subscription drops or `shutdown()` runs.
     tombstoned: bool,
 }
 
@@ -186,6 +227,8 @@ pub(crate) struct Hub<B: PointerBackend> {
     backend: B,
     state: Mutex<HubState<B::Handle>>,
     backend_cv: Condvar,
+    invoke_cv: Condvar,
+    next_seq: AtomicU64,
     ring: Mutex<SampleRing>,
     #[cfg(any(test, not(target_arch = "wasm32")))]
     wake_gate: WakeGate,
@@ -197,6 +240,8 @@ impl<B: PointerBackend> Hub<B> {
             backend,
             state: Mutex::new(HubState::new()),
             backend_cv: Condvar::new(),
+            invoke_cv: Condvar::new(),
+            next_seq: AtomicU64::new(1),
             ring: Mutex::new(SampleRing::with_capacity(RING_CAPACITY)),
             #[cfg(any(test, not(target_arch = "wasm32")))]
             wake_gate: WakeGate::new(),
@@ -215,9 +260,15 @@ impl<B: PointerBackend> Hub<B> {
         self.backend_cv.notify_all();
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn is_running(&self) -> bool {
         crate::sync::lock_unpoisoned(&self.state).running
+    }
+
+    #[cfg(all(target_os = "linux", x11))]
+    pub(crate) fn has_live_subscribers(&self) -> bool {
+        let st = crate::sync::lock_unpoisoned(&self.state);
+        st.running && st.has_live_slots()
     }
 
     pub(crate) fn subscribe(
@@ -226,15 +277,44 @@ impl<B: PointerBackend> Hub<B> {
     ) -> Result<DesktopPointerSubscription, DesktopPointerError> {
         let start_job = {
             let mut st = crate::sync::lock_unpoisoned(&self.state);
-            while st.running && matches!(st.backend, BackendState::Starting { .. }) {
-                st = self.backend_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            loop {
+                if !st.running {
+                    return Err(DesktopPointerError::NotRunning);
+                }
+                if !matches!(st.backend, BackendState::Starting { .. }) {
+                    break;
+                }
+                if self.backend.can_drive_pending_start() {
+                    // Avoid worker <-> main-thread deadlock on macOS: release `state` and drive
+                    // any pending main-thread install directly instead of blocking indefinitely
+                    // on a worker thread that is waiting on the main thread.
+                    drop(st);
+                    let drove = self.backend.drive_pending_start();
+                    st = crate::sync::lock_unpoisoned(&self.state);
+                    if !drove && st.running && matches!(st.backend, BackendState::Starting { .. }) {
+                        let (guard, _) = self
+                            .backend_cv
+                            .wait_timeout(st, Duration::from_millis(1))
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = guard;
+                    }
+                } else {
+                    st = self.backend_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
             }
-            if !st.running {
-                return Err(DesktopPointerError::NotRunning);
-            }
+
             st.next_id = st.next_id.wrapping_add(1).max(1);
             let id = st.next_id;
-            st.slots.push(Slot { id, callback: Some(callback), tombstoned: false });
+            // Stamp `since_seq` with the next unassigned sequence number so events captured before
+            // this subscription (including any remaining in an active drain batch) are skipped.
+            let since_seq = self.next_seq.load(Ordering::Acquire);
+            st.slots.push(Slot {
+                id,
+                since_seq,
+                callback: Some(callback),
+                invoking_thread: None,
+                tombstoned: false,
+            });
 
             match st.backend {
                 BackendState::Running { .. } => {
@@ -251,7 +331,7 @@ impl<B: PointerBackend> Hub<B> {
                     st.backend = BackendState::Starting { generation };
                     (id, generation, run_generation, waker)
                 }
-                BackendState::Starting { .. } => unreachable!("waited until not Starting"),
+                BackendState::Starting { .. } => unreachable!("loop exited while Starting"),
             }
         };
 
@@ -334,8 +414,14 @@ impl<B: PointerBackend> Hub<B> {
         }
     }
 
+    fn stamp(&self, event: DesktopPointerEvent) -> StampedEvent {
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+        StampedEvent { seq, event }
+    }
+
     pub(crate) fn push_queued(&self, event: DesktopPointerEvent, waker: Option<&crate::Waker>) {
-        crate::sync::lock_unpoisoned(&self.ring).push(event);
+        let stamped = self.stamp(event);
+        crate::sync::lock_unpoisoned(&self.ring).push(stamped);
         if let Some(waker) = waker {
             waker();
         }
@@ -352,20 +438,30 @@ impl<B: PointerBackend> Hub<B> {
         self.wake_gate.clear();
         let mut batch = Vec::new();
         crate::sync::lock_unpoisoned(&self.ring).drain_into(&mut batch);
-        for event in batch {
-            self.dispatch(event);
+        for stamped in batch {
+            self.dispatch_stamped(stamped);
         }
     }
 
     pub(crate) fn dispatch(&self, event: DesktopPointerEvent) {
+        let stamped = self.stamp(event);
+        self.dispatch_stamped(stamped);
+    }
+
+    fn dispatch_stamped(&self, stamped: StampedEvent) {
         let ids: Vec<u64> = {
             let st = crate::sync::lock_unpoisoned(&self.state);
             if !st.running || st.slots.is_empty() {
                 return;
             }
-            st.slots.iter().filter(|s| !s.tombstoned).map(|s| s.id).collect()
+            st.slots
+                .iter()
+                .filter(|s| !s.tombstoned && stamped.seq >= s.since_seq)
+                .map(|s| s.id)
+                .collect()
         };
 
+        let current = std::thread::current().id();
         for id in ids {
             let taken = {
                 let mut st = crate::sync::lock_unpoisoned(&self.state);
@@ -374,47 +470,75 @@ impl<B: PointerBackend> Hub<B> {
                 }
                 st.slots
                     .iter_mut()
-                    .find(|s| s.id == id && !s.tombstoned)
-                    .and_then(|s| s.callback.take())
+                    .find(|s| s.id == id && !s.tombstoned && stamped.seq >= s.since_seq)
+                    .and_then(|s| {
+                        let cb = s.callback.take()?;
+                        s.invoking_thread = Some(current);
+                        Some(cb)
+                    })
             };
             let Some(mut cb) = taken else { continue };
 
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event))).is_err() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(stamped.event))).is_err()
+            {
                 eprintln!("rune: desktop pointer observer panicked");
             }
 
-            let (dropped_cb, stop_handle) = {
+            let keep_alive = {
                 let mut st = crate::sync::lock_unpoisoned(&self.state);
-                let mut dropped_cb = None;
                 if let Some(pos) = st.slots.iter().position(|s| s.id == id) {
                     if st.running && !st.slots[pos].tombstoned {
                         st.slots[pos].callback = Some(cb);
+                        st.slots[pos].invoking_thread = None;
+                        self.invoke_cv.notify_all();
+                        None
                     } else {
-                        st.slots.remove(pos);
-                        dropped_cb = Some(cb);
+                        // Tombstoned or shut down while invoking: keep `invoking_thread` marked
+                        // while dropping the closure and stopping the backend (if `1 -> 0`) so any
+                        // cross-thread `drop(sub)` waiter only returns once everything has finished.
+                        Some(cb)
                     }
                 } else {
-                    dropped_cb = Some(cb);
+                    Some(cb)
                 }
-                let stop_handle = if !st.has_live_slots() {
-                    take_running_backend(&mut st.backend)
-                } else {
-                    None
-                };
-                if stop_handle.is_some() {
-                    self.backend_cv.notify_all();
-                }
-                (dropped_cb, stop_handle)
             };
-            drop(dropped_cb);
-            if let Some(handle) = stop_handle {
-                self.backend.stop(handle);
+
+            if let Some(dropped_cb) = keep_alive {
+                drop(dropped_cb);
+                let (stop_handle, clear_queue) = {
+                    let mut st = crate::sync::lock_unpoisoned(&self.state);
+                    let no_live = !st.has_live_slots();
+                    let stop_handle =
+                        if no_live { take_running_backend(&mut st.backend) } else { None };
+                    if stop_handle.is_some() {
+                        self.backend_cv.notify_all();
+                    }
+                    (stop_handle, no_live)
+                };
+                if clear_queue {
+                    self.clear_pending_samples();
+                }
+                if let Some(handle) = stop_handle {
+                    self.backend.stop(handle);
+                }
+                let mut st = crate::sync::lock_unpoisoned(&self.state);
+                if let Some(pos) = st.slots.iter().position(|s| s.id == id) {
+                    st.slots.remove(pos);
+                }
+                self.invoke_cv.notify_all();
             }
         }
     }
 
+    fn clear_pending_samples(&self) {
+        #[cfg(any(test, not(target_arch = "wasm32")))]
+        self.wake_gate.clear();
+        crate::sync::lock_unpoisoned(&self.ring).clear();
+    }
+
     pub(crate) fn shutdown(&self) {
-        let (dropped_slots, dropped_waker, stop_handle) = {
+        let current = std::thread::current().id();
+        let (dropped_cbs, dropped_waker, stop_handle) = {
             let mut st = crate::sync::lock_unpoisoned(&self.state);
             st.running = false;
             st.run_generation = st.run_generation.wrapping_add(1);
@@ -422,21 +546,43 @@ impl<B: PointerBackend> Hub<B> {
             for slot in &mut st.slots {
                 slot.tombstoned = true;
             }
-            let slots = std::mem::take(&mut st.slots);
             let stop_handle = match std::mem::replace(&mut st.backend, BackendState::Stopped) {
                 BackendState::Running { handle } => Some(handle),
                 BackendState::Stopped | BackendState::Starting { .. } => None,
             };
             self.backend_cv.notify_all();
-            (slots, waker, stop_handle)
+
+            // Wait for any subscriber callbacks currently running on another thread to finish
+            // before teardown completes.
+            while st
+                .slots
+                .iter()
+                .any(|s| s.invoking_thread.is_some_and(|tid| tid != current))
+            {
+                st = self.invoke_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+
+            let mut dropped_cbs = Vec::new();
+            st.slots.retain_mut(|slot| {
+                if slot.invoking_thread.is_none() {
+                    if let Some(cb) = slot.callback.take() {
+                        dropped_cbs.push(cb);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            (dropped_cbs, waker, stop_handle)
         };
-        #[cfg(any(test, not(target_arch = "wasm32")))]
-        self.wake_gate.clear();
-        crate::sync::lock_unpoisoned(&self.ring).clear();
+        self.clear_pending_samples();
         if let Some(handle) = stop_handle {
             self.backend.stop(handle);
         }
-        drop(dropped_slots);
+        // Cancel any in-progress installation and synchronously remove any native monitors
+        // (including deferred removals queued earlier off the main thread).
+        self.backend.shutdown_backend();
+        drop(dropped_cbs);
         drop(dropped_waker);
     }
 }
@@ -454,16 +600,25 @@ fn take_running_backend<H>(backend: &mut BackendState<H>) -> Option<H> {
 
 impl<B: PointerBackend> Unsubscribe for Hub<B> {
     fn unsubscribe(&self, id: u64) {
-        let (dropped_cb, stop_handle) = {
+        let current = std::thread::current().id();
+        let (dropped_cb, stop_handle, clear_queue) = {
             let mut st = crate::sync::lock_unpoisoned(&self.state);
             let mut dropped_cb = None;
             if let Some(pos) = st.slots.iter().position(|s| s.id == id) {
                 st.slots[pos].tombstoned = true;
-                if st.slots[pos].callback.is_some() {
+                if st.slots[pos].invoking_thread.is_none() {
                     dropped_cb = st.slots.remove(pos).callback;
+                } else if st.slots[pos].invoking_thread != Some(current) {
+                    // Cross-thread drop while this subscriber's callback is currently executing:
+                    // wait until the active invocation (and closure drop / 1->0 teardown) finishes
+                    // so zero callbacks can execute after `drop(sub)` returns.
+                    while st.slots.iter().any(|s| s.id == id && s.invoking_thread.is_some()) {
+                        st = self.invoke_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
             }
-            let stop_handle = if !st.has_live_slots() {
+            let no_live = !st.has_live_slots();
+            let stop_handle = if no_live {
                 take_running_backend(&mut st.backend)
             } else {
                 None
@@ -471,8 +626,11 @@ impl<B: PointerBackend> Unsubscribe for Hub<B> {
             if stop_handle.is_some() {
                 self.backend_cv.notify_all();
             }
-            (dropped_cb, stop_handle)
+            (dropped_cb, stop_handle, no_live)
         };
+        if clear_queue {
+            self.clear_pending_samples();
+        }
         drop(dropped_cb);
         if let Some(handle) = stop_handle {
             self.backend.stop(handle);

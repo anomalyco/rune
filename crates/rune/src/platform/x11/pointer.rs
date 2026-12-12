@@ -105,32 +105,71 @@ impl DesktopMouseWatch {
             .map_err(|e| format!("XI2 select events rejected: {e}"))?;
         connection.flush().map_err(|e| format!("X11 flush failed: {e}"))?;
 
+        // Seed the cached root position once on connect. XI2 raw events (`XIRawEvent`) do not
+        // include `root_x` / `root_y` in the XInput2 protocol; refreshing on `RAW_MOTION` and
+        // reusing the cached root position on `RAW_BUTTON_PRESS` / `RAW_BUTTON_RELEASE` avoids a
+        // post-click `QueryPointer` roundtrip race when the pointer moves immediately after a click.
+        let initial_root = connection
+            .query_pointer(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .filter(|p| p.same_screen)
+            .map(|p| (i32::from(p.root_x), i32::from(p.root_y)));
+
         let connection = Arc::new(connection);
         let reader = connection.clone();
         let thread = std::thread::Builder::new()
             .name("rune-x11-pointer".into())
             .spawn(move || {
+                let mut last_root = initial_root;
+                let query_root = |conn: &RustConnection| -> Option<(i32, i32)> {
+                    conn.query_pointer(root)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .filter(|p| p.same_screen)
+                        .map(|p| (i32::from(p.root_x), i32::from(p.root_y)))
+                };
                 while let Ok(event) = reader.wait_for_event() {
-                    let kind = match event {
+                    match event {
                         Event::XinputRawMotion(_) => {
-                            Some(crate::desktop_pointer::DesktopPointerKind::Move)
+                            if let Some((rx, ry)) = query_root(&reader) {
+                                last_root = Some((rx, ry));
+                                on_sample(rx, ry, crate::desktop_pointer::DesktopPointerKind::Move);
+                            }
                         }
                         Event::XinputRawButtonPress(ev) => {
-                            crate::desktop_pointer::x11_button(ev.detail)
-                                .map(crate::desktop_pointer::DesktopPointerKind::Down)
+                            if let Some(btn) = crate::desktop_pointer::x11_button(ev.detail) {
+                                let pos = last_root.or_else(|| {
+                                    let p = query_root(&reader);
+                                    last_root = p;
+                                    p
+                                });
+                                if let Some((rx, ry)) = pos {
+                                    on_sample(
+                                        rx,
+                                        ry,
+                                        crate::desktop_pointer::DesktopPointerKind::Down(btn),
+                                    );
+                                }
+                            }
                         }
                         Event::XinputRawButtonRelease(ev) => {
-                            crate::desktop_pointer::x11_button(ev.detail)
-                                .map(crate::desktop_pointer::DesktopPointerKind::Up)
+                            if let Some(btn) = crate::desktop_pointer::x11_button(ev.detail) {
+                                let pos = last_root.or_else(|| {
+                                    let p = query_root(&reader);
+                                    last_root = p;
+                                    p
+                                });
+                                if let Some((rx, ry)) = pos {
+                                    on_sample(
+                                        rx,
+                                        ry,
+                                        crate::desktop_pointer::DesktopPointerKind::Up(btn),
+                                    );
+                                }
+                            }
                         }
-                        _ => None,
-                    };
-                    if let Some(kind) = kind
-                        && let Ok(cookie) = reader.query_pointer(root)
-                        && let Ok(p) = cookie.reply()
-                        && p.same_screen
-                    {
-                        on_sample(i32::from(p.root_x), i32::from(p.root_y), kind);
+                        _ => {}
                     }
                 }
             })

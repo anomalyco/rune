@@ -190,16 +190,18 @@ impl MouseMonitors {
         on_local: impl Fn(&NSEvent) + 'static,
     ) -> Self {
         let global = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: AppKit passes a live `NSEvent` for the monitor callback on the main thread.
                 on_global(unsafe { event.as_ref() });
-            }));
+            }))
+            .ok();
         });
         let local = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: AppKit passes a live `NSEvent` for the monitor callback on the main thread.
                 on_local(unsafe { event.as_ref() });
-            }));
+            }))
+            .ok();
             event.as_ptr()
         });
         let mut tokens = Vec::with_capacity(2);
