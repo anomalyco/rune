@@ -10,10 +10,13 @@ use super::*;
 mod eligibility;
 mod expand;
 mod plan;
+mod solve;
 use eligibility::{
-    UntouchedScan, arr_close, el_splice_blocker, has_definite_size,
-    is_independent_subtree_container, mark_plans_dirty_to_root, move_slice_preserving_inputs,
-    node_has_external_layout_dep, rect_close, repair_child_keys,
+    arr_close, el_splice_blocker, move_slice_preserving_inputs, node_has_external_layout_dep,
+    rect_close, repair_child_keys,
+};
+use solve::{
+    UntouchedScan, has_definite_size, is_independent_subtree_container, mark_plans_dirty_to_root,
 };
 
 /// Maximum direct children of spine ancestors whose rects are checked individually after a splice.
@@ -241,6 +244,9 @@ impl Measurement<'_> {
         if !self.virtuals.is_empty() {
             self.anchor_virtuals();
         }
+        // Clear stale culled virtual row paths from prior commits before splicing (matching
+        // `measure.rs`, `relayout/measure.rs`, and `remount.rs`).
+        self.virtual_culled.clear();
         // Builders ran in deterministic ingress order above; now sort plans by tree pre-order for
         // linear emission into the dense `Vec<Node>` buffer.
         plans.sort_unstable_by_key(|p| p.old_idx);
@@ -330,7 +336,7 @@ impl Measurement<'_> {
                 path_buf.push_str(&nodes[new_container_idx].path);
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
-                    old_present_len: 0,
+                    old_present_len: self.memo.present_len,
                     old_node_index: self.node_index,
                     old_cursor: 0,
                     committing: self.committing,
@@ -589,5 +595,7 @@ impl Measurement<'_> {
     }
 }
 
+#[cfg(test)]
+mod scroll_splice_tests;
 #[cfg(test)]
 mod subtree_layout_tests;
