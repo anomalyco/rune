@@ -2,26 +2,23 @@
 //!
 //! - **Apple Silicon TBDR and `wasm32`** (`RetainedDamagePolicy::AppleTbdr`): skips `> 32 MiB`
 //!   targets, gates `> 8 MiB` targets behind `8` consecutive small-area (`<= 20%`) frames, and
-//!   releases gated `Behind` textures after `30` whole frames.
+//!   releases `Behind` textures after `16` whole frames.
 //! - **Low-fill-rate UMA and software GPUs** (`RetainedDamagePolicy::LowFillRateUma`, e.g. Intel
 //!   Gen7.5–Gen11 HD/UHD/Iris non-Xe and CPU/WARP rasterizers): keeps standard two-frame priming
 //!   and reuses `"last frame"` across all partial-damage areas (no `<= 20%` TBDR small-area
-//!   rejection, avoiding double whole-frame overdraw on immediate-mode GPUs), while shortening
-//!   `Behind` release for `>= 4 MiB` viewports (including `1920×1080` at `7.91 MiB`) to `30` whole
-//!   frames instead of pinning a full-window copy across `360` whole frames of tab switches.
+//!   rejection, avoiding double whole-frame overdraw on immediate-mode GPUs), and releases
+//!   `Behind` for `>= 4 MiB` viewports via [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames).
 //! - **Discrete GPUs and modern Iris Xe / Arc** (`RetainedDamagePolicy::Standard`): keep the
-//!   standard two-frame priming path and `360`-frame `Behind` release unchanged.
+//!   standard two-frame priming path and `16`-frame `Behind` release across all target sizes.
 
 #![forbid(unsafe_code)]
 
 use super::{APPLE_TBDR_GATE_MIN_BYTES, RetainedSpec, USE_TBDR_RETAINED_GATE};
 
-/// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs shorten
-/// `RetainedState::Behind` release to [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`30` frames).
-///
-/// At `4 MiB`, standard `1920×1080` SDR viewports (`7.91 MiB`) release `Behind` VRAM after `30`
-/// consecutive whole frames while small `< 4 MiB` popups and overlays (`<= 1280×720` = `3.52 MiB`)
-/// keep the standard `360`-frame `Behind` window.
+/// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs select
+/// [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames) via
+/// [`RetainedDamagePolicy::shortens_behind_release_for`] while preserving standard 2-frame priming
+/// and full-area partial reuse without TBDR small-area rejection.
 pub const LOW_FILL_RATE_UMA_GATE_MIN_BYTES: u64 = 4 << 20;
 const _: () = assert!(LOW_FILL_RATE_UMA_GATE_MIN_BYTES < APPLE_TBDR_GATE_MIN_BYTES);
 
@@ -122,16 +119,16 @@ pub fn is_low_fill_rate_uma(info: &wgpu::AdapterInfo) -> bool {
 /// Runtime gating policy for the full-window `"last frame"` partial-damage texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedDamagePolicy {
-    /// Standard desktop/discrete/modern-integrated policy: 2-frame priming and 360-frame `Behind`
+    /// Standard desktop/discrete/modern-integrated policy: 2-frame priming and `16`-frame `Behind`
     /// release with no viewport-size small-area gate.
     Standard,
     /// Apple Silicon TBDR and `wasm32` policy: skips `> 32 MiB` targets, gates `> 8 MiB` targets
-    /// behind `8` consecutive small-area (`<= 20%`) frames, and releases gated `Behind` textures
-    /// after `30` whole frames.
+    /// behind `8` consecutive small-area (`<= 20%`) frames, and releases `Behind` textures
+    /// after `16` whole frames.
     AppleTbdr,
     /// Low-fill-rate UMA / software GPU policy: keeps standard 2-frame priming and full-area
-    /// partial reuse without TBDR small-area rejection, and shortens `Behind` release for
-    /// `>= 4 MiB` viewports to `30` whole frames.
+    /// partial reuse without TBDR small-area rejection, and selects `Behind` release for
+    /// `>= 4 MiB` viewports via [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` whole frames).
     LowFillRateUma,
 }
 
@@ -199,9 +196,8 @@ impl RetainedDamagePolicy {
             && RetainedSpec::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES
     }
 
-    /// Whether this policy shortens `RetainedState::Behind` release for `(size, format)` to
-    /// [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`30` frames / `0.5 s` at 60 Hz) across
-    /// sustained whole-frame bursts.
+    /// Whether this policy selects [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames)
+    /// for `(size, format)` across sustained whole-frame bursts.
     #[inline]
     pub fn shortens_behind_release_for(
         self,

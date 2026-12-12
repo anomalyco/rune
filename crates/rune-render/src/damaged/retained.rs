@@ -5,8 +5,9 @@
 //! notifications, and whole-frame resize/scroll bursts from allocating or pinning a full-viewport
 //! GPU texture (`23.6 MiB` at 3K / `54.8 MiB` at 5K). On Apple Silicon TBDR and `wasm32` viewports
 //! above `8 MiB` (`<= 32 MiB`), `TbdrDamageGate` further requires `8` consecutive small-area
-//! (`<= 20%` viewport) frames before allocating and drops `Behind` after `30` consecutive whole or
-//! large-area frames.
+//! (`<= 20%` viewport) frames before allocating, while `Behind` drops after `16` consecutive whole
+//! or large-area frames on all target sizes and sustained window unfocus (`>= 2 s`) releases
+//! retained damage until focus returns.
 
 use super::hazards::RetainedHazards;
 use rune_core::time::Instant;
@@ -56,9 +57,9 @@ const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES < APPLE_TBDR_RETAINED_MAX_BYTES)
 pub const APPLE_TBDR_SMALL_AREA_FRAMES: u32 = 8;
 const _: () = assert!(APPLE_TBDR_SMALL_AREA_FRAMES >= 2);
 
-/// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps a `> 8 MiB`
-/// `"last frame"` texture warm on Apple Silicon TBDR before releasing it (`0.5 s` at 60 Hz).
-pub const APPLE_TBDR_BEHIND_RELEASE_FRAMES: u32 = 30;
+/// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps a gated
+/// `"last frame"` texture warm on Apple Silicon TBDR / low-fill-rate UMA before releasing it.
+pub const APPLE_TBDR_BEHIND_RELEASE_FRAMES: u32 = 16;
 const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES >= 2);
 const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES);
 
@@ -246,10 +247,6 @@ impl Retained {
         let format = self.texture.format();
         if policy.shortens_behind_release_for(size, format) {
             APPLE_TBDR_BEHIND_RELEASE_FRAMES
-        } else if policy == RetainedDamagePolicy::Standard
-            && RetainedSpec::logical_bytes_for(size, format) > LARGE_STANDARD_MIN_BYTES
-        {
-            LARGE_STANDARD_BEHIND_RELEASE_FRAMES
         } else {
             BEHIND_RELEASE_FRAMES
         }
@@ -258,16 +255,23 @@ impl Retained {
 
 /// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps the full-window
 /// `"last frame"` texture warm before releasing it and returning to `RetainedState::Cold`
-/// (`3 s` at 120 Hz, avoiding allocation churn across brief resizes or scroll bursts).
-pub const BEHIND_RELEASE_FRAMES: u32 = 360;
+/// across all target sizes.
+pub const BEHIND_RELEASE_FRAMES: u32 = 16;
 const _: () = assert!(BEHIND_RELEASE_FRAMES >= 2);
-const LARGE_STANDARD_BEHIND_RELEASE_FRAMES: u32 = 45;
-const LARGE_STANDARD_MIN_BYTES: u64 = 8 << 20;
 
 /// Drawn frames without a `KeptDraw::Partial` draw before periodic active soft trim
-/// (`Renderer::trim_unused`) releases `RetainedState::Current`/`Behind` (`3 s` at 120 Hz).
+/// (`Renderer::trim_unused`) releases `RetainedState::Current`/`Behind`.
 pub const ACTIVE_TRIM_RELEASE_FRAMES: u32 = BEHIND_RELEASE_FRAMES;
 const _: () = assert!(ACTIVE_TRIM_RELEASE_FRAMES >= 2);
+
+/// Maximum monotonic age without a `KeptDraw::Partial` draw before active soft trim releases
+/// `RetainedState::Current` (shortened from `15 s` -> `4 s`).
+pub const ACTIVE_TRIM_CURRENT_MAX_AGE: Duration = Duration::from_secs(4);
+/// Maximum monotonic age in `RetainedState::Behind` before active soft trim releases it.
+pub const ACTIVE_TRIM_BEHIND_MAX_AGE: Duration = Duration::from_secs(4);
+/// Sustained window unfocus duration after which `retained_damage` is released and suppressed
+/// until focus returns (`2 s`).
+pub const UNFOCUSED_RETAINED_RELEASE_AFTER: Duration = Duration::from_secs(2);
 
 /// Explicit small-area streak gate for Apple Silicon TBDR viewports exceeding
 /// [`APPLE_TBDR_GATE_MIN_BYTES`] (`> 8 MiB`, `<= 32 MiB`).
@@ -293,6 +297,9 @@ pub enum RetainedState {
     /// No retained texture allocated and no preceding eligible partial-damage frame.
     #[default]
     Cold,
+    /// Unallocated while the window has been unfocused since `since`: suppresses new retained
+    /// allocations until window focus returns.
+    ColdUnfocused { since: Instant },
     /// Apple Silicon TBDR `> 8 MiB` small-area streak gate awaiting
     /// [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive `<= 20%` dirty frames before allocating.
     TbdrGate(TbdrDamageGate),
@@ -304,12 +311,12 @@ pub enum RetainedState {
     Primed(RetainedSpec),
     /// `"last frame"` is allocated, but its pixels lag the last presented frame; the next armed
     /// draw catches it up whole and promotes to [`Self::Current`]. `frames` counts consecutive
-    /// whole/unarmed/failed draws. Large standard targets (>8 MiB) retire after 45 such
-    /// draws, gated targets after 30 and others after 360. Only entry starts the 5 s clock.
-    /// Preserve the partial baseline across whole catch-up draws.
+    /// whole/unarmed/failed draws and retires after [`BEHIND_RELEASE_FRAMES`] (`16`) across all
+    /// target sizes. Preserves the partial baseline across whole catch-up draws.
     Behind {
         behind_since: Instant,
         last_partial_at: Instant,
+        unfocused_since: Option<Instant>,
         retained: Retained,
         frames: u32,
         frames_since_partial: u32,
@@ -317,9 +324,11 @@ pub enum RetainedState {
     /// `"last frame"` is allocated and matches the last presented frame, so the next armed draw
     /// redraws only the dirty rectangles (`KeptDraw::Partial`). `frames_since_partial` counts
     /// drawn frames elapsed since allocation or the last `KeptDraw::Partial` draw; periodic
-    /// active trim releases it after 15 s or [`ACTIVE_TRIM_RELEASE_FRAMES`].
+    /// active trim releases it after [`ACTIVE_TRIM_CURRENT_MAX_AGE`] (`4 s`),
+    /// [`ACTIVE_TRIM_RELEASE_FRAMES`] (`16`), or sustained unfocus (`>= 2 s`).
     Current {
         last_partial_at: Instant,
+        unfocused_since: Option<Instant>,
         retained: Retained,
         frames_since_partial: u32,
     },
@@ -342,10 +351,13 @@ pub enum RetainedEvent {
     /// The frame drew whole (unarmed), aborted on a hazard/clear/size mismatch, or recovered from
     /// a poisoned damage lock.
     DrawFailedOrUnarmed,
+    /// Native window focus changed (`false` starts the `2 s` unfocus release clock; `true`
+    /// clears it and resumes normal priming).
+    WindowFocus { focused: bool },
     /// Visible idle rest (`Renderer::give_back(false)`): releases `Current`/`Behind` and resets
-    /// priming to `Cold` across all platforms without blocking on GPU work.
+    /// priming across all platforms without blocking on GPU work.
     IdleTrim,
-    /// Periodic active soft trim: expire by frame count or monotonic age, whichever comes first.
+    /// Periodic active soft trim: expire by frame count, monotonic age, or sustained unfocus.
     ActiveTrim,
     /// Explicit release of retained damage (`give_back(true)`, `release_damage_retained`, `invalidate_damage`).
     Release,
@@ -462,6 +474,26 @@ impl RetainedState {
         (effect, retired)
     }
 
+    #[inline]
+    pub(super) fn unfocused_since(&self) -> Option<Instant> {
+        match self {
+            Self::ColdUnfocused { since } => Some(*since),
+            Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
+                *unfocused_since
+            }
+            Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
+        }
+    }
+
+    /// Whether the window has been continuously unfocused for at least
+    /// [`UNFOCUSED_RETAINED_RELEASE_AFTER`] (`2 s`).
+    #[inline]
+    pub fn is_sustained_unfocused(&self, now: Instant) -> bool {
+        self.unfocused_since().is_some_and(|since| {
+            now.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER
+        })
+    }
+
     fn release(&mut self) -> Option<Retained> {
         match std::mem::take(self) {
             Self::Behind { retained, .. } | Self::Current { retained, .. } => Some(retained),
@@ -469,23 +501,28 @@ impl RetainedState {
         }
     }
 
+    fn release_preserving_focus(&mut self) -> Option<Retained> {
+        let unfocused = self.unfocused_since();
+        let retired = self.release();
+        if let Some(since) = unfocused {
+            *self = Self::ColdUnfocused { since };
+        }
+        retired
+    }
+
     fn active_trim_due(&self, now: Instant) -> bool {
+        if self.is_sustained_unfocused(now) {
+            return self.as_allocated().is_some();
+        }
         match self {
-            Self::Behind {
-                behind_since,
-                frames_since_partial,
-                ..
-            } => {
+            Self::Behind { behind_since, last_partial_at, frames_since_partial, .. } => {
                 *frames_since_partial >= ACTIVE_TRIM_RELEASE_FRAMES
-                    || now.saturating_duration_since(*behind_since) >= Duration::from_secs(5)
+                    || now.saturating_duration_since(*behind_since) >= ACTIVE_TRIM_BEHIND_MAX_AGE
+                    || now.saturating_duration_since(*last_partial_at) >= ACTIVE_TRIM_CURRENT_MAX_AGE
             }
-            Self::Current {
-                last_partial_at,
-                frames_since_partial,
-                ..
-            } => {
+            Self::Current { last_partial_at, frames_since_partial, .. } => {
                 *frames_since_partial >= ACTIVE_TRIM_RELEASE_FRAMES
-                    || now.saturating_duration_since(*last_partial_at) >= Duration::from_secs(15)
+                    || now.saturating_duration_since(*last_partial_at) >= ACTIVE_TRIM_CURRENT_MAX_AGE
             }
             _ => false,
         }
@@ -497,18 +534,22 @@ impl RetainedState {
                 retained,
                 frames_since_partial,
                 last_partial_at,
+                unfocused_since,
             } => Self::Behind {
                 retained,
                 frames: 0,
                 frames_since_partial,
                 behind_since: now(),
                 last_partial_at,
+                unfocused_since,
             },
             other => other,
         };
     }
 
-    fn step_with_clock(
+    /// Transitions `self` using an explicit monotonic clock closure (used directly by unit tests
+    /// and internally by [`Self::step_with_policy`]).
+    pub fn step_with_clock(
         &mut self,
         event: RetainedEvent,
         policy: RetainedDamagePolicy,
@@ -516,14 +557,45 @@ impl RetainedState {
     ) -> (RetainedEffect, Option<Retained>) {
         match event {
             RetainedEvent::Arm { spec, armed_pixels } => {
+                if matches!(self, Self::ColdUnfocused { .. }) {
+                    return (RetainedEffect::None, None);
+                }
+                if let Some(since) = self.unfocused_since()
+                    && (now().saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER
+                        || !self.as_allocated().is_some_and(|r| r.matches(spec)))
+                {
+                    return (RetainedEffect::None, self.release_preserving_focus());
+                }
                 return self.arm(spec, armed_pixels, policy);
             }
+            RetainedEvent::WindowFocus { focused: true } => match self {
+                Self::ColdUnfocused { .. } => *self = Self::Cold,
+                Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
+                    *unfocused_since = None;
+                }
+                Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => {}
+            },
+            RetainedEvent::WindowFocus { focused: false } => {
+                let t = now();
+                match self {
+                    Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => {
+                        *self = Self::ColdUnfocused { since: t };
+                    }
+                    Self::ColdUnfocused { .. } => {}
+                    Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
+                        let since = *unfocused_since.get_or_insert(t);
+                        if t.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER {
+                            return (RetainedEffect::None, self.release_preserving_focus());
+                        }
+                    }
+                }
+            }
             RetainedEvent::Release | RetainedEvent::IdleTrim => {
-                return (RetainedEffect::None, self.release());
+                return (RetainedEffect::None, self.release_preserving_focus());
             }
             RetainedEvent::ActiveTrim => {
                 if self.active_trim_due(now()) {
-                    return (RetainedEffect::None, self.release());
+                    return (RetainedEffect::None, self.release_preserving_focus());
                 }
             }
             RetainedEvent::BeginDraw => self.mark_behind(now),
@@ -540,6 +612,7 @@ impl RetainedState {
                         retained,
                         frames_since_partial,
                         last_partial_at,
+                        unfocused_since,
                         ..
                     } => Self::Current {
                         retained,
@@ -549,12 +622,17 @@ impl RetainedState {
                             frames_since_partial.saturating_add(1)
                         },
                         last_partial_at: if partial { now() } else { last_partial_at },
+                        unfocused_since,
                     },
                     state => state,
                 };
             }
             RetainedEvent::DrawFailedOrUnarmed => {
-                self.mark_behind(now);
+                let t = now();
+                if self.is_sustained_unfocused(t) {
+                    return (RetainedEffect::None, self.release_preserving_focus());
+                }
+                self.mark_behind(|| t);
                 let Self::Behind {
                     retained,
                     frames,
@@ -562,11 +640,11 @@ impl RetainedState {
                     ..
                 } = self
                 else {
-                    return (RetainedEffect::None, self.release());
+                    return (RetainedEffect::None, self.release_preserving_focus());
                 };
                 *frames = frames.saturating_add(1);
                 if *frames >= retained.behind_release_frames(policy) {
-                    return (RetainedEffect::None, self.release());
+                    return (RetainedEffect::None, self.release_preserving_focus());
                 }
                 retained.hazards.clear();
                 *frames_since_partial = frames_since_partial.saturating_add(1);
@@ -583,6 +661,7 @@ impl RetainedState {
             frames_since_partial: 0,
             behind_since: now,
             last_partial_at: now,
+            unfocused_since: None,
         };
     }
 
@@ -597,11 +676,7 @@ impl RetainedState {
     pub fn behind_frames(&self) -> Option<u32> {
         match self {
             Self::Behind { frames, .. } => Some(*frames),
-            Self::Cold
-            | Self::TbdrGate(_)
-            | Self::Priming(_)
-            | Self::Primed(_)
-            | Self::Current { .. } => None,
+            _ => None,
         }
     }
 
@@ -609,15 +684,9 @@ impl RetainedState {
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fn frames_since_partial(&self) -> Option<u32> {
         match self {
-            Self::Behind {
-                frames_since_partial,
-                ..
-            }
-            | Self::Current {
-                frames_since_partial,
-                ..
-            } => Some(*frames_since_partial),
-            Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
+            Self::Behind { frames_since_partial, .. }
+            | Self::Current { frames_since_partial, .. } => Some(*frames_since_partial),
+            _ => None,
         }
     }
 
@@ -630,11 +699,7 @@ impl RetainedState {
     pub fn priming_spec(&self) -> Option<RetainedSpec> {
         match self {
             Self::Priming(spec) | Self::TbdrGate(TbdrDamageGate::Armed { spec, .. }) => Some(*spec),
-            Self::Cold
-            | Self::TbdrGate(TbdrDamageGate::Settled { .. })
-            | Self::Primed(_)
-            | Self::Behind { .. }
-            | Self::Current { .. } => None,
+            _ => None,
         }
     }
 
@@ -642,11 +707,7 @@ impl RetainedState {
     pub fn as_current(&self) -> Option<&Retained> {
         match self {
             Self::Current { retained: r, .. } => Some(r),
-            Self::Cold
-            | Self::TbdrGate(_)
-            | Self::Priming(_)
-            | Self::Primed(_)
-            | Self::Behind { .. } => None,
+            _ => None,
         }
     }
 
@@ -654,7 +715,7 @@ impl RetainedState {
     pub fn as_allocated(&self) -> Option<&Retained> {
         match self {
             Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => Some(r),
-            Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
+            _ => None,
         }
     }
 
@@ -663,7 +724,7 @@ impl RetainedState {
         match self {
             Self::Behind { retained: r, .. } => Some((r, false)),
             Self::Current { retained: r, .. } => Some((r, true)),
-            Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
+            _ => None,
         }
     }
 
@@ -694,7 +755,7 @@ impl RetainedState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn target_size(&self) -> Option<(u32, u32)> {
         match self {
-            Self::Cold => None,
+            Self::Cold | Self::ColdUnfocused { .. } => None,
             Self::Priming(spec)
             | Self::Primed(spec)
             | Self::TbdrGate(

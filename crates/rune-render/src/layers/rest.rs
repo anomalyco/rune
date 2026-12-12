@@ -614,10 +614,12 @@ impl Renderer {
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
     /// expired `El::cache` textures, evicts spares older than [`SPARE_TRIM_GRACE_FRAMES`] and caps
-    /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`], expires stale retained damage
-    /// by age or frame count, prunes emptied image atlas textures and unused backdrops, trims
-    /// staging chunks, and demotes quiet upload shadows. After 60 s without compilation,
-    /// discard shader modules and DX12 blobs while keeping compiled pipelines warm.
+    /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`] (or drains spares when
+    /// retained damage expires or window unfocus exceeds `2 s`), expires stale retained damage
+    /// by age, frame count, or unfocus, prunes emptied image atlas textures and unused backdrops,
+    /// trims staging chunks, and demotes quiet upload shadows. After `5 s` without compilation
+    /// (once pinned pipelines have settled), discards shader modules and DX12 blobs while keeping
+    /// compiled pipelines warm.
     pub fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
         self.layers.retained.retain(|t| {
@@ -645,9 +647,11 @@ impl Renderer {
         if !self.layers.has_active_render_blur() {
             self.layers.release_blur_pool();
         }
+        let now = rune_core::time::now();
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
-        self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
-        self.trim_damage_active();
+        if !self.trim_unfocused_resources(now) {
+            self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
+        }
         self.prune_images(images);
         self.trim_layer_slabs();
         self.layers.forget_descriptors();
@@ -665,8 +669,16 @@ impl Renderer {
         self.shrink_idle_text_textures();
         self.disarm_pose();
         self.uploads.trim_oversized();
-        let now = rune_core::time::now();
-        if let Some(cache) = self.shader_cache_for_trim() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let startup_settled = self.pinned.is_some()
+            && !self.pinned_building.is_building()
+            && matches!(
+                self.effect_warm.state,
+                crate::effect_warm::State::Ready(_) | crate::effect_warm::State::Consumed
+            );
+        #[cfg(target_arch = "wasm32")]
+        let startup_settled = true;
+        if startup_settled && let Some(cache) = self.shader_cache_for_trim() {
             cache.trim_shader_modules(now, |effect| self.apply_shader_purge(effect));
         }
         let demoted = self.uploads.trim_unused_shadow(now);

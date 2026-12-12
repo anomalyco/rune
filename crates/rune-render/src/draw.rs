@@ -534,9 +534,28 @@ impl Renderer {
     /// premultiplied values, encoded by the `*Srgb` target on write.
     pub fn srgb_blend(&self) -> bool { self.srgb_blend }
 
-    pub fn submit(&self, queue: &wgpu::Queue, mut encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
-        let enc_key = rune_staging::encoder_key(&encoder);
-        self.before_submit(&mut encoder);
+    /// Creates a `wgpu::CommandEncoder` wrapped in a [`TrackedEncoder`] RAII guard from creation
+    /// through [`Self::submit_tracked`] or `Drop`, avoiding per-frame `GPUQueue.onSubmittedWorkDone`
+    /// callbacks on `wasm32` while guaranteeing deterministic deferred retirement.
+    #[inline]
+    pub fn create_command_encoder(
+        &self,
+        device: &wgpu::Device,
+        desc: &wgpu::CommandEncoderDescriptor<'_>,
+    ) -> TrackedEncoder {
+        TrackedEncoder::new(device, desc)
+    }
+
+    /// Submits a [`TrackedEncoder`] created via [`Self::create_command_encoder`] (or
+    /// [`TrackedEncoder::new`]), settling deferred retirements synchronously after `Queue::submit`
+    /// or on unwind without `GPUQueue.onSubmittedWorkDone`.
+    pub fn submit_tracked(
+        &self,
+        queue: &wgpu::Queue,
+        mut tracked: TrackedEncoder,
+    ) -> wgpu::SubmissionIndex {
+        self.before_submit(tracked.encoder_mut());
+        let encoder = tracked.take();
         #[cfg(feature = "media")]
         let index = if let Some(s) = &self.surfaces {
             s.submit(queue, encoder)
@@ -547,10 +566,14 @@ impl Renderer {
         };
         #[cfg(not(feature = "media"))]
         let index = queue.submit([encoder.finish()]);
-        rune_staging::flush_retired_for_encoder(enc_key);
+        drop(tracked);
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
         self.uploads.pinned_budget_atlases.unpin_all();
         index
+    }
+
+    pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        self.submit_tracked(queue, TrackedEncoder::from_encoder(encoder))
     }
 
     /// Whether `submit` is `queue.submit` after `before_submit` and nothing more: no native video
@@ -650,6 +673,69 @@ impl Renderer {
             .with_opaque(load_is_opaque(&load))
             .with_unscaled_viewport(unscaled);
         self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
+    }
+}
+
+/// Public RAII guard owning a `wgpu::CommandEncoder` from creation through submission or drop.
+///
+/// Registers the encoder as RAII-guarded in `rune_staging` at creation time so subsequent
+/// `track_encoder` calls during `draw*`, `flush_uploads`, and `Readback` skip
+/// `GPUQueue.onSubmittedWorkDone()` on `wasm32`, while guaranteeing deterministic synchronous
+/// settlement via `flush_retired_for_encoder` right after `Queue::submit` or in `Drop` if
+/// abandoned unsubmitted.
+pub struct TrackedEncoder {
+    key: u64,
+    encoder: Option<wgpu::CommandEncoder>,
+}
+
+impl TrackedEncoder {
+    /// Creates an RAII-guarded `wgpu::CommandEncoder` on `device`.
+    #[inline]
+    pub fn new(device: &wgpu::Device, desc: &wgpu::CommandEncoderDescriptor<'_>) -> Self {
+        Self::from_encoder(device.create_command_encoder(desc))
+    }
+
+    /// Wraps an already-created `wgpu::CommandEncoder` in an RAII guarded lifecycle.
+    #[inline]
+    pub fn from_encoder(encoder: wgpu::CommandEncoder) -> Self {
+        let key = rune_staging::OwnedBuffer::register_guarded_encoder(&encoder);
+        Self { key, encoder: Some(encoder) }
+    }
+
+    /// Borrows the underlying `wgpu::CommandEncoder` for encoding render passes and copies.
+    #[inline]
+    pub fn encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
+        self.encoder.as_mut().expect("TrackedEncoder already consumed")
+    }
+
+    #[inline]
+    fn take(&mut self) -> wgpu::CommandEncoder {
+        self.encoder.take().expect("TrackedEncoder already consumed")
+    }
+}
+
+impl std::ops::Deref for TrackedEncoder {
+    type Target = wgpu::CommandEncoder;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.encoder.as_ref().expect("TrackedEncoder already consumed")
+    }
+}
+
+impl std::ops::DerefMut for TrackedEncoder {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.encoder_mut()
+    }
+}
+
+impl Drop for TrackedEncoder {
+    #[inline]
+    fn drop(&mut self) {
+        // Drop any unsubmitted encoder first, then settle its retired resources synchronously.
+        drop(self.encoder.take());
+        rune_staging::flush_retired_for_encoder(self.key);
     }
 }
 
