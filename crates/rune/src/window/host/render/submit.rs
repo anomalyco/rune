@@ -90,7 +90,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     };
     {
         let _submit = StageGuard::enter(FrameStage::Submit);
-        renderer.submit(&gpu.queue, encoder);
+        renderer.core.submit_tracked(&gpu.queue, encoder);
     }
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
@@ -161,21 +161,31 @@ pub(in crate::window::host) fn submit_and_present_window(
         // SAFETY: only names the rectangles the next present changed.
         && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }
     {
-        let mut buf = [windows::Win32::Foundation::RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        }; crate::render::MAX_RECTS];
-        for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
-            *d = windows::Win32::Foundation::RECT {
+        if let Some([left, top, right, bottom]) = coalesce_dx12_present_rects(rects.as_slice()) {
+            hal.set_present_rects(&[windows::Win32::Foundation::RECT {
                 left,
                 top,
                 right,
                 bottom,
-            };
+            }]);
+        } else {
+            let mut buf = [windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }; crate::render::MAX_RECTS];
+            let count = rects.len().min(buf.len());
+            for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
+                *d = windows::Win32::Foundation::RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+            }
+            hal.set_present_rects(&buf[..count]);
         }
-        hal.set_present_rects(&buf[..rects.len()]);
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     if host.wayland
@@ -244,12 +254,24 @@ pub(in crate::window::host) fn submit_and_present_window(
     ))]
     {
         let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
-        l.native.native_views.sync(&l.window, nv_draws, nv_scale);
+        let nv_key = (l.window.id(), l.swap_generation());
+        let nv_empty = nv_draws.is_empty();
+        if native_views_need_sync(nv_key, nv_empty) {
+            l.native.native_views.sync(&l.window, nv_draws, nv_scale);
+            record_native_views_synced(nv_key, nv_empty);
+        }
     }
     #[cfg(target_os = "windows")]
-    if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) {
+    {
         let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
-        l.native.native_views.sync(hwnd, nv_draws);
+        let nv_key = (l.window.id(), l.swap_generation());
+        let nv_empty = nv_draws.is_empty();
+        if native_views_need_sync(nv_key, nv_empty)
+            && let Some(hwnd) = crate::platform::win32::hwnd(&l.window)
+        {
+            l.native.native_views.sync(hwnd, nv_draws);
+            record_native_views_synced(nv_key, nv_empty);
+        }
     }
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let materials_ok = {
@@ -464,3 +486,235 @@ pub(in crate::window::host) fn submit_and_present_window(
     }
     crate::time::now()
 }
+
+/// Maximum absolute extra pixel area (`<= 4096 px²`) tolerated when collapsing a multi-rect DX12
+/// `Present1` list into a single bounding `RECT`.
+#[cfg(any(target_os = "windows", test))]
+const PRESENT_UNION_MAX_SMALL_WASTE_PX: u64 = 4096;
+
+/// Computes exact union (covered) pixel area for non-empty `[l, t, r, b]` rectangles.
+///
+/// Pairwise disjoint lists return `sum_area` with zero allocations; overlapping lists fall back
+/// to an exact X-interval sweep so duplicate or overlapping rects never understate union waste.
+#[cfg(any(target_os = "windows", test))]
+fn covered_rect_area(rects: &[[i32; 4]], sum_area: u64) -> u64 {
+    let mut overlaps = false;
+    'outer: for (i, &[al, at, ar, ab]) in rects.iter().enumerate() {
+        if ar <= al || ab <= at {
+            continue;
+        }
+        for &[bl, bt, br, bb] in &rects[i + 1..] {
+            if br <= bl || bb <= bt {
+                continue;
+            }
+            if al < br && bl < ar && at < bb && bt < ab {
+                overlaps = true;
+                break 'outer;
+            }
+        }
+    }
+    if !overlaps {
+        return sum_area;
+    }
+    let mut xs = Vec::with_capacity(rects.len() * 2);
+    for &[l, t, r, b] in rects {
+        if r > l && b > t {
+            xs.push(l);
+            xs.push(r);
+        }
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    let mut ys: Vec<(i32, i32)> = Vec::with_capacity(rects.len());
+    let mut covered = 0u64;
+    for pair in xs.windows(2) {
+        let (x0, x1) = (pair[0], pair[1]);
+        if x1 <= x0 {
+            continue;
+        }
+        ys.clear();
+        for &[l, t, r, b] in rects {
+            if r > l && b > t && l <= x0 && r >= x1 {
+                ys.push((t, b));
+            }
+        }
+        if ys.is_empty() {
+            continue;
+        }
+        ys.sort_unstable();
+        let mut strip_h = 0u64;
+        let (mut cur_t, mut cur_b) = ys[0];
+        for &(t, b) in &ys[1..] {
+            if t <= cur_b {
+                cur_b = cur_b.max(b);
+            } else {
+                strip_h = strip_h.saturating_add(u64::from(cur_b.abs_diff(cur_t)));
+                cur_t = t;
+                cur_b = b;
+            }
+        }
+        strip_h = strip_h.saturating_add(u64::from(cur_b.abs_diff(cur_t)));
+        covered = covered.saturating_add(u64::from(x1.abs_diff(x0)).saturating_mul(strip_h));
+    }
+    covered
+}
+
+/// Returns `Some([left, top, right, bottom])` when `rects.len() > 1` and collapsing all dirty
+/// rectangles into their bounding box adds negligible area (`<= 25%` relative overhead or
+/// `<= PRESENT_UNION_MAX_SMALL_WASTE_PX` absolute waste over the true covered area). Returns
+/// `None` for empty/single-rect lists or widely separated rects where per-rect `Present1` saves
+/// compositor bandwidth.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(super) fn coalesce_dx12_present_rects(rects: &[[i32; 4]]) -> Option<[i32; 4]> {
+    if rects.len() <= 1 {
+        return None;
+    }
+    let mut min_l = i32::MAX;
+    let mut min_t = i32::MAX;
+    let mut max_r = i32::MIN;
+    let mut max_b = i32::MIN;
+    let mut sum_area = 0u64;
+    let mut non_empty = 0usize;
+    for &[l, t, r, b] in rects {
+        if r <= l || b <= t {
+            continue;
+        }
+        non_empty += 1;
+        min_l = min_l.min(l);
+        min_t = min_t.min(t);
+        max_r = max_r.max(r);
+        max_b = max_b.max(b);
+        let w = u64::from(r.abs_diff(l));
+        let h = u64::from(b.abs_diff(t));
+        sum_area = sum_area.saturating_add(w.saturating_mul(h));
+    }
+    if non_empty == 0 {
+        return None;
+    }
+    let covered = covered_rect_area(rects, sum_area);
+    let union_area = u64::from(max_r.abs_diff(min_l)).saturating_mul(u64::from(max_b.abs_diff(min_t)));
+    let waste = union_area.saturating_sub(covered);
+    if waste <= PRESENT_UNION_MAX_SMALL_WASTE_PX || waste <= covered / 4 {
+        Some([min_l, min_t, max_r, max_b])
+    } else {
+        None
+    }
+}
+
+/// Bounded per-window cache tracking which `(WindowId, swap_generation)` keys have completed a
+/// clean empty `native_views.sync(...)` so steady empty frames skip `hwnd()`/`IsWindow()` and
+/// `native_views.sync(...)`. Callers must invoke [`Self::record_synced`] strictly after `sync`
+/// succeeds so a missing `HWND` or aborted sync never falsely latches empty state.
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test
+))]
+pub(super) struct NativeViewEmptyCache<K> {
+    empty_synced: std::collections::VecDeque<K>,
+    cap: usize,
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test
+))]
+impl<K: Copy + PartialEq> NativeViewEmptyCache<K> {
+    pub(super) const fn new(cap: usize) -> Self {
+        Self { empty_synced: std::collections::VecDeque::new(), cap }
+    }
+
+    /// Returns `true` when `native_views.sync` must run for `key`, and `false` only when both
+    /// the previously completed sync and current frame for `key` are empty.
+    #[inline]
+    pub(super) fn needs_sync(&self, key: K, current_empty: bool) -> bool {
+        !current_empty || !self.empty_synced.contains(&key)
+    }
+
+    /// Latches or clears `key` strictly after `native_views.sync(...)` completes cleanly.
+    #[inline]
+    pub(super) fn record_synced(&mut self, key: K, current_empty: bool) {
+        if current_empty {
+            if !self.empty_synced.contains(&key) && self.cap > 0 {
+                if self.empty_synced.len() >= self.cap {
+                    self.empty_synced.pop_front();
+                }
+                self.empty_synced.push_back(key);
+            }
+        } else if let Some(pos) = self.empty_synced.iter().position(|k| *k == key) {
+            self.empty_synced.swap_remove_back(pos);
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+const DEFAULT_NATIVE_VIEW_CACHE_CAP: usize = 64;
+
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+thread_local! {
+    static NATIVE_VIEW_EMPTY_CACHE: std::cell::RefCell<
+        NativeViewEmptyCache<(winit::window::WindowId, u64)>,
+    > = const {
+        std::cell::RefCell::new(NativeViewEmptyCache::new(DEFAULT_NATIVE_VIEW_CACHE_CAP))
+    };
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+#[inline]
+fn native_views_need_sync(key: (winit::window::WindowId, u64), current_empty: bool) -> bool {
+    NATIVE_VIEW_EMPTY_CACHE.with(|cache| cache.borrow().needs_sync(key, current_empty))
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+#[inline]
+fn record_native_views_synced(key: (winit::window::WindowId, u64), current_empty: bool) {
+    NATIVE_VIEW_EMPTY_CACHE.with(|cache| cache.borrow_mut().record_synced(key, current_empty));
+}
+
+#[cfg(test)]
+#[path = "submit_tests.rs"]
+mod submit_tests;
