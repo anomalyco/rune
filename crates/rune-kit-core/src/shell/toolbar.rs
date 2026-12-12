@@ -1,6 +1,6 @@
 //! A window's toolbar: leading, centre and trailing slots in a band the window drags by.
 
-use rune::{El, SystemMaterial, row, text};
+use rune::{El, SystemMaterial, el, row, text};
 
 use crate::Kit;
 
@@ -25,6 +25,11 @@ const RING_ROOM: f32 = 4.0;
 /// `LEADING_MIN`, and once it freezes the trailing slot's unit factor keeps the unfrozen shrink
 /// sum at `1.0` so Flexbox absorbs the entire remaining overflow without running off the band.
 const LEADING_SHRINK: f32 = 16_384.0;
+/// High shrink weight for the centre element relative to its `1.0`-weight flanking `GAP` spacers:
+/// centre content shrinks first while keeping full `GAP` clearance on both sides, and the flanking
+/// spacers collapse cleanly to `0` once the centre reaches zero width so narrow bands never incur
+/// dead gaps.
+const CENTER_SHRINK: f32 = 16_384.0;
 
 /// A toolbar: `Toolbar::new().leading(..).title("..").trailing(..).build(&kit)`. The band is a
 /// window drag region (buttons in it keep their presses).
@@ -118,86 +123,100 @@ impl Toolbar {
             (None, Some(t)) => Some(text(t).key("title").font(k.ty.ui_medium).color(c.text_base).truncate()),
             _ => None,
         };
-        let mut band = if let Some(center) = center {
-            // Equal-growing, non-shrinking wings with zero padding of their own (so both flex
-            // from base size 0 while their inner `leading` / `trailing` rows enforce
-            // `min-width: auto` for edge padding and side controls). The centre sits at W / 2
-            // whenever room allows, yields gently when one side is wider, and shrinks cleanly
-            // without overlapping or pushing side controls off the band.
-            let leading_wing = row()
-                .grow(1.0)
-                .shrink_by(0.0)
-                .h_full()
-                .center_y()
-                .child(row().key("leading").h_full().pl(pl).gap(4.0).center_y().children(self.leading));
-            let center_slot = row()
-                .key("center")
-                .shrink()
-                .min_w(0.0)
-                .h_full()
-                .center()
-                .child(center.shrink());
-            let trailing_wing = row()
-                .grow(1.0)
-                .shrink_by(0.0)
-                .h_full()
-                .justify_end()
-                .center_y()
-                .child(row().key("trailing").h_full().pr(PAD).gap(4.0).center_y().children(self.trailing));
-            row()
-                .key("toolbar")
-                .role("toolbar")
-                .w_full()
-                .h(toolbar_height(k))
-                .gap(GAP)
-                .center_y()
-                .window_drag()
-                .child(leading_wing)
-                .child(center_slot)
-                .child(trailing_wing)
-        } else {
-            let leading_min = if self.leading.is_empty() { 0.0 } else { k.text_size(LEADING_MIN) };
-            let trailing = if self.trailing.is_empty() {
-                row().key("trailing").gap(4.0).center_y()
-            } else {
-                let fade = k.text_size(TRAILING_FADE).max(2.0 * GAP);
-                row()
-                    .key("trailing")
-                    .gap(4.0)
+        // Keep the same three-slot hierarchy (`#0/leading`, middle, `#2/trailing`) whether or not
+        // a centre element is mounted so leading and trailing controls retain identity and focus
+        // when `.center(..)` / `.title(..)` toggles on and off.
+        let (leading_slot, middle_slot, trailing_slot, band_pl, band_pr, band_gap) =
+            if let Some(center) = center {
+                // Equal-growing, non-shrinking wings with zero padding of their own (so both flex
+                // from base size 0 while their inner `leading` / `trailing` rows enforce
+                // `min-width: auto` for edge padding and side controls). Flanking `GAP` spacers
+                // live inside the clipped `center` slot with lower shrink weight than `center` so
+                // `GAP` stays intact while `center` is visible, collapses cleanly to `0` at zero
+                // width (zero dead gaps on tight bands), and `.clip_x()` contains any oversized
+                // or explicit-`min_w` centre child against painting or hit-testing over the sides.
+                let leading_wing = row()
+                    .grow(1.0)
+                    .shrink_by(0.0)
+                    .h_full()
                     .center_y()
-                    .justify_end()
-                    .self_stretch()
+                    .child(row().key("leading").h_full().pl(pl).gap(4.0).center_y().children(self.leading));
+                let center_slot = row()
+                    .key("center")
                     .shrink()
                     .min_w(0.0)
-                    .pl(fade)
-                    .ml(-2.0 * GAP)
-                    .pr(RING_ROOM)
-                    .mr(-RING_ROOM)
-                    .clip_fade_linear(fade, 0.0, 0.0, 0.0)
-                    .children(self.trailing)
-            };
-            row()
-                .key("toolbar")
-                .role("toolbar")
-                .w_full()
-                .h(toolbar_height(k))
-                .pl(pl)
-                .pr(PAD)
-                .gap(GAP)
-                .center_y()
-                .window_drag()
-                .child(
+                    .h_full()
+                    .center()
+                    .clip_x()
+                    .child(el().w(GAP).shrink().min_w(0.0).a11y_hidden())
+                    .child(center.shrink_by(CENTER_SHRINK))
+                    .child(el().w(GAP).shrink().min_w(0.0).a11y_hidden());
+                let trailing_wing = row()
+                    .grow(1.0)
+                    .shrink_by(0.0)
+                    .h_full()
+                    .justify_end()
+                    .center_y()
+                    .child(row().key("trailing").h_full().pr(PAD).gap(4.0).center_y().children(self.trailing));
+                (leading_wing, center_slot, trailing_wing, 0.0, 0.0, 0.0)
+            } else {
+                let leading_min = if self.leading.is_empty() { 0.0 } else { k.text_size(LEADING_MIN) };
+                let leading_wing = row()
+                    .center_y()
+                    .shrink_by(LEADING_SHRINK)
+                    .min_w(leading_min)
+                    .child(
+                        row()
+                            .key("leading")
+                            .gap(4.0)
+                            .center_y()
+                            .shrink()
+                            .min_w(0.0)
+                            .children(self.leading),
+                    );
+                let spacer = row().key("spacer").grow(1.0).a11y_hidden();
+                let trailing_wing = if self.trailing.is_empty() {
                     row()
-                        .key("leading")
-                        .gap(4.0)
                         .center_y()
-                        .shrink_by(LEADING_SHRINK)
-                        .min_w(leading_min)
-                        .children(self.leading),
-                )
-                .child(row().key("spacer").grow(1.0).a11y_hidden())
-                .child(trailing)
-        };
+                        .child(row().key("trailing").gap(4.0).center_y())
+                } else {
+                    let fade = k.text_size(TRAILING_FADE).max(2.0 * GAP);
+                    row()
+                        .self_stretch()
+                        .shrink()
+                        .min_w(0.0)
+                        .ml(-2.0 * GAP)
+                        .mr(-RING_ROOM)
+                        .child(
+                            row()
+                                .key("trailing")
+                                .gap(4.0)
+                                .center_y()
+                                .justify_end()
+                                .self_stretch()
+                                .shrink()
+                                .min_w(0.0)
+                                .pl(fade)
+                                .pr(RING_ROOM)
+                                .clip_fade_linear(fade, 0.0, 0.0, 0.0)
+                                .children(self.trailing),
+                        )
+                };
+                (leading_wing, spacer, trailing_wing, pl, PAD, GAP)
+            };
+        let mut band = row()
+            .key("toolbar")
+            .role("toolbar")
+            .w_full()
+            .h(toolbar_height(k))
+            .pl(band_pl)
+            .pr(band_pr)
+            .gap(band_gap)
+            .center_y()
+            .window_drag()
+            .child(leading_slot)
+            .child(middle_slot)
+            .child(trailing_slot);
         if let Some(label) = a11y_label {
             band = band.label(label);
         }

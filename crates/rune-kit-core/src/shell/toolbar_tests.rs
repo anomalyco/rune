@@ -1,3 +1,4 @@
+use rune::accesskit::Action;
 use rune::render::{Kind, unpack_fade};
 use rune::{Color, Cx, Direction, ElementInfo, Env, Runtime, TitlebarAction, col, el, row, text};
 
@@ -726,4 +727,175 @@ fn center_slot_supports_rtl_and_preserves_window_drag_and_button_presses() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.take_titlebar_action(), None, "center button must not trigger window drag");
     assert_eq!(rt.state.center, 1, "center button must receive press");
+}
+
+#[test]
+fn oversized_min_width_center_clips_clear_of_sides_and_never_steals_presses() {
+    #[derive(Default)]
+    struct Hits {
+        lead: usize,
+        center: usize,
+        trail: usize,
+    }
+    fn view(_: &Hits, _: &mut Cx<Hits>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().child(
+            Toolbar::new()
+                .leading(el().key("lead-btn").size(120.0, 24.0).on_press(|s: &mut Hits| s.lead += 1))
+                .center(
+                    el().key("wide-center")
+                        .size(300.0, 24.0)
+                        .min_w(300.0)
+                        .on_press(|s: &mut Hits| s.center += 1),
+                )
+                .trailing(el().key("trail-btn").size(100.0, 24.0).on_press(|s: &mut Hits| s.trail += 1))
+                .build(&k),
+        )
+    }
+
+    // 420 pt band: leading [12, 132], center slot [132, 308] (176 pt), trailing [308, 408].
+    let mut rt = Runtime::new(Hits::default(), view, (420.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let lead = info(&rt, "lead-btn");
+    let center_slot = info(&rt, "center");
+    let wide = info(&rt, "wide-center");
+    let trail = info(&rt, "trail-btn");
+    let y = TOOLBAR_HEIGHT * 0.5;
+
+    assert!(center_slot.clips, "center slot must clip horizontally");
+    assert!(wide.rect[2] >= 299.5, "explicit min_w(300) should stay 300 pt in layout: {:?}", wide.rect);
+    assert!(
+        wide.visible[0] >= lead.rect[0] + lead.rect[2] - 0.5,
+        "clipped center visible left {:?} overlaps leading {:?}",
+        wide.visible,
+        lead.rect
+    );
+    assert!(
+        wide.visible[0] + wide.visible[2] <= trail.rect[0] + 0.5,
+        "clipped center visible right {:?} overlaps trailing {:?}",
+        wide.visible,
+        trail.rect
+    );
+
+    // Probe inside lead-btn and trail-btn where unclipped wide-center.rect overlaps them.
+    let lead_x = lead.rect[0] + lead.rect[2] - 10.0;
+    assert!(wide.rect[0] <= lead_x && lead_x <= wide.rect[0] + wide.rect[2], "lead_x={lead_x} inside unclipped wide={:?}", wide.rect);
+    rt.pointer_move(lead_x, y);
+    rt.pointer_down(lead_x, y);
+    rt.pointer_up(lead_x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.lead, rt.state.center), (1, 0), "clipped center must not steal leading presses");
+
+    let trail_x = trail.rect[0] + 10.0;
+    assert!(wide.rect[0] <= trail_x && trail_x <= wide.rect[0] + wide.rect[2], "trail_x={trail_x} inside unclipped wide={:?}", wide.rect);
+    rt.pointer_move(trail_x, y);
+    rt.pointer_down(trail_x, y);
+    rt.pointer_up(trail_x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.trail, rt.state.center), (1, 0), "clipped center must not steal trailing presses");
+
+    // Pressing inside the visible centre region still hits the centre control.
+    let cx = mid_x(center_slot.rect);
+    rt.pointer_move(cx, y);
+    rt.pointer_down(cx, y);
+    rt.pointer_up(cx, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.center, 1, "visible center region must remain pressable");
+}
+
+#[test]
+fn narrow_244pt_band_collapses_center_gaps_without_overflow_in_ltr_and_rtl() {
+    // 120 pt leading + 100 pt trailing + 2 * 12 pt edge padding = 244 pt exact fit with zero dead gaps.
+    for rtl in [false, true] {
+        let rt = mount_center(
+            CenterState {
+                leading_w: 120.0,
+                trailing_w: 100.0,
+                pad: None,
+                rtl,
+                mode: CenterMode::Title(LONG_TITLE.into()),
+            },
+            244.0,
+        );
+        let lead = info(&rt, "lead-item").rect;
+        let center_slot = info(&rt, "center").rect;
+        let trail = info(&rt, "trail-item").rect;
+        assert!((lead[2] - 120.0).abs() <= 0.5, "rtl={rtl}: leading keeps full 120 pt: {lead:?}");
+        assert!((trail[2] - 100.0).abs() <= 0.5, "rtl={rtl}: trailing keeps full 100 pt: {trail:?}");
+        assert!(center_slot[2] <= 0.5, "rtl={rtl}: center slot collapses to 0 pt: {center_slot:?}");
+        if !rtl {
+            assert!((lead[0] - PAD).abs() <= 0.5, "LTR leading starts at PAD: {lead:?}");
+            assert!((trail[0] - (lead[0] + lead[2])).abs() <= 0.5, "LTR trailing meets leading cleanly: {lead:?} {trail:?}");
+            assert!(((trail[0] + trail[2]) - (244.0 - PAD)).abs() <= 0.5, "LTR trailing stays on 244 pt band: {trail:?}");
+        } else {
+            assert!((trail[0] - PAD).abs() <= 0.5, "RTL trailing starts at left PAD: {trail:?}");
+            assert!((lead[0] - (trail[0] + trail[2])).abs() <= 0.5, "RTL leading meets trailing cleanly: {trail:?} {lead:?}");
+            assert!(((lead[0] + lead[2]) - (244.0 - PAD)).abs() <= 0.5, "RTL leading stays on 244 pt band: {lead:?}");
+        }
+    }
+
+    // Even an explicit min_w(300) custom center clips completely out at 244 pt without pushing sides.
+    fn min_w_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().child(
+            Toolbar::new()
+                .leading(el().key("lead-item").size(120.0, 24.0))
+                .center(el().key("wide-center").size(300.0, 24.0).min_w(300.0))
+                .trailing(el().key("trail-item").size(100.0, 24.0))
+                .build(&k),
+        )
+    }
+    let mut rt = Runtime::new((), min_w_view, (244.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let trail = info(&rt, "trail-item").rect;
+    let wide = info(&rt, "wide-center");
+    assert!(((trail[0] + trail[2]) - (244.0 - PAD)).abs() <= 0.5, "trailing stays inside 244 pt band: {trail:?}");
+    assert!(wide.visible[2] <= 0.5, "zero-width clipped center must have 0 visible width: {:?}", wide.visible);
+}
+
+#[test]
+fn side_buttons_retain_focus_when_center_mounts_and_unmounts() {
+    #[derive(Default)]
+    struct Toggle {
+        show_center: bool,
+    }
+    fn view(s: &Toggle, _: &mut Cx<Toggle>) -> El {
+        let k = Kit::neutral(true);
+        let mut bar = Toolbar::new()
+            .leading(Button::new("Back").build(&k).key("lead-btn"))
+            .trailing(Button::new("Share").build(&k).key("trail-btn"));
+        if s.show_center {
+            bar = bar.center(text("Document.md").key("doc-title").font(k.ty.ui_medium).truncate());
+        }
+        col().w_full().child(bar.build(&k))
+    }
+
+    let mut rt = Runtime::new(Toggle::default(), view, (600.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Focus leading button, then toggle center None -> Some -> None.
+    assert!(rt.accessibility_action("lead-btn", Action::Focus, None));
+    rt.frame(1.0 / 60.0);
+    assert!(info(&rt, "lead-btn").focused, "leading button should start focused");
+
+    rt.update(|s, _| s.show_center = true);
+    rt.frame(1.0 / 60.0);
+    assert!(info(&rt, "lead-btn").focused, "leading button must keep focus when center mounts");
+
+    rt.update(|s, _| s.show_center = false);
+    rt.frame(1.0 / 60.0);
+    assert!(info(&rt, "lead-btn").focused, "leading button must keep focus when center unmounts");
+
+    // Focus trailing button, then toggle center None -> Some -> None.
+    assert!(rt.accessibility_action("trail-btn", Action::Focus, None));
+    rt.frame(1.0 / 60.0);
+    assert!(info(&rt, "trail-btn").focused, "trailing button should start focused");
+
+    rt.update(|s, _| s.show_center = true);
+    rt.frame(1.0 / 60.0);
+    assert!(info(&rt, "trail-btn").focused, "trailing button must keep focus when center mounts");
+
+    rt.update(|s, _| s.show_center = false);
+    rt.frame(1.0 / 60.0);
+    assert!(info(&rt, "trail-btn").focused, "trailing button must keep focus when center unmounts");
 }
