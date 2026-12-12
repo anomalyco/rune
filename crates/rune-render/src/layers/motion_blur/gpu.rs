@@ -219,6 +219,17 @@ impl Renderer {
         target: &Target,
         mb_idx: usize,
     ) {
+        self.draw_motion_blur_pass(&mut **pass, format, blend, target, mb_idx);
+    }
+
+    pub(crate) fn draw_motion_blur_pass(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        blend: BlendMode,
+        target: &Target,
+        mb_idx: usize,
+    ) {
         let Some(cache) = self.layers.motion_blur.as_ref() else {
             debug_assert!(false, "prepared motion blur layer composite cache");
             return;

@@ -303,6 +303,9 @@ impl Layers {
         }
         for page in &mut self.blur_atlas.pages {
             drop_stale_slots(&mut page.capture.images, &mut page.capture.bound_images, &pb.image_versions, None, &mut pb.image_bits);
+            for ts in page.tile_slots.iter_mut().flatten() {
+                drop_stale_slots(&mut ts.images, &mut ts.bound_images, &pb.image_versions, None, &mut pb.image_bits);
+            }
         }
     }
 
@@ -333,6 +336,9 @@ impl Layers {
         }
         for page in &mut self.blur_atlas.pages {
             page.capture.clear_bound_images();
+            for ts in page.tile_slots.iter_mut().flatten() {
+                ts.clear_bound_images();
+            }
         }
     }
 
@@ -518,15 +524,31 @@ impl Layers {
                 }
             }
         }
+        let inline_cutouts = &self.inline_cutouts;
         for page in self.blur_atlas.active_pages_mut() {
             page.capture.needed_images.clear();
             page.capture.needed_glyphs.clear();
+            for ts in page.tile_slots.iter_mut().flatten() {
+                ts.needed_images.clear();
+            }
             for cmd in &page.capture_cmds {
-                if let blur_atlas::CaptureCmd::Plain { bind, .. } = *cmd {
-                    match bind {
+                match *cmd {
+                    blur_atlas::CaptureCmd::Plain { bind, .. } => match bind {
                         BatchBind::Image(p) => record_page(p, &mut page.capture.needed_images, &mut pb.image_bits),
                         BatchBind::Glyph(p) => record_page(p, &mut page.capture.needed_glyphs, &mut pb.glyph_bits),
+                    },
+                    blur_atlas::CaptureCmd::InlineCutout { slot, tile_slot, .. } => {
+                        if let Some(draw) = inline_cutouts.get(slot as usize)
+                            && draw.leaf_is_image
+                            && let Some(ts) = page.tile_slots.get_mut(tile_slot as usize).and_then(Option::as_mut)
+                        {
+                            let p = draw.image_page as usize;
+                            if !ts.needed_images.contains(&p) {
+                                ts.needed_images.push(p);
+                            }
+                        }
                     }
+                    blur_atlas::CaptureCmd::NestedChild { .. } | blur_atlas::CaptureCmd::ChildLayer { .. } => {}
                 }
             }
             pb.image_bits.clear_listed(&page.capture.needed_images);

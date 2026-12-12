@@ -168,6 +168,17 @@ impl Renderer {
         target: &Target,
         layer_index: usize,
     ) {
+        self.draw_drop_shadow_pass(&mut **pass, format, blend, target, layer_index);
+    }
+
+    pub(crate) fn draw_drop_shadow_pass(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        blend: BlendMode,
+        target: &Target,
+        layer_index: usize,
+    ) {
         let Some(pipes) = self.layers.drop_shadow.pipelines.as_ref() else {
             debug_assert!(false, "prepared drop shadow composite cache");
             return;

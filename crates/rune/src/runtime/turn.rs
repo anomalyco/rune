@@ -263,7 +263,6 @@ pub(super) fn gpu_presence_scale(
         || !k.is_finite()
         || k <= 0.0
         || (k - 1.0).abs() <= 1e-5
-        || p.blur != 0.0
         || dissolve
         || additive_parent
         || n.vis_flags.cache()

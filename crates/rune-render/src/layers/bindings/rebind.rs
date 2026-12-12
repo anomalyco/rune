@@ -36,6 +36,15 @@ impl Renderer {
             page.capture.clear_bound_pages();
             page.capture.binding = generation;
             page.capture.slab_gen = slab_gen;
+            for ts in page.tile_slots.iter_mut().flatten() {
+                ts.base = slab::bind_group(
+                    device, layout, globals, outlines, atlas, atlas, sampler,
+                    slabs.projection_binding(ts.slab_slot.index()),
+                );
+                ts.clear_bound_images();
+                ts.binding = generation;
+                ts.slab_gen = slab_gen;
+            }
         }
         self.layers.scroll_fade_blur.invalidate_render_reuse();
         self.layers.blur_atlas.invalidate_render_reuse();
@@ -50,9 +59,7 @@ impl Renderer {
         let slab_gen = self.layers.slabs.generation();
         for index in 0..self.layers.plan.len() {
             let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) else { continue };
-            let parent = self.layer_target(self.layers.plan[index].parent);
-            let parent_target = parent.and_then(|p| self.layers.targets.get(p).and_then(Option::as_ref));
-            let parent_key = parent_target.map(|p| (p.identity, p.slab_slot.index()));
+            let parent_key = self.layer_parent_key(self.layers.plan[index].parent);
             let want_state = if self.layers.plan[index].fade_stops.is_some() && t.composite_globals.is_some() {
                 CompositeGlobalsState::Custom
             } else {
@@ -172,13 +179,23 @@ impl Renderer {
             t.slab_gen = slab_gen;
         }
         for page in &mut layers.blur_atlas.pages {
-            if page.capture.slab_gen == slab_gen { continue; }
-            page.capture.base = slab::bind_group(
-                device, layout, globals, outlines, atlas, atlas, sampler,
-                slabs.projection_binding(page.capture.slab_slot.index()),
-            );
-            page.capture.clear_bound_pages();
-            page.capture.slab_gen = slab_gen;
+            if page.capture.slab_gen != slab_gen {
+                page.capture.base = slab::bind_group(
+                    device, layout, globals, outlines, atlas, atlas, sampler,
+                    slabs.projection_binding(page.capture.slab_slot.index()),
+                );
+                page.capture.clear_bound_pages();
+                page.capture.slab_gen = slab_gen;
+            }
+            for ts in page.tile_slots.iter_mut().flatten() {
+                if ts.slab_gen == slab_gen { continue; }
+                ts.base = slab::bind_group(
+                    device, layout, globals, outlines, atlas, atlas, sampler,
+                    slabs.projection_binding(ts.slab_slot.index()),
+                );
+                ts.clear_bound_images();
+                ts.slab_gen = slab_gen;
+            }
         }
     }
 
@@ -292,6 +309,24 @@ impl Renderer {
             }
             debug_assert!(slot.images.len() <= self.images.len());
             debug_assert!(slot.glyphs.len() <= self.atlas_pages.len());
+            for ts in ap.tile_slots.iter_mut().flatten() {
+                drop_stale_slots(&mut ts.images, &mut ts.bound_images, &pb.image_versions, Some(&ts.needed_images), &mut pb.image_bits);
+                for &page in &ts.needed_images {
+                    if ts.images.get(page).is_some_and(Option::is_some) { continue; }
+                    let Some(Some((texture, _))) = self.images.get(page) else { continue };
+                    let ver = pb.image_versions[page];
+                    debug_assert_ne!(ver, 0, "live image page must have a non-zero version");
+                    if ts.images.len() <= page { ts.images.resize_with(page + 1, || None); }
+                    let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
+                    ts.images[page] = Some(slab::image_bind_group_mip(
+                        device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler,
+                        slabs.projection_binding(ts.slab_slot.index()), mip,
+                    ));
+                    ts.bound_images.push((page, ver));
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    { page_binds += 1; }
+                }
+            }
         }
         if let Some(cache) = layers.element_shaders.as_ref() {
             let staging = self.uploads.staging.as_ref();

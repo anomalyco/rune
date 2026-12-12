@@ -59,7 +59,7 @@ fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &mixed_scene, viewport);
     assert_eq!(renderer.layer_stats().targets, 1, "16 tiles pack into 1 blur atlas page");
-    assert_eq!(renderer.blur_passes(), 6, "mixed Direct (2) + Reduced (4) = 6 blur passes");
+    assert_eq!(renderer.blur_passes(), 4, "mixed Direct (1) + Reduced (3) = 4 blur passes");
     assert_eq!(
         renderer.layers.blur_pool.allocations(),
         2,
@@ -99,7 +99,7 @@ fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_
         .flat_map(|&(bounds, _, color)| blurred_tile(bounds, 2.0, color))
         .collect();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &direct_scene, viewport);
-    assert_eq!(renderer.blur_passes(), 2);
+    assert_eq!(renderer.blur_passes(), 1);
     assert_eq!(renderer.layers.blur_pool.allocations(), 1);
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
 
@@ -333,7 +333,7 @@ fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_ov
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &batched_scene, viewport);
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_eq!(renderer.blur_passes(), 6, "mixed Direct (2) + Reduced (4); Small adds 0");
+    assert_eq!(renderer.blur_passes(), 4, "mixed Direct (1) + Reduced (3); Small adds 0");
     let batched_px = pixels(&gpu, &renderer, &target);
 
     for &idx in &[10usize, 50, 75] {
@@ -500,4 +500,287 @@ fn parked_retained_and_give_back_targets_hold_zero_stale_blur_bind_groups() {
         !renderer.layers.has_blur_pool_bindings(),
         "drop_layer_blur must leave zero blur pool bind groups",
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    const EXPLICIT: usize = 16;
+    const BURST: usize = 32;
+    fn view(show_burst: &bool, _: &mut Cx<bool>) -> El {
+        let tr = rune_motion::Transition::scale(0.96)
+            .combined(rune_motion::Transition::opacity())
+            .combined(rune_motion::Transition::blur(2.0));
+        let mut children: Vec<El> = (0..EXPLICIT)
+            .map(|i| {
+                el().key(format!("static-{i}"))
+                    .absolute((i % 8) as f32 * 40.0, (i / 8) as f32 * 40.0)
+                    .size(28.0, 28.0)
+                    .fill(Color::WHITE)
+                    .blur(2.0)
+            })
+            .collect();
+        if *show_burst {
+            for i in 0..BURST {
+                children.push(
+                    el().key(format!("burst-{i}"))
+                        .absolute((i % 8) as f32 * 40.0, 100.0 + (i / 8) as f32 * 40.0)
+                        .size(28.0, 28.0)
+                        .fill(Color::WHITE)
+                        .transition(tr),
+                );
+            }
+        }
+        el().size(400.0, 320.0).children(children)
+    }
+    let mut rt = Runtime::new(false, view, (400.0, 320.0), Env::new(true, 1.0));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    rt.frame(0.0);
+    let static_blurred = rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0).count();
+    assert_eq!(static_blurred, EXPLICIT);
+    renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (400, 320));
+    assert_eq!(renderer.layer_stats().targets, 1);
+    assert_eq!(renderer.layers.blur_pool.allocations(), 1);
+
+    rt.state = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.frame(0.05);
+    let active_blurred = rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0).count();
+    assert_eq!(active_blurred, EXPLICIT + BURST, "all 48 explicit + transition blurs stay active");
+    renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (400, 320));
+    assert_eq!(renderer.layer_stats().targets, 1, "all 48 tiles pack into 1 blur atlas page");
+    assert_eq!(renderer.layers.blur_pool.allocations(), 1);
+    assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn real_non_plain_tiles_batch_on_blur_atlas_with_pixel_parity() {
+    use super::tests::pixels;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    fn grid(_: &(), _: &mut Cx<()>) -> El {
+        el().size(240.0, 140.0).children((0..4usize).map(|i| {
+            let x = (i % 2) as f32 * 110.0 + 16.0;
+            let y = (i / 2) as f32 * 64.0 + 12.0;
+            el().key(format!("card-{i}"))
+                .absolute(x, y)
+                .size(84.0, 44.0)
+                .blur(2.0)
+                .opacity(0.85)
+                .child(
+                    el().size(84.0, 44.0)
+                        .radius(8.0)
+                        .clip_rounded(8.0)
+                        .fill(Color { r: 0.15 + 0.15 * i as f32, g: 0.35, b: 0.75, a: 1.0 })
+                        .drop_shadow(0.0, 3.0, 6.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+                        .child(
+                            el().absolute(6.0, 6.0)
+                                .size(32.0, 20.0)
+                                .opacity(0.6)
+                                .fill(Color::WHITE)
+                                .child(el().size(14.0, 14.0).fill(Color { r: 0.95, g: 0.3, b: 0.2, a: 1.0 })),
+                        ),
+                )
+        }))
+    }
+    let viewport = (240u32, 140u32);
+    let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
+    let mut rt = Runtime::new((), grid, (240.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    batched.set_layer_drop_shadows(rt.layer_drop_shadows());
+    batched.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
+    assert!(batched.layers.blur_atlas.has_active(), "real non-plain tiles must batch on BlurAtlas");
+    assert_eq!(batched.layers.blur_atlas.active_pages().len(), 1);
+    assert_eq!(batched.layers.blur_atlas.active_pages()[0].tiles.len(), 4);
+    let batched_px = pixels(&gpu, &batched, &target);
+
+    let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    reference.layers.blur_atlas.max_atlas_dim_override = Some(0);
+    reference.set_layer_drop_shadows(rt.layer_drop_shadows());
+    reference.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
+    assert!(!reference.layers.blur_atlas.has_active());
+    let ref_px = pixels(&gpu, &reference, &target);
+
+    for i in 0..batched_px.len() {
+        assert!(
+            batched_px[i].abs_diff(ref_px[i]) <= 2,
+            "non-plain tile parity mismatch at byte {i}: batched={} ref={}",
+            batched_px[i],
+            ref_px[i],
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cached_sharp_capture_skips_pass_0_across_presence_scale_opacity_sigma_animation() {
+    use super::tests::pixels;
+    use std::sync::atomic::Ordering;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    fn view(show: &bool, _: &mut Cx<bool>) -> El {
+        let tr = rune_motion::Transition::scale(0.92)
+            .combined(rune_motion::Transition::opacity())
+            .combined(rune_motion::Transition::blur(2.0))
+            .springs(rune_motion::SpringPair::new(
+                rune_motion::Spring::new(0.28, 0.0),
+                rune_motion::Spring::new(0.20, 0.0),
+            ));
+        el().size(280.0, 140.0).children(
+            show.then(|| {
+                (0..4usize).map(move |i| {
+                    el().key(format!("tile-{i}"))
+                        .absolute((i % 2) as f32 * 130.0 + 16.0, (i / 2) as f32 * 64.0 + 12.0)
+                        .size(100.0, 44.0)
+                        .transition(tr)
+                        .child(
+                            el().size(100.0, 44.0)
+                                .radius(8.0)
+                                .fill(Color { r: 0.2, g: 0.45, b: 0.85, a: 1.0 })
+                                .drop_shadow(0.0, 2.0, 4.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.4 })
+                                .child(crate::text("Photo").color(Color::WHITE)),
+                        )
+                })
+            })
+            .into_iter()
+            .flatten(),
+        )
+    }
+    let viewport = (280u32, 140u32);
+    let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT);
+    let mut rt = Runtime::new(false, view, (280.0, 140.0), Env::new(true, 1.0));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    rt.frame(0.0);
+    rt.state = true;
+    rt.invalidate();
+    rt.frame(0.0);
+
+    let mut first_captures = 0u64;
+    let mut reused_frames = 0usize;
+    let mut ds_blurs_after_first = 0u64;
+    for step in 1..=8 {
+        rt.frame(1.0 / 60.0);
+        if !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0) {
+            continue;
+        }
+        renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
+        renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
+        assert!(renderer.layers.blur_atlas.has_active(), "step {step}: presence scale+blur stays on BlurAtlas");
+        let _ = pixels(&gpu, &renderer, &target);
+        let caps = renderer.layers.blur_atlas.capture_passes_encoded.load(Ordering::Relaxed);
+        let ds_blurs = renderer.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        if first_captures == 0 {
+            first_captures = caps;
+            ds_blurs_after_first = ds_blurs;
+            assert_eq!(caps, 1, "first animated frame captures sharp atlas once");
+        } else {
+            assert_eq!(caps, first_captures, "step {step}: pure scale/opacity/sigma animation must skip Pass 0");
+            assert_eq!(ds_blurs, ds_blurs_after_first, "step {step}: drop_shadow children hit cache with 0 shadow blur passes");
+            reused_frames += 1;
+        }
+    }
+    assert!(reused_frames >= 3, "must observe multiple Pass-0-skipped animation frames, got {reused_frames}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cohort_presizing_allocates_once_on_frame_1_caps_slack_at_1_25x_and_releases_at_rest() {
+    use super::tests::pixels;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    fn staggered_grid(show: &bool, _: &mut Cx<bool>) -> El {
+        el().size(480.0, 480.0).children(
+            show.then(|| {
+                (0..25usize).map(|i| {
+                    let delay = (i / 5) as f32 * 0.04;
+                    let tr = rune_motion::Transition::scale(0.95)
+                        .combined(rune_motion::Transition::opacity())
+                        .combined(rune_motion::Transition::blur(2.0))
+                        .springs(rune_motion::SpringPair::new(
+                            rune_motion::Spring::new(0.22, 0.0),
+                            rune_motion::Spring::new(0.18, 0.0),
+                        ));
+                    el().key(format!("stagger-{i}"))
+                        .absolute((i % 5) as f32 * 90.0 + 14.0, (i / 5) as f32 * 90.0 + 14.0)
+                        .size(64.0, 64.0)
+                        .fill(Color::WHITE)
+                        .transition(tr)
+                        .enter_delay(delay)
+                })
+            })
+            .into_iter()
+            .flatten(),
+        )
+    }
+    let viewport = (480u32, 480u32);
+    let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT);
+    let mut rt = Runtime::new(false, staggered_grid, (480.0, 480.0), Env::new(true, 1.0));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    rt.frame(0.0);
+    rt.state = true;
+    rt.invalidate();
+    rt.frame(0.0);
+
+    // Frame 1: first wave enters while later rows are still delayed at opacity == 0.
+    // Cohort reserves all 25 tiles on Frame 1 within strict 1.25x of actual reserved padded area!
+    rt.frame(0.02);
+    assert_eq!(rt.presence_blur_cohort().len(), 25, "cohort reserves all 25 active + delayed tiles");
+    let reserved_padded_area = |cohort: &[crate::render::BlurCohortSlot]| -> u64 {
+        cohort
+            .iter()
+            .map(|s| (s.rect[2] as u64 + 1) * (s.rect[3] as u64 + 1))
+            .sum()
+    };
+    renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
+    let _ = pixels(&gpu, &renderer, &target);
+    assert_eq!(renderer.layers.blur_atlas.active_pages().len(), 1);
+    let allocs_after_f1 = renderer.layer_stats().allocations;
+    let f1_bytes = renderer.layers.blur_atlas.bytes();
+    let f1_padded = reserved_padded_area(rt.presence_blur_cohort());
+    assert!(
+        f1_bytes <= (f1_padded * 4) * 5 / 4,
+        "Frame 1 atlas bytes {f1_bytes} must stay <= 1.25x reserved padded bytes {}",
+        f1_padded * 4,
+    );
+
+    // Subsequent waves wake up over the next 12 frames -> ZERO atlas texture reallocations and
+    // strict 1.25x padded-area bound on every frame!
+    for step in 2..=14 {
+        rt.frame(0.02);
+        renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
+        let _ = pixels(&gpu, &renderer, &target);
+        if renderer.layers.blur_atlas.has_active() {
+            assert_eq!(
+                renderer.layer_stats().allocations,
+                allocs_after_f1,
+                "step {step}: staggered cohort wake must allocate 0 new atlas textures after Frame 1",
+            );
+            let padded = reserved_padded_area(rt.presence_blur_cohort());
+            let atlas_bytes = renderer.layers.blur_atlas.bytes();
+            assert!(atlas_bytes <= f1_bytes);
+            assert!(
+                atlas_bytes <= (padded * 4) * 5 / 4,
+                "step {step}: atlas bytes {atlas_bytes} must stay <= 1.25x reserved padded bytes {}",
+                padded * 4,
+            );
+        }
+    }
+
+    // Settle to rest -> 100% of blur_atlas + blur_pool released.
+    for _ in 0..120 {
+        rt.frame(1.0 / 30.0);
+    }
+    renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
+    assert!(!renderer.layers.blur_atlas.has_targets());
+    assert!(renderer.layers.blur_pool.is_empty());
+    assert_eq!(renderer.layers.blur_atlas.bytes(), 0);
 }

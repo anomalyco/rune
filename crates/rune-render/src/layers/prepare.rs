@@ -69,7 +69,7 @@ impl Renderer {
             self.layers.frame_stamp += 1;
         }
         let max_dim = self.max_texture_dim.min(MAX_CACHE_DIM);
-        if self.layers.plan.is_empty() {
+        if self.layers.plan.is_empty() && self.layers.blur_atlas.cohort.is_empty() {
             // No layers to plan: what closed at the last frame's end is all this frame keeps or
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.scroll_fade_blur.release_targets();
@@ -106,18 +106,18 @@ impl Renderer {
             );
             // Release shared blur scratch before committing new targets when no layer needs scratch
             // this frame (including Small-sigma-only frames) so peak residency stays tight.
-            let has_render_blur = atlas_primary.is_some()
-                || self.layers.plan.iter().enumerate().any(|(i, l)| {
-                    l.blur > 0.0
-                        && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
-                });
+            let has_own_target_blur = self.layers.plan.iter().enumerate().any(|(i, l)| {
+                l.blur > 0.0
+                    && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
+            });
+            let has_render_blur = atlas_primary.is_some() || has_own_target_blur;
             if !has_render_blur {
                 self.layers.release_blur_pool();
             }
             self.commit(device);
             self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging, atlas_primary, atlas_work);
-            self.prepare_blur_atlas(device, &staging, instances, blur_atlas_plan);
+            self.prepare_blur_atlas(device, &staging, instances, blur_atlas_plan, has_own_target_blur);
             self.upload_layer_masks(device, &staging);
             self.upload_inline_cutouts(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
@@ -158,12 +158,8 @@ impl Renderer {
         let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
         for index in 0..self.layers.plan.len() {
             if self.layers.targets[index].is_none() { continue; }
-            let parent = self.layer_target(self.layers.plan[index].parent);
             let l_stops = self.layers.plan[index].fade_stops;
-            let parent_key = parent.map(|p| {
-                let pt = self.layers.targets[p].as_ref().unwrap();
-                (pt.identity, pt.slab_slot.index())
-            });
+            let parent_key = self.layer_parent_key(self.layers.plan[index].parent);
             if let Some(stops) = l_stops {
                 let globals = Globals {
                     viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
@@ -506,9 +502,10 @@ impl Renderer {
         }
         // A layer a cache covers counts: the cache can still miss and draw it this frame.
         let shown = || self.layers.plan.iter().enumerate().filter(|(_, l)| l.planned != Planned::Hidden);
-        let isolation = shown().any(|(index, _)| self.isolates(index));
+        let has_cohort = !self.layers.blur_atlas.cohort.is_empty();
+        let isolation = shown().any(|(index, _)| self.isolates(index)) || has_cohort;
         let plus_lighter = shown().any(|(_, l)| l.blend == Blend::PlusLighter);
-        let blur = shown().any(|(_, l)| l.blur > 0.0);
+        let blur = shown().any(|(_, l)| l.blur > 0.0) || has_cohort;
         if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return (false, false); }
         self.check_features(device, |feature| match feature {
             breaker::Feature::Isolation => isolation,

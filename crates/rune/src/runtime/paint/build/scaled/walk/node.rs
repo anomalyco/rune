@@ -244,7 +244,7 @@ impl RuntimeCore {
             i, s, now: pass.now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
             scale_target: None,
             m, base_own: 1.0, base_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark, visible, dissolve,
-            additive_parent, is_flight, allow_cache: false, own_turn, turned_layer_idx,
+            additive_parent, is_flight, allow_cache: false, own_turn, gpu_presence_k: None, turned_layer_idx,
             node_turn: node_turn.as_ref(),
             next, scale_motion, vp, paint_state_hash: 0, glyph_count: pass.glyph_count,
             clip: &mut clip,

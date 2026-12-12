@@ -110,6 +110,9 @@ impl Renderer {
         self.layers.scroll_fade_blur.pipelines = None;
         self.layers.drop_shadow.pipelines = None;
         self.layers.blur_atlas.pipelines = None;
+        if self.breakers.blur_atlas.working() {
+            self.breakers.blur_atlas = breaker::Health::Untried;
+        }
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
@@ -142,6 +145,9 @@ impl Renderer {
     pub fn drop_layer_blur(&mut self) {
         self.layers.blur = None;
         self.layers.blur_atlas.clear_all();
+        if self.breakers.blur_atlas.working() {
+            self.breakers.blur_atlas = breaker::Health::Untried;
+        }
         self.layers.release_blur_pool();
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare)
         {

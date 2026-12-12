@@ -188,8 +188,48 @@ impl Renderer {
         let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
         let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
-        self.encode_blur_atlas(encoder, &mut first, begin_ts, &mut recorded_targets);
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.layers.blur_atlas.reset_encode_counters();
+
+        // Compute offscreen isolation depth across BOTH Render/Tiled/ScrollFadeBlur targets and
+        // BlurAtlas pages so post-order encoding (max_depth -> 0) has zero dependency cycles.
+        let plan_len = self.layers.plan.len();
+        let mut node_depth = vec![0u16; plan_len];
+        let mut max_depth = 0u16;
+        for (i, l) in self.layers.plan.iter().enumerate() {
+            let mut d = match l.parent {
+                Some(p) => {
+                    let pd = node_depth[p];
+                    let p_off = matches!(
+                        self.layers.planner.dispositions.get(p),
+                        Some(
+                            Disposition::Render { .. }
+                                | Disposition::Cached { .. }
+                                | Disposition::Tiled { .. }
+                                | Disposition::ScrollFadeBlur { .. }
+                                | Disposition::BlurAtlas { .. }
+                        )
+                    );
+                    pd.saturating_add(u16::from(p_off))
+                }
+                None => 0,
+            };
+            if matches!(self.layers.planner.dispositions.get(i), Some(Disposition::BlurAtlas { .. }))
+                && let Some((page_idx, _)) = self.layers.blur_atlas.lookup(i)
+                && let Some(page) = self.layers.blur_atlas.active_pages().get(page_idx)
+            {
+                d = d.max(page.depth);
+            }
+            node_depth[i] = d;
+            max_depth = max_depth.max(d);
+        }
+        for page in self.layers.blur_atlas.active_pages() {
+            max_depth = max_depth.max(page.depth);
+        }
+
+        for depth in (0..=max_depth).rev() {
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
+            if node_depth[index] != depth { continue; }
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
                 self.encode_scroll_fade_blur_layer(encoder, index, &mut first, begin_ts);
@@ -276,10 +316,73 @@ impl Renderer {
             target.encode_sync.on_record(seq);
             recorded_targets.push((Arc::clone(&target.encode_sync), seq));
         }
+        self.encode_blur_atlas_depth(encoder, depth, &mut first, begin_ts, &mut recorded_targets);
+        }
         if !recorded_targets.is_empty() {
             self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
         }
         !first && begin_ts.is_some()
+    }
+
+    /// Composites a non-atlas offscreen child `Target` (`Render` or `Cached`) into an enclosing
+    /// `BlurAtlas` Pass 0 capture using the hosting tile's `TileCaptureSlot` projection.
+    pub(crate) fn draw_child_target_into_atlas(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        child_index: usize,
+        tile_blend: Blend,
+    ) {
+        let Some(l) = self.layers.plan.get(child_index).copied() else { return };
+        let Some(t) = self.layers.targets.get(child_index).and_then(Option::as_ref) else { return };
+        let blend_mode = if !l.blend_mode.is_normal() {
+            l.blend_mode
+        } else {
+            BlendMode::from(tile_blend)
+        };
+        if l.drop_shadow.is_some() {
+            self.draw_drop_shadow_pass(pass, format, blend_mode, t, child_index);
+            self.frame_draw_counters.add_draws(1);
+        } else if let Some(mb_idx) = l.motion_blur {
+            self.draw_motion_blur_pass(pass, format, blend_mode, t, mb_idx);
+            self.frame_draw_counters.add_draws(1);
+        } else if let Some(mask_idx) = l.mask {
+            self.draw_masked_pass(pass, format, blend_mode, t, mask_idx);
+            self.frame_draw_counters.add_draws(1);
+        } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+            if let Some(pipeline) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode))
+                && let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index())
+            {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_vertex_buffer(0, quad);
+                self.frame_draw_counters.add_draws(1);
+                pass.draw(0..4, 0..1);
+            }
+        } else if !l.blend_mode.is_normal() {
+            if let Some((_, _, pipeline)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode)
+                && let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index())
+            {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_vertex_buffer(0, quad);
+                self.frame_draw_counters.add_draws(1);
+                pass.draw(0..4, 0..1);
+            }
+        } else {
+            let pipeline = if tile_blend == Blend::PlusLighter {
+                &self.layers.additive.as_ref().expect("prepared dissolve").1
+            } else {
+                self.layer_composite_pipeline(format)
+            };
+            if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_vertex_buffer(0, quad);
+                self.frame_draw_counters.add_draws(1);
+                pass.draw(0..4, 0..1);
+            }
+        }
     }
 
     pub fn layer_composite_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
@@ -362,12 +465,20 @@ impl Renderer {
                     }
                 }
             } else if matches!(disposition, Disposition::BlurAtlas { .. }) {
-                if let Some((page_idx, start_slot)) = self.layers.blur_atlas.lookup(index) {
+                if let Some((page_idx, start_slot)) = self.layers.blur_atlas.lookup(index)
+                    && let Some(start_source) = self
+                        .layers
+                        .blur_atlas
+                        .active_pages()
+                        .get(page_idx)
+                        .and_then(|p| p.tiles.get(start_slot))
+                        .map(|t| t.source)
+                {
                     let mut end_slot = start_slot as u32 + 1;
                     let mut run_end = l.end;
                     let mut next_idx = index + 1;
-                    // Coalesce contiguous sibling BlurAtlas tiles on the same page with zero
-                    // intervening primitives into a single instanced composite draw call.
+                    // Coalesce contiguous sibling BlurAtlas tiles on the same page and composite
+                    // source texture with zero intervening primitives into one instanced draw call.
                     while next_idx < plan.len() {
                         let nl = plan[next_idx];
                         if nl.begin != run_end + 1 || nl.end >= range.end {
@@ -379,12 +490,22 @@ impl Renderer {
                         if self.layers.blur_atlas.lookup(next_idx) != Some((page_idx, end_slot as usize)) {
                             break;
                         }
+                        let next_source = self
+                            .layers
+                            .blur_atlas
+                            .active_pages()
+                            .get(page_idx)
+                            .and_then(|p| p.tiles.get(end_slot as usize))
+                            .map(|t| t.source);
+                        if next_source != Some(start_source) {
+                            break;
+                        }
                         end_slot += 1;
                         run_end = nl.end;
                         index = next_idx;
                         next_idx += 1;
                     }
-                    self.draw_blur_atlas_run(pass, format, page_idx, start_slot as u32..end_slot, target);
+                    self.draw_blur_atlas_run(pass, format, page_idx, start_slot as u32..end_slot, start_source, target);
                     cursor = run_end + 1;
                     if cursor >= range.end {
                         break;

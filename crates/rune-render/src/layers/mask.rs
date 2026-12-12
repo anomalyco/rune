@@ -574,6 +574,17 @@ impl Renderer {
         target: &Target,
         mask_idx: usize,
     ) {
+        self.draw_masked_pass(&mut **pass, format, blend, target, mask_idx);
+    }
+
+    pub(crate) fn draw_masked_pass(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        blend: BlendMode,
+        target: &Target,
+        mask_idx: usize,
+    ) {
         let Some(cache) = self.layers.mask.as_ref() else {
             debug_assert!(false, "prepared linear mask layer composite cache");
             return;
