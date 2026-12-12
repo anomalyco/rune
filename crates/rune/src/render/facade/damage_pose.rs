@@ -125,6 +125,10 @@ impl Renderer {
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
             instances: &[Instance], viewport: (u32, u32)
         );
+        #[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+        core_mut pub(crate) fn set_retain_cpu_for_handover(&mut self, retain: bool);
+        #[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+        core pub(crate) fn retain_cpu_for_handover(&self) -> bool;
         #[cfg(feature = "media")]
         core_mut pub(crate) fn build_surfaces(
             &mut self, device: &wgpu::Device, draws: &[crate::native_surface::SurfaceDraw],
@@ -438,6 +442,15 @@ impl Renderer {
         rune_render::RendererCore::target_bytes(t)
     }
 
+    /// Scoped RAII guard forcing CPU atlas, image, and outline retention (and `Support::MasksOnly`)
+    /// across every `prepare*`, `upload_images`, and `attach_text` call until dropped.
+    #[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+    pub(crate) fn retain_cpu_for_handover_guard(&mut self) -> RetainCpuGuard<'_> {
+        let prev = self.retain_cpu_for_handover();
+        self.set_retain_cpu_for_handover(true);
+        RetainCpuGuard { renderer: self, prev }
+    }
+
     #[cfg(test)]
     pub(crate) fn write_rows(
         staging: &rune_staging::Staging,
@@ -446,5 +459,34 @@ impl Renderer {
         rows: (u32, u32),
     ) {
         rune_render::RendererCore::write_rows(staging, texture, data, rows);
+    }
+}
+
+/// Restores `Renderer::retain_cpu_for_handover` on scope exit (including panic unwind).
+#[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+pub(crate) struct RetainCpuGuard<'a> {
+    renderer: &'a mut Renderer,
+    prev: bool,
+}
+
+impl Drop for RetainCpuGuard<'_> {
+    fn drop(&mut self) {
+        self.renderer.set_retain_cpu_for_handover(self.prev);
+    }
+}
+
+impl std::ops::Deref for RetainCpuGuard<'_> {
+    type Target = Renderer;
+
+    #[inline]
+    fn deref(&self) -> &Renderer {
+        self.renderer
+    }
+}
+
+impl std::ops::DerefMut for RetainCpuGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Renderer {
+        self.renderer
     }
 }

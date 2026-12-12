@@ -66,6 +66,16 @@ impl StableKey {
     fn color(key: &GlyphKey, font: u64) -> StableKey { StableKey(key.with_font(font, true)) }
 }
 
+/// Whether a non-empty mask rect (`w > 0 && h > 0`) has zero coverage across every byte.
+///
+/// Legitimate blank glyphs (whitespace) are stored with `w == 0 || h == 0`. A non-empty alpha,
+/// LCD subpixel (3 texels/px), or RGBA colour mask whose bytes are all `0x00` indicates a
+/// poisoned/dropped-outline rasterization and must neither be persisted nor served from cache.
+#[inline]
+pub(super) fn is_poisoned_zero_mask(w: u32, h: u32, bytes: &[u8]) -> bool {
+    w > 0 && h > 0 && bytes.iter().all(|&b| b == 0)
+}
+
 const ENTRY_LCD: u8 = 1 << 0;
 const ENTRY_COLOR: u8 = 1 << 1;
 

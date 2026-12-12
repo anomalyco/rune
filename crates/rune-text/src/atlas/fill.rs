@@ -317,6 +317,7 @@ impl Atlas {
             return false;
         }
         let mut cpu_bgr = Vec::new();
+        let mut evicted = Vec::new();
         let (fills, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
         for (page, keys) in fills.iter_mut().enumerate() {
             if keys.is_empty() {
@@ -330,6 +331,12 @@ impl Atlas {
                     && usize::from(g.page) == page
                     && fill.is_lcd_bgr()
                 {
+                    if !outlines.has_cpu_record(fill.record, fill.hint) {
+                        // Unbacked CPU-only BGR fill cannot run on GPU `FillPass`: evict so the
+                        // next frame re-extracts the outline cleanly instead of blocking compaction.
+                        evicted.push(key);
+                        return false;
+                    }
                     let rect = [
                         u32::from(g.x),
                         u32::from(g.y),
@@ -353,9 +360,11 @@ impl Atlas {
                 }
             });
         }
-        if cpu_bgr.is_empty() {
+        if cpu_bgr.is_empty() && evicted.is_empty() {
             return false;
         }
+        self.evict_pending_fills(evicted);
+        let flushed = !cpu_bgr.is_empty();
         for (page, rect, bytes) in cpu_bgr {
             self.write_cpu_fill(page, rect, &bytes);
         }
@@ -365,7 +374,20 @@ impl Atlas {
                 has_records: self.outlines.has_records(),
             });
         }
-        true
+        flushed
+    }
+
+    fn evict_pending_fills(&mut self, evicted: Vec<GlyphKey>) {
+        if evicted.is_empty() {
+            return;
+        }
+        for key in evicted {
+            if let Some(Residency::Pending(g, _)) = self.map.remove(&key) {
+                self.shelf_mut(usize::from(g.page)).forget(g);
+            }
+        }
+        self.clock += 1;
+        self.outline_fills = self.map.values().any(Residency::outline_filled);
     }
 
     /// Each page's queued fills, stepped as run: the renderer draws them before the frame.
@@ -387,7 +409,11 @@ impl Atlas {
             return Vec::new();
         }
         let pending = std::mem::take(&mut self.fills);
-        let mut out = Vec::with_capacity(pending.len());
+        let page_count = pending.len();
+        let cpu_only = matches!(ran, ResidencyEvent::FilledOnCpu);
+        let mut deferred = Vec::new();
+        let mut evicted = Vec::new();
+        let mut out = Vec::with_capacity(page_count);
         for (page, keys) in pending.into_iter().enumerate() {
             let mut fills = Vec::with_capacity(keys.len());
             for key in keys {
@@ -398,7 +424,23 @@ impl Atlas {
                 if let Residency::Pending(g, fill) = *entry
                     && usize::from(g.page) == page
                 {
-                    debug_assert!(!matches!(ran, ResidencyEvent::FillRan) || !fill.is_lcd_bgr());
+                    if cpu_only && !self.outlines.has_cpu_record(fill.record, fill.hint) {
+                        // Never fabricate an all-zero CPU mask when the outline record was already
+                        // dropped from CPU texels: keep GPU-fillable entries pending for
+                        // `FillPass`, and evict CPU-only BGR entries so they re-extract cleanly.
+                        if fill.is_lcd_bgr() {
+                            evicted.push(key);
+                        } else {
+                            deferred.push((page, key));
+                        }
+                        continue;
+                    }
+                    if !cpu_only && fill.is_lcd_bgr() {
+                        // GPU `FillPass` does not render BGR subpixel coverage: evict unbacked
+                        // pending entries so they re-extract instead of remaining queued forever.
+                        evicted.push(key);
+                        continue;
+                    }
                     let rect = [
                         u32::from(g.x),
                         u32::from(g.y),
@@ -412,7 +454,13 @@ impl Atlas {
             if !fills.is_empty() {
                 out.push((page, fills));
             }
-            if matches!(ran, ResidencyEvent::FillRan) {
+        }
+        self.evict_pending_fills(evicted);
+        for (page, key) in deferred {
+            self.queue(page, key);
+        }
+        if matches!(ran, ResidencyEvent::FillRan) {
+            for page in 0..page_count {
                 self.maybe_mark_page_drained(page);
             }
         }

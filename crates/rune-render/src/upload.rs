@@ -412,6 +412,7 @@ impl Renderer {
         arming_pose: bool,
         allow_lcd_frame: bool,
     ) -> bool {
+        let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
         if !arming_pose {
             self.disarm_pose();
         }
@@ -500,7 +501,7 @@ impl Renderer {
             self.rebind_all(device);
             atlas_mutated = true;
         }
-        atlas.outlines.set_support(self.uber.support());
+        atlas.outlines.set_support(self.effective_outline_support(retain_cpu));
         let lcd_ready = self.lcd_ready(device, atlas.lcd_wanted);
         self.lcd_frame = allow_lcd_frame && lcd_ready && atlas.lcd;
         let wrote0 = Self::upload_atlas_page(

@@ -58,9 +58,11 @@ impl OutlineStore {
         self.texels.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>())
     }
 
-    /// Whether `record` (and optional 3-texel `hint`) are currently readable in CPU `texels`.
-    pub(crate) fn has_cpu_record(&self, record: u32, hint: u32) -> bool {
-        let avail_end = self.texel_base.saturating_add(self.texels.len());
+    /// Whether `record` (and optional 3-texel `hint`) are currently readable within live CPU
+    /// `texels` (`texel_base..used`, excluding zero-filled row padding).
+    #[doc(hidden)]
+    pub fn has_cpu_record(&self, record: u32, hint: u32) -> bool {
+        let avail_end = self.texel_base.saturating_add(self.texels.len()).min(self.used);
         let has = |idx: u32, len: usize| {
             let start = idx as usize;
             start >= self.texel_base && start.saturating_add(len) <= avail_end

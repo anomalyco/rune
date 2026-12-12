@@ -117,6 +117,10 @@ pub struct Uploads {
     pub(crate) block_images: compressed::BlockImageState,
     /// Budgeted image atlases whose drawn heads stay pinned until `Renderer::submit` completes.
     pub(crate) pinned_budget_atlases: head_control::PinnedBudgetAtlases,
+    /// Keeps CPU glyph-page, outline-texel, and image-page shadows and holds `OutlineStore` on
+    /// `Support::MasksOnly` across every `prepare*`, `upload_images`, and `attach_text` call
+    /// while a CPU painter still shares the runtime's atlases during Windows CPU-to-GPU handover.
+    pub retain_cpu_for_handover: bool,
     /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
     #[cfg(any(test, feature = "test-hooks"))]
     pub disable_plain_image_view: bool,
@@ -167,6 +171,7 @@ impl Default for Uploads {
             surface_format_compiles: 0,
             block_images: compressed::BlockImageState::default(),
             pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
+            retain_cpu_for_handover: false,
             #[cfg(any(test, feature = "test-hooks"))]
             disable_plain_image_view: false,
         }
@@ -409,6 +414,37 @@ impl Uploads {
             .as_ref()
             .map(Staging::stats)
             .unwrap_or_default()
+    }
+}
+
+impl Renderer {
+    /// Forces every `prepare*`, `upload_images`, and `attach_text` call on this renderer (including
+    /// custom compositor callbacks) to retain CPU atlas pages, image pages, and outline texels and
+    /// keep `OutlineStore` on `Support::MasksOnly` until handover commits.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_retain_cpu_for_handover(&mut self, retain: bool) {
+        self.uploads.retain_cpu_for_handover = retain;
+    }
+
+    /// Whether this renderer currently forces CPU atlas/outline retention for handover.
+    #[doc(hidden)]
+    #[inline]
+    pub fn retain_cpu_for_handover(&self) -> bool {
+        self.uploads.retain_cpu_for_handover
+    }
+
+    /// Outline support reported to `Atlas`: while retaining CPU shadows for handover, keeps
+    /// Windfoil/untried renderers on `Support::MasksOnly` so CPU frames never emit direct outline
+    /// quads or bypass `fill_masks` until handover commits.
+    #[inline]
+    pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_text::outline::Support {
+        let support = self.uber.support();
+        if retain_cpu && support.draws_outlines() {
+            rune_text::outline::Support::MasksOnly
+        } else {
+            support
+        }
     }
 }
 

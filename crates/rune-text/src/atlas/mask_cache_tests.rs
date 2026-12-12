@@ -925,3 +925,73 @@ fn snapshot_encode_skips_duplicate_and_out_of_range_gpu_masks_before_reconstruct
     let decoded = decode(&encoded, Some(97)).expect("encoded snapshot decodes");
     assert_eq!(decoded.len(), 2);
 }
+
+#[test]
+fn mask_cache_skips_and_self_heals_poisoned_all_zero_nonempty_masks() {
+    use crate::atlas::fill::Residency;
+
+    note_dual_source(true);
+    let style = TextStyle::new(14.0, 400.0);
+    let layout_sample = |ts: &mut TextSystem, mode: FontSmoothing| {
+        ts.atlas.outlines.set_support(outline::Support::MasksOnly);
+        let _ = ts.set_respect_user_font_smoothing(false);
+        ts.set_font_smoothing(mode);
+        let l = ts.layout_rich("Worktree General", &[], style, 1.25, None);
+        let mut q = Vec::new();
+        ts.begin_frame();
+        ts.glyphs_for_layout(&l, 1.25, [0.0, 0.0], true, &mut q);
+        assert!(!q.is_empty());
+        for (page, fills) in ts.atlas.take_cpu_fills() {
+            for f in fills {
+                let mut bytes = Vec::new();
+                outline::fill_mask(&ts.atlas.outlines, &f.fill, [f.rect[0], f.rect[1]], f.rect[2], f.rect[3], &mut bytes);
+                ts.atlas.write_cpu_fill(page, f.rect, &bytes);
+            }
+        }
+    };
+    // 1. mask_snapshot skips all-zero non-empty masks (both grayscale and real LCD) while keeping siblings.
+    for (mode, expect_lcd) in [(FontSmoothing::WindfoilChromium, false), (FontSmoothing::WindfoilRgb, true)] {
+        let mut ts = TextSystem::default();
+        layout_sample(&mut ts, mode);
+        let (poison_key, g) = ts.atlas.map.iter().find_map(|(&k, r)| match *r {
+            Residency::Uploaded(g) if g.w > 0 && g.h > 0 && g.page == 0 => Some((k, g)),
+            _ => None,
+        }).expect("uploaded non-empty glyph");
+        assert_eq!(g.lcd, expect_lcd, "mode {mode:?} must exercise expected LCD flag");
+        for row in 0..u32::from(g.h) {
+            let start = (u32::from(g.y) + row) as usize * ATLAS_SIZE as usize + usize::from(g.x);
+            ts.atlas.data[start..start + usize::from(g.w)].fill(0);
+        }
+        let (blob, hash) = &ts.masks.fonts[&poison_key.font];
+        let poison_stable = StableKey::of(&poison_key, hash.unwrap_or_else(|| font_identity(blob.as_ref())));
+        let decoded = decode(&ts.mask_snapshot(101).encode(), Some(101)).expect("healed cache");
+        assert!(!decoded.entries.contains_key(&poison_stable) && !decoded.is_empty());
+    }
+    // 2. decode strips poisoned alpha + LCD entries from raw persisted bytes, keeping valid siblings.
+    let (mut table, mut data) = (Vec::new(), Vec::new());
+    let mk = |g: u32| StableKey::of(&GlyphKey::new(1, 0, g, 14.0f32.to_bits(), 0, 0, 0, 0, 1, 0, false), 1);
+    let (k_alpha, k_lcd, k_good) = (mk(65), mk(66), mk(67));
+    for (k, w, h, lcd, bytes) in [(k_alpha, 8u32, 10u32, false, vec![0u8; 80]), (k_lcd, 18, 10, true, vec![0u8; 180]), (k_good, 6, 4, false, vec![42u8; 24])] {
+        k.put(&mut table);
+        for v in [w | (u32::from(lcd) << 31), h, 0u32, 10u32] { table.extend_from_slice(&v.to_le_bytes()); }
+        data.extend_from_slice(&bytes);
+    }
+    let decoded = decode(&cache_bytes(102, 3, &table, &data), Some(102)).expect("decode succeeds");
+    assert_eq!(decoded.len(), 1);
+    assert!(decoded.entries.contains_key(&k_good));
+    // 3. cached_mask rejects in-memory all-zero entries so a fresh TextSystem re-rasterizes ink.
+    let mut seed = TextSystem::default();
+    layout_sample(&mut seed, FontSmoothing::WindfoilChromium);
+    let mut poisoned = decode(&seed.mask_snapshot(103).encode(), Some(103)).expect("seed cache");
+    let victim = *poisoned.entries.values().find(|e| e.w > 0 && e.h > 0).expect("non-empty");
+    poisoned.data[victim.range()].fill(0);
+    let mut fresh = TextSystem::default();
+    fresh.masks.offered = Some(Arc::new(poisoned));
+    layout_sample(&mut fresh, FontSmoothing::WindfoilChromium);
+    for r in fresh.atlas.map.values() {
+        if let Residency::Uploaded(g) = *r && g.w > 0 && g.h > 0 {
+            let bytes = fresh.atlas.copy_mask_bytes(usize::from(g.page), u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)).expect("bytes");
+            assert!(bytes.iter().any(|&b| b > 0), "poisoned cached glyph must re-rasterize with ink");
+        }
+    }
+}
