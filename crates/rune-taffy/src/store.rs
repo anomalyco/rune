@@ -251,6 +251,16 @@ impl LayoutStore {
         self.slots[id.0 as usize].cache.final_first_baseline()
     }
 
+    /// Updates the cached `first_baseline` on a warm `PerformLayout` slot without invalidating its
+    /// layout cache key or size, used after a bounded subtree solve when a first-in-flow child's
+    /// baseline propagates up a baseline-inactive flex spine.
+    #[inline(always)]
+    pub fn set_first_baseline(&mut self, id: SlotId, baseline: Option<f32>) {
+        self.slots[id.0 as usize]
+            .cache
+            .set_final_first_baseline(baseline);
+    }
+
     /// Whether `id` currently holds a warm cached layout entry (false after `mark_all_dirty`).
     #[inline(always)]
     pub fn has_cached_layout(&self, id: SlotId) -> bool {

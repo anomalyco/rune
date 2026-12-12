@@ -308,7 +308,7 @@ impl RuntimeCore {
 
 impl LayoutSeen {
     #[inline]
-    pub(super) fn is_rect_in_last_reads(&self, key: &str) -> bool {
+    pub(in crate::runtime) fn is_rect_in_last_reads(&self, key: &str) -> bool {
         matches!(
             self.rect_retention.get(key).map(|r| r.phase),
             Some(RetentionPhase::Live)
@@ -325,7 +325,11 @@ impl LayoutSeen {
 
     /// Flushes retained cold entries when viewport or display scale changed since the last
     /// settled commit, leaving live entries intact so Pass 1 does not consume stale coordinates.
-    pub(super) fn flush_cold_if_env_changed(&mut self, viewport: (f32, f32), scale: f32) {
+    pub(in crate::runtime) fn flush_cold_if_env_changed(
+        &mut self,
+        viewport: (f32, f32),
+        scale: f32,
+    ) {
         let current = ColdLayoutEnv { viewport, scale };
         if self.settled_env.is_some_and(|env| env != current) {
             self.flush_cold();

@@ -84,6 +84,75 @@ fn pinned_subtree_style(orig: &CompactStyle, bl: BoxLayout) -> CompactStyle {
     pinned
 }
 
+/// Propagates `new_scroll_idx`'s updated `first_baseline` up its flex ancestor spine whenever
+/// the spine child is the startmost in-flow child of a non-contained `NoWrap` ancestor, keeping
+/// cached ancestor baselines bit-exact for both `--tree` inspection and any subsequent rebuild
+/// that enables `items_baseline()` on an ancestor.
+fn propagate_spine_first_baseline(taffy: &mut LayoutEngine, nodes: &[Node], new_scroll_idx: usize) {
+    let mut child_idx = new_scroll_idx;
+    while let Some(parent_idx) = nodes[child_idx].parent() {
+        let child_taffy = nodes[child_idx].taffy;
+        let parent_taffy = nodes[parent_idx].taffy;
+        let (child_pos, child_ov_y, child_rel_y, child_bl, child_base) = {
+            let cst = taffy.style(child_taffy);
+            let ins = cst.inset();
+            let rel_y = if cst.position() == Position::Relative {
+                let top = ins.top.into_raw();
+                let bot = ins.bottom.into_raw();
+                if top.tag() == CompactLength::LENGTH_TAG && top.value().is_finite() {
+                    top.value()
+                } else if bot.tag() == CompactLength::LENGTH_TAG && bot.value().is_finite() {
+                    -bot.value()
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            (
+                cst.position(),
+                taffy::style::CoreStyle::overflow(cst).y,
+                rel_y,
+                taffy.box_layout(child_taffy),
+                taffy.first_baseline(child_taffy),
+            )
+        };
+        if child_pos.is_out_of_flow() {
+            break;
+        }
+        let (parent_suppresses, parent_dir, parent_wrap) = {
+            let pst = taffy.style(parent_taffy);
+            (
+                pst.contain().contains(Contain::LAYOUT),
+                pst.flex_direction(),
+                pst.flex_wrap(),
+            )
+        };
+        if parent_suppresses
+            || parent_wrap != FlexWrap::NoWrap
+            || !matches!(
+                parent_dir,
+                FlexDirection::Column | FlexDirection::Row | FlexDirection::RowReverse
+            )
+            || validation::has_preceding_in_flow_sibling(taffy, nodes, parent_idx, child_idx)
+        {
+            break;
+        }
+        let inner_baseline = if child_ov_y.is_scroll_container() {
+            child_base.unwrap_or(child_bl.h).min(child_bl.h).max(0.0)
+        } else {
+            child_base.unwrap_or(child_bl.h)
+        };
+        let baseline_y = if child_rel_y != 0.0 {
+            child_bl.y - child_rel_y
+        } else {
+            child_bl.y
+        };
+        taffy.set_first_baseline(parent_taffy, Some(baseline_y + inner_baseline));
+        child_idx = parent_idx;
+    }
+}
+
 fn place_interior_subtree(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
@@ -324,6 +393,8 @@ impl Measurement<'_> {
             n.id = id;
             self.node_index.insert(id, i);
         }
+
+        propagate_spine_first_baseline(taffy, nodes, new_scroll_idx);
 
         if any_kept && self.committing {
             text.touch_kept_layouts();

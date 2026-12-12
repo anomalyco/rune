@@ -80,6 +80,35 @@ fn is_close_positive_length(d: Dimension, actual: f32) -> bool {
         && (raw.value() - actual).abs() <= 1e-3
 }
 
+/// Returns `true` if `parent_idx` has any visible in-flow direct child strictly before `child_idx`.
+pub(super) fn has_preceding_in_flow_sibling(
+    taffy: &LayoutEngine,
+    nodes: &[Node],
+    parent_idx: usize,
+    child_idx: usize,
+) -> bool {
+    let mut c = parent_idx + 1;
+    while c < child_idx {
+        if nodes[c].parent() == Some(parent_idx) {
+            let st = taffy.style(nodes[c].taffy);
+            if !nodes[c].hidden()
+                && !st.position().is_out_of_flow()
+                && st.display() != Display::None
+            {
+                return true;
+            }
+            let mut next = c + 1;
+            while next < child_idx && nodes[next].parent().is_some_and(|p| p >= c) {
+                next += 1;
+            }
+            c = next;
+        } else {
+            c += 1;
+        }
+    }
+    false
+}
+
 /// Returns `Ok(true)` if any direct child of `parent_idx` opts into `Baseline` self-alignment,
 /// or `Err(BoundaryStyle)` if a direct child's mounted style is unavailable.
 fn has_baseline_child(
@@ -193,16 +222,26 @@ fn child_definite_in_flex_parent(
                     parent_inner_w,
                 )
             };
-            let main_def = is_definite_dim(st.flex_basis())
-                || (is_auto_dim(st.flex_basis()) && is_definite_dim(main_sz));
+            let flex_basis = st.flex_basis();
+            let main_def = is_definite_dim(flex_basis)
+                || (is_auto_dim(flex_basis) && is_definite_dim(main_sz));
+            let resolved_basis = if is_auto_dim(flex_basis) {
+                resolve_bound_with_parent(main_sz.into_raw(), Some(parent_inner_main))
+            } else {
+                resolve_bound_with_parent(flex_basis.into_raw(), Some(parent_inner_main))
+            };
             let main_min_ok = if main_min.into_raw().tag() == CompactLength::AUTO_TAG {
                 // Flexbox §4.5 automatic minimum size (`min-size: auto`): Taffy queries child
                 // MIN_CONTENT unless overflow on the parent's main axis is `Hidden | Scroll`
                 // (`Overflow::Clip` is not a scroll container in Taffy 0.15) or `size`/`max-size`
-                // caps the main axis to a definite length or resolved percentage `<= main_actual`.
+                // caps the main axis AND `min-size: auto` cannot bind when interior MIN_CONTENT
+                // shrinks (`flex_shrink == 0.0` and definite `flex-basis` already `>= cap`).
                 let definite_cap = |raw: CompactLength| {
-                    resolve_bound_with_parent(raw, Some(parent_inner_main))
-                        .is_some_and(|resolved| resolved <= main_actual + 1e-3)
+                    resolve_bound_with_parent(raw, Some(parent_inner_main)).is_some_and(|cap| {
+                        cap <= main_actual + 1e-3
+                            && st.flex_shrink() == 0.0
+                            && resolved_basis.is_some_and(|basis| basis >= cap - 1e-3)
+                    })
                 };
                 matches!(main_ov, Overflow::Hidden | Overflow::Scroll)
                     || definite_cap(main_sz.into_raw())
@@ -289,6 +328,7 @@ pub(super) fn validate_boundary_style_and_spine(
     };
     let propagates_baseline = matches!(st.position(), Position::Relative | Position::Static)
         && !st.contain().contains(Contain::LAYOUT);
+    let mut baseline_live = propagates_baseline;
 
     let mut prev = old_scroll_idx;
     let mut cur = Some(parent_idx);
@@ -362,6 +402,20 @@ pub(super) fn validate_boundary_style_and_spine(
             && has_baseline_child(taffy, nodes, p)?
         {
             return Err(RemountBoundaryBlocker::BoundaryStyle);
+        }
+        if baseline_live {
+            if pst.contain().contains(Contain::LAYOUT)
+                || has_preceding_in_flow_sibling(taffy, nodes, p, prev)
+            {
+                baseline_live = false;
+            } else if pst.flex_wrap() != FlexWrap::NoWrap
+                || !matches!(
+                    pst.flex_direction(),
+                    FlexDirection::Column | FlexDirection::Row | FlexDirection::RowReverse
+                )
+            {
+                return Err(RemountBoundaryBlocker::BoundaryStyle);
+            }
         }
         let pbl = taffy.box_layout(pn.taffy);
         if p == 0 {

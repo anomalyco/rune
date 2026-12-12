@@ -516,3 +516,130 @@ fn cold_layout_seen_trim_unused_rest_and_clear_memo_evict_as_specified() {
     rt.core_mut().commit.clear_memo();
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
 }
+#[test]
+fn resize_only_relayout_flushes_cold_layout_seen_before_pass2_conditional_read() {
+    use std::cell::RefCell;
+
+    use crate::{Cx, El};
+
+    struct ResizeState {
+        on_a: bool,
+        observed_conditional: RefCell<Vec<Option<[f32; 4]>>>,
+    }
+
+    fn view(s: &ResizeState, cx: &mut Cx<ResizeState>) -> El {
+        if s.on_a {
+            let _ = cx.layout("shared-panel");
+            col()
+                .w_full()
+                .h_full()
+                .child(el().key("shared-panel").w(300.0).h(40.0))
+        } else {
+            let live_b = cx.layout("live-b");
+            if live_b.is_some_and(|r| r[2] < 500.0) {
+                s.observed_conditional
+                    .borrow_mut()
+                    .push(cx.layout("shared-panel"));
+            }
+            col()
+                .w_full()
+                .h_full()
+                .child(el().key("live-b").w_full().h(40.0))
+        }
+    }
+
+    let mut rt = Runtime::new(
+        ResizeState {
+            on_a: true,
+            observed_conditional: RefCell::new(Vec::new()),
+        },
+        view,
+        (600.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Switch to Tab B at 600 px: `live-b` is 600 px (>= 500), so `shared-panel` becomes cold.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+    assert!(rt.state.observed_conditional.borrow().is_empty());
+
+    // Resize-only (NO state update): `Relayout` moves `live-b` to 400 px and enters Pass 2
+    // `measure()`. Cold `shared-panel` must already be flushed so the newly-conditional read
+    // never observes stale pre-resize `(600, 300)` coordinates.
+    rt.set_viewport((400.0, 300.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    let observed = rt.state.observed_conditional.borrow();
+    assert!(
+        !observed.is_empty(),
+        "resize-only relayout must run conditional read at 400 px"
+    );
+    assert!(
+        observed.iter().all(Option::is_none),
+        "conditional read after resize-only relayout must never see pre-resize cold rect: {observed:?}"
+    );
+}
+
+#[test]
+fn layout_seed_exports_live_entries_only_excluding_cold_tabs() {
+    use crate::{Cx, El};
+
+    #[derive(Clone, Copy)]
+    enum Tab {
+        A,
+        B,
+        Empty,
+    }
+
+    fn view(tab: &Tab, cx: &mut Cx<Tab>) -> El {
+        match *tab {
+            Tab::A => {
+                let _ = cx.layout("tab-a-header");
+                col()
+                    .size(400.0, 200.0)
+                    .child(el().key("tab-a-header").size(120.0, 32.0))
+            }
+            Tab::B => {
+                let _ = cx.layout("tab-b-header");
+                col()
+                    .size(400.0, 200.0)
+                    .child(el().key("tab-b-header").size(90.0, 32.0))
+            }
+            Tab::Empty => col().size(400.0, 200.0),
+        }
+    }
+
+    let mut rt = Runtime::new(Tab::A, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let seed_a = rt.core().layout_seed().expect("Tab A has live layout read");
+    assert_eq!(
+        seed_a.rects.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["tab-a-header"]
+    );
+
+    // Switch Tab A -> Tab B: Tab A is retained cold, so `layout_seed()` must export only Tab B.
+    rt.update(|t, tx| {
+        tx.instant();
+        *t = Tab::B;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+    let seed_b = rt.core().layout_seed().expect("Tab B has live layout read");
+    assert_eq!(
+        seed_b.rects.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["tab-b-header"]
+    );
+
+    // Switch Tab B -> Tab Empty: no live reads -> `layout_seed()` is `None` while cold keys remain.
+    rt.update(|t, tx| {
+        tx.instant();
+        *t = Tab::Empty;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 2);
+    assert_eq!(rt.core().layout_seed(), None);
+}

@@ -287,3 +287,177 @@ fn row_ancestor_or_sibling_with_baseline_still_fails_closed() {
         }
     }
 }
+
+#[test]
+fn wide_to_narrow_percent_size_with_small_flex_basis_fails_closed() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        // Initial rows (0..12) are 260 pt wide, forcing `pane`'s Flexbox §4.5 automatic minimum
+        // up to its 200 pt `w_frac(0.5)` cap; later rows (12..300) are only 60 pt wide, so
+        // scrolling down must shrink `pane` from 200 pt to 60 pt (must fail closed).
+        let list = col()
+            .key("rows")
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("wn-{i}")),
+                |_: &(), i| {
+                    let w = if i < 12 { 260.0 } else { 60.0 };
+                    row()
+                        .w(w)
+                        .h(28.0)
+                        .child(text(format!("Item {i}")).font(TextStyle::new(13.0, 400.0)))
+                },
+            );
+        row().size(400.0, 300.0).child(
+            col()
+                .key("pane")
+                .w_frac(0.5)
+                .flex_basis(20.0)
+                .h_full()
+                .child(
+                    col()
+                        .key("vp")
+                        .w_full()
+                        .h_full()
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(list),
+                ),
+        )
+    }
+
+    let mut rt_cand = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_blocked_boundary_style = 0;
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..16 {
+        rt_cand.wheel(10.0, 150.0, -140.0);
+        rt_ref.wheel(10.0, 150.0, -140.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (400.0, 300.0),
+            1.0,
+            &format!("wide-to-narrow-pct-basis step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0);
+    assert_eq!(
+        rt_cand.stats.bounded_remounts, 0,
+        "w_frac(0.5).flex_basis(20.0) with min-size: auto must fail closed"
+    );
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.remount_blocked_boundary_style > 0,
+            "expected BoundaryStyle blocker: {:?}",
+            rt_cand.stats
+        );
+    }
+}
+
+#[test]
+fn bounded_remount_updates_ancestor_baseline_for_subsequent_items_baseline_rebuild() {
+    struct State {
+        baseline: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let vp = col()
+            .key("vp")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(test_list::<State>());
+        let pane = col().key("pane").w(300.0).h_full().child(vp);
+        let side = col()
+            .key("side")
+            .w(100.0)
+            .h(40.0)
+            .child(text("Side").font(TextStyle::new(13.0, 400.0)));
+        let mut root = row().size(400.0, 300.0);
+        if s.baseline {
+            root = root.items_baseline();
+        }
+        root.child(pane).child(side)
+    }
+
+    let mut rt_cand = Runtime::new(
+        State { baseline: false },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_ref = Runtime::new(
+        State { baseline: false },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_blocked_boundary_style = 0;
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..16 {
+        rt_cand.wheel(150.0, 150.0, -110.0);
+        rt_ref.wheel(150.0, 150.0, -110.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (400.0, 300.0),
+            1.0,
+            &format!("pre-baseline step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0);
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "expected bounded remount before enabling items_baseline: {:?}",
+            rt_cand.stats
+        );
+        assert_eq!(rt_cand.stats.remount_blocked_boundary_style, 0);
+    }
+
+    // Now enable `items_baseline()` on the row ancestor without touching `pane`'s own style:
+    // `pane`'s cached `first_baseline` must already match the post-scroll full relayout.
+    rt_cand.update(|s, tx| {
+        tx.instant();
+        s.baseline = true;
+    });
+    rt_ref.update(|s, tx| {
+        tx.instant();
+        s.baseline = true;
+    });
+    rt_cand.frame(DT);
+    rt_ref.frame(DT);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+    assert_bit_exact_parity(
+        &rt_cand,
+        &rt_ref,
+        (400.0, 300.0),
+        1.0,
+        "after enabling items_baseline on row ancestor",
+    );
+}

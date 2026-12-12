@@ -63,30 +63,6 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
         "{label}: node count mismatch"
     );
 
-    // Bounded remounts intentionally skip re-solving exterior container ancestors when no
-    // ancestor or row-sibling along the spine uses `Baseline` alignment, so those strict
-    // non-text scrollport ancestors may keep their pre-remount cached `first_baseline` while
-    // every geometry field (`local`, `target`, `inset`, `box_layout`) and every interior,
-    // sibling, and text baseline remains bit-exact.
-    let mut scroll_ancestors = std::collections::HashSet::new();
-    for v in cand_core.commit.virtuals.values() {
-        if let Some(id) = cand_core.tree.path_ids.get(v.scroll_path.as_str())
-            && let Some(&scroll_idx) = cand_core.tree.node_index.get(id)
-        {
-            let mut cur = cand_nodes[scroll_idx].parent();
-            while let Some(anc) = cur {
-                if cand_nodes[anc].text().is_none() {
-                    scroll_ancestors.insert(anc);
-                }
-                cur = cand_nodes[anc].parent();
-            }
-        }
-    }
-    let scroll_ancestor_paths: std::collections::HashSet<&str> = scroll_ancestors
-        .iter()
-        .map(|&idx| cand_nodes[idx].path.as_str())
-        .collect();
-
     for (i, (a, b)) in cand_nodes.iter().zip(ref_nodes.iter()).enumerate() {
         let p = a.path.as_str();
         assert_eq!(p, b.path.as_str(), "{label}: path mismatch at node {i}");
@@ -122,21 +98,19 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: taffy box_layout mismatch at {i} ({p:?})"
         );
         #[cfg(not(feature = "baseline-taffy"))]
-        if !scroll_ancestors.contains(&i) {
-            assert_eq!(
-                cand_core
-                    .commit
-                    .layout
-                    .first_baseline(a.taffy)
-                    .map(f32::to_bits),
-                ref_core
-                    .commit
-                    .layout
-                    .first_baseline(b.taffy)
-                    .map(f32::to_bits),
-                "{label}: taffy first_baseline mismatch at {i} ({p:?})"
-            );
-        }
+        assert_eq!(
+            cand_core
+                .commit
+                .layout
+                .first_baseline(a.taffy)
+                .map(f32::to_bits),
+            ref_core
+                .commit
+                .layout
+                .first_baseline(b.taffy)
+                .map(f32::to_bits),
+            "{label}: taffy first_baseline mismatch at {i} ({p:?})"
+        );
         assert_eq!(
             a.text_layout().is_some(),
             b.text_layout().is_some(),
@@ -205,13 +179,11 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
         "{label}: presented_baselines count"
     );
     for (path, &ba) in &cand_base {
-        if !scroll_ancestor_paths.contains(path.as_str()) {
-            assert_eq!(
-                ba.to_bits(),
-                ref_base[path].to_bits(),
-                "{label}: baseline mismatch at {path:?}"
-            );
-        }
+        assert_eq!(
+            ba.to_bits(),
+            ref_base[path].to_bits(),
+            "{label}: baseline mismatch at {path:?}"
+        );
     }
 
     assert_eq!(
