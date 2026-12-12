@@ -9,7 +9,7 @@ use super::{Wake, gpu::GpuSide};
 
 /// The GPU's hand-over frame, copied where the CPU can read it.
 pub(super) struct Readback {
-    pub(super) buffer: wgpu::Buffer,
+    pub(super) buffer: rune_staging::OwnedBuffer,
     pub(super) row: u32,
     pub(super) size: (u32, u32),
     /// The canvas's format is RGBA (the CPU paints BGRA).
@@ -23,7 +23,7 @@ impl Readback {
     /// appends `[differing, of, max]` to `globalThis.__runeDrift` once the copy is mapped.
     pub(super) fn count(self, cpu: Vec<u8>) {
         let Readback { buffer, row, size: (w, h), rgba, poll_device } = self;
-        let buffer = Rc::new(buffer);
+        let buffer = Rc::new(buffer.into_inner());
         let done = Rc::new(Cell::new(false));
         let state = PageOnly((buffer.clone(), done.clone()));
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {

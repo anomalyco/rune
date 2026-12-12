@@ -157,8 +157,11 @@ impl SurfaceImporter {
     /// plain `Queue::submit` is also safe.
     #[cfg(target_arch = "wasm32")]
     pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        let enc_key = rune_staging::encoder_key(&encoder);
         self.advance_gen();
-        queue.submit([encoder.finish()])
+        let index = queue.submit([encoder.finish()]);
+        rune_staging::flush_retired_for_encoder(enc_key);
+        index
     }
 
     /// Submits `encoder` on `queue`, retaining any pooled copy leases until GPU completion,

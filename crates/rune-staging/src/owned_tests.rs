@@ -76,62 +76,113 @@ fn into_inner_suppresses_retirement() {
 }
 
 #[test]
-fn deferred_retirement_flushes_synchronously_after_submit_and_ignores_late_callback() {
+fn deferred_retirement_dedups_encoder_and_flushes_synchronously_after_submit() {
     let destroyed = Rc::new(RefCell::new(Vec::new()));
     let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
 
-    let tok1 = reg.borrow_mut().begin_encoder();
-    let tok2 = reg.borrow_mut().begin_encoder();
-    assert_eq!(reg.borrow().active_encoders(), 2);
+    let key_a = 101u64;
+    let tok_a = reg.borrow_mut().begin_encoder(key_a).expect("first registration returns token");
+    assert!(
+        reg.borrow_mut().begin_encoder(key_a).is_none(),
+        "duplicate track_encoder on same encoder deduplicates",
+    );
+    assert_eq!(reg.borrow().active_encoders(), 1);
 
     drop(FakeOwned::new(10, Rc::clone(&destroyed), Rc::clone(&reg)));
     drop(FakeOwned::new(11, Rc::clone(&destroyed), Rc::clone(&reg)));
     assert!(destroyed.borrow().is_empty(), "must not destroy while encoder is open");
     assert_eq!(reg.borrow().retired_len(), 2);
 
-    // Synchronous flush right after `Queue::submit`.
-    let flushed = reg.borrow_mut().flush_after_submit();
-    for h in flushed {
+    // Synchronous per-encoder flush right after `Queue::submit`.
+    for h in reg.borrow_mut().finish_encoder(key_a) {
         h.destroy();
     }
-    assert_eq!(*destroyed.borrow(), vec![10, 11]);
+    let mut got = destroyed.borrow().clone();
+    got.sort_unstable();
+    assert_eq!(got, vec![10, 11]);
     assert_eq!(reg.borrow().active_encoders(), 0);
     assert_eq!(reg.borrow().retired_len(), 0);
 
-    // Late `on_submitted_work_done` callbacks / guard drops from the same frame are clean no-ops.
-    assert!(reg.borrow_mut().end_encoder(&tok1).is_empty());
-    assert!(reg.borrow_mut().end_encoder(&tok2).is_empty());
+    // Late `on_submitted_work_done` callback / guard drop is a clean no-op.
+    assert!(reg.borrow_mut().end_encoder_token(key_a, &tok_a).is_empty());
     assert_eq!(reg.borrow().active_encoders(), 0);
 
     // Subsequent drops outside any encoder destroy immediately again.
     drop(FakeOwned::new(12, Rc::clone(&destroyed), Rc::clone(&reg)));
-    assert_eq!(*destroyed.borrow(), vec![10, 11, 12]);
+    assert!(destroyed.borrow().contains(&12));
 }
 
 #[test]
-fn deferred_retirement_waits_for_all_overlapping_encoders_and_unsubmitted_drops() {
+fn interleaved_encoders_submit_a_keeps_shared_resource_alive_until_b_finishes() {
     let destroyed = Rc::new(RefCell::new(Vec::new()));
     let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
 
-    let enc_a = reg.borrow_mut().begin_encoder();
-    let enc_b = reg.borrow_mut().begin_encoder();
+    let key_a = 1u64;
+    let key_b = 2u64;
+
+    // Open encoder A and drop resource 100 (only A is active).
+    let tok_a = reg.borrow_mut().begin_encoder(key_a).expect("track A");
+    drop(FakeOwned::new(100, Rc::clone(&destroyed), Rc::clone(&reg)));
+
+    // Open encoder B while A is still unsubmitted, then drop resource 200 (both A & B active).
+    let tok_b = reg.borrow_mut().begin_encoder(key_b).expect("track B");
+    drop(FakeOwned::new(200, Rc::clone(&destroyed), Rc::clone(&reg)));
+    assert!(destroyed.borrow().is_empty());
+    assert_eq!(reg.borrow().active_encoders(), 2);
+    assert_eq!(reg.borrow().retired_len(), 2);
+
+    // Submit encoder A while encoder B is STILL open and unsubmitted:
+    // - Resource 100 (dropped when only A was open) IS destroyed now.
+    // - Resource 200 (dropped while B was also open) MUST NOT be destroyed yet!
+    for h in reg.borrow_mut().finish_encoder(key_a) {
+        h.destroy();
+    }
+    assert_eq!(*destroyed.borrow(), vec![100]);
+    assert_eq!(reg.borrow().active_encoders(), 1);
+    assert_eq!(reg.borrow().retired_len(), 1);
+
+    // Drop resource 300 while only B is open: stays parked on B.
+    drop(FakeOwned::new(300, Rc::clone(&destroyed), Rc::clone(&reg)));
+    assert_eq!(*destroyed.borrow(), vec![100]);
+    assert_eq!(reg.borrow().retired_len(), 2);
+
+    // Submit (or drop unsubmitted) encoder B: both 200 and 300 destroy now.
+    for h in reg.borrow_mut().finish_encoder(key_b) {
+        h.destroy();
+    }
+    let mut got = destroyed.borrow().clone();
+    got.sort_unstable();
+    assert_eq!(got, vec![100, 200, 300]);
+    assert_eq!(reg.borrow().active_encoders(), 0);
+    assert_eq!(reg.borrow().retired_len(), 0);
+
+    // Late callbacks for both encoders are clean no-ops.
+    assert!(reg.borrow_mut().end_encoder_token(key_a, &tok_a).is_empty());
+    assert!(reg.borrow_mut().end_encoder_token(key_b, &tok_b).is_empty());
+}
+
+#[test]
+fn deferred_retirement_waits_for_unsubmitted_encoder_guard_drops() {
+    let destroyed = Rc::new(RefCell::new(Vec::new()));
+    let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
+
+    let enc_a = reg.borrow_mut().begin_encoder(11).expect("track A");
+    let enc_b = reg.borrow_mut().begin_encoder(22).expect("track B");
 
     drop(FakeOwned::new(20, Rc::clone(&destroyed), Rc::clone(&reg)));
     assert!(destroyed.borrow().is_empty());
 
-    // Encoder A drops unsubmitted (or finishes directly) while B is still open: stays parked.
-    let after_a = reg.borrow_mut().end_encoder(&enc_a);
-    assert!(after_a.is_empty());
+    // Encoder A drops unsubmitted while B is still open: stays parked.
+    assert!(reg.borrow_mut().end_encoder_token(11, &enc_a).is_empty());
     assert_eq!(reg.borrow().active_encoders(), 1);
     assert_eq!(reg.borrow().retired_len(), 1);
 
-    // Duplicate end_encoder on A is idempotent.
-    assert!(reg.borrow_mut().end_encoder(&enc_a).is_empty());
+    // Duplicate guard settle on A is idempotent.
+    assert!(reg.borrow_mut().end_encoder_token(11, &enc_a).is_empty());
     assert_eq!(reg.borrow().active_encoders(), 1);
 
-    // Encoder B finishes (or drops unsubmitted): parked handle destroys now.
-    let after_b = reg.borrow_mut().end_encoder(&enc_b);
-    for h in after_b {
+    // Encoder B drops unsubmitted: parked handle destroys now.
+    for h in reg.borrow_mut().end_encoder_token(22, &enc_b) {
         h.destroy();
     }
     assert_eq!(*destroyed.borrow(), vec![20]);
@@ -168,9 +219,17 @@ fn owned_gpu_texture_and_buffer_lifecycle_and_into_inner() {
     }));
     assert_eq!(buf.size(), 64);
     let mut encoder = device.create_command_encoder(&Default::default());
+    let key = encoder_key(&encoder);
+    let key_after_move = {
+        let moved = encoder;
+        let k = encoder_key(&moved);
+        encoder = moved;
+        k
+    };
+    assert_eq!(key, key_after_move, "encoder_key must be invariant across stack moves");
     track_encoder(&mut encoder);
     queue.submit([encoder.finish()]);
-    flush_retired_after_submit();
+    flush_retired_for_encoder(key);
     drop(buf);
     drop(raw);
 }

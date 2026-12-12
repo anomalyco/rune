@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 ///
 /// On native targets, dropping simply drops the underlying handle. On `wasm32`, dropping calls
 /// [`wgpu::Texture::destroy`] immediately when no tracked `CommandEncoder` is open, or defers
-/// destruction until the active encoder is submitted or dropped unsubmitted.
+/// destruction until every active encoder open at drop time has submitted or dropped unsubmitted.
 #[derive(Debug)]
 pub struct OwnedTexture(Option<wgpu::Texture>);
 
@@ -18,7 +18,7 @@ pub struct OwnedTexture(Option<wgpu::Texture>);
 ///
 /// On native targets, dropping simply drops the underlying handle. On `wasm32`, dropping calls
 /// [`wgpu::Buffer::destroy`] immediately when no tracked `CommandEncoder` is open, or defers
-/// destruction until the active encoder is submitted or dropped unsubmitted.
+/// destruction until every active encoder open at drop time has submitted or dropped unsubmitted.
 #[derive(Debug)]
 pub struct OwnedBuffer(Option<wgpu::Buffer>);
 
@@ -161,84 +161,120 @@ impl Drop for OwnedBuffer {
     }
 }
 
-/// Pure deferral registry: retires immediately when `active_encoders == 0`, or parks handles
-/// until all tracked encoders close (submitted via `flush_after_submit`, completed via
-/// `on_submitted_work_done`, or dropped unsubmitted).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+struct ActiveEncoder {
+    key: u64,
+    token: Arc<AtomicBool>,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+struct ParkedResource<R> {
+    resource: R,
+    waiting_on: Vec<u64>,
+}
+
+/// Per-encoder deferral registry: retires immediately when no encoder is active, or snapshots the
+/// keys of every currently open encoder and destroys a parked resource only once every encoder
+/// that was active when it was dropped has either submitted or been dropped unsubmitted.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) struct DeferRegistry<R> {
-    active_encoders: usize,
-    active_tokens: Vec<Arc<AtomicBool>>,
-    retired: Vec<R>,
+    active_encoders: Vec<ActiveEncoder>,
+    parked: Vec<ParkedResource<R>>,
 }
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 impl<R> Default for DeferRegistry<R> {
     fn default() -> Self {
         Self {
-            active_encoders: 0,
-            active_tokens: Vec::new(),
-            retired: Vec::new(),
+            active_encoders: Vec::new(),
+            parked: Vec::new(),
         }
     }
 }
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 impl<R> DeferRegistry<R> {
-    /// Returns `Some(resource)` to destroy immediately when no encoder is open, or parks it and
-    /// returns `None`.
+    /// Returns `Some(resource)` to destroy immediately when no encoder is open, or parks it
+    /// waiting on all currently open encoders and returns `None`.
     #[inline]
     pub(crate) fn retire(&mut self, resource: R) -> Option<R> {
-        if self.active_encoders == 0 {
+        if self.active_encoders.is_empty() {
             Some(resource)
         } else {
-            self.retired.push(resource);
+            let waiting_on = self.active_encoders.iter().map(|e| e.key).collect();
+            self.parked.push(ParkedResource { resource, waiting_on });
             None
         }
     }
 
-    /// Registers an open `CommandEncoder`, returning a completion token paired with its
-    /// `on_submitted_work_done` guard.
-    pub(crate) fn begin_encoder(&mut self) -> Arc<AtomicBool> {
-        self.active_encoders = self.active_encoders.saturating_add(1);
+    /// Registers an open `CommandEncoder` identified by its move-invariant `key`, returning
+    /// `Some(token)` on the first registration for `key` (or `None` if already tracked).
+    pub(crate) fn begin_encoder(&mut self, key: u64) -> Option<Arc<AtomicBool>> {
+        if self.active_encoders.iter().any(|e| e.key == key) {
+            return None;
+        }
         let token = Arc::new(AtomicBool::new(false));
-        self.active_tokens.push(Arc::clone(&token));
-        token
+        self.active_encoders.push(ActiveEncoder { key, token: Arc::clone(&token) });
+        Some(token)
     }
 
-    /// Marks `token` finished (from `on_submitted_work_done` or an unsubmitted encoder drop).
-    /// Returns all parked resources once the last active encoder closes.
-    pub(crate) fn end_encoder(&mut self, token: &Arc<AtomicBool>) -> Vec<R> {
+    /// Settles `key` when that specific encoder submits (via `flush_retired_for_encoder`) or
+    /// completes / drops unsubmitted (via its `on_submitted_work_done` guard). Returns only
+    /// parked resources whose every open-at-drop encoder has now closed, keeping resources still
+    /// referenced by other unsubmitted encoders safely parked.
+    pub(crate) fn finish_encoder(&mut self, key: u64) -> Vec<R> {
+        let Some(pos) = self.active_encoders.iter().position(|e| e.key == key) else {
+            return Vec::new();
+        };
+        let entry = self.active_encoders.swap_remove(pos);
+        entry.token.store(true, Ordering::Release);
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.parked.len() {
+            self.parked[i].waiting_on.retain(|&k| k != key);
+            if self.parked[i].waiting_on.is_empty() {
+                ready.push(self.parked.swap_remove(i).resource);
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+
+    /// Settles a guard callback only if its token has not already been settled synchronously.
+    pub(crate) fn end_encoder_token(&mut self, key: u64, token: &Arc<AtomicBool>) -> Vec<R> {
         if token.swap(true, Ordering::AcqRel) {
             return Vec::new();
         }
-        self.active_encoders = self.active_encoders.saturating_sub(1);
-        self.active_tokens.retain(|t| !t.load(Ordering::Acquire));
-        if self.active_encoders == 0 {
-            std::mem::take(&mut self.retired)
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Settles all currently open encoder tokens immediately after `Queue::submit` and returns
-    /// every parked resource for synchronous destruction. Any later `on_submitted_work_done`
-    /// callback for those tokens becomes a clean no-op.
-    pub(crate) fn flush_after_submit(&mut self) -> Vec<R> {
-        for token in self.active_tokens.drain(..) {
-            token.store(true, Ordering::Release);
-        }
-        self.active_encoders = 0;
-        std::mem::take(&mut self.retired)
+        self.finish_encoder(key)
     }
 
     #[cfg(test)]
     pub(crate) fn active_encoders(&self) -> usize {
-        self.active_encoders
+        self.active_encoders.len()
     }
 
     #[cfg(test)]
     pub(crate) fn retired_len(&self) -> usize {
-        self.retired.len()
+        self.parked.len()
+    }
+}
+
+/// Returns a move-invariant key identifying `encoder` (derived from `wgpu::CommandEncoder`'s
+/// backend identity `Hash`) for pairing [`track_encoder`] with [`flush_retired_for_encoder`].
+#[inline]
+pub fn encoder_key(encoder: &wgpu::CommandEncoder) -> u64 {
+    #[cfg(any(target_arch = "wasm32", test))]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        encoder.hash(&mut hasher);
+        hasher.finish()
+    }
+    #[cfg(not(any(target_arch = "wasm32", test)))]
+    {
+        let _ = encoder;
+        0
     }
 }
 
@@ -248,7 +284,7 @@ mod wasm_defer {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use super::DeferRegistry;
+    use super::{DeferRegistry, encoder_key};
 
     pub(super) enum RetiredResource {
         Texture(wgpu::Texture),
@@ -269,13 +305,14 @@ mod wasm_defer {
     }
 
     struct EncoderGuard {
+        key: u64,
         token: Arc<AtomicBool>,
     }
 
     impl EncoderGuard {
         fn settle(&self) {
             let batch = DEFER
-                .try_with(|cell| cell.borrow_mut().end_encoder(&self.token))
+                .try_with(|cell| cell.borrow_mut().end_encoder_token(self.key, &self.token))
                 .unwrap_or_default();
             for res in batch {
                 res.destroy();
@@ -299,18 +336,19 @@ mod wasm_defer {
     }
 
     pub(super) fn track_encoder(encoder: &mut wgpu::CommandEncoder) {
-        let Ok(token) = DEFER.try_with(|cell| cell.borrow_mut().begin_encoder()) else {
+        let key = encoder_key(encoder);
+        let Ok(Some(token)) = DEFER.try_with(|cell| cell.borrow_mut().begin_encoder(key)) else {
             return;
         };
-        let guard = EncoderGuard { token };
+        let guard = EncoderGuard { key, token };
         encoder.on_submitted_work_done(move || {
             guard.settle();
         });
     }
 
-    pub(super) fn flush_retired_after_submit() {
+    pub(super) fn flush_retired_for_encoder(key: u64) {
         let batch = DEFER
-            .try_with(|cell| cell.borrow_mut().flush_after_submit())
+            .try_with(|cell| cell.borrow_mut().finish_encoder(key))
             .unwrap_or_default();
         for res in batch {
             res.destroy();
@@ -319,8 +357,8 @@ mod wasm_defer {
 }
 
 /// Registers an open [`wgpu::CommandEncoder`] so any [`OwnedTexture`] or [`OwnedBuffer`] dropped
-/// before submission defers `.destroy()` until [`flush_retired_after_submit`] runs (or until the
-/// encoder completes / drops unsubmitted). No-op off `wasm32`.
+/// before submission defers `.destroy()` until every encoder open at drop time has submitted
+/// ([`flush_retired_for_encoder`]) or dropped unsubmitted. No-op off `wasm32`.
 #[inline]
 pub fn track_encoder(encoder: &mut wgpu::CommandEncoder) {
     #[cfg(target_arch = "wasm32")]
@@ -329,12 +367,16 @@ pub fn track_encoder(encoder: &mut wgpu::CommandEncoder) {
     let _ = encoder;
 }
 
-/// Immediately destroys any deferred `wasm32` GPU textures and buffers parked while encoders were
-/// open. Call strictly after `Queue::submit([encoder.finish()])`. No-op off `wasm32`.
+/// Destroys any deferred `wasm32` GPU textures and buffers that were only waiting on the encoder
+/// identified by `key` (obtained from [`encoder_key`] before `encoder.finish()`). Resources still
+/// referenced by another open unsubmitted encoder remain parked until that encoder also closes.
+/// Call strictly after `Queue::submit([encoder.finish()])`. No-op off `wasm32`.
 #[inline]
-pub fn flush_retired_after_submit() {
+pub fn flush_retired_for_encoder(key: u64) {
     #[cfg(target_arch = "wasm32")]
-    wasm_defer::flush_retired_after_submit();
+    wasm_defer::flush_retired_for_encoder(key);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = key;
 }
 
 /// Explicitly retires a standalone [`wgpu::Texture`] through the `wasm32` active-encoder deferral

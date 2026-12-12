@@ -402,6 +402,7 @@ impl Readback {
 
     /// Records a copy of `texture`'s mip 0 starting at `origin` into this readback buffer.
     pub fn copy_from_origin(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture, origin: wgpu::Origin3d) {
+        crate::track_encoder(encoder);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture,

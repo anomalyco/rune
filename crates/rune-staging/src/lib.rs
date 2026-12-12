@@ -35,8 +35,8 @@ pub use direct::{
     set_direct_copy_texture_rows, set_direct_texture, set_direct_texture_rect,
 };
 pub use owned::{
-    OwnedBuffer, OwnedTexture, flush_retired_after_submit, retire_buffer, retire_texture,
-    track_encoder,
+    OwnedBuffer, OwnedTexture, encoder_key, flush_retired_for_encoder, retire_buffer,
+    retire_texture, track_encoder,
 };
 pub use trim::StagingResidency;
 

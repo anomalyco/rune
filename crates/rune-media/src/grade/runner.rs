@@ -174,6 +174,7 @@ impl GradeRunner {
         chain: &GradeChain,
         output: GradeOutput<'_>,
     ) -> Result<GradePassReport, GradeError> {
+        rune_staging::track_encoder(encoder);
         let res = self.encode_inner(device, queue, encoder, primary, secondary, chain, output);
         self.pool.release_all();
         res.map(|(passes_executed, bypassed)| GradePassReport {

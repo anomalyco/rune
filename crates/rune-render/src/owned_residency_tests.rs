@@ -136,7 +136,7 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
     let target_rows = ATLAS_START_ROWS * 2;
     atlas.ensure_page_rows(0, target_rows);
     let mask = vec![255u8; 8 * 8];
-    atlas.write_cpu_fill(0, [0, ATLAS_START_ROWS, 8, 8], &mask);
+    atlas.write_cpu_fill(0, [1, ATLAS_START_ROWS, 8, 8], &mask);
     renderer.prepare(&device, &queue, &mut atlas, &frame2[..1], (256, 256));
     assert!(renderer.atlas.height() >= target_rows, "glyph atlas should grow");
 
