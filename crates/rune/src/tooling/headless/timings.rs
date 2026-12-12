@@ -466,14 +466,14 @@ impl GpuTimer {
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rune-headless-pass-timestamps-read"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let read = create_timestamp_read_buffer(&gpu.device);
         let period_ns = gpu.queue.get_timestamp_period();
         Some(Self { queries, resolve, read, period_ns, inside_encoders })
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_buffer(&self) -> &wgpu::Buffer {
+        &self.read
     }
 
     /// Returns render-pass timestamp writes targeting slots `0` (begin) and `1` (end).
@@ -510,27 +510,74 @@ impl GpuTimer {
 
     /// Blocks until the submitted frame finishes and returns the elapsed GPU time in milliseconds,
     /// or `None` if polling/mapping fails or the adapter reported invalid timestamps.
-    pub(super) fn read_ms(&self, device: &wgpu::Device) -> Option<f64> {
+    ///
+    /// Only unmaps the staging buffer when the mapping callback reported `Ok(())`, and replaces
+    /// the staging buffer after any poll or mapping failure so subsequent frames stay clean.
+    pub(super) fn read_ms(&mut self, device: &wgpu::Device) -> Option<f64> {
+        let map_status = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let map_slot = std::sync::Arc::clone(&map_status);
         let slice = self.read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok()?;
-        let ticks = {
-            let data = slice.get_mapped_range().ok()?;
-            let words: &[u64] = bytemuck::cast_slice(&data);
-            (words.len() >= 2).then(|| [words[0], words[1]])
-        };
-        self.read.unmap();
-        let [begin, end] = ticks?;
-        if end >= begin
-            && (begin != 0 || end != 0)
-            && begin != u64::MAX
-            && end != u64::MAX
-            && self.period_ns.is_finite()
-            && self.period_ns > 0.0
-        {
-            Some((end - begin) as f64 * f64::from(self.period_ns) / 1e6)
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            *crate::sync::lock_unpoisoned(&map_slot) = Some(res);
+        });
+        let poll_ok = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).is_ok();
+        let map_result = crate::sync::lock_unpoisoned(&map_status).take();
+        let (should_read, is_mapped, needs_reset) = classify_timestamp_map(poll_ok, map_result);
+        let ticks = if should_read {
+            slice.get_mapped_range().ok().and_then(|data| {
+                let words: &[u64] = bytemuck::cast_slice(&data);
+                (words.len() >= 2).then(|| [words[0], words[1]])
+            })
         } else {
             None
+        };
+        if is_mapped {
+            self.read.unmap();
         }
+        if needs_reset {
+            self.read = create_timestamp_read_buffer(device);
+        }
+        let [begin, end] = ticks?;
+        decode_timestamp_ms(begin, end, self.period_ns)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_timestamp_read_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("rune-headless-pass-timestamps-read"),
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+
+/// Classifies a timestamp staging-buffer poll + `map_async` outcome into
+/// `(should_read, is_mapped, needs_reset)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn classify_timestamp_map(
+    poll_ok: bool,
+    map_result: Option<Result<(), wgpu::BufferAsyncError>>,
+) -> (bool, bool, bool) {
+    let is_mapped = matches!(map_result, Some(Ok(())));
+    let should_read = poll_ok && is_mapped;
+    let needs_reset = !should_read;
+    (should_read, is_mapped, needs_reset)
+}
+
+/// Converts a `[begin, end]` GPU timestamp tick pair into milliseconds, returning `None` when
+/// ticks are reversed, zeroed, sentinel (`u64::MAX`), or the timestamp period is invalid.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn decode_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
+    if end >= begin
+        && (begin != 0 || end != 0)
+        && begin != u64::MAX
+        && end != u64::MAX
+        && period_ns.is_finite()
+        && period_ns > 0.0
+    {
+        Some((end - begin) as f64 * f64::from(period_ns) / 1e6)
+    } else {
+        None
     }
 }

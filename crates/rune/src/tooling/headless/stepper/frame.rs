@@ -80,7 +80,31 @@ impl<S: 'static> HeadlessStepper<S> {
         (settle_passes, settled)
     }
 
+    pub(in crate::tooling::headless) fn ensure_sinks_healthy(&self) -> Result<(), String> {
+        if self.sink_failed {
+            return Err("headless stepper sink previously failed; further stepping is aborted".into());
+        }
+        Ok(())
+    }
+
+    fn fail_pending_captures(
+        &mut self,
+        batch: Option<crate::frame::capture::GpuCaptureBatch>,
+        reason: &str,
+    ) {
+        let err = crate::frame::capture::CaptureError::Failed(reason.to_owned());
+        if let Some(batch) = batch {
+            batch.fail(err.clone(), &mut |id, res| {
+                self.rt.core_mut().answer_frame_capture(id, res);
+            });
+        }
+        let (core, mut driver) = self.rt.split_mut();
+        core.cancel_frame_captures(&mut driver, err);
+        core.cancel_after_presented(&mut driver);
+    }
+
     pub(in crate::tooling::headless) fn step_intermediate(&mut self, dt: f64, frame_index: u64, time_s: f64, is_first_frame: bool) -> Result<(), String> {
+        self.ensure_sinks_healthy()?;
         if self.comp.is_some()
             || self.rt.core().has_pending_frame_captures()
             || self.rt.core().has_pending_after_presented()
@@ -141,6 +165,7 @@ impl<S: 'static> HeadlessStepper<S> {
         record: bool,
         deliver_sinks: bool,
     ) -> Result<PassTimings, String> {
+        self.ensure_sinks_healthy()?;
         if self.gpu.is_lost() {
             return Err("GPU device was lost during headless stepping".into());
         }
@@ -159,6 +184,7 @@ impl<S: 'static> HeadlessStepper<S> {
             self.step_runtime_and_settle(dt, is_first_frame)
         };
         if let Err(err) = self.sync_blend_mode_if_needed() {
+            self.fail_pending_captures(None, &err);
             frame_scope.end();
             self.reports.end_attempt(saved_attempt);
             return Err(err);
@@ -175,13 +201,14 @@ impl<S: 'static> HeadlessStepper<S> {
 
         let hdr_encode = self.has_hdr_gpu_encode();
         let want_cpu_sink = deliver_sinks && self.frame_sink.is_some();
+        let has_pending_captures = self.rt.core().has_pending_frame_captures();
         let sink_index = self.sink_frame_index;
         let acquired = if deliver_sinks && self.gpu_sink.is_some() {
             let encode = self.gpu_encode();
             let plan = self.capture_plan();
             let srgb_blend = self.renderer.srgb_blend();
             let mut required_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-            if !hdr_encode && want_cpu_sink {
+            if !hdr_encode && (want_cpu_sink || has_pending_captures) {
                 required_usage |= wgpu::TextureUsages::COPY_SRC;
             }
             let request = crate::tooling::GpuFrameRequest {
@@ -203,6 +230,7 @@ impl<S: 'static> HeadlessStepper<S> {
                 Ok(frame) => Some(frame),
                 Err(err) => {
                     self.sink_failed = true;
+                    self.fail_pending_captures(None, &err);
                     frame_scope.end();
                     self.reports.end_attempt(saved_attempt);
                     return Err(err);
@@ -333,6 +361,7 @@ impl<S: 'static> HeadlessStepper<S> {
             driver.encode_hdr_frame(&self.gpu.device, &self.gpu.queue, &mut encoder, &self.target.view, gf);
             if let Err(err) = driver.before_submit(&mut encoder, &gf.request) {
                 self.sink_failed = true;
+                self.fail_pending_captures(capture_batch, &err);
                 frame_scope.end();
                 self.reports.end_attempt(saved_attempt);
                 return Err(err);
@@ -348,17 +377,14 @@ impl<S: 'static> HeadlessStepper<S> {
         let encode_ms = sanitize_ms(upload_ms + encode_start.elapsed().as_secs_f64() * 1000.0);
         let encoded_stamp = self.reports.stamp();
 
-        if let Some(gf) = acquired
+        let gpu_sink_err = if let Some(gf) = acquired
             && let Some(driver) = self.gpu_sink.as_mut()
         {
             driver.submitted(&self.gpu.queue, gf);
-            if let Err(err) = driver.finish_in_flight(&self.gpu.device) {
-                self.sink_failed = true;
-                frame_scope.end();
-                self.reports.end_attempt(saved_attempt);
-                return Err(err);
-            }
-        }
+            driver.finish_in_flight(&self.gpu.device).err()
+        } else {
+            None
+        };
 
         if let Some(batch) = capture_batch {
             for (id, res) in batch.finish_blocking(&self.gpu.device) {
@@ -371,10 +397,17 @@ impl<S: 'static> HeadlessStepper<S> {
                 rt_core.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
             }
         }
+        if let Some(err) = gpu_sink_err {
+            self.sink_failed = true;
+            self.fail_pending_captures(None, &err);
+            frame_scope.end();
+            self.reports.end_attempt(saved_attempt);
+            return Err(err);
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         let gpu_ms = if recorded_gpu_timestamps {
-            self.gpu_timer.as_ref().and_then(|timer| timer.read_ms(&self.gpu.device))
+            self.gpu_timer.as_mut().and_then(|timer| timer.read_ms(&self.gpu.device))
         } else {
             None
         };
@@ -414,6 +447,7 @@ impl<S: 'static> HeadlessStepper<S> {
                     && let Err(err) = sink.frame(captured)
                 {
                     self.sink_failed = true;
+                    self.fail_pending_captures(None, &err);
                     frame_scope.end();
                     self.reports.end_attempt(saved_attempt);
                     return Err(err);
@@ -492,6 +526,7 @@ impl<S: 'static> HeadlessStepper<S> {
         &mut self,
         time_s: f64,
     ) -> Result<(), String> {
+        self.ensure_sinks_healthy()?;
         if self.frame_sink.is_none() && self.gpu_sink.is_none() {
             return Ok(());
         }
@@ -576,7 +611,7 @@ impl<S: 'static> HeadlessStepper<S> {
                     return Err(err);
                 }
             }
-            let _ = self.gpu.queue.submit([encoder.finish()]);
+            drop(self.gpu.queue.submit([encoder.finish()]));
             if let Some(driver) = self.gpu_sink.as_mut() {
                 driver.submitted(&self.gpu.queue, acquired);
                 if let Err(err) = driver.finish_in_flight(&self.gpu.device) {

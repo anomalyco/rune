@@ -262,6 +262,23 @@ impl<S: 'static> HeadlessStepper<S> {
         self.execute_shuttered_frame(shutter, next_index, next_time, is_first)
     }
 
+    pub(in crate::tooling::headless) fn step_by_shuttered(
+        &mut self,
+        shutter: Shutter,
+        dt: f64,
+    ) -> Result<PassTimings, String> {
+        if !self.rendered_any {
+            if dt <= 1e-12 {
+                return self.execute_shuttered_frame(shutter, 0, 0.0, true);
+            }
+            self.step_intermediate(0.0, 0, 0.0, true)?;
+            return self.execute_shuttered_frame(shutter, 1, dt, false);
+        }
+        let next_index = self.frame_index.saturating_add(1);
+        let next_time = self.time_s + dt;
+        self.execute_shuttered_frame(shutter, next_index, next_time, false)
+    }
+
     pub(in crate::tooling::headless) fn seek_to_frame_shuttered(&mut self, shutter: Shutter, target_frame: u64) -> Result<PassTimings, String> {
         let dt = 1.0 / self.config.fps;
         if !self.rendered_any {
@@ -270,7 +287,7 @@ impl<S: 'static> HeadlessStepper<S> {
             }
             self.step_intermediate(0.0, 0, 0.0, true)?;
         } else if target_frame == self.frame_index {
-            return self.execute_rendered_frame(0.0, self.frame_index, self.time_s, false);
+            return self.execute_shuttered_frame(shutter, self.frame_index, self.time_s, false);
         }
         while self.frame_index + 1 < target_frame {
             let next_idx = self.frame_index + 1;
@@ -286,7 +303,7 @@ impl<S: 'static> HeadlessStepper<S> {
             return self.execute_shuttered_frame(shutter, 0, 0.0, true);
         }
         if self.rendered_any && (target_time_s - self.time_s).abs() <= 1e-12 {
-            return self.execute_rendered_frame(0.0, self.frame_index, self.time_s, false);
+            return self.execute_shuttered_frame(shutter, self.frame_index, self.time_s, false);
         }
         if !self.rendered_any {
             self.step_intermediate(0.0, 0, 0.0, true)?;
@@ -325,6 +342,7 @@ impl<S: 'static> HeadlessStepper<S> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.ensure_sinks_healthy()?;
             self.shutter_accum.begin(self.wp, self.hp);
             let mut combined: Option<PassTimings> = None;
             for sub in 0..shutter.samples {

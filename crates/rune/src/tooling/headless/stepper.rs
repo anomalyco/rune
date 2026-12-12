@@ -3,6 +3,9 @@
 
 #[path = "stepper/frame.rs"]
 mod frame;
+#[cfg(test)]
+#[path = "stepper/sinks_tests.rs"]
+mod sinks_tests;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -87,12 +90,12 @@ impl<S: 'static> Drop for HeadlessStepper<S> {
     fn drop(&mut self) {
         if !self.sink_failed {
             if let Some(driver) = self.gpu_sink.take() {
-                let _ = driver.finish_all(&self.gpu.device);
+                drop(driver.finish_all(&self.gpu.device));
             }
             if let Some(mut sink) = self.frame_sink.take()
                 && self.frame_sink_used
             {
-                let _ = sink.finish();
+                drop(sink.finish());
             }
         }
         if let Some(mut comp) = self.comp.take() {
@@ -312,6 +315,9 @@ impl<S: 'static> HeadlessStepper<S> {
     pub fn step_by(&mut self, dt: f64) -> Result<PassTimings, String> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(bad_step_dt(dt));
+        }
+        if let Some(shutter) = self.active_shutter() {
+            return self.step_by_shuttered(shutter, dt);
         }
         if !self.rendered_any {
             if dt <= 1e-12 {
