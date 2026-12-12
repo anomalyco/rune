@@ -106,6 +106,7 @@ pub(super) fn trim_idle_copy_rings(
     copies: &mut [CopyRing],
     current_frame_gen: u64,
     is_shown: impl Fn(usize) -> bool,
+    evicted_out: &mut Vec<wgpu::Texture>,
 ) -> bool {
     let mut dropped = false;
     for ring in copies {
@@ -129,6 +130,7 @@ pub(super) fn trim_idle_copy_rings(
                 idle_to_keep -= 1;
                 true
             } else {
+                evicted_out.push(slot.textures[0].clone());
                 false
             }
         });

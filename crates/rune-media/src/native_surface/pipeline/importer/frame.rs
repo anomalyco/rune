@@ -1,10 +1,9 @@
-//! Per-source frame import for [`SurfaceImporter`]: pooled 2-slot CPU byte-frame rings with
-//! optional dirty-rect sub-uploads, browser video copies, and platform imports that may defer on
-//! a producer fence.
+//! Per-source frame import for [`SurfaceImporter`]: pooled CPU byte-frame rings with optional
+//! dirty-rect sub-uploads, browser video copies, and platform imports that may defer on a producer
+//! fence.
 
 use super::super::byte_ring::{
-    ByteRingPool, UploadPlan, byte_plane_formats, create_byte_textures, plan_subrect_upload,
-    write_byte_frame_rect,
+    ByteRingPool, byte_plane_formats, create_byte_textures, write_byte_frame_rect,
 };
 use super::super::supports_16bit_unorm;
 use super::*;
@@ -13,7 +12,10 @@ impl SurfaceImporter {
     /// Trims idle platform copy pools (shrinking Windows `CopyRing`s from `COPY_SLOTS` down to 1).
     pub fn trim_unused(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.trim_unused_with(|_| false, None);
+        {
+            let mut evicted = Vec::new();
+            self.trim_unused_with(|_| false, None, &mut evicted);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -21,18 +23,19 @@ impl SurfaceImporter {
         &mut self,
         is_shown: impl Fn(usize) -> bool,
         completion: Option<&CompletionWorker>,
+        evicted_out: &mut Vec<wgpu::Texture>,
     ) {
         #[cfg(target_os = "windows")]
         {
             let current_gen = self.frame_gen.load(Ordering::Acquire);
             if let Some(shared) = &mut self.windows
-                && shared.trim_idle_copies_with(current_gen, is_shown)
+                && shared.trim_idle_copies_with(current_gen, is_shown, evicted_out)
             {
                 self.wake_completion(completion);
             }
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = (is_shown, completion);
+        let _ = (is_shown, completion, evicted_out);
     }
 
     #[cfg(any(
@@ -62,6 +65,9 @@ impl SurfaceImporter {
         self.cache.values().any(|e| &e.imported.textures[0] == tex)
     }
 
+    /// Imports `frame` for an internal `SurfaceRenderer` draw, returning `(imported, actual_rev,
+    /// retired_texture)` where `actual_rev` is the revision of the frame **actually imported**
+    /// (preserving a cached fallback's earlier revision while a newer fenced GPU frame is deferred).
     #[cfg(any(
         not(all(target_arch = "wasm32", target_os = "unknown")),
         feature = "web-video"
@@ -75,26 +81,80 @@ impl SurfaceImporter {
         surface: &NativeSurface,
         frame: Arc<Frame>,
         revision: u64,
-        byte_dirty: Option<&ByteFrameDirty>,
-    ) -> Result<Option<Arc<Imported>>, String> {
-        if !matches!(frame.source, Source::Bytes(_)) {
-            return self.import_for_draw(queue, surface, frame);
-        }
+        byte_delta: Option<&ByteFrameDelta>,
+    ) -> Result<Option<(Arc<Imported>, u64, Option<wgpu::Texture>)>, String> {
         let key = surface.key();
-        if let Some(entry) = self.cache.get(&key)
+        if !matches!(frame.source, Source::Bytes(_)) {
+            byte_rings.remove(key);
+            let Some(imported) = self.import_for_draw(queue, surface, frame.clone())? else {
+                return Ok(None);
+            };
+            let actual_rev = if Arc::ptr_eq(&imported.frame, &frame) {
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "windows"
+                ))]
+                if let Some(entry) = self.cache.get_mut(&key) {
+                    entry.revision = revision;
+                }
+                revision
+            } else {
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "windows"
+                ))]
+                {
+                    self.cache.get(&key).map_or(revision, |e| e.revision)
+                }
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "windows"
+                )))]
+                {
+                    revision
+                }
+            };
+            return Ok(Some((imported, actual_rev, None)));
+        }
+
+        let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
+        let staging_coherent = match &frame.source {
+            Source::Bytes(b) => byte_rings.is_frame_valid(key, &frame, b, staging_lost),
+            _ => true,
+        };
+        if staging_coherent
+            && let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
         {
-            return Ok(Some(entry.imported.clone()));
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "windows"
+            ))]
+            {
+                entry.revision = revision;
+            }
+            return Ok(Some((entry.imported.clone(), revision, None)));
         }
         let prev = self.cache.get(&key).map(|e| (e.direct, e.last_direct_gen));
+        let mut retired = None;
         match self.import_frame_inner(
             queue,
             staging,
             Some(byte_rings),
+            &mut retired,
             key,
             frame.clone(),
-            byte_dirty,
+            byte_delta,
             true,
+            false,
         ) {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(
@@ -131,15 +191,8 @@ impl SurfaceImporter {
                         last_direct_gen,
                     },
                 );
-                #[cfg(not(any(
-                    target_os = "macos",
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "windows"
-                )))]
-                let _ = revision;
                 surface.set_error(None);
-                Ok(Some(imported))
+                Ok(Some((imported, revision, retired)))
             }
             #[cfg(any(
                 target_os = "macos",
@@ -149,7 +202,10 @@ impl SurfaceImporter {
             ))]
             Ok(ImportResult::Deferred(step)) => {
                 self.deferred.watch(key, surface.clone(), &frame, step);
-                Ok(self.cache.get(&key).map(|e| e.imported.clone()))
+                Ok(self
+                    .cache
+                    .get(&key)
+                    .map(|e| (e.imported.clone(), e.revision, retired)))
             }
             Err(e) => {
                 #[cfg(all(
@@ -180,6 +236,7 @@ impl SurfaceImporter {
         queue: &wgpu::Queue,
         staging: Option<&rune_staging::Staging>,
         byte_rings: &mut ByteRingPool,
+        retired_out: &mut Option<wgpu::Texture>,
         surface: &NativeSurface,
         #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionWorker>,
     ) -> Result<Option<ImportedSurface>, String> {
@@ -189,7 +246,7 @@ impl SurfaceImporter {
         self.prune_stale_inner();
 
         let key = surface.key();
-        let Some((frame, mirrored, revision, byte_dirty)) = surface.latest_draw_snapshot() else {
+        let Some((frame, mirrored, revision, byte_delta)) = surface.latest_draw_snapshot() else {
             #[cfg(all(
                 not(target_arch = "wasm32"),
                 any(
@@ -210,7 +267,13 @@ impl SurfaceImporter {
         };
 
         let current_gen = *self.frame_gen.get_mut();
-        if let Some(entry) = self.cache.get_mut(&key)
+        let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
+        let staging_coherent = match &frame.source {
+            Source::Bytes(b) => byte_rings.is_frame_valid(key, &frame, b, staging_lost),
+            _ => true,
+        };
+        if staging_coherent
+            && let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
         {
             #[cfg(any(
@@ -229,6 +292,7 @@ impl SurfaceImporter {
             }
             entry.last_direct_gen = current_gen;
             let imported = entry.imported.clone();
+            byte_rings.mark_exported(key, &imported.textures[0]);
             self.record_pending(&imported);
             return Ok(Some(ImportedSurface {
                 imported,
@@ -237,14 +301,19 @@ impl SurfaceImporter {
             }));
         }
 
+        if !matches!(frame.source, Source::Bytes(_)) {
+            byte_rings.remove(key);
+        }
         match self.import_frame_inner(
             queue,
             staging,
             Some(byte_rings),
+            retired_out,
             key,
             frame.clone(),
-            byte_dirty.as_ref(),
+            byte_delta.as_ref(),
             false,
+            true,
         ) {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(
@@ -304,6 +373,7 @@ impl SurfaceImporter {
                     entry.direct = true;
                     entry.last_direct_gen = current_gen;
                     let (imported, prev_rev) = (entry.imported.clone(), entry.revision);
+                    byte_rings.mark_exported(key, &imported.textures[0]);
                     self.record_pending(&imported);
                     Ok(Some(ImportedSurface {
                         imported,
@@ -344,7 +414,18 @@ impl SurfaceImporter {
         frame: Arc<Frame>,
         batch: bool,
     ) -> Result<ImportResult, String> {
-        self.import_frame_inner(queue, None, None, surface, frame, None, batch)
+        let mut retired = None;
+        self.import_frame_inner(
+            queue,
+            None,
+            None,
+            &mut retired,
+            surface,
+            frame,
+            None,
+            batch,
+            !batch,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -353,10 +434,12 @@ impl SurfaceImporter {
         queue: &wgpu::Queue,
         staging: Option<&rune_staging::Staging>,
         byte_rings: Option<&mut ByteRingPool>,
+        retired_out: &mut Option<wgpu::Texture>,
         surface: usize,
         frame: Arc<Frame>,
-        byte_dirty: Option<&ByteFrameDirty>,
+        byte_delta: Option<&ByteFrameDelta>,
         batch: bool,
+        for_export: bool,
     ) -> Result<ImportResult, String> {
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
         let _ = batch;
@@ -387,96 +470,47 @@ impl SurfaceImporter {
                 return Err("video dimensions exceed this GPU device's texture limit".into());
             }
             Source::Bytes(b) => {
-                let textures = if let Some(pool) = byte_rings {
-                    pool.upload_frame(
+                if let Some(pool) = byte_rings {
+                    let uploaded = pool.upload_frame(
                         device,
                         queue,
                         staging,
                         current_gen,
                         surface,
-                        frame.id,
+                        &frame,
                         b,
-                        byte_dirty,
-                    )?
+                        byte_delta,
+                        for_export,
+                    )?;
+                    *retired_out = uploaded.retired_texture;
+                    (uploaded.textures, uploaded.reusable, uploaded.lease)
                 } else {
                     if matches!(b.format, Format::P010Video | Format::P010Full)
                         && !supports_16bit_unorm(device)
                     {
                         return Err(
-                            "10-bit P010 upload requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices".into(),
+                            "10-bit P010 upload requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices"
+                                .into(),
                         );
                     }
+                    // Standalone `SurfaceImporter::import` exports `ImportedSurface` directly to
+                    // callers who may retain cloned `wgpu::Texture` handles after dropping
+                    // `ImportedSurface`: allocate a fresh texture per new frame.
                     let (formats, biplanar, swizzle_bgra) = byte_plane_formats(b.format);
-                    let reused = self.cache.get(&surface).and_then(|entry| {
-                        #[cfg(all(
-                            target_arch = "wasm32",
-                            target_os = "unknown",
-                            feature = "web-video"
-                        ))]
-                        if entry.exported {
-                            return None;
-                        }
-                        (Arc::strong_count(&entry.imported) == 1
-                            && matches!(entry.imported.frame.source, Source::Bytes(_))
-                            && entry.imported.frame.size == [b.width, b.height]
-                            && entry.imported.frame.format == b.format)
-                            .then(|| (entry.imported.textures.clone(), entry.imported.frame.id))
-                    });
+                    let (textures, _) =
+                        create_byte_textures(device, b.width, b.height, formats, biplanar);
                     let mut scratch = Vec::new();
-                    match reused {
-                        Some((textures, prev_id)) => {
-                            match plan_subrect_upload(
-                                Some(prev_id),
-                                None,
-                                byte_dirty,
-                                b.width,
-                                b.height,
-                            ) {
-                                UploadPlan::None => {}
-                                UploadPlan::Full => {
-                                    write_byte_frame_rect(
-                                        queue,
-                                        staging,
-                                        &mut scratch,
-                                        &textures,
-                                        b,
-                                        swizzle_bgra,
-                                        [0, 0, b.width, b.height],
-                                    );
-                                }
-                                UploadPlan::SubRects { first, second } => {
-                                    for &r in first.iter().chain(second.iter()) {
-                                        write_byte_frame_rect(
-                                            queue,
-                                            staging,
-                                            &mut scratch,
-                                            &textures,
-                                            b,
-                                            swizzle_bgra,
-                                            r,
-                                        );
-                                    }
-                                }
-                            }
-                            textures
-                        }
-                        None => {
-                            let (textures, _) =
-                                create_byte_textures(device, b.width, b.height, formats, biplanar);
-                            write_byte_frame_rect(
-                                queue,
-                                staging,
-                                &mut scratch,
-                                &textures,
-                                b,
-                                swizzle_bgra,
-                                [0, 0, b.width, b.height],
-                            );
-                            textures
-                        }
-                    }
-                };
-                (textures, true, None)
+                    write_byte_frame_rect(
+                        queue,
+                        staging,
+                        &mut scratch,
+                        &textures,
+                        b,
+                        swizzle_bgra,
+                        [0, 0, b.width, b.height],
+                    );
+                    (textures, false, None)
+                }
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
             Source::WebVideo(wv) => {
@@ -497,7 +531,6 @@ impl SurfaceImporter {
                 let tex = reusable_tex.unwrap_or_else(|| {
                     let mut desc =
                         super::super::descriptor(width, height, wgpu::TextureFormat::Rgba8Unorm);
-                    // WebGPU requires RENDER_ATTACHMENT alongside COPY_DST for copyExternalImageToTexture.
                     desc.usage |=
                         wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
                     device.create_texture(&desc)

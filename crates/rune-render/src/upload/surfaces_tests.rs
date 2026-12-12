@@ -289,7 +289,7 @@ fn native_surface_allows_partial_damage_when_stationary_and_localizes_dirty_subr
         }
     }
     surface
-        .push_bytes(
+        .push_dirty_bytes(
             ByteFrame::new(32, 32, Format::Bgra, ColorInfo::default(), sub_plane)
                 .with_predecessor_frame_id(1)
                 .with_dirty_rects(vec![[8, 8, 4, 4]]),
@@ -337,4 +337,155 @@ fn native_surface_allows_partial_damage_when_stationary_and_localizes_dirty_subr
         &[255, 0, 0, 255],
         "rest of surface stayed red"
     );
+
+    // Frame 5: shifting `before_instance` (painter order relative to UI instances) without pushing
+    // a new frame MUST emit full-footprint surface damage rather than reporting `Unchanged`.
+    let reordered_draws = [SurfaceDraw {
+        fit: SurfaceFit::Fill,
+        before_instance: 2,
+        ..SurfaceDraw::new(surface.clone(), [64.0, 16.0, 32.0, 32.0])
+    }];
+    renderer.prepare_surfaces(&device, &queue, &reordered_draws, size);
+    assert!(
+        matches!(
+            renderer.plan_surface_damage(&instances, size),
+            SurfaceDamagePlan::Rects(_)
+        ),
+        "changing before_instance must invalidate the surface footprint"
+    );
+    assert_eq!(renderer.first_changed_surface_before(), Some(1));
+    let mut enc5 = device.create_command_encoder(&Default::default());
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
+    renderer.draw(&mut enc5, &target.view, clear);
+    renderer.submit(&queue, enc5);
+
+    // Frame 6: enclosing `Kind::Layer` wraps the stationary surface at the same `before_instance = 2`:
+    // `plan_surface_damage` detects the enclosing layer membership change!
+    let plain_layer = Instance::begin_layer(
+        [0.0, 0.0, 128.0, 64.0],
+        [0.0, 0.0, 128.0, 64.0],
+        LayerSpec {
+            opacity: 0.5,
+            ..LayerSpec::default()
+        },
+    );
+    let layered_instances = [plain_layer, instances[0], Instance::end_layer()];
+    renderer.prepare_surfaces(&device, &queue, &reordered_draws, size);
+    assert!(
+        matches!(
+            renderer.plan_surface_damage(&layered_instances, size),
+            SurfaceDamagePlan::Rects(_)
+        ),
+        "enclosing Kind::Layer membership change must emit surface damage"
+    );
+}
+
+#[test]
+fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_redraw() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let size = (128u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut atlas = Atlas::new();
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+
+    let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("surface-blur-halo-dst"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let target = Offscreen::from_texture(dst_tex);
+
+    // Surface draws at `before_instance = 1` ([40, 16, 24, 24]); `BackdropBlur` at index `1`
+    // ([56, 16, 32, 24], radius 12) samples the surface inside its backdrop/halo!
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(solid_byte_frame(24, 24, [255, 0, 0, 255]), 1)
+        .unwrap();
+    let draws = [SurfaceDraw {
+        fit: SurfaceFit::Fill,
+        before_instance: 1,
+        ..SurfaceDraw::new(surface.clone(), [40.0, 16.0, 24.0, 24.0])
+    }];
+    let blur = Instance {
+        rect: [56.0, 16.0, 32.0, 24.0],
+        radii: [0.0; 4],
+        fill: [0.0; 4],
+        border: [0.0; 4],
+        params: [12.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let mut instances = [
+        plain_rect([0.0, 0.0, 128.0, 64.0], [0.1, 0.1, 0.1, 1.0]),
+        blur,
+        plain_rect([4.0, 4.0, 8.0, 8.0], [1.0, 1.0, 1.0, 1.0]),
+    ];
+
+    // Prime retained damage texture across two frames while the surface is stationary.
+    for green in [0.4f32, 0.8f32] {
+        instances[2].fill = [0.0, green, 0.0, 1.0];
+        renderer.prepare_surfaces(&device, &queue, &draws, size);
+        let _ = renderer.plan_surface_damage(&instances, size);
+        renderer.arm_damage_culled(
+            &device,
+            &queue,
+            &instances,
+            &[[3, 3, 10, 10]],
+            clear,
+            size,
+            OFFSCREEN_FORMAT,
+            true,
+        );
+        renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        renderer.submit(&queue, enc);
+    }
+    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
+
+    // Now advance the NativeSurface underneath/adjacent to the BackdropBlur (`before_instance = 1 <= blur.at = 1`)
+    // without changing any `Instance`: `check_armed_in_place` MUST clamp `first_changed` to `1` and
+    // reject partial redraw (`KeptDraw::Whole`) so the BackdropBlur re-samples the new surface pixels!
+    surface
+        .push_bytes(solid_byte_frame(24, 24, [0, 255, 0, 255]), 2)
+        .unwrap();
+    renderer.prepare_surfaces(&device, &queue, &draws, size);
+    let SurfaceDamagePlan::Rects(s_rects) = renderer.plan_surface_damage(&instances, size) else {
+        panic!("expected surface damage rects");
+    };
+    let r = s_rects[0];
+    renderer.arm_damage_culled(
+        &device,
+        &queue,
+        &instances,
+        &[[r[0], r[1], r[2] - r[0], r[3] - r[1]]],
+        clear,
+        size,
+        OFFSCREEN_FORMAT,
+        true,
+    );
+    renderer.note_armed_dirty_image(&instances, renderer.first_changed_surface_before());
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, clear);
+    assert_eq!(
+        renderer.damage_drawn(),
+        Ok(KeptDraw::Whole),
+        "changed surface painted before BackdropBlur and intersecting its halo must force Whole redraw"
+    );
+    renderer.submit(&queue, enc);
 }

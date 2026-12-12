@@ -1,4 +1,4 @@
-//! Frame command-buffer submission, unobserved zero-callback fast path, and hardware GPU
+//! Frame command-buffer submission, callback-observed completion notifications, and hardware GPU
 //! timestamp query resolution for [`super::SurfaceRenderer`].
 
 use super::super::*;
@@ -15,22 +15,6 @@ impl SurfaceRenderer {
             extras.damage.mark_committed();
         }
         let submitted_at = rune_core::time::now();
-        let any_observed = self
-            .draws
-            .iter()
-            .any(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed) && p.surface.observed());
-        if !any_observed {
-            for p in self
-                .draws
-                .iter()
-                .filter(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                p.surface
-                    .report_unobserved_submit(p.imported.frame.id, submitted_at);
-            }
-            self.importer.advance_gen();
-            return queue.submit([encoder.finish()]);
-        }
         let frames: Vec<_> = self
             .draws
             .iter()
@@ -75,41 +59,6 @@ impl SurfaceRenderer {
         }
         let submitted_at = rune_core::time::now();
         let direct = self.importer.take_pending_submit();
-        let (mut any_drawn, mut any_observed, mut any_tracked) = (false, false, false);
-        for p in self
-            .draws
-            .iter()
-            .filter(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            any_drawn = true;
-            any_observed |= p.surface.observed();
-            any_tracked |= super::imported::needs_submit_tracking(&p.imported);
-            #[cfg(target_os = "macos")]
-            if let Source::PixelBuffer(b) = &p.imported.frame.source {
-                any_tracked |= b.has_release();
-            }
-        }
-        if !any_drawn {
-            return self
-                .importer
-                .submit_in_flight(queue, encoder, direct, Some(&self.completion));
-        }
-        if !any_observed && !any_tracked && direct.is_empty() && !self.importer.has_pending_submit()
-        {
-            self.queries_used
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            for p in self
-                .draws
-                .iter()
-                .filter(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                p.surface
-                    .report_unobserved_submit(p.imported.frame.id, submitted_at);
-            }
-            let index = queue.submit([encoder.finish()]);
-            self.importer.advance_gen();
-            return index;
-        }
         let frames: Vec<_> = self
             .draws
             .iter()
@@ -128,6 +77,13 @@ impl SurfaceRenderer {
                 )
             })
             .collect();
+        if frames.is_empty() {
+            self.queries_used
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            return self
+                .importer
+                .submit_in_flight(queue, encoder, direct, Some(&self.completion));
+        }
         #[cfg(target_os = "macos")]
         self.importer.clear_pending_wake();
         #[cfg(target_os = "windows")]

@@ -210,6 +210,12 @@ impl Renderer {
     ) -> Result<(), &'static str> {
         self.non_spatial_in_place(slots)?;
         self.check_surface_hazards_for_rects(rects, true)?;
+        let surface_first = self.first_changed_surface_before();
+        let first_changed = match (first_changed, surface_first) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         let mut d = lock(&self.damage);
         let mut curr_blurs = std::mem::take(&mut d.hazard_scratch.blurs);
         let mode = self.hazard_render_mode(size, true, true);
@@ -281,13 +287,16 @@ impl Renderer {
             }
             count += 2;
         }
+        let surface_first = self.first_changed_surface_before();
         let mut scratch = std::mem::take(&mut d.hazard_scratch);
         let mode = self.hazard_render_mode(dst_size, dst_copy_src, d.scroll_blit.is_none());
         let mut verified_prefix = false;
-        let prev_pyramid = d
-            .retained
-            .as_current()
-            .map(|k| (k.hazards.pyramid_epoch, k.hazards.pyramid_dirty_from));
+        let prev_pyramid = d.retained.as_current().map(|k| {
+            let dirty_from = surface_first.map_or(k.hazards.pyramid_dirty_from, |sf| {
+                k.hazards.pyramid_dirty_from.min(sf)
+            });
+            (k.hazards.pyramid_epoch, dirty_from)
+        });
         let res = self
             .collect_blur_hazards(dst_size, prev_pyramid, &mut scratch.blurs)
             .and_then(|()| {
@@ -298,8 +307,9 @@ impl Renderer {
                             && prefix_matches_blurs(&p.prefix, &scratch.blurs) =>
                     {
                         verified_prefix = true;
+                        let eff = surface_first.map_or(common, |sf| common.min(sf));
                         BlurPrefix {
-                            first_changed: Some(common),
+                            first_changed: Some(eff),
                             allow_seed_halo: false,
                         }
                     }
@@ -308,8 +318,9 @@ impl Renderer {
                             && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
                     {
                         verified_prefix = true;
+                        let eff = surface_first.map_or(common, |sf| common.min(sf));
                         BlurPrefix {
-                            first_changed: Some(common),
+                            first_changed: Some(eff),
                             allow_seed_halo: false,
                         }
                     }
@@ -319,8 +330,8 @@ impl Renderer {
                     {
                         verified_prefix = true;
                         BlurPrefix {
-                            first_changed: None,
-                            allow_seed_halo: true,
+                            first_changed: surface_first,
+                            allow_seed_halo: surface_first.is_none(),
                         }
                     }
                     _ => BlurPrefix::NONE,
@@ -353,6 +364,9 @@ impl Renderer {
                     k.hazards
                         .layers
                         .extend_from_slice(&self.layers.hazards.entries);
+                }
+                if let Some(sf) = surface_first {
+                    k.hazards.pyramid_dirty_from = k.hazards.pyramid_dirty_from.min(sf);
                 }
                 if let ArmedPrefixState::Changed { common, .. } = scratch.state {
                     std::mem::swap(&mut k.hazards.blurs, &mut scratch.blurs);

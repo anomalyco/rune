@@ -12,8 +12,7 @@ use super::web;
 #[cfg(target_os = "windows")]
 use super::windows;
 pub use rune_image::{ColorInfo, Matrix, Transfer};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -59,34 +58,123 @@ impl Format {
     }
 }
 
-/// Optional sub-frame dirty-rectangle metadata attached to a [`ByteFrame`] via builder methods
-/// while preserving `ByteFrame`'s 5-field exhaustive struct literal layout.
+/// Owned incremental dirty-rectangle metadata (`[x, y, width, height]` in coded buffer pixels)
+/// relative to an earlier `predecessor_frame_id` for [`ByteFrame`] sub-rectangle uploads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ByteFrameDirty {
-    pub(crate) dirty_rects: Option<Arc<[[u32; 4]]>>,
-    pub(crate) predecessor_frame_id: Option<u64>,
+pub struct ByteFrameDelta {
+    pub dirty_rects: Option<Arc<[[u32; 4]]>>,
+    pub predecessor_frame_id: Option<u64>,
 }
 
-impl ByteFrameDirty {
+impl ByteFrameDelta {
+    /// Creates incremental delta metadata relative to `predecessor_frame_id`.
     #[inline]
-    pub(crate) fn is_none(&self) -> bool {
+    pub fn new(predecessor_frame_id: u64, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+        Self {
+            dirty_rects: Some(dirty_rects.into()),
+            predecessor_frame_id: Some(predecessor_frame_id),
+        }
+    }
+
+    #[inline]
+    pub fn with_dirty_rects(self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+        self.with_optional_dirty_rects(Some(dirty_rects.into()))
+    }
+
+    #[inline]
+    pub fn with_optional_dirty_rects(mut self, dirty_rects: Option<Arc<[[u32; 4]]>>) -> Self {
+        self.dirty_rects = dirty_rects;
+        self
+    }
+
+    #[inline]
+    pub const fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
+        self.predecessor_frame_id = Some(predecessor_frame_id);
+        self
+    }
+
+    #[inline]
+    pub const fn with_optional_predecessor_frame_id(
+        mut self,
+        predecessor_frame_id: Option<u64>,
+    ) -> Self {
+        self.predecessor_frame_id = predecessor_frame_id;
+        self
+    }
+
+    #[inline]
+    pub fn is_none(&self) -> bool {
         self.dirty_rects.is_none() && self.predecessor_frame_id.is_none()
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ByteFrameMetaKey {
-    plane0_addr: usize,
-    plane0_len: usize,
-    width: u32,
-    height: u32,
-    format: Format,
+/// Owned [`ByteFrame`] paired with incremental [`ByteFrameDelta`] metadata, keeping `ByteFrame`'s
+/// 5-field exhaustive literal layout untouched without any global pointer registry.
+pub struct DirtyByteFrame {
+    pub frame: ByteFrame,
+    pub delta: ByteFrameDelta,
 }
 
-const MAX_BYTE_FRAME_META: usize = 64;
+impl DirtyByteFrame {
+    #[inline]
+    pub fn new(frame: ByteFrame, delta: ByteFrameDelta) -> Self {
+        Self { frame, delta }
+    }
 
-static BYTE_FRAME_META: Mutex<VecDeque<(ByteFrameMetaKey, ByteFrameDirty)>> =
-    Mutex::new(VecDeque::new());
+    #[inline]
+    pub fn with_dirty_rects(mut self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+        self.delta = self.delta.with_dirty_rects(dirty_rects);
+        self
+    }
+
+    #[inline]
+    pub fn with_optional_dirty_rects(mut self, dirty_rects: Option<Arc<[[u32; 4]]>>) -> Self {
+        self.delta = self.delta.with_optional_dirty_rects(dirty_rects);
+        self
+    }
+
+    #[inline]
+    pub const fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
+        self.delta = self.delta.with_predecessor_frame_id(predecessor_frame_id);
+        self
+    }
+
+    #[inline]
+    pub const fn with_optional_predecessor_frame_id(
+        mut self,
+        predecessor_frame_id: Option<u64>,
+    ) -> Self {
+        self.delta = self
+            .delta
+            .with_optional_predecessor_frame_id(predecessor_frame_id);
+        self
+    }
+
+    #[inline]
+    pub fn dirty_rects(&self) -> Option<&Arc<[[u32; 4]]>> {
+        self.delta.dirty_rects.as_ref()
+    }
+
+    #[inline]
+    pub const fn predecessor_frame_id(&self) -> Option<u64> {
+        self.delta.predecessor_frame_id
+    }
+
+    #[inline]
+    pub fn into_parts(self) -> (ByteFrame, ByteFrameDelta) {
+        (self.frame, self.delta)
+    }
+}
+
+impl From<ByteFrame> for DirtyByteFrame {
+    #[inline]
+    fn from(frame: ByteFrame) -> Self {
+        Self {
+            frame,
+            delta: ByteFrameDelta::default(),
+        }
+    }
+}
 
 /// Immutable packed planes. Biplanar 4:2:0 (NV12/P010) plane 0 is Y, plane 1 is interleaved CbCr.
 pub struct ByteFrame {
@@ -98,7 +186,7 @@ pub struct ByteFrame {
 }
 
 impl ByteFrame {
-    /// Creates a packed CPU frame with no incremental dirty-rectangle metadata attached.
+    /// Creates a packed CPU frame.
     #[inline]
     pub const fn new(
         width: u32,
@@ -116,96 +204,49 @@ impl ByteFrame {
         }
     }
 
-    /// Attaches changed buffer-space sub-rectangles (`[x, y, width, height]` in coded pixels)
-    /// relative to [`Self::with_predecessor_frame_id`] so sequential same-dimension uploads write
-    /// only the modified regions.
+    /// Pairs this frame with owned [`ByteFrameDelta`] metadata for incremental sub-rectangle upload.
     #[inline]
-    pub fn with_dirty_rects(self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+    pub fn with_delta(self, delta: ByteFrameDelta) -> DirtyByteFrame {
+        DirtyByteFrame { frame: self, delta }
+    }
+
+    /// Pairs this frame with changed buffer-space sub-rectangles (`[x, y, width, height]`).
+    #[inline]
+    pub fn with_dirty_rects(self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> DirtyByteFrame {
         self.with_optional_dirty_rects(Some(dirty_rects.into()))
     }
 
-    /// Sets or clears optional changed buffer-space sub-rectangles (`[x, y, width, height]`).
-    pub fn with_optional_dirty_rects(mut self, dirty_rects: Option<Arc<[[u32; 4]]>>) -> Self {
-        self.update_dirty_meta(|meta| meta.dirty_rects = dirty_rects);
-        self
+    /// Pairs this frame with optional changed buffer-space sub-rectangles (`[x, y, width, height]`).
+    #[inline]
+    pub fn with_optional_dirty_rects(self, dirty_rects: Option<Arc<[[u32; 4]]>>) -> DirtyByteFrame {
+        DirtyByteFrame {
+            frame: self,
+            delta: ByteFrameDelta {
+                dirty_rects,
+                predecessor_frame_id: None,
+            },
+        }
     }
 
-    /// Names the `frame_id` whose pixels `planes` incrementally updates over [`Self::dirty_rects`].
+    /// Pairs this frame with the `predecessor_frame_id` its dirty rectangles update.
     #[inline]
-    pub fn with_predecessor_frame_id(self, predecessor_frame_id: u64) -> Self {
+    pub const fn with_predecessor_frame_id(self, predecessor_frame_id: u64) -> DirtyByteFrame {
         self.with_optional_predecessor_frame_id(Some(predecessor_frame_id))
     }
 
-    /// Sets or clears the predecessor `frame_id` for incremental sub-rectangle uploads.
-    pub fn with_optional_predecessor_frame_id(mut self, predecessor_frame_id: Option<u64>) -> Self {
-        self.update_dirty_meta(|meta| meta.predecessor_frame_id = predecessor_frame_id);
-        self
-    }
-
-    /// Changed buffer-space sub-rectangles (`[x, y, width, height]`), when attached.
-    pub fn dirty_rects(&self) -> Option<Arc<[[u32; 4]]>> {
-        self.peek_dirty_meta().and_then(|m| m.dirty_rects)
-    }
-
-    /// Predecessor `frame_id` for incremental sub-rectangle uploads, when attached.
-    pub fn predecessor_frame_id(&self) -> Option<u64> {
-        self.peek_dirty_meta().and_then(|m| m.predecessor_frame_id)
-    }
-
-    fn meta_key(&self) -> Option<ByteFrameMetaKey> {
-        if self.planes[0].capacity() == 0 {
-            return None;
+    /// Pairs this frame with an optional `predecessor_frame_id` for incremental sub-uploads.
+    #[inline]
+    pub const fn with_optional_predecessor_frame_id(
+        self,
+        predecessor_frame_id: Option<u64>,
+    ) -> DirtyByteFrame {
+        DirtyByteFrame {
+            frame: self,
+            delta: ByteFrameDelta {
+                dirty_rects: None,
+                predecessor_frame_id,
+            },
         }
-        Some(ByteFrameMetaKey {
-            plane0_addr: self.planes[0].as_ptr().addr(),
-            plane0_len: self.planes[0].len(),
-            width: self.width,
-            height: self.height,
-            format: self.format,
-        })
-    }
-
-    fn update_dirty_meta(&mut self, f: impl FnOnce(&mut ByteFrameDirty)) {
-        if self.planes[0].capacity() == 0 {
-            self.planes[0].reserve(1);
-        }
-        let Some(key) = self.meta_key() else {
-            return;
-        };
-        let mut guard = BYTE_FRAME_META.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            f(&mut guard[pos].1);
-            if guard[pos].1.is_none() {
-                guard.remove(pos);
-            }
-            return;
-        }
-        let mut meta = ByteFrameDirty::default();
-        f(&mut meta);
-        if meta.is_none() {
-            return;
-        }
-        if guard.len() >= MAX_BYTE_FRAME_META {
-            guard.pop_front();
-        }
-        guard.push_back((key, meta));
-    }
-
-    fn peek_dirty_meta(&self) -> Option<ByteFrameDirty> {
-        let key = self.meta_key()?;
-        let guard = BYTE_FRAME_META.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .rev()
-            .find(|(k, _)| *k == key)
-            .map(|(_, m)| m.clone())
-    }
-
-    pub(crate) fn take_dirty_meta(&self) -> Option<ByteFrameDirty> {
-        let key = self.meta_key()?;
-        let mut guard = BYTE_FRAME_META.lock().unwrap_or_else(|e| e.into_inner());
-        let pos = guard.iter().rposition(|(k, _)| *k == key)?;
-        guard.remove(pos).map(|(_, m)| m)
     }
 }
 

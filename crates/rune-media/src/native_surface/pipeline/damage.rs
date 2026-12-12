@@ -1,10 +1,11 @@
-//! Per-surface `(revision, geometry)` tracking and screen-space dirty-rectangle mapping for
-//! [`super::SurfaceRenderer`].
+//! Per-surface `(revision, painter_order, enclosing_layer, geometry)` tracking and screen-space
+//! dirty-rectangle mapping for [`super::SurfaceRenderer`].
 
 use super::super::{
-    ByteFrameDirty, ColorInfo, Format, Frame, ImageFilter, Orient, SurfaceDraw, SurfaceFit,
+    ByteFrameDelta, ColorInfo, Format, Frame, ImageFilter, Orient, SurfaceDraw, SurfaceFit,
     SurfacePlace,
 };
+use super::byte_ring::clamp_dirty_rect;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +31,10 @@ pub(super) struct SurfaceGeomStamp {
 #[derive(Clone)]
 pub(super) struct TrackedSurfaceDraw {
     pub(super) key: usize,
+    pub(super) draw_index: usize,
     pub(super) before_instance: u32,
+    pub(super) enclosing_scope: u64,
+    pub(super) in_plain_scope: bool,
     pub(super) revision: u64,
     pub(super) frame_id: u64,
     pub(super) geom: SurfaceGeomStamp,
@@ -38,16 +42,18 @@ pub(super) struct TrackedSurfaceDraw {
     pub(super) clip: [f32; 4],
     pub(super) image_rect: [f32; 4],
     pub(super) coded_size: [u32; 2],
+    pub(super) biplanar: bool,
     pub(super) is_full_crop: bool,
     pub(super) exact: bool,
     pub(super) screen_bounds: Option<[u32; 4]>,
-    pub(super) byte_dirty: Option<ByteFrameDirty>,
+    pub(super) byte_delta: Option<ByteFrameDelta>,
 }
 
 impl TrackedSurfaceDraw {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_prepared(
         key: usize,
+        draw_index: usize,
         d: &SurfaceDraw,
         f: &Frame,
         revision: u64,
@@ -56,7 +62,7 @@ impl TrackedSurfaceDraw {
         image_rect: [f32; 4],
         exact: bool,
         viewport: (u32, u32),
-        byte_dirty: Option<ByteFrameDirty>,
+        byte_delta: Option<ByteFrameDelta>,
     ) -> Self {
         let display = f.meta.display;
         let upright = display.display_size();
@@ -74,7 +80,10 @@ impl TrackedSurfaceDraw {
         };
         Self {
             key,
+            draw_index,
             before_instance: d.before_instance,
+            enclosing_scope: 0,
+            in_plain_scope: true,
             revision,
             frame_id: f.id,
             geom: SurfaceGeomStamp {
@@ -99,6 +108,7 @@ impl TrackedSurfaceDraw {
             clip: d.clip,
             image_rect,
             coded_size: f.size,
+            biplanar: f.format.biplanar_bpc().is_some(),
             is_full_crop,
             exact,
             screen_bounds: surface_quad_bounds(
@@ -109,7 +119,7 @@ impl TrackedSurfaceDraw {
                 d.clip,
                 viewport,
             ),
-            byte_dirty,
+            byte_delta,
         }
     }
 }
@@ -146,7 +156,8 @@ pub(super) fn surface_quad_bounds(
 }
 
 /// Maps a buffer-space `[dx, dy, dw, dh]` sub-rectangle to screen-space `[x0, y0, x1, y1]` for an
-/// upright, unmirrored, uncropped draw (`Orient::UP`).
+/// upright, unmirrored, uncropped draw (`Orient::UP`), expanding 4:2:0 biplanar (`NV12`/`P010`)
+/// rects outward to `2x2` chroma macro-pixels and their bilinear chroma filter support first.
 fn map_subrect_to_screen(
     draw: &TrackedSurfaceDraw,
     sub: [u32; 4],
@@ -156,18 +167,14 @@ fn map_subrect_to_screen(
     if fw == 0 || fh == 0 {
         return None;
     }
-    let dx0 = sub[0].min(fw);
-    let dy0 = sub[1].min(fh);
-    let dw = sub[2].min(fw.saturating_sub(dx0));
-    let dh = sub[3].min(fh.saturating_sub(dy0));
-    if dw == 0 || dh == 0 {
-        return None;
-    }
+    let [dx0, dy0, dw, dh] = clamp_dirty_rect(sub, fw, fh, draw.biplanar)?;
     let [ix, iy, iw, ih] = draw.image_rect;
     if !(iw.is_finite() && ih.is_finite() && iw > 0.0 && ih > 0.0) {
         return None;
     }
-    let (sx0, sy0, sx1, sy1) = if draw.exact && draw.geom.filter == ImageFilter::Nearest {
+    // In `video.wgsl`, `u.sampling.x > 0.5` (`draw.exact`) uses integer `textureLoad(plane0, texel)`
+    // and `textureLoad(plane1, texel / 2)` with zero bilinear interpolation across neighbors.
+    let (sx0, sy0, sx1, sy1) = if draw.exact {
         (
             ix + dx0 as f32,
             iy + dy0 as f32,
@@ -175,14 +182,21 @@ fn map_subrect_to_screen(
             iy + (dy0 + dh) as f32,
         )
     } else {
-        // Cover both bilinear (±0.5 texel) and `video.wgsl` downscale supersampling (±0.5 px).
+        // Cover bilinear filter support (±0.5 luma texel for single-plane; ±0.5 chroma texel ==
+        // ±1.0 luma texel for 4:2:0 NV12/P010 under Linear) plus `video.wgsl` downscale
+        // supersampling (±0.5 screen px).
+        let texel_pad = if draw.biplanar && draw.geom.filter == ImageFilter::Linear {
+            1.0
+        } else {
+            0.5
+        };
         let scale_x = iw / (fw as f32);
         let scale_y = ih / (fh as f32);
         (
-            ix + (dx0 as f32 - 0.5) * scale_x - 0.5,
-            iy + (dy0 as f32 - 0.5) * scale_y - 0.5,
-            ix + ((dx0 + dw) as f32 + 0.5) * scale_x + 0.5,
-            iy + ((dy0 + dh) as f32 + 0.5) * scale_y + 0.5,
+            ix + (dx0 as f32 - texel_pad) * scale_x - 0.5,
+            iy + (dy0 as f32 - texel_pad) * scale_y - 0.5,
+            ix + ((dx0 + dw) as f32 + texel_pad) * scale_x + 0.5,
+            iy + ((dy0 + dh) as f32 + texel_pad) * scale_y + 0.5,
         )
     };
     let rx0 = draw.rect[0];
@@ -268,7 +282,32 @@ impl SurfaceDamageTracker {
         let mode = (srgb_blend, edr_headroom.to_bits(), viewport);
         self.latest = next_draws;
         self.latest_mode = Some(mode);
+        self.recompute()
+    }
 
+    /// Attaches enclosing `Kind::Layer` stack signatures `(scope_sig, in_plain_scope)` computed by
+    /// `rune-render` for each prepared surface draw, recomputing damage if any scope changed.
+    pub(super) fn sync_enclosing_scopes(&mut self, scopes: &[(u64, bool)]) -> bool {
+        let mut changed = false;
+        for (draw, &(sig, plain)) in self.latest.iter_mut().zip(scopes) {
+            if draw.enclosing_scope != sig || draw.in_plain_scope != plain {
+                draw.enclosing_scope = sig;
+                draw.in_plain_scope = plain;
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute()
+        } else {
+            self.changed_befores.is_empty() && !self.force_whole
+        }
+    }
+
+    fn recompute(&mut self) -> bool {
+        let Some(mode) = self.latest_mode else {
+            return true;
+        };
+        let viewport = mode.2;
         self.active_rects.clear();
         self.removed_rects.clear();
         self.active_bounds.clear();
@@ -285,7 +324,7 @@ impl SurfaceDamageTracker {
             && (!self.committed.is_empty() || !self.latest.is_empty());
         let any_punched =
             self.latest.iter().any(|d| d.geom.punch) || self.committed.iter().any(|d| d.geom.punch);
-        self.force_whole = any_punched || mode_changed;
+        let mut scope_forces_whole = false;
         if mode_changed {
             for p in &self.committed {
                 self.changed_befores.push(p.before_instance);
@@ -311,6 +350,7 @@ impl SurfaceDamageTracker {
             };
 
             let Some(pi) = match_idx else {
+                scope_forces_whole |= !curr.in_plain_scope;
                 self.changed_befores.push(curr.before_instance);
                 if let Some(b) = curr.screen_bounds {
                     self.active_rects.push(b);
@@ -319,12 +359,24 @@ impl SurfaceDamageTracker {
             };
             matched_prev[pi] = true;
             let prev = &self.committed[pi];
-            if prev.revision == curr.revision && prev.geom == curr.geom {
+
+            // Painter-order index, UI `before_instance` anchor, and enclosing `Kind::Layer` scope
+            // are all part of a surface draw's composited identity.
+            let placement_changed = prev.draw_index != curr.draw_index
+                || prev.before_instance != curr.before_instance
+                || prev.enclosing_scope != curr.enclosing_scope
+                || prev.in_plain_scope != curr.in_plain_scope
+                || prev.geom != curr.geom;
+
+            if !placement_changed && prev.revision == curr.revision {
                 continue;
             }
+
+            scope_forces_whole |= !prev.in_plain_scope || !curr.in_plain_scope;
             self.changed_befores.push(prev.before_instance);
             self.changed_befores.push(curr.before_instance);
-            if prev.geom != curr.geom {
+
+            if placement_changed {
                 if let Some(ob) = prev.screen_bounds {
                     self.removed_rects.push(ob);
                 }
@@ -333,16 +385,18 @@ impl SurfaceDamageTracker {
                 }
                 continue;
             }
-            // Same geometry, new revision: map dirty sub-rects when sequential on upright uncropped frame.
+
+            // Same painter order, enclosing layer, and geometry, new revision: map dirty sub-rects
+            // when sequential on an upright uncropped frame.
             let can_subrect = curr.geom.orient == Orient::UP
                 && !curr.geom.mirrored
                 && curr.is_full_crop
-                && curr.byte_dirty.as_ref().is_some_and(|d| {
+                && curr.byte_delta.as_ref().is_some_and(|d| {
                     d.predecessor_frame_id == Some(prev.frame_id) && d.dirty_rects.is_some()
                 });
             if can_subrect {
                 let sub_rects = curr
-                    .byte_dirty
+                    .byte_delta
                     .as_ref()
                     .and_then(|d| d.dirty_rects.as_deref())
                     .unwrap_or(&[]);
@@ -358,6 +412,7 @@ impl SurfaceDamageTracker {
 
         for (pi, prev) in self.committed.iter().enumerate() {
             if !matched_prev[pi] {
+                scope_forces_whole |= !prev.in_plain_scope;
                 self.changed_befores.push(prev.before_instance);
                 if let Some(ob) = prev.screen_bounds {
                     self.removed_rects.push(ob);
@@ -365,9 +420,10 @@ impl SurfaceDamageTracker {
             }
         }
 
+        self.force_whole = any_punched || mode_changed || scope_forces_whole;
         self.changed_befores.sort_unstable();
         self.changed_befores.dedup();
 
-        !mode_changed && self.changed_befores.is_empty()
+        !mode_changed && !scope_forces_whole && self.changed_befores.is_empty()
     }
 }

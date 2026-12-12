@@ -511,7 +511,15 @@ pub(super) fn prepare_window_render(
                         l.config.format,
                         copy_dst,
                     );
-                    renderer.note_armed_dirty_image(&rt.instances, planned.first_dirty_image);
+                    let first_dirty = match (
+                        planned.first_dirty_image,
+                        renderer.core.first_changed_surface_before(),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    renderer.note_armed_dirty_image(&rt.instances, first_dirty);
                     (Some(present), None)
                 }
                 damage::InlinePlan::ScrollBlit {

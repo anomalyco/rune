@@ -530,7 +530,8 @@ impl Importer {
     /// preserving any actively leased (`in_use > 0`) slots.
     #[allow(dead_code)]
     pub(crate) fn trim_idle_copies(&mut self) -> bool {
-        self.trim_idle_copies_with(u64::MAX, |_| false)
+        let mut evicted = Vec::new();
+        self.trim_idle_copies_with(u64::MAX, |_| false, &mut evicted)
     }
 
     /// Shrinks idle (`current_frame_gen > last_import_frame_gen`) or unshown (`!is_shown`)
@@ -539,8 +540,10 @@ impl Importer {
         &mut self,
         current_frame_gen: u64,
         is_shown: impl Fn(usize) -> bool,
+        evicted_out: &mut Vec<wgpu::Texture>,
     ) -> bool {
-        let dropped = copy::trim_idle_copy_rings(&mut self.copies, current_frame_gen, is_shown);
+        let dropped =
+            copy::trim_idle_copy_rings(&mut self.copies, current_frame_gen, is_shown, evicted_out);
         self.needs_poll |= dropped;
         dropped
     }

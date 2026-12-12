@@ -229,6 +229,10 @@ impl SurfaceRenderer {
     pub fn any_draw_overlaps_i32(&self, _: &[[i32; 4]]) -> bool {
         match self.0 {}
     }
+    #[doc(hidden)]
+    pub fn sync_enclosing_scopes(&mut self, _: &[(u64, bool)]) -> bool {
+        match self.0 {}
+    }
     pub fn encode_waits(&self, _: &mut wgpu::CommandEncoder) {
         match self.0 {}
     }
@@ -527,12 +531,17 @@ impl SurfaceRenderer {
         }
     }
 
-    /// Shrinks idle/unshown platform copy rings and standby `ByteFrame` texture slots down to 1.
+    /// Shrinks idle/unshown platform copy rings and standby `ByteFrame` texture slots down to 1,
+    /// evicting matching `Prepared::binds` entries so trimmed textures release from VRAM.
     pub fn trim_unused(&mut self) {
         let shown_keys: Vec<usize> = self.draws.iter().map(|p| p.surface.key()).collect();
+        let mut evicted = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
-        self.importer
-            .trim_unused_with(|key| shown_keys.contains(&key), Some(&self.completion));
+        self.importer.trim_unused_with(
+            |key| shown_keys.contains(&key),
+            Some(&self.completion),
+            &mut evicted,
+        );
         if let Some(extras) = self.staging.as_deref_mut() {
             let current_gen = self.importer.current_frame_gen();
             let importer = &self.importer;
@@ -540,7 +549,13 @@ impl SurfaceRenderer {
                 current_gen,
                 |key| shown_keys.contains(&key),
                 |tex| importer.is_cached_texture(tex),
+                &mut evicted,
             );
+        }
+        if !evicted.is_empty() {
+            for p in &mut self.draws {
+                p.binds.retain(|(tex, _, _)| !evicted.contains(&tex[0]));
+            }
         }
     }
 
@@ -582,6 +597,13 @@ impl SurfaceRenderer {
             .is_some_and(|e| e.damage.any_draw_overlaps_i32(rects))
     }
 
+    #[doc(hidden)]
+    pub fn sync_enclosing_scopes(&mut self, scopes: &[(u64, bool)]) -> bool {
+        self.staging
+            .as_deref_mut()
+            .is_none_or(|e| e.damage.sync_enclosing_scopes(scopes))
+    }
+
     /// Imports `surface`'s current frame onto this renderer's GPU device, sharing the
     /// per-device texture cache with [`Self::prepare`].
     ///
@@ -592,24 +614,34 @@ impl SurfaceRenderer {
         queue: &wgpu::Queue,
         surface: &NativeSurface,
     ) -> Result<Option<ImportedSurface>, String> {
-        let extras = self.staging.get_or_insert_with(Default::default);
-        let staging = extras.staging.as_ref();
-        let byte_rings = &mut extras.byte_rings;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.importer.import_with_pool(
-                queue,
-                staging,
-                byte_rings,
-                surface,
-                Some(&self.completion),
-            )
+        let mut retired = None;
+        let res = {
+            let extras = self.staging.get_or_insert_with(Default::default);
+            let staging = extras.staging.as_ref();
+            let byte_rings = &mut extras.byte_rings;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.importer.import_with_pool(
+                    queue,
+                    staging,
+                    byte_rings,
+                    &mut retired,
+                    surface,
+                    Some(&self.completion),
+                )
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.importer
+                    .import_with_pool(queue, staging, byte_rings, &mut retired, surface)
+            }
+        };
+        if let Some(retired_tex) = retired {
+            for p in &mut self.draws {
+                p.binds.retain(|(tex, _, _)| tex[0] != retired_tex);
+            }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.importer
-                .import_with_pool(queue, staging, byte_rings, surface)
-        }
+        res
     }
 
     /// Transfers an existing per-device [`SurfaceImporter`] (from a compositor that sampled a
@@ -640,9 +672,7 @@ impl SurfaceRenderer {
     pub fn residency(&self) -> ImportResidency {
         let mut out = self.importer.residency();
         if let Some(extras) = self.staging.as_deref() {
-            let (bytes, slots) = extras
-                .byte_rings
-                .idle_residency(|tex| self.importer.is_cached_texture(tex));
+            let (bytes, slots) = extras.byte_rings.idle_residency();
             out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
             out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
             out.allocations = out.allocations.saturating_add(slots);

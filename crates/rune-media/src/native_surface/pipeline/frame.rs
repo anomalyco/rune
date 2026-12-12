@@ -198,7 +198,7 @@ impl SurfaceRenderer {
         let mut tracked = Vec::with_capacity(draws.len());
         let mut count = 0;
         for d in draws {
-            let Some((frame, mirrored, revision, byte_dirty)) = d.surface.latest_draw_snapshot()
+            let Some((frame, mirrored, revision, byte_delta)) = d.surface.latest_draw_snapshot()
             else {
                 let key = d.surface.key();
                 self.importer.remove_for_draw(key);
@@ -222,12 +222,17 @@ impl SurfaceRenderer {
                     &d.surface,
                     frame,
                     revision,
-                    byte_dirty.as_ref(),
+                    byte_delta.as_ref(),
                 )
             };
-            let Ok(Some(imported)) = imported else {
+            let Ok(Some((imported, imported_revision, retired_tex))) = imported else {
                 continue;
             };
+            if let Some(retired) = &retired_tex {
+                for p in &mut self.draws {
+                    p.binds.retain(|(tex, _, _)| &tex[0] != retired);
+                }
+            }
             let f = &imported.frame;
             let display = f.meta.display;
             let upright = display.display_size();
@@ -336,8 +341,12 @@ impl SurfaceRenderer {
                             &imported.textures,
                         )
                     };
+                    let prev_exported = self
+                        .staging
+                        .as_deref()
+                        .is_some_and(|e| e.byte_rings.is_exported(key, &p.imported.textures[0]));
                     let old = std::mem::replace(&mut p.bind, next_bind);
-                    if same_stream && p.imported.reusable {
+                    if same_stream && p.imported.reusable && !prev_exported {
                         p.binds
                             .push_back((p.imported.textures.clone(), prev_filter, old));
                         if p.binds.len() > KEPT_BINDS {
@@ -384,17 +393,21 @@ impl SurfaceRenderer {
             let punch = self.punch.is_some() && self.punched.contains(&key);
             p.punch = punch;
             *p.isolated.get_mut() = false;
+            let effective_delta = (imported_revision == revision)
+                .then_some(byte_delta)
+                .flatten();
             tracked.push(TrackedSurfaceDraw::from_prepared(
                 key,
+                count,
                 d,
                 &p.imported.frame,
-                revision,
+                imported_revision,
                 mirrored,
                 punch,
                 image,
                 exact,
                 viewport,
-                byte_dirty,
+                effective_delta,
             ));
             count += 1;
         }

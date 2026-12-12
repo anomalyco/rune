@@ -36,7 +36,12 @@ impl CompletionWake {
                 *state = Signal::Pending;
                 self.shared.condvar.notify_one();
             }
-            Signal::Polling { ref mut rewake } => *rewake = true,
+            Signal::Polling { ref mut rewake } => {
+                if !*rewake {
+                    *rewake = true;
+                    self.shared.condvar.notify_one();
+                }
+            }
             Signal::Pending | Signal::Stopped => {}
         }
     }
@@ -358,24 +363,38 @@ fn run_loop(
                     }
                 }
                 Ok(_) => {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    match *state {
+                        Signal::Stopped => return,
+                        Signal::Polling { rewake: true } => {
+                            *state = Signal::Polling { rewake: false };
+                            drop(state);
+                            let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
+                            continue;
+                        }
+                        Signal::Polling { rewake: false } => {}
+                        Signal::Idle | Signal::Pending => unreachable!(),
+                    }
                     let BackoffEffect::Sleep(wait_for) =
                         step_backoff(&mut backoff, BackoffEvent::BusyPoll)
                     else {
                         unreachable!()
                     };
-                    let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if *state == Signal::Stopped {
-                        return;
-                    }
                     let (mut state, _) = shared
                         .condvar
-                        .wait_timeout_while(state, wait_for, |s| *s != Signal::Stopped)
+                        .wait_timeout_while(state, wait_for, |s| {
+                            matches!(s, Signal::Polling { rewake: false })
+                        })
                         .unwrap_or_else(|e| e.into_inner());
-                    if *state == Signal::Stopped {
-                        return;
-                    }
-                    if let Signal::Polling { rewake } = &mut *state {
-                        *rewake = false;
+                    match *state {
+                        Signal::Stopped => return,
+                        Signal::Polling { rewake: true } => {
+                            *state = Signal::Polling { rewake: false };
+                            drop(state);
+                            let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
+                        }
+                        Signal::Polling { rewake: false } => {}
+                        Signal::Idle | Signal::Pending => unreachable!(),
                     }
                 }
                 Err(_) => return,

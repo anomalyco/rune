@@ -958,16 +958,19 @@ fn step_backoff_progresses_1_4_8_ms_and_resets_on_wakeup() {
 }
 
 #[test]
-fn completion_worker_backs_off_busy_polls_and_stops_promptly() {
+fn completion_worker_backs_off_busy_polls_rewakes_promptly_and_stops() {
     let polls = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
     let (fourth_tx, fourth_rx) = mpsc::channel();
+    let (sixth_tx, sixth_rx) = mpsc::channel();
     let polls_for = polls.clone();
     let done_for = done.clone();
     let worker = CompletionWorker::spawn_with(move || {
         let n = polls_for.fetch_add(1, Ordering::SeqCst) + 1;
         if n == 4 {
             fourth_tx.send(rune_core::time::now()).ok();
+        } else if n == 6 {
+            sixth_tx.send(rune_core::time::now()).ok();
         }
         if done_for.load(Ordering::Acquire) {
             Ok(wgpu::PollStatus::QueueEmpty)
@@ -981,12 +984,12 @@ fn completion_worker_backs_off_busy_polls_and_stops_promptly() {
     let fourth_at = fourth_rx
         .recv_timeout(WAIT_TIMEOUT)
         .expect("worker reaches 4th busy poll");
-    // 4th poll requires 1 + 4 + 8 = 13 ms of backoff sleeps (allow slight OS timer slack >= 10 ms).
-    assert!(
-        fourth_at.saturating_duration_since(started) >= Duration::from_millis(10),
-        "expected 1->4->8 ms backoff before 4th poll, elapsed {:?}",
-        fourth_at.saturating_duration_since(started)
-    );
+    assert!(fourth_at.saturating_duration_since(started) >= Duration::from_millis(10));
+    worker.wake();
+    sixth_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("rewake reaches 6th poll");
     done.store(true, Ordering::Release);
+    worker.wake();
     drop(worker);
 }

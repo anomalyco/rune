@@ -55,7 +55,7 @@ fn render_unobserved(
 }
 
 #[test]
-fn byte_frame_builders_preserve_5_field_literal_layout_and_round_trip_dirty_meta() {
+fn byte_frame_builders_preserve_5_field_literal_layout_and_owned_dirty_delta() {
     let literal = ByteFrame {
         width: 4,
         height: 4,
@@ -63,8 +63,6 @@ fn byte_frame_builders_preserve_5_field_literal_layout_and_round_trip_dirty_meta
         color: ColorInfo::default(),
         planes: [vec![0u8; 64], Vec::new()],
     };
-    assert_eq!(literal.dirty_rects(), None);
-    assert_eq!(literal.predecessor_frame_id(), None);
     let ByteFrame {
         width,
         height,
@@ -77,18 +75,20 @@ fn byte_frame_builders_preserve_5_field_literal_layout_and_round_trip_dirty_meta
     let built = ByteFrame::new(width, height, format, color, planes)
         .with_dirty_rects(rects.clone())
         .with_predecessor_frame_id(41);
-    assert_eq!(built.dirty_rects(), Some(rects.clone()));
+    assert_eq!(built.dirty_rects(), Some(&rects));
     assert_eq!(built.predecessor_frame_id(), Some(41));
 
+    // Dropping an unsubmitted DirtyByteFrame leaves zero global state behind.
     let cleared = built
         .with_optional_dirty_rects(None)
         .with_optional_predecessor_frame_id(None);
     assert_eq!(cleared.dirty_rects(), None);
     assert_eq!(cleared.predecessor_frame_id(), None);
+    assert!(cleared.delta.is_none());
 }
 
 #[test]
-fn byte_ring_reuses_two_textures_and_bind_groups_and_sub_uploads_dirty_rects() {
+fn byte_ring_reuses_two_textures_evicts_binds_on_trim_and_sub_uploads_dirty_rects() {
     let Some(gpu) = Gpu::headless_wgpu() else {
         return;
     };
@@ -125,15 +125,16 @@ fn byte_ring_reuses_two_textures_and_bind_groups_and_sub_uploads_dirty_rects() {
     assert_eq!(
         surface.counts(),
         (1, 1),
-        "unobserved submit updates counts synchronously"
+        "unobserved draw still delivers callback-observed GPU completion after device poll"
     );
-    assert!(surface.timing().unwrap().completed_at.is_some());
+    let t1 = surface.timing().unwrap();
+    assert!(t1.completed_at.unwrap() >= t1.submitted_at);
 
     // Frame 2: sequential dirty rect into slot 1 (cold slot 1 initializes full, records delta 1->2).
     let patch_a = [4u32, 4, 4, 4];
     paint_bgra_rect(&mut canvas, w, patch_a, [255, 0, 0, 255]); // pure blue in BGRA
     surface
-        .push_bytes(
+        .push_dirty_bytes(
             ByteFrame::new(
                 w,
                 h,
@@ -159,7 +160,10 @@ fn byte_ring_reuses_two_textures_and_bind_groups_and_sub_uploads_dirty_rects() {
     // Frames 3..=10: sequential small dirty rects cycle the 2-slot ring with zero new texture
     // allocations, <= 2 cached bind groups, and sub-rect uploads carrying forward prior slot deltas.
     let alloc_before = renderer.byte_ring_pool().unwrap().allocated_textures;
-    assert_eq!(alloc_before, 2, "2-slot ring allocates exactly 2 textures");
+    assert_eq!(
+        alloc_before, 2,
+        "2-slot steady ring allocates exactly 2 textures"
+    );
     let texels_before = renderer.byte_ring_pool().unwrap().uploaded_luma_texels;
 
     for step in 3..=10u64 {
@@ -168,16 +172,15 @@ fn byte_ring_reuses_two_textures_and_bind_groups_and_sub_uploads_dirty_rects() {
         let green = [0u8, 255, 0, 255];
         paint_bgra_rect(&mut canvas, w, rect, green);
         surface
-            .push_bytes(
+            .push_bytes_with_delta(
                 ByteFrame::new(
                     w,
                     h,
                     Format::Bgra,
                     ColorInfo::default(),
                     [canvas.clone(), Vec::new()],
-                )
-                .with_predecessor_frame_id(step - 1)
-                .with_dirty_rects(vec![rect]),
+                ),
+                ByteFrameDelta::new(step - 1, vec![rect]),
                 step,
             )
             .unwrap();
@@ -188,7 +191,6 @@ fn byte_ring_reuses_two_textures_and_bind_groups_and_sub_uploads_dirty_rects() {
             &[draw(&surface, [0.0, 0.0, w as f32, h as f32])],
             (w, h),
         );
-        // Both the newly painted rect AND patch_a from frame 2 must remain intact on both ring slots.
         assert_eq!(
             pixel(&px, w, x, 16),
             [0, 255, 0, 255],
@@ -221,16 +223,17 @@ fn byte_ring_reuses_two_textures_and_bind_groups_and_sub_uploads_dirty_rects() {
         "8 sub-rect frames uploaded {uploaded_delta} texels, expected << 1 full frame ({})",
         w * h
     );
-    assert!(
-        renderer.kept_bind_counts()[0] <= 2,
-        "Prepared::binds must reuse the 2 ring bind groups"
+    assert_eq!(
+        renderer.kept_bind_counts(),
+        vec![1],
+        "Prepared::binds holds the standby ring slot's bind group"
     );
 
     // Non-sequential predecessor_frame_id (e.g. skipped mailbox frame) falls back to a full upload.
     paint_bgra_rect(&mut canvas, w, [24, 24, 4, 4], [0, 255, 255, 255]);
     let full_before = renderer.byte_ring_pool().unwrap().full_uploads;
     surface
-        .push_bytes(
+        .push_dirty_bytes(
             ByteFrame::new(
                 w,
                 h,
@@ -256,7 +259,8 @@ fn byte_ring_reuses_two_textures_and_bind_groups_and_sub_uploads_dirty_rects() {
     );
     assert_eq!(pixel(&px_skip, w, 25, 25), [255, 255, 0, 255]);
 
-    // Advancing one idle frame and calling trim_unused shrinks the standby ring slot 2 -> 1.
+    // Advancing one idle frame and calling trim_unused shrinks the standby ring slot 2 -> 1 AND
+    // evicts the trimmed texture's bind group from `Prepared::binds`.
     let _ = render_unobserved(
         &gpu,
         &mut renderer,
@@ -273,6 +277,202 @@ fn byte_ring_reuses_two_textures_and_bind_groups_and_sub_uploads_dirty_rects() {
     assert_eq!(
         renderer.byte_ring_pool().unwrap().slot_counts(),
         vec![(surface.key(), 1)],
-        "trim_unused must shrink idle 2-slot ByteRing down to 1 slot"
+        "trim_unused must shrink idle ByteRing down to 1 slot"
     );
+    assert_eq!(
+        renderer.kept_bind_counts(),
+        vec![0],
+        "trim_unused must evict trimmed textures from Prepared::binds"
+    );
+}
+
+#[test]
+fn byte_ring_uploads_distinct_frames_with_duplicate_frame_id_guards_exports_and_recovers_lost_staging()
+ {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let staging = rune_staging::Staging::new(&gpu.device, &gpu.queue);
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_staging(staging.clone());
+
+    let surface = NativeSurface::new();
+    let (w, h) = (16u32, 16u32);
+
+    // 1. Duplicate producer `frame_id` (both `frame_id = 0`) MUST upload the new pixels rather than
+    //    treating a reused `frame_id` as a cache hit.
+    surface
+        .push_bytes(
+            ByteFrame::new(
+                w,
+                h,
+                Format::Bgra,
+                ColorInfo::default(),
+                [make_bgra_grid(w, h, [255, 0, 0, 255]), Vec::new()],
+            ),
+            0,
+        )
+        .unwrap();
+    let px_blue = render_unobserved(
+        &gpu,
+        &mut renderer,
+        Some(&staging),
+        &[draw(&surface, [0.0, 0.0, w as f32, h as f32])],
+        (w, h),
+    );
+    assert_eq!(pixel(&px_blue, w, 0, 0), [0, 0, 255, 255]);
+
+    surface
+        .push_bytes(
+            ByteFrame::new(
+                w,
+                h,
+                Format::Bgra,
+                ColorInfo::default(),
+                [make_bgra_grid(w, h, [0, 255, 0, 255]), Vec::new()],
+            ),
+            0,
+        )
+        .unwrap();
+    let px_green = render_unobserved(
+        &gpu,
+        &mut renderer,
+        Some(&staging),
+        &[draw(&surface, [0.0, 0.0, w as f32, h as f32])],
+        (w, h),
+    );
+    assert_eq!(
+        pixel(&px_green, w, 0, 0),
+        [0, 255, 0, 255],
+        "new frame with reused frame_id = 0 must upload fresh pixels"
+    );
+
+    // 2. Holding 3 `ImportedSurface` handles simultaneously must never overwrite any held texture,
+    //    allocating a fresh texture on the 4th push.
+    let mut held = Vec::new();
+    for i in 0..4u8 {
+        surface
+            .push_bytes(
+                ByteFrame::new(
+                    w,
+                    h,
+                    Format::Bgra,
+                    ColorInfo::default(),
+                    [make_bgra_grid(w, h, [i * 40, 10, 200, 255]), Vec::new()],
+                ),
+                100 + u64::from(i),
+            )
+            .unwrap();
+        let imp = renderer
+            .surface_texture(&gpu.queue, &surface)
+            .unwrap()
+            .unwrap();
+        // Flush staging for each exported texture so its contents land on the GPU.
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        staging.flush(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        held.push(imp);
+    }
+    for i in 0..held.len() {
+        for j in (i + 1)..held.len() {
+            assert_ne!(
+                held[i].texture(),
+                held[j].texture(),
+                "concurrently held ImportedSurface #{i} and #{j} must never alias the same texture"
+            );
+        }
+    }
+    drop(held);
+
+    // 3. Abandoned `Staging` encoder (`Staging::lost()` increments) must NOT permanently cache
+    //    uninitialized/stale pixels when preparing the same frame again.
+    surface
+        .push_bytes(
+            ByteFrame::new(
+                w,
+                h,
+                Format::Bgra,
+                ColorInfo::default(),
+                [make_bgra_grid(w, h, [255, 0, 255, 255]), Vec::new()],
+            ),
+            500,
+        )
+        .unwrap();
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&surface, [0.0, 0.0, w as f32, h as f32])],
+        (w, h),
+    );
+    let lost_before = staging.lost();
+    {
+        let mut abandoned = gpu.device.create_command_encoder(&Default::default());
+        staging.flush(&mut abandoned);
+        drop(abandoned);
+    }
+    assert!(staging.lost() > lost_before);
+
+    // Re-render the exact same `NativeSurface` without pushing a new frame: must re-upload!
+    let px_recovered = render_unobserved(
+        &gpu,
+        &mut renderer,
+        Some(&staging),
+        &[draw(&surface, [0.0, 0.0, w as f32, h as f32])],
+        (w, h),
+    );
+    assert_eq!(
+        pixel(&px_recovered, w, 4, 4),
+        [255, 0, 255, 255],
+        "Staging::lost() recovery must re-upload the cached ByteFrame"
+    );
+
+    // 4. Odd-aligned NV12 dirty rect `[1, 1, 1, 1]` expands outward to `[0, 0, 2, 2]` (plus 1 px AA
+    //    pad -> `[0, 0, 3, 3]` at origin) so shared 2x2 chroma texel `(0, 0)` is fully damaged.
+    let nv12_surface = NativeSurface::new();
+    let y_plane = vec![128u8; 8 * 8];
+    let uv_plane = vec![128u8; 8 * 4];
+    nv12_surface
+        .push_bytes(
+            ByteFrame::new(
+                8,
+                8,
+                Format::Nv12Full,
+                ColorInfo::default(),
+                [y_plane.clone(), uv_plane.clone()],
+            ),
+            1,
+        )
+        .unwrap();
+    let _ = render_unobserved(
+        &gpu,
+        &mut renderer,
+        Some(&staging),
+        &[draw(&nv12_surface, [4.0, 4.0, 8.0, 8.0])],
+        (16, 16),
+    );
+    let mut uv_next = uv_plane;
+    uv_next[0] = 240;
+    nv12_surface
+        .push_dirty_bytes(
+            ByteFrame::new(
+                8,
+                8,
+                Format::Nv12Full,
+                ColorInfo::default(),
+                [y_plane, uv_next],
+            )
+            .with_predecessor_frame_id(1)
+            .with_dirty_rects(vec![[1, 1, 1, 1]]),
+            2,
+        )
+        .unwrap();
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&nv12_surface, [4.0, 4.0, 8.0, 8.0])],
+        (16, 16),
+    );
+    // `[1, 1, 1, 1]` expands to `[0, 0, 2, 2]` at draw origin `(4, 4)` -> `[4..6, 4..6]`, + 1 px AA
+    // pad -> `[3, 3, 7, 7]` (covering pixel `(4, 4)` rather than starting at `4`).
+    assert_eq!(renderer.active_damage_rects(), &[[3, 3, 7, 7]]);
 }

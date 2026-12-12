@@ -799,9 +799,14 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
         vec![(surface.key(), [16, 16], COPY_SLOTS)]
     );
 
-    // 3. Once leases drop and a frame submits without a new import, trim_unused shrinks CopyRing 3 -> 1.
+    // 3. Once leases drop and pending imports are submitted and completed on the GPU, trim_unused
+    //    shrinks CopyRing 3 -> 1.
     drop(held);
-    renderer.note_frame_submitted();
+    let drain_enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.submit(&gpu.queue, drain_enc);
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
     renderer.trim_unused();
     assert_eq!(
         renderer.windows_importer().unwrap().copy_pool_counts(),

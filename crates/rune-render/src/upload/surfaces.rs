@@ -28,6 +28,85 @@ fn layer_is_plain_in_place(inst: &Instance) -> bool {
 }
 
 #[cfg(feature = "media")]
+#[inline]
+fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Computes `(enclosing_layer_scope_sig, all_enclosing_layers_plain_in_place)` for each prepared
+/// surface draw (`0..surface_befores.len()`) in a single pass over `instances`, returning `None`
+/// if `Kind::Layer` / `Kind::LayerEnd` scopes are unbalanced or any `before_instance` is out of
+/// bounds.
+#[cfg(feature = "media")]
+fn compute_surface_scopes(
+    instances: &[Instance],
+    surface_befores: &[u32],
+) -> Option<Vec<(u64, bool)>> {
+    if surface_befores.is_empty() {
+        return Some(Vec::new());
+    }
+    let len_u32 = u32::try_from(instances.len()).ok()?;
+    if surface_befores.iter().any(|&b| b > len_u32) {
+        return None;
+    }
+    let mut order: Vec<(u32, usize)> = surface_befores
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, b)| (b, i))
+        .collect();
+    order.sort_unstable_by_key(|&(b, _)| b);
+
+    let mut out = vec![(0u64, true); surface_befores.len()];
+    let mut stack: Vec<(u64, bool)> = Vec::new();
+    let mut cursor = 0usize;
+
+    for (idx, inst) in instances.iter().enumerate() {
+        let pos = idx as u32;
+        let current = stack.last().copied().unwrap_or((0, true));
+        while let Some(&(b, draw_idx)) = order.get(cursor) {
+            if b > pos {
+                break;
+            }
+            out[draw_idx] = current;
+            cursor += 1;
+        }
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                let (parent_sig, parent_plain) = current;
+                let base = if parent_sig == 0 {
+                    0xcbf29ce484222325
+                } else {
+                    parent_sig
+                };
+                let sig = fnv1a_mix(
+                    fnv1a_mix(base, &pos.to_le_bytes()),
+                    bytemuck::bytes_of(inst),
+                ) | 1;
+                let plain = parent_plain && layer_is_plain_in_place(inst);
+                stack.push((sig, plain));
+            }
+            Some(Kind::LayerEnd) => {
+                stack.pop()?;
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    while let Some(&(_, draw_idx)) = order.get(cursor) {
+        out[draw_idx] = (0, true);
+        cursor += 1;
+    }
+    Some(out)
+}
+
+#[cfg(feature = "media")]
 fn changed_surfaces_in_plain_scopes(instances: &[Instance], changed_befores: &[u32]) -> bool {
     if changed_befores.is_empty() {
         return true;
@@ -305,10 +384,27 @@ impl Renderer {
         }
     }
 
+    /// Earliest `before_instance` anchor among any native surfaces that changed, moved, reordered,
+    /// changed enclosing layer membership, or disappeared on this frame.
+    #[inline]
+    pub fn first_changed_surface_before(&self) -> Option<usize> {
+        #[cfg(feature = "media")]
+        {
+            self.surfaces
+                .as_ref()
+                .and_then(|s| s.changed_before_instances().first().copied())
+                .map(|b| b as usize)
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            None
+        }
+    }
+
     /// Computes localized screen-space damage rectangles for any native surfaces that changed on
     /// this frame, returning [`SurfaceDamagePlan::Unchanged`] when all surfaces are stationary.
     pub fn plan_surface_damage(
-        &self,
+        &mut self,
         instances: &[Instance],
         size: (u32, u32),
     ) -> SurfaceDamagePlan {
@@ -322,6 +418,20 @@ impl Renderer {
             if self.surfaces_pending() {
                 return SurfaceDamagePlan::Whole;
             }
+            let scope_synced = if let Some(s) = &mut self.surfaces {
+                let befores: Vec<u32> = (0..s.len()).map(|i| s.before_instance(i)).collect();
+                let Some(scopes) = compute_surface_scopes(instances, &befores) else {
+                    return SurfaceDamagePlan::Whole;
+                };
+                s.sync_enclosing_scopes(&scopes);
+                true
+            } else {
+                false
+            };
+            if !scope_synced {
+                return SurfaceDamagePlan::Unchanged;
+            }
+            self.invalidate_layers_for_changed_surfaces();
             let Some(s) = &self.surfaces else {
                 return SurfaceDamagePlan::Unchanged;
             };
