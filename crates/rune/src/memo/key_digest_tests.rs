@@ -596,3 +596,81 @@ fn memo_enclosing_cached_verifies_under_strict_and_warn_modes_without_polluting_
     }));
     assert!(panicked.is_err(), "STRICT mode must panic on stale memo enclosing cached()");
 }
+
+#[test]
+fn named_memo_inside_virtual_rows_isolates_rows_and_tabs_without_exposing_prefix() {
+    let mut cache = MemoCache::default();
+    cache.set_verify_mode(MemoVerifyMode::Off);
+    let tab_a_r0 = virtual_row_tag("tab-a/rows", "r0");
+    let tab_a_r1 = virtual_row_tag("tab-a/rows", "r1");
+    let tab_b_r0 = virtual_row_tag("tab-b/rows", "r0");
+    let builds = Cell::new(0usize);
+
+    let run = |cache: MemoCache| -> (MemoCache, Vec<Option<String>>) {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        let mut keys = Vec::new();
+        for (tag, label) in [(tab_a_r0, "A0"), (tab_a_r1, "A1"), (tab_b_r0, "B0")] {
+            let built = in_virtual_row(tag, || {
+                memo("card", 1u32, || {
+                    builds.set(builds.get() + 1);
+                    col().child(memo("inner", 2u32, || text(label)))
+                })
+            });
+            keys.push(built.key.as_deref().map(str::to_owned));
+        }
+        // Combined retained_region + virtual_row also stays isolated.
+        let r1 = in_retained_region(1, || {
+            in_virtual_row(tab_a_r0, || {
+                memo("card", 1u32, || {
+                    builds.set(builds.get() + 1);
+                    text("R1")
+                })
+            })
+        });
+        let r2 = in_retained_region(2, || {
+            in_virtual_row(tab_a_r0, || {
+                memo("card", 1u32, || {
+                    builds.set(builds.get() + 1);
+                    text("R2")
+                })
+            })
+        });
+        keys.push(r1.key.as_deref().map(str::to_owned));
+        keys.push(r2.key.as_deref().map(str::to_owned));
+        let mut next = g.finish().0;
+        next.keep_since(since, 0.0);
+        (next, keys)
+    };
+
+    let (next, keys1) = run(cache);
+    cache = next;
+    assert_eq!(builds.get(), 5, "all 5 virtual-row/retained scoped named memos must build independently");
+    assert_eq!(cache.entries.len(), 8, "3 outer + 3 inner + 2 retained-virtual entries");
+    assert!(
+        keys1.iter().all(|k| k.as_deref() == Some("card")),
+        "element keys stay unprefixed: {keys1:?}",
+    );
+    let mut public_ids: Vec<&str> = cache
+        .entries
+        .values()
+        .filter_map(|e| e.built.identity.as_ref().map(|(id, _)| id.as_ref()))
+        .collect();
+    public_ids.sort_unstable();
+    assert!(
+        public_ids.iter().all(|id| !id.contains('\0')),
+        "public memo identities must strip internal \\0v/\\0r segments: {public_ids:?}",
+    );
+    assert_eq!(public_ids.iter().filter(|&&id| id == "card").count(), 5);
+    assert_eq!(public_ids.iter().filter(|&&id| id == "card/inner").count(), 3);
+
+    // Repeat pass hits every single entry with zero rebuilds and still returns unprefixed keys.
+    let (next, keys2) = run(cache);
+    cache = next;
+    assert_eq!(builds.get(), 5, "repeat pass must reuse every virtual-row named memo");
+    assert_eq!(keys2, keys1);
+
+    // `evict_prefix("card")` still matches and clears every `\0v.../card` entry.
+    cache.evict_prefix("card");
+    assert!(cache.entries.is_empty(), "evict_prefix must evict virtual-row prefixed memos");
+}

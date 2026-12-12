@@ -181,11 +181,18 @@ impl TextSystem {
         let idle_rest = mode == TrimMode::IdleRest;
         let keep_held = !idle_rest;
         let trim_measurer = mode != TrimMode::LocalMeasurer;
-        // Probe and recycled layout buffers live outside the display map. Release them on every
-        // trim (including desktop `ActiveSoft`) even before the first commit and when displayed
-        // layouts survive.
-        self.layouts.clear_hints();
-        self.layouts.clear_recycled();
+        // Probe and recycled layout buffers live outside the display map. Keep `LayoutHints` and
+        // the bounded `LayoutPool` warm across desktop `ActiveSoft` so switching tabs does not
+        // re-run intrinsic probe shapes or re-allocate Parley backing `Vec`s; clear them on
+        // `IdleRest`, `ColdTrim`, `LocalMeasurer`, and always on mobile/web.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        let clear_probe_and_pool = mode != TrimMode::ActiveSoft;
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        let clear_probe_and_pool = true;
+        if clear_probe_and_pool {
+            self.layouts.clear_hints();
+            self.layouts.clear_recycled();
+        }
         let layouts_before = self.layouts.len();
         if self.generation > 0 {
             // `end_commit` moved the generation on after the last commit.

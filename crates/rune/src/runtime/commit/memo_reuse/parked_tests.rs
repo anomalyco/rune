@@ -402,12 +402,12 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (96, 2 << 20));
+    assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (256, 3 << 20));
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (16, 2 << 20));
 
-    // Use 32 lightweight 16-node memos per tab so 4+ tab switches exceed `MAX_PARKED_SUBTREES`
-    // (96 desktop / 16 mobile) while staying well under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`,
+    // Use 32 lightweight 16-node memos per tab so tab switches exceed `MAX_PARKED_SUBTREES`
+    // (256 desktop / 16 mobile) while staying well under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`,
     // and `MAX_PARKED_BYTES`.
     let blocks_per_tab = if MAX_PARKED_SUBTREES > 32 { 32 } else { 4 };
     let total_tabs = MAX_PARKED_SUBTREES / blocks_per_tab + 2;

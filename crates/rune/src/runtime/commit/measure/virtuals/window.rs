@@ -72,6 +72,17 @@ impl Measurement<'_> {
         let park_env = keeps::park_env(self);
         let restored = keeps::ensure_virtual(self, path, horizontal, park_env);
         let v = self.virtuals.get_mut(path).expect("inserted above");
+        let exact_extent = if horizontal { scroll_ctx.exact_w } else { scroll_ctx.exact_h };
+        let restored_viewport = (prev_scroll.is_none()
+            && exact_extent.is_none()
+            && v.horizontal == horizontal
+            && v.last_measured_viewport.is_finite()
+            && v.last_measured_viewport > 0.0
+            && v.measured_env() == Some(park_env))
+            .then(|| {
+                let win_extent = if horizontal { self.viewport.0 } else { self.viewport.1 };
+                v.last_measured_viewport.min(first.min(win_extent))
+            });
         let whole_rows = !horizontal && grid_spec.is_none() && el.style.whole_rows_column();
         let estimate = if whole_rows { (estimate + 0.5).floor() } else { estimate };
         if v.scroll_path != scroll_path {
@@ -80,7 +91,9 @@ impl Measurement<'_> {
         }
         // A retry keeps the viewport the last pass measured; `self.nodes` is the last commit's.
         // While hidden, preserve the last measured non-zero viewport instead of clamping to `0`.
-        if self.pass.trusts_estimates() && !(prev_scroll_hidden && v.viewport > 0.0) { v.viewport = extent; }
+        if self.pass.trusts_estimates() && !(prev_scroll_hidden && v.viewport > 0.0) {
+            v.viewport = restored_viewport.unwrap_or(extent);
+        }
         v.horizontal = horizontal;
         let el_pad = el.style.padding();
         if horizontal {
@@ -346,7 +359,10 @@ impl Measurement<'_> {
         // Keep early retries on fresh windows viewport-first so viewport-height discovery or modest
         // row-height overestimates do not dump full overscan on Frame 1; later retries widen before Forced.
         let budgets_fresh_retry = matches!(self.pass, Pass::Retry { n: ..=4 });
-        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), budgets_fresh_retry, rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_overscan_fill(), &shown);
+        let fresh_window = (shown.is_empty() && (!pinned || tx.commit.lands() || self.commits > 0))
+            || restored
+            || v.replaced_view();
+        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), budgets_fresh_retry, rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), &shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
