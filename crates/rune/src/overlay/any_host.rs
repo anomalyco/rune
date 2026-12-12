@@ -253,11 +253,22 @@ impl AnyHost for OverlayHost {
             if core.panel.as_ref().is_some_and(|p| p.is_key() != *focused) { return; }
             app.window_focus(*focused);
             if !*focused {
+                core.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
+                    | winit::keyboard::ModifiersState::NUM_LOCK
+                    | winit::keyboard::ModifiersState::SCROLL_LOCK;
                 core.control_click = false;
+                let rt = app.rt_mut();
+                let next_ext = rt
+                    .key_modifier_state()
+                    .with_alt_graph(false)
+                    .with_hyper(false)
+                    .with_xkb_meta(false);
+                rt.set_key_modifier_state(next_ext);
                 if core.options.keys.takes_keys()
                     && let Some(window) = core.live_window().cloned()
                 {
                     crate::platform::ime::cancel(&window);
+                    crate::platform::ime::sync_cursor_area(&window, None);
                     window.set_ime_allowed(false);
                     core.ime.clear();
                 }

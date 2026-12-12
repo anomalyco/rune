@@ -671,3 +671,181 @@ fn a11y_replace_handles_positioned_text_projections_and_noop_cold_allocation() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+
+#[test]
+fn long_text_run_over_255_chars_chunks_with_links_and_local_word_starts() {
+    // Line 0: 253 'a's + " hello" -> split at 255 lands mid-word (" h" | "ello").
+    let line_mid = format!("{} hello", "a".repeat(253));
+    // Line 1: 254 'b's + " world tail" -> split at 255 lands on a word boundary (" " | "world tail").
+    let line_word = format!("{} world tail", "b".repeat(254));
+    let content = format!("{line_mid}\n{line_word}");
+
+    struct State(String);
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(8000.0, 400.0).child(text(s.0.as_str()).key("long").selectable(true))
+    }
+    let mut rt = Runtime::new(State(content.clone()), view, (8000.0, 400.0), Env::new(true, 1.0));
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+    let _ = rt.a11y_update();
+
+    assert_run_invariants(&rt, "long", &content);
+    let tree = rt.accessibility_tree();
+    let (_, runs) = text_runs_for(&tree, "long");
+    assert_eq!(runs.len(), 4, "two >255-char lines split into 2 linked chunks each");
+    for (_, run) in &runs {
+        assert!(run.character_lengths().len() <= 255);
+    }
+
+    assert_eq!(runs[0].1.previous_on_line(), None);
+    assert_eq!(runs[0].1.next_on_line(), Some(runs[1].0));
+    assert_eq!(runs[1].1.previous_on_line(), Some(runs[0].0));
+    assert_eq!(runs[1].1.next_on_line(), None);
+    assert!(
+        !runs[1].1.word_starts().contains(&0),
+        "mid-word chunk split must not add word_start 0: {:?}",
+        runs[1].1.word_starts(),
+    );
+
+    assert_eq!(runs[2].1.previous_on_line(), None);
+    assert_eq!(runs[2].1.next_on_line(), Some(runs[3].0));
+    assert_eq!(runs[3].1.previous_on_line(), Some(runs[2].0));
+    assert_eq!(runs[3].1.next_on_line(), None);
+    assert_eq!(runs[3].1.word_starts(), &[0, 5, 6]);
+
+    // Contraction spanning the 255-char split ("...acan" | "'t") must not get a bogus break at 't'.
+    let contraction = format!("{}can't", "a".repeat(252));
+    let mut rt_c = Runtime::new(State(contraction.clone()), view, (8000.0, 400.0), Env::new(true, 1.0));
+    rt_c.a11y_activate("Test");
+    rt_c.frame(0.0);
+    let _ = rt_c.a11y_update();
+    assert_run_invariants(&rt_c, "long", &contraction);
+    let tree_c = rt_c.accessibility_tree();
+    let (_, c_runs) = text_runs_for(&tree_c, "long");
+    assert_eq!(c_runs.len(), 2);
+    assert_eq!(c_runs[0].1.value(), Some(format!("{}can", "a".repeat(252)).as_str()));
+    assert_eq!(c_runs[1].1.value(), Some("'t"));
+    assert!(c_runs[0].1.word_starts().is_empty(), "single word chunk 0: {:?}", c_runs[0].1.word_starts());
+    assert!(c_runs[1].1.word_starts().is_empty(), "contraction tail must not break at apostrophe/t: {:?}", c_runs[1].1.word_starts());
+
+    // Spoken-text a11y_replace spanning the 255-char boundary runs before chunking without leaking or splitting.
+    fn rep_view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(8000.0, 400.0).child(
+            text(s.0.as_str()).key("rep").selectable(true).a11y_replace(250..261, "Hidden"),
+        )
+    }
+    let raw_rep = format!("{}secret_word tail", "a".repeat(250));
+    let expected_rep = format!("{}Hidden tail", "a".repeat(250));
+    let mut rt_r = Runtime::new(State(raw_rep), rep_view, (8000.0, 400.0), Env::new(true, 1.0));
+    rt_r.a11y_activate("Test");
+    rt_r.frame(0.0);
+    let _ = rt_r.a11y_update();
+    assert_run_invariants(&rt_r, "rep", &expected_rep);
+    assert_tree_free_of(&rt_r.accessibility_tree(), "secret_word");
+    let tree_r = rt_r.accessibility_tree();
+    let (_, r_runs) = text_runs_for(&tree_r, "rep");
+    assert_eq!(r_runs.len(), 2);
+    for (_, r) in &r_runs {
+        assert!(r.character_lengths().len() <= 255);
+    }
+}
+
+#[test]
+fn geometry_lines_multibyte_utf8_word_starts_and_over_255_chunking() {
+    let make_geo = |s: &str| {
+        let chars = s.chars().count();
+        vec![crate::el::TextGeometryLine {
+            range: 0..s.len(),
+            rect: [0.0, 0.0, chars as f32 * 8.0, 16.0],
+            carets: (0..=chars).map(|k| k as f32 * 8.0).collect(),
+        }]
+    };
+
+    let accent = "é alpha beta";
+    let accent_lines = runs::geometry_lines(&make_geo(accent), accent, [10.0, 20.0], 1.0);
+    assert_eq!(accent_lines.len(), 1);
+    assert_eq!(accent_lines[0].word_starts, vec![1, 2, 7, 8]);
+
+    let emoji = "🚀 hello world";
+    let emoji_lines = runs::geometry_lines(&make_geo(emoji), emoji, [0.0, 0.0], 1.0);
+    assert_eq!(emoji_lines.len(), 1);
+    assert_eq!(emoji_lines[0].word_starts, vec![1, 2, 7, 8]);
+
+    // >255-char multi-byte line splits cleanly with valid local word_starts and contiguous ranges.
+    let long = format!("{} alpha beta", "é".repeat(254));
+    let long_lines = runs::geometry_lines(&make_geo(&long), &long, [0.0, 0.0], 1.0);
+    assert_eq!(long_lines.len(), 2);
+    assert_eq!(long_lines[0].lengths.len(), 255);
+    assert!(!long_lines[0].continues_line);
+    assert_eq!(long_lines[0].word_starts, vec![254]);
+    assert_eq!(long_lines[1].lengths.len(), 10);
+    assert!(long_lines[1].continues_line);
+    assert_eq!(long_lines[1].word_starts, vec![0, 5, 6]);
+    assert_eq!(long_lines[0].range.start, 0);
+    assert_eq!(long_lines[0].range.end, long_lines[1].range.start);
+    assert_eq!(long_lines[1].range.end, long.len());
+    assert_eq!(long_lines[1].positions[0], 0.0);
+}
+
+#[test]
+fn grid_rows_300_col_chunks_at_255_without_duplicate_word_starts_and_maps_caret() {
+    let row0 = format!("{} alpha beta gamma {}", "a".repeat(254), "z".repeat(28));
+    assert_eq!(row0.len(), 300);
+
+    struct GridState(String);
+    fn view(r0: &GridState, _: &mut Cx<GridState>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0);
+        col().size(2500.0, 100.0).child(
+            crate::el::grid(
+                300,
+                8.0,
+                16.0,
+                vec![
+                    crate::el::GridRow::new(r0.0.as_str(), Vec::new(), style).into(),
+                    crate::el::GridRow::new("second row", Vec::new(), style).into(),
+                ],
+            )
+            .grid_caret(266, 0)
+            .size(2400.0, 32.0)
+            .key("term"),
+        )
+    }
+    let mut rt = Runtime::new(GridState(row0.clone()), view, (2500.0, 100.0), Env::new(true, 1.0));
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+    let _ = rt.a11y_update();
+
+    let tree = rt.accessibility_tree();
+    let (node, runs) = text_runs_for(&tree, "term");
+    assert_eq!(runs.len(), 3, "300-col row splits into 2 chunks plus 1 chunk for row 1");
+    for (idx, (_, run)) in runs.iter().enumerate() {
+        assert_eq!(run.text_direction(), Some(accesskit::TextDirection::LeftToRight));
+        let lengths = run.character_lengths();
+        assert!(lengths.len() <= 255, "run {idx} exceeded 255 chars: {}", lengths.len());
+        assert_eq!(run.character_positions().unwrap().len(), lengths.len());
+        assert_eq!(run.character_widths().unwrap().len(), lengths.len());
+        let ws = run.word_starts();
+        for w in ws.windows(2) {
+            assert!(w[0] < w[1], "duplicate or unsorted word_starts on run {idx}: {ws:?}");
+        }
+        for &w in ws {
+            assert!((w as usize) < lengths.len(), "word_start {w} out of bounds on run {idx}");
+        }
+    }
+    assert_eq!(runs[0].1.previous_on_line(), None);
+    assert_eq!(runs[0].1.next_on_line(), Some(runs[1].0));
+    assert_eq!(runs[1].1.previous_on_line(), Some(runs[0].0));
+    assert_eq!(runs[1].1.next_on_line(), None);
+    assert_eq!(runs[2].1.previous_on_line(), None);
+    assert_eq!(runs[2].1.next_on_line(), None);
+
+    assert_eq!(runs[0].1.value(), Some(format!("{} ", "a".repeat(254)).as_str()));
+    assert_eq!(runs[1].1.value(), Some(format!("alpha beta gamma {}\n", "z".repeat(28)).as_str()));
+    assert_eq!(runs[2].1.value(), Some("second row"));
+    assert_eq!(runs[1].1.word_starts(), &[0, 5, 6, 10, 11, 16, 17]);
+    assert_eq!(runs[2].1.word_starts(), &[0, 6, 7]);
+
+    let sel = node.text_selection().expect("grid caret selection");
+    assert_eq!(sel.anchor, TextPosition { node: runs[1].0, character_index: 11 });
+    assert_eq!(sel.focus, sel.anchor);
+}
