@@ -114,8 +114,10 @@ impl RuntimeCore {
                 || touch_y);
         let hand_y = st.mode.hand().scrolling || st.mode.hand().direct;
         let user_hand_y = st.user_hand_moving();
-        let giving_y =
-            n.scroll.is_some() && stack_moving && !user_hand_y && self.viewport_giving_way(i);
+        let hold_target_y = n.scroll.is_some()
+            && stack_moving
+            && !user_hand_y
+            && self.viewport_fold_hold_target_y(i, st).is_some();
         let holding_keep_y = n.scroll.is_some()
             && self.scroll.requests.has_keeps()
             && self
@@ -123,15 +125,15 @@ impl RuntimeCore {
                 .requests
                 .keeps()
                 .any(|k| k.viewport == n.path.as_str());
-        let growth_tracks_scroll = st.pinned() || giving_y || holding_keep_y;
+        let growth_tracks_scroll = st.pinned() || hold_target_y || holding_keep_y;
         let hold_corr_y = n.scroll.is_some()
             && !scroll_driven
             && !user_hand_y
             && stack_moving
             && growth_tracks_scroll;
-        let y_driven =
-            scroll_driven || (n.scroll.is_some() && (st.pinned() || giving_y) && stack_moving);
-        let target_y_end = hold_corr_y && giving_y && !st.pinned();
+        let y_driven = scroll_driven
+            || (n.scroll.is_some() && (st.pinned() || hold_target_y) && stack_moving);
+        let target_y_end = hold_corr_y && hold_target_y && !st.pinned();
         let reflow_only_y = !y_driven
             && !hand_y
             && !user_hand_y
@@ -229,7 +231,9 @@ impl RuntimeCore {
                 let target_raw_y = if target_y_end
                     && let Some(drawn_now) = scroll_drawn_y
                 {
-                    let target_offset = st.laid().unwrap_or(st.max);
+                    let target_offset = self
+                        .viewport_fold_hold_target_y(i, st)
+                        .unwrap_or_else(|| st.laid().unwrap_or(st.max));
                     let target_rigid_y64 = f64::from(next_rigid[1])
                         + next_cold.scroll_rigid_err
                         + (drawn_now - target_offset);
