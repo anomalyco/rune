@@ -120,7 +120,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
         .revealed(true);
     {
         let cold = &mut el.text.as_mut().unwrap().cold;
-        cold.line_widgets.push(crate::text::LineWidgetRun { at: 0, height: 24.0, child: 0 });
+        cold.line_widgets.push(crate::text::LineWidgetRun { at: 0, height: 24.0, child: 0, auto: false });
         cold.blocks.push(crate::edit::Block::Quote);
         cold.soft_breaks.push(1);
         cold.source_uncopied.push((0, 2));
@@ -210,7 +210,7 @@ fn remap_byte_ranges_moves_line_widgets_under_case_and_isolates_while_keeping_in
             .text_help(2..3, "after i-dot")
             .text_case(TextCase::Lowercase),
     );
-    cased.cold.line_widgets.push(crate::text::LineWidgetRun { at: 2, height: 20.0, child: 0 });
+    cased.cold.line_widgets.push(crate::text::LineWidgetRun { at: 2, height: 20.0, child: 0, auto: false });
     cased.apply_case();
     assert_eq!(cased.content, "i\u{307}x");
     assert_eq!(cased.cold.inline_boxes[0].at, 3);
@@ -219,7 +219,7 @@ fn remap_byte_ranges_moves_line_widgets_under_case_and_isolates_while_keeping_in
     assert_eq!(cased.cold.helps[0].range(), 3..4, "text_help follows cased byte offsets");
 
     let mut isolated = spec_of(text("run npm now").isolate(4..7, crate::Direction::Ltr).text_help(8..11, "after iso"));
-    isolated.cold.line_widgets.push(crate::text::LineWidgetRun { at: 8, height: 20.0, child: 0 });
+    isolated.cold.line_widgets.push(crate::text::LineWidgetRun { at: 8, height: 20.0, child: 0, auto: false });
     isolated.apply_isolates();
     // LRI (3 bytes) + PDI (3 bytes) inserted around 4..7 shift byte 8 -> 14.
     assert_eq!(isolated.cold.line_widgets[0].at, 14, "line_widgets shift across bidi isolate marks");

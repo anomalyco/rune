@@ -613,12 +613,16 @@ fn flatten_node<E: FlattenEl>(
     } else {
         t.path_buf.truncate(prev_len);
     }
+    let force_measure_dirty = secure_measure
+        || t.nodes[me]
+            .text_spec()
+            .is_some_and(inline::has_auto_line_widgets);
     let (slot, dirty) = t.taffy.sync_node(
         id.0,
         me as u32,
         style.into_owned(),
         measure,
-        secure_measure,
+        force_measure_dirty,
         child_mark,
         children_dirty,
     );
