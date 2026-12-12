@@ -526,9 +526,8 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
     // Part B: settled `snap_layer != 0` with inner clip and opacity layer falls back to
     // `inh_keys_for` and stays bit-exact across horizontal integer shifts.
     fn snap_layer_view(_: &(), _: &mut Cx<()>) -> El {
-        let card = crate::memo("replay-layer-card-memo", 0u64, || {
+        let card = crate::memo("replay-layer-card", 0u64, || {
             row()
-                .key("layer-card")
                 .absolute(100.0, 40.0)
                 .size(180.0, 60.0)
                 .px(8.0)
@@ -592,9 +591,9 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
     }
     copy.paint.keep.force_copy = true;
 
-    let card_range = subtree_range(&copy, "layer-card");
+    let card_range = subtree_range(&copy, "replay-layer-card");
     let layer_id = strict.paint.inh_cold_of(&strict.paint.inh_scratch[card_range.0]).snap_layer;
-    assert_ne!(layer_id, 0, "expected layer-card inside non-zero snap_layer");
+    assert_ne!(layer_id, 0, "expected replay-layer-card inside non-zero snap_layer");
 
     for (step, x) in [12.0f32, 24.0, 12.0].into_iter().enumerate() {
         for r in [&mut strict, &mut copy, &mut fresh] {
@@ -611,7 +610,7 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
         assert_eq!(strict.paint_keep_mismatches(), 0, "snap_layer step={step}: strict mismatch");
         #[cfg(debug_assertions)]
         {
-            let ci = node_idx_by_key(&strict, "layer-card");
+            let ci = node_idx_by_key(&strict, "replay-layer-card");
             let plan = strict.paint.keep.verify_shift[ci]
                 .expect("clipped/layered card in settled snap_layer should shift-reuse horizontally");
             assert_eq!(plan.snap_layer, layer_id);
@@ -621,5 +620,148 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
         assert!(copy.paint.keep.last_kept >= card_range.1 - card_range.0);
         super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("snap_layer step={step}"));
         assert_subtree_keys_match_fresh(&copy, &fresh, card_range, &format!("snap_layer step={step}"));
+    }
+}
+
+#[test]
+fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_exact() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(380.0, 560.0).child(
+            col()
+                .key("vp")
+                .size(380.0, 560.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .children((0..24).map(|i| {
+                    col()
+                        .key(format!("card-{i}"))
+                        .w(340.0)
+                        .h(100.0)
+                        .padding(8.0)
+                        .gap(4.0)
+                        .fill(rgb(0.14, 0.16, 0.20))
+                        .child(
+                            text(format!("Card {i}: truncated heading under fractional scroll"))
+                                .w(160.0)
+                                .truncate()
+                                .font(TextStyle::new(14.0, 600.0))
+                                .color(Color::WHITE),
+                        )
+                        .child(
+                            col()
+                                .w(140.0)
+                                .h(20.0)
+                                .clip_soft(0.0)
+                                .child(
+                                    text(format!("Clipped subtitle {i}"))
+                                        .font(TextStyle::new(12.0, 400.0))
+                                        .color(rgb(0.8, 0.84, 0.9)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w(180.0)
+                                .h(20.0)
+                                .gap(4.0)
+                                .opacity(0.75)
+                                .child(el().size(16.0, 16.0).fill(rgb(0.8, 0.4, 0.3)))
+                                .child(el().size(16.0, 16.0).fill(rgb(0.3, 0.8, 0.4))),
+                        )
+                })),
+        )
+    }
+
+    // Offsets chosen so `drawn * scale` lands on exact integer physical pixels while `drawn` is
+    // non-dyadic (`drawn != drawn as f32`), guaranteeing `scroll_dy_err != 0.0`,
+    // `plan.has_scroll_err == true`, and changing `scroll_dy_err` values across steps.
+    let cases: &[(f32, f64, [f64; 3])] = &[
+        (1.25, 520.8, [536.8, 553.6, 536.8]),
+        (
+            1.5,
+            520.0 + 4.0 / 3.0,
+            [536.0 + 4.0 / 3.0, 552.0 + 8.0 / 3.0, 536.0 + 4.0 / 3.0],
+        ),
+    ];
+
+    for &(scale, start_y, steps) in cases {
+        let mut strict = Runtime::new((), view, (380.0, 560.0), Env::new(true, scale));
+        let mut copy = Runtime::new((), view, (380.0, 560.0), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (380.0, 560.0), Env::new(true, scale));
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+            r.update_if(|_, tx| {
+                tx.scroll_to_instant_f64("vp", 0.0, start_y);
+                false
+            });
+            for _ in 0..4 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        copy.paint.keep.force_copy = true;
+
+        let range = subtree_range(&copy, "card-7");
+        let start_err = copy.paint.inh_cold_of(&copy.paint.inh_scratch[range.0]).scroll_dy_err;
+        assert_ne!(
+            start_err, 0.0,
+            "scale={scale}: expected non-zero scroll_dy_err at non-dyadic offset {start_y}",
+        );
+        let pre_bases: Vec<u64> = (range.0..range.1)
+            .map(|idx| copy.paint.keep.shift[idx].inh_base)
+            .collect();
+
+        for (step, target_y) in steps.into_iter().enumerate() {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant_f64("vp", 0.0, target_y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+
+            assert_eq!(
+                strict.paint_keep_mismatches(), 0,
+                "has_scroll_err scale={scale} step={step}: strict mismatch",
+            );
+            let cur_err = copy.paint.inh_cold_of(&copy.paint.inh_scratch[range.0]).scroll_dy_err;
+            assert_ne!(
+                cur_err, 0.0,
+                "has_scroll_err scale={scale} step={step}: expected non-zero scroll_dy_err",
+            );
+            #[cfg(debug_assertions)]
+            {
+                let ci = node_idx_by_key(&strict, "card-7");
+                let plan = strict.paint.keep.verify_shift[ci]
+                    .expect("interior card at fractional scale should shift-reuse");
+                assert!(
+                    plan.has_scroll_err,
+                    "scale={scale} step={step}: expected plan.has_scroll_err == true",
+                );
+                assert_ne!(plan.flags & INNER_CLIP, 0, "expected INNER_CLIP");
+                assert_ne!(plan.flags & HAS_LAYER, 0, "expected HAS_LAYER");
+            }
+            assert!(copy.paint.keep.last_kept >= range.1 - range.0);
+            super::tests::assert_matches_fresh(
+                &mut copy,
+                &mut fresh,
+                &format!("has_scroll_err scale={scale} step={step}"),
+            );
+            assert_subtree_keys_match_fresh(
+                &copy,
+                &fresh,
+                range,
+                &format!("has_scroll_err scale={scale} step={step}"),
+            );
+            for (off, idx) in (range.0..range.1).enumerate() {
+                assert_eq!(
+                    copy.paint.keep.shift[idx].inh_base, pre_bases[off],
+                    "has_scroll_err scale={scale} step={step} node={idx}: inh_base must stay unchanged",
+                );
+            }
+        }
     }
 }
