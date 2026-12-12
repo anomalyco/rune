@@ -399,7 +399,7 @@ fn parse_orientation_handles_hostile_truncated_recursive_and_zero_size_boxes_saf
 }
 
 #[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-fn inject_transforms_into_hello_avif(orig: &[u8], transforms: &[(&[u8; 4], u8)]) -> Vec<u8> {
+pub(crate) fn inject_transforms_into_hello_avif(orig: &[u8], transforms: &[(&[u8; 4], u8)]) -> Vec<u8> {
     let u32_be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as usize;
     let ftyp_len = u32_be(&orig[0..4]);
     let meta_start = ftyp_len;

@@ -403,7 +403,7 @@ pub(crate) fn decode_png_scaled(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn dct_scaled_side(full: u32, scale_eighths: u32) -> u32 {
+pub(crate) fn dct_scaled_side(full: u32, scale_eighths: u32) -> u32 {
     (full * scale_eighths).div_ceil(8)
 }
 

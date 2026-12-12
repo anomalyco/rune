@@ -123,6 +123,87 @@ pub(crate) fn decode_frame_mips(
     mip_chain_eager(w, h, &raw)
 }
 
+/// Outcome of attempting to decode only frame 0 of an animated image as straight-alpha RGBA8.
+pub(crate) enum AnimatedFirstFrame {
+    /// Bytes are not an animated format (or are a still WebP / non-APNG PNG); decode as still.
+    NotAnimated,
+    /// Decoded composited frame 0 as straight-alpha RGBA8 with its preserved [`ColorGamut`],
+    /// or failed with a definitive budget/codec error.
+    Done(Result<(u32, u32, Vec<u8>, ColorGamut), ImageError>),
+}
+
+/// Decodes only composited frame 0 of an animated GIF, animated WebP, or APNG into straight-alpha
+/// RGBA8 without building a premultiplied mip chain or decoding later frames.
+pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> AnimatedFirstFrame {
+    let Some(kind) = sniff(bytes) else { return AnimatedFirstFrame::NotAnimated; };
+    let error = |e: image::ImageError| ImageError(e.to_string());
+    let img_limits = decoder_limits(limits, true);
+    let cursor = Cursor::new(bytes);
+    let (size, icc_profile, mut frames) = match kind {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        Kind::Gif => {
+            let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(cursor) else {
+                return AnimatedFirstFrame::NotAnimated;
+            };
+            if let Err(e) = decoder.set_limits(img_limits) {
+                return AnimatedFirstFrame::Done(Err(error(e)));
+            }
+            let size = decoder.dimensions();
+            let icc_profile = decoder.icc_profile().ok().flatten();
+            (size, icc_profile, decoder.into_frames())
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        Kind::WebP => {
+            let Ok(mut decoder) = image::codecs::webp::WebPDecoder::new(cursor) else {
+                return AnimatedFirstFrame::NotAnimated;
+            };
+            if !decoder.has_animation() {
+                return AnimatedFirstFrame::NotAnimated;
+            }
+            if let Err(e) = decoder.set_limits(img_limits) {
+                return AnimatedFirstFrame::Done(Err(error(e)));
+            }
+            let size = decoder.dimensions();
+            let icc_profile = decoder.icc_profile().ok().flatten();
+            if let Err(e) = decoder.set_background_color(image::Rgba([0, 0, 0, 0])) {
+                return AnimatedFirstFrame::Done(Err(error(e)));
+            }
+            (size, icc_profile, decoder.into_frames())
+        }
+        Kind::Png => {
+            let Ok(mut decoder) = image::codecs::png::PngDecoder::with_limits(cursor, img_limits) else {
+                return AnimatedFirstFrame::NotAnimated;
+            };
+            if !decoder.is_apng().ok().unwrap_or(false) {
+                return AnimatedFirstFrame::NotAnimated;
+            }
+            let size = decoder.dimensions();
+            let icc_profile = decoder.icc_profile().ok().flatten();
+            let Ok(decoder) = decoder.apng() else {
+                return AnimatedFirstFrame::NotAnimated;
+            };
+            (size, icc_profile, decoder.into_frames())
+        }
+    };
+    let (w, h) = size;
+    if !limits.source_fits_alloc(w, h, 4) {
+        return AnimatedFirstFrame::Done(Err(too_large()));
+    }
+    let first = match frames.next() {
+        Some(Ok(frame)) => frame.into_buffer(),
+        Some(Err(e)) => return AnimatedFirstFrame::Done(Err(error(e))),
+        None => return AnimatedFirstFrame::NotAnimated,
+    };
+    let (fw, fh) = (first.width(), first.height());
+    if !limits.source_fits_alloc(fw, fh, 4) {
+        return AnimatedFirstFrame::Done(Err(too_large()));
+    }
+    let mut raw = first.into_raw();
+    let cicp = if kind == Kind::Png { icc::png_cicp_gamut(bytes) } else { None };
+    let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut raw);
+    AnimatedFirstFrame::Done(Ok((fw, fh, raw, gamut)))
+}
+
 /// The size refusal [`decode_with_limits`] returns, outlined off it.
 #[cold]
 #[inline(never)]
