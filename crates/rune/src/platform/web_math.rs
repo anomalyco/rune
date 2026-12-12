@@ -523,8 +523,8 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
                     self.scope.leave(self.state, None);
                 }
             }
-            scope.enter(&mut state, None);
-            let guard = ScopeGuard { state: &mut state, scope };
+            scope.enter(&mut *state, None);
+            let guard = ScopeGuard { state: &mut *state, scope };
             ds.restore(guard.state, bytes);
         } else {
             ds.restore(&mut state, bytes);
