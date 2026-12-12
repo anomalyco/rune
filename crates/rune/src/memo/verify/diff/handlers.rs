@@ -167,6 +167,7 @@ pub(super) fn diff_input(
         || ia.line_widgets != ib.line_widgets
         || ia.line_layouts != ib.line_layouts
         || ia.no_wrap_ranges != ib.no_wrap_ranges
+        || ia.span_styles != ib.span_styles
         || ia.rich_style != ib.rich_style
         || ia.code_block_style != ib.code_block_style
         || ia.field_menu_disabled != ib.field_menu_disabled
