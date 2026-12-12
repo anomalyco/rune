@@ -17,13 +17,13 @@ impl Renderer {
             (self.uber.outlines(), &self.stand_in, &self.image_sampler);
         self.pose
             .get_or_insert_with(|| {
-                let projection_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                let projection_buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("retained pose projection"),
                     size: POSE_PROJECTION_UNIFORM_BYTES,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
-                let target = Some(&projection_buf);
+                }));
+                let target = Some(&*projection_buf);
                 let base_bind = Self::bind_group(
                     device, layout, globals, outlines, atlas, stand_in, sampler, target,
                 );
@@ -55,7 +55,7 @@ impl Renderer {
         // Refill last range's per-page vectors in place: their capacity carries over, and the
         // stale bind groups they held are dropped by `clear` instead of by reassignment below.
         let pose = self.ensure_pose_state(device);
-        let proj_buf = pose.projection_buf.clone();
+        let proj_buf = pose.projection_buf.clone_handle();
         let mut image_binds = std::mem::take(&mut pose.image_binds);
         let mut glyph_binds = std::mem::take(&mut pose.glyph_binds);
         image_binds.clear();
@@ -84,12 +84,12 @@ impl Renderer {
                 BatchBind::Image(page) => match self.images.get(page) {
                     Some(Some((texture, _))) => {
                         let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
-                        (&mut image_binds, page, &self.atlas, texture, true, mip)
+                        (&mut image_binds, page, &*self.atlas, &**texture, true, mip)
                     }
                     _ => continue,
                 },
                 BatchBind::Glyph(page) => match self.atlas_pages.get(page) {
-                    Some((texture, _)) => (&mut glyph_binds, page, texture, texture, false, 0),
+                    Some((texture, _)) => (&mut glyph_binds, page, &**texture, &**texture, false, 0),
                     None => continue,
                 },
             };

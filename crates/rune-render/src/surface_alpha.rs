@@ -60,7 +60,7 @@ pub struct AlphaSurface {
     pub view: wgpu::TextureView,
     // Keeps the backing texture alive for view/bind; resize() reads its extent on non-wasm32.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     pipeline: wgpu::RenderPipeline,
     #[cfg(not(target_arch = "wasm32"))]
     layout: wgpu::BindGroupLayout,
@@ -150,13 +150,13 @@ impl AlphaSurface {
         }
     }
     fn target(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, size: (u32, u32))
-        -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        -> (rune_staging::OwnedTexture, wgpu::TextureView, wgpu::BindGroup) {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("premultiplied composition"),
             size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("alpha source"), layout,

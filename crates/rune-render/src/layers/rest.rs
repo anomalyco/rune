@@ -224,7 +224,7 @@ impl Renderer {
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
             pool(
                 "glyph-atlas",
-                &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes),
+                &mut std::iter::once(self.atlas.as_ref()).chain(self.atlas_pages.iter().map(|p| p.0.as_ref())).map(texture_bytes),
             ),
             {
                 let mut n = 0usize;

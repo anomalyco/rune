@@ -9,7 +9,7 @@ use super::{Wake, gpu::GpuSide};
 
 /// The GPU's hand-over frame, copied where the CPU can read it.
 pub(super) struct Readback {
-    pub(super) buffer: wgpu::Buffer,
+    pub(super) buffer: rune_staging::OwnedBuffer,
     pub(super) row: u32,
     pub(super) size: (u32, u32),
     /// The canvas's format is RGBA (the CPU paints BGRA).
@@ -23,18 +23,24 @@ impl Readback {
     /// appends `[differing, of, max]` to `globalThis.__runeDrift` once the copy is mapped.
     pub(super) fn count(self, cpu: Vec<u8>) {
         let Readback { buffer, row, size: (w, h), rgba, poll_device } = self;
-        let buffer = Rc::new(buffer);
+        let buffer = Rc::new(buffer.into_inner());
         let done = Rc::new(Cell::new(false));
         let state = PageOnly((buffer.clone(), done.clone()));
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
             let PageOnly((mapped, mark_done)) = &state;
             mark_done.set(true);
-            if result.is_err() { return; }
+            if result.is_err() {
+                mapped.destroy();
+                return;
+            }
             let (mut differing, mut max) = (0u32, 0u8);
             let mut bbox = [u32::MAX, u32::MAX, 0u32, 0u32];
             let mut worst = [0u32; 8];
             {
-                let Ok(gpu) = mapped.slice(..).get_mapped_range() else { return };
+                let Ok(gpu) = mapped.slice(..).get_mapped_range() else {
+                    mapped.destroy();
+                    return;
+                };
                 for y in 0..h as usize {
                     let g = &gpu[y * row as usize..y * row as usize + w as usize * 4];
                     let c = &cpu[y * w as usize * 4..(y + 1) * w as usize * 4];
@@ -51,6 +57,7 @@ impl Readback {
                 }
             }
             mapped.unmap();
+            mapped.destroy();
             let Ok(list) = js_sys::Reflect::get(&js_sys::global(), &"__runeDrift".into()) else { return };
             if !js_sys::Array::is_array(&list) { return; }
             let list: js_sys::Array = list.unchecked_into();

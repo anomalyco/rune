@@ -252,7 +252,7 @@ impl<T> SlotPool<T> {
 }
 
 struct GpuTarget {
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     view: wgpu::TextureView,
 }
 
@@ -329,7 +329,7 @@ impl TargetPool {
     /// Returns the underlying `wgpu::Texture` for an active slot index.
     #[must_use]
     pub fn texture(&self, slot: usize) -> Option<&wgpu::Texture> {
-        self.inner.get(slot).map(|t| &t.texture)
+        self.inner.get(slot).map(|t| t.texture.as_ref())
     }
 
     /// Returns all active slots to the warm idle pool, advances the frame generation, and prunes
@@ -356,7 +356,7 @@ fn create_gpu_target(
     height: u32,
     format: wgpu::TextureFormat,
 ) -> GpuTarget {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("grade intermediate"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
@@ -367,14 +367,14 @@ fn create_gpu_target(
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-    });
+    }));
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     GpuTarget { texture, view }
 }
 struct CachedLut {
     content_hash: u64,
     format: wgpu::TextureFormat,
-    _texture: wgpu::Texture,
+    _texture: rune_staging::OwnedTexture,
     view: wgpu::TextureView,
     last_used: u64,
 }
@@ -462,7 +462,7 @@ impl LutTextureCache {
         self.entries.push(CachedLut {
             content_hash: hash,
             format,
-            _texture: texture,
+            _texture: texture.into(),
             view,
             last_used: stamp,
         });

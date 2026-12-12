@@ -274,11 +274,11 @@ impl GradeRunner {
                 size: UNIFORM_SIZE_BYTES,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }));
+            }).into());
         }
         let buf = &self.uniform_buffers[slot];
         queue.write_buffer(buf, 0, bytemuck::bytes_of(uniforms));
-        buf.clone()
+        buf.clone_handle()
     }
 
     fn make_single_bg(

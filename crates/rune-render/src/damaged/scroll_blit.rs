@@ -174,7 +174,7 @@ const fn rect_xywh_to_i32(x: u32, y: u32, w: u32, h: u32) -> [i32; 4] {
 
 /// Lazy ping-pong backing texture paired with [`super::Retained`] during active scroll-blit bursts.
 pub struct ScrollBack {
-    pub texture: wgpu::Texture,
+    pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
     pub idle_frames: u32,
 }
@@ -220,7 +220,7 @@ impl ScrollBack {
             format: (view_format != format).then_some(view_format),
             ..Default::default()
         });
-        Self { texture, view, idle_frames: 0 }
+        Self { texture: texture.into(), view, idle_frames: 0 }
     }
 }
 

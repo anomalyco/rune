@@ -219,20 +219,20 @@ impl CompletedTimestamps {
     }
 }
 
-fn create_staging_buffer(device: &wgpu::Device) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+fn create_staging_buffer(device: &wgpu::Device) -> rune_staging::OwnedBuffer {
+    rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("rune-gpu-timer-read"),
         size: TIMESTAMP_PAIR_BYTES,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
-    })
+    }))
 }
 
 struct TimerSlot {
     phase: SlotPhase,
     generation: u64,
     signal: Arc<AtomicU64>,
-    staging: wgpu::Buffer,
+    staging: rune_staging::OwnedBuffer,
 }
 
 impl TimerSlot {
@@ -262,7 +262,7 @@ impl TimerSlot {
 /// Lazily allocated 4-slot asynchronous `wgpu::Features::TIMESTAMP_QUERY` ring.
 pub struct GpuTimestampRing {
     queries: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
+    resolve: rune_staging::OwnedBuffer,
     slots: [TimerSlot; GPU_TIMER_SLOTS],
     period_ns: f32,
     deferred_resolve: bool,
@@ -289,12 +289,12 @@ impl GpuTimestampRing {
             ty: wgpu::QueryType::Timestamp,
             count: (GPU_TIMER_SLOTS * 2) as u32,
         });
-        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+        let resolve = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rune-gpu-timer-resolve"),
             size: (GPU_TIMER_SLOTS as u64) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT,
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        });
+        }));
         let slots = std::array::from_fn(|_| TimerSlot {
             phase: SlotPhase::Idle,
             generation: 0,

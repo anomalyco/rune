@@ -110,7 +110,7 @@ pub struct CompactGlyphGpu {
     prev_styles: Vec<CompactGlyphStyle>,
     last_uploaded: rune_core::time::Instant,
     pub vertex_buffer: GrowBuffer,
-    pub style_buffer: wgpu::Buffer,
+    pub style_buffer: rune_staging::OwnedBuffer,
     pub style_bind_group: wgpu::BindGroup,
     pub(super) style_bgl: wgpu::BindGroupLayout,
     style_block_stride: u64,
@@ -157,14 +157,14 @@ impl CompactGlyphGpu {
         style_bgl: &wgpu::BindGroupLayout,
         blocks: u32,
         stride: u64,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+    ) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
         let size = u64::from(blocks.max(1)).saturating_mul(stride);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("compact glyph styles"),
             size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let bind_group = Self::style_bind(device, style_bgl, &buffer);
         (buffer, bind_group)
     }

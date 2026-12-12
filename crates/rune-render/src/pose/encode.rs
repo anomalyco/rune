@@ -52,8 +52,9 @@ impl Renderer {
         if !self.can_execute_pose_plan(&plan) || view.texture().mip_level_count() != 1 {
             return None;
         }
+        rune_staging::track_encoder(encoder);
         let proj_buf = match self.pose.as_deref() {
-            Some(pose) => pose.projection_buf.clone(),
+            Some(pose) => pose.projection_buf.clone_handle(),
             None => return None,
         };
         let proj_bytes: [u8; 16] = bytemuck::cast(plan.projection);

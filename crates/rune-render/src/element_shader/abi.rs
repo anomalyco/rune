@@ -712,7 +712,8 @@ pub fn build_base(device: &wgpu::Device) -> super::super::pipelines::cache::Elem
         view_formats: &[],
     });
     let empty_view = empty_texture.create_view(&Default::default());
-    super::super::pipelines::cache::ElementShaderBase { bind_layout, pipeline_layout, sampler, empty_view }
+    let _empty_texture = std::sync::Arc::new(rune_staging::OwnedTexture::from(empty_texture));
+    super::super::pipelines::cache::ElementShaderBase { bind_layout, pipeline_layout, sampler, _empty_texture, empty_view }
 }
 
 pub fn build_pipeline(

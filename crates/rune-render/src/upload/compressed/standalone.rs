@@ -3,7 +3,7 @@
 use rune_image::StandalonePageMeta;
 use rune_image::pixels::ImageAtlas;
 
-use super::PageTexKind;
+use super::{ImageSlotTexture, PageTexKind};
 use crate::Renderer;
 
 impl Renderer {
@@ -62,7 +62,7 @@ impl Renderer {
                     None,
                     view_mip,
                 );
-                self.images[index] = Some((uploaded.texture.clone(), bind));
+                self.images[index] = Some((ImageSlotTexture::Shared(uploaded.texture.clone()), bind));
                 self.uploads.block_images.mip_levels[index] = view_mip;
                 self.uploads.block_images.keys[index] = Some(key);
                 self.uploads.block_images.page_kinds[index] = Some(PageTexKind::Standalone);
@@ -189,7 +189,7 @@ impl Renderer {
             return false;
         }
         let view_mip = meta.mip_level - st.base_mip;
-        let tex = st.texture.clone();
+        let tex = st.texture.clone_handle();
         let same_binding = self.uploads.block_images.keys[index] == Some(key)
             && self.uploads.block_images.page_kinds[index] == Some(PageTexKind::Standalone)
             && self.uploads.block_images.mip_levels[index] == view_mip
@@ -207,7 +207,7 @@ impl Renderer {
                 None,
                 view_mip,
             );
-            self.images[index] = Some((tex, bind));
+            self.images[index] = Some((ImageSlotTexture::Shared(tex), bind));
             self.uploads.block_images.mip_levels[index] = view_mip;
             self.uploads.block_images.keys[index] = Some(key);
             self.uploads.block_images.page_kinds[index] = Some(PageTexKind::Standalone);

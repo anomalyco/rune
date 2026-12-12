@@ -642,12 +642,12 @@ pub(super) fn encode_gpu_frame(
     if prepared.readback && side.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
         let (width, height) = (side.config.width, side.config.height);
         let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = side.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = rune_staging::OwnedBuffer::from(side.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rune hand-over readback"),
             size: u64::from(row) * u64::from(height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        });
+        }));
         prepared.encoder.copy_texture_to_buffer(
             prepared.frame.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {

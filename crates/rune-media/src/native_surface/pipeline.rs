@@ -291,7 +291,7 @@ struct Prepared {
     wait_encoded: std::sync::atomic::AtomicBool,
     before: u32,
     bind: wgpu::BindGroup,
-    uniform: wgpu::Buffer,
+    uniform: rune_staging::OwnedBuffer,
     /// Last uniform bytes uploaded to `uniform` and the `Staging::lost()` generation at upload
     /// time, so identical frames skip redundant GPU writes while staying coherent with
     /// `SurfaceRenderer::target` viewport updates and dropped staging encoders.

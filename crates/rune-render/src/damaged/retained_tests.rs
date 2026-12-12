@@ -869,7 +869,7 @@ fn test_retained(device: &wgpu::Device, size: (u32, u32), label: &'static str) -
     });
     let view = texture.create_view(&Default::default());
     Retained {
-        texture,
+        texture: texture.into(),
         view,
         view_format: format,
         blit_bind: None,

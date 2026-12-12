@@ -138,7 +138,7 @@ fn apple_tbdr_resize_above_32_mib_retires_existing_retained_texture_to_cold() {
     let view = tex.create_view(&Default::default());
     let mut st = RetainedState::Cold;
     st.install(Retained {
-        texture: tex,
+        texture: tex.into(),
         view,
         view_format: OFFSCREEN_FORMAT,
         blit_bind: None,
@@ -173,7 +173,7 @@ fn retained_behind_expires_to_cold_after_threshold_and_resets_on_recovery() {
     let view = tex.create_view(&Default::default());
     let mut st = RetainedState::Cold;
     st.install(Retained {
-        texture: tex,
+        texture: tex.into(),
         view,
         view_format: OFFSCREEN_FORMAT,
         blit_bind: None,
@@ -597,7 +597,7 @@ fn retained_state_machine_idle_and_active_trim_retire_allocated_textures() {
         });
         let view = texture.create_view(&Default::default());
         Retained {
-            texture,
+            texture: texture.into(),
             view,
             view_format: OFFSCREEN_FORMAT,
             blit_bind: None,
@@ -919,7 +919,7 @@ fn retained_behind_threshold_depends_on_viewport_bytes_and_policy() {
         let view = texture.create_view(&Default::default());
         let mut state = RetainedState::Cold;
         state.install(Retained {
-            texture,
+            texture: texture.into(),
             view,
             view_format: OFFSCREEN_FORMAT,
             blit_bind: None,

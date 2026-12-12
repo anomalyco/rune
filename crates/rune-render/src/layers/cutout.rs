@@ -93,14 +93,14 @@ fn make_uniform_slab(
     layout: &wgpu::BindGroupLayout,
     stride: u32,
     capacity: usize,
-) -> (wgpu::Buffer, wgpu::BindGroup) {
+) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
     let size = (u64::from(stride) * capacity.max(1) as u64).max(size_of::<InlineCutoutUniforms>() as u64);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("inline cutout uniforms"),
         size,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
+    }));
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("inline cutout bind group"),
         layout,
@@ -124,7 +124,7 @@ pub struct InlineCutoutPipelines {
     entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
-    uniforms: wgpu::Buffer,
+    uniforms: rune_staging::OwnedBuffer,
     pub bind_group: wgpu::BindGroup,
     upload_meta: super::descriptor::SlotMeta,
 }

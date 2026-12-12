@@ -38,7 +38,7 @@ pub struct Check {
     device: wgpu::Device,
     size: (u32, u32),
     format: wgpu::TextureFormat,
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     view: wgpu::TextureView,
     kept: rune_staging::Readback,
     whole: rune_staging::Readback,
@@ -51,7 +51,7 @@ pub struct Check {
 
 impl Check {
     fn new(device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat, view_format: wgpu::TextureFormat) -> Check {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("loop pixel check"),
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -60,7 +60,7 @@ impl Check {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[view_format],
-        });
+        }));
         let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
         let kept = rune_staging::Readback::new(device, "loop pixel check: kept", size.0, size.1, 4);
         let whole = rune_staging::Readback::new(device, "loop pixel check: whole", size.0, size.1, 4);

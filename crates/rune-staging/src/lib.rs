@@ -16,6 +16,7 @@ mod buffer;
 mod direct;
 pub mod health;
 mod oversized;
+mod owned;
 mod ring;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,10 @@ pub use buffer::unpad_rows;
 pub use direct::{
     Direct, DirectCopyTextureRows, DirectTexture, DirectTextureRect, set_direct,
     set_direct_copy_texture_rows, set_direct_texture, set_direct_texture_rect,
+};
+pub use owned::{
+    OwnedBuffer, OwnedTexture, encoder_key, flush_retired_for_encoder, retire_buffer,
+    retire_texture, track_encoder,
 };
 pub use trim::StagingResidency;
 
