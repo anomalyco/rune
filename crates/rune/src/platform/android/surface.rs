@@ -233,6 +233,38 @@ pub(super) fn can_offload_present(
     backend == wgpu::Backend::Vulkan && submits_plainly && !gpu_lost
 }
 
+/// Resolves the effective [`crate::PrewarmEffects`] for an Android renderer attached to an adapter.
+///
+/// - Software CPU adapters (`DeviceType::Cpu`, e.g. SwiftShader) always skip speculative effect
+///   prewarming (`PrewarmEffects::NONE`), matching desktop `host_prewarm_effects`.
+/// - Apps that explicitly configured `App::prewarm_effects` / `WindowSpec::prewarm_effects`
+///   (including explicit opt-out via `false` / `PrewarmEffects::NONE`) keep their explicit choice
+///   on non-CPU adapters.
+/// - On Android hardware Vulkan (`Backend::Vulkan`, non-`Cpu`) when the app did not explicitly
+///   configure `prewarm_effects`, defaults to `PrewarmEffects::ALL` so `Isolation`, `Affine`,
+///   `Mask`, `LayerBlur`, `BlurAtlas`, `ScrollFadeBlur`, and `BackdropBlur` warm off-thread after
+///   Frame 1 before startup `ShaderModule`s drop.
+/// - GLES fallback (`Backend::Gl`) preserves `requested` to avoid single-context EGL contention.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) const fn resolve_android_prewarm_effects(
+    requested: crate::PrewarmEffects,
+    explicit: bool,
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+) -> crate::PrewarmEffects {
+    if matches!(device_type, wgpu::DeviceType::Cpu) {
+        return crate::PrewarmEffects::NONE;
+    }
+    if explicit || !requested.is_empty() {
+        return requested;
+    }
+    if matches!(backend, wgpu::Backend::Vulkan) {
+        crate::PrewarmEffects::ALL
+    } else {
+        requested
+    }
+}
+
 /// Whether the current surface frame may offload submit/present to `PresentWorker`.
 ///
 /// The first frame on every newly attached `ANativeWindow` (`surface_presented == false`) submits
@@ -650,7 +682,13 @@ impl AndroidSurface {
     }
 
     /// Creates a per-page [`Renderer`] sharing this surface's [`Gpu`] device.
-    pub(crate) fn new_renderer(&self, rt: &mut RuntimeCore) -> Result<Renderer, String> {
+    pub(crate) fn new_renderer(
+        &self,
+        rt: &mut RuntimeCore,
+        prewarm_effects: crate::PrewarmEffects,
+        prewarm_effects_explicit: bool,
+        prewarm_shaders: &[crate::ShaderSpec],
+    ) -> Result<Renderer, String> {
         let target_format = self.surface.as_ref()
             .map_or(wgpu::TextureFormat::Rgba8Unorm, |a| crate::window::blend_target(a.config.format, rt.srgb_blend()));
         let mut renderer = match super::prewarm::take_renderer(&self.gpu, target_format) {
@@ -658,6 +696,15 @@ impl AndroidSurface {
             None => Renderer::try_new(&self.gpu.device, target_format)?,
         };
         renderer.attach_gpu(&self.gpu);
+        let info = self.gpu.adapter.get_info();
+        renderer.set_frame_wake(rt.live_wake());
+        renderer.set_prewarm_effects(resolve_android_prewarm_effects(
+            prewarm_effects,
+            prewarm_effects_explicit,
+            info.backend,
+            info.device_type,
+        ));
+        renderer.set_prewarm_shaders(prewarm_shaders.iter().cloned());
         rt.set_outline_gliding(self.gpu.outline_gliding());
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut renderer, target_format, rt);
         Ok(renderer)

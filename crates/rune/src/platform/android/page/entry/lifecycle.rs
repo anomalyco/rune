@@ -631,7 +631,12 @@ impl<S: 'static> TypedPage<S> {
                 core.invalidate_text_atlas();
                 core.images.invalidate();
             }
-            let renderer = surface.new_renderer(rt.core_mut())?;
+            let renderer = surface.new_renderer(
+                rt.core_mut(),
+                self.prewarm_effects,
+                self.prewarm_effects_explicit,
+                &self.prewarm_shaders,
+            )?;
             self.renderer = Some(renderer);
             self.damage.reset();
             self.renderer_generation = generation;
@@ -651,6 +656,10 @@ impl<S: 'static> TypedPage<S> {
         let outcome = rt.with_runtime_mut(|rt| {
             surface.draw_page(renderer, damage, clock, &mut self.compositor, rt, target, capture_sink)
         });
+        surface.apply_prewarm_shaders(renderer, rt.core_mut(), Some(&mut self.prewarm_shaders));
+        if renderer.prewarm_shaders() != self.prewarm_shaders.as_slice() {
+            self.prewarm_shaders = renderer.prewarm_shaders().to_vec();
+        }
         self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]

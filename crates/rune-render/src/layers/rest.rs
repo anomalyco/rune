@@ -657,7 +657,12 @@ impl Renderer {
         let now = rune_core::time::now();
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
         if !self.trim_unfocused_resources(now) {
-            self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
+            self.layers.trim_spare_aged(
+                stamp,
+                self.layers.spare_policy.trim_grace_frames,
+                WARM_SPARE_TARGETS,
+                warm_spare_bytes(bpp),
+            );
         }
         self.prune_images(images);
         self.trim_layer_slabs();

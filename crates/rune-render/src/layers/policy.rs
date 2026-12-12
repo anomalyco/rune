@@ -94,21 +94,38 @@ pub const IGPU_MAX_SPARE_TARGETS: usize = 6;
 /// (`16` frames instead of waiting `120` drawn frames).
 pub const IGPU_EXCESS_SPARE_GRACE_FRAMES: u64 = 16;
 
+/// Spare layer target pool ceiling at 8 B/px on mobile TBDR GPUs (Android / iOS hardware GPUs:
+/// `32 MiB` at 8 B/px HDR, `16 MiB` at 4 B/px SDR via [`SparePolicy::max_bytes_for_bpp`]).
+///
+/// Fits a full-screen 3× mobile sheet or detail target (e.g. `1220×2712` -> `1280×2752`
+/// bucketed = `13.44 MiB` SDR) so repeated sheet open/dismiss recycles from [`Layers::spare`]
+/// without synchronous `vkCreateImage` allocations, while `give_back()` / `onTrimMemory` /
+/// backgrounding still releases spares immediately.
+pub const MOBILE_TBDR_SPARE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum spare layer targets kept on mobile TBDR GPUs ([`SparePolicy::MOBILE_TBDR`]).
+pub const MOBILE_TBDR_MAX_SPARE_TARGETS: usize = 3;
+/// Drawn frames an unused spare target stays warm while foregrounded on mobile TBDR GPUs
+/// (`360` frames ≈ `3 s` at `120 Hz`, `6 s` at `60 Hz`; released immediately on `give_back()`).
+pub const MOBILE_TBDR_SPARE_GRACE_FRAMES: u64 = 360;
+
 /// Scales [`SPARE_BYTES`] proportionally to `bpp` (8 MiB at 4 B/px SDR, 16 MiB at 8 B/px HDR).
 #[inline]
 pub const fn spare_bytes_for_bpp(bpp: u64) -> u64 {
     (SPARE_BYTES / BUDGET_REF_BPP).saturating_mul(bpp)
 }
 
-/// Device-tier spare layer pool retention policy (`DeviceType::IntegratedGpu` vs discrete/other).
+/// Device-tier spare layer pool retention policy (`DeviceType::IntegratedGpu` vs mobile TBDR vs
+/// discrete/other).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SparePolicy {
     /// Maximum parked spare targets kept in [`Layers::spare`].
     pub max_targets: usize,
     /// Reference spare pool byte ceiling at [`BUDGET_REF_BPP`] (`8 B/px`).
     pub max_bytes_at_ref_bpp: u64,
+    /// Drawn frames an unused spare target stays warm before frame-cadence expiry evicts it.
+    pub trim_grace_frames: u64,
     /// Drawn frames before spares exceeding `WARM_SPARE_TARGETS` are trimmed on frame cadence
-    /// (`None` uses only the standard `SPARE_TRIM_GRACE_FRAMES` expiry).
+    /// (`None` uses only [`Self::trim_grace_frames`] expiry).
     pub excess_trim_grace_frames: Option<u64>,
 }
 
@@ -117,19 +134,32 @@ impl SparePolicy {
     pub const STANDARD: Self = Self {
         max_targets: MAX_SPARE_TARGETS,
         max_bytes_at_ref_bpp: SPARE_BYTES,
+        trim_grace_frames: rest::SPARE_TRIM_GRACE_FRAMES,
         excess_trim_grace_frames: None,
     };
 
-    /// Tighter retention policy for integrated GPUs (`DeviceType::IntegratedGpu`): caps spares to
-    /// `6` targets / `2 MiB` (at 4 B/px SDR; `4 MiB` at 8 B/px HDR) and trims spares above
-    /// `WARM_SPARE_TARGETS` (`4`) after `16` drawn frames.
+    /// Tighter retention policy for desktop integrated GPUs (`DeviceType::IntegratedGpu`): caps
+    /// spares to `6` targets / `2 MiB` (at 4 B/px SDR; `4 MiB` at 8 B/px HDR) and trims spares
+    /// above `WARM_SPARE_TARGETS` (`4`) after `16` drawn frames.
     pub const INTEGRATED_GPU: Self = Self {
         max_targets: IGPU_MAX_SPARE_TARGETS,
         max_bytes_at_ref_bpp: IGPU_SPARE_BYTES,
+        trim_grace_frames: rest::SPARE_TRIM_GRACE_FRAMES,
         excess_trim_grace_frames: Some(IGPU_EXCESS_SPARE_GRACE_FRAMES),
     };
 
-    /// Selects the spare retention policy for `device_type`.
+    /// Mobile TBDR retention policy for Android and iOS hardware GPUs: keeps up to `3` spare
+    /// targets within `16 MiB` at 4 B/px SDR (`32 MiB` at 8 B/px HDR) across a `360`-frame
+    /// foreground grace window so full-screen sheets and detail transitions recycle without
+    /// synchronous image allocation, while releasing immediately on `give_back()`.
+    pub const MOBILE_TBDR: Self = Self {
+        max_targets: MOBILE_TBDR_MAX_SPARE_TARGETS,
+        max_bytes_at_ref_bpp: MOBILE_TBDR_SPARE_BYTES,
+        trim_grace_frames: MOBILE_TBDR_SPARE_GRACE_FRAMES,
+        excess_trim_grace_frames: None,
+    };
+
+    /// Selects the desktop spare retention policy for `device_type`.
     #[inline]
     pub const fn for_device_type(device_type: wgpu::DeviceType) -> Self {
         match device_type {
@@ -138,8 +168,38 @@ impl SparePolicy {
         }
     }
 
+    /// Selects the spare retention policy for `info` on the current build target.
+    ///
+    /// Mobile hardware GPUs on Android and iOS select [`Self::MOBILE_TBDR`] even when the driver
+    /// reports [`wgpu::DeviceType::IntegratedGpu`] (as Qualcomm Adreno, ARM Mali/Immortalis, and
+    /// Apple A-series GPUs do). Desktop integrated GPUs keep [`Self::INTEGRATED_GPU`] (`2 MiB`
+    /// SDR cap), and software/virtual adapters stay on [`Self::STANDARD`].
+    #[inline]
+    pub fn for_adapter_info(info: &wgpu::AdapterInfo) -> Self {
+        Self::for_adapter_info_for_target(info, cfg!(any(target_os = "android", target_os = "ios")))
+    }
+
+    /// Pure policy selector parameterized by `is_mobile_os` so unit tests on every host OS can
+    /// verify Android/iOS mobile hardware GPU selection alongside desktop iGPU and discrete GPUs.
+    #[inline]
+    pub fn for_adapter_info_for_target(info: &wgpu::AdapterInfo, is_mobile_os: bool) -> Self {
+        if is_mobile_os {
+            return match info.device_type {
+                wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu => {
+                    Self::MOBILE_TBDR
+                }
+                wgpu::DeviceType::Other if rune_gpu::present_policy::is_mobile_gpu(info) => {
+                    Self::MOBILE_TBDR
+                }
+                _ => Self::STANDARD,
+            };
+        }
+        Self::for_device_type(info.device_type)
+    }
+
     /// Scales [`Self::max_bytes_at_ref_bpp`] proportionally to `bpp` (`2 MiB` at 4 B/px SDR and
-    /// `4 MiB` at 8 B/px HDR on integrated GPUs; `8 MiB` / `16 MiB` on discrete GPUs).
+    /// `4 MiB` at 8 B/px HDR on desktop integrated GPUs; `16 MiB` / `32 MiB` on mobile TBDR
+    /// GPUs; `8 MiB` / `16 MiB` on discrete GPUs).
     #[inline]
     pub const fn max_bytes_for_bpp(self, bpp: u64) -> u64 {
         (self.max_bytes_at_ref_bpp / BUDGET_REF_BPP).saturating_mul(bpp)

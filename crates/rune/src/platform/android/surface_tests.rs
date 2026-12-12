@@ -709,3 +709,135 @@ fn report_android_backend_fallback_emits_degraded_gpu_adapter_fallback_diagnosti
     assert!(list[0].3.contains("Backends(GL)"), "{}", list[0].3);
     assert!(list[0].3.contains("the GPU device was lost"), "{}", list[0].3);
 }
+
+#[test]
+fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_opt_out() {
+    use super::resolve_android_prewarm_effects;
+    use crate::PrewarmEffects;
+    use wgpu::{Backend, DeviceType};
+
+    // Unconfigured app defaults to PrewarmEffects::ALL on Android hardware Vulkan.
+    for dt in [
+        DeviceType::IntegratedGpu,
+        DeviceType::DiscreteGpu,
+        DeviceType::Other,
+        DeviceType::VirtualGpu,
+    ] {
+        assert_eq!(
+            resolve_android_prewarm_effects(PrewarmEffects::NONE, false, Backend::Vulkan, dt),
+            PrewarmEffects::ALL,
+            "unconfigured Android Vulkan ({dt:?}) must default to PrewarmEffects::ALL",
+        );
+    }
+
+    // Explicit opt-out (`prewarm_effects(false)` / `PrewarmEffects::NONE`) is honored.
+    assert_eq!(
+        resolve_android_prewarm_effects(
+            PrewarmEffects::NONE,
+            true,
+            Backend::Vulkan,
+            DeviceType::IntegratedGpu,
+        ),
+        PrewarmEffects::NONE,
+    );
+
+    // Explicit subset is preserved on both Vulkan and GLES hardware.
+    let subset = PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR;
+    assert_eq!(
+        resolve_android_prewarm_effects(subset, true, Backend::Vulkan, DeviceType::IntegratedGpu),
+        subset,
+    );
+    assert_eq!(
+        resolve_android_prewarm_effects(subset, true, Backend::Gl, DeviceType::IntegratedGpu),
+        subset,
+    );
+
+    // GLES fallback keeps default NONE when unconfigured to avoid single-context EGL contention.
+    assert_eq!(
+        resolve_android_prewarm_effects(
+            PrewarmEffects::NONE,
+            false,
+            Backend::Gl,
+            DeviceType::IntegratedGpu,
+        ),
+        PrewarmEffects::NONE,
+    );
+
+    // Software CPU adapters (e.g. SwiftShader) always skip speculative effect prewarm.
+    for (req, explicit) in [
+        (PrewarmEffects::NONE, false),
+        (PrewarmEffects::ALL, true),
+        (subset, true),
+    ] {
+        assert_eq!(
+            resolve_android_prewarm_effects(req, explicit, Backend::Vulkan, DeviceType::Cpu),
+            PrewarmEffects::NONE,
+        );
+    }
+}
+
+#[test]
+fn android_page_entry_preserves_prewarm_effects_and_prewarm_shaders() {
+    use crate::platform::android::page::PageEntry;
+    use crate::runtime::{SharedState, SharedWindowDefaults};
+    use crate::window::WindowHandle;
+    use crate::{App, AppSpec, PrewarmEffects, ShaderSpec, SharedWindowSpec, WindowSpec, el};
+
+    let shader_a = ShaderSpec::new(
+        "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }",
+    );
+    let shader_b = ShaderSpec::new(
+        "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv) * 0.5; }",
+    );
+    let mk_spec = || AppSpec::new("Test", (360.0, 800.0), || (), |_, _| el());
+
+    // 1. Default WindowSpec: unconfigured prewarm_effects (explicit == false) and empty shaders.
+    let default_entry = PageEntry::from_spec(WindowSpec::new("root", mk_spec()), None, false);
+    assert_eq!(default_entry.0.prewarm_effects(), (PrewarmEffects::NONE, false));
+    assert!(default_entry.0.prewarm_shaders().is_empty());
+
+    // 2. Explicit opt-out (`prewarm_effects(false)`) preserves explicit == true.
+    let opt_out = WindowSpec::new("opt-out", mk_spec()).prewarm_effects(false);
+    let opt_out_entry = PageEntry::from_spec(opt_out, None, false);
+    assert_eq!(opt_out_entry.0.prewarm_effects(), (PrewarmEffects::NONE, true));
+
+    // 3. Explicit subset + custom prewarm_shaders survive PageEntry::from_spec (deduped).
+    let subset = PrewarmEffects::ISOLATION | PrewarmEffects::LAYER_BLUR;
+    let configured = WindowSpec::new("configured", mk_spec())
+        .prewarm_effects(subset)
+        .prewarm_shaders([shader_a.clone(), shader_a.clone(), shader_b.clone()]);
+    let configured_entry = PageEntry::from_spec(configured, None, false);
+    assert_eq!(configured_entry.0.prewarm_effects(), (subset, true));
+    assert_eq!(
+        configured_entry.0.prewarm_shaders(),
+        &[shader_a.clone(), shader_b.clone()],
+    );
+
+    // 4. Shared secondary page inherits App defaults and honors per-window shader overrides.
+    let app = App::new(mk_spec())
+        .prewarm_effects(PrewarmEffects::BACKDROP_BLUR)
+        .prewarm_shaders([shader_a.clone()]);
+    let shared_state = SharedState::new(());
+    shared_state.set_defaults(SharedWindowDefaults::from_app(&app));
+
+    let inherited_spec =
+        SharedWindowSpec::new("sec-inherit", "Sec", (360.0, 800.0), |_: &(), _| el());
+    let inherited = PageEntry::from_shared_spec(
+        inherited_spec,
+        std::rc::Rc::clone(&shared_state),
+        WindowHandle::new("sec-inherit"),
+    );
+    assert_eq!(inherited.0.prewarm_effects(), (PrewarmEffects::BACKDROP_BLUR, true));
+    assert_eq!(inherited.0.prewarm_shaders(), &[shader_a]);
+
+    let override_spec =
+        SharedWindowSpec::new("sec-override", "Sec", (360.0, 800.0), |_: &(), _| el())
+            .prewarm_shaders([shader_b.clone()]);
+    let overridden = PageEntry::from_shared_spec(
+        override_spec,
+        shared_state,
+        WindowHandle::new("sec-override"),
+    );
+    assert_eq!(overridden.0.prewarm_effects(), (PrewarmEffects::BACKDROP_BLUR, true));
+    assert_eq!(overridden.0.prewarm_shaders(), &[shader_b]);
+}

@@ -223,6 +223,10 @@ pub(super) trait AndroidPage {
     fn has_focus(&self) -> bool;
     #[cfg(test)]
     fn runtime_core(&self) -> Option<&RuntimeCore>;
+    #[cfg(test)]
+    fn prewarm_effects(&self) -> (crate::PrewarmEffects, bool);
+    #[cfg(test)]
+    fn prewarm_shaders(&self) -> &[crate::ShaderSpec];
 }
 
 impl<S: 'static> AndroidPage for TypedPage<S> {
@@ -767,5 +771,15 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     #[cfg(test)]
     fn runtime_core(&self) -> Option<&RuntimeCore> {
         self.rt.as_ref().map(HostRuntime::core)
+    }
+
+    #[cfg(test)]
+    fn prewarm_effects(&self) -> (crate::PrewarmEffects, bool) {
+        (self.prewarm_effects, self.prewarm_effects_explicit)
+    }
+
+    #[cfg(test)]
+    fn prewarm_shaders(&self) -> &[crate::ShaderSpec] {
+        &self.prewarm_shaders
     }
 }

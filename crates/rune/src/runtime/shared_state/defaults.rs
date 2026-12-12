@@ -24,6 +24,8 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) unfocused_period: Option<std::time::Duration>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) prewarm_effects_explicit: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) prewarm_shaders: Vec<crate::ShaderSpec>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -54,6 +56,7 @@ impl Default for SharedWindowDefaults {
             ambient_period: None,
             unfocused_period: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_effects_explicit: false,
             prewarm_shaders: Vec::new(),
             gpu_loss_policy: crate::GpuLossPolicy::Recover,
             #[cfg(not(target_arch = "wasm32"))]
@@ -84,6 +87,7 @@ impl SharedWindowDefaults {
             ambient_period: app.ambient_period,
             unfocused_period: app.unfocused_period,
             prewarm_effects: app.prewarm_effects,
+            prewarm_effects_explicit: app.prewarm_effects_explicit,
             prewarm_shaders: app.prewarm_shaders.clone(),
             gpu_loss_policy: app.gpu_loss_policy,
             #[cfg(not(target_arch = "wasm32"))]

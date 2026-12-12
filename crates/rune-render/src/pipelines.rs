@@ -239,7 +239,7 @@ impl Renderer {
             count: 0,
             span_run_policy: crate::draw::SpanRunPolicy::for_backend(adapter_info.backend),
             layers: super::layers::Layers::with_spare_policy(
-                super::layers::SparePolicy::for_device_type(adapter_info.device_type),
+                super::layers::SparePolicy::for_adapter_info(&adapter_info),
             ),
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),

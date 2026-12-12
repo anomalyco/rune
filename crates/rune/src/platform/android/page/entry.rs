@@ -100,6 +100,8 @@ impl PageEntry {
         let exclude_from_capture = app.exclude_from_capture.unwrap_or(false);
         let keep_running = app.keep_running || secondary;
         let color_scheme = app.color_scheme;
+        let prewarm_effects = app.prewarm_effects;
+        let prewarm_effects_explicit = app.prewarm_effects_explicit;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
@@ -112,6 +114,7 @@ impl PageEntry {
         let on_share = app.on_share.take();
         let saved_state = std::mem::take(&mut app.saved_state);
         let shared_defaults = SharedWindowDefaults::from_app(&app);
+        let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let shared_state = app.shared_state.take();
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
         let pending = match shared_state {
@@ -140,6 +143,9 @@ impl PageEntry {
             inspect_deny_input,
             exclude_from_capture,
             color_scheme,
+            prewarm_effects,
+            prewarm_effects_explicit,
+            prewarm_shaders,
             handle,
             shared,
             shared_waker: Arc::new(|| {}),
@@ -207,6 +213,12 @@ impl PageEntry {
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
         let defaults = shared_state.defaults();
+        let prewarm_effects = defaults.prewarm_effects;
+        let prewarm_effects_explicit = defaults.prewarm_effects_explicit;
+        let prewarm_shaders = spec
+            .prewarm_shaders
+            .take()
+            .unwrap_or_else(|| defaults.prewarm_shaders.clone());
         Self(Box::new(TypedPage {
             key,
             keep_running,
@@ -216,6 +228,9 @@ impl PageEntry {
             inspect_deny_input,
             exclude_from_capture: false,
             color_scheme,
+            prewarm_effects,
+            prewarm_effects_explicit,
+            prewarm_shaders,
             handle,
             shared: Arc::default(),
             shared_waker: Arc::new(|| {}),
@@ -295,6 +310,12 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) inspect_deny_input: bool,
     pub(super) exclude_from_capture: bool,
     color_scheme: ColorScheme,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_effects: crate::PrewarmEffects,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_effects_explicit: bool,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_shaders: Vec<crate::ShaderSpec>,
     pub(super) handle: WindowHandle,
     shared: Arc<Shared<S>>,
     shared_waker: Waker,
