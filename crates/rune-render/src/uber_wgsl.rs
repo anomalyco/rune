@@ -37,12 +37,26 @@ pub fn glyph_compact() -> &'static str {
     COMPACT.get_or_init(|| [CLIP, "\n", GLYPH_COMPACT].concat()).as_str()
 }
 
+/// Standalone SIMD32 unfaded 24 B compact gray-glyph WGSL (`glyph_compact_unfaded.wgsl`, no `clip.wgsl`).
+pub fn glyph_compact_unfaded() -> &'static str {
+    GLYPH_COMPACT_UNFADED
+}
+
 /// Specialized 24 B compact dual-source LCD-glyph WGSL (`enable dual_source_blending;` +
 /// `clip.wgsl` + `glyph_compact_lcd.wgsl`).
 pub fn glyph_compact_lcd() -> &'static str {
     static COMPACT_LCD: OnceLock<String> = OnceLock::new();
     COMPACT_LCD
         .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_COMPACT_LCD].concat())
+        .as_str()
+}
+
+/// Standalone SIMD32 unfaded 24 B compact dual-source LCD-glyph WGSL (`enable dual_source_blending;`
+/// + `glyph_compact_lcd_unfaded.wgsl`, no `clip.wgsl`).
+pub fn glyph_compact_lcd_unfaded() -> &'static str {
+    static COMPACT_LCD_UNFADED: OnceLock<String> = OnceLock::new();
+    COMPACT_LCD_UNFADED
+        .get_or_init(|| ["enable dual_source_blending;\n", GLYPH_COMPACT_LCD_UNFADED].concat())
         .as_str()
 }
 
@@ -80,7 +94,9 @@ pub fn vulkan_shader_fingerprint() -> String {
         RECT_OPAQUE,
         RECT_FAST,
         GLYPH_COMPACT,
+        GLYPH_COMPACT_UNFADED,
         GLYPH_COMPACT_LCD,
+        GLYPH_COMPACT_LCD_UNFADED,
         GLYPH_LCD_ATLAS,
         LAYER_BLUR,
         BLUR_ATLAS,

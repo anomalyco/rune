@@ -170,6 +170,7 @@ fn planner_packs_lcd_and_faded_runs_preserving_fade_and_falling_back_without_dua
             style_block: 0,
             page: 0,
             is_lcd: true,
+            unfaded: false,
         },
     );
     assert_eq!(plan.styles.len(), 2, "distinct fades must occupy distinct style entries");
@@ -309,16 +310,16 @@ fn run_kind_and_draw_segment_separate_lcd_atlas_from_outline_and_propagate_is_lc
     }
 
     let runs = [
-        CompactGlyphRun { wide_start: 0, wide_end: 10, compact_start: 0, style_block: 0, page: 0, is_lcd: false },
-        CompactGlyphRun { wide_start: 10, wide_end: 22, compact_start: 10, style_block: 0, page: 0, is_lcd: true },
+        CompactGlyphRun { wide_start: 0, wide_end: 10, compact_start: 0, style_block: 0, page: 0, is_lcd: false, unfaded: true },
+        CompactGlyphRun { wide_start: 10, wide_end: 22, compact_start: 10, style_block: 0, page: 0, is_lcd: true, unfaded: false },
     ];
     let mut segs = Vec::new();
     for_each_draw_segment(4..18, &runs, |s| segs.push(s));
     assert_eq!(
         segs,
         vec![
-            DrawSegment::Compact { wide: 4..10, compact: 4..10, style_block: 0, is_lcd: false },
-            DrawSegment::Compact { wide: 10..18, compact: 10..18, style_block: 0, is_lcd: true },
+            DrawSegment::Compact { wide: 4..10, compact: 4..10, style_block: 0, is_lcd: false, unfaded: true },
+            DrawSegment::Compact { wide: 10..18, compact: 10..18, style_block: 0, is_lcd: true, unfaded: false },
         ],
     );
 }
@@ -375,4 +376,79 @@ fn planner_packs_three_page_lcd_runs_and_copy_src_enables_webgpu_only() {
         !crate::fill::backend_atlas_copy_src(wgpu::Backend::Metal),
         "Apple Metal must keep COPY_SRC disabled for MTLStorageMode::Shared",
     );
+}
+
+#[test]
+fn unfaded_run_tracking_and_standalone_wgsl_validation() {
+    let clip = [0.0, 0.0, 200.0, 120.0];
+    let fade = pack_fade([10.0, 0.0, 10.0, 0.0], clip, clip);
+
+    // Plain unfaded gray + plain unfaded LCD + mixed-fade gray + mixed-fade LCD.
+    let mut scene = Vec::new();
+    for i in 0..10 {
+        scene.push(gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4]));
+    }
+    scene.push(rect_inst(0.0));
+    for i in 0..10 {
+        scene.push(lcd_atlas_glyph(i as f32 * 8.0, 16.0, 0, [1.0; 4]));
+    }
+    scene.push(rect_inst(16.0));
+    for i in 0..10 {
+        let mut g = gray_glyph(i as f32 * 8.0, 32.0, 0, [1.0; 4]);
+        if i == 9 {
+            g.clip = clip;
+            g.fade = fade;
+        }
+        scene.push(g);
+    }
+    scene.push(rect_inst(32.0));
+    for i in 0..10 {
+        let mut g = lcd_atlas_glyph(i as f32 * 8.0, 48.0, 0, [1.0; 4]);
+        if i == 0 {
+            g.clip = clip;
+            g.fade = fade;
+        }
+        scene.push(g);
+    }
+
+    let mut plan = CompactGlyphPlan::default();
+    plan.pack_with_lcd(&scene, true);
+    assert_eq!(plan.runs.len(), 4);
+    assert!(plan.runs[0].unfaded && !plan.runs[0].is_lcd, "plain gray run must be unfaded");
+    assert!(plan.runs[1].unfaded && plan.runs[1].is_lcd, "plain LCD run must be unfaded");
+    assert!(!plan.runs[2].unfaded && !plan.runs[2].is_lcd, "any faded glyph must clear unfaded on gray run");
+    assert!(!plan.runs[3].unfaded && plan.runs[3].is_lcd, "any faded glyph must clear unfaded on LCD run");
+
+    // Incremental pack_from_with_lcd flipping one glyph to unfaded must match fresh pack bit-for-bit.
+    let mut edited = scene.clone();
+    edited[22 + 9].fade = [0; 4];
+    let retained = plan.pack_from_with_lcd(&edited, 22 + 9, true);
+    assert_eq!(retained, 20, "first two runs stay retained");
+    let mut fresh = CompactGlyphPlan::default();
+    fresh.pack_with_lcd(&edited, true);
+    assert_eq!(plan.runs, fresh.runs);
+    assert!(plan.runs[2].unfaded, "cleared fade must flip run back to unfaded");
+
+    // Standalone unfaded WGSL shaders must omit clip_alpha_stops and validate cleanly via Naga.
+    let gray_src = crate::uber_wgsl::glyph_compact_unfaded();
+    assert!(!gray_src.contains("clip_alpha_stops"), "unfaded gray shader must omit clip.wgsl");
+    assert!(!gray_src.contains("@location(4)"), "unfaded gray shader must omit fade varying");
+    let gray_mod = naga::front::wgsl::parse_str(gray_src).expect("parse glyph_compact_unfaded");
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&gray_mod)
+    .expect("validate glyph_compact_unfaded");
+
+    let lcd_src = crate::uber_wgsl::glyph_compact_lcd_unfaded();
+    assert!(!lcd_src.contains("clip_alpha_stops"), "unfaded LCD shader must omit clip.wgsl");
+    assert!(!lcd_src.contains("@location(4)"), "unfaded LCD shader must omit fade varying");
+    let lcd_mod = naga::front::wgsl::parse_str(lcd_src).expect("parse glyph_compact_lcd_unfaded");
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::DUAL_SOURCE_BLENDING,
+    )
+    .validate(&lcd_mod)
+    .expect("validate glyph_compact_lcd_unfaded");
 }

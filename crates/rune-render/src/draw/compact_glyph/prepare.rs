@@ -9,7 +9,7 @@ use super::CompactGlyphPlan;
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::{
     BuildPoll, CompactGlyphBuildOutput, collect_extra_formats, spawn_compact_glyph_build,
-    take_lcd_pipeline_for, take_pipeline_for,
+    take_lcd_pipeline_for, take_pipeline_for, take_unfaded_pipeline_for,
 };
 use super::build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
 use super::gpu::CompactGlyphGpu;
@@ -315,18 +315,25 @@ impl Renderer {
         built: &CompactGlyphBuildOutput,
     ) -> Option<(
         wgpu::RenderPipeline,
+        Option<wgpu::RenderPipeline>,
+        Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
         Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     )> {
         let primary_pipe = take_pipeline_for(device, self.uber_key, self.format, built)?;
+        let primary_unfaded = take_unfaded_pipeline_for(device, self.uber_key, self.format, built);
         let mut extra_pipes = Vec::with_capacity(self.extra.len());
+        let mut extra_unfaded = Vec::with_capacity(self.extra.len());
         for &(fmt, _) in &self.extra {
             if fmt == self.format || extra_pipes.iter().any(|(f, _)| *f == fmt) {
                 continue;
             }
             let p = take_pipeline_for(device, self.uber_key, fmt, built)?;
             extra_pipes.push((fmt, p));
+            if let Some(u) = take_unfaded_pipeline_for(device, self.uber_key, fmt, built) {
+                extra_unfaded.push((fmt, u));
+            }
         }
-        Some((primary_pipe, extra_pipes))
+        Some((primary_pipe, primary_unfaded, extra_pipes, extra_unfaded))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -350,25 +357,23 @@ impl Renderer {
             }
             return CompactPrepareOutcome::empty();
         }
-        let lcd_ref = built.lcd.as_ref().and_then(Option::as_ref).map(|(f, p)| (*f, p));
-        publish_compact_glyph_build(
-            device,
-            built.uber_key,
-            &built.base,
-            (built.primary.0, &built.primary.1),
-            &built.extra,
-            lcd_ref,
-        );
-        if let Some((primary_pipe, extra_pipes)) = self.collect_built_pipelines(device, &built) {
-            let lcd_state = take_lcd_pipeline_for(device, self.uber_key, self.format, &built);
+        publish_compact_glyph_build(device, &built);
+        if let Some((primary_pipe, primary_unfaded, extra_pipes, extra_unfaded)) =
+            self.collect_built_pipelines(device, &built)
+        {
+            let (lcd_state, lcd_unfaded) =
+                take_lcd_pipeline_for(device, self.uber_key, self.format, &built);
             let want_lcd = self.compact_lcd_wanted();
             let mut cg = CompactGlyphGpu::from_parts(
                 device,
                 built.base.style_bgl,
                 self.format,
                 primary_pipe,
+                primary_unfaded,
                 extra_pipes,
+                extra_unfaded,
                 lcd_state,
+                lcd_unfaded,
             );
             cg.lcd_gray_pipelines = built.lcd_gray_extra;
             if want_lcd && cg.lcd_needs_build(true) && has_compact_lcd_candidate(instances) {
@@ -421,17 +426,12 @@ impl Renderer {
                 }),
             };
         }
-        let lcd_ref = built.lcd.as_ref().and_then(Option::as_ref).map(|(f, p)| (*f, p));
-        publish_compact_glyph_build(
-            device,
-            built.uber_key,
-            &built.base,
-            (built.primary.0, &built.primary.1),
-            &built.extra,
-            lcd_ref,
-        );
-        if let Some((primary_pipe, extra_pipes)) = self.collect_built_pipelines(device, &built) {
-            let lcd_state = take_lcd_pipeline_for(device, self.uber_key, self.format, &built);
+        publish_compact_glyph_build(device, &built);
+        if let Some((primary_pipe, primary_unfaded, extra_pipes, extra_unfaded)) =
+            self.collect_built_pipelines(device, &built)
+        {
+            let (lcd_state, lcd_unfaded) =
+                take_lcd_pipeline_for(device, self.uber_key, self.format, &built);
             let want_lcd = self.compact_lcd_wanted();
             if let Some(cg) = self.compact_glyphs.active_mut() {
                 cg.style_bgl = built.base.style_bgl;
@@ -439,8 +439,11 @@ impl Renderer {
                     CompactGlyphGpu::style_bind(device, &cg.style_bgl, &cg.style_buffer);
                 cg.pipeline_format = self.format;
                 cg.pipeline = primary_pipe;
+                cg.unfaded_pipeline = primary_unfaded;
                 cg.extra_pipelines = extra_pipes;
+                cg.extra_unfaded_pipelines = extra_unfaded;
                 cg.lcd_pipeline = lcd_state;
+                cg.lcd_unfaded_pipeline = lcd_unfaded;
                 cg.lcd_gray_pipelines = built.lcd_gray_extra;
             }
             self.apply_compact_lifecycle(CompactLifecycleEvent::FormatBuildFinished);

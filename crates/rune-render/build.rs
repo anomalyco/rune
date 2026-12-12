@@ -53,9 +53,11 @@ fn main() {
     let surface_alpha_wgsl = read("src/shaders/surface_alpha.wgsl");
     let image_fast_wgsl = read("src/shaders/image_fast.wgsl");
     let glyph_compact_wgsl = read("src/shaders/glyph_compact.wgsl");
+    let glyph_compact_unfaded_wgsl = read("src/shaders/glyph_compact_unfaded.wgsl");
     let rect_opaque_wgsl = read("src/shaders/rect_opaque.wgsl");
     let rect_fast_wgsl = read("src/shaders/rect_fast.wgsl");
     let glyph_compact_lcd_wgsl = read("src/shaders/glyph_compact_lcd.wgsl");
+    let glyph_compact_lcd_unfaded_wgsl = read("src/shaders/glyph_compact_lcd_unfaded.wgsl");
     let glyph_lcd_atlas_wgsl = read("src/shaders/glyph_lcd_atlas.wgsl");
 
 
@@ -166,6 +168,14 @@ fn main() {
         opt_dxbc("shaders/dxbc/glyph_compact.vs.dxbc");
     let (glyph_compact_fs_hash, glyph_compact_fs_bytes) =
         opt_dxbc("shaders/dxbc/glyph_compact.fs.dxbc");
+    let (glyph_compact_lcd_gray_fs_hash, glyph_compact_lcd_gray_fs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc");
+    let (glyph_compact_unfaded_vs_hash, glyph_compact_unfaded_vs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_unfaded.vs.dxbc");
+    let (glyph_compact_unfaded_fs_hash, glyph_compact_unfaded_fs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_unfaded.fs.dxbc");
+    let glyph_compact_unfaded_wgsl_hash =
+        blake3::hash(glyph_compact_unfaded_wgsl.as_bytes()).to_hex();
     let (rect_opaque_vs_hash, rect_opaque_vs_bytes) =
         opt_dxbc("shaders/dxbc/rect_opaque.vs.dxbc");
     let (rect_opaque_fs_hash, rect_opaque_fs_bytes) =
@@ -176,6 +186,11 @@ fn main() {
     let (rect_fast_fs_hash, rect_fast_fs_bytes) =
         opt_dxbc("shaders/dxbc/rect_fast.fs.dxbc");
     let rect_fast_wgsl_hash = blake3::hash(rect_fast_wgsl.as_bytes()).to_hex();
+    let (image_fast_vs_hash, image_fast_vs_bytes) =
+        opt_dxbc("shaders/dxbc/image_fast.vs.dxbc");
+    let (image_fast_fs_hash, image_fast_fs_bytes) =
+        opt_dxbc("shaders/dxbc/image_fast.fs.dxbc");
+    let image_fast_wgsl_hash = blake3::hash(image_fast_wgsl.as_bytes()).to_hex();
     let glyph_compact_full = format!("{clip_wgsl}\n{glyph_compact_wgsl}");
     let glyph_compact_wgsl_hash = blake3::hash(glyph_compact_full.as_bytes()).to_hex();
     let (glyph_compact_lcd_vs_hash, glyph_compact_lcd_vs_bytes) =
@@ -185,6 +200,14 @@ fn main() {
     let glyph_compact_lcd_full =
         format!("enable dual_source_blending;\n{clip_wgsl}\n{glyph_compact_lcd_wgsl}");
     let glyph_compact_lcd_wgsl_hash = blake3::hash(glyph_compact_lcd_full.as_bytes()).to_hex();
+    let (glyph_compact_lcd_unfaded_vs_hash, glyph_compact_lcd_unfaded_vs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_lcd_unfaded.vs.dxbc");
+    let (glyph_compact_lcd_unfaded_fs_hash, glyph_compact_lcd_unfaded_fs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_lcd_unfaded.fs.dxbc");
+    let glyph_compact_lcd_unfaded_full =
+        format!("enable dual_source_blending;\n{glyph_compact_lcd_unfaded_wgsl}");
+    let glyph_compact_lcd_unfaded_wgsl_hash =
+        blake3::hash(glyph_compact_lcd_unfaded_full.as_bytes()).to_hex();
     let (glyph_lcd_atlas_vs_hash, glyph_lcd_atlas_vs_bytes) =
         opt_dxbc("shaders/dxbc/glyph_lcd_atlas.vs.dxbc");
     let (glyph_lcd_atlas_fs_hash, glyph_lcd_atlas_fs_bytes) =
@@ -201,6 +224,10 @@ fn main() {
         opt_dxbc("shaders/dxbc/blur_atlas_composite.fs.dxbc");
     let blur_atlas_comp_full = format!("{clip_wgsl}\n{blur_atlas_composite_wgsl}");
     let blur_atlas_comp_wgsl_hash = blake3::hash(blur_atlas_comp_full.as_bytes()).to_hex();
+    let (backdrop_filter_vs_hash, backdrop_filter_vs_bytes) =
+        opt_dxbc("shaders/dxbc/backdrop_filter_composite.vs.dxbc");
+    let (backdrop_filter_fs_hash, backdrop_filter_fs_bytes) =
+        opt_dxbc("shaders/dxbc/backdrop_filter_composite.fs.dxbc");
 
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
     // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
@@ -274,9 +301,11 @@ fn main() {
     let surface_alpha_embed = embed(&surface_alpha_wgsl);
     let image_fast_embed = embed(&image_fast_wgsl);
     let glyph_compact_embed = embed(&glyph_compact_wgsl);
+    let glyph_compact_unfaded_embed = embed(&glyph_compact_unfaded_wgsl);
     let rect_opaque_embed = embed(&rect_opaque_wgsl);
     let rect_fast_embed = embed(&rect_fast_wgsl);
     let glyph_compact_lcd_embed = embed(&glyph_compact_lcd_wgsl);
+    let glyph_compact_lcd_unfaded_embed = embed(&glyph_compact_lcd_unfaded_wgsl);
     let glyph_lcd_atlas_embed = embed(&glyph_lcd_atlas_wgsl);
 
     let glyph_branch = if is_wasm {
@@ -314,9 +343,11 @@ fn main() {
     write("surface_alpha.wgsl", &surface_alpha_embed);
     write("image_fast.wgsl", &image_fast_embed);
     write("glyph_compact.wgsl", &glyph_compact_embed);
+    write("glyph_compact_unfaded.wgsl", &glyph_compact_unfaded_embed);
     write("rect_opaque.wgsl", &rect_opaque_embed);
     write("rect_fast.wgsl", &rect_fast_embed);
     write("glyph_compact_lcd.wgsl", &glyph_compact_lcd_embed);
+    write("glyph_compact_lcd_unfaded.wgsl", &glyph_compact_lcd_unfaded_embed);
     write("glyph_lcd_atlas.wgsl", &glyph_lcd_atlas_embed);
 
     write(
@@ -340,11 +371,13 @@ fn main() {
          pub(crate) const BACKDROP_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_composite.wgsl\"));\n\
          /// Surface alpha shader (`surface_alpha.wgsl`), embedded once.\n\
          pub(crate) const SURFACE_ALPHA: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/surface_alpha.wgsl\"));\n\
-         /// Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on Vulkan and test targets.\n\
-         #[cfg(any(target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
+         /// Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on pinned-pipeline and test targets.\n\
+         #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const IMAGE_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/image_fast.wgsl\"));\n\
          /// Specialized 24 B compact gray-glyph shader body (`glyph_compact.wgsl`), embedded on all targets.\n\
          pub(crate) const GLYPH_COMPACT: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact.wgsl\"));\n\
+         /// Standalone SIMD32 unfaded 24 B compact gray-glyph shader (`glyph_compact_unfaded.wgsl`), embedded on all targets.\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_unfaded.wgsl\"));\n\
          /// Write-only flat opaque `Kind::Rect` shader (`rect_opaque.wgsl`), embedded on pinned-pipeline and test targets.\n\
          #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const RECT_OPAQUE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_opaque.wgsl\"));\n\
@@ -353,9 +386,10 @@ fn main() {
          pub(crate) const RECT_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_fast.wgsl\"));\n\
          /// Specialized 24 B compact LCD-glyph shader body (`glyph_compact_lcd.wgsl`), embedded on all targets.\n\
          pub(crate) const GLYPH_COMPACT_LCD: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_lcd.wgsl\"));\n\
+         /// Standalone SIMD32 unfaded 24 B compact LCD-glyph shader body (`glyph_compact_lcd_unfaded.wgsl`), embedded on all targets.\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_lcd_unfaded.wgsl\"));\n\
          /// Specialized outline-free dual-source LCD atlas shader body (`glyph_lcd_atlas.wgsl`), embedded on all targets.\n\
          pub(crate) const GLYPH_LCD_ATLAS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_lcd_atlas.wgsl\"));\n\
-
          /// Anchor inside [`SHADER`] replaced by [`OUTLINE_BRANCH`] when assembling Windfoil.\n\
          pub(crate) const GLYPH_BRANCH: &str = {glyph_branch:?};\n\
          pub(crate) const OUTLINE_BRANCH: &str = {outline_branch:?};\n\
@@ -442,6 +476,45 @@ fn main() {
          pub(crate) const BLUR_ATLAS_COMPOSITE_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const BLUR_ATLAS_COMPOSITE_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `glyph_compact_unfaded.wgsl` (`vs_glyph_compact_unfaded`, `fs_glyph_compact_unfaded`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED_DXBC_BYTES: [&[u8]; 2] = [{glyph_compact_unfaded_vs_bytes}, {glyph_compact_unfaded_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED_WGSL_BLAKE3: &str = \"{glyph_compact_unfaded_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED_VS_BLAKE3: &str = \"{glyph_compact_unfaded_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED_FS_BLAKE3: &str = \"{glyph_compact_unfaded_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `glyph_compact_lcd_unfaded.wgsl` (`vs_glyph_compact_lcd_unfaded`, `fs_glyph_compact_lcd_unfaded`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_DXBC_BYTES: [&[u8]; 2] = [{glyph_compact_lcd_unfaded_vs_bytes}, {glyph_compact_lcd_unfaded_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_WGSL_BLAKE3: &str = \"{glyph_compact_lcd_unfaded_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_VS_BLAKE3: &str = \"{glyph_compact_lcd_unfaded_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_FS_BLAKE3: &str = \"{glyph_compact_lcd_unfaded_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `fs_glyph_compact_lcd_gray` (sharing `glyph_compact.vs.dxbc`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = {glyph_compact_lcd_gray_fs_bytes};\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3: &str = \"{glyph_compact_lcd_gray_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `image_fast.wgsl` (`vs`, `fs`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const IMAGE_FAST_DXBC_BYTES: [&[u8]; 2] = [{image_fast_vs_bytes}, {image_fast_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const IMAGE_FAST_WGSL_BLAKE3: &str = \"{image_fast_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const IMAGE_FAST_VS_BLAKE3: &str = \"{image_fast_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const IMAGE_FAST_FS_BLAKE3: &str = \"{image_fast_fs_hash}\";\n\
+         /// Embedded DXBC bytes for filtered backdrop composite (`backdrop_filter_composite.{{vs,fs}}.dxbc`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BACKDROP_FILTER_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [{backdrop_filter_vs_bytes}, {backdrop_filter_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BACKDROP_FILTER_COMPOSITE_VS_BLAKE3: &str = \"{backdrop_filter_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BACKDROP_FILTER_COMPOSITE_FS_BLAKE3: &str = \"{backdrop_filter_fs_hash}\";\n\
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",

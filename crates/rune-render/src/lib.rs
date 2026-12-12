@@ -525,6 +525,58 @@ impl Renderer {
     ) -> Result<Renderer, String> {
         Self::try_create(device, format, true).map_err(Into::into)
     }
+
+    /// Makes and drops the unfaded SIMD32 compact gray-glyph pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_unfaded_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the unfaded SIMD32 compact LCD-glyph pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_lcd_unfaded_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the single-source grayscale LCD fallback pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_lcd_gray_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the fast clamped premultiplied `Kind::Image` pipeline from WGSL, for `regen_dxbc`.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn make_image_fast(&self, device: &wgpu::Device) {
+        let shader = dxbc::Shaders::from_wgsl(device, Some("image fast"), uber_wgsl::IMAGE_FAST);
+        drop(Self::pipeline_with(
+            device,
+            &self.layout,
+            &shader,
+            self.format,
+            "vs",
+            "uber pinned image fast",
+            blend_state(Blend::SourceOver),
+        ));
+    }
+
+    /// Makes and drops the 5x4 color-matrix filtered backdrop composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+        backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
 }
 
 /// Whether `RUNE_GPU_LOG` diagnostic stderr output is enabled (any value other than `"0"`).

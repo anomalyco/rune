@@ -204,6 +204,9 @@ pub struct CompactGlyphRun {
     /// `true` for 3-texel dual-source subpixel LCD atlas runs (`glyph_compact_lcd.wgsl`);
     /// `false` for 1-texel gray atlas runs (`glyph_compact.wgsl`).
     pub is_lcd: bool,
+    /// `true` iff every glyph in the run has `fade == [0; 4]`, allowing the standalone SIMD32
+    /// `glyph_compact*_unfaded.wgsl` pipeline without `clip_alpha_stops`.
+    pub unfaded: bool,
 }
 
 impl CompactGlyphRun {
@@ -234,6 +237,7 @@ pub enum DrawSegment {
         compact: Range<u32>,
         style_block: u32,
         is_lcd: bool,
+        unfaded: bool,
     },
 }
 
@@ -270,6 +274,7 @@ pub fn for_each_draw_segment(
                 compact: c0..c1,
                 style_block: r.style_block,
                 is_lcd: r.is_lcd,
+                unfaded: r.unfaded,
             });
             cursor = o1;
         }

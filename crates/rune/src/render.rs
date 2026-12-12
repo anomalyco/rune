@@ -206,6 +206,12 @@ pub(crate) use rune_render::report_pinned;
 pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
+pub use rune_render::backdrop_blur::filter::backdrop_filter_composite_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::backdrop_blur::filter_composite_wgsl;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
@@ -307,6 +313,34 @@ pub struct Renderer {
     pub(crate) core: rune_render::RendererCore,
     /// Host GPU instance, adapter, and callback state attached once per renderer setup.
     pub(self) gpu_host: Option<gpu_loss::GpuHost>,
+}
+
+impl Renderer {
+    #[doc(hidden)]
+    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_unfaded(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_lcd_unfaded(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_lcd_gray(device);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn make_image_fast(&self, device: &wgpu::Device) {
+        self.core.make_image_fast(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+        self.core.make_backdrop_filter_composite(device);
+    }
 }
 
 #[cfg(test)]

@@ -92,14 +92,14 @@ impl WarmedEffects {
     }
 
     /// Drops what the renderer built itself meanwhile.
-    fn prune(&mut self, built: PrewarmEffects, affine: bool, mask: bool, scroll_fade_blur: bool) {
+    fn prune(&mut self, built: PrewarmEffects) {
         if built.contains(PrewarmEffects::ISOLATION) { self.isolation = None; }
         if built.contains(PrewarmEffects::PLUS_LIGHTER) { self.plus_lighter = None; }
         if built.contains(PrewarmEffects::LAYER_BLUR) { self.layer_blur = None; }
         if built.contains(PrewarmEffects::BACKDROP_BLUR) { self.backdrop_blur = None; }
-        if affine { self.affine = None; }
-        if mask { self.mask = None; }
-        if scroll_fade_blur { self.scroll_fade_blur = None; }
+        if built.contains(PrewarmEffects::AFFINE) { self.affine = None; }
+        if built.contains(PrewarmEffects::MASK) { self.mask = None; }
+        if built.contains(PrewarmEffects::SCROLL_FADE_BLUR) { self.scroll_fade_blur = None; }
     }
 }
 

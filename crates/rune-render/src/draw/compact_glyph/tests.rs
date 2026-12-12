@@ -744,3 +744,60 @@ fn compact_lifecycle_state_machine_transitions_and_cancels_in_flight_builds() {
         "WorkerDrain::drop must join queued threads"
     );
 }
+
+#[test]
+fn single_pass_style_hash_handles_64_style_block_wrap_and_rollback_identically() {
+    // 62 styles in run 0 + 5 new styles in run 1 (length 8 -> exceeds 64 slots mid-run before
+    // MIN_COMPACT_GLYPH_RUN so run 1 rolls back and opens block 1 cleanly), followed by a 70-style
+    // run that splits across blocks 1 and 2, plus repeated MRU hits across every style.
+    let mut scene = Vec::new();
+    for i in 0..62usize {
+        scene.push(gray_glyph(i as f32 * 8.0, 0.0, [i as f32 / 64.0, 0.25, 0.5, 1.0], 0));
+    }
+    // Re-hit styles 0..62 in reverse to exercise open-addressed hash probes and MRU updates.
+    for i in (0..62usize).rev() {
+        scene.push(gray_glyph(i as f32 * 8.0, 14.0, [i as f32 / 64.0, 0.25, 0.5, 1.0], 0));
+    }
+    scene.push(rect_inst(0.0, 28.0));
+    // 8 glyphs with 5 brand-new styles: block 0 only has 2 free slots, so rollback must move the
+    // whole 8-glyph run to block 1.
+    for i in 0..8usize {
+        let s = i.min(4);
+        scene.push(gray_glyph(i as f32 * 8.0, 42.0, [0.9, s as f32 / 8.0, 0.1, 1.0], 0));
+    }
+    let split_edit_idx = scene.len();
+    scene.push(rect_inst(0.0, 56.0));
+    for i in 0..72usize {
+        scene.push(gray_glyph(i as f32 * 8.0, 70.0, [0.1, 0.2, i as f32 / 72.0, 1.0], 0));
+    }
+
+    let mut plan = CompactGlyphPlan::default();
+    plan.pack(&scene);
+    assert_eq!(plan.runs.len(), 4);
+    assert_eq!((plan.runs[0].wide_range(), plan.runs[0].style_block), (0..124, 0));
+    assert_eq!((plan.runs[1].wide_range(), plan.runs[1].style_block), (125..133, 1));
+    assert_eq!(plan.runs[2].style_block, 1);
+    assert_eq!(plan.runs[3].style_block, 2);
+    assert!(plan.runs.iter().all(|r| r.unfaded));
+    assert_eq!(plan.style_blocks, 3);
+    // Verify every glyph's style_index resolves back to the exact instance fill color.
+    for run in &plan.runs {
+        let base = (run.style_block as usize) * COMPACT_MAX_STYLES;
+        for rel in 0..run.len() as usize {
+            let inst = &scene[run.wide_start as usize + rel];
+            let g = plan.glyphs[run.compact_start as usize + rel];
+            assert_eq!(plan.styles[base + g.style_index as usize].fill, inst.fill);
+        }
+    }
+
+    // Incremental pack_from right at the block-1/2 boundary must reconstruct StyleBlockTable identically.
+    let mut edited = scene.clone();
+    edited[split_edit_idx + 2].fill = [0.42, 0.42, 0.42, 1.0];
+    let retained = assert_pack_from_matches_fresh(
+        &mut plan,
+        &edited,
+        split_edit_idx + 2,
+        "hash table resume after block-1 rollback",
+    );
+    assert_eq!(retained, 124 + 8);
+}

@@ -371,3 +371,42 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
     let d2 = BackdropFilterDraw::new(3, ColorMatrix::from_array(neg));
     assert_eq!(d1, d2);
 }
+
+#[test]
+fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let renderer_a = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let cache = crate::render::pipelines::cache::for_device(&gpu.device)
+        .expect("headless GPU must register DevicePipelineCache");
+    let precompiled = crate::render::pipelines::cache::pass_precompiled();
+
+    let mut filter_a = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
+        &gpu.device,
+        &renderer_a.bind_layout,
+    );
+    filter_a.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    assert!(
+        cache
+            .get_backdrop_filter_pipeline(renderer_a.uber_key, OFFSCREEN_FORMAT, precompiled)
+            .is_some(),
+        "ensure_composite must populate DevicePipelineCache",
+    );
+
+    // Simulate a 5 s idle rest dropping retained ShaderModules while keeping RenderPipelines warm.
+    filter_a.drop_shader_module();
+    cache.drop_shader_modules();
+    assert!(filter_a.shaders.is_none());
+
+    // A second renderer on the same device must hit DevicePipelineCache without recreating shaders.
+    let renderer_b = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut filter_b = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
+        &gpu.device,
+        &renderer_b.bind_layout,
+    );
+    filter_b.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    assert!(
+        filter_b.shaders.is_none(),
+        "cache hit after idle shader drop must not recreate or compile ShaderModules",
+    );
+    assert_eq!(filter_b.composites.len(), 1);
+}

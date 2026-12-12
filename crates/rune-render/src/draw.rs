@@ -397,7 +397,6 @@ impl Renderer {
                             if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
                                 pass.set_pipeline(pipeline);
                                 bound = Some(pipeline);
-                                bound_style_block = None;
                                 if let Some(stats) = &mut local_glyph_pack {
                                     stats.pipeline_binds += 1;
                                 }
@@ -421,23 +420,22 @@ impl Renderer {
                             is_split |= wide_split;
                         });
                     }
-                    compact_glyph::DrawSegment::Compact { wide, compact, style_block, is_lcd } => {
+                    compact_glyph::DrawSegment::Compact { wide, compact, style_block, is_lcd, unfaded } => {
                         let Some(cg) = compact_active else { return };
                         let compact_pipe = if is_lcd {
                             if is_lcd_pass {
-                                cg.lcd_pipeline_for(format)
+                                cg.lcd_pipeline_for_run(format, unfaded)
                             } else {
                                 cg.lcd_gray_pipeline_for(format)
                             }
                         } else {
-                            cg.pipeline_for(format)
+                            cg.pipeline_for_run(format, unfaded)
                         };
                         let Some(compact_pipe) = compact_pipe else { return };
                         is_split = true;
                         if !bound.is_some_and(|b| std::ptr::eq(b, compact_pipe)) {
                             pass.set_pipeline(compact_pipe);
                             bound = Some(compact_pipe);
-                            bound_style_block = None;
                             if let Some(stats) = &mut local_glyph_pack {
                                 stats.pipeline_binds += 1;
                             }

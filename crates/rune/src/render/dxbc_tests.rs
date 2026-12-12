@@ -307,7 +307,113 @@ fn pass_dxbc_is_fresh() {
         assert!(bac_fs == super::BLUR_ATLAS_COMPOSITE[1], "blur_atlas_composite.fs.dxbc: {STALE}");
     }
 
+    let check_paired = |name: &str,
+                        vs_entry: &str,
+                        fs_entry: &str,
+                        wgsl: &str,
+                        abi_now: u64,
+                        blobs: [&[u8]; 2],
+                        fresh: bool,
+                        rec: (&str, &str, &str, u64),
+                        make: &dyn Fn()| {
+        let start = logged_here().len();
+        super::with_dxbc_enabled(false, make);
+        let logged = logged_here();
+        let vs = fxc(&stage(&logged[start..], vs_entry), vs_entry, "vs_5_1");
+        let fs = fxc(&stage(&logged[start..], fs_entry), fs_entry, "ps_5_1");
+        assert!(!vs.is_empty() && !fs.is_empty(), "FXC produced empty bytecode for {name}");
+        assert!(fresh, "{name}: {STALE}");
+        assert_eq!(wgsl_hash(wgsl), rec.0, "{name} WGSL: {STALE}");
+        assert_eq!(abi_now, rec.3, "{name} ABI: {STALE}");
+        assert_eq!(blake3::hash(&vs).to_hex().as_str(), rec.1, "{name}.vs.dxbc hash: {STALE}");
+        assert_eq!(blake3::hash(&fs).to_hex().as_str(), rec.2, "{name}.fs.dxbc hash: {STALE}");
+        assert!(vs == blobs[0], "{name}.vs.dxbc: {STALE}");
+        assert!(fs == blobs[1], "{name}.fs.dxbc: {STALE}");
+    };
+    let compact_abi = crate::render::glyph_compact_abi_hash();
+    check_paired(
+        "glyph_compact_unfaded",
+        "vs_glyph_compact_unfaded",
+        "fs_glyph_compact_unfaded",
+        crate::render::uber_wgsl::glyph_compact_unfaded(),
+        compact_abi,
+        super::GLYPH_COMPACT_UNFADED,
+        super::GLYPH_COMPACT_UNFADED_FRESH,
+        (
+            super::GLYPH_COMPACT_UNFADED_DXBC_WGSL_BLAKE3,
+            super::GLYPH_COMPACT_UNFADED_DXBC_VS_BLAKE3,
+            super::GLYPH_COMPACT_UNFADED_DXBC_FS_BLAKE3,
+            super::GLYPH_COMPACT_UNFADED_DXBC_ABI_FNV64,
+        ),
+        &|| renderer.make_compact_glyph_unfaded(&gpu.device),
+    );
+    check_paired(
+        "glyph_compact_lcd_gray",
+        "vs_glyph_compact",
+        "fs_glyph_compact_lcd_gray",
+        crate::render::uber_wgsl::glyph_compact(),
+        compact_abi,
+        super::GLYPH_COMPACT_LCD_GRAY,
+        super::GLYPH_COMPACT_LCD_GRAY_FRESH,
+        (
+            super::GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3,
+            super::GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3,
+            super::GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3,
+            super::GLYPH_COMPACT_LCD_GRAY_DXBC_ABI_FNV64,
+        ),
+        &|| renderer.make_compact_glyph_lcd_gray(&gpu.device),
+    );
+    check_paired(
+        "image_fast",
+        "vs",
+        "fs",
+        crate::render::variant::image_fast_wgsl(),
+        windfoil_abi,
+        super::IMAGE_FAST,
+        super::IMAGE_FAST_FRESH,
+        (
+            super::IMAGE_FAST_DXBC_WGSL_BLAKE3,
+            super::IMAGE_FAST_DXBC_VS_BLAKE3,
+            super::IMAGE_FAST_DXBC_FS_BLAKE3,
+            super::IMAGE_FAST_DXBC_ABI_FNV64,
+        ),
+        &|| renderer.make_image_fast(&gpu.device),
+    );
+    let filter_wgsl = crate::render::filter_composite_wgsl();
+    check_paired(
+        "backdrop_filter_composite",
+        "vs",
+        "fs",
+        &filter_wgsl,
+        crate::render::backdrop_filter_composite_abi_hash(),
+        super::BACKDROP_FILTER_COMPOSITE,
+        super::BACKDROP_FILTER_COMPOSITE_FRESH,
+        (
+            super::BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3,
+            super::BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3,
+            super::BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3,
+            super::BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64,
+        ),
+        &|| renderer.make_backdrop_filter_composite(&gpu.device),
+    );
+
     if gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+        check_paired(
+            "glyph_compact_lcd_unfaded",
+            "vs_glyph_compact_lcd_unfaded",
+            "fs_glyph_compact_lcd_unfaded",
+            crate::render::uber_wgsl::glyph_compact_lcd_unfaded(),
+            compact_abi,
+            super::GLYPH_COMPACT_LCD_UNFADED,
+            super::GLYPH_COMPACT_LCD_UNFADED_FRESH,
+            (
+                super::GLYPH_COMPACT_LCD_UNFADED_DXBC_WGSL_BLAKE3,
+                super::GLYPH_COMPACT_LCD_UNFADED_DXBC_VS_BLAKE3,
+                super::GLYPH_COMPACT_LCD_UNFADED_DXBC_FS_BLAKE3,
+                super::GLYPH_COMPACT_LCD_UNFADED_DXBC_ABI_FNV64,
+            ),
+            &|| renderer.make_compact_glyph_lcd_unfaded(&gpu.device),
+        );
         let start = logged_here().len();
         super::with_dxbc_enabled(false, || renderer.make_compact_glyph_lcd(&gpu.device));
         let logged = logged_here();
@@ -503,12 +609,17 @@ fn renderers_load_the_precompiled_uber_shader() {
         })
         .is_none()
     );
-    assert!(
-        super::with_dxbc_enabled(false, || {
-            super::glyph_lcd_atlas(&gpu.device, crate::render::uber_wgsl::glyph_lcd_atlas(), |_| ())
-        })
-        .is_none()
-    );
+    assert!(super::GLYPH_COMPACT_UNFADED_FRESH && super::glyph_compact_unfaded(&gpu.device, crate::render::uber_wgsl::glyph_compact_unfaded(), |_| ()).is_some());
+    assert!(super::GLYPH_COMPACT_LCD_UNFADED_FRESH && super::glyph_compact_lcd_unfaded(&gpu.device, crate::render::uber_wgsl::glyph_compact_lcd_unfaded(), |_| ()).is_some());
+    assert!(super::GLYPH_COMPACT_LCD_GRAY_FRESH && super::glyph_compact_lcd_gray(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ()).is_some());
+    assert!(super::IMAGE_FAST_FRESH && super::image_fast(&gpu.device, crate::render::variant::image_fast_wgsl(), |_| ()).is_some());
+    assert!(super::BACKDROP_FILTER_COMPOSITE_FRESH && super::backdrop_filter_composite(&gpu.device, &crate::render::filter_composite_wgsl()).is_some());
+    assert!(super::with_dxbc_enabled(false, || super::glyph_lcd_atlas(&gpu.device, crate::render::uber_wgsl::glyph_lcd_atlas(), |_| ())).is_none());
+    assert!(super::with_dxbc_enabled(false, || super::glyph_compact_unfaded(&gpu.device, crate::render::uber_wgsl::glyph_compact_unfaded(), |_| ())).is_none());
+    assert!(super::with_dxbc_enabled(false, || super::glyph_compact_lcd_unfaded(&gpu.device, crate::render::uber_wgsl::glyph_compact_lcd_unfaded(), |_| ())).is_none());
+    assert!(super::with_dxbc_enabled(false, || super::glyph_compact_lcd_gray(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ())).is_none());
+    assert!(super::with_dxbc_enabled(false, || super::image_fast(&gpu.device, crate::render::variant::image_fast_wgsl(), |_| ())).is_none());
+    assert!(super::with_dxbc_enabled(false, || super::backdrop_filter_composite(&gpu.device, &crate::render::filter_composite_wgsl())).is_none());
     drop(crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm));
 }
 

@@ -146,7 +146,7 @@ const _: () = {
 };
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
-#[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
 pub fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
 
 /// Write-only flat opaque `Kind::Rect` WGSL (`src/shaders/rect_opaque.wgsl`).

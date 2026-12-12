@@ -1,8 +1,23 @@
 #![forbid(unsafe_code)]
 //! Device capability checks and `DevicePipelineCache` integration for the `24 B` compact gray
-//! (`glyph_compact.wgsl`) and dual-source LCD (`glyph_compact_lcd.wgsl`) glyph pipelines.
+//! (`glyph_compact.wgsl`, `glyph_compact_unfaded.wgsl`) and dual-source LCD
+//! (`glyph_compact_lcd.wgsl`, `glyph_compact_lcd_unfaded.wgsl`) glyph pipelines.
+
+pub(super) mod lcd;
+
+pub use lcd::supports_compact_lcd_glyphs;
+pub(crate) use lcd::{compile_lcd_gray_wgsl_now, compile_lcd_unfaded_wgsl_now, compile_lcd_wgsl_now};
+pub(super) use lcd::{
+    get_or_build_lcd_gray_pipeline, get_or_build_lcd_gray_pipeline_cancellable,
+    get_or_build_lcd_pipeline, get_or_build_lcd_pipeline_cancellable,
+    get_or_build_lcd_unfaded_pipeline, get_or_build_lcd_unfaded_pipeline_cancellable,
+    try_get_cached_lcd_gray_pipeline, try_get_cached_lcd_pipeline,
+    try_get_cached_lcd_unfaded_pipeline,
+};
 
 use super::super::classify::COMPACT_STYLE_ENTRY_BYTES;
+#[cfg(not(target_arch = "wasm32"))]
+use super::build::CompactGlyphBuildOutput;
 use super::build::CompactLifecycleEvent;
 use super::gpu::{CompactGlyphGpu, CompactLcdPipeline};
 use super::{COMPACT_STYLE_BLOCK_BYTES, compact_glyph_vertex_layout};
@@ -30,14 +45,6 @@ pub fn supports_compact_glyphs(device: &wgpu::Device) -> bool {
         && limits.max_uniform_buffer_binding_size >= COMPACT_STYLE_BLOCK_BYTES
 }
 
-/// Whether `device` supports the `24 B` compact dual-source LCD-glyph pipeline
-/// ([`supports_compact_glyphs`] plus `wgpu::Features::DUAL_SOURCE_BLENDING`).
-#[inline]
-pub fn supports_compact_lcd_glyphs(device: &wgpu::Device) -> bool {
-    supports_compact_glyphs(device)
-        && device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING)
-}
-
 #[inline]
 pub(super) fn try_get_cached_pipeline(
     device: &wgpu::Device,
@@ -51,7 +58,7 @@ pub(super) fn try_get_cached_pipeline(
 }
 
 #[inline]
-pub(super) fn try_get_cached_lcd_pipeline(
+pub(super) fn try_get_cached_unfaded_pipeline(
     device: &wgpu::Device,
     uber_key: UberKey,
     format: wgpu::TextureFormat,
@@ -59,7 +66,7 @@ pub(super) fn try_get_cached_lcd_pipeline(
     (format != wgpu::TextureFormat::Rgba8Snorm)
         .then(|| cache::for_device(device))
         .flatten()
-        .and_then(|c| c.get_compact_glyph_lcd_pipeline(uber_key, format))
+        .and_then(|c| c.get_compact_glyph_unfaded_pipeline(uber_key, format))
 }
 
 pub(super) fn get_or_build_base(
@@ -102,13 +109,66 @@ pub(super) fn get_or_build_base_cancellable(
         pipeline_layout,
         shaders: None,
         shaders_precompiled: false,
+        unfaded_shaders: None,
+        unfaded_shaders_precompiled: false,
         lcd_shaders: None,
         lcd_shaders_precompiled: false,
+        lcd_unfaded_shaders: None,
+        lcd_unfaded_shaders_precompiled: false,
+        lcd_gray_shaders: None,
+        lcd_gray_shaders_precompiled: false,
     };
     if publish_cache && let Some(c) = &device_cache {
         c.put_compact_glyph_base(uber_key, base.clone());
     }
     Some(base)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_or_fallback_shaders(
+    device: &wgpu::Device,
+    label: &'static str,
+    wgsl: &str,
+    cached: Option<&crate::dxbc::Shaders>,
+    cached_precompiled: bool,
+    is_cancelled: &dyn Fn() -> bool,
+    try_dxbc: impl FnOnce() -> Option<(crate::dxbc::Shaders, wgpu::RenderPipeline)>,
+    make: impl Fn(&crate::dxbc::Shaders) -> wgpu::RenderPipeline,
+) -> Option<(wgpu::RenderPipeline, Option<(crate::dxbc::Shaders, bool)>)> {
+    let compile_wgsl = || {
+        shader_check::checked_sync(device, || {
+            let shaders = crate::dxbc::Shaders::from_wgsl(device, Some(label), wgsl);
+            let pipeline = make(&shaders);
+            (shaders, pipeline)
+        })
+        .ok()
+    };
+    if let Some(shaders) = cached {
+        #[cfg(target_os = "windows")]
+        let cached_try = if cached_precompiled {
+            crate::dxbc::checked(device, label, crate::dxbc::WGSL, || make(shaders))
+        } else {
+            shader_check::checked_sync(device, || make(shaders)).ok()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let cached_try = shader_check::checked_sync(device, || make(shaders)).ok();
+        if let Some(pipeline) = cached_try {
+            return Some((pipeline, None));
+        }
+        if cached_precompiled {
+            if is_cancelled() {
+                return None;
+            }
+            let (shaders, pipeline) = compile_wgsl()?;
+            return Some((pipeline, Some((shaders, false))));
+        }
+        return None;
+    }
+    if let Some((shaders, pipeline)) = try_dxbc() {
+        return Some((pipeline, Some((shaders, true))));
+    }
+    let (shaders, pipeline) = compile_wgsl()?;
+    Some((pipeline, Some((shaders, false))))
 }
 
 pub(super) fn get_or_build_pipeline(
@@ -143,62 +203,26 @@ pub(super) fn get_or_build_pipeline_cancellable(
     let make = |shaders: &crate::dxbc::Shaders| {
         build_pipeline(device, &base.pipeline_layout, shaders, format)
     };
-    let compile_wgsl = || {
-        shader_check::checked_sync(device, || {
-            let shaders = crate::dxbc::Shaders::from_wgsl(
-                device,
-                Some("compact glyph"),
-                uber_wgsl::glyph_compact(),
-            );
-            let pipeline = make(&shaders);
-            (shaders, pipeline)
-        })
-        .ok()
-    };
-    let mut created_shaders: Option<(crate::dxbc::Shaders, bool)> = None;
-    let built = if let Some(shaders) = base.shaders.as_ref() {
-        #[cfg(target_os = "windows")]
-        let cached_try = if base.shaders_precompiled {
-            crate::dxbc::checked(device, "compact glyph", crate::dxbc::WGSL, || make(shaders))
-        } else {
-            shader_check::checked_sync(device, || make(shaders)).ok()
-        };
-        #[cfg(not(target_os = "windows"))]
-        let cached_try = shader_check::checked_sync(device, || make(shaders)).ok();
-        if let Some(pipeline) = cached_try {
-            pipeline
-        } else if base.shaders_precompiled {
-            if is_cancelled() {
-                return None;
+    let (built, created) = build_or_fallback_shaders(
+        device,
+        "compact glyph",
+        uber_wgsl::glyph_compact(),
+        base.shaders.as_ref(),
+        base.shaders_precompiled,
+        is_cancelled,
+        || {
+            #[cfg(target_os = "windows")]
+            if matches!(uber_key, UberKey::Windfoil { precompiled: true }) {
+                return crate::dxbc::glyph_compact(device, uber_wgsl::glyph_compact(), &make);
             }
-            let (shaders, pipeline) = compile_wgsl()?;
-            created_shaders = Some((shaders, false));
-            pipeline
-        } else {
-            return None;
-        }
-    } else {
-        #[cfg(target_os = "windows")]
-        let precompiled = if matches!(uber_key, UberKey::Windfoil { precompiled: true }) {
-            crate::dxbc::glyph_compact(device, uber_wgsl::glyph_compact(), &make)
-        } else {
             None
-        };
-        #[cfg(not(target_os = "windows"))]
-        let precompiled: Option<(crate::dxbc::Shaders, wgpu::RenderPipeline)> = None;
-        if let Some((shaders, pipeline)) = precompiled {
-            created_shaders = Some((shaders, true));
-            pipeline
-        } else {
-            let (shaders, pipeline) = compile_wgsl()?;
-            created_shaders = Some((shaders, false));
-            pipeline
-        }
-    };
+        },
+        &make,
+    )?;
     if is_cancelled() {
         return None;
     }
-    if let Some((shaders, precompiled)) = created_shaders {
+    if let Some((shaders, precompiled)) = created {
         base.shaders = Some(shaders);
         base.shaders_precompiled = precompiled;
     }
@@ -214,16 +238,16 @@ pub(super) fn get_or_build_pipeline_cancellable(
     Some(built)
 }
 
-pub(super) fn get_or_build_lcd_pipeline(
+pub(super) fn get_or_build_unfaded_pipeline(
     device: &wgpu::Device,
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
     format: wgpu::TextureFormat,
 ) -> Option<wgpu::RenderPipeline> {
-    get_or_build_lcd_pipeline_cancellable(device, uber_key, base, format, true, &|| false)
+    get_or_build_unfaded_pipeline_cancellable(device, uber_key, base, format, true, &|| false)
 }
 
-pub(super) fn get_or_build_lcd_pipeline_cancellable(
+pub(super) fn get_or_build_unfaded_pipeline_cancellable(
     device: &wgpu::Device,
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
@@ -231,7 +255,7 @@ pub(super) fn get_or_build_lcd_pipeline_cancellable(
     publish_cache: bool,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<wgpu::RenderPipeline> {
-    if is_cancelled() || !supports_compact_lcd_glyphs(device) {
+    if is_cancelled() {
         return None;
     }
     let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
@@ -239,139 +263,83 @@ pub(super) fn get_or_build_lcd_pipeline_cancellable(
         .flatten();
     if let Some(pipeline) = device_cache
         .as_ref()
-        .and_then(|c| c.get_compact_glyph_lcd_pipeline(uber_key, format))
+        .and_then(|c| c.get_compact_glyph_unfaded_pipeline(uber_key, format))
     {
         return Some(pipeline);
     }
     let make = |shaders: &crate::dxbc::Shaders| {
-        build_lcd_pipeline(device, &base.pipeline_layout, shaders, format)
+        build_unfaded_pipeline(device, &base.pipeline_layout, shaders, format)
     };
-    let compile_wgsl = || {
-        shader_check::checked_sync(device, || {
-            let shaders = crate::dxbc::Shaders::from_wgsl(
-                device,
-                Some("compact LCD glyph"),
-                uber_wgsl::glyph_compact_lcd(),
-            );
-            let pipeline = make(&shaders);
-            (shaders, pipeline)
-        })
-        .ok()
-    };
-    let mut created_shaders: Option<(crate::dxbc::Shaders, bool)> = None;
-    let built = if let Some(shaders) = base.lcd_shaders.as_ref() {
-        #[cfg(target_os = "windows")]
-        let cached_try = if base.lcd_shaders_precompiled {
-            crate::dxbc::checked(device, "compact LCD glyph", crate::dxbc::WGSL, || make(shaders))
-        } else {
-            shader_check::checked_sync(device, || make(shaders)).ok()
-        };
-        #[cfg(not(target_os = "windows"))]
-        let cached_try = shader_check::checked_sync(device, || make(shaders)).ok();
-        if let Some(pipeline) = cached_try {
-            pipeline
-        } else if base.lcd_shaders_precompiled {
-            if is_cancelled() {
-                return None;
+    let (built, created) = build_or_fallback_shaders(
+        device,
+        "compact glyph unfaded",
+        uber_wgsl::glyph_compact_unfaded(),
+        base.unfaded_shaders.as_ref(),
+        base.unfaded_shaders_precompiled,
+        is_cancelled,
+        || {
+            #[cfg(target_os = "windows")]
+            if matches!(uber_key, UberKey::Windfoil { precompiled: true }) {
+                return crate::dxbc::glyph_compact_unfaded(
+                    device,
+                    uber_wgsl::glyph_compact_unfaded(),
+                    &make,
+                );
             }
-            let (shaders, pipeline) = compile_wgsl()?;
-            created_shaders = Some((shaders, false));
-            pipeline
-        } else {
-            return None;
-        }
-    } else {
-        #[cfg(target_os = "windows")]
-        let precompiled = if matches!(uber_key, UberKey::Windfoil { precompiled: true }) {
-            crate::dxbc::glyph_compact_lcd(device, uber_wgsl::glyph_compact_lcd(), &make)
-        } else {
             None
-        };
-        #[cfg(not(target_os = "windows"))]
-        let precompiled: Option<(crate::dxbc::Shaders, wgpu::RenderPipeline)> = None;
-        if let Some((shaders, pipeline)) = precompiled {
-            created_shaders = Some((shaders, true));
-            pipeline
-        } else {
-            let (shaders, pipeline) = compile_wgsl()?;
-            created_shaders = Some((shaders, false));
-            pipeline
-        }
-    };
+        },
+        &make,
+    )?;
     if is_cancelled() {
         return None;
     }
-    if let Some((shaders, precompiled)) = created_shaders {
-        base.lcd_shaders = Some(shaders);
-        base.lcd_shaders_precompiled = precompiled;
+    if let Some((shaders, precompiled)) = created {
+        base.unfaded_shaders = Some(shaders);
+        base.unfaded_shaders_precompiled = precompiled;
     }
     if publish_cache {
         if let Some(c) = &device_cache {
-            if base.lcd_shaders.is_some() {
+            if base.unfaded_shaders.is_some() {
                 c.put_compact_glyph_base(uber_key, base.clone());
             }
-            c.put_compact_glyph_lcd_pipeline(uber_key, format, built.clone());
+            c.put_compact_glyph_unfaded_pipeline(uber_key, format, built.clone());
         }
         cache::flush_pipeline_cache_async(device);
     }
     Some(built)
 }
 
-/// Builds a lazy single-source grayscale fallback pipeline (`fs_glyph_compact_lcd_gray`) from
-/// live WGSL for packed 3-texel LCD runs drawn onto a non-LCD target (e.g. `set_format` or
-/// `add_format` without an intervening `prepare`).
-pub(super) fn build_lcd_gray_fallback_pipeline(
+pub(super) fn build_compact_render_pipeline(
     device: &wgpu::Device,
-    uber_key: UberKey,
-    uber_bgl: &wgpu::BindGroupLayout,
+    label: &'static str,
+    pipeline_layout: &wgpu::PipelineLayout,
+    shaders: &crate::dxbc::Shaders,
+    vertex_entry: &'static str,
+    fragment_entry: &'static str,
     format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
-    let base = get_or_build_base(device, uber_key, uber_bgl);
-    build_lcd_gray_fallback_pipeline_with_base(device, &base, format)
-}
-
-pub(super) fn build_lcd_gray_fallback_pipeline_with_base(
-    device: &wgpu::Device,
-    base: &CompactGlyphBase,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
-    let make = |shaders: &crate::dxbc::Shaders| {
-        let pipeline_cache = cache::borrow_pipeline_cache(device);
-        let pipeline = shaders.create_render_pipeline(
-            device,
-            &crate::dxbc::RenderPipelineSpec {
-                label: Some("compact LCD glyph gray fallback"),
-                layout: Some(&base.pipeline_layout),
-                vertex_entry: Some("vs_glyph_compact"),
-                vertex_buffers: &[Some(compact_glyph_vertex_layout())],
-                primitive: metallib::uber_primitive(),
-                fragment_entry: Some("fs_glyph_compact_lcd_gray"),
-                fragment_constants: &[],
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend_state(Blend::SourceOver)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                cache: pipeline_cache.as_deref(),
-            },
-        );
-        cache::note_pipeline_compiled(device);
-        pipeline
-    };
-    if let Some(shaders) = base.shaders.as_ref()
-        && !base.shaders_precompiled
-    {
-        return shader_check::checked_sync(device, || make(shaders)).ok();
-    }
-    shader_check::checked_sync(device, || {
-        let shaders = crate::dxbc::Shaders::from_wgsl(
-            device,
-            Some("compact glyph"),
-            uber_wgsl::glyph_compact(),
-        );
-        make(&shaders)
-    })
-    .ok()
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    let pipeline_cache = cache::borrow_pipeline_cache(device);
+    let pipeline = shaders.create_render_pipeline(
+        device,
+        &crate::dxbc::RenderPipelineSpec {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            vertex_entry: Some(vertex_entry),
+            vertex_buffers: &[Some(compact_glyph_vertex_layout())],
+            primitive: metallib::uber_primitive(),
+            fragment_entry: Some(fragment_entry),
+            fragment_constants: &[],
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            cache: pipeline_cache.as_deref(),
+        },
+    );
+    cache::note_pipeline_compiled(device);
+    pipeline
 }
 
 fn build_pipeline(
@@ -380,56 +348,34 @@ fn build_pipeline(
     shaders: &crate::dxbc::Shaders,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    let pipeline_cache = cache::borrow_pipeline_cache(device);
-    let pipeline = shaders.create_render_pipeline(
+    build_compact_render_pipeline(
         device,
-        &crate::dxbc::RenderPipelineSpec {
-            label: Some("compact glyph"),
-            layout: Some(pipeline_layout),
-            vertex_entry: Some("vs_glyph_compact"),
-            vertex_buffers: &[Some(compact_glyph_vertex_layout())],
-            primitive: metallib::uber_primitive(),
-            fragment_entry: Some("fs_glyph_compact"),
-            fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(blend_state(Blend::SourceOver)),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            cache: pipeline_cache.as_deref(),
-        },
-    );
-    cache::note_pipeline_compiled(device);
-    pipeline
+        "compact glyph",
+        pipeline_layout,
+        shaders,
+        "vs_glyph_compact",
+        "fs_glyph_compact",
+        format,
+        blend_state(Blend::SourceOver),
+    )
 }
 
-fn build_lcd_pipeline(
+fn build_unfaded_pipeline(
     device: &wgpu::Device,
     pipeline_layout: &wgpu::PipelineLayout,
     shaders: &crate::dxbc::Shaders,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    let pipeline_cache = cache::borrow_pipeline_cache(device);
-    let pipeline = shaders.create_render_pipeline(
+    build_compact_render_pipeline(
         device,
-        &crate::dxbc::RenderPipelineSpec {
-            label: Some("compact LCD glyph"),
-            layout: Some(pipeline_layout),
-            vertex_entry: Some("vs_glyph_compact_lcd"),
-            vertex_buffers: &[Some(compact_glyph_vertex_layout())],
-            primitive: metallib::uber_primitive(),
-            fragment_entry: Some("fs_glyph_compact_lcd"),
-            fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(crate::variant::lcd::lcd_blend_state()),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            cache: pipeline_cache.as_deref(),
-        },
-    );
-    cache::note_pipeline_compiled(device);
-    pipeline
+        "compact glyph unfaded",
+        pipeline_layout,
+        shaders,
+        "vs_glyph_compact_unfaded",
+        "fs_glyph_compact_unfaded",
+        format,
+        blend_state(Blend::SourceOver),
+    )
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -451,8 +397,14 @@ pub fn new_base_for_test(
         pipeline_layout,
         shaders: Some(shaders),
         shaders_precompiled,
+        unfaded_shaders: None,
+        unfaded_shaders_precompiled: false,
         lcd_shaders: None,
         lcd_shaders_precompiled: false,
+        lcd_unfaded_shaders: None,
+        lcd_unfaded_shaders_precompiled: false,
+        lcd_gray_shaders: None,
+        lcd_gray_shaders_precompiled: false,
     }
 }
 
@@ -486,26 +438,49 @@ pub(crate) fn compile_wgsl_now(
     }).ok()
 }
 
-/// Compiles `glyph_compact_lcd.wgsl` directly from WGSL against `uber_bgl`, bypassing precompiled
-/// DXBC and `DevicePipelineCache`, so `regen_dxbc` and `pass_dxbc_is_fresh` capture wgpu's HLSL.
-pub(crate) fn compile_lcd_wgsl_now(
+/// Compiles `glyph_compact_unfaded.wgsl` directly from WGSL against `uber_bgl`, bypassing DXBC
+/// and `DevicePipelineCache`, for `regen_dxbc` and `pass_dxbc_is_fresh`.
+pub(crate) fn compile_unfaded_wgsl_now(
     device: &wgpu::Device,
     uber_bgl: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
 ) -> Option<wgpu::RenderPipeline> {
-    if !supports_compact_lcd_glyphs(device) {
-        return None;
-    }
     let style_bgl = CompactGlyphGpu::style_bgl(device);
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("compact LCD glyph"),
+        label: Some("compact glyph unfaded"),
         bind_group_layouts: &[Some(uber_bgl), Some(&style_bgl)],
         immediate_size: 0,
     });
     shader_check::checked_sync(device, || {
-        let sh = crate::dxbc::Shaders::from_wgsl(device, Some("compact LCD glyph"), uber_wgsl::glyph_compact_lcd());
-        build_lcd_pipeline(device, &layout, &sh, format)
+        let sh = crate::dxbc::Shaders::from_wgsl(
+            device,
+            Some("compact glyph unfaded"),
+            uber_wgsl::glyph_compact_unfaded(),
+        );
+        build_unfaded_pipeline(device, &layout, &sh, format)
     }).ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_cached_base(existing: Option<CompactGlyphBase>, incoming: &CompactGlyphBase) -> CompactGlyphBase {
+    let Some(mut merged) = existing else {
+        return incoming.clone();
+    };
+    let merge_slot = |dst: &mut Option<crate::dxbc::Shaders>,
+                          dst_pre: &mut bool,
+                          src: &Option<crate::dxbc::Shaders>,
+                          src_pre: bool| {
+        if src.is_some() && (dst.is_none() || (*dst_pre && !src_pre)) {
+            *dst = src.clone();
+            *dst_pre = src_pre;
+        }
+    };
+    merge_slot(&mut merged.shaders, &mut merged.shaders_precompiled, &incoming.shaders, incoming.shaders_precompiled);
+    merge_slot(&mut merged.unfaded_shaders, &mut merged.unfaded_shaders_precompiled, &incoming.unfaded_shaders, incoming.unfaded_shaders_precompiled);
+    merge_slot(&mut merged.lcd_shaders, &mut merged.lcd_shaders_precompiled, &incoming.lcd_shaders, incoming.lcd_shaders_precompiled);
+    merge_slot(&mut merged.lcd_unfaded_shaders, &mut merged.lcd_unfaded_shaders_precompiled, &incoming.lcd_unfaded_shaders, incoming.lcd_unfaded_shaders_precompiled);
+    merge_slot(&mut merged.lcd_gray_shaders, &mut merged.lcd_gray_shaders_precompiled, &incoming.lcd_gray_shaders, incoming.lcd_gray_shaders_precompiled);
+    merged
 }
 
 /// Publishes background-built compact-glyph base/pipelines into `DevicePipelineCache` strictly on
@@ -513,41 +488,41 @@ pub(crate) fn compile_lcd_wgsl_now(
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn publish_compact_glyph_build(
     device: &wgpu::Device,
-    uber_key: UberKey,
-    base: &CompactGlyphBase,
-    primary: (wgpu::TextureFormat, &wgpu::RenderPipeline),
-    extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-    lcd: Option<(wgpu::TextureFormat, &wgpu::RenderPipeline)>,
+    built: &CompactGlyphBuildOutput,
 ) {
     if let Some(c) = cache::for_device(device) {
-        let should_put_base = match c.get_compact_glyph_base(uber_key) {
-            None => true,
-            Some(existing) => {
-                (existing.shaders.is_none() && base.shaders.is_some())
-                    || (existing.shaders_precompiled
-                        && !base.shaders_precompiled
-                        && base.shaders.is_some())
-                    || (existing.lcd_shaders.is_none() && base.lcd_shaders.is_some())
-                    || (existing.lcd_shaders_precompiled
-                        && !base.lcd_shaders_precompiled
-                        && base.lcd_shaders.is_some())
+        let merged = merge_cached_base(c.get_compact_glyph_base(built.uber_key), &built.base);
+        c.put_compact_glyph_base(built.uber_key, merged);
+        if built.primary.0 != wgpu::TextureFormat::Rgba8Snorm {
+            c.put_compact_glyph_pipeline(built.uber_key, built.primary.0, built.primary.1.clone());
+            if let Some(u) = &built.primary_unfaded {
+                c.put_compact_glyph_unfaded_pipeline(built.uber_key, built.primary.0, u.clone());
             }
-        };
-        if should_put_base {
-            c.put_compact_glyph_base(uber_key, base.clone());
         }
-        if primary.0 != wgpu::TextureFormat::Rgba8Snorm {
-            c.put_compact_glyph_pipeline(uber_key, primary.0, primary.1.clone());
-        }
-        for (fmt, pipe) in extra {
+        for (fmt, pipe) in &built.extra {
             if *fmt != wgpu::TextureFormat::Rgba8Snorm {
-                c.put_compact_glyph_pipeline(uber_key, *fmt, pipe.clone());
+                c.put_compact_glyph_pipeline(built.uber_key, *fmt, pipe.clone());
             }
         }
-        if let Some((fmt, pipe)) = lcd
-            && fmt != wgpu::TextureFormat::Rgba8Snorm
+        for (fmt, pipe) in &built.extra_unfaded {
+            if *fmt != wgpu::TextureFormat::Rgba8Snorm {
+                c.put_compact_glyph_unfaded_pipeline(built.uber_key, *fmt, pipe.clone());
+            }
+        }
+        if let Some(Some((fmt, pipe))) = &built.lcd
+            && *fmt != wgpu::TextureFormat::Rgba8Snorm
         {
-            c.put_compact_glyph_lcd_pipeline(uber_key, fmt, pipe.clone());
+            c.put_compact_glyph_lcd_pipeline(built.uber_key, *fmt, pipe.clone());
+        }
+        if let Some((fmt, pipe)) = &built.lcd_unfaded
+            && *fmt != wgpu::TextureFormat::Rgba8Snorm
+        {
+            c.put_compact_glyph_lcd_unfaded_pipeline(built.uber_key, *fmt, pipe.clone());
+        }
+        for (fmt, pipe) in &built.lcd_gray_extra {
+            if *fmt != wgpu::TextureFormat::Rgba8Snorm {
+                c.put_compact_glyph_lcd_gray_pipeline(built.uber_key, *fmt, pipe.clone());
+            }
         }
     }
     cache::flush_pipeline_cache_async(device);
@@ -568,22 +543,29 @@ impl CompactGlyphGpu {
             return None;
         }
         let pipeline = try_get_cached_pipeline(device, uber_key, format)?;
-        let lcd_pipeline = if want_lcd {
+        let unfaded_pipeline = try_get_cached_unfaded_pipeline(device, uber_key, format);
+        let (lcd_pipeline, lcd_unfaded_pipeline) = if want_lcd {
             if !supports_compact_lcd_glyphs(device) {
-                CompactLcdPipeline::Unsupported
+                (CompactLcdPipeline::Unsupported, None)
             } else {
-                CompactLcdPipeline::Built(try_get_cached_lcd_pipeline(device, uber_key, format)?)
+                let lcd = try_get_cached_lcd_pipeline(device, uber_key, format)?;
+                let lcd_u = try_get_cached_lcd_unfaded_pipeline(device, uber_key, format);
+                (CompactLcdPipeline::Built(lcd), lcd_u)
             }
         } else {
-            CompactLcdPipeline::Unbuilt
+            (CompactLcdPipeline::Unbuilt, None)
         };
         let mut extra_pipelines = Vec::with_capacity(extra_formats.len());
+        let mut extra_unfaded_pipelines = Vec::with_capacity(extra_formats.len());
         for &(extra_fmt, _) in extra_formats {
             if extra_fmt == format || extra_pipelines.iter().any(|(f, _)| *f == extra_fmt) {
                 continue;
             }
             let p = try_get_cached_pipeline(device, uber_key, extra_fmt)?;
             extra_pipelines.push((extra_fmt, p));
+            if let Some(u) = try_get_cached_unfaded_pipeline(device, uber_key, extra_fmt) {
+                extra_unfaded_pipelines.push((extra_fmt, u));
+            }
         }
         let base = get_or_build_base(device, uber_key, uber_bgl);
         Some(Self::from_parts(
@@ -591,70 +573,12 @@ impl CompactGlyphGpu {
             base.style_bgl,
             format,
             pipeline,
+            unfaded_pipeline,
             extra_pipelines,
+            extra_unfaded_pipelines,
             lcd_pipeline,
+            lcd_unfaded_pipeline,
         ))
-    }
-
-    pub(super) fn try_ensure_lcd_cached(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        if format != self.pipeline_format {
-            return false;
-        }
-        match self.lcd_pipeline {
-            CompactLcdPipeline::Built(_) | CompactLcdPipeline::Unsupported => true,
-            CompactLcdPipeline::Unbuilt => {
-                if !supports_compact_lcd_glyphs(device) {
-                    self.lcd_pipeline = CompactLcdPipeline::Unsupported;
-                    return true;
-                }
-                if let Some(p) = try_get_cached_lcd_pipeline(device, uber_key, format) {
-                    self.lcd_pipeline = CompactLcdPipeline::Built(p);
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    /// Ensures every secondary format in `extra` has a grayscale LCD fallback whenever
-    /// `self.plan.has_lcd_runs()` (rolling back to gray-only if any fails) and records
-    /// `SyncBasis` unless a qualifying LCD run still needs an `Unbuilt` LCD pipeline.
-    pub(super) fn finalize_lcd_plan(
-        &mut self,
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-        instances: &[crate::Instance],
-        want_lcd: bool,
-    ) -> bool {
-        let lcd_built = self.can_draw_lcd(self.pipeline_format);
-        let mut rolled_back = self.plan.has_lcd_runs() && !lcd_built;
-        if self.plan.has_lcd_runs() && !rolled_back {
-            for &(fmt, _) in extra {
-                if fmt != self.pipeline_format
-                    && !self.ensure_lcd_gray_fallback(device, uber_key, uber_bgl, fmt)
-                {
-                    rolled_back = true;
-                    break;
-                }
-            }
-        }
-        if rolled_back {
-            self.plan.pack_with_lcd(instances, false);
-        }
-        let pending_lcd =
-            want_lcd && self.lcd_needs_build(true) && super::has_compact_lcd_candidate(instances);
-        if !pending_lcd {
-            self.plan.note_sync_basis(want_lcd, lcd_built);
-        }
-        rolled_back
     }
 
     pub(super) fn try_ensure_extra_cached(
@@ -671,6 +595,11 @@ impl CompactGlyphGpu {
             return false;
         };
         self.extra_pipelines.push((format, p));
+        if !self.extra_unfaded_pipelines.iter().any(|(f, _)| *f == format)
+            && let Some(u) = try_get_cached_unfaded_pipeline(device, uber_key, format)
+        {
+            self.extra_unfaded_pipelines.push((format, u));
+        }
         true
     }
 
@@ -694,14 +623,29 @@ impl CompactGlyphGpu {
         } else {
             return false;
         };
+        let next_unfaded = if let Some(i) = self
+            .extra_unfaded_pipelines
+            .iter()
+            .position(|(f, _)| *f == new_primary)
+        {
+            Some(self.extra_unfaded_pipelines.swap_remove(i).1)
+        } else {
+            try_get_cached_unfaded_pipeline(device, uber_key, new_primary)
+        };
         let old_primary = std::mem::replace(&mut self.pipeline_format, new_primary);
         let old = std::mem::replace(&mut self.pipeline, next);
         if !self.extra_pipelines.iter().any(|(f, _)| *f == old_primary) {
             self.extra_pipelines.push((old_primary, old));
         }
+        if let Some(old_u) = std::mem::replace(&mut self.unfaded_pipeline, next_unfaded)
+            && !self.extra_unfaded_pipelines.iter().any(|(f, _)| *f == old_primary)
+        {
+            self.extra_unfaded_pipelines.push((old_primary, old_u));
+        }
         if !matches!(self.lcd_pipeline, CompactLcdPipeline::Unsupported) {
             self.lcd_pipeline = CompactLcdPipeline::Unbuilt;
         }
+        self.lcd_unfaded_pipeline = None;
         true
     }
 
@@ -735,18 +679,21 @@ impl CompactGlyphGpu {
         let Some(primary_pipe) = try_get_cached_pipeline(device, uber_key, primary) else {
             return false;
         };
-        let lcd_pipeline = if want_lcd {
+        let primary_unfaded = try_get_cached_unfaded_pipeline(device, uber_key, primary);
+        let (lcd_pipeline, lcd_unfaded) = if want_lcd {
             if !supports_compact_lcd_glyphs(device) {
-                CompactLcdPipeline::Unsupported
+                (CompactLcdPipeline::Unsupported, None)
             } else if let Some(p) = try_get_cached_lcd_pipeline(device, uber_key, primary) {
-                CompactLcdPipeline::Built(p)
+                let u = try_get_cached_lcd_unfaded_pipeline(device, uber_key, primary);
+                (CompactLcdPipeline::Built(p), u)
             } else {
                 return false;
             }
         } else {
-            CompactLcdPipeline::Unbuilt
+            (CompactLcdPipeline::Unbuilt, None)
         };
         let mut next_extra = Vec::with_capacity(extra.len());
+        let mut next_extra_unfaded = Vec::with_capacity(extra.len());
         for &(fmt, _) in extra {
             if fmt == primary || next_extra.iter().any(|(f, _)| *f == fmt) {
                 continue;
@@ -755,14 +702,20 @@ impl CompactGlyphGpu {
                 return false;
             };
             next_extra.push((fmt, p));
+            if let Some(u) = try_get_cached_unfaded_pipeline(device, uber_key, fmt) {
+                next_extra_unfaded.push((fmt, u));
+            }
         }
         let base = get_or_build_base(device, uber_key, uber_bgl);
         self.style_bgl = base.style_bgl;
         self.style_bind_group = Self::style_bind(device, &self.style_bgl, &self.style_buffer);
         self.pipeline_format = primary;
         self.pipeline = primary_pipe;
+        self.unfaded_pipeline = primary_unfaded;
         self.extra_pipelines = next_extra;
+        self.extra_unfaded_pipelines = next_extra_unfaded;
         self.lcd_pipeline = lcd_pipeline;
+        self.lcd_unfaded_pipeline = lcd_unfaded;
         self.lcd_gray_pipelines.clear();
         true
     }

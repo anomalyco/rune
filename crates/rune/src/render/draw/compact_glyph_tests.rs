@@ -167,6 +167,7 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
             style_block: 0,
             page: 0,
             is_lcd: false,
+            unfaded: true,
         }
     );
     assert_eq!(plan.glyphs.len(), MIN_COMPACT_GLYPH_RUN);
@@ -261,8 +262,8 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
 #[test]
 fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
     let runs = [
-        CompactGlyphRun { wide_start: 10, wide_end: 30, compact_start: 0, style_block: 0, page: 0, is_lcd: false },
-        CompactGlyphRun { wide_start: 40, wide_end: 55, compact_start: 20, style_block: 1, page: 0, is_lcd: true },
+        CompactGlyphRun { wide_start: 10, wide_end: 30, compact_start: 0, style_block: 0, page: 0, is_lcd: false, unfaded: true },
+        CompactGlyphRun { wide_start: 40, wide_end: 55, compact_start: 20, style_block: 1, page: 0, is_lcd: true, unfaded: false },
     ];
 
     let mut segs = Vec::new();
@@ -271,9 +272,9 @@ fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
         segs,
         vec![
             DrawSegment::Wide(0..10),
-            DrawSegment::Compact { wide: 10..30, compact: 0..20, style_block: 0, is_lcd: false },
+            DrawSegment::Compact { wide: 10..30, compact: 0..20, style_block: 0, is_lcd: false, unfaded: true },
             DrawSegment::Wide(30..40),
-            DrawSegment::Compact { wide: 40..55, compact: 20..35, style_block: 1, is_lcd: true },
+            DrawSegment::Compact { wide: 40..55, compact: 20..35, style_block: 1, is_lcd: true, unfaded: false },
             DrawSegment::Wide(55..60),
         ],
     );
@@ -283,9 +284,9 @@ fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
     assert_eq!(
         segs,
         vec![
-            DrawSegment::Compact { wide: 15..30, compact: 5..20, style_block: 0, is_lcd: false },
+            DrawSegment::Compact { wide: 15..30, compact: 5..20, style_block: 0, is_lcd: false, unfaded: true },
             DrawSegment::Wide(30..40),
-            DrawSegment::Compact { wide: 40..45, compact: 20..25, style_block: 1, is_lcd: true },
+            DrawSegment::Compact { wide: 40..45, compact: 20..25, style_block: 1, is_lcd: true, unfaded: false },
         ],
     );
 

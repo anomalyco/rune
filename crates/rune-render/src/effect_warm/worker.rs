@@ -100,45 +100,51 @@ fn build_isolation(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_isolation_secondary(
+fn build_affine(
     device: &wgpu::Device,
     bind_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
     layer_format: wgpu::TextureFormat,
     cancelled: &dyn Fn() -> bool,
-) -> (Option<layers::affine::AffinePipelines>, Option<layers::mask::MaskPipelines>) {
-    let affine = if !cancelled() {
-        checked_build(device, || {
-            let mut a = layers::affine::AffinePipelines::new(device, bind_layout);
-            a.ensure(device, format, BlendMode::Normal);
-            if layer_format != format && !cancelled() {
-                a.ensure(device, layer_format, BlendMode::Normal);
-            }
-            a.drop_shader_module();
-            a
-        })
-        .ok()
-    } else {
-        None
-    };
-    let mask = if !cancelled() {
-        checked_build(device, || {
-            let mut m = layers::mask::MaskPipelines::new(device, bind_layout);
-            m.ensure(device, format, BlendMode::Normal);
-            if layer_format != format && !cancelled() {
-                m.ensure(device, layer_format, BlendMode::Normal);
-            }
-            m.drop_shader_module();
-            m
-        })
-        .ok()
-    } else {
-        None
-    };
-    if affine.is_some() || mask.is_some() {
+) -> Option<layers::affine::AffinePipelines> {
+    let affine = checked_build(device, || {
+        let mut a = layers::affine::AffinePipelines::new(device, bind_layout);
+        a.ensure(device, format, BlendMode::Normal);
+        if layer_format != format && !cancelled() {
+            a.ensure(device, layer_format, BlendMode::Normal);
+        }
+        a.drop_shader_module();
+        a
+    })
+    .ok();
+    if affine.is_some() {
         crate::pipelines::cache::flush_pipeline_cache_async(device);
     }
-    (affine, mask)
+    affine
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_mask(
+    device: &wgpu::Device,
+    bind_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<layers::mask::MaskPipelines> {
+    let mask = checked_build(device, || {
+        let mut m = layers::mask::MaskPipelines::new(device, bind_layout);
+        m.ensure(device, format, BlendMode::Normal);
+        if layer_format != format && !cancelled() {
+            m.ensure(device, layer_format, BlendMode::Normal);
+        }
+        m.drop_shader_module();
+        m
+    })
+    .ok();
+    if mask.is_some() {
+        crate::pipelines::cache::flush_pipeline_cache_async(device);
+    }
+    mask
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -309,7 +315,19 @@ fn run_worker(job: WarmJob) {
     let wall_start = rune_core::time::now();
     let cpu_start = crate::host::thread_cpu();
 
-    for effect in [PrewarmEffects::ISOLATION, PrewarmEffects::PLUS_LIGHTER, PrewarmEffects::LAYER_BLUR, PrewarmEffects::BACKDROP_BLUR] {
+    // Run every requested bit independently so default FXC-free primary prewarm (`ISOLATION`,
+    // `PLUS_LIGHTER`, `LAYER_BLUR`, `BACKDROP_BLUR`) triggers zero WGSL-only FXC compiles, and an
+    // early frame claiming `ISOLATION` or `LAYER_BLUR` never skips explicitly requested secondary
+    // bits (`AFFINE`, `MASK`, `SCROLL_FADE_BLUR`).
+    for effect in [
+        PrewarmEffects::ISOLATION,
+        PrewarmEffects::PLUS_LIGHTER,
+        PrewarmEffects::LAYER_BLUR,
+        PrewarmEffects::BACKDROP_BLUR,
+        PrewarmEffects::AFFINE,
+        PrewarmEffects::MASK,
+        PrewarmEffects::SCROLL_FADE_BLUR,
+    ] {
         if !plan.contains(effect) { continue; }
         if cancelled() { break; }
         // A frame that waited for the effect before lent this thread its priority (`pace::lift`).
@@ -328,51 +346,34 @@ fn run_worker(job: WarmJob) {
             ..WarmedEffects::default()
         };
         if effect == PrewarmEffects::ISOLATION {
-            let primary = build_isolation(
+            part.isolation = Some(build_isolation(
                 &device, &layout, &mut shader, uber_key, format, layer_format, vertex_entry,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
-            );
-            let ok = primary.is_ok();
-            part.isolation = Some(primary);
-            // Publish primary Isolation immediately so an opacity frame waiting in `warmed_for`
-            // never stalls behind optional affine/mask shader compiles.
-            if cancelled() || sender.send(part).is_err() { break; }
-            if ok && !cancelled() {
-                let (affine, mask) = build_isolation_secondary(&device, &bind_layout, format, layer_format, &cancelled);
-                if !cancelled() && (affine.is_some() || mask.is_some()) {
-                    let secondary = WarmedEffects { affine, mask, ..WarmedEffects::default() };
-                    if sender.send(secondary).is_err() { break; }
-                }
-            }
-            continue;
+            ));
         } else if effect == PrewarmEffects::PLUS_LIGHTER {
             part.plus_lighter = Some(build_plus_lighter(
                 &device, &layout, &mut shader, uber_key, layer_format, vertex_entry,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else if effect == PrewarmEffects::LAYER_BLUR {
-            // Release cloned uber ShaderModule refcount before compiling standalone blur passes.
+            // Release cloned uber ShaderModule refcount before compiling standalone passes.
             shader = None;
-            let primary = build_layer_blur(
+            part.layer_blur = Some(build_layer_blur(
                 &device, layer_format,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
-            );
-            let ok = primary.is_ok();
-            part.layer_blur = Some(primary);
-            // Publish primary Gaussian layer blur immediately so a blurred frame waiting in
-            // `warmed_for` never stalls behind optional ScrollFade::blur compilation.
-            if cancelled() || sender.send(part).is_err() { break; }
-            if ok && !cancelled() {
-                let scroll_fade_blur = build_scroll_fade_blur(&device, &bind_layout, format, layer_format, &cancelled);
-                if !cancelled() && scroll_fade_blur.is_some() {
-                    let secondary = WarmedEffects { scroll_fade_blur, ..WarmedEffects::default() };
-                    if sender.send(secondary).is_err() { break; }
-                }
-            }
-            continue;
-        } else {
+            ));
+        } else if effect == PrewarmEffects::BACKDROP_BLUR {
             shader = None;
             part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
+        } else if effect == PrewarmEffects::AFFINE {
+            shader = None;
+            part.affine = build_affine(&device, &bind_layout, format, layer_format, &cancelled);
+        } else if effect == PrewarmEffects::MASK {
+            shader = None;
+            part.mask = build_mask(&device, &bind_layout, format, layer_format, &cancelled);
+        } else {
+            shader = None;
+            part.scroll_fade_blur = build_scroll_fade_blur(&device, &bind_layout, format, layer_format, &cancelled);
         }
         // Handed over at once: a frame that waits for this effect waits no longer than its build.
         if cancelled() || sender.send(part).is_err() { break; }
@@ -469,6 +470,9 @@ impl Renderer {
             if !matches!(self.breakers.health(feature), breaker::Health::Untried) { built |= effect_of(feature); }
         }
         if self.backdrop_blur.is_some() { built |= PrewarmEffects::BACKDROP_BLUR; }
+        if self.layers.affine.is_some() { built |= PrewarmEffects::AFFINE; }
+        if self.layers.mask.is_some() { built |= PrewarmEffects::MASK; }
+        if self.layers.scroll_fade_blur.pipelines.is_some() { built |= PrewarmEffects::SCROLL_FADE_BLUR; }
         built
     }
 
@@ -480,14 +484,9 @@ impl Renderer {
         if let Some(link) = &self.effect_warm.link { link.frame(); }
         self.effect_warm.poll();
         let built = self.built_effects();
-        let (affine, mask, sfb) = (
-            self.layers.affine.is_some(),
-            self.layers.mask.is_some(),
-            self.layers.scroll_fade_blur.pipelines.is_some(),
-        );
         match &mut self.effect_warm.state {
-            State::Warming { .. } => self.effect_warm.partial.prune(built, affine, mask, sfb),
-            State::Ready(warmed) => warmed.prune(built, affine, mask, sfb),
+            State::Warming { .. } => self.effect_warm.partial.prune(built),
+            State::Ready(warmed) => warmed.prune(built),
             State::Idle | State::Consumed => {}
         }
         self.effect_warm.finish_if_empty();

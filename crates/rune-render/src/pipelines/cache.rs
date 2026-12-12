@@ -30,6 +30,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+mod compact;
 pub mod disk;
 mod element_shaders;
 pub mod types;
@@ -240,9 +241,7 @@ struct Store {
     damage_clear: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     surface_alpha_base: BoundedList<bool, SurfaceAlphaBase>,
     surface_alpha: BoundedList<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
-    compact_glyph_base: BoundedList<UberKey, CompactGlyphBase>,
-    compact_glyph_pipelines: BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
-    compact_glyph_lcd_pipelines: BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
+    compact: compact::CompactStore,
     element_shader_base: Option<ElementShaderBase>,
     element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, wgpu::RenderPipeline, MAX_SHADER_PIPELINES>,
     element_shader_failed: BoundedLru<ElementShaderPipelineKey, (), MAX_SHADER_PIPELINES>,
@@ -317,7 +316,7 @@ macro_rules! cached_pipelines {
                     $(#[$one_meta])*
                     let n = n + usize::from(self.$single.is_some());
                 )*
-                n + self.element_shader_pipelines.len()
+                n + self.compact.total_entries() + self.element_shader_pipelines.len()
             }
         }
     };
@@ -343,9 +342,6 @@ cached_pipelines! {
     damage_clear: get_damage_clear / put_damage_clear (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     surface_alpha_base: get_surface_alpha_base / put_surface_alpha_base (precompiled: bool) -> SurfaceAlphaBase;
     surface_alpha: get_surface_alpha / put_surface_alpha (format: wgpu::TextureFormat, precompiled: bool) -> wgpu::RenderPipeline;
-    compact_glyph_base: get_compact_glyph_base / put_compact_glyph_base (uber: UberKey) -> CompactGlyphBase;
-    compact_glyph_pipelines: get_compact_glyph_pipeline / put_compact_glyph_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
-    compact_glyph_lcd_pipelines: get_compact_glyph_lcd_pipeline / put_compact_glyph_lcd_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     =>
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> dxbc::TrackedShader;
@@ -593,16 +589,7 @@ impl DevicePipelineCache {
                     dropped_shaders.push(sh);
                 }
             }
-            for (_, b) in &mut s.compact_glyph_base.entries {
-                if let Some(sh) = b.shaders.take() {
-                    dropped_shaders.push(sh);
-                }
-                b.shaders_precompiled = false;
-                if let Some(sh) = b.lcd_shaders.take() {
-                    dropped_shaders.push(sh);
-                }
-                b.lcd_shaders_precompiled = false;
-            }
+            s.compact.purge_shaders(&mut dropped_shaders);
             if let Some(b) = &mut s.backdrop_blit_base
                 && let Some(m) = b.module.take()
             {

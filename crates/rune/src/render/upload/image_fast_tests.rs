@@ -354,3 +354,27 @@ fn prepare_promoted_subslice_bounds_scratch_to_first_through_last_promotable_ima
     assert_eq!(promoted[5].params[2] as u32, shader_consts::IMAGE_FLAG_NEAREST);
     assert!(scratch.capacity() < 32);
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_dx12_pinned_populates_image_fast_slot_with_zero_validation_errors() {
+    let Some(gpu) = crate::render::Gpu::test_headless() else { return };
+    if gpu.backend() != wgpu::Backend::Dx12 {
+        return;
+    }
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+    renderer.wait_pinned();
+    let pinned = renderer.pinned.as_ref().expect("pinned slots populated");
+    assert!(
+        pinned
+            .get(crate::render::variant::PINNED_SLOT_IMAGE_FAST)
+            .and_then(Option::as_ref)
+            .is_some(),
+        "Windows DX12 start_pinned must populate PINNED_SLOT_IMAGE_FAST from image_fast.dxbc",
+    );
+    assert!(
+        pollster::block_on(scope.pop()).is_none(),
+        "PINNED_SLOT_IMAGE_FAST creation must emit zero DX12 validation errors",
+    );
+}
