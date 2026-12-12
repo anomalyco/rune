@@ -12,9 +12,11 @@ use super::super::diff::flat_rect::{
 use super::super::diff::{area_u64, bounds, hash, intersect_rect, join};
 use super::geom::{
     backdrop_blur_expanded_bounds, clamp_blit_dst, edge_disjoint_layer_pad, expand_rect_clamped,
-    hash_flat_style, hash_noclip, hazard_expanded_bounds, is_scroll_safe_layer, moved_by,
-    shift_rect_clamped, stationary_invariant, visit_layer_scope_bounds,
+    hash_flat_style, hash_noclip, hazard_expanded_bounds, is_scroll_safe_layer,
+    is_stationary_enclosing_scroll_layer, moved_by, shift_rect_clamped, stationary_invariant,
+    visit_layer_scope_bounds,
 };
+use super::occlude::{ScrollOccluder, subtract_later_occluders};
 use super::{MatchKind, Pair, ScrollScratch, Tag};
 
 /// Maximum equal-key candidates probed per lookup in `match_middle_instances` so stacked
@@ -250,8 +252,13 @@ pub(super) fn verify_layer_matches(
             Tag::Stationary(nj_u) => {
                 let nj = nj_u as usize;
                 let n_end = s.new_layer_end[nj] as usize;
+                let keep_enclosing = o_end < old.len()
+                    && n_end < new.len()
+                    && is_stationary_enclosing_scroll_layer(inst)
+                    && is_stationary_enclosing_scroll_layer(&new[nj]);
                 let mut hits_blit = false;
-                if o_end < old.len()
+                if !keep_enclosing
+                    && o_end < old.len()
                     && !visit_layer_scope_bounds(old, i, o_end, size, &mut s.clip_stack, layer_budget, |r| {
                         if intersect_rect(r, dst_rect).is_some()
                             || intersect_rect(r, src_rect).is_some()
@@ -262,7 +269,7 @@ pub(super) fn verify_layer_matches(
                 {
                     return false;
                 }
-                if hits_blit || o_end >= old.len() || n_end >= new.len() {
+                if (!keep_enclosing && hits_blit) || o_end >= old.len() || n_end >= new.len() {
                     s.old_tags[i] = Tag::Unmatched;
                     s.new_tags[nj] = Tag::Unmatched;
                     if o_end < old.len() {
@@ -541,6 +548,7 @@ pub(super) fn carve_stationary_borders(
     old: &[Instance],
     old_tags: &[Tag],
     old_layer_end: &[u32],
+    occluders: &[ScrollOccluder],
     mut dst_rect: [u32; 4],
     dx: i32,
     dy: i32,
@@ -589,15 +597,28 @@ pub(super) fn carve_stationary_borders(
                 i += 1;
             }
             _ => {
+                let both = join(dst_rect, src_rect);
                 if let Some(b) = bounds(inst, size)
                     && (intersect_rect(b, dst_rect).is_some()
                         || intersect_rect(b, src_rect).is_some())
-                    && !stationary_invariant(inst, join(dst_rect, src_rect), dx, dy)
+                    && !stationary_invariant(inst, both, dx, dy)
                 {
-                    let next = try_trim_obstacle(dst_rect, src_rect, b, false, dx, dy, size)?;
-                    if next != dst_rect {
-                        dst_rect = next;
-                        src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                    if occluders.is_empty() {
+                        let next = try_trim_obstacle(dst_rect, src_rect, b, false, dx, dy, size)?;
+                        if next != dst_rect {
+                            dst_rect = next;
+                            src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                        }
+                    } else if let Some(b_near) = intersect_rect(b, both) {
+                        let rem = subtract_later_occluders(b_near, i, occluders);
+                        for &piece in rem.as_slice() {
+                            let next =
+                                try_trim_obstacle(dst_rect, src_rect, piece, false, dx, dy, size)?;
+                            if next != dst_rect {
+                                dst_rect = next;
+                                src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                            }
+                        }
                     }
                 }
                 i += 1;

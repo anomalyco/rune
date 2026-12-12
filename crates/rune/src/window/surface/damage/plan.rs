@@ -528,7 +528,7 @@ impl Damage {
                 {
                     let inplace_atlas = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
                     if allow_scroll
-                        && matches!(now, InlineArea::All | InlineArea::Many)
+                        && scroll::worth_trying_scroll(&now, size)
                         && surface_rects.is_empty()
                         && !inplace_atlas
                         && why != "glyph atlas"
@@ -550,25 +550,26 @@ impl Damage {
                                 }
                             }
                         };
-                        if let Some((extra_dirty, img_first_idx)) = image_damage {
-                            scroll_plan = scroll::plan_scroll(
+                        if let Some((extra_dirty, img_first_idx)) = image_damage
+                            && let Some(sp) = scroll::plan_scroll(
                                 last,
                                 instances,
                                 size,
                                 &extra_dirty,
                                 &mut self.scroll,
-                            );
-                            if let Some(sp) = scroll_plan {
-                                if img_first_idx.is_some() {
-                                    first_dirty_image = img_first_idx;
-                                }
-                                seen = Some([
-                                    sp.blit.dst_x,
-                                    sp.blit.dst_y,
-                                    sp.blit.dst_x + sp.blit.width,
-                                    sp.blit.dst_y + sp.blit.height,
-                                ]);
+                            )
+                            && scroll::prefer_scroll_over_area(&now, &sp, size)
+                        {
+                            if img_first_idx.is_some() {
+                                first_dirty_image = img_first_idx;
                             }
+                            seen = Some([
+                                sp.blit.dst_x,
+                                sp.blit.dst_y,
+                                sp.blit.dst_x + sp.blit.width,
+                                sp.blit.dst_y + sp.blit.height,
+                            ]);
+                            scroll_plan = Some(sp);
                         }
                     }
                 }
