@@ -176,16 +176,33 @@ impl RetainedDamagePolicy {
 
     /// Selects the retained-damage policy for `info` on the current build target.
     pub fn for_adapter_info(info: &wgpu::AdapterInfo) -> Self {
-        Self::for_adapter_info_with(info, USE_TBDR_RETAINED_GATE)
+        Self::for_adapter_info_for_target(info, USE_TBDR_RETAINED_GATE, cfg!(target_os = "android"))
     }
 
     /// Pure policy selector parameterized by `use_apple_tbdr` so unit tests can verify Apple
     /// Silicon, `wasm32`, mobile TBDR, low-fill-rate UMA, and discrete/modern adapters on every
     /// host OS.
     pub fn for_adapter_info_with(info: &wgpu::AdapterInfo, use_apple_tbdr: bool) -> Self {
+        Self::for_adapter_info_for_target(info, use_apple_tbdr, false)
+    }
+
+    /// Pure policy selector parameterized by `use_apple_tbdr` and `is_android` so unit tests can
+    /// verify Android fallback behavior alongside desktop and mobile adapters on every host OS.
+    ///
+    /// Android targets always select [`Self::MobileTbdr`] (unless `use_apple_tbdr`). On other
+    /// targets, mobile GPU detection is restricted to Vulkan/GLES backends so Windows DX12
+    /// Snapdragon laptops stay on [`Self::Standard`].
+    pub fn for_adapter_info_for_target(
+        info: &wgpu::AdapterInfo,
+        use_apple_tbdr: bool,
+        is_android: bool,
+    ) -> Self {
         if use_apple_tbdr {
             Self::AppleTbdr
-        } else if rune_gpu::present_policy::is_mobile_gpu(info) {
+        } else if is_android
+            || (matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Gl)
+                && rune_gpu::present_policy::is_mobile_gpu(info))
+        {
             Self::MobileTbdr
         } else if is_low_fill_rate_uma(info) {
             Self::LowFillRateUma

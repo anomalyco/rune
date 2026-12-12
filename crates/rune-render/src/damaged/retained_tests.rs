@@ -916,8 +916,16 @@ fn mobile_tbdr_policy_selects_mobile_gpus_and_preserves_apple_and_desktop() {
         assert_eq!(RetainedDamagePolicy::for_adapter_info_with(info, false), RetainedDamagePolicy::MobileTbdr, "{}", info.name);
         assert_eq!(RetainedDamagePolicy::for_adapter_info_with(info, true), RetainedDamagePolicy::AppleTbdr, "{}", info.name);
     }
+    let gles_mali = make_adapter_info(Backend::Gl, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0, "Mali-G78");
+    let dx12_adreno = make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "Qualcomm(R) Adreno(TM) X1-85 GPU");
+    let unknown_android = make_adapter_info(Backend::Vulkan, DeviceType::IntegratedGpu, 0, 0, "Unknown Mobile GPU");
     let apple = make_adapter_info(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, 0, "Apple M4");
     let desktop = make_adapter_info(Backend::Vulkan, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090");
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&gles_mali, false), RetainedDamagePolicy::MobileTbdr);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&dx12_adreno, false), RetainedDamagePolicy::Standard);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_for_target(&unknown_android, false, true), RetainedDamagePolicy::MobileTbdr);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_for_target(&unknown_android, true, true), RetainedDamagePolicy::AppleTbdr);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_for_target(&unknown_android, false, false), RetainedDamagePolicy::Standard);
     assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&apple, true), RetainedDamagePolicy::AppleTbdr);
     assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&apple, false), RetainedDamagePolicy::Standard);
     assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&desktop, false), RetainedDamagePolicy::Standard);
