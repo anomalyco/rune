@@ -202,11 +202,88 @@ impl std::ops::DerefMut for LayoutRects {
     fn deref_mut(&mut self) -> &mut Self::Target { Rc::make_mut(&mut self.rects) }
 }
 
-/// The last view's layout reads, and what each key resolved to.
+/// Maximum retained cold `LayoutSeen` rect entries across inactive tabs.
+pub(crate) const COLD_LAYOUT_RECTS_CAP: usize = 256;
+/// Maximum retained cold `LayoutSeen` anchor placement entries across inactive tabs.
+pub(crate) const COLD_LAYOUT_PLACEMENTS_CAP: usize = 64;
+
+/// Viewport and scale at which retained cold layout coordinates were settled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ColdLayoutEnv {
+    viewport: (f32, f32),
+    scale: f32,
+}
+
+/// Clock stamp of a cold `LayoutSeen` entry for native `TrimUnused` age expiry.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ColdStamp {
+    /// Transitioned to cold during settle; awaiting the end-of-commit clock stamp.
+    Pending,
+    /// Stamped with a finite `RuntimeCore::memo_cold_clock()` reading (seconds).
+    At(f64),
+    /// Stamped with a non-finite reading: never age-expires (still bounded by LRU cap,
+    /// `rest()`, `clear_memo()`, and viewport/scale changes).
+    Unstamped,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ColdStamp {
+    #[inline]
+    fn from_clock(now_s: f64) -> Self {
+        if now_s.is_finite() {
+            Self::At(now_s)
+        } else {
+            Self::Unstamped
+        }
+    }
+}
+
+/// Explicit retention lifecycle for a cached `LayoutSeen` rect or anchor placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RetentionPhase {
+    /// Read in the most recently settled commit.
+    Live,
+    /// Not read in the latest commit; retained across tab switches until aged out or LRU-evicted.
+    Cold {
+        #[cfg(not(target_arch = "wasm32"))]
+        stamp: ColdStamp,
+    },
+}
+
+impl RetentionPhase {
+    #[inline]
+    const fn new_cold() -> Self {
+        Self::Cold {
+            #[cfg(not(target_arch = "wasm32"))]
+            stamp: ColdStamp::Pending,
+        }
+    }
+
+    #[inline]
+    const fn is_cold(self) -> bool {
+        matches!(self, Self::Cold { .. })
+    }
+}
+
+/// Per-key retention metadata for a `LayoutSeen` rect or anchor placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LayoutKeyRetention {
+    /// Monotonic settle sequence (`LayoutSeen::settle_seq`) when this key was last read live.
+    pub(crate) last_read_commit: u64,
+    pub(crate) phase: RetentionPhase,
+}
+
+/// The last view's layout reads, what each key resolved to, and bounded cold entries retained
+/// across tab switches so resident tabs see their last settled rects on Pass 1.
 #[derive(Default)]
 pub(crate) struct LayoutSeen {
     pub(crate) rects: LayoutRects,
     pub(super) reads: LayoutReads,
+    rect_retention: HashMap<String, LayoutKeyRetention>,
+    placement_retention: HashMap<String, LayoutKeyRetention>,
+    settle_seq: u64,
+    settled_env: Option<ColdLayoutEnv>,
     /// Whether `rects` are the last launch's, for the first view (`layout_seed`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) seeded: super::layout_seed::Seeded,
