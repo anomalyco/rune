@@ -57,6 +57,7 @@ pub(super) struct PendingApp {
     pub(super) compositor_features: wgpu::Features,
     pub(super) shared: Arc<SharedCore>,
     pub(super) initial_windows: Vec<super::islands::PendingIsland>,
+    pub(super) initial_shared_targets: Vec<super::canvas::SharedTarget>,
     pub(super) initial_in_canvas: Vec<crate::AnyWindowSpec>,
     pub(super) initial_overlays: Vec<super::web_math::in_canvas::PendingWebOverlay>,
     pub(super) overlay_defaults: super::web_math::in_canvas::WebOverlayDefaults,
@@ -447,10 +448,16 @@ impl<S: 'static> TypedWebApp<S> {
                 initial_in_canvas.push(window);
             }
         }
+        let initial_shared_targets = super::canvas::resolve_initial_shared_islands(&mut app.web_islands)?;
         let canvas_id = target
             .as_ref()
             .and_then(|t| t.registry_canvas_id().map(str::to_owned));
-        super::canvas::check_batch_duplicates(canvas_id.as_deref(), canvas.as_ref(), &initial_windows)?;
+        super::canvas::check_batch_duplicates(
+            canvas_id.as_deref(),
+            canvas.as_ref(),
+            &initial_shared_targets,
+            &initial_windows,
+        )?;
         let document = app.web_document;
         let automation = resolve_web_automation(app.web_automation);
         let embedded = target.is_some() && (app.fit_content_height || !app.full_viewport) && !document;
@@ -518,6 +525,7 @@ impl<S: 'static> TypedWebApp<S> {
             compositor_features,
             shared,
             initial_windows,
+            initial_shared_targets,
             initial_in_canvas,
             initial_overlays,
             overlay_defaults,

@@ -240,8 +240,10 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let wake = proxy.clone();
     shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
     let islands = islands::IslandManager::new(app.canvas_id.clone(), app.canvas.clone(), true, app.embedded);
-    for extra in std::mem::take(&mut app.initial_windows) {
-        islands.enqueue(extra)?;
+    islands.reserve_shared(0, std::mem::take(&mut app.initial_shared_targets));
+    if let Err(err) = islands.enqueue_batch(std::mem::take(&mut app.initial_windows)) {
+        islands.release_shared(0);
+        return Err(err);
     }
     windows::install_wake(&proxy);
     islands.install_page_host(&proxy);
@@ -458,6 +460,7 @@ impl Browser {
         std::mem::take(&mut self.borrowed).give_back();
         self.islands.registry.borrow_mut().retire_primary();
         self.islands.elements.borrow_mut().retire_primary();
+        self.islands.release_shared(0);
         if self.islands.should_exit_loop() {
             self.end(event_loop);
         }
@@ -731,6 +734,7 @@ impl Browser {
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible), embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
             late_fonts, fonts: page_fonts, cursor, lifecycle, _network, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts, prewarm_shaders });
+        self.islands.release_shared(0);
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {

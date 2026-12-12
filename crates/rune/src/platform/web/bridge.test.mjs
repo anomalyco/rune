@@ -10629,3 +10629,142 @@ test('multiple Web Components with duplicate local canvas ids (#chart) stay isol
         else Object.defineProperty(globalThis, 'ShadowRoot', { value: prevShadowRoot, configurable: true });
     }
 });
+test('ShadowRoot routes modifier tracking, pointer telemetry, pointer-lock motion/upgrade/exit, and restores layoutHost position on destroy', async () => {
+    const { doc, win, body } = installDom();
+    const prevShadowRoot = globalThis.ShadowRoot;
+    const prevGetComputedStyle = globalThis.getComputedStyle;
+    Object.defineProperty(globalThis, 'ShadowRoot', { value: FakeShadowRoot, configurable: true });
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: el => ({ position: el.style.position || 'static', direction: 'ltr' }),
+        configurable: true,
+    });
+
+    try {
+        // 1. Open ShadowRoot: retargeted window events (event.target === host, composedPath()[0] === canvas)
+        // must still refresh modifiers and record pen/touch pointer telemetry.
+        const host = doc.createElement('x-shadow-input');
+        body.append(host);
+        const shadow = new FakeShadowRoot(host, 'open');
+        const canvas = doc.createElement('canvas');
+        shadow.append(canvas);
+
+        let upgradeCalls = 0;
+        let exitCalls = 0;
+        canvas.requestPointerLock = opts => {
+            if (opts?.unadjustedMovement) {
+                upgradeCalls += 1;
+                return Promise.resolve();
+            }
+            shadow.pointerLockElement = canvas;
+            doc.pointerLockElement = host;
+            return Promise.resolve();
+        };
+        doc.exitPointerLock = () => {
+            exitCalls += 1;
+            shadow.pointerLockElement = null;
+            doc.pointerLockElement = null;
+        };
+
+        const events = [];
+        const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false);
+        try {
+            assert.equal(host.style.position, 'relative', 'static shadow host promoted to relative');
+
+            // Modifier sync via retargeted window keydown (event.target = host, composedPath()[0] = canvas).
+            win.dispatchEvent({
+                type: 'keydown',
+                target: host,
+                composedPath: () => [canvas, shadow, host, body, doc, win],
+                shiftKey: true,
+                ctrlKey: false,
+                altKey: false,
+                metaKey: false,
+                getModifierState: () => false,
+            });
+            assert.equal(
+                events.some(e => e.kind === 'mods' && e.shift === true),
+                true,
+                'retargeted window keydown inside open ShadowRoot must sync modifiers',
+            );
+
+            // Pointer telemetry via retargeted window pointermove (pen pressure) must record without duplicating.
+            const moveEv = {
+                type: 'pointermove',
+                target: host,
+                composedPath: () => [canvas, shadow, host, body, doc, win],
+                pointerType: 'pen',
+                pointerId: 4,
+                pressure: 0.75,
+                tiltX: 12,
+                tiltY: -8,
+                twist: 0,
+                width: 2,
+                height: 2,
+                tangentialPressure: 0,
+                button: -1,
+                buttons: 1,
+                timeStamp: 123.5,
+            };
+            win.dispatchEvent(moveEv);
+            shadow.dispatchEvent(moveEv);
+            const out = new Float64Array(10);
+            assert.equal(bridge.takePointerTelemetry(h, true, out), true, 'shadow pen pointermove telemetry must be captured');
+            assert.equal(out[0], 2, 'pen pointer kind recorded');
+            assert.equal(out[2], 0.75, 'pen pressure recorded');
+            assert.equal(h.pointerMoveTelemetry.length, 0, 'identical event across window + shadow root must not double-queue');
+
+            // Pointer lock inside ShadowRoot: shadow.pointerLockElement === canvas while document.pointerLockElement === host.
+            events.length = 0;
+            bridge.requestPointerLock(h);
+            doc.dispatchEvent({ type: 'pointerlockchange' });
+            assert.deepEqual(
+                events.filter(e => e.kind === 'pointer_lock'),
+                [{ kind: 'pointer_lock', locked: true }],
+                'pointerlockchange must detect lock via shadow.pointerLockElement',
+            );
+            assert.equal(upgradeCalls, 1, 'upgradeUnadjustedMovement must run using pointerLockElementIn(h)');
+
+            // Locked pointermove must forward pointer_motion even though document.pointerLockElement === host.
+            doc.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', movementX: 14, movementY: -6 });
+            assert.deepEqual(
+                events.filter(e => e.kind === 'pointer_motion'),
+                [{ kind: 'pointer_motion', dx: 14, dy: -6 }],
+                'pointer_motion must forward when shadow.pointerLockElement === canvas',
+            );
+
+            // exitPointerLock must call document.exitPointerLock() when shadow.pointerLockElement === canvas.
+            bridge.exitPointerLock(h);
+            assert.equal(exitCalls, 1, 'exitPointerLock must exit lock using pointerLockElementIn(h)');
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.equal(host.style.position, '', 'destroy must restore shadow host prior empty inline position');
+
+        // 2. Explicit inline `position: static` is restored to `static`, and host-overridden `sticky` is preserved.
+        const staticHost = doc.createElement('x-static-host');
+        staticHost.style.position = 'static';
+        body.append(staticHost);
+        const staticShadow = new FakeShadowRoot(staticHost, 'closed');
+        const staticCanvas = doc.createElement('canvas');
+        staticShadow.append(staticCanvas);
+        const h2 = bridge.mount(staticCanvas, () => {}, true, false, false);
+        assert.equal(staticHost.style.position, 'relative');
+        bridge.destroy(h2);
+        assert.equal(staticHost.style.position, 'static', 'destroy must restore prior explicit static position');
+
+        const overrideHost = doc.createElement('x-override-host');
+        body.append(overrideHost);
+        const overrideShadow = new FakeShadowRoot(overrideHost, 'open');
+        const overrideCanvas = doc.createElement('canvas');
+        overrideShadow.append(overrideCanvas);
+        const h3 = bridge.mount(overrideCanvas, () => {}, true, false, false);
+        assert.equal(overrideHost.style.position, 'relative');
+        overrideHost.style.position = 'sticky';
+        bridge.destroy(h3);
+        assert.equal(overrideHost.style.position, 'sticky', 'destroy must not clobber host position changed while mounted');
+    } finally {
+        if (prevShadowRoot === undefined) delete globalThis.ShadowRoot;
+        else Object.defineProperty(globalThis, 'ShadowRoot', { value: prevShadowRoot, configurable: true });
+        Object.defineProperty(globalThis, 'getComputedStyle', { value: prevGetComputedStyle, configurable: true });
+    }
+});

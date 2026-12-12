@@ -422,6 +422,13 @@ function activeElementIn(h) {
     return typeof document !== 'undefined' ? deepestOpenActiveElement(document?.activeElement) : null;
 }
 
+function pointerLockElementIn(h) {
+    if (h?.root && 'pointerLockElement' in h.root && h.root.pointerLockElement) {
+        return h.root.pointerLockElement;
+    }
+    return typeof document !== 'undefined' ? (document?.pointerLockElement ?? null) : null;
+}
+
 function rawTarget(event) {
     return (typeof event?.composedPath === 'function' ? event.composedPath()[0] : null) ?? event?.target ?? null;
 }
@@ -491,6 +498,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     if (canvas.id) a11y.setAttribute('data-rune-canvas-id', canvas.id);
     a11y.setAttribute('role', 'document');
     let band = null;
+    let layoutHostPositionSaved = false;
+    let layoutHostPositionBefore = '';
     if (page) {
         // The canvas is a band of the page, not a window fixed to the screen: clipped to the
         // page's own height, in the document's flow, so the browser's compositor scrolls the
@@ -506,7 +515,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.append(style);
         document.body.append(a11y);
     } else if (embedded && (canvas.parentElement || inShadow)) {
-        if (layoutHost && getComputedStyle(layoutHost).position === 'static') layoutHost.style.position = 'relative';
+        if (layoutHost && getComputedStyle(layoutHost).position === 'static') {
+            layoutHostPositionBefore = layoutHost.style?.position ?? '';
+            layoutHostPositionSaved = true;
+            layoutHost.style.position = 'relative';
+        }
         a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         if (typeof canvas.after === 'function') canvas.after(a11y);
         else (canvas.parentNode ?? root)?.insertBefore?.(a11y, canvas.nextSibling ?? null);
@@ -514,7 +527,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { instanceId, root, inShadow, layoutHost, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, root, inShadow, layoutHost, layoutHostPositionSaved, layoutHostPositionBefore, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
@@ -584,7 +597,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // ModifiersChanged on pointer/wheel when the canvas lacks focus (e.g. while a text field is
     // focused or in document mode) and emits KeyboardInput before ModifiersChanged.
     for (const name of ['pointerdown', 'pointermove', 'pointerup', 'pointerover', 'pointerout', 'wheel', 'keydown']) {
-        listen(window, name, event => { if (ownsTarget(event.target)) syncMods(event); }, { capture: true, passive: true });
+        if (inShadow) {
+            listen(root, name, event => { if (ownsTarget(rawTarget(event))) syncMods(event); }, { capture: true, passive: true });
+        }
+        listen(window, name, event => {
+            const target = rawTarget(event);
+            if (inShadow && target === root.host) return;
+            if (ownsTarget(target)) syncMods(event);
+        }, { capture: true, passive: true });
     }
     // Capture hardware PointerEvent.timeStamp before winit's canvas listeners drop it, so Rune
     // gets real event times for pan velocity, fling hold, and long-press delay compensation
@@ -649,8 +669,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         ring[base + 10] = typeof fallback.pointerId === 'number' ? fallback.pointerId : Number.NaN;
         ring[base + 11] = typeof item.timeStamp === 'number' ? item.timeStamp : Number.NaN;
     };
+    let lastTelemetryEvent = null;
     const recordTouchTimestamp = (isMove, event) => {
-        if (event.target !== canvas) return;
+        if (event === lastTelemetryEvent) return;
+        if (rawTarget(event) !== canvas) return;
+        lastTelemetryEvent = event;
         if (event.pointerType !== 'touch') {
             if (isMove) {
                 const coalesced = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
@@ -705,6 +728,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     if (inShadow) {
         listen(root, 'pointerdown', event => {
             onBridgePointerDown(event, rawTarget(event));
+            recordTouchTimestamp(false, event);
+        }, { capture: true, passive: true });
+        listen(root, 'pointermove', event => {
+            recordTouchTimestamp(true, event);
+        }, { capture: true, passive: true });
+        listen(root, 'pointerup', event => {
+            recordTouchTimestamp(false, event);
+        }, { capture: true, passive: true });
+        listen(root, 'pointercancel', event => {
+            recordTouchTimestamp(false, event);
         }, { capture: true, passive: true });
     }
     listen(window, 'pointerdown', event => {
@@ -924,10 +957,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     });
     listen(document, 'pointerlockchange', () => {
         if (h.disposed) return;
-        const lockEl = (h.inShadow && h.root && 'pointerLockElement' in h.root)
-            ? h.root.pointerLockElement
-            : document.pointerLockElement;
-        const locked = lockEl === canvas;
+        const locked = pointerLockElementIn(h) === canvas;
         if (locked) {
             if (h.pointerLocked) {
                 // Second pointerlockchange from an in-place option upgrade (W3C Pointer Lock 2.0
@@ -977,7 +1007,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         });
     }
     listen(document, 'pointermove', event => {
-        if (!h.pointerLocked || document.pointerLockElement !== canvas) return;
+        if (!h.pointerLocked || pointerLockElementIn(h) !== canvas) return;
         if (event.pointerType && event.pointerType !== 'mouse') return;
         const dx = typeof event.movementX === 'number' ? event.movementX : 0;
         const dy = typeof event.movementY === 'number' ? event.movementY : 0;
@@ -1690,7 +1720,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // lies under the gesture point (`syncGesture`).
         if (!page) {
             listen(document, 'gesturestart', event => {
-                if (!ownsTarget(event.target)) return;
+                if (!ownsTarget(rawTarget(event))) return;
                 h.gestureUsed = false;
                 const payload = { kind: 'gesture_start' };
                 if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
@@ -1704,7 +1734,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 if (h.gestureActive) event.preventDefault();
             }, { passive: false });
             listen(document, 'gesturechange', event => {
-                if (h.gestureActive && ownsTarget(event.target)) event.preventDefault();
+                if (h.gestureActive && ownsTarget(rawTarget(event))) event.preventDefault();
             }, { passive: false });
             listen(document, 'gestureend', () => {
                 h.gestureActive = false;
@@ -1738,7 +1768,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(window, 'beforeprint', () => send({ kind: 'a11y_flush' }));
         listen(window, 'keydown', event => {
             const chord = (event.metaKey || event.ctrlKey) && !event.altKey && !event.getModifierState?.('AltGraph');
-            if (chord && event.key?.toLowerCase() === 'f' && (!embedded || ownsTarget(event.target))) {
+            const target = rawTarget(event);
+            if (chord && event.key?.toLowerCase() === 'f' && (!embedded || ownsTarget(target) || (inShadow && target === root.host && ownsTarget(activeElementIn(h))))) {
                 send({ kind: 'a11y_flush' });
             }
         }, { capture: true, passive: true });
@@ -2029,9 +2060,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.ctClientX = event.clientX;
                 h.ctClientY = event.clientY;
             }
+            const target = rawTarget(event);
             if (h.ctCapturedPointers.delete(pid)) {
                 h.ctSuppressHostClickUntil = performance.now() + 500;
-                if (event.target !== canvas) {
+                if (target !== canvas) {
                     event.preventDefault();
                     event.stopPropagation();
                     forwardPointerToCanvas(h, event.type, event);
@@ -2043,7 +2075,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 updateClickThrough(h, false);
                 return;
             }
-            if (event.pointerType === 'touch' && event.target === canvas) {
+            if (event.pointerType === 'touch' && target === canvas) {
                 h.ctClientX = NaN;
                 h.ctClientY = NaN;
             }
@@ -2062,7 +2094,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             return false;
         };
         listen(window, 'touchstart', event => {
-            if (h.forwarding || h.disposed || ownsTarget(event.target) || isMenuTarget(h, event.target)) return;
+            const target = rawTarget(event);
+            if (h.forwarding || h.disposed || ownsTarget(target) || isMenuTarget(h, target)) return;
             const touches = event.changedTouches;
             if (!touches || touches.length === 0) return;
             let hit = clickThroughMustCapture(h);
@@ -2095,7 +2128,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(window, 'touchend', onClickThroughTouchEnd, { capture: true, passive: true });
         listen(window, 'touchcancel', onClickThroughTouchEnd, { capture: true, passive: true });
         const suppressHostClick = event => {
-            if (h.forwarding || h.disposed || ownsTarget(event.target) || isMenuTarget(h, event.target)) return;
+            const target = rawTarget(event);
+            if (h.forwarding || h.disposed || ownsTarget(target) || isMenuTarget(h, target)) return;
             if (h.ctCapturedPointers.size > 0 || (h.ctSuppressHostClickUntil && performance.now() <= h.ctSuppressHostClickUntil)) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -2113,7 +2147,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.ctClientX = event.clientX;
                 h.ctClientY = event.clientY;
             }
-            if (ownsTarget(event.target) || isMenuTarget(h, event.target)) return;
+            const target = rawTarget(event);
+            if (ownsTarget(target) || isMenuTarget(h, target)) return;
             if (!clickThroughPointHits(h, event.clientX, event.clientY)) {
                 updateClickThrough(h, false);
                 return;
@@ -2638,7 +2673,7 @@ export function syncKeepAwake(h, enabled) {
 function upgradeUnadjustedMovement(h, seq) {
     if (h.disposed || h.pointerLockUnadjustedFailed || !h.pointerLocked || h.pointerLockSeq !== seq) return;
     const canvas = h.canvas;
-    if (document.pointerLockElement !== canvas || typeof canvas.requestPointerLock !== 'function') return;
+    if (pointerLockElementIn(h) !== canvas || typeof canvas.requestPointerLock !== 'function') return;
     try {
         const res = canvas.requestPointerLock({ unadjustedMovement: true });
         if (res && typeof res.then === 'function') {
@@ -2715,7 +2750,7 @@ export function exitPointerLock(h) {
     h.pointerLockSeq++;
     h.pointerLockPending = false;
     h.pointerLockHasPromise = false;
-    if (document.pointerLockElement === h.canvas && typeof document.exitPointerLock === 'function') {
+    if (pointerLockElementIn(h) === h.canvas && typeof document.exitPointerLock === 'function') {
         h.syncing = true;
         try { document.exitPointerLock(); }
         catch {}
@@ -5916,4 +5951,11 @@ export function destroy(h) {
     h.a11y.remove();
     h.band?.remove();
     h.password.remove(); h.input.remove(); h.form.remove(); h.textarea.remove();
+    if (h.layoutHostPositionSaved && h.layoutHost?.style) {
+        if (h.layoutHost.style.position === 'relative') {
+            h.layoutHost.style.position = h.layoutHostPositionBefore;
+        }
+        h.layoutHostPositionSaved = false;
+        h.layoutHostPositionBefore = '';
+    }
 }

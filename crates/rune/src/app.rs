@@ -67,7 +67,7 @@ pub use service::ServiceInput;
 pub use web::{GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
-pub(crate) use web_island::IslandControl;
+pub(crate) use web_island::{IslandControl, WebCanvas};
 
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, OnFrameLanded, RuntimeConfig};
 #[cfg(any(debug_assertions, test))]

@@ -196,44 +196,100 @@ impl MountedCanvases {
     }
 }
 
-/// Verifies synchronously that no two initial targets in `(primary, extras)` claim the same
-/// global `canvas_id` or resolve to the same DOM `<canvas>` element.
-pub(super) fn check_batch_duplicates(
-    primary_id: Option<&str>,
-    primary_canvas: Option<&web_sys::HtmlCanvasElement>,
-    extras: &[PendingIsland],
+/// Pre-resolved startup shared-island target: optional global `canvas_id` (only for
+/// `WebIsland::new`) paired with the live connected DOM `<canvas>`.
+pub(super) type SharedTarget = (Option<String>, web_sys::HtmlCanvasElement);
+
+/// Borrowed view of one canvas target inside an incoming island/window tree.
+#[derive(Clone, Copy)]
+pub(super) struct TargetRef<'a> {
+    pub(super) registry_id: Option<&'a str>,
+    pub(super) canvas: Option<&'a web_sys::HtmlCanvasElement>,
+}
+
+/// Synchronously resolves and validates every initial shared-state `WebIsland<S>` registered on
+/// an `App<S>`, caching each resolved DOM `<canvas>` back onto the island so startup fails fast
+/// before spawning or attaching to the browser event loop.
+pub(super) fn resolve_initial_shared_islands<S: 'static>(
+    islands: &mut [(crate::WebIsland<S>, crate::IslandHandle)],
+) -> Result<Vec<SharedTarget>, String> {
+    let mut out = Vec::with_capacity(islands.len());
+    for (island, _) in islands.iter_mut() {
+        let (target, registry_id) = if island.by_element {
+            let el = island
+                .canvas
+                .as_ref()
+                .and_then(crate::app::WebCanvas::clone_element)
+                .ok_or_else(|| "web island <canvas> element is unavailable on this thread".to_owned())?;
+            (CanvasTarget::Element(el), None)
+        } else {
+            (CanvasTarget::ById(island.canvas_id.clone()), Some(island.canvas_id.clone()))
+        };
+        let resolved = target.resolve()?;
+        if !island.by_element {
+            island.canvas = Some(crate::app::WebCanvas::new(resolved.clone()));
+        }
+        out.push((registry_id, resolved));
+    }
+    Ok(out)
+}
+
+/// Visits every canvas target in `island`'s entire subtree: its own root canvas, its initial
+/// shared-state islands, and recursively all nested `extra_windows`.
+pub(super) fn visit_island_tree<'a>(
+    island: &'a PendingIsland,
+    f: &mut impl FnMut(TargetRef<'a>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut seen_ids: Vec<&str> = Vec::new();
-    let mut seen_canvases: Vec<&web_sys::HtmlCanvasElement> = Vec::new();
-    if let Some(id) = primary_id {
-        seen_ids.push(id);
+    f(TargetRef {
+        registry_id: island.registry_canvas_id.as_deref(),
+        canvas: island.canvas.as_ref(),
+    })?;
+    for (registry_id, canvas) in &island.initial_shared_targets {
+        f(TargetRef {
+            registry_id: registry_id.as_deref(),
+            canvas: Some(canvas),
+        })?;
     }
-    if let Some(canvas) = primary_canvas {
-        seen_canvases.push(canvas);
+    for extra in &island.extra_windows {
+        visit_island_tree(extra, f)?;
     }
-    fn visit<'a>(
-        list: &'a [PendingIsland],
-        seen_ids: &mut Vec<&'a str>,
-        seen_canvases: &mut Vec<&'a web_sys::HtmlCanvasElement>,
-    ) -> Result<(), String> {
-        for island in list {
-            if let Some(id) = island.registry_canvas_id.as_deref() {
-                if seen_ids.contains(&id) {
-                    return Err(format!("canvas #{id} is already mounted by a Rune island"));
-                }
-                seen_ids.push(id);
+    Ok(())
+}
+
+/// Verifies synchronously that no two targets across `(primary, shared_targets, extras)` claim
+/// the same global `canvas_id` or resolve to the same DOM `<canvas>` element.
+pub(super) fn check_batch_duplicates<'a>(
+    primary_id: Option<&'a str>,
+    primary_canvas: Option<&'a web_sys::HtmlCanvasElement>,
+    shared_targets: &'a [SharedTarget],
+    extras: &'a [PendingIsland],
+) -> Result<(), String> {
+    let mut seen_ids: Vec<&'a str> = Vec::new();
+    let mut seen_canvases: Vec<&'a web_sys::HtmlCanvasElement> = Vec::new();
+    let mut record = |t: TargetRef<'a>| -> Result<(), String> {
+        if let Some(id) = t.registry_id {
+            IslandRegistry::validate_canvas_id(id)?;
+            if seen_ids.contains(&id) {
+                return Err(format!("canvas #{id} is already mounted by a Rune island"));
             }
-            if let Some(canvas) = island.canvas.as_ref() {
-                if seen_canvases.iter().any(|existing| *existing == canvas) {
-                    return Err(already_mounted_canvas(canvas));
-                }
-                seen_canvases.push(canvas);
+            seen_ids.push(id);
+        }
+        if let Some(canvas) = t.canvas {
+            if seen_canvases.iter().any(|existing| *existing == canvas) {
+                return Err(already_mounted_canvas(canvas));
             }
-            visit(&island.extra_windows, seen_ids, seen_canvases)?;
+            seen_canvases.push(canvas);
         }
         Ok(())
+    };
+    record(TargetRef { registry_id: primary_id, canvas: primary_canvas })?;
+    for (registry_id, canvas) in shared_targets {
+        record(TargetRef { registry_id: registry_id.as_deref(), canvas: Some(canvas) })?;
     }
-    visit(extras, &mut seen_ids, &mut seen_canvases)
+    for extra in extras {
+        visit_island_tree(extra, &mut record)?;
+    }
+    Ok(())
 }
 
 /// Reports `message` to the console, and on screen in a `<pre data-rune-error>` unless the app is

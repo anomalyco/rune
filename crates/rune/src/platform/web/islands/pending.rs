@@ -41,6 +41,7 @@ pub(crate) struct PendingIsland {
     pub(super) control: Arc<IslandControl>,
     pub(super) compositor_features: wgpu::Features,
     pub(in crate::platform::web) extra_windows: Vec<PendingIsland>,
+    pub(in crate::platform::web) initial_shared_targets: Vec<canvas::SharedTarget>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
     start: StartFn,
@@ -95,8 +96,14 @@ pub(in crate::platform::web) fn pending_from_app_resolved<S: 'static>(
     for window in raw_windows {
         extra_windows.push(window.into_web_island()?);
     }
+    let initial_shared_targets = canvas::resolve_initial_shared_islands(&mut app.web_islands)?;
     let registry_canvas_id = target.registry_canvas_id().map(str::to_owned);
-    canvas::check_batch_duplicates(registry_canvas_id.as_deref(), Some(&canvas), &extra_windows)?;
+    canvas::check_batch_duplicates(
+        registry_canvas_id.as_deref(),
+        Some(&canvas),
+        &initial_shared_targets,
+        &extra_windows,
+    )?;
     let automation = super::super::app::resolve_web_automation(app.web_automation);
     let title = app.spec.title;
     let size = app.spec.size;
@@ -160,6 +167,7 @@ pub(in crate::platform::web) fn pending_from_app_resolved<S: 'static>(
         control,
         compositor_features,
         extra_windows,
+        initial_shared_targets,
         #[cfg(debug_assertions)]
         dev_state_key,
         start,
@@ -174,16 +182,18 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     shared: Arc<SharedCore>,
 ) -> PendingIsland {
     let (state, defaults) = parent.sibling_blueprint();
-    let (target, canvas, registry_canvas_id) = match island.canvas.take() {
-        Some(wc) => {
-            let el = wc.into_inner();
-            (CanvasTarget::Element(el.clone()), Some(el), None)
+    let (target, canvas, registry_canvas_id) = if island.by_element {
+        match island.canvas.take().and_then(crate::app::WebCanvas::into_inner) {
+            Some(el) => (CanvasTarget::Element(el.clone()), Some(el), None),
+            None => (CanvasTarget::ById(island.canvas_id.clone()), None, None),
         }
-        None => (
+    } else {
+        let pre_resolved = island.canvas.take().and_then(crate::app::WebCanvas::into_inner);
+        (
             CanvasTarget::ById(island.canvas_id.clone()),
-            None,
+            pre_resolved,
             Some(island.canvas_id.clone()),
-        ),
+        )
     };
     let display_id = target.display_canvas_id();
     let window_key = window_key_for_island(&display_id, handle.inner.id());
@@ -252,6 +262,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         control: handle.inner,
         compositor_features: wgpu::Features::empty(),
         extra_windows: Vec::new(),
+        initial_shared_targets: Vec::new(),
         #[cfg(debug_assertions)]
         dev_state_key: None,
         start,

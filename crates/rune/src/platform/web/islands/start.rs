@@ -29,6 +29,7 @@ impl IslandManager {
                 continue;
             }
             let extra = std::mem::take(&mut pending.extra_windows);
+            let shared_reservations = std::mem::take(&mut pending.initial_shared_targets);
             if let Err(err) = self.registry.borrow_mut().register_target(pending.id, pending.registry_canvas_id.as_deref()) {
                 error(&err, None, true, false);
                 pending.control.mark_mounted(false);
@@ -188,9 +189,13 @@ impl IslandManager {
                 lost: Rc::default(),
                 _panic_target: panic_target,
             });
-            for sub in extra {
-                if let Err(err) = self.enqueue(sub) {
+            let slot_id = self.slots.last().expect("pushed island slot").id;
+            self.reserve_shared(slot_id, shared_reservations);
+            if !extra.is_empty() {
+                if let Err(err) = self.enqueue_batch(extra) {
                     error(&err, None, true, false);
+                } else {
+                    proxy.send_event(Wake::Islands).ok();
                 }
             }
         }
@@ -204,6 +209,7 @@ impl IslandManager {
         shared_webgpu: &mut Option<crate::render::Gpu>,
     ) {
         let mut failed_ids = Vec::new();
+        let mut started_ids = Vec::new();
         let mut spawned_sub_islands = Vec::new();
         for slot in &mut self.slots {
             if slot.running.borrow().is_some() || slot.pending.is_none() {
@@ -289,6 +295,7 @@ impl IslandManager {
             app.install_state_notify(Box::new(move |group_id| {
                 sync_proxy.send_event(Wake::SyncGroup(group_id)).ok();
             }));
+            started_ids.push(slot.id);
             spawned_sub_islands.extend(app.take_queued_web_islands());
             if fit_height {
                 let w = (size.width as f32 / scale).max(1.0);
@@ -388,6 +395,9 @@ impl IslandManager {
         }
         for id in failed_ids {
             self.unmount_island(id);
+        }
+        for id in started_ids {
+            self.release_shared(id);
         }
         if !spawned_sub_islands.is_empty() {
             for sub in spawned_sub_islands {
