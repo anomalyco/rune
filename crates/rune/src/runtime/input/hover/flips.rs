@@ -126,7 +126,7 @@ impl RuntimeCore {
         let Some((x, y)) = self.pointer.pos else { return false };
         match top {
             Some(t) if self.node_holds(i, t) => true,
-            Some(t) => self.node_contains(i, x, y) && self.node_holds(t, i),
+            Some(t) => self.node_holds(t, i) && self.node_contains(i, x, y),
             None => self.node_contains(i, x, y),
         }
     }

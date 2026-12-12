@@ -121,39 +121,92 @@ impl RuntimeCore {
 
     /// Whether `update_interaction` would retarget any hover, press or press-scale track from
     /// the current pointer state.
-    pub(in crate::runtime) fn interaction_changes(&self) -> bool {
+    pub(in crate::runtime) fn interaction_changes(&mut self) -> bool {
+        self.interaction_changes_with_top(None)
+    }
+
+    /// [`Self::interaction_changes`] reusing `HoverHold`'s scratch buffers and an optional
+    /// precomputed `pos_top()` result for the current pointer position.
+    pub(in crate::runtime) fn interaction_changes_with_top(
+        &mut self,
+        known_top: Option<Option<usize>>,
+    ) -> bool {
         if !self.tree.built_matches() || !self.tree.has_hover_or_press_visuals {
             return false;
         }
-        let top = self.pos_top();
-        let mut candidates = Vec::new();
+        let top = known_top.unwrap_or_else(|| self.pos_top());
+        let mut candidates = std::mem::take(&mut self.pointer.hover_hold.candidates);
+        let mut shared = std::mem::take(&mut self.pointer.hover_hold.shared_hovered);
         self.fill_candidates(top, None, &mut candidates);
-        let (captured, hover_cap) = (self.pointer.captured_path(), self.hover_captured_path());
-        let alone = self.hovered_alone_in(top, &candidates);
-        let mut shared = Vec::new();
         self.fill_shared_hovered(top, &candidates, &mut shared);
-        for &idx in &candidates {
+        let changed = self.interaction_changes_in(top, &candidates, &shared);
+        shared.clear();
+        self.pointer.hover_hold.shared_hovered = shared;
+        self.pointer.hover_hold.candidates = candidates;
+        changed
+    }
+
+    fn interaction_changes_in(
+        &self,
+        top: Option<usize>,
+        candidates: &[u32],
+        shared: &[Rc<str>],
+    ) -> bool {
+        let (captured, hover_cap) = (self.pointer.captured_path(), self.hover_captured_path());
+        let alone = self.hovered_alone_in(top, candidates);
+        for &idx in candidates {
             let i = idx as usize;
             let n = &self.tree.nodes[i];
-            let (press_scale, press_offset) = n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
-            if self.tree.has_group_motion && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) && self.member_flip(i, top, hover_cap, alone, &shared).is_some_and(|f| f.changed) { return true; }
-            if (self.tree.has_hover_scale || self.tree.has_group_scale) && self.scale_flips_changed(i, top, hover_cap, alone, &shared) { return true; }
-            if !n.vis.tracks_hover_paint() && !n.vis_flags.hover_group() && !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() { continue; }
-            if self.subtree_exiting(i) { continue; }
-            if self.hover_flip(i, top, hover_cap, alone, &shared).is_some_and(|f| f.changed) { return true; }
-            if !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() { continue; }
+            let (press_scale, press_offset) =
+                n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
+            if self.tree.has_group_motion
+                && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())
+                && self.member_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed)
+            {
+                return true;
+            }
+            if (self.tree.has_hover_scale || self.tree.has_group_scale)
+                && self.scale_flips_changed(i, top, hover_cap, alone, shared)
+            {
+                return true;
+            }
+            if !n.vis.tracks_hover_paint()
+                && !n.vis_flags.hover_group()
+                && !n.vis.tracks_press()
+                && press_scale.is_none()
+                && press_offset.is_none()
+            {
+                continue;
+            }
+            if self.subtree_exiting(i) {
+                continue;
+            }
+            if self.hover_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed) {
+                return true;
+            }
+            if !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() {
+                continue;
+            }
             let down = self.press_down_node(i, captured);
             let id = n.id;
-            if n.vis.tracks_press() && self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != down as u8 as f32 {
+            if n.vis.tracks_press()
+                && self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != down as u8 as f32
+            {
                 return true;
             }
             if let Some(k) = press_scale {
                 let want = if down && !self.reduced_motion { k } else { 1.0 };
-                if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want { return true; }
+                if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want {
+                    return true;
+                }
             }
             if let Some(off) = press_offset {
                 let want = if down && !self.reduced_motion { off } else { [0.0; 2] };
-                if self.scene.store().target(id, P_PRESS_OX).unwrap_or(0.0) != want[0] || self.scene.store().target(id, P_PRESS_OY).unwrap_or(0.0) != want[1] { return true; }
+                if self.scene.store().target(id, P_PRESS_OX).unwrap_or(0.0) != want[0]
+                    || self.scene.store().target(id, P_PRESS_OY).unwrap_or(0.0) != want[1]
+                {
+                    return true;
+                }
             }
         }
         false
@@ -271,3 +324,7 @@ fn snap_track_to_rest(scene: &mut Scene, id: NodeId, prop: Prop<f32>, rest: f32)
     scene.set(id, prop, rest);
     true
 }
+
+#[cfg(test)]
+#[path = "interaction_tests.rs"]
+mod tests;
