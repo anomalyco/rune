@@ -37,6 +37,7 @@ pub(crate) struct BlockImageState {
     pub(crate) mip_levels: Vec<u32>,
     pub(crate) keys: Vec<Option<(u64, u32, u64, u64)>>,
     pub(crate) page_kinds: Vec<Option<PageTexKind>>,
+    pub(crate) page_rings: Vec<Option<crate::upload::page_ring::PageTextureRing>>,
     pub(crate) textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     pub(crate) standalone_textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     /// Dirty-page incremental sync cursor matching the last uploaded `ImageAtlas`.
@@ -58,6 +59,7 @@ impl Default for BlockImageState {
             mip_levels: Vec::new(),
             keys: Vec::new(),
             page_kinds: Vec::new(),
+            page_rings: Vec::new(),
             textures: rustc_hash::FxHashMap::default(),
             standalone_textures: rustc_hash::FxHashMap::default(),
             last_atlas_id: None,
@@ -159,6 +161,9 @@ impl Renderer {
     /// in O(1), immediately dropping unused shared block/standalone textures with zero scans.
     pub(crate) fn unbind_image_page(&mut self, index: usize) -> bool {
         let had = self.images.get_mut(index).and_then(Option::take).is_some();
+        if let Some(ring) = self.uploads.block_images.page_rings.get_mut(index) {
+            *ring = None;
+        }
         if let Some(m) = self.uploads.block_images.mip_levels.get_mut(index) {
             *m = 0;
         }
@@ -289,6 +294,11 @@ impl Renderer {
                 if let Some((tex, _)) = slot {
                     f(idx, tex);
                 }
+                if let Some(Some(ring)) = blocks.page_rings.get(idx) {
+                    for spare in ring.spares() {
+                        f(idx, spare);
+                    }
+                }
             }
             return;
         }
@@ -306,6 +316,11 @@ impl Renderer {
                 seen.push(*source_id);
             }
             f(idx, tex);
+            if let Some(Some(ring)) = blocks.page_rings.get(idx) {
+                for spare in ring.spares() {
+                    f(idx, spare);
+                }
+            }
         }
     }
 

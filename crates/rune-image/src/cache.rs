@@ -210,25 +210,30 @@ impl CacheEntries {
         self.sync_gauge();
     }
 
+    /// Claims `(path, start_level, limits)` for `state` before KTX2 body I/O, or returns the
+    /// live canonical `State` that already claimed it so this worker skips body decompression and
+    /// follows the canonical decode (still registering `state` in `ktx2_headers.live`).
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn register_ktx2_level(
+    pub(crate) fn claim_or_follow_ktx2_level(
         &mut self,
         path: &std::path::Path,
         limits: Option<ImageLimits>,
         header: crate::ktx2::Ktx2FileHeader,
         start_level: usize,
-        state: Weak<State>,
-    ) {
-        if state.strong_count() == 0 {
-            return;
-        }
-        self.register_ktx2_header_live(path, header, state.clone());
+        state: &Arc<State>,
+    ) -> Option<Arc<State>> {
+        let weak = Arc::downgrade(state);
+        self.register_ktx2_header_live(path, header, weak.clone());
         let level_id = load::file_scaled_level_id(path, start_level, limits);
-        // Only bind `level_id` if no other live `State` already owns it.
-        if self.map.get(&level_id).and_then(Weak::upgrade).is_none() {
-            self.map.insert(level_id, state);
+        if let Some(existing) = self.map.get(&level_id).and_then(Weak::upgrade)
+            && !Arc::ptr_eq(&existing, state)
+        {
+            self.sync_gauge();
+            return Some(existing);
         }
+        self.map.insert(level_id, weak);
         self.sync_gauge();
+        None
     }
 }
 
@@ -522,16 +527,18 @@ impl ImageCache {
         if let Input::Blocks(_) = &input {
             drop(entries);
             let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(None, srcset), None, Some(self.waker.clone()))));
-            if let Some(decoded) = input.decode(&|| true) {
-                image.finish(decoded);
-            }
+            let defer_tail = input.decode(&|| true).is_some_and(|d| image.finish_sync_for_cache(d));
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
                 return Image::new(state);
             }
             entries.insert(id, Arc::downgrade(image.state()));
             drop(entries);
-            (self.waker)();
+            if defer_tail {
+                crate::gpu_upload::schedule_tail_publish_or_defer(Arc::downgrade(image.state()));
+            } else {
+                (self.waker)();
+            }
             return image;
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -540,16 +547,18 @@ impl ImageCache {
         {
             drop(entries);
             let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(None, srcset), None, Some(self.waker.clone()))));
-            if let Some(decoded) = input.decode_caught(&|| true) {
-                image.finish(decoded);
-            }
+            let defer_tail = input.decode_caught(&|| true).is_some_and(|d| image.finish_sync_for_cache(d));
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
                 return Image::new(state);
             }
             entries.insert(id, Arc::downgrade(image.state()));
             drop(entries);
-            (self.waker)();
+            if defer_tail {
+                crate::gpu_upload::schedule_tail_publish_or_defer(Arc::downgrade(image.state()));
+            } else {
+                (self.waker)();
+            }
             return image;
         }
         let url: Option<Arc<str>> = match &input {
@@ -577,7 +586,7 @@ impl ImageCache {
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone(), ktx2_register }) {
-            image.state().decoded.set(Err(DecodeFailure::from(ImageError("image worker stopped".into())))).ok();
+            image.finish(Err(ImageError("image worker stopped".into())));
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {

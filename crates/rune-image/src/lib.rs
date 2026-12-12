@@ -55,6 +55,8 @@ mod probe;
 mod readback;
 mod residency;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod residency_ready_tests;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod residency_tests;
 mod scaled;
 #[cfg(test)]
@@ -98,6 +100,9 @@ pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, Lotti
 pub use mips::downsample_rgba_to as downsample_rgba;
 #[doc(hidden)]
 pub use mips::scaled_dimensions;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use ktx2::{ktx2_body_decodes, take_fs_ops_on_current_thread};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use mips::take_sub_mip_builds_on_current_thread;
@@ -208,13 +213,26 @@ pub(crate) enum DecodedSlot {
     GpuOnly(Arc<GpuOnlyImage>),
 }
 
-struct State {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) enum Followers {
+    Pending(Vec<(std::sync::Weak<State>, rune_core::Waker)>),
+    Done,
+}
+
+pub(crate) struct State {
     id: ImageId,
     pixels: Pixels,
     decoded: OnceLock<Result<DecodedSlot, DecodeFailure>>,
+    ready: std::sync::atomic::AtomicBool,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    ready_wait: (std::sync::Mutex<()>, std::sync::Condvar),
     reload: std::sync::Mutex<Option<ReloadSpec>>,
     gpu: Arc<gpu_upload::GpuResidentSlot>,
     waker: Option<rune_core::Waker>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    followers: std::sync::Mutex<Followers>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    following: std::sync::Mutex<Option<Arc<State>>>,
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
@@ -235,12 +253,62 @@ impl State {
             id,
             pixels,
             decoded: OnceLock::new(),
+            ready: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            ready_wait: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             reload: std::sync::Mutex::new(reload),
             gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
             waker,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            followers: std::sync::Mutex::new(Followers::Pending(Vec::new())),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            following: std::sync::Mutex::new(None),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Atomically flips `ready` from `false` to `true` and wakes any `Image::wait` threads.
+    /// Returns `true` only for the winning transition so callers wake once.
+    pub(crate) fn mark_ready(&self) -> bool {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let _guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        let won = !self.ready.swap(true, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if won {
+            self.ready_wait.1.notify_all();
+        }
+        won
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn wait_ready(&self) {
+        if self.is_ready() || !gpu_upload::has_any_live_uploader() {
+            return;
+        }
+        let mut guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.is_ready() && gpu_upload::has_any_live_uploader() {
+            let (next, _) = self
+                .ready_wait
+                .1
+                .wait_timeout(guard, std::time::Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn set_following(&self, canonical: Option<Arc<State>>) {
+        let old = std::mem::replace(
+            &mut *self.following.lock().unwrap_or_else(|e| e.into_inner()),
+            canonical,
+        );
+        drop(old);
     }
 }
 

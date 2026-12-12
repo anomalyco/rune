@@ -508,6 +508,9 @@ pub fn set_gpu_budget(budget: Option<GpuBudget>) {
         }
     }
     run_actions(actions);
+    if budget.is_none() {
+        crate::gpu_upload::on_budget_cleared();
+    }
 }
 
 /// Returns the currently configured process-wide GPU residency budget, if any.

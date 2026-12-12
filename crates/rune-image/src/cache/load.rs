@@ -427,30 +427,19 @@ impl ImageCache {
                     None
                 }
             };
-            // 2. Cold miss: sniff only the 80-byte KTX2 header outside the cache lock so
-            //    concurrent cold requests at different widths picking the same start level
-            //    converge on the exact same `level_id` and share one decode (#6505).
-            let ktx2_resolved = cached_hdr.or_else(|| {
-                let hdr = crate::ktx2::probe_ktx2_file_header(&path)?;
-                let start_level = crate::ktx2::pick_start_level(
-                    hdr.width,
-                    hdr.height,
-                    hdr.level_count,
-                    max_px,
-                );
-                let level_id = file_scaled_level_id(&path, start_level, custom_limits);
-                Some((hdr, level_id))
-            });
             let reg = crate::decode::Ktx2LevelRegister {
                 cache: Arc::downgrade(&self.entries),
                 path: path.clone(),
                 limits: custom_limits,
             };
-            if let Some((hdr, level_id)) = ktx2_resolved {
+            if let Some((hdr, level_id)) = cached_hdr {
                 let path_for_hdr = path.clone();
                 let input = Input::FileScaled(Box::new((path, max_px, eff_limits)));
                 return self.request_with_ktx2_header(level_id, input, &path_for_hdr, hdr, Some(reg));
             }
+            // 2. Cold miss: zero filesystem I/O on the UI thread; hash (path, max_px, limits)
+            //    and enqueue onto `DECODING`. Concurrent cold widths resolving to the same KTX2
+            //    start level coalesce pre-body on the decode worker before reading/decompressing.
             let mut hash = blake3::Hasher::new();
             match custom_limits {
                 None => {

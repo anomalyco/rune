@@ -105,6 +105,8 @@ pub struct ImagePage {
     pub(crate) source_live: Option<std::sync::Weak<crate::pixels::FrameInner>>,
     /// Latest `Slot::upload_rev` for standalone/block single-slot pages (O(1) slot-tag sync).
     pub(crate) source_upload_rev: u64,
+    /// True once `free_rect` has freed any slot on this shelf page since creation/reset.
+    pub(crate) has_freed_since_reset: bool,
 }
 
 impl ImagePage {
@@ -322,6 +324,7 @@ impl ImagePage {
             shared_tail: None,
             source_live: None,
             source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -359,6 +362,7 @@ impl ImagePage {
             shared_tail: None,
             source_live: None,
             source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -399,6 +403,7 @@ impl ImagePage {
             shared_tail: None,
             source_live: None,
             source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -533,6 +538,7 @@ impl ImagePage {
                     None => self.shelves.free(self.is_shelf(), x, y, w),
                 }
             }
+            self.has_freed_since_reset = true;
             self.pending.retain(|p| !p.same_slot(x, y, w));
             self.deferred_gpu_only_releases
                 .retain(|e| e.uploaded || !(e.x == x && e.y == y && e.w == w));
@@ -548,6 +554,7 @@ impl ImagePage {
 
     pub(crate) fn reset_shelves(&mut self) {
         self.shelves.reset();
+        self.has_freed_since_reset = false;
         self.pending.clear();
         self.gpu_uploaded = false;
         self.deferred_gpu_only_releases.clear();
@@ -575,6 +582,7 @@ impl ImagePage {
         self.shared_tail = None;
         self.source_live = None;
         self.source_upload_rev = 0;
+        self.has_freed_since_reset = false;
         self.bump_content_gen();
     }
 

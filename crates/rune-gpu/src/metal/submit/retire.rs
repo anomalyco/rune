@@ -2,7 +2,7 @@
 //! idle waits.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
 use wgpu::custom::BufferMapCallback;
@@ -10,7 +10,13 @@ use wgpu::custom::BufferMapCallback;
 #[cfg(test)]
 use super::super::Obj;
 use super::super::Shared;
-use super::{Callback, Keep, Pending, SPARE_KEEPS, State, completed, failed};
+use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
+
+static SHARED_TEXTURE_WAITS: AtomicU64 = AtomicU64::new(0);
+
+pub(in super::super) fn shared_texture_waits() -> u64 {
+    SHARED_TEXTURE_WAITS.load(Ordering::Relaxed)
+}
 
 /// Decrements `State::running` when a dispatched callback returns or unwinds.
 struct RunningCallback<'a>(&'a Shared);
@@ -62,17 +68,17 @@ impl Shared {
     ///
     /// Returns `false` immediately without waiting when any reference is held outside submitted
     /// work (an open encoder, finished-unsubmitted command buffer, or queued `Uploads` blit).
-    pub(in super::super) fn wait_texture_idle(&self, uses: &Arc<AtomicUsize>) -> bool {
-        if uses.load(Ordering::Acquire) == 0 {
+    pub(in super::super) fn wait_texture_idle(&self, uses: &Arc<TextureUses>) -> bool {
+        if uses.active() == 0 {
             return true;
         }
         self.reap();
-        if uses.load(Ordering::Acquire) == 0 {
+        if uses.active() == 0 {
             return true;
         }
         let target = {
             let mut st = self.lock();
-            let total = uses.load(Ordering::Acquire);
+            let total = uses.active();
             if total == 0 {
                 return true;
             }
@@ -127,9 +133,10 @@ impl Shared {
                 value
             }
         };
+        SHARED_TEXTURE_WAITS.fetch_add(1, Ordering::Relaxed);
         self.wait_cbs_through(target);
         self.retire_inner(true, false);
-        uses.load(Ordering::Acquire) == 0
+        uses.active() == 0
     }
 
     /// The front command buffer, taken off once complete (`check_unsignaled`: see

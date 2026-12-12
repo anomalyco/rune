@@ -697,7 +697,7 @@ impl ImageAtlas {
                     page.queue_pending(crate::shelf::PendingWrite {
                         x: slot.x + rx, y: slot.y + ry, w: rw, h: rh,
                         slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
-                        level: 0, frame: 0, data: crate::shelf::PendingData::Patch(patch),
+                        level: 0, frame: 0, disjoint: false, data: crate::shelf::PendingData::Patch(patch),
                     });
                     page.mark_dirty_rows(slot.y + ry, slot.y + ry + rh);
                 }
@@ -712,10 +712,11 @@ impl ImageAtlas {
                     let _ = stream_frame;
                     crate::shelf::PendingData::Frame(data)
                 };
+                let disjoint = prev_gen == 0 && !page.has_freed_since_reset;
                 page.queue_pending(crate::shelf::PendingWrite {
                     x: slot.x, y: slot.y, w, h,
                     slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
-                    level, frame: shown, data: pending_data,
+                    level, frame: shown, disjoint, data: pending_data,
                 });
                 page.mark_dirty_rows(slot.y, slot.y + h);
             }

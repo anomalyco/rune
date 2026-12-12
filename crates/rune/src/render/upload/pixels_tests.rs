@@ -606,3 +606,166 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
         assert_near(&gpu_next, 192, 160, 32, [40, 90, 230, 255], "GPU next frame blue C");
     }
 }
+
+/// Streaming full-slot `Pixels::set` across 600 back-to-back GPU frames rotates through the
+/// shelf `PageTextureRing` (capped at 4 slots) with 0 `wait_idle` GPU stalls, 0 texture
+/// creations on frames 4..600, 0 catch-up bytes for full-slot overwrites, and trims idle ring
+/// spares cleanly on `prune_images`.
+#[test]
+fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations() {
+    use crate::pixels::{ImageAtlas, Pixels};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let target = Offscreen::new(device, 128, 128);
+    let px = Pixels::from_rgba(128, 128, filled(128, 128, [10, 20, 30, 255]));
+    let mut images = ImageAtlas::default();
+
+    let waits_before = rune_gpu::metal_shared_texture_waits();
+    let blits_before = rune_gpu::metal_device_blit_encoders_created(device);
+    let mut steady_textures_created = 0u64;
+    let mut steady_catchup_bytes = 0u64;
+    let mut final_color = [0u8; 4];
+
+    for frame in 0..600u32 {
+        let color = [
+            ((frame * 3) & 0xFF) as u8,
+            ((frame * 7 + 40) & 0xFF) as u8,
+            ((frame * 11 + 80) & 0xFF) as u8,
+            255,
+        ];
+        final_color = color;
+        px.set(128, 128, filled(128, 128, color));
+        let placed = images.place(&px, [128.0, 128.0]).unwrap();
+        images.end_frame();
+        let inst = Instance {
+            rect: [0.0, 0.0, 128.0, 128.0],
+            radii: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+            uv: placed.rect.map(|v| v as f32),
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        let _reset = rune_render::take_image_upload_thread_counters();
+        renderer.upload_images(device, queue, &mut images);
+        let counters = rune_render::take_image_upload_thread_counters();
+        if frame >= 4 {
+            steady_textures_created += counters.textures_created;
+            steady_catchup_bytes += counters.ring_catchup_bytes;
+        }
+        renderer.prepare(device, queue, &mut atlas, &[inst], (128, 128));
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        if frame == 599 {
+            target.copy(&mut enc);
+        }
+        renderer.submit(queue, enc);
+        assert!(
+            renderer.image_texture_count() <= 4,
+            "page ring must never grow past 4 slots (frame {frame})"
+        );
+    }
+
+    let out = target.read(device);
+    assert_near(&out, 128, 64, 64, final_color, "frame 599 streamed pixel");
+
+    if rune_gpu::uses_shared_textures(device) {
+        assert_eq!(
+            rune_gpu::metal_shared_texture_waits() - waits_before,
+            0,
+            "600 streaming Pixels frames must incur 0 wait_idle GPU stalls"
+        );
+        assert_eq!(
+            steady_textures_created, 0,
+            "frames 4..600 must create 0 new textures once the ring warms"
+        );
+        assert_eq!(
+            steady_catchup_bytes, 0,
+            "full-slot Pixels::set must copy 0 extra catch-up bytes across ring rotations"
+        );
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(device) - blits_before,
+            1,
+            "only the single final Offscreen::copy readback may open an MTLBlitCommandEncoder"
+        );
+    }
+
+    // Once idle, prune_images drops all spare ring textures down to the 1 active page texture.
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    renderer.prune_images(&images);
+    assert_eq!(
+        renderer.image_texture_count(),
+        1,
+        "prune_images must trim idle ring spares down to the single active page texture"
+    );
+}
+
+/// Sub-rectangle `Pixels::update_rects` across back-to-back in-flight frames catches up missed
+/// rects directly in unified RAM across ring rotations with 0 GPU waits and exact pixels.
+#[test]
+fn streaming_pixels_subrect_update_rects_catches_up_across_ring_rotations() {
+    use crate::pixels::{ImageAtlas, Pixels};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let target = Offscreen::new(device, 128, 128);
+
+    let mut fb = filled(128, 128, [20, 20, 20, 255]);
+    let px = Pixels::from_rgba(128, 128, fb.clone());
+    let mut images = ImageAtlas::default();
+
+    let quadrants: [([u32; 4], [u8; 4]); 4] = [
+        ([0, 0, 64, 64], [220, 40, 40, 255]),
+        ([64, 0, 64, 64], [40, 210, 60, 255]),
+        ([0, 64, 64, 64], [50, 90, 230, 255]),
+        ([64, 64, 64, 64], [230, 200, 40, 255]),
+    ];
+
+    let waits_before = rune_gpu::metal_shared_texture_waits();
+    // Submit initial frame + 4 back-to-back quadrant update_rects frames without polling between.
+    for step in 0..=4usize {
+        if step > 0 {
+            let (rect, color) = quadrants[step - 1];
+            paint_rect(&mut fb, 128, rect, color);
+            px.update_rects(128, 128, &fb, &[rect]);
+        }
+        let placed = images.place(&px, [128.0, 128.0]).unwrap();
+        images.end_frame();
+        let inst = Instance {
+            rect: [0.0, 0.0, 128.0, 128.0],
+            radii: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+            uv: placed.rect.map(|v| v as f32),
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        renderer.upload_images(device, queue, &mut images);
+        renderer.prepare(device, queue, &mut atlas, &[inst], (128, 128));
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        if step == 4 {
+            target.copy(&mut enc);
+        }
+        renderer.submit(queue, enc);
+    }
+
+    let out = target.read(device);
+    for (i, ([rx, ry, _, _], color)) in quadrants.iter().enumerate() {
+        assert_near(&out, 128, rx + 32, ry + 32, *color, &format!("quadrant {i}"));
+    }
+    if rune_gpu::uses_shared_textures(device) {
+        assert_eq!(
+            rune_gpu::metal_shared_texture_waits() - waits_before,
+            0,
+            "sub-rect update_rects across ring rotations must incur 0 GPU waits"
+        );
+    }
+}

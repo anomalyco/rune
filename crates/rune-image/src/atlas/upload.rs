@@ -380,7 +380,7 @@ impl ImageAtlas {
                     page.queue_pending(crate::shelf::PendingWrite {
                         x: sx + rx, y: sy + ry, w: rw, h: rh,
                         slot_x: sx, slot_y: sy, slot_w: sw, slot_h: sh,
-                        level: 0, frame: 0, data: crate::shelf::PendingData::Patch(patch),
+                        level: 0, frame: 0, disjoint: false, data: crate::shelf::PendingData::Patch(patch),
                     });
                     page.mark_dirty_rows(sy + ry, sy + ry + rh);
                 }
@@ -388,7 +388,7 @@ impl ImageAtlas {
                 page.queue_pending(crate::shelf::PendingWrite {
                     x: sx, y: sy, w: sw, h: sh,
                     slot_x: sx, slot_y: sy, slot_w: sw, slot_h: sh,
-                    level: 0, frame: 0, data: crate::shelf::PendingData::Frame(data),
+                    level: 0, frame: 0, disjoint: false, data: crate::shelf::PendingData::Frame(data),
                 });
                 page.mark_dirty_rows(sy, sy + sh);
             }
@@ -472,15 +472,7 @@ impl ImageAtlas {
     ) {
         let Some(page) = self.pages.get_mut(index) else { return };
         if !page.is_active() {
-            page.dirty = None;
-            page.full_upload = false;
-            page.resized = false;
-            page.gpu_uploaded = false;
-            page.deferred_gpu_only_releases.clear();
-            page.pending.clear();
-            page.dirty_rects.clear();
-            page.dirty_overflow = false;
-            self.sync_gauge();
+            self.clear_page_uploads(index);
             return;
         }
         let (page_w, page_h) = (page.width, page.height);
@@ -509,6 +501,7 @@ impl ImageAtlas {
             self.sync_gauge();
             return;
         }
+        let use_unmanaged = crate::residency::gpu_budget_active() && !page.is_tail_page() && !page.is_standalone_image();
         let need_full = force_full || page.full_upload || (page.dirty.is_some() && page.pending.is_empty());
         let pending = std::mem::take(&mut page.pending);
         page.full_upload = false;
@@ -521,31 +514,31 @@ impl ImageAtlas {
         let mut to_release: Vec<(Arc<GpuOnlyImage>, Arc<Decoded>)> = Vec::new();
         let mut had_missing_gpu_only = false;
         if need_full {
-            for (&(_, level), slot) in self.slots.iter_mut() {
-                if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
-                    continue;
-                }
-                if pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h)) {
-                    continue;
+            let mut upload_one = |next_rev: &mut u64, slot: &mut Slot, level: usize| {
+                if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h
+                    || pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h))
+                {
+                    return;
                 }
                 let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
-                match Self::upload_live_slot(
-                    &mut self.next_upload_rev,
-                    slot,
-                    level,
-                    |bytes| upload(sx, sy, sw, sh, bytes),
-                ) {
+                match Self::upload_live_slot(next_rev, slot, level, |b| upload(sx, sy, sw, sh, b)) {
                     UploadLiveOutcome::Ok => {}
                     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-                    UploadLiveOutcome::StreamFallbackChanged => {
-                        fallback_changed = true;
+                    UploadLiveOutcome::StreamFallbackChanged => fallback_changed = true,
+                    UploadLiveOutcome::GpuOnlyUploaded(h, d) => to_release.push((h, d)),
+                    UploadLiveOutcome::GpuOnlyReloadNeeded => had_missing_gpu_only = true,
+                }
+            };
+            if use_unmanaged {
+                let keys: Vec<_> = self.unmanaged_slots.iter().copied().collect();
+                for key @ (_, level) in keys {
+                    if let Some(slot) = self.slots.get_mut(&key) {
+                        upload_one(&mut self.next_upload_rev, slot, level);
                     }
-                    UploadLiveOutcome::GpuOnlyUploaded(handle, decoded) => {
-                        to_release.push((handle, decoded));
-                    }
-                    UploadLiveOutcome::GpuOnlyReloadNeeded => {
-                        had_missing_gpu_only = true;
-                    }
+                }
+            } else {
+                for (&(_, level), slot) in self.slots.iter_mut() {
+                    upload_one(&mut self.next_upload_rev, slot, level);
                 }
             }
         }
@@ -600,14 +593,19 @@ impl ImageAtlas {
                 out[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
             }
         };
-        for (&(_, level), slot) in self.slots.iter() {
-            if slot.page != index || slot.x + slot.w > page.width || slot.y + slot.h > page.height {
-                continue;
+        let mut copy_slot = |slot: &Slot, level: usize| {
+            if slot.page == index && slot.x + slot.w <= page.width && slot.y + slot.h <= page.height
+                && !page.pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h))
+            {
+                self.with_live_slot_bytes(slot, level, |b| blit(&mut out, slot.x, slot.y, slot.w, slot.h, b));
             }
-            if page.pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h)) {
-                continue;
+        };
+        if crate::residency::gpu_budget_active() && !page.is_tail_page() && !page.is_standalone_image() {
+            for &key @ (_, level) in &self.unmanaged_slots {
+                if let Some(slot) = self.slots.get(&key) { copy_slot(slot, level); }
             }
-            self.with_live_slot_bytes(slot, level, |bytes| blit(&mut out, slot.x, slot.y, slot.w, slot.h, bytes));
+        } else {
+            for (&(_, level), slot) in self.slots.iter() { copy_slot(slot, level); }
         }
         for p in &page.pending {
             if p.data.is_patch()

@@ -761,4 +761,5 @@ pub fn reset_residency_for_test() {
         }
     }
     run_actions(actions);
+    crate::gpu_upload::on_budget_cleared();
 }

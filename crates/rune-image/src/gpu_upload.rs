@@ -17,8 +17,11 @@ mod payload;
 pub use dispatch::{GpuImageUploader, register_gpu_uploader, unregister_gpu_uploader};
 pub(crate) use dispatch::{
     dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload, dispatch_gpu_upload_for_pixels,
-    has_live_uploader, publish_budget_tails_on_decode, start_budget_heads_after_decode,
+    has_live_uploader, on_budget_cleared, publish_budget_tails_on_decode,
+    schedule_tail_publish_or_defer, start_budget_heads_after_decode,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use dispatch::{defer_pre_device_tail, has_any_live_uploader, run_publish_tail_job};
 pub use payload::GpuUploadPayload;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
@@ -262,6 +265,22 @@ impl GpuResidentSlot {
         };
         drop(dropped);
         published
+    }
+
+    /// Returns clones of every live published device-shared tail so follower states share the
+    /// exact same `Arc` texture and `Arc` slot lease without allocating another tail slot.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn clone_live_tails(&self) -> Vec<PublishedTail> {
+        if !self.has_tail.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let (tails, dead) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let dead = Self::prune_dead_tails(&mut inner, &self.has_tail);
+            (inner.tails.clone(), dead)
+        };
+        drop(dead);
+        tails
     }
 
     /// Returns the largest published live device-shared tail (smallest mip `level`) for

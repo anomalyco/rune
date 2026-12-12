@@ -11,7 +11,7 @@ mod tests;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
@@ -24,6 +24,7 @@ use super::{Obj, Shared};
 
 pub(super) use self::encoders::blit_encoders_created;
 pub(super) use self::pace::{FrameEntry, IN_FLIGHT, PaceWake};
+pub(super) use self::retire::shared_texture_waits;
 
 /// Emptied keep lists kept for the next encoders, so a steady frame allocates none.
 const SPARE_KEEPS: usize = 8;
@@ -52,6 +53,130 @@ fn trim_reused_vec<T>(vec: &mut Vec<T>, used: usize, small_streak: &mut u8) {
     }
 }
 
+/// Per-shared-texture usage and submission-serial tracker stored on `TextureRaw::uses`.
+///
+/// Packs `(drain_gen << 32) | unsubmitted` into one `AtomicU64` so `unsubmitted: 1 -> 0` and the
+/// `drain_gen` increment happen atomically after `last_submit` is updated, giving lock-free
+/// per-submission completion fences without waiting for whole-texture idleness.
+#[derive(Debug, Default)]
+pub(crate) struct TextureUses {
+    /// Total live `Keep` entries referencing this texture (unsubmitted + submitted).
+    active: AtomicUsize,
+    /// Packed `(drain_gen << 32) | unsubmitted` state for unstamped encoders/uploads.
+    encode_state: AtomicU64,
+    /// Highest queue submission serial stamped on any `Keep` referencing this texture.
+    last_submit: AtomicU64,
+}
+
+impl TextureUses {
+    pub(crate) const fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            encode_state: AtomicU64::new(0),
+            last_submit: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn begin_use(&self) {
+        self.encode_state.fetch_add(1, Ordering::AcqRel);
+        self.active.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn decrement_unsubmitted(&self) {
+        let _ = self
+            .encode_state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let unsub = cur & 0xFFFF_FFFF;
+                debug_assert!(unsub > 0);
+                let new_unsub = unsub.saturating_sub(1);
+                let gen = cur >> 32;
+                let new_gen = if new_unsub == 0 { gen.wrapping_add(1) } else { gen };
+                Some((new_gen << 32) | new_unsub)
+            });
+    }
+
+    #[inline]
+    fn stamp_use(&self, value: u64) {
+        self.last_submit.fetch_max(value, Ordering::AcqRel);
+        self.decrement_unsubmitted();
+    }
+
+    #[inline]
+    fn cancel_unsubmitted_use(&self) {
+        self.decrement_unsubmitted();
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn retire_submitted_use(&self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn capture_fence(&self) -> crate::SharedTextureFence {
+        let st = self.encode_state.load(Ordering::Acquire);
+        let unsub = st & 0xFFFF_FFFF;
+        let drain_gen = st >> 32;
+        if unsub > 0 {
+            return crate::SharedTextureFence::PendingEncode { drain_gen };
+        }
+        if self.active.load(Ordering::Acquire) == 0 {
+            return crate::SharedTextureFence::Idle;
+        }
+        let serial = self.last_submit.load(Ordering::Acquire);
+        if serial == 0 {
+            crate::SharedTextureFence::Idle
+        } else {
+            crate::SharedTextureFence::Submission(serial)
+        }
+    }
+
+    pub(crate) fn is_fence_complete(
+        &self,
+        signaled: u64,
+        fence: &mut crate::SharedTextureFence,
+    ) -> bool {
+        match *fence {
+            crate::SharedTextureFence::Idle => true,
+            crate::SharedTextureFence::Submission(serial) => {
+                if signaled >= serial || self.active.load(Ordering::Acquire) == 0 {
+                    *fence = crate::SharedTextureFence::Idle;
+                    true
+                } else {
+                    false
+                }
+            }
+            crate::SharedTextureFence::PendingEncode { drain_gen } => {
+                let st = self.encode_state.load(Ordering::Acquire);
+                let unsub = st & 0xFFFF_FFFF;
+                let cur_gen = st >> 32;
+                if unsub == 0 || cur_gen != drain_gen {
+                    if self.active.load(Ordering::Acquire) == 0 {
+                        *fence = crate::SharedTextureFence::Idle;
+                        return true;
+                    }
+                    let serial = self.last_submit.load(Ordering::Acquire);
+                    if serial == 0 || signaled >= serial {
+                        *fence = crate::SharedTextureFence::Idle;
+                        true
+                    } else {
+                        *fence = crate::SharedTextureFence::Submission(serial);
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
 /// Width of the inline recent-pointer coalescing rings in [`Keep`] (must be a power of two).
 const KEEP_RECENT: usize = 8;
 
@@ -66,13 +191,14 @@ const KEEP_RECENT: usize = 8;
 #[derive(Debug, Default)]
 pub(super) struct Keep {
     objects: Vec<Arc<dyn Any + Send + Sync>>,
-    texture_uses: Vec<Arc<AtomicUsize>>,
+    texture_uses: Vec<Arc<TextureUses>>,
     recent_obj: [usize; KEEP_RECENT],
     recent_tex: [usize; KEEP_RECENT],
     recent_obj_next: u8,
     recent_tex_next: u8,
     objects_small_streak: u8,
     texture_uses_small_streak: u8,
+    submitted: bool,
 }
 
 impl Keep {
@@ -86,6 +212,7 @@ impl Keep {
             recent_tex_next: 0,
             objects_small_streak: 0,
             texture_uses_small_streak: 0,
+            submitted: false,
         }
     }
 
@@ -140,28 +267,39 @@ impl Keep {
         }
     }
 
-    pub(super) fn use_texture(&mut self, uses: &Arc<AtomicUsize>) {
+    pub(super) fn use_texture(&mut self, uses: &Arc<TextureUses>) {
         let addr = Arc::as_ptr(uses).addr();
         if self.recent_tex.contains(&addr) {
             return;
         }
         self.record_tex(addr);
-        uses.fetch_add(1, Ordering::AcqRel);
+        uses.begin_use();
         self.texture_uses.push(Arc::clone(uses));
     }
 
-    pub(super) fn texture_use_count(&self, uses: &Arc<AtomicUsize>) -> usize {
+    pub(super) fn stamp_submit(&mut self, value: u64) {
+        if self.submitted {
+            return;
+        }
+        self.submitted = true;
+        for uses in &self.texture_uses {
+            uses.stamp_use(value);
+        }
+    }
+
+    pub(super) fn texture_use_count(&self, uses: &Arc<TextureUses>) -> usize {
         self.texture_uses
             .iter()
             .filter(|u| Arc::ptr_eq(u, uses))
             .count()
     }
 
-    pub(super) fn uses_texture(&self, uses: &Arc<AtomicUsize>) -> bool {
+    pub(super) fn uses_texture(&self, uses: &Arc<TextureUses>) -> bool {
         self.texture_uses.iter().any(|u| Arc::ptr_eq(u, uses))
     }
 
     pub(super) fn append(&mut self, other: &mut Self) {
+        debug_assert!(!self.submitted && !other.submitted);
         self.objects.append(&mut other.objects);
         self.texture_uses.append(&mut other.texture_uses);
         other.clear_recent();
@@ -169,8 +307,14 @@ impl Keep {
 
     pub(super) fn clear(&mut self) {
         self.clear_recent();
+        let was_submitted = self.submitted;
+        self.submitted = false;
         for uses in self.texture_uses.drain(..) {
-            uses.fetch_sub(1, Ordering::AcqRel);
+            if was_submitted {
+                uses.retire_submitted_use();
+            } else {
+                uses.cancel_unsubmitted_use();
+            }
         }
         self.objects.clear();
     }
