@@ -107,10 +107,14 @@ impl Renderer {
             }
         }
         if direct_max[0] > 0 && direct_max[1] > 0 {
-            page.direct_extent = Some([
-                bucket_dim(direct_max[0], atlas_max_dim),
-                bucket_dim(direct_max[1], atlas_max_dim),
-            ]);
+            page.direct_extent = Some(if !page.cohort_slots.is_empty() {
+                page.size
+            } else {
+                [
+                    bucket_dim(direct_max[0], atlas_max_dim),
+                    bucket_dim(direct_max[1], atlas_max_dim),
+                ]
+            });
         }
         for tile in &page.tiles {
             self.layers.plan[tile.layer_index].blur_atlas = true;
@@ -204,9 +208,9 @@ impl Renderer {
                     return None;
                 }
                 let reserved = per_page_reserved[pi];
-                let unchanged_single =
-                    page.cohort_layout.len() == 1 && per_page_live_count[pi] == 1 && have_tex == page.active_size;
-                if !unchanged_single && area_u64(have_tex).saturating_mul(4) > reserved.saturating_mul(5) {
+                let unchanged_cohort = per_page_live_count[pi] == page.cohort_layout.len()
+                    && have_tex == page.active_size;
+                if !unchanged_cohort && area_u64(have_tex).saturating_mul(4) > reserved.saturating_mul(5) {
                     return None;
                 }
                 if per_page_tiles[pi].is_empty() && per_page_live_count[pi] == 0 {

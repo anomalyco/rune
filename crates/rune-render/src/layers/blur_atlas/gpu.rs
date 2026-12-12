@@ -594,7 +594,8 @@ impl Renderer {
             page.rendered_fade_stops = fade_stops;
             page.rendered_image_mask = page_image_mask;
 
-            if capture_mode != PageCaptureMode::Skip || !can_skip_blur {
+            let will_encode_blur = !can_skip_blur && (page.direct_count > 0 || page.reduced_count > 0);
+            if capture_mode != PageCaptureMode::Skip || will_encode_blur {
                 page.encoded_lost_gen = ctx.lost_gen;
                 page.encoded_error_gen = ctx.error_gen;
                 page.encode_sync.invalidate();

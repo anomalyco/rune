@@ -155,18 +155,21 @@ fn record_presence_blur_cohort_cold(
             if sh.inset {
                 continue;
             }
-            let sigma = sh.blur.max(0.0) * eff_scale * 0.5;
-            let reach = if m.vis.shadow_is_alpha_cast(k) {
-                (3.0 * sigma).ceil()
-            } else {
-                (sh.blur.max(0.0) * 1.5 + sh.spread.max(0.0)) * eff_scale
-            };
             let ox = sh.x * eff_scale;
             let oy = sh.y * eff_scale;
-            bl = bl.max((reach - ox).max(0.0));
-            bt = bt.max((reach - oy).max(0.0));
-            br = br.max((reach + ox).max(0.0));
-            bb = bb.max((reach + oy).max(0.0));
+            if m.vis.shadow_is_alpha_cast(k) {
+                let pad = (3.0 * sh.blur.max(0.0) * eff_scale * 0.5).ceil();
+                bl = bl.max((-ox).max(0.0) + pad);
+                bt = bt.max((-oy).max(0.0) + pad);
+                br = br.max(ox.max(0.0) + pad);
+                bb = bb.max(oy.max(0.0) + pad);
+            } else {
+                let reach = (sh.blur.max(0.0) * 1.5 + sh.spread.max(0.0)) * eff_scale;
+                bl = bl.max((reach - ox).max(0.0));
+                bt = bt.max((reach - oy).max(0.0));
+                br = br.max((reach + ox).max(0.0));
+                bb = bb.max((reach + oy).max(0.0));
+            }
         }
     };
     add_shadows(i);
