@@ -725,8 +725,8 @@ fn post_frame_a11y_stage_records_in_monitor_snapshots_and_export_ring() {
     mon.observe_stage_parts(t(base, 1_300), FrameStage::A11y, StageBoundary::Begin, Some(1));
     mon.observe_stage_parts(t(base, 4_800), FrameStage::A11y, StageBoundary::End, Some(1));
 
+    let latest1 = mon.latest_frame().expect("frame 1 recorded");
     let snap1 = mon.snapshot(t(base, 5_000));
-    let latest1 = snap1.latest_frame().expect("frame 1 recorded");
     let st1 = latest1.stages.expect("frame 1 has StageTimes");
     assert_eq!(st1.get(FrameStage::A11y), Duration::from_micros(3_500));
     assert_eq!(st1.get(FrameStage::Layout), Duration::from_micros(1_000));
@@ -751,8 +751,8 @@ fn post_frame_a11y_stage_records_in_monitor_snapshots_and_export_ring() {
     mon.observe_stage_parts(t(base, 10_600), FrameStage::A11y, StageBoundary::Begin, None);
     mon.observe_stage_parts(t(base, 12_100), FrameStage::A11y, StageBoundary::End, None);
 
+    let latest2 = mon.latest_frame().expect("frame 2 recorded");
     let snap2 = mon.snapshot(t(base, 13_000));
-    let latest2 = snap2.latest_frame().expect("frame 2 recorded");
     assert_eq!(
         latest2.stages.expect("frame 2 stages").get(FrameStage::A11y),
         Duration::from_micros(1_500)
