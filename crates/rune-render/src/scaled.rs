@@ -10,8 +10,9 @@ use rune_text::{Atlas, FontSmoothing};
 
 use crate::backdrop_blur::BackdropFilterDraw;
 use crate::{
-    EffectBackdropHook, ElementShaderDraw, Instance, LayerDropShadowDraw, LayerMaskDraw,
-    LayerMotionBlurDraw, LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer,
+    EffectBackdropHook, ElementShaderDraw, Globals, Instance, Kind, LayerDropShadowDraw,
+    LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerSpec, NO_CLIP,
+    OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer, pack_u64_f32,
 };
 
 /// One `El::effect` slot inspected in a laid-out `Instance` stream.
@@ -83,10 +84,12 @@ pub struct ScaledPaintParts {
     pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
+    pub backdrop_pad: [u32; 4],
 }
 
 /// Isolated, device-pixel UI paint stream built at an explicit scale factor
-/// (`Runtime::paint_at_scale`, `Runtime::paint_subtree_at_scale`, `Frame::paint_at_scale`).
+/// (`Runtime::paint_at_scale`, `Runtime::paint_rect_at_scale`, `Runtime::paint_subtree_at_scale`,
+/// `Frame::paint_at_scale`, `Frame::paint_rect_at_scale`).
 ///
 /// The layout stays in the runtime's existing point geometry (identical line breaks and element
 /// bounds) while boxes, borders, radii, shadows, clips, vector icons, shapes, and text glyphs
@@ -95,6 +98,7 @@ pub struct ScaledPaintParts {
 /// 3D-plane textures avoid RGB subpixel fringes.
 ///
 /// Draw directly into an app-owned texture with `Frame::draw_ui_at_scale`,
+/// `Frame::draw_ui_rect_at_scale`,
 /// `Frame::draw_scaled_range_with`, or [`Renderer::draw_scaled_target_range_with`], or pass
 /// [`Self::instances`] and [`Self::size`] to [`Renderer::prepare_scaled`] /
 /// [`Renderer::prepare_lists`].
@@ -137,6 +141,10 @@ pub struct ScaledPaint {
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     #[doc(hidden)]
     pub backdrop_filters: Vec<BackdropFilterDraw>,
+    /// Optional `[left, top, right, bottom]` device-pixel halo preserved around a cropped region so
+    /// edge-adjacent `El::backdrop_blur` passes sample real outside-crop background pixels.
+    #[doc(hidden)]
+    pub backdrop_pad: [u32; 4],
 }
 
 impl ScaledPaint {
@@ -160,7 +168,44 @@ impl ScaledPaint {
             layer_scroll_fade_blurs: parts.layer_scroll_fade_blurs,
             layer_drop_shadows: parts.layer_drop_shadows,
             backdrop_filters: parts.backdrop_filters,
+            backdrop_pad: parts.backdrop_pad,
         }
+    }
+
+    fn shifted_for_pad(&self, pad: [u32; 4], padded_size: (u32, u32)) -> Self {
+        let (dx, dy) = (pad[0] as f32, pad[1] as f32);
+        let mut out = self.clone();
+        out.size = padded_size;
+        out.backdrop_pad = [0; 4];
+        for inst in &mut out.instances {
+            inst.translate(dx, dy);
+        }
+        #[cfg(feature = "media")]
+        for surf in &mut out.surfaces {
+            surf.rect[0] += dx;
+            surf.rect[1] += dy;
+            for (edge, d) in surf.clip.iter_mut().zip([dx, dy, dx, dy]) {
+                if edge.is_finite() {
+                    *edge += d;
+                }
+            }
+        }
+        macro_rules! shift_draws {
+            ($draws:expr) => {
+                for d in &mut $draws {
+                    d.translate(dx, dy);
+                    if let Some(inst) = out.instances.get_mut(d.layer_instance as usize) {
+                        inst.uv = pack_u64_f32(d.state_hash);
+                    }
+                }
+            };
+        }
+        shift_draws!(out.element_shaders);
+        shift_draws!(out.layer_masks);
+        shift_draws!(out.layer_motion_blurs);
+        shift_draws!(out.layer_scroll_fade_blurs);
+        shift_draws!(out.layer_drop_shadows);
+        out
     }
 
     /// Full instance range `0..self.instances.len() as u32` for `draw_target_range_with` or
@@ -263,6 +308,120 @@ impl Renderer {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        if scaled.backdrop_pad != [0; 4]
+            && range == scaled.instance_range()
+            && !scaled.instances.iter().any(|i| i.kind() == Some(Kind::Effect))
+        {
+            let [pl, pt, pr, pb] = scaled.backdrop_pad;
+            let padded_w = scaled.size.0.saturating_add(pl).saturating_add(pr);
+            let padded_h = scaled.size.1.saturating_add(pt).saturating_add(pb);
+            let max_dim = self.max_texture_dim();
+            if padded_w <= max_dim && padded_h <= max_dim {
+                let padded = scaled.shifted_for_pad(scaled.backdrop_pad, (padded_w, padded_h));
+                let pad_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("scaled backdrop pad"),
+                    size: wgpu::Extent3d {
+                        width: padded_w,
+                        height: padded_h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let pad_view = pad_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let (pad_load, dst_load) = match load {
+                    wgpu::LoadOp::Clear(c) => (
+                        wgpu::LoadOp::Clear(c),
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    ),
+                    other => (wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), other),
+                };
+                let padded_range = padded.instance_range();
+                self.draw_scaled_target_range_with(
+                    device,
+                    queue,
+                    encoder,
+                    images,
+                    atlas,
+                    &padded,
+                    &pad_view,
+                    format,
+                    pad_load,
+                    padded_range,
+                    hook,
+                );
+                self.add_format(device, format);
+                self.add_layer_format(device, format);
+                let blit_globals = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("scaled backdrop blit globals"),
+                    size: std::mem::size_of::<Globals>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let globals = Globals {
+                    viewport: [scaled.size.0 as f32, scaled.size.1 as f32],
+                    pad: [0.0; 2],
+                    flags: [
+                        scaled.srgb_blend as u8 as f32,
+                        0.0,
+                        scaled.fade_stops[0],
+                        scaled.fade_stops[1],
+                    ],
+                };
+                queue.write_buffer(&blit_globals, 0, bytemuck::bytes_of(&globals));
+                let quad_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("scaled backdrop blit quad"),
+                    size: std::mem::size_of::<Instance>() as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let quad = Instance::begin_layer(
+                    [-(pl as f32), -(pt as f32), padded_w as f32, padded_h as f32],
+                    NO_CLIP,
+                    LayerSpec::default(),
+                );
+                queue.write_buffer(&quad_buf, 0, bytemuck::bytes_of(&quad));
+                let bg = Self::bind_group(
+                    device,
+                    &self.bind_layout,
+                    &blit_globals,
+                    self.uber.outlines(),
+                    &self.atlas,
+                    &pad_tex,
+                    &self.image_sampler,
+                    None,
+                );
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scaled backdrop crop composite"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: dst_load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                let _ = crate::pass::apply_subrect_viewport(
+                    &mut pass,
+                    view,
+                    [scaled.size.0, scaled.size.1],
+                );
+                pass.set_pipeline(self.layer_composite_pipeline(format));
+                pass.set_bind_group(0, &bg, &[]);
+                pass.set_vertex_buffer(0, quad_buf.slice(..));
+                pass.draw(0..4, 0..1);
+                return;
+            }
+        }
         self.add_format(device, format);
         let prev_srgb = self.srgb_blend;
         let prev_fade_stops = self.fade_stops;

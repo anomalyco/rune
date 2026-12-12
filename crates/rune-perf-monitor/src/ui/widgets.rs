@@ -93,7 +93,6 @@ pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, ch
         .radius(radius)
         .px(pad)
         .py(pad)
-        .clip_rounded(radius)
         .child(
             col()
                 .w_full()

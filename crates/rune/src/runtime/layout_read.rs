@@ -214,8 +214,7 @@ struct ColdLayoutEnv {
     scale: f32,
 }
 
-/// Clock stamp of a cold `LayoutSeen` entry for native `TrimUnused` age expiry.
-#[cfg(not(target_arch = "wasm32"))]
+/// Clock stamp of a cold `LayoutSeen` entry for `TrimUnused` age expiry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ColdStamp {
     /// Transitioned to cold during settle; awaiting the end-of-commit clock stamp.
@@ -227,7 +226,6 @@ pub(crate) enum ColdStamp {
     Unstamped,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ColdStamp {
     #[inline]
     fn from_clock(now_s: f64) -> Self {
@@ -246,7 +244,6 @@ pub(crate) enum RetentionPhase {
     Live,
     /// Not read in the latest commit; retained across tab switches until aged out or LRU-evicted.
     Cold {
-        #[cfg(not(target_arch = "wasm32"))]
         stamp: ColdStamp,
     },
 }
@@ -255,7 +252,6 @@ impl RetentionPhase {
     #[inline]
     const fn new_cold() -> Self {
         Self::Cold {
-            #[cfg(not(target_arch = "wasm32"))]
             stamp: ColdStamp::Pending,
         }
     }

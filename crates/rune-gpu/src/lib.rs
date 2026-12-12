@@ -104,6 +104,129 @@ pub fn write_shared_texture_disjoint(
     }
 }
 
+/// Atomic per-encoder submission state cell shared between a Metal `Keep` and any
+/// `SharedTextureFence` captured while that encoder was still unsubmitted:
+/// `0` = pending encode, `1..u64::MAX` = submitted serial, `u64::MAX` = dropped unsubmitted.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) type SubmitSlot = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+/// Non-blocking completion fence captured when a region of a shared GPU texture is freed.
+///
+/// Allows callers such as fixed-size tail pools to reclaim freed sub-rectangles as soon as every
+/// GPU submission and open encoder that existed at free time finishes, even while newer encoders
+/// and frames keep sampling other slots on the same texture.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum SharedTextureFence {
+    /// No GPU work referenced the texture at capture time; immediately reusable.
+    Idle,
+    /// All references at capture time were already submitted up through queue serial `serial`.
+    Submission(u64),
+    /// One or more specific unsubmitted encoders/uploads referenced the texture at capture time;
+    /// promotes to `Submission(max_serial)` or `Idle` as soon as THOSE encoders submit or drop,
+    /// without waiting for overlapping newer encoders to drain to zero.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    PendingEncode {
+        base_serial: u64,
+        slots: Vec<SubmitSlot>,
+    },
+}
+
+impl PartialEq for SharedTextureFence {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Idle, Self::Idle) => true,
+            (Self::Submission(a), Self::Submission(b)) => a == b,
+            #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+            (
+                Self::PendingEncode { base_serial: a, slots: sa },
+                Self::PendingEncode { base_serial: b, slots: sb },
+            ) => a == b && sa.len() == sb.len() && sa.iter().zip(sb).all(|(x, y)| std::sync::Arc::ptr_eq(x, y)),
+            _ => false,
+        }
+    }
+}
+impl Eq for SharedTextureFence {}
+
+/// Captures a non-blocking completion fence for `texture`. Non-Shared backends return `Idle`.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn shared_texture_fence(texture: &wgpu::Texture) -> SharedTextureFence {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::shared_texture_fence(texture)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        SharedTextureFence::Idle
+    }
+}
+
+/// Non-blocking check advancing `fence` and returning `true` once all GPU work covered by
+/// `fence` has completed (even if newer submissions keep using `texture`).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn is_shared_texture_fence_complete(
+    texture: &wgpu::Texture,
+    fence: &mut SharedTextureFence,
+) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::is_shared_texture_fence_complete(texture, fence)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        *fence = SharedTextureFence::Idle;
+        true
+    }
+}
+
+/// Non-blocking reap of completed GPU command buffers on `device` without running callbacks.
+/// No-op on non-Metal backends.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn reap_shared_device(device: &wgpu::Device) {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::reap_shared_device(device);
+    }
+}
+
+/// Eagerly zero-initializes mip 0 of a newly created `Shared` texture while `uses == 0` so
+/// subsequent disjoint `replaceRegion` writes never observe uninitialized lazy-init state.
+/// No-op on non-Shared backends.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn init_shared_texture_zero(texture: &wgpu::Texture) {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::init_shared_texture_zero(texture);
+    }
+}
+
+/// Copies a sub-rectangle `[x..x+width, y..y+height)` from a read-only `Shared` texture `src`
+/// into an idle `Shared` texture `dst` in unified memory with zero GPU waits and zero blits.
+/// Returns `false` on non-Shared backends or if `dst` is not idle.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn copy_shared_texture_rect(
+    src: &wgpu::Texture,
+    dst: &wgpu::Texture,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::copy_shared_texture_rect(src, dst, x, y, width, height)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
 /// Non-blocking check for whether a shared texture has zero in-flight or recorded GPU references.
 /// Always returns `true` on non-Shared backends (where `queue.write_texture` is GPU-ordered).
 #[doc(hidden)]
@@ -116,6 +239,19 @@ pub fn is_shared_texture_idle(texture: &wgpu::Texture) -> bool {
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
     {
         true
+    }
+}
+
+/// Process-wide count of blocking GPU waits inside `Shared::wait_texture_idle` on native Metal.
+#[doc(hidden)]
+pub fn metal_shared_texture_waits() -> u64 {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::shared_texture_waits()
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        0
     }
 }
 

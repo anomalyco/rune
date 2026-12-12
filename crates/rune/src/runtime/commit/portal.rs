@@ -443,7 +443,7 @@ fn finalize_portal_content(
     let mut prefix: Option<String> = None;
     if Measurement::may_have_retained_in(&content) {
         let p = prefix.get_or_insert_with(|| portal_prefix(&owner_path, slot));
-        meas.expand_retained_subtree(&mut content, p, 0, cx);
+        meas.expand_retained_subtree(&mut content, p, 0, cx, true);
     }
     if content.flags.has(ElFlags::HAS_VIRTUAL) {
         let p = prefix.get_or_insert_with(|| portal_prefix(&owner_path, slot));
@@ -465,8 +465,8 @@ fn finalize_portal_content(
             keep_windows,
             false,
         );
-        if crate::memo::take_retained_seen() {
-            meas.expand_retained_subtree(&mut content, p, 0, cx);
+        if Measurement::may_have_retained_in(&content) {
+            meas.expand_retained_subtree(&mut content, p, 0, cx, false);
         }
     }
     content
@@ -493,7 +493,7 @@ pub(super) fn relocate_portals(
         w.begin_commit();
     }
     let (portal_start, target_start) = marks;
-    if portal_gen() == portal_start {
+    if portal_gen() == portal_start && !root.flags.has(ElFlags::HAS_PORTAL) {
         return;
     }
     #[cfg(test)]
@@ -504,7 +504,7 @@ pub(super) fn relocate_portals(
     let mut targets: HashMap<String, TargetHost> = HashMap::default();
     let mut cursor = Vec::new();
     let mut path_buf = String::with_capacity(128);
-    let mut any_target_seen = overlay_target_gen() != target_start;
+    let mut any_target_seen = overlay_target_gen() != target_start || portal_gen() == portal_start;
     let mut any_nested_portal = true;
 
     for _round in 0..MAX_PORTAL_DEPTH {

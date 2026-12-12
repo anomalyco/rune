@@ -71,6 +71,10 @@ pub(crate) struct FrameState {
     /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
     /// the start of the follow-up compositor render so the window returns to idle automatically.
     compositor_redraw: bool,
+    /// One-shot latch set when `prepare_window_render` runs default-UI `prepare_ui` inside
+    /// `FrameStage::Upload`, consumed once by `draw_default_ui` so quiet compositors skip
+    /// duplicate uploads.
+    default_ui_prepared: DefaultUiPrepared,
     pub(in crate::runtime) queue: ActionQueue,
     pub(in crate::runtime) live: live_latch::LiveLane,
 }
@@ -91,6 +95,7 @@ impl FrameState {
             timer_wake: Default::default(),
             poll_capped: false,
             compositor_redraw: false,
+            default_ui_prepared: DefaultUiPrepared::None,
             cache_counts: crate::FrameCacheCounts::default(),
             last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
@@ -172,6 +177,87 @@ impl FrameState {
     #[inline]
     pub(crate) fn compositor_redraw_requested(&self) -> bool {
         self.compositor_redraw
+    }
+
+    /// Latches that default-UI `prepare_ui` ran inside `FrameStage::Upload` with
+    /// `Baseline::Shadow` intact for `(prepare_seq, viewport, clear, fade_stops, srgb_blend,
+    /// paint, len)`. Never armed for non-shadow (`Hashes`) frames.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn latch_default_ui_prepared(
+        &mut self,
+        prepare_seq: u64,
+        viewport: (u32, u32),
+        clear: [f32; 4],
+        fade_stops: [f32; 2],
+        srgb_blend: bool,
+        paint: u64,
+        len: usize,
+    ) {
+        self.default_ui_prepared = DefaultUiPrepared::Shadow {
+            prepare_seq,
+            viewport,
+            clear_bits: clear.map(norm_f32_bits),
+            fade_bits: fade_stops.map(norm_f32_bits),
+            srgb_blend,
+            paint,
+            len,
+        };
+    }
+
+    #[inline]
+    pub(crate) fn clear_default_ui_prepared(&mut self) {
+        self.default_ui_prepared = DefaultUiPrepared::None;
+    }
+
+    /// Consumes the one-shot pre-encode `prepare_ui` latch, verifying target (`viewport`, `clear`)
+    /// and upload (`prepare_seq`, `fade_stops`, `srgb_blend`, `paint`, `len`, `shadow_matches`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn take_default_ui_prepared(
+        &mut self,
+        prepare_seq: u64,
+        viewport: (u32, u32),
+        clear: [f32; 4],
+        fade_stops: [f32; 2],
+        srgb_blend: bool,
+        paint: u64,
+        len: usize,
+        shadow_matches: bool,
+    ) -> PreparedUiConsume {
+        match std::mem::take(&mut self.default_ui_prepared) {
+            DefaultUiPrepared::None => PreparedUiConsume::NotPrepared,
+            DefaultUiPrepared::Shadow {
+                prepare_seq: seq,
+                viewport: vp,
+                clear_bits,
+                fade_bits,
+                srgb_blend: srgb,
+                paint: p,
+                len: l,
+            } => {
+                if vp != viewport || clear_bits != clear.map(norm_f32_bits) {
+                    PreparedUiConsume::TargetMismatch
+                } else if seq == prepare_seq
+                    && fade_bits == fade_stops.map(norm_f32_bits)
+                    && srgb == srgb_blend
+                    && p == paint
+                    && l == len
+                    && shadow_matches
+                {
+                    PreparedUiConsume::Ready
+                } else {
+                    PreparedUiConsume::UploadChanged
+                }
+            }
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn default_ui_prepared(&self) -> bool {
+        self.default_ui_prepared != DefaultUiPrepared::None
     }
 
     #[cfg(test)]
@@ -331,6 +417,49 @@ impl FrameState {
     pub(in crate::runtime) fn poll_capped(&self) -> bool {
         self.poll_capped
     }
+}
+
+#[inline]
+fn norm_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// One-shot pre-encode `prepare_ui` latch carried on [`FrameState`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DefaultUiPrepared {
+    #[default]
+    None,
+    /// Pre-encoded with `Baseline::Shadow` held for this paint; every field is re-verified
+    /// before `draw_default_ui` skips `prepare_ui`.
+    Shadow {
+        prepare_seq: u64,
+        viewport: (u32, u32),
+        clear_bits: [u32; 4],
+        fade_bits: [u32; 2],
+        srgb_blend: bool,
+        paint: u64,
+        len: usize,
+    },
+}
+
+/// Outcome of consuming [`FrameState`]'s one-shot pre-encode `prepare_ui` latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreparedUiConsume {
+    /// No pre-encode latch was armed for this frame.
+    NotPrepared,
+    /// Pre-encoded UI matches every renderer and target invariant; caller may encode `draw()`.
+    Ready,
+    /// Pre-encoded UI was armed, but target `viewport` or `clear` diverged; caller must disarm
+    /// stale armed damage before running `prepare_ui`.
+    TargetMismatch,
+    /// Pre-encoded UI was invalidated by an intervening upload, renderer setting change, or
+    /// runtime paint; caller must run full `prepare_ui`.
+    UploadChanged,
 }
 
 /// A resting window's timer poll, and the frame it asked for.

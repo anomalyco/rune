@@ -25,7 +25,7 @@ impl ImageAtlas {
     /// device or atlas scope when a budget is active, or total logical atlas page bytes when no
     /// budget is configured).
     pub fn resident_bytes(&self) -> u64 {
-        if residency::gpu_budget_active() {
+        if self.gpu_budget_active() {
             residency::resident_bytes_for_atlas(self.atlas_id, self.budget_scope())
         } else {
             self.total_bytes() as u64
@@ -48,7 +48,7 @@ impl ImageAtlas {
         control: Arc<dyn GpuHeadControl>,
         supports_purgeable: bool,
     ) {
-        if !residency::gpu_budget_active() {
+        if !self.gpu_budget_active() {
             return;
         }
         residency::attach_head_control(
@@ -65,7 +65,7 @@ impl ImageAtlas {
     /// the process-wide [`crate::GpuStats`] ledger. Skips in O(1) when unchanged; device-shared
     /// tail pages are accounted globally by the device tail pool.
     pub(super) fn sync_budget_pages(&mut self) {
-        if !residency::gpu_budget_active() || !self.budget_pages_dirty {
+        if !self.gpu_budget_active() || !self.budget_pages_dirty {
             return;
         }
         self.budget_pages_dirty = false;
@@ -116,7 +116,7 @@ impl ImageAtlas {
         generation: u64,
         gpu_alloc_id: u64,
     ) -> bool {
-        if !residency::gpu_budget_active() {
+        if !self.gpu_budget_active() {
             return true;
         }
         if !self.pages.get(page).is_some_and(ImagePage::is_standalone_image) {
@@ -128,7 +128,7 @@ impl ImageAtlas {
     /// Refreshes global LRU recency and `drawn_this_frame` pinning when `PaintKeep::hold` reuses a
     /// head slot without going through `place_at_inner`.
     pub(super) fn touch_held_budget_head(&self, source_id: u64, page: usize, generation: u64) {
-        if !residency::gpu_budget_active() {
+        if !self.gpu_budget_active() {
             return;
         }
         if self.pages.get(page).is_some_and(ImagePage::is_standalone_image) {
@@ -318,6 +318,7 @@ impl ImageAtlas {
                         premultiplied,
                         gamut,
                         linear: !srgb,
+                        opaque: false,
                     };
                     let held = Some(Held {
                         id: pixels.id,
@@ -395,6 +396,7 @@ impl ImageAtlas {
                             premultiplied,
                             gamut,
                             !srgb,
+                            false,
                             true,
                         )
                         .map(|p| (p, None, None));
@@ -455,6 +457,7 @@ impl ImageAtlas {
             premultiplied,
             gamut,
             !srgb,
+            false,
             true,
         )
         .map(|p| (p, None, None))
@@ -474,13 +477,13 @@ impl ImageAtlas {
         gpu_only: Option<&Arc<GpuOnlyImage>>,
         pre_uploaded: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
-        let (base_size, mip_count, gamut, level, mw, mh) = if let Some(dec) = decoded {
+        let (base_size, mip_count, gamut, opaque, level, mw, mh) = if let Some(dec) = decoded {
             let base = dec.size()?;
             let (lv, mw, mh) = dec.mips.pick_level(drawn, filter, limit);
-            (base, dec.mip_count(), dec.gamut, lv, mw, mh)
+            (base, dec.mip_count(), dec.gamut, dec.opaque, lv, mw, mh)
         } else if let Some(handle) = gpu_only {
             let (lv, mw, mh) = handle.meta.pick_level(drawn, filter, limit);
-            (handle.meta.size, handle.meta.mip_count(), handle.meta.gamut, lv, mw, mh)
+            (handle.meta.size, handle.meta.mip_count(), handle.meta.gamut, handle.meta.opaque, lv, mw, mh)
         } else {
             return None;
         };
@@ -498,6 +501,7 @@ impl ImageAtlas {
                 limit,
                 generation,
                 gamut,
+                opaque,
                 decoded.is_some().then_some(data),
                 decoded,
                 gpu_only,
@@ -513,6 +517,7 @@ impl ImageAtlas {
             limit,
             generation,
             gamut,
+            opaque,
             decoded.is_some().then_some(&data),
             decoded,
             gpu_only,
@@ -546,6 +551,7 @@ impl ImageAtlas {
                         premultiplied: true,
                         gamut,
                         linear: false,
+                        opaque,
                     };
                     let held = Some(Held {
                         id: pixels.id,
@@ -569,6 +575,7 @@ impl ImageAtlas {
                     generation,
                     alloc_id,
                     gamut,
+                    opaque,
                     None,
                     true,
                 );
@@ -589,7 +596,7 @@ impl ImageAtlas {
             let mut pre = pre_uploaded;
             if self.defer_standalone_upload(pixels, generation, &mut pre) {
                 return self
-                    .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, true)
+                    .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, opaque, true)
                     .map(|p| (p, None, None));
             }
             let alloc_id = residency::register_head(HeadRegistration {
@@ -613,6 +620,7 @@ impl ImageAtlas {
                 generation,
                 alloc_id,
                 gamut,
+                opaque,
                 (!pre).then_some(data),
                 pre,
             );
@@ -627,7 +635,7 @@ impl ImageAtlas {
             }
             handle.request_reload();
         }
-        self.place_largest_resident_tail(pixels, generation, limit, true, gamut, false, true)
+        self.place_largest_resident_tail(pixels, generation, limit, true, gamut, false, opaque, true)
             .map(|p| (p, None, None))
     }
 }

@@ -12,6 +12,7 @@ impl OverlayCore {
         at: Placement,
         interactive: bool,
         options: OverlayOptions,
+        pointer_edge: crate::PointerEdgePolicy,
         on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
         macos_level: Option<isize>,
         macos_color_space: crate::MacColorSpace,
@@ -38,6 +39,7 @@ impl OverlayCore {
                     .store(suspend_during_file_dialog, Ordering::Release);
             }
         }
+        shared.init_pointer_edge(pointer_edge);
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
         crate::platform::accent::watch();
@@ -57,6 +59,7 @@ impl OverlayCore {
             presence: Presence::default(),
             animate_reveal,
             options,
+            pointer_edge,
             canvas_size: at.size,
             name,
             at,
@@ -121,6 +124,8 @@ impl OverlayCore {
             slot_wake: None,
             meter,
             refollow_away: None,
+            #[cfg(not(target_os = "macos"))]
+            pinned_monitor: None,
             last_pointer: None,
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,

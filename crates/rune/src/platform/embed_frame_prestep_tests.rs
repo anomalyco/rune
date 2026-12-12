@@ -1,0 +1,608 @@
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use super::*;
+use crate::frame::clock::FrameClock;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::render::Kind;
+use crate::{Cx, El, Env, Key, KeyEvent, Runtime, Tx, el, oklch};
+
+const FRAME_60HZ: Duration = Duration::from_micros(16_667);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MockCopySrc {
+    FramebufferOnly,
+    Active,
+    PendingDowngrade,
+}
+
+#[derive(Default)]
+struct PreStepState {
+    polls: u32,
+    show_badge: bool,
+    show_blur: bool,
+    switch_blend: bool,
+    capture_on_poll: bool,
+}
+
+struct MockPreStepSurface {
+    rt: Runtime<PreStepState>,
+    clock: FrameClock,
+    observability: crate::frame::stage::HostObservability,
+    stage_seq: u64,
+    health: EmbedSurfaceHealth,
+    suspended: bool,
+    size: (u32, u32),
+    renderer_srgb: bool,
+    reblend_succeeds: bool,
+    acquires: VecDeque<Acquire<u32>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    acquire_delay: Option<Duration>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_acquire_us: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    copy_src: MockCopySrc,
+    #[cfg(not(target_arch = "wasm32"))]
+    copy_src_reconfigures: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    post_step_upgrades: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    detailed_copy_src_log: bool,
+    presented_instances: Vec<usize>,
+    log: Vec<String>,
+}
+
+impl MockPreStepSurface {
+    fn new(start: Instant) -> Self {
+        fn view(s: &PreStepState, _: &mut Cx<PreStepState>) -> El {
+            let mut root = el().size(40.0, 20.0);
+            if s.show_badge {
+                root = root.child(el().key("badge").size(10.0, 10.0).fill(oklch(0.6, 0.15, 220.0)));
+            }
+            if s.show_blur {
+                root = root.child(el().key("blur").size(20.0, 12.0).backdrop_blur(4.0));
+            }
+            root
+        }
+        fn poll(s: &mut PreStepState, _: f64, tx: &mut Tx) -> bool {
+            s.polls += 1;
+            if std::mem::take(&mut s.switch_blend) {
+                tx.set_srgb_blend(false);
+            }
+            if std::mem::take(&mut s.capture_on_poll) {
+                tx.capture_frame(|_: &mut PreStepState, _, _| {});
+            }
+            false
+        }
+        fn on_key(s: &mut PreStepState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+            if ev.key == Key::Enter {
+                s.show_badge = true;
+                tx.instant();
+                true
+            } else {
+                false
+            }
+        }
+        let mut rt = Runtime::new(PreStepState::default(), view, (40.0, 20.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.wall_start = Some(start);
+        rt.set_srgb_blend(true);
+        Self {
+            rt,
+            clock: FrameClock::new(start),
+            observability: Default::default(),
+            stage_seq: 0,
+            health: EmbedSurfaceHealth::default(),
+            suspended: false,
+            size: (40, 20),
+            renderer_srgb: true,
+            reblend_succeeds: true,
+            acquires: VecDeque::from([Acquire::Ready(1)]),
+            #[cfg(not(target_arch = "wasm32"))]
+            acquire_delay: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_acquire_us: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            copy_src: MockCopySrc::FramebufferOnly,
+            #[cfg(not(target_arch = "wasm32"))]
+            copy_src_reconfigures: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            post_step_upgrades: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            detailed_copy_src_log: false,
+            presented_instances: Vec::new(),
+            log: Vec::new(),
+        }
+    }
+
+    fn settle_initial(&mut self) -> usize {
+        self.acquires = VecDeque::from([Acquire::Ready(1)]);
+        let first = run_embed_frame(self);
+        assert!(first.drew && !first.animating, "initial frame must settle cleanly");
+        assert!(!self.rt.core().stale(), "settled runtime must not be stale");
+        self.log.clear();
+        self.rt.core().instances.len()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn frame_needs_copy_src(&self) -> bool {
+        self.rt.core().has_pending_frame_captures()
+            || self.rt.core().instances.iter().any(|i| i.kind() == Some(Kind::BackdropBlur))
+    }
+}
+
+impl EmbedSurface for MockPreStepSurface {
+    type Drawable = u32;
+    type Prepared = u32;
+
+    fn suspended(&self) -> bool {
+        self.suspended || self.size.0 == 0 || self.size.1 == 0
+    }
+
+    fn steps_before_acquire(&self) -> bool {
+        true
+    }
+
+    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
+        let seq = (!self.suspended() && self.observability.wants_stages()).then(|| {
+            let seq = self.stage_seq;
+            self.stage_seq = self.stage_seq.wrapping_add(1);
+            seq
+        });
+        self.observability.scope_stages(seq)
+    }
+
+    fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth {
+        &mut self.health
+    }
+
+    fn renderer_srgb_blend(&self) -> bool {
+        self.renderer_srgb
+    }
+
+    fn rt_srgb_blend(&self) -> bool {
+        self.rt.core().srgb_blend()
+    }
+
+    fn reblend(&mut self) -> bool {
+        self.log.push(format!("reblend:{}", self.reblend_succeeds));
+        if self.reblend_succeeds {
+            self.renderer_srgb = self.rt.core().srgb_blend();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_copy_src_before_acquire(&mut self) -> bool {
+        let needed = self.frame_needs_copy_src();
+        let tag = match (self.copy_src, needed) {
+            (MockCopySrc::FramebufferOnly, true) => {
+                self.copy_src = MockCopySrc::Active;
+                self.copy_src_reconfigures += 1;
+                "sync_copy_src:enable"
+            }
+            (MockCopySrc::PendingDowngrade, true) => {
+                self.copy_src = MockCopySrc::Active;
+                "sync_copy_src:cancel_downgrade"
+            }
+            (MockCopySrc::PendingDowngrade, false) => {
+                self.copy_src = MockCopySrc::FramebufferOnly;
+                self.copy_src_reconfigures += 1;
+                "sync_copy_src:disable"
+            }
+            _ => "sync_copy_src:keep",
+        };
+        if self.detailed_copy_src_log {
+            self.log.push(tag.into());
+        } else {
+            self.log.push("sync_copy_src".into());
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn needs_copy_src_upgrade(&self) -> bool {
+        self.copy_src == MockCopySrc::FramebufferOnly && self.frame_needs_copy_src()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn upgrade_copy_src(&mut self) -> bool {
+        self.post_step_upgrades += 1;
+        self.copy_src = MockCopySrc::Active;
+        self.log.push("upgrade_copy_src".into());
+        true
+    }
+
+    fn acquire(&mut self) -> Acquire<u32> {
+        let _acquire = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Acquire);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(delay) = self.acquire_delay {
+            let t = crate::time::now();
+            std::thread::sleep(delay);
+            self.last_acquire_us = t.elapsed().as_micros() as u64;
+        }
+        let got = self.acquires.pop_front().unwrap_or(Acquire::Ready(99));
+        self.log.push(match &got {
+            Acquire::Ready(id) => format!("acquire:ok:{id}"),
+            Acquire::Missed(m) => format!("acquire:missed:{m:?}"),
+        });
+        got
+    }
+
+    fn prepare(&mut self, drawable: u32) -> u32 {
+        self.log.push(format!("prepare:{drawable}"));
+        drawable
+    }
+
+    fn compositor_animating(&self) -> bool {
+        false
+    }
+
+    fn render(&mut self, prepared: &mut u32, _dt: f64, _update_ms: f64) -> bool {
+        self.log.push(format!("render:{prepared}"));
+        self.presented_instances.push(self.rt.core().instances.len());
+        let _ = self.rt.core_mut().take_frame_captures();
+        false
+    }
+
+    fn submit_and_present(&mut self, prepared: u32) -> Instant {
+        self.log.push(format!("present:{prepared}"));
+        crate::time::now()
+    }
+
+    fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore) {
+        (&mut self.clock, self.rt.core_mut())
+    }
+
+    fn with_driver<R>(
+        &mut self,
+        f: impl FnOnce(&mut FrameClock, &mut RuntimeCore, &mut dyn AppDriver) -> R,
+    ) -> R {
+        self.log.push("step".into());
+        let (rt, mut app) = self.rt.split_mut();
+        f(&mut self.clock, rt, &mut app)
+    }
+}
+
+#[test]
+fn prestep_runs_step_reblend_copy_src_and_single_acquire_in_order() {
+    let start = crate::time::now();
+    let mut surface = MockPreStepSurface::new(start);
+    surface.rt.state.switch_blend = true;
+    surface.acquires = VecDeque::from([Acquire::Ready(1), Acquire::Ready(2)]);
+
+    let out = run_embed_frame(&mut surface);
+    assert!(out.drew);
+    assert!(!surface.renderer_srgb && !surface.rt.srgb_blend());
+    assert_eq!(surface.rt.state.polls, 1);
+    assert_eq!(surface.acquires.len(), 1, "pre-stepped blend switch must acquire only once");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(
+        surface.log,
+        ["step", "reblend:true", "sync_copy_src", "acquire:ok:1", "prepare:1", "render:1", "present:1"]
+    );
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(
+        surface.log,
+        ["step", "reblend:true", "acquire:ok:1", "prepare:1", "render:1", "present:1"]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prestep_upgrades_copy_src_and_cancels_pending_downgrade_in_single_acquire() {
+    let start = crate::time::now();
+    let mut surface = MockPreStepSurface::new(start);
+    surface.detailed_copy_src_log = true;
+    let _ = surface.settle_initial();
+    assert_eq!(surface.copy_src, MockCopySrc::FramebufferOnly);
+    assert_eq!(surface.copy_src_reconfigures, 0);
+
+    // 1. Introducing backdrop_blur upgrades COPY_SRC before the single acquire (no post-step reacquire).
+    surface.rt.update(|s, tx| {
+        s.show_blur = true;
+        tx.instant();
+    });
+    surface.acquires = VecDeque::from([Acquire::Ready(2), Acquire::Ready(3)]);
+    let blur_frame = run_embed_frame(&mut surface);
+    assert!(blur_frame.drew);
+    assert_eq!(surface.copy_src, MockCopySrc::Active);
+    assert_eq!(surface.copy_src_reconfigures, 1);
+    assert_eq!(surface.post_step_upgrades, 0, "pre-step sync must avoid post-step COPY_SRC reacquire");
+    assert_eq!(surface.acquires.len(), 1, "blur upgrade must consume only one drawable");
+    assert_eq!(
+        surface.log,
+        ["step", "sync_copy_src:enable", "acquire:ok:2", "prepare:2", "render:2", "present:2"]
+    );
+
+    // 2. While PendingDowngrade, a freshly queued capture_frame cancels the downgrade with zero reconfigures.
+    surface.log.clear();
+    surface.copy_src = MockCopySrc::PendingDowngrade;
+    surface.rt.update(|s, tx| {
+        s.show_blur = false;
+        s.capture_on_poll = true;
+        tx.instant();
+    });
+    surface.acquires = VecDeque::from([Acquire::Ready(4), Acquire::Ready(5)]);
+    let cap_frame = run_embed_frame(&mut surface);
+    assert!(cap_frame.drew);
+    assert_eq!(surface.copy_src, MockCopySrc::Active);
+    assert_eq!(surface.copy_src_reconfigures, 1, "PendingDowngrade cancellation must not reconfigure");
+    assert_eq!(surface.post_step_upgrades, 0);
+    assert_eq!(surface.acquires.len(), 1, "cancelled downgrade must consume only one drawable");
+    assert_eq!(
+        surface.log,
+        ["step", "sync_copy_src:cancel_downgrade", "acquire:ok:4", "prepare:4", "render:4", "present:4"]
+    );
+
+    // 3. A subsequent plain frame with PendingDowngrade downgrades cleanly before a single acquire.
+    surface.log.clear();
+    surface.copy_src = MockCopySrc::PendingDowngrade;
+    surface.acquires = VecDeque::from([Acquire::Ready(6)]);
+    let plain_frame = run_embed_frame(&mut surface);
+    assert!(plain_frame.drew);
+    assert_eq!(surface.copy_src, MockCopySrc::FramebufferOnly);
+    assert_eq!(surface.copy_src_reconfigures, 2);
+    assert_eq!(surface.post_step_upgrades, 0);
+    assert_eq!(
+        surface.log,
+        ["step", "sync_copy_src:disable", "acquire:ok:6", "prepare:6", "render:6", "present:6"]
+    );
+}
+
+#[test]
+fn prestep_post_step_timeout_and_outdated_preserve_dirty_commit_without_double_step() {
+    for miss in [Missed::Timeout, Missed::Outdated] {
+        // 1. Direct dirty non-animated UI commit: single step and single poll (no covered_wake double-step).
+        let start = crate::time::now();
+        let mut surface = MockPreStepSurface::new(start);
+        let initial_instances = surface.settle_initial();
+        surface.rt.state.polls = 0;
+
+        surface.rt.update(|s, tx| {
+            s.show_badge = true;
+            tx.instant();
+        });
+        assert!(surface.rt.core().commit.dirty);
+
+        surface.acquires = VecDeque::from([Acquire::Missed(miss)]);
+        let missed = run_embed_frame(&mut surface);
+        assert!(!missed.drew, "missed {miss:?} frame must not report drew");
+        assert!(
+            missed.animating,
+            "post-step {miss:?} must keep animating so the committed non-animated UI presents on the next tick"
+        );
+        assert_eq!(
+            surface.log.iter().filter(|e| e.as_str() == "step").count(),
+            1,
+            "post-step {miss:?} must enter with_driver only once (no covered_wake re-entry)"
+        );
+        assert_eq!(surface.rt.state.polls, 1, "post-step {miss:?} must not double-step poll");
+        assert!(!surface.rt.core().commit.dirty);
+        assert!(!surface.rt.core().stale());
+        assert_eq!(surface.health, EmbedSurfaceHealth::Retrying { failures: 1 });
+
+        let committed_instances = surface.rt.core().instances.len();
+        assert!(committed_instances > initial_instances, "committed badge must emit instances");
+
+        surface.acquires = VecDeque::from([Acquire::Ready(2)]);
+        let presented = run_embed_frame(&mut surface);
+        assert!(presented.drew && !presented.animating, "next Ready tick must present and settle");
+        assert_eq!(surface.health, EmbedSurfaceHealth::Ready);
+        assert_eq!(surface.presented_instances, vec![initial_instances, committed_instances]);
+
+        // 2. Queued input key handler: single step_runtime() pass (initial poll + in-step handler
+        //    follow-up poll = 2) with zero covered_wake re-entry on post-step miss.
+        let mut key_surface = MockPreStepSurface::new(start);
+        let key_initial = key_surface.settle_initial();
+        key_surface.rt.state.polls = 0;
+
+        key_surface.rt.key(KeyEvent::from(Key::Enter));
+        assert!(key_surface.rt.core().has_pending_input());
+
+        key_surface.acquires = VecDeque::from([Acquire::Missed(miss)]);
+        let key_missed = run_embed_frame(&mut key_surface);
+        assert!(!key_missed.drew && key_missed.animating);
+        assert_eq!(
+            key_surface.log.iter().filter(|e| e.as_str() == "step").count(),
+            1,
+            "post-step {miss:?} with queued input must enter with_driver only once"
+        );
+        assert_eq!(
+            key_surface.rt.state.polls, 2,
+            "single step runs initial poll + on_key follow-up poll, without a covered_wake 3rd poll"
+        );
+        assert_eq!(key_surface.health, EmbedSurfaceHealth::Retrying { failures: 1 });
+
+        let key_committed = key_surface.rt.core().instances.len();
+        assert!(key_committed > key_initial);
+
+        key_surface.acquires = VecDeque::from([Acquire::Ready(2)]);
+        let key_presented = run_embed_frame(&mut key_surface);
+        assert!(key_presented.drew && !key_presented.animating);
+        assert_eq!(key_surface.health, EmbedSurfaceHealth::Ready);
+        assert_eq!(key_surface.presented_instances, vec![key_initial, key_committed]);
+    }
+}
+
+#[test]
+fn prestep_gave_up_falls_back_to_gate_draw_and_recovers_to_prestep() {
+    let start = crate::time::now();
+    let mut surface = MockPreStepSurface::new(start);
+    let _ = surface.settle_initial();
+
+    for i in 1..EMBED_MAX_LOST_RETRIES {
+        surface.acquires = VecDeque::from([Acquire::Missed(Missed::Timeout)]);
+        let out = run_embed_frame(&mut surface);
+        assert!(!out.drew && out.animating, "attempt {i} should keep ticking to retry");
+        assert_eq!(surface.health, EmbedSurfaceHealth::Retrying { failures: i });
+    }
+    surface.acquires = VecDeque::from([Acquire::Missed(Missed::Timeout)]);
+    let gave_up = run_embed_frame(&mut surface);
+    assert!(!gave_up.drew && !gave_up.animating, "retry bound must transition to GaveUp");
+    assert_eq!(surface.health, EmbedSurfaceHealth::GaveUp);
+
+    // While GaveUp, a failed probe must fall back to Gate::Draw (acquire first, no step_runtime / FrameClock advance).
+    let clock_before = surface.clock.last();
+    let commits_before = surface.rt.core().stats.commits;
+    surface.log.clear();
+    surface.acquires = VecDeque::from([Acquire::Missed(Missed::Timeout)]);
+    let probe_miss = run_embed_frame_at(&mut surface, Some(clock_before + FRAME_60HZ));
+    assert!(!probe_miss.drew && !probe_miss.animating);
+    assert_eq!(surface.health, EmbedSurfaceHealth::GaveUp);
+    assert_eq!(surface.clock.last(), clock_before, "GaveUp probe must not advance FrameClock");
+    assert_eq!(surface.rt.core().stats.commits, commits_before, "GaveUp probe must not commit layout/paint");
+    let acq_pos = surface.log.iter().position(|e| e == "acquire:missed:Timeout").expect("acquire ran");
+    let step_pos = surface.log.iter().position(|e| e == "step").expect("covered_wake ran");
+    assert!(acq_pos < step_pos, "GaveUp must acquire before covered_wake, got {:?}", surface.log);
+
+    // When a probe acquires Ready, Gate::Draw recovers health back to Ready.
+    surface.log.clear();
+    surface.acquires = VecDeque::from([Acquire::Ready(10)]);
+    let recovered = run_embed_frame_at(&mut surface, Some(clock_before + FRAME_60HZ));
+    assert!(recovered.drew && !recovered.animating);
+    assert_eq!(surface.health, EmbedSurfaceHealth::Ready);
+    assert!(surface.clock.last() > clock_before);
+    let rec_acq = surface.log.iter().position(|e| e == "acquire:ok:10").expect("acquire ran");
+    let rec_step = surface.log.iter().position(|e| e == "step").expect("step ran");
+    assert!(rec_acq < rec_step, "recovery probe runs via Gate::Draw, got {:?}", surface.log);
+
+    // Subsequent frame on the recovered Ready surface resumes Gate::PreStepped.
+    surface.log.clear();
+    surface.acquires = VecDeque::from([Acquire::Ready(11)]);
+    let back = run_embed_frame(&mut surface);
+    assert!(back.drew);
+    assert_eq!(surface.log.first().map(String::as_str), Some("step"));
+    let back_acq = surface.log.iter().position(|e| e == "acquire:ok:11").expect("acquire ran");
+    assert!(back_acq > 0, "recovered Ready surface must step before acquire, got {:?}", surface.log);
+}
+
+#[test]
+fn prestep_early_out_gates_skip_before_step_runtime_and_preserve_clock() {
+    let start = crate::time::now();
+    let mut surface = MockPreStepSurface::new(start);
+    let _ = surface.settle_initial();
+    let clock_before = surface.clock.last();
+    let polls_before = surface.rt.state.polls;
+
+    surface.rt.update(|s, tx| {
+        s.show_badge = true;
+        tx.instant();
+    });
+    assert!(surface.rt.core().commit.dirty);
+
+    // Suspended surface exits at Gate::Skip without stepping or advancing FrameClock.
+    surface.suspended = true;
+    surface.log.clear();
+    let skipped = run_embed_frame_at(&mut surface, Some(clock_before + FRAME_60HZ));
+    assert_eq!(skipped, FrameSummary::default());
+    assert!(surface.log.is_empty());
+    assert_eq!(surface.rt.state.polls, polls_before);
+    assert_eq!(surface.clock.last(), clock_before);
+    assert!(surface.rt.core().commit.dirty, "suspended skip must preserve commit.dirty");
+
+    // Zero-sized surface also exits at Gate::Skip before step_runtime().
+    surface.suspended = false;
+    surface.size = (0, 0);
+    let zero_skipped = run_embed_frame_at(&mut surface, Some(clock_before + FRAME_60HZ));
+    assert_eq!(zero_skipped, FrameSummary::default());
+    assert!(surface.log.is_empty());
+    assert_eq!(surface.rt.state.polls, polls_before);
+    assert_eq!(surface.clock.last(), clock_before);
+    assert!(surface.rt.core().commit.dirty, "zero-size skip must preserve commit.dirty");
+
+    // Restoring non-zero size presents the preserved dirty commit cleanly.
+    surface.size = (40, 20);
+    surface.acquires = VecDeque::from([Acquire::Ready(2)]);
+    let presented = run_embed_frame_at(&mut surface, Some(clock_before + FRAME_60HZ));
+    assert!(presented.drew && !presented.animating);
+    assert!(!surface.rt.core().commit.dirty);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prestep_cpu_us_excludes_acquire_wait_on_presented_and_missed_frames() {
+    const WAIT: Duration = Duration::from_millis(35);
+    let start = crate::time::now();
+    let mut surface = MockPreStepSurface::new(start);
+    let _ = surface.settle_initial();
+    surface.acquire_delay = Some(WAIT);
+
+    // 1. Presented frame excludes acquire() backpressure wait from cpu_us.
+    surface.acquires = VecDeque::from([Acquire::Ready(2)]);
+    let wall_start = crate::time::now();
+    let presented = run_embed_frame(&mut surface);
+    let wall_us = wall_start.elapsed().as_micros() as u64;
+    assert!(presented.drew);
+    assert!(surface.last_acquire_us >= WAIT.as_micros() as u64);
+    assert!(
+        presented.cpu_us <= wall_us.saturating_sub(surface.last_acquire_us) + 10,
+        "presented cpu_us ({}) must exclude acquire wait ({}) from wall ({wall_us})",
+        presented.cpu_us,
+        surface.last_acquire_us,
+    );
+
+    // 2. Post-step missed frame also excludes acquire() wait from cpu_us.
+    surface.last_acquire_us = 0;
+    surface.acquires = VecDeque::from([Acquire::Missed(Missed::Timeout)]);
+    let wall_start = crate::time::now();
+    let missed = run_embed_frame(&mut surface);
+    let wall_us = wall_start.elapsed().as_micros() as u64;
+    assert!(!missed.drew && missed.animating);
+    assert!(surface.last_acquire_us >= WAIT.as_micros() as u64);
+    assert!(
+        missed.cpu_us <= wall_us.saturating_sub(surface.last_acquire_us) + 10,
+        "missed cpu_us ({}) must exclude acquire wait ({}) from wall ({wall_us})",
+        missed.cpu_us,
+        surface.last_acquire_us,
+    );
+}
+
+#[test]
+fn prestep_frame_scopes_embedded_stages_and_isolates_outer_observer() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::frame::stage::{FrameStage, StageBoundary, new_host_observability};
+    use crate::{App, AppSpec};
+
+    let start = crate::time::now();
+    let mut surface = MockPreStepSurface::new(start);
+    let inner_events: Rc<RefCell<Vec<(FrameStage, StageBoundary, Option<u64>)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let outer_events: Rc<RefCell<Vec<FrameStage>>> = Rc::new(RefCell::new(Vec::new()));
+    let (in_cb, out_cb) = (Rc::clone(&inner_events), Rc::clone(&outer_events));
+    let mut inner_app = App::new(AppSpec::new("embed-inner", (40.0, 20.0), || (), |_, _| el()))
+        .on_frame_stage(move |e| in_cb.borrow_mut().push((e.stage(), e.boundary(), e.seq())));
+    let mut outer_app = App::new(AppSpec::new("embed-outer", (40.0, 20.0), || (), |_, _| el()))
+        .on_frame_stage(move |e| out_cb.borrow_mut().push(e.stage()));
+    surface.observability = new_host_observability(inner_app.observability.take(), Some("embed"));
+    let outer_obs = new_host_observability(outer_app.observability.take(), Some("outer"));
+
+    {
+        let _outer = outer_obs.scope_stages(Some(77));
+        assert!(run_embed_frame(&mut surface).drew);
+    }
+    assert!(outer_events.borrow().is_empty(), "embedded stages must never leak into an outer window");
+    let top: Vec<_> = inner_events
+        .borrow()
+        .iter()
+        .copied()
+        .filter(|(s, _, _)| matches!(s, FrameStage::Runtime | FrameStage::Acquire))
+        .collect();
+    assert_eq!(
+        top,
+        [
+            (FrameStage::Runtime, StageBoundary::Begin, Some(0)),
+            (FrameStage::Runtime, StageBoundary::End, Some(0)),
+            (FrameStage::Acquire, StageBoundary::Begin, Some(0)),
+            (FrameStage::Acquire, StageBoundary::End, Some(0)),
+        ]
+    );
+}

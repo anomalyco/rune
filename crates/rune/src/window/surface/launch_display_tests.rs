@@ -9,8 +9,12 @@ fn first_frame_displayed_before_uncovered_suppresses_redundant_redraw() {
     assert!(!state.awaiting_display());
     assert!(!state.watches_skip());
 
-    assert!(state.step(LaunchDisplayEvent::LaunchFramePresented).is_empty());
-    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: false });
+    assert!(
+        state
+            .step(LaunchDisplayEvent::LaunchFramePresented { has_confirmation: true })
+            .is_empty()
+    );
+    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: false, has_confirmation: true });
     assert!(state.awaiting_display());
     assert!(state.watches_skip());
 
@@ -29,7 +33,11 @@ fn first_frame_displayed_before_uncovered_suppresses_redundant_redraw() {
 #[test]
 fn pre_order_in_skipped_drawable_waits_for_uncovered_then_redraws_once_immediately() {
     let mut state = LaunchDisplay::Settled;
-    assert!(state.step(LaunchDisplayEvent::LaunchFramePresented).is_empty());
+    assert!(
+        state
+            .step(LaunchDisplayEvent::LaunchFramePresented { has_confirmation: true })
+            .is_empty()
+    );
 
     // Skipped while still occluded/pre-order-in: remember the skip without redrawing off-screen.
     assert!(
@@ -38,7 +46,7 @@ fn pre_order_in_skipped_drawable_waits_for_uncovered_then_redraws_once_immediate
             .is_empty(),
         "must not redraw while window is still occluded before order-in"
     );
-    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: true });
+    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: true, has_confirmation: true });
     assert!(state.awaiting_display());
     assert!(!state.watches_skip());
 
@@ -63,15 +71,53 @@ fn pre_order_in_skipped_drawable_waits_for_uncovered_then_redraws_once_immediate
 }
 
 #[test]
-fn uncovered_before_any_drawable_displayed_triggers_immediate_redraw_once() {
+fn uncovered_while_awaiting_unskipped_drawable_suppresses_redundant_redraw_until_display() {
     let mut state = LaunchDisplay::Settled;
-    assert!(state.step(LaunchDisplayEvent::LaunchFramePresented).is_empty());
+    assert!(
+        state
+            .step(LaunchDisplayEvent::LaunchFramePresented { has_confirmation: true })
+            .is_empty()
+    );
 
-    let effects: Vec<_> = state.step(LaunchDisplayEvent::Uncovered).into_iter().collect();
+    // Occluded(false) arriving before Metal's addPresentedHandler must not re-encode Frame 2
+    // while confirmation is attached and Frame 1 has not been reported skipped.
+    assert!(state.step(LaunchDisplayEvent::Uncovered).is_empty());
+    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: false, has_confirmation: true });
+    assert!(state.awaiting_display());
+    assert!(state.watches_skip());
+
+    // Once Frame 1 displays, return cleanly to steady state with zero recovery redraws.
+    assert!(state.step(LaunchDisplayEvent::DrawableDisplayed).is_empty());
+    assert_eq!(state, LaunchDisplay::Settled);
+    assert!(!state.awaiting_display());
+    assert!(!state.watches_skip());
+}
+
+#[test]
+fn uncovered_while_awaiting_unskipped_drawable_recovers_if_metal_later_reports_skipped() {
+    let mut state = LaunchDisplay::Settled;
+    assert!(
+        state
+            .step(LaunchDisplayEvent::LaunchFramePresented { has_confirmation: true })
+            .is_empty()
+    );
+
+    // Uncovered before presented/skipped confirmation keeps watching skip notifications.
+    assert!(state.step(LaunchDisplayEvent::Uncovered).is_empty());
+    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: false, has_confirmation: true });
+    assert!(state.watches_skip());
+
+    // If Metal later reports Frame 1 skipped on the now-uncovered window, redraw once immediately.
+    let effects: Vec<_> = state
+        .step(LaunchDisplayEvent::DrawableSkipped { uncovered: true })
+        .into_iter()
+        .collect();
     assert_eq!(effects, vec![LaunchDisplayEffect::RedrawNow]);
     assert_eq!(state, LaunchDisplay::RedrawnAfterUncover);
+    assert!(!state.watches_skip());
 
-    // A late skipped report for the pre-order-in drawable does not trigger another redraw.
+    // Duplicate uncover or skipped notices never fire a second recovery redraw.
+    assert!(state.step(LaunchDisplayEvent::Uncovered).is_empty());
     assert!(
         state
             .step(LaunchDisplayEvent::DrawableSkipped { uncovered: true })
@@ -82,9 +128,37 @@ fn uncovered_before_any_drawable_displayed_triggers_immediate_redraw_once() {
 }
 
 #[test]
+fn uncovered_without_confirmation_hook_triggers_immediate_recovery_redraw_once() {
+    let mut state = LaunchDisplay::Settled;
+    assert!(
+        state
+            .step(LaunchDisplayEvent::LaunchFramePresented { has_confirmation: false })
+            .is_empty()
+    );
+    assert_eq!(state, LaunchDisplay::AwaitingDisplay { skipped: false, has_confirmation: false });
+    assert!(state.awaiting_display());
+    assert!(!state.watches_skip());
+
+    // Without LayerHook confirmation, Uncovered must fall back to one immediate redraw so an
+    // idle window cannot remain blank if the pre-order-in drawable was skipped.
+    let effects: Vec<_> = state.step(LaunchDisplayEvent::Uncovered).into_iter().collect();
+    assert_eq!(effects, vec![LaunchDisplayEffect::RedrawNow]);
+    assert_eq!(state, LaunchDisplay::RedrawnAfterUncover);
+
+    // Duplicate uncover never fires a second recovery redraw.
+    assert!(state.step(LaunchDisplayEvent::Uncovered).is_empty());
+    assert!(state.step(LaunchDisplayEvent::Reset).is_empty());
+    assert_eq!(state, LaunchDisplay::Settled);
+}
+
+#[test]
 fn skipped_drawable_on_already_uncovered_window_triggers_immediate_redraw() {
     let mut state = LaunchDisplay::Settled;
-    assert!(state.step(LaunchDisplayEvent::LaunchFramePresented).is_empty());
+    assert!(
+        state
+            .step(LaunchDisplayEvent::LaunchFramePresented { has_confirmation: true })
+            .is_empty()
+    );
 
     let effects: Vec<_> = state
         .step(LaunchDisplayEvent::DrawableSkipped { uncovered: true })
@@ -102,7 +176,11 @@ fn skipped_drawable_on_already_uncovered_window_triggers_immediate_redraw() {
 #[test]
 fn reset_cancels_pending_launch_recovery() {
     let mut state = LaunchDisplay::Settled;
-    assert!(state.step(LaunchDisplayEvent::LaunchFramePresented).is_empty());
+    assert!(
+        state
+            .step(LaunchDisplayEvent::LaunchFramePresented { has_confirmation: true })
+            .is_empty()
+    );
     assert!(state.step(LaunchDisplayEvent::Reset).is_empty());
     assert_eq!(state, LaunchDisplay::Settled);
     assert!(state.step(LaunchDisplayEvent::Uncovered).is_empty());
@@ -129,7 +207,7 @@ fn temporary_launch_hook_attaches_without_present_hook_and_detaches_after_first_
         false,
         false,
         false,
-        LaunchDisplay::AwaitingDisplay { skipped: false },
+        LaunchDisplay::AwaitingDisplay { skipped: false, has_confirmation: true },
         false,
     ));
     assert!(!should_detach_temporary_hook(false, false, false, LaunchDisplay::Settled, false));

@@ -323,8 +323,7 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
 
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         if let Some(rt) = &mut self.rt {
-            let (core, mut driver) = rt.split_mut();
-            f(core, &mut driver);
+            rt.with_scoped_driver(|core, driver| f(core, driver));
         }
     }
 

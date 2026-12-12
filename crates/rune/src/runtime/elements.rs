@@ -345,26 +345,9 @@ impl RuntimeCore {
                     [c.x + (drawn[0] - d.x) * zx, c.y + (drawn[1] - d.y) * zy, drawn[2] * zx, drawn[3] * zy]
                 });
                 let s = self.env.scale;
-                let clip = if self.motion.launches().flying(n.id) {
-                    let dest_top = n.parent()
-                        .and_then(|p| self.paint.inh_scratch.get(p))
-                        .map_or(n.target[1], |h| {
-                            let c = self.paint.inh_cold_of(h);
-                            let (k, a, ato) = c.still;
-                            let dy = h.dy - c.cover[1];
-                            ato[1] + (n.target[1] + dy - a[1]) * k
-                        });
-                    let mut clip = self.motion.launches().slot_clip(&self.scene, n.id, rect[1], dest_top, s).unwrap_or(NO_CLIP);
-                    let parent_clip_top = self.screen_clip_of_parent(n.parent())[1];
-                    let parent_paint_top = n.parent()
-                        .and_then(|p| self.paint.inh_scratch.get(p))
-                        .map_or(parent_clip_top, |h| self.paint.inh_paint_clip_of(h)[1].max(parent_clip_top));
-                    if self.motion.launches().source_top(n.id).is_some_and(|st| st * s >= parent_paint_top - 1.0) {
-                        clip[1] = clip[1].max(parent_paint_top);
-                    }
-                    clip
-                } else {
-                    flight.map_or_else(|| self.motion.flight_clips().drawn_px(n.id, s).unwrap_or_else(|| { let c = self.screen_clip_of_parent(n.parent()); if self.paint.has_active_retained_layers() { self.presented_clip_for(i, c.map(|v| v / s), false).map(|v| v * s) } else { c } }), |f| f.clip.map(|v| v * s))
+                let clip = match flight {
+                    Some(f) if !self.motion.launches().flying(n.id) => f.clip.map(|v| v * s),
+                    _ => self.presented_node_clip_px(i, rect[1]),
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
                 let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));

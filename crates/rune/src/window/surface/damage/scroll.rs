@@ -26,8 +26,9 @@ mod geom;
 mod match_order;
 
 use geom::{
-    Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, clip_edges_compatible, moved_by, safe_clip_rect,
-    shift_rect_clamped, stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
+    Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, clip_edges_compatible,
+    disjoint_edge_hazards_clear, moved_by, safe_clip_rect, shift_rect_clamped,
+    stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
 };
 use match_order::{carve_stationary_borders, match_middle_instances, verify_layer_matches};
 
@@ -128,7 +129,7 @@ fn vote_axis(
     s: &mut ScrollScratch,
     axis: Axis,
 ) -> Option<(i32, i32, [u32; 4])> {
-    let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect));
+    let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect | Kind::Image));
     s.by_key.clear();
     s.by_key.extend(
         old.iter()
@@ -217,6 +218,7 @@ pub(super) fn plan_scroll(
     old: &[Instance],
     new: &[Instance],
     size: (u32, u32),
+    extra_dirty: &[[u32; 4]],
     s: &mut ScrollScratch,
 ) -> Option<ScrollPlan> {
     s.idle_frames = 0;
@@ -228,14 +230,11 @@ pub(super) fn plan_scroll(
     {
         return None;
     }
-    let old_has_layers = validate_stream(old)?;
-    let new_has_layers = validate_stream(new)?;
-    let has_layers = old_has_layers || new_has_layers;
-
     let (dx, dy, vote_rect) = vote_axis(old, new, size, s, Axis::Vertical)
         .or_else(|| vote_axis(old, new, size, s, Axis::Horizontal))
         .or_else(|| vote_axis(old, new, size, s, Axis::Both))?;
     let init_dst = clamp_blit_dst(vote_rect, dx, dy, size)?;
+    let init_src = shift_rect_clamped(init_dst, -dx, -dy, size)?;
     let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
     if init_dst[2] - init_dst[0] < MIN_BLIT_DIM
         || init_dst[3] - init_dst[1] < MIN_BLIT_DIM
@@ -246,8 +245,14 @@ pub(super) fn plan_scroll(
     }
 
     let (prefix, suffix) = trim_common_edges(old, new, 0);
+    let active = join(init_dst, init_src);
+    let (old_has_layers, old_edge_hazards) =
+        validate_stream(old, active, size, prefix, old.len() - suffix)?;
+    let (new_has_layers, new_edge_hazards) =
+        validate_stream(new, active, size, prefix, new.len() - suffix)?;
+    let has_layers = old_has_layers || new_has_layers;
+    let has_edge_hazards = old_edge_hazards || new_edge_hazards;
     match_middle_instances(old, new, prefix, suffix, dx, dy, init_dst, size, s);
-    let init_src = shift_rect_clamped(init_dst, -dx, -dy, size)?;
     const MAX_SCROLL_DIRTY_RECTS: usize = 16_384;
     let mut layer_budget = MAX_LAYER_SCOPE_VISITS;
     if has_layers && !verify_layer_matches(old, new, init_dst, init_src, size, &mut layer_budget, s) {
@@ -476,6 +481,16 @@ pub(super) fn plan_scroll(
         }
     }
 
+    let viewport = [0, 0, size.0, size.1];
+    for &r in extra_dirty {
+        if let Some(clamped) = intersect_rect(r, viewport) {
+            s.dirty.push(clamped);
+            if s.dirty.len() > MAX_SCROLL_DIRTY_RECTS {
+                return None;
+            }
+        }
+    }
+
     let InlineArea::Rects(draw_xy) = finalize_with_holes_inline(&mut s.dirty, &s.holes, size)
     else {
         return None;
@@ -484,6 +499,12 @@ pub(super) fn plan_scroll(
     if dirty_area.saturating_mul(MAX_DIRTY_PCT_DEN)
         >= viewport_area.saturating_mul(MAX_DIRTY_PCT_NUM)
         || dirty_area >= area_u64(dst_rect)
+    {
+        return None;
+    }
+
+    if has_edge_hazards
+        && !disjoint_edge_hazards_clear(old, &draw_xy, size, prefix, old.len() - suffix)
     {
         return None;
     }

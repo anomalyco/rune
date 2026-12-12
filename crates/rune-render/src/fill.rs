@@ -189,6 +189,15 @@ fn instance(q: &QueuedFill) -> Instance {
 pub(crate) const GPU_ATLAS_COPY_ON_SHRINK: bool =
     !cfg!(target_vendor = "apple") && !cfg!(target_arch = "wasm32");
 
+/// Whether `backend` enables `COPY_SRC` on glyph atlas pages so texture growth
+/// (`256→512→1024→2048`) copies previously uploaded rows GPU-to-GPU instead of resending
+/// every sparse mask through staging / `writeTexture`. Enabled on native non-Apple backends
+/// and browser WebGPU; kept off on Apple Metal (`MTLStorageMode::Shared` zero-blit
+/// `replaceRegion`) and WebGL2 (`Backend::Gl`).
+pub(crate) const fn backend_atlas_copy_src(backend: wgpu::Backend) -> bool {
+    GPU_ATLAS_COPY_ON_SHRINK || matches!(backend, wgpu::Backend::BrowserWebGpu)
+}
+
 /// Whether Windfoil atlas pages should carry `COPY_SRC` for GPU-to-CPU readback diagnostics
 /// (`Renderer::fill_drift` / `atlas_tests`). Kept off in normal runs so Apple Silicon Metal can
 /// allocate the `R8Unorm` glyph atlas in `MTLStorageMode::Shared` for zero-blit uploads.
@@ -214,7 +223,7 @@ impl Renderer {
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
     pub fn atlas_texture(device: &wgpu::Device, filled: bool, rows: u32) -> wgpu::Texture {
         let mut extra = if filled { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::empty() };
-        if GPU_ATLAS_COPY_ON_SHRINK || (filled && atlas_copy_src()) {
+        if backend_atlas_copy_src(device.adapter_info().backend) || (filled && atlas_copy_src()) {
             extra |= wgpu::TextureUsages::COPY_SRC;
         }
         device.create_texture(&wgpu::TextureDescriptor {
@@ -386,7 +395,7 @@ impl Renderer {
         }
         if rebind_page0 || page_replaced {
             self.refresh_layer_bindings(&device);
-            self.layers.bump_atlas_content_gen();
+            self.layers.bump_atlas_structural_gen();
             if copied {
                 staging.submit();
             }
@@ -439,7 +448,7 @@ impl Renderer {
             self.uploads.atlas_external_rows.clear();
         }
         self.refresh_layer_bindings(&device);
-        self.layers.bump_atlas_content_gen();
+        self.layers.bump_atlas_structural_gen();
         self.uploads.atlas_used_rows.clear();
         self.uploads.atlas_used_rows.push(0);
         true

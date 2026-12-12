@@ -3,7 +3,7 @@
 
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::gpu_upload::{
@@ -17,7 +17,7 @@ use crate::{ImageCache, ImageLimits, take_sub_mip_builds_on_current_thread};
 
 struct MockUploaderGuard {
     uploader: Arc<MockUploader>,
-    _lock: MutexGuard<'static, ()>,
+    _lock: crate::gpu_upload::test_scope::ScopeGuard,
 }
 
 impl Deref for MockUploaderGuard {
@@ -44,9 +44,7 @@ struct MockUploader {
 
 impl MockUploader {
     fn new(device_key: u64) -> (MockUploaderGuard, mpsc::Receiver<()>) {
-        let lock = crate::gpu_upload::GLOBAL_GPU_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let lock = crate::gpu_upload::test_scope::enter();
         let (tx, rx) = mpsc::channel();
         let u = Arc::new(Self {
             device_key,

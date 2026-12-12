@@ -12,6 +12,7 @@ use crate::slots::{Slot, Slots};
 mod allocate;
 mod blocks;
 mod budget;
+mod dirty;
 mod hold;
 mod index;
 mod lifecycle;
@@ -21,8 +22,8 @@ mod upload;
 
 pub use blocks::BlockUpload;
 pub use crate::shelf::ImagePage;
+pub use dirty::{DirtyAtlasRect, DirtyImages};
 pub use standalone::StandaloneUpload;
-pub use upload::{DirtyAtlasRect, DirtyImages};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
@@ -73,6 +74,7 @@ pub struct Placed {
     pub premultiplied: bool,
     pub gamut: crate::ColorGamut,
     pub linear: bool,
+    pub opaque: bool,
 }
 
 /// Old and new atlas-texel bounds of a live slot moved when [`ImageAtlas::rest`] compacts a
@@ -139,6 +141,9 @@ pub struct ImageAtlas {
     layout_gen: u64,
     /// Page indices whose content, binding, or active state changed since the last GPU upload.
     pub(super) dirty_pages: Vec<usize>,
+    /// Set whenever a page is evicted, dropped, reset, or the whole atlas is invalidated/cleared,
+    /// cleared on `take_dirty_pages`, forcing [`Self::dirty_images`] to return `DirtyImages::Whole`.
+    pub(super) dirty_whole: bool,
     /// Monotonic epoch bumped whenever any page is marked dirty.
     pub(super) dirty_epoch: u64,
     /// Monotonic epoch bumped on `invalidate()`, `clear()`, or full-sync transitions.
@@ -182,9 +187,23 @@ pub struct ImageAtlas {
     /// Number of times `place_at_inner` acquired `pixels.inner.frame`.
     #[cfg(test)]
     pub(crate) frame_locks: u64,
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(super) test_gpu_epoch: u64,
 }
 
 impl ImageAtlas {
+    #[inline]
+    pub(crate) fn gpu_budget_active(&self) -> bool {
+        #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        {
+            crate::residency::gpu_budget_active()
+                && crate::gpu_upload::test_scope::is_epoch_active(self.test_gpu_epoch)
+        }
+        #[cfg(not(all(test, not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        {
+            crate::residency::gpu_budget_active()
+        }
+    }
     /// Pauses (`true`) or resumes (`false`) every animated image evaluated through this atlas.
     ///
     /// Returns `true` when the paused state changed, or `false` when it was already `paused`.
@@ -214,7 +233,7 @@ impl ImageAtlas {
         let old_scope = self.budget_scope();
         self.gpu_device_key = key;
         let new_scope = self.budget_scope();
-        if old_scope != new_scope && crate::residency::gpu_budget_active() {
+        if old_scope != new_scope && self.gpu_budget_active() {
             crate::residency::migrate_scope(old_scope, new_scope);
         }
     }
@@ -300,7 +319,7 @@ impl ImageAtlas {
                 slot.touched = true;
                 slot.last_frame = self.frame;
                 let page_idx = slot.page;
-                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: page_idx, premultiplied: false, gamut: slot.gamut, linear: false };
+                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: page_idx, premultiplied: false, gamut: slot.gamut, linear: false, opaque: false };
                 let held = Some(Held { id: pixels.id, level: 0, generation: slot.generation, gpu_alloc_id: 0, limit, placed });
                 if !was_touched {
                     self.touched_slots.push((pixels.id, 0));
@@ -346,6 +365,7 @@ impl ImageAtlas {
         let premultiplied = matches!(data, FrameData::Mips(_) | FrameData::GpuOnly { .. });
         let static_rgba = matches!(data, FrameData::Rgba(..) | FrameData::SharedRgba(..));
         let gamut = data.gamut();
+        let opaque = data.opaque();
         enum MipSource<'a> {
             Chain(&'a crate::MipChain),
             Slice(&'a [crate::Mip]),
@@ -373,10 +393,10 @@ impl ImageAtlas {
                 None => {
                     if let Some((dev_key, _)) = g.get_any_live_handle(generation) {
                         pre_uploaded = true;
-                        if crate::residency::gpu_budget_active() {
+                        if self.gpu_budget_active() {
                             self.set_gpu_device_key(Some(dev_key));
                         }
-                    } else if crate::residency::gpu_budget_active()
+                    } else if self.gpu_budget_active()
                         && let Some(tail) = g.get_any_live_tail(generation)
                     {
                         self.set_gpu_device_key(Some(tail.device_key));
@@ -384,7 +404,7 @@ impl ImageAtlas {
                 }
             }
         }
-        if crate::residency::gpu_budget_active()
+        if self.gpu_budget_active()
             && pixels.gpu_slot().is_some()
             && let Some(placed) =
                 self.try_place_budgeted(pixels, drawn, filter, limit, generation, &data, pre_uploaded)
@@ -474,6 +494,7 @@ impl ImageAtlas {
                         generation,
                         0,
                         decoded.gamut,
+                        decoded.opaque,
                         Some(data),
                         pre,
                     )
@@ -496,6 +517,7 @@ impl ImageAtlas {
                         generation,
                         0,
                         decoded.gamut,
+                        decoded.opaque,
                         Some(data),
                         pre,
                     )
@@ -596,7 +618,7 @@ impl ImageAtlas {
                         slot.touched = true;
                         slot.last_frame = self.frame;
                         let page_idx = slot.page;
-                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: true, gamut, linear: false };
+                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: true, gamut, linear: false, opaque };
                         let held = (!slot.relocate).then_some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
                         if !was_touched {
                             self.touched_slots.push(key);
@@ -697,7 +719,7 @@ impl ImageAtlas {
                     page.queue_pending(crate::shelf::PendingWrite {
                         x: slot.x + rx, y: slot.y + ry, w: rw, h: rh,
                         slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
-                        level: 0, frame: 0, data: crate::shelf::PendingData::Patch(patch),
+                        level: 0, frame: 0, disjoint: false, data: crate::shelf::PendingData::Patch(patch),
                     });
                     page.mark_dirty_rows(slot.y + ry, slot.y + ry + rh);
                 }
@@ -712,10 +734,11 @@ impl ImageAtlas {
                     let _ = stream_frame;
                     crate::shelf::PendingData::Frame(data)
                 };
+                let disjoint = prev_gen == 0 && !page.has_freed_since_reset;
                 page.queue_pending(crate::shelf::PendingWrite {
                     x: slot.x, y: slot.y, w, h,
                     slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
-                    level, frame: shown, data: pending_data,
+                    level, frame: shown, disjoint, data: pending_data,
                 });
                 page.mark_dirty_rows(slot.y, slot.y + h);
             }
@@ -725,7 +748,7 @@ impl ImageAtlas {
             self.mark_page_dirty(touched_page);
         }
         let slot = self.slots.get(&key).unwrap();
-        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut, linear: false };
+        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut, linear: false, opaque };
         let held = (!animated).then_some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         self.sync_gauge();
         Some((placed, next, held))

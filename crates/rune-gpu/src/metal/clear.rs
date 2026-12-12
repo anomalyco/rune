@@ -681,3 +681,65 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
     }
     true
 }
+
+/// Copies a sub-rectangle `[x..x+width, y..y+height)` on mip 0 from a GPU-read-only `Shared`
+/// texture `src` into an idle `Shared` texture `dst` in unified RAM with zero GPU waits and
+/// zero blit encoders.
+pub(super) fn copy_shared_texture_rect(
+    src: &TextureRaw,
+    dst: &TextureRaw,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let (Some(src_raw), Some(dst_raw)) = (&src.raw, &dst.raw) else { return false };
+    if width == 0 || height == 0 { return true; }
+    if !src.is_shared()
+        || !dst.is_shared()
+        || src.dimension != wgpu::TextureDimension::D2
+        || dst.dimension != wgpu::TextureDimension::D2
+        || src.sample_count != 1
+        || dst.sample_count != 1
+        || src.format != dst.format
+        || src.format.is_compressed()
+        || src.usage.intersects(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING)
+    {
+        return false;
+    }
+    if dst.lazy_init.as_ref().is_some_and(|l| l.has_uninit()) {
+        return false;
+    }
+    let Some(block) = texture_block_copy_size(dst) else { return false };
+    let (ux, uy, uw, uh) = (x as usize, y as usize, width as usize, height as usize);
+    if ux.checked_add(uw).is_none_or(|e| e > src_raw.width().min(dst_raw.width()))
+        || uy.checked_add(uh).is_none_or(|e| e > src_raw.height().min(dst_raw.height()))
+    {
+        return false;
+    }
+    let Some(row_bytes) = uw.checked_mul(block as usize) else { return false };
+    if row_bytes == 0 || row_bytes > ZEROS { return false; }
+    let strip_rows = (ZEROS / row_bytes).clamp(1, 64).min(uh);
+    let mut scratch = vec![0u8; row_bytes * strip_rows];
+    let buf_ptr = NonNull::new(scratch.as_mut_ptr())
+        .expect("non-empty Vec pointer is non-null")
+        .cast::<core::ffi::c_void>();
+    for dy in (0..uh).step_by(strip_rows) {
+        let h = strip_rows.min(uh - dy);
+        let region = MTLRegion {
+            origin: MTLOrigin { x: ux, y: uy + dy, z: 0 },
+            size: MTLSize { width: uw, height: h, depth: 1 },
+        };
+        // SAFETY: `src_raw` is GPU-read-only Shared memory, `dst_raw` is idle Shared memory,
+        // `region` is in bounds of both mip-0 extents, and `h * row_bytes <= scratch.len()`.
+        unsafe {
+            src_raw.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                buf_ptr, row_bytes, 0, region, 0, 0,
+            );
+            dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region, 0, 0, buf_ptr, row_bytes, 0,
+            );
+        }
+    }
+    true
+}

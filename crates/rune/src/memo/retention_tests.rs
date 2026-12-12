@@ -594,9 +594,9 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
     use super::retention::{COLD_GRACE_COMMITS, COLD_MAX_BYTES, COLD_MAX_ENTRIES};
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!((COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES), (128, 2048, 12 << 20));
+    assert_eq!((COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES), (128, 2048, 6 << 20));
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    assert_eq!((COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES), (16, 256, 3 << 20));
+    assert_eq!((COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES), (16, 256, 2 << 20));
 
     let enter_cache = |cache: MemoCache| {
         enter(
@@ -745,9 +745,9 @@ fn default_cold_max_bytes_enforces_target_ceiling() {
     use super::retention::COLD_MAX_BYTES;
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!(COLD_MAX_BYTES, 12 << 20);
+    assert_eq!(COLD_MAX_BYTES, 6 << 20);
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    assert_eq!(COLD_MAX_BYTES, 3 << 20);
+    assert_eq!(COLD_MAX_BYTES, 2 << 20);
 
     let enter_cache = |cache: MemoCache| {
         enter(

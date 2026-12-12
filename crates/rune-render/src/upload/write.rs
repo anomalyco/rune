@@ -188,6 +188,7 @@ impl Renderer {
         prefix_env: Option<&prefix::PrefixEnv>,
         allow_compact: bool,
     ) -> WriteInstancesOutcome {
+        self.maybe_trim_unfocused_resources();
         let id = (instances.as_ptr().addr(), instances.len());
         let next = self
             .uploads

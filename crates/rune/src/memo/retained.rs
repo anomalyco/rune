@@ -442,6 +442,7 @@ impl RetainedRegion {
         let key: String = key.into();
         let mut el = crate::el().key(key);
         el.cold_mut().retained = Some(self.make_spec(builder));
+        el.flags.set(crate::el::ElFlags::HAS_RETAINED, true);
         el
     }
 
@@ -476,6 +477,7 @@ impl El {
             (el, cx.core)
         });
         self.cold_mut().retained = Some(region.make_spec(builder));
+        self.flags.set(crate::el::ElFlags::HAS_RETAINED, true);
         self
     }
 }

@@ -10,7 +10,11 @@ use super::*;
 use crate::el::{Flow, Pin};
 use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
 
+mod line_widgets;
 mod trailing;
+pub(in crate::runtime) use line_widgets::{
+    has_auto_line_widgets, measure_auto_line_widgets_mut, measure_auto_line_widgets_recording,
+};
 pub(in crate::runtime) use trailing::{
     measure_trailing_children, measure_trailing_children_mut, measure_trailing_children_recording,
     trailing_layout, trailing_size,
@@ -207,7 +211,7 @@ fn place_inline_children_inner(
 
     // Solve Taffy layout for each placed inline-box child at its fixed `(w, h)` before mutating `nodes`.
     // The trailing child was already solved at its intrinsic (or clamped) width above.
-    for (ord, (&(child_idx, _), rect)) in direct.iter().zip(&placed).enumerate() {
+    for (ord, (&(child_idx, sub_end), rect)) in direct.iter().zip(&placed).enumerate() {
         if trailing_ord == Some(ord) {
             continue;
         }
@@ -222,6 +226,7 @@ fn place_inline_children_inner(
         } else {
             super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
         }
+        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), child_idx, sub_end, room);
     }
 
     // Write `local`, `target`, and `inset` for each child subtree (or zero if elided).
@@ -307,17 +312,27 @@ fn place_line_widgets(
     }
 
     let mut placed: Vec<Option<[f32; 4]>> = vec![None; direct.len()];
+    let mut is_auto: Vec<bool> = vec![false; direct.len()];
+    for w in &spec.cold.line_widgets {
+        if let Some(flag) = is_auto.get_mut(w.child as usize) {
+            *flag = w.auto;
+        }
+    }
     for pw in &pl.line_widgets {
         if let Some(slot) = placed.get_mut(pw.child as usize) {
             *slot = Some([x0, oy + pw.y / scale, content_w, pw.height / scale]);
         }
     }
 
-    for (&(child_idx, _), rect) in direct.iter().zip(&placed) {
+    for ((&(child_idx, sub_end), rect), &auto) in direct.iter().zip(&placed).zip(&is_auto) {
         let Some([_, _, w, h]) = *rect else { continue };
         let room = Size {
             width: AvailableSpace::Definite(w.max(0.0)),
-            height: AvailableSpace::Definite(h.max(0.0)),
+            height: if auto {
+                AvailableSpace::MaxContent
+            } else {
+                AvailableSpace::Definite(h.max(0.0))
+            },
         };
         let child_taffy = nodes[child_idx].taffy;
         if let Some(released) = released.as_deref_mut() {
@@ -325,6 +340,7 @@ fn place_line_widgets(
         } else {
             super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
         }
+        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), child_idx, sub_end, room);
     }
 
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {
@@ -388,7 +404,7 @@ pub(in crate::runtime) fn place_inline_children_live(
             let ins = tables.node_inset(&nodes[d]);
             let w = (taffy.box_layout(nodes[d].taffy).w - ins[0] - ins[2]).max(0.0);
             super::relayout::lay_out_text(text, &mut nodes[d], tables, w, scale);
-            if nodes[d].text().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
+            if nodes[d].text_spec().is_some_and(super::text_layout::needs_inline_placement) {
                 place_inline_children(taffy, text, nodes, tables, d, scale);
             }
         }

@@ -21,6 +21,7 @@ impl RuntimeCore {
                 // Quads a text hasn't drawn with for a while go, with the layouts they hold.
                 self.paint.text_quads.begin_frame();
                 self.paint.gradient_glyphs.begin_frame();
+                crate::runtime::paint::shape::begin_stroke_frame();
                 let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
                 let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.prev_has_outlines;
                 for f in self.motion.flights() {
@@ -190,6 +191,7 @@ impl RuntimeCore {
             self.snapshot_drag_preview();
             return false;
         }
+        crate::runtime::paint::shape::end_stroke_frame();
         if !self.paint.caret_blink_seen {
             self.edit.caret_blink.deactivate();
         }

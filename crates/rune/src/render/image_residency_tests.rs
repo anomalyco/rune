@@ -471,3 +471,129 @@ fn batched_offthread_uploads_coalesce_command_encoders() {
         );
     }
 }
+
+/// Per-slot tail reuse by GPU submission serial (#6559): freeing half the slots on a full
+/// 256×256 RGBA8 tail page while newer frames keep sampling the remaining live slots reclaims
+/// the freed slots once their captured submission completes — zero overflow tail pages allocated!
+#[test]
+fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu) = Gpu::test_headless() else { return };
+
+    // Tiny head budget so all draws sample the shared 256×256 RGBA8 tail pool (16 × 64×64 slots).
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 64 * 1024,
+        volatile: 0,
+    }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load_128 = |rgba: [u8; 4]| -> Image {
+        let img = cache.load_with_limits(
+            encode_solid_png(128, 128, rgba),
+            ImageLimits::new().with_gpu_only(true),
+        );
+        assert_eq!(img.wait(), Ok([128, 128]));
+        assert!(img.is_ready());
+        img
+    };
+
+    // Fill all 16 64×64 slots on page 0 (256×256 RGBA8 = 262,144 B).
+    let mut imgs: Vec<Image> = (0..16u8)
+        .map(|i| load_128([30 + i * 12, 80 + i * 8, 220 - i * 10, 255]))
+        .collect();
+    const ONE_TAIL_PAGE: u64 = 256 * 256 * 4;
+    assert_eq!(
+        ImageCache::gpu_stats().tail_bytes,
+        ONE_TAIL_PAGE,
+        "16 64×64 tails must fill exactly one 256×256 RGBA8 tail page"
+    );
+
+    let dev_key = gpu.device_key().as_u64();
+    let mut rt = Runtime::new(
+        imgs.clone(),
+        |items, _| {
+            let mut r = row().size(512.0, 64.0).fill(Color::BLACK);
+            for img in items {
+                r = r.child(el().size(32.0, 32.0).pixels(img.pixels()));
+            }
+            r
+        },
+        (512.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.images.set_backing(crate::pixels::Backing::Gpu);
+    rt.images.set_gpu_device_key(Some(dev_key));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::with_format(&gpu.device, 512, 64, OFFSCREEN_FORMAT);
+
+    // Frame 1 (serial 1): submit draw sampling all 16 slots on tail page 0 without waiting yet.
+    rt.frame(0.0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &mut rt.text.atlas,
+        &rt.instances,
+        (512, 64),
+    );
+    let mut enc1 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(&gpu.queue, enc1);
+
+    // Immediately drop the first 8 images (capturing serial 1's fence while page 0 may be busy),
+    // then encode frame 2 sampling the remaining 8 slots on page 0 WITHOUT submitting enc2 yet so
+    // page 0 stays non-idle (`uses.active > 0`) even after serial 1 completes on the GPU!
+    imgs.drain(0..8);
+    rt.state = imgs.clone();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &mut rt.text.atlas,
+        &rt.instances,
+        (512, 64),
+    );
+    let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc2, &target.view, [0.0, 0.0, 0.0, 1.0]);
+
+    // Wait for serial 1 to finish while enc2 still keeps tail page 0 non-idle!
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+
+    // Load 8 brand-new images while enc2 holds page 0 non-idle: the 8 slots freed after serial 1
+    // must reclaim by submission serial and reuse page 0 with 0 overflow tail pages!
+    let new_colors: [[u8; 4]; 8] = [
+        [240, 20, 20, 255],
+        [20, 240, 20, 255],
+        [20, 20, 240, 255],
+        [240, 240, 20, 255],
+        [240, 20, 240, 255],
+        [20, 240, 240, 255],
+        [200, 120, 40, 255],
+        [120, 40, 200, 255],
+    ];
+    let new_imgs: Vec<Image> = new_colors.iter().map(|&c| load_128(c)).collect();
+    assert_eq!(
+        ImageCache::gpu_stats().tail_bytes,
+        ONE_TAIL_PAGE,
+        "freed tail slots must be reused on page 0 by submission serial without allocating an overflow page"
+    );
+
+    // Finish frame 2 cleanly, then draw the 8 newly packed images and verify exact pixels.
+    renderer.submit(&gpu.queue, enc2);
+    rt.state = new_imgs;
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let out = target.read(&gpu.device);
+    for (i, &want) in new_colors.iter().enumerate() {
+        let x = (i as u32) * 32 + 16;
+        assert_rgb_near(pixel_at(&out, 512, x, 16), want, &format!("reused tail slot {i}"));
+    }
+
+    drop(rt);
+    drop(renderer);
+    imgs.clear();
+    assert_eq!(ImageCache::gpu_stats().tail_bytes, 0);
+}

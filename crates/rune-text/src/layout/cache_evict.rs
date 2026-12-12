@@ -120,6 +120,25 @@ pub(crate) const STALE_RUN_BYTES: usize = 256 << 10;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_RUN_BYTES: usize = 96 << 10;
 
+/// Stale byte floor for `layouts` during an explicit post-close cold trim
+/// (`TextSystem::trim_after_view_close` / `Tx::request_cold_trim`): immediately reclaims multi-MiB
+/// closed views below the `4 MiB` desktop `STALE_BYTES` ceiling while keeping a compact `512 KiB`
+/// warm cushion for recent labels.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const COLD_TRIM_STALE_BYTES: usize = 512 << 10;
+
+/// Stale byte floor for `paragraphs` during an explicit post-close cold trim.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const COLD_TRIM_PARAGRAPH_BYTES: usize = 128 << 10;
+
+/// Stale byte floor for `elisions` during an explicit post-close cold trim.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const COLD_TRIM_ELISION_BYTES: usize = 64 << 10;
+
+/// Stale byte floor for `runs` during an explicit post-close cold trim.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const COLD_TRIM_RUN_BYTES: usize = 64 << 10;
+
 /// Maximum commit-generation age for unreferenced stale entries retained across native desktop
 /// `TextSystem::trim_unused()` sweeps.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

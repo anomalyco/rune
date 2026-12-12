@@ -25,6 +25,18 @@ impl Layers {
         self.blur_atlas.invalidate_render_reuse();
     }
 
+    /// Bumps both `atlas_structural_gen` and `atlas_content_gen` when a glyph/outline atlas
+    /// undergoes a structural mutation (page grow/shrink/reset/rebind/eviction) that invalidates
+    /// existing UVs or bind groups.
+    #[inline]
+    pub fn bump_atlas_structural_gen(&mut self) {
+        self.atlas_structural_gen = self.atlas_structural_gen.wrapping_add(1);
+        if self.atlas_structural_gen == 0 {
+            self.atlas_structural_gen = 1;
+        }
+        self.bump_atlas_content_gen();
+    }
+
     #[inline]
     pub fn bump_image_content_gen(&mut self) {
         self.image_content_gen = self.image_content_gen.wrapping_add(1);

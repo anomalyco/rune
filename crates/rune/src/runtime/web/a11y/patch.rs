@@ -1,9 +1,8 @@
 //! Keyed incremental diffing for the web accessibility mirror.
 //!
 //! Caches previously sent items (in parent-relative coordinates, keyed by `"{tag}:{path}"`) and
-//! per-parent child key orders so scroll settle and single-element edits emit compact patches
-//! (`{ "p": 1, "d": [...], "u": [...], "o": {...} }`) instead of rebuilding and re-serializing
-//! the entire scene.
+//! per-parent child key orders in place so scroll settle and single-element edits are O(changed)
+//! without double-cloning every `A11yItem` or rebuilding both `HashMap`s on every flush.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use std::borrow::Cow;
@@ -38,12 +37,11 @@ pub(crate) fn item_tag(item: &A11yItem) -> Cow<'static, str> {
     }
 }
 
-/// Stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
-/// `\x1f${item.ca}` for custom accessibility action buttons).
-pub(crate) fn item_key(item: &A11yItem) -> String {
+/// Appends the stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
+/// `\x1f${item.ca}` for custom accessibility action buttons) into `out` and returns its byte span.
+fn push_item_key(out: &mut String, item: &A11yItem) -> (usize, usize) {
+    let start = out.len();
     let tag = item_tag(item);
-    let extra = item.custom_action.as_ref().map_or(0, |ca| 1 + ca.len());
-    let mut out = String::with_capacity(tag.len() + 1 + item.path.len() + extra);
     out.push_str(&tag);
     out.push(':');
     out.push_str(&item.path);
@@ -51,6 +49,15 @@ pub(crate) fn item_key(item: &A11yItem) -> String {
         out.push('\x1f');
         out.push_str(ca);
     }
+    (start, out.len())
+}
+
+/// Stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
+/// `\x1f${item.ca}` for custom accessibility action buttons).
+#[cfg(test)]
+pub(crate) fn item_key(item: &A11yItem) -> String {
+    let mut out = String::new();
+    let _ = push_item_key(&mut out, item);
     out
 }
 
@@ -61,8 +68,8 @@ pub(crate) fn item_key(item: &A11yItem) -> String {
 pub(crate) struct SentItem(A11yItem);
 
 impl SentItem {
-    pub(crate) fn from_item(item: &A11yItem, parent_origin: [f32; 2]) -> Self {
-        let mut item = item.clone();
+    #[inline]
+    pub(crate) fn from_owned(mut item: A11yItem, parent_origin: [f32; 2]) -> Self {
         item.rect = [
             clean_zero(round1(item.rect[0] - parent_origin[0])),
             clean_zero(round1(item.rect[1] - parent_origin[1])),
@@ -173,93 +180,246 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     obj
 }
 
+struct SentEntry {
+    item: SentItem,
+    seen_epoch: u64,
+    dirty_epoch: u64,
+}
+
+struct OrderEntry {
+    children: Vec<String>,
+    seen_epoch: u64,
+}
+
+/// Reusable scratch buffers kept across flushes so steady diffs avoid per-item `String` and
+/// per-flush `HashMap` allocations.
+#[derive(Default)]
+struct DiffScratch {
+    key_arena: String,
+    key_spans: Vec<(usize, usize)>,
+    origins: Vec<[f32; 2]>,
+    parent_spans: Vec<(usize, usize)>,
+    /// True only for the final occurrence of each key in `items` (handles duplicate keys cleanly).
+    is_final: Vec<bool>,
+    /// Ordered list of distinct parent spans observed in this pass (`(start, len)` in `key_arena`).
+    order_parents: Vec<(usize, usize)>,
+    /// Per-parent child item indices (`key_spans` indices), reusing inner `Vec` capacities.
+    order_lists: Vec<Vec<usize>>,
+    /// First-seen item indices whose keys may need an upsert check.
+    upsert_order: Vec<usize>,
+}
+
 /// Previously sent web accessibility mirror state, used to emit compact incremental patches.
 #[derive(Default)]
 pub(crate) struct PatchState {
-    sent: HashMap<String, SentItem>,
+    epoch: u64,
+    sent: HashMap<String, SentEntry>,
     /// Child key lists per parent key (`""` for the mirror root, `"{tag}:{path}"` for containers).
-    orders: HashMap<String, Vec<String>>,
+    orders: HashMap<String, OrderEntry>,
     root_dir: Option<&'static str>,
     root_lang: Option<String>,
+    scratch: DiffScratch,
 }
 
 impl PatchState {
-    /// Diffs `items` against the previously sent state and updates the cache.
-    /// Returns `None` when nothing changed, or a patch object `{ "p": 1, "d"?, "u"?, "o"? }`.
+    /// Diffs `items` against the previously sent state through the exact production `diff_owned`
+    /// path and updates the cache. Returns `None` when nothing changed.
     #[cfg(test)]
     pub(crate) fn diff(&mut self, items: &[A11yItem]) -> Option<Value> {
-        self.diff_inner(items, None, None)
+        self.diff_owned(items.to_vec(), None, None)
     }
 
-    /// Diffs `items` together with the mirror root's `dir` (`"ltr"` or `"rtl"`) and optional
-    /// BCP 47 `lang` tag (`""` emitted when a previously set `lang` is cleared).
-    pub(crate) fn diff_with_root(
+    /// Diffs owned `items` together with the mirror root's `dir` and optional BCP 47 `lang`,
+    /// moving changed items directly into the cache without cloning unchanged or changed entries.
+    pub(crate) fn diff_owned_with_root(
         &mut self,
-        items: &[A11yItem],
+        items: Vec<A11yItem>,
         root_dir: &'static str,
         root_lang: Option<&str>,
     ) -> Option<Value> {
-        self.diff_inner(items, Some(root_dir), Some(root_lang))
+        self.diff_owned(items, Some(root_dir), Some(root_lang))
     }
 
-    fn diff_inner(
+    fn prepare_scratch(&mut self, items: &[A11yItem]) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            for entry in self.sent.values_mut() {
+                entry.seen_epoch = 0;
+                entry.dirty_epoch = 0;
+            }
+            for entry in self.orders.values_mut() {
+                entry.seen_epoch = 0;
+            }
+        }
+        let s = &mut self.scratch;
+        s.key_arena.clear();
+        s.key_spans.clear();
+        s.origins.clear();
+        s.parent_spans.clear();
+        s.is_final.clear();
+        s.order_parents.clear();
+        s.upsert_order.clear();
+        s.key_spans.reserve(items.len());
+        s.origins.reserve(items.len());
+        s.parent_spans.reserve(items.len());
+        s.is_final.resize(items.len(), true);
+        for item in items {
+            let span = push_item_key(&mut s.key_arena, item);
+            s.key_spans.push(span);
+        }
+        for item in items {
+            let (origin, pspan) = match item.parent {
+                Some(p) => ([items[p].rect[0], items[p].rect[1]], s.key_spans[p]),
+                None => ([0.0, 0.0], (0, 0)),
+            };
+            s.origins.push(origin);
+            s.parent_spans.push(pspan);
+        }
+        self.epoch
+    }
+
+    fn diff_owned(
         &mut self,
-        items: &[A11yItem],
+        items: Vec<A11yItem>,
         next_root_dir: Option<&'static str>,
         next_root_lang: Option<Option<&str>>,
     ) -> Option<Value> {
-        let keys: Vec<String> = items.iter().map(item_key).collect();
-        let mut new_sent: HashMap<String, SentItem> = HashMap::default();
-        new_sent.reserve(items.len());
-        let mut new_orders: HashMap<String, Vec<String>> = HashMap::default();
-        // Borrowed from `keys`, which outlives both: no per-item key or parent copies.
-        let mut key_parent: HashMap<&str, &str> = HashMap::default();
-        let mut upsert_order: Vec<&str> = Vec::with_capacity(items.len());
+        let epoch = self.prepare_scratch(&items);
+        {
+            let DiffScratch {
+                key_arena,
+                key_spans,
+                origins,
+                parent_spans,
+                is_final,
+                order_parents,
+                order_lists,
+                upsert_order,
+            } = &mut self.scratch;
+            let key_arena: &str = key_arena.as_str();
+            let mut parent_slot: HashMap<&str, usize> = HashMap::default();
+            // Maps each seen key to `(last_item_idx, last_parent_slot)` so repeated keys are
+            // deduplicated once before comparing against `self.sent`.
+            let mut key_seen: HashMap<&str, (usize, usize)> = HashMap::default();
 
-        for (idx, item) in items.iter().enumerate() {
-            let key = &keys[idx];
-            let parent_key = item.parent.map_or("", |p| keys[p].as_str());
-            let parent_origin = item.parent.map_or([0.0, 0.0], |p| [items[p].rect[0], items[p].rect[1]]);
-            let sent_item = SentItem::from_item(item, parent_origin);
-            if let Some(old_parent) = key_parent.insert(key.as_str(), parent_key) {
-                if let Some(siblings) = new_orders.get_mut(old_parent) {
-                    siblings.retain(|k| k != key);
+            for idx in 0..items.len() {
+                let (ks, ke) = key_spans[idx];
+                let key = &key_arena[ks..ke];
+                let (ps, pe) = parent_spans[idx];
+                let parent_key = &key_arena[ps..pe];
+                let slot = match parent_slot.get(parent_key).copied() {
+                    Some(slot) => slot,
+                    None => {
+                        let slot = order_parents.len();
+                        order_parents.push((ps, pe));
+                        if slot == order_lists.len() {
+                            order_lists.push(Vec::new());
+                        } else {
+                            order_lists[slot].clear();
+                        }
+                        parent_slot.insert(parent_key, slot);
+                        slot
+                    }
+                };
+                if let Some((prev_idx, old_slot)) = key_seen.insert(key, (idx, slot)) {
+                    is_final[prev_idx] = false;
+                    order_lists[old_slot].retain(|&other| {
+                        let (os, oe) = key_spans[other];
+                        &key_arena[os..oe] != key
+                    });
+                } else {
+                    upsert_order.push(idx);
                 }
-            } else {
-                upsert_order.push(key.as_str());
+                order_lists[slot].push(idx);
             }
-            new_sent.insert(key.clone(), sent_item);
-            // Look the parent up by `&str`; only its first child copies the key into the map.
-            if let Some(siblings) = new_orders.get_mut(parent_key) {
-                siblings.push(key.clone());
-            } else {
-                new_orders.insert(parent_key.to_owned(), vec![key.clone()]);
+
+            for (idx, item) in items.into_iter().enumerate() {
+                if !is_final[idx] {
+                    continue;
+                }
+                let (ks, ke) = key_spans[idx];
+                let key = &key_arena[ks..ke];
+                let normalized = SentItem::from_owned(item, origins[idx]);
+                if let Some(entry) = self.sent.get_mut(key) {
+                    entry.seen_epoch = epoch;
+                    if entry.item != normalized {
+                        entry.item = normalized;
+                        entry.dirty_epoch = epoch;
+                    }
+                } else {
+                    self.sent.insert(
+                        key.to_owned(),
+                        SentEntry { item: normalized, seen_epoch: epoch, dirty_epoch: epoch },
+                    );
+                }
             }
         }
 
-        let mut removed: Vec<String> = self.sent.keys()
-            .filter(|k| !new_sent.contains_key(*k))
-            .cloned()
-            .collect();
+        self.finish_diff(epoch, next_root_dir, next_root_lang)
+    }
+
+    fn finish_diff(
+        &mut self,
+        epoch: u64,
+        next_root_dir: Option<&'static str>,
+        next_root_lang: Option<Option<&str>>,
+    ) -> Option<Value> {
+        let mut removed: Vec<String> = Vec::new();
+        self.sent.retain(|k, entry| {
+            if entry.seen_epoch == epoch {
+                true
+            } else {
+                removed.push(k.clone());
+                false
+            }
+        });
         removed.sort_unstable();
 
+        let s = &self.scratch;
         let mut upserts: Vec<Value> = Vec::new();
-        for &key in &upsert_order {
-            let next = &new_sent[key];
-            if self.sent.get(key) != Some(next) {
-                upserts.push(next.to_patch_json());
+        for &idx in &s.upsert_order {
+            let (ks, ke) = s.key_spans[idx];
+            let key = &s.key_arena[ks..ke];
+            if let Some(entry) = self.sent.get(key)
+                && entry.dirty_epoch == epoch
+            {
+                upserts.push(entry.item.to_patch_json());
             }
         }
 
         let mut changed_orders = serde_json::Map::new();
-        for (parent_key, next_children) in &new_orders {
-            if self.orders.get(parent_key) != Some(next_children) {
-                changed_orders.insert(parent_key.clone(), json!(next_children));
+        for (slot, &(ps, pe)) in s.order_parents.iter().enumerate() {
+            let parent_key = &s.key_arena[ps..pe];
+            let next_indices = &s.order_lists[slot];
+            let same = self.orders.get_mut(parent_key).is_some_and(|existing| {
+                existing.seen_epoch = epoch;
+                existing.children.len() == next_indices.len()
+                    && existing.children.iter().zip(next_indices.iter()).all(|(old_k, &ci)| {
+                        let (cs, ce) = s.key_spans[ci];
+                        old_k.as_str() == &s.key_arena[cs..ce]
+                    })
+            });
+            if !same {
+                let entry = if let Some(existing) = self.orders.get_mut(parent_key) {
+                    existing.children.clear();
+                    existing.seen_epoch = epoch;
+                    existing
+                } else {
+                    self.orders.entry(parent_key.to_owned()).or_insert_with(|| OrderEntry {
+                        children: Vec::with_capacity(next_indices.len()),
+                        seen_epoch: epoch,
+                    })
+                };
+                entry.children.reserve(next_indices.len());
+                for &ci in next_indices {
+                    let (cs, ce) = s.key_spans[ci];
+                    entry.children.push(s.key_arena[cs..ce].to_owned());
+                }
+                changed_orders.insert(parent_key.to_owned(), json!(entry.children));
             }
         }
-
-        self.sent = new_sent;
-        self.orders = new_orders;
+        self.orders.retain(|_, entry| entry.seen_epoch == epoch);
 
         let dir_changed = next_root_dir.is_some_and(|dir| self.root_dir != Some(dir));
         if let Some(dir) = next_root_dir {

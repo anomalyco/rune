@@ -6,7 +6,7 @@ use super::Frame;
 use crate::frame::stage::{FrameStage, StageGuard};
 use crate::render::pose::{PoseArmInput, StagedPoseOp};
 use crate::render::{Instance, Renderer};
-use crate::runtime::RuntimeCore;
+use crate::runtime::{PreparedUiConsume, RuntimeCore};
 
 /// Reconciled default UI render pass shared by [`Frame::draw_ui`] and host `draw_ui`: consumes any
 /// staged one-shot retained pose operation (validating content revision and single-layer identity
@@ -25,7 +25,32 @@ pub(crate) fn draw_default_ui(
     clear: [f32; 4],
 ) {
     if try_consume_staged_pose_ui(renderer, device, queue, encoder, target, rt, size, clear) {
+        rt.frame.clear_default_ui_prepared();
         return;
+    }
+    renderer.core.disarm_damage_if_target_differs(size, clear);
+    let shadow_matches = renderer
+        .core
+        .held_instances(rt.paint_count(), rt.instances.len())
+        .is_some();
+    match rt.frame.take_default_ui_prepared(
+        renderer.core.prepare_seq(),
+        size,
+        clear,
+        renderer.fade_stops(),
+        renderer.srgb_blend(),
+        rt.paint_count(),
+        rt.instances.len(),
+        shadow_matches,
+    ) {
+        PreparedUiConsume::Ready => {
+            renderer.draw(encoder, target, clear);
+            return;
+        }
+        PreparedUiConsume::TargetMismatch => {
+            renderer.core.disarm_damage();
+        }
+        PreparedUiConsume::NotPrepared | PreparedUiConsume::UploadChanged => {}
     }
     {
         let _upload = StageGuard::enter(FrameStage::Upload);
@@ -159,6 +184,7 @@ impl<S: 'static> Frame<'_, S> {
     /// directly so only `f.rt` is borrowed.
     #[inline]
     pub fn prepare_ui(&mut self) {
+        self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         let (clock_before, outlines_before) = (
@@ -186,6 +212,7 @@ impl<S: 'static> Frame<'_, S> {
     /// [`Runtime::paint_buffers_mut`](crate::Runtime::paint_buffers_mut).
     #[inline]
     pub fn prepare_ui_lists(&mut self, lists: &[&[Instance]]) -> Vec<std::ops::Range<u32>> {
+        self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         let (clock_before, outlines_before) = (

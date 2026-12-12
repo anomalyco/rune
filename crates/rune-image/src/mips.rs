@@ -67,7 +67,7 @@ pub(crate) fn mip_chain_with_options(
     } else {
         MipChain::from_mip0(mip0)
     };
-    Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut })
+    Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut, opaque: !has_alpha })
 }
 
 /// Eagerly builds every mip level down to `1 × 1` into a flat `Vec<Mip>` (used by bounded
@@ -368,13 +368,14 @@ pub(super) struct MipSteps<'a> {
     mips: Vec<Mip>,
     next: Vec<u8>,
     row: u32,
+    opaque: bool,
 }
 
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 impl<'a> MipSteps<'a> {
     pub(super) fn new(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self, ImageError> {
-        let (mip0, _) = build_mip0(width, height, bytes)?;
-        Ok(MipSteps { source: bytes, mips: vec![mip0], next: Vec::new(), row: 0 })
+        let (mip0, has_alpha) = build_mip0(width, height, bytes)?;
+        Ok(MipSteps { source: bytes, mips: vec![mip0], next: Vec::new(), row: 0, opaque: !has_alpha })
     }
 
     pub(super) fn step(&mut self, mut budget: usize) -> bool {
@@ -400,7 +401,7 @@ impl<'a> MipSteps<'a> {
     }
 
     pub(super) fn finish(self) -> Decoded {
-        Decoded { mips: MipChain::from_eager(self.mips), blocks: None, motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
+        Decoded { mips: MipChain::from_eager(self.mips), blocks: None, motion: None, intrinsic: None, gamut: ColorGamut::Srgb, opaque: self.opaque }
     }
 }
 
@@ -529,6 +530,18 @@ pub(super) fn srgb_decode_f64(b: u8) -> f64 { f64::from(SRGB.decode[b as usize])
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 #[inline(always)]
 pub(super) fn srgb_encode_f64(v: f64, a: u8) -> u8 { SRGB.encode(v as f32, a) }
+
+/// Borrows the precomputed sRGB-byte-to-linear-`f32` LUT (`[0.0, 1.0]`).
+#[inline(always)]
+pub(crate) fn srgb_decode_lut() -> &'static [f32; 256] {
+    &SRGB.decode
+}
+
+/// Encodes a straight-alpha linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte.
+#[inline(always)]
+pub(crate) fn srgb_encode_straight(v: f32) -> u8 {
+    SRGB.encode(v, 255)
+}
 
 /// Encodes a linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte using the precomputed
 /// transfer LUT, clamping finite values and mapping non-finite (`NaN`/`±Inf`) samples to `0`.

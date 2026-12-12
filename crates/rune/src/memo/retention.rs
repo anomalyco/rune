@@ -130,9 +130,9 @@ pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const COLD_MAX_BYTES: u64 = 12 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 6 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-pub(crate) const COLD_MAX_BYTES: u64 = 3 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 2 << 20;
 
 /// Marks `e` live (`cold_since = 0`, cold clock stamp cleared), transferring its bytes from
 /// `cold` to `live` when gauges are enabled and it was previously cold.
@@ -648,9 +648,18 @@ impl MemoCache {
     /// then shrinks table and scratch capacities to retained bounds, keeping younger in-grace cold
     /// memos warm for fast tab switches during sustained continuous drawing
     /// (`RestEffect::TrimUnused`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self, now_s: f64) {
         self.expire_aged_cold(now_s, super::cold_age::COLD_MAX_AGE_SECS);
+        self.shrink_sparse();
+    }
+
+    /// Immediately flushes cold (unmounted) memo entries and parked subtrees and shrinks
+    /// table/scratch capacities to live bounds (`Tx::request_cold_trim`), keeping mounted live
+    /// entries intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn flush_cold_after_view_close(&mut self) {
+        self.flush_cold();
+        self.clear_parked();
         self.shrink_sparse();
     }
 

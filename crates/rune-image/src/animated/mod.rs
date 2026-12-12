@@ -32,7 +32,7 @@ mod worker;
 
 pub use control::AnimationControl;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-pub(super) use decode::decode_with_limits;
+pub(super) use decode::{AnimatedFirstFrame, decode_first_frame_rgba, decode_with_limits};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) use decode::{CodecFrames, Kind, decode_frame_mips, open_frames};
 

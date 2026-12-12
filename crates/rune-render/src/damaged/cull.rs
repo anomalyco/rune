@@ -125,6 +125,19 @@ impl CullScratch {
         cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, units, rects, always)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn cull_instances_always(
+        &mut self,
+        fallback: &mut Option<std::sync::Arc<Runs>>,
+        instances: &[Instance],
+        size: (u32, u32),
+        rects: &[[i32; 4]],
+        always: &[u32],
+    ) -> Result<(std::sync::Arc<Runs>, bool), &'static str> {
+        self.sync_units(instances, size)?;
+        Ok(cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, &self.units, rects, always))
+    }
+
     fn patch_cached_units(
         &mut self,
         instances: &[Instance],

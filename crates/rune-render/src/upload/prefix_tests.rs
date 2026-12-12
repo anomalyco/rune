@@ -60,7 +60,7 @@ fn base_stamp(
         atlas_resets: 2,
         atlas_binding_gen: 5,
         atlas_page_count: 1,
-        atlas_content_gen: 9,
+        atlas_structural_gen: 9,
         lcd_frame: false,
         text_emit_key: 0xABCD_1234,
         image_epoch: 4,
@@ -81,7 +81,7 @@ fn base_stamp(
         unsubmitted_flush: false,
         host_lost: false,
         atlas_reset_or_rebound: false,
-        atlas_gen_before: 9,
+        atlas_structural_gen_before: 9,
         atlas_resets: 2,
         atlas_binding_gen: 5,
         atlas_page_count: 1,
@@ -451,7 +451,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
     // 5. Glyph atlas & image atlas epoch bumps.
     for mutate in [
         |e: &mut PrefixEnv| e.atlas_reset_or_rebound = true,
-        |e: &mut PrefixEnv| e.atlas_gen_before += 1,
+        |e: &mut PrefixEnv| e.atlas_structural_gen_before += 1,
         |e: &mut PrefixEnv| e.atlas_resets += 1,
         |e: &mut PrefixEnv| e.atlas_binding_gen += 1,
         |e: &mut PrefixEnv| e.atlas_page_count += 1,

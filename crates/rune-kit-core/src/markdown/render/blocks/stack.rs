@@ -9,6 +9,23 @@ use std::rc::Rc;
 
 type PendingItem = (usize, f32, Option<(TaskState, usize)>, bool);
 
+fn finish_block_el(
+    child_el: El,
+    dir: Option<rune::Direction>,
+    prose_width: Option<f32>,
+    prose_center: bool,
+    key: String,
+    top: f32,
+) -> El {
+    let drawn = if child_el.key_ref().is_some() {
+        col().w_full().child(child_el)
+    } else {
+        child_el
+    };
+    let drawn = bidi::directed(drawn, dir);
+    cap_prose_width(drawn, prose_width, prose_center).key(key).mt(top)
+}
+
 pub(super) enum RenderFrame<'a> {
     Blocks {
         blocks: &'a [Block],
@@ -186,10 +203,17 @@ impl Renderer<'_> {
                 RenderFrame::Blocks { blocks, pre, maps, names, base_idx, top_level, trailing_end, trailing_row: _, in_item, open_tail, allow_memo, idx, prev_mb, after_heading, last_dir, col: cur_col, pending } => {
                     if let Some(child_el) = ret.take() {
                         let (key, top, prose, cap_prose, own) = pending.take().unwrap();
-                        let drawn = if prose { bidi::directed(child_el, own.or(*last_dir)) } else { child_el };
-                        let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
+                        let dir = prose.then(|| own.or(*last_dir)).flatten();
                         if own.is_some() { *last_dir = own; }
-                        *cur_col = std::mem::replace(cur_col, el()).child(drawn.key(key).mt(top));
+                        let drawn = finish_block_el(
+                            child_el,
+                            dir,
+                            self.s.prose_width.filter(|_| cap_prose),
+                            self.s.prose_center,
+                            key,
+                            top,
+                        );
+                        *cur_col = std::mem::replace(cur_col, el()).child(drawn);
                         continue;
                     }
                     let mut descended = false;
@@ -261,8 +285,14 @@ impl Renderer<'_> {
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                     debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                                     debug_assert_eq!(self.next_task.get(), task_at + task_n);
-                                    let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center).key(key).mt(top)
+                                    finish_block_el(
+                                        child_el,
+                                        dir,
+                                        self.s.prose_width.filter(|_| cap_prose),
+                                        self.s.prose_center,
+                                        key,
+                                        top,
+                                    )
                                 });
                                 self.next_source.set(src_at + src_n);
                                 self.next_diff.set(diff_at + diff_n);
@@ -304,10 +334,16 @@ impl Renderer<'_> {
                                 {
                                     child_el = child_el.trailing_on_last_line(gap, trailing_child);
                                 }
-                                let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
+                                let drawn = finish_block_el(
+                                    child_el,
+                                    dir,
+                                    self.s.prose_width.filter(|_| cap_prose),
+                                    self.s.prose_center,
+                                    key,
+                                    top,
+                                );
                                 if own.is_some() { *last_dir = own; }
-                                *cur_col = std::mem::replace(cur_col, el()).child(drawn.key(key).mt(top));
+                                *cur_col = std::mem::replace(cur_col, el()).child(drawn);
                             }
                         }
                     }

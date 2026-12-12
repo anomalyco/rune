@@ -366,6 +366,7 @@ pub(in crate::overlay) struct OverlayCore {
     presence: Presence,
     animate_reveal: bool, // `OverlaySpec::animate_reveal`
     options: OverlayOptions,
+    pub(in crate::overlay) pointer_edge: crate::PointerEdgePolicy,
     canvas_size: (f32, f32),
     name: &'static str,
     at: Placement,
@@ -460,6 +461,11 @@ pub(in crate::overlay) struct OverlayCore {
     meter: crate::frame::surface_stats::SurfaceMeter,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     refollow_away: Option<winit::monitor::MonitorHandle>,
+    /// Originally resolved monitor pinned while shown under `follow_pointer == false` so
+    /// `AllowOverflow` extending >50% onto an adjacent monitor cannot cause
+    /// `window.current_monitor()` to drift onto that monitor.
+    #[cfg(not(target_os = "macos"))]
+    pinned_monitor: Option<winit::monitor::MonitorHandle>,
     /// Most recent physical desktop pointer sample observed during continuous pointer tracking,
     /// reused by live `ContentSizing::Fit*` resizes to re-clamp without waiting for another move.
     #[cfg_attr(not(any(target_os = "windows", x11, test)), allow(dead_code))]

@@ -9,6 +9,8 @@ use crate::render::{KIND_LAYER, KIND_LAYER_END};
 use super::*;
 use crate::runtime::rect::{inset_edge, union};
 
+#[path = "shift/contain.rs"]
+pub(super) mod contain;
 #[path = "shift/layers.rs"]
 pub(super) mod layers;
 
@@ -19,7 +21,7 @@ mod replay;
 mod verify;
 #[cfg(debug_assertions)]
 pub(super) use verify::check_shifted;
-pub(super) use replay::{copy_kept_visible, copy_shifted, remap_kept_inh_cold_one};
+pub(super) use replay::{copy_kept_visible, copy_shifted, remap_kept_inh_cold_one, shift_drawn, shift_hit, shift_scroll_y};
 #[cfg(test)]
 use super::reclip::{near_coord, near_rect};
 
@@ -57,6 +59,8 @@ pub(super) struct ShiftRec {
     /// visibility and pixel-snap cull tests, used to keep an offscreen subtree wholly offscreen).
     pub(super) cull: [f32; 4],
     pub(super) flags: u16,
+    /// Paint-containment classification bits (`contain::CONTAIN_*`) for strict horizontal shift reuse.
+    pub(super) contain: u8,
 }
 
 const _: () = assert!(std::mem::size_of::<ShiftRec>() == 64);
@@ -69,6 +73,7 @@ impl Default for ShiftRec {
             bounds: EMPTY_BOUNDS,
             cull: EMPTY_BOUNDS,
             flags: 0,
+            contain: 0,
         }
     }
 }
@@ -129,6 +134,11 @@ pub(super) struct ShiftPlan {
     pub(super) inh_base: u64,
     pub(super) inh_full: u64,
     pub(super) flags: u16,
+    pub(super) contain: u8,
+    pub(super) contain_x_shifted: bool,
+    pub(super) outer_snap_steady_x: f32,
+    pub(super) outer_snap_contain_x: f32,
+    pub(super) snap_layer: u32,
 }
 
 #[inline(always)]
@@ -147,6 +157,7 @@ pub(in crate::runtime) fn inh_key_from_base(
     base: u64,
     origin: [f32; 4],
     scroll_err: [f64; 2],
+    contain_x: [f32; 4],
     group_rect: [f32; 4],
     clip: [f32; 4],
     paint_clip: [f32; 4],
@@ -159,6 +170,7 @@ pub(in crate::runtime) fn inh_key_from_base(
     for v in scroll_err {
         h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
     }
+    bits(&mut h, &contain_x);
     bits(&mut h, &group_rect);
     bits(&mut h, &clip);
     bits(&mut h, &paint_clip);
@@ -190,7 +202,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
         && !n.collapsing()
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
-        && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none() && c.mask.is_none() && c.motion_blur.is_none())
+        && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none())
         && n.growth.is_none()
         && !(n.virtual_list() && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
         && c.scroll_dy_err.is_finite()
@@ -290,10 +302,12 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
     if has_atlas_glyph { flags |= HAS_ATLAS_GLYPH; }
     if has_outline_glyph { flags |= HAS_OUTLINE_GLYPH; }
 
+    let contain = contain::classify_node(rt, i, info, c);
     let sr = &mut rt.paint.keep.shift[i];
     sr.bounds = bounds;
     sr.cull = cull;
     sr.flags = flags;
+    sr.contain = contain;
 }
 
 /// Where instance `q` can draw: its rect padded 2 px (a shadow by its blur), and whatever its
@@ -322,6 +336,7 @@ pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: Pain
         parent.flags |= CLIP_HIT;
     }
     parent.flags &= child.flags | !(SHIFT_VIS | SHIFT_OFF);
+    parent.contain = contain::fold_contain(&nodes[p], parent.contain, child.contain);
 }
 
 /// Decides whether clean subtree `i` (previously at `o`) can be reused by shifting its last
@@ -349,7 +364,6 @@ pub(super) fn plan(
         || pinh.in_cache()
         || pinh.skip_paint()
         || pinh.anchor_hidden()
-        || pcold.snap_layer != 0
         || pcold.cover != [0.0; 2]
         || pcold.press_off_by != [0.0; 2]
         || !pcold.scroll_dy_err.is_finite()
@@ -387,15 +401,20 @@ pub(super) fn plan(
     }
     let old_parent = rt.tree.nodes[i].parent().map(|p| k.old[p] as usize);
     let (pinh_clip, pinh_paint_clip) = pinh_clips;
-    let (old_outer_clip, old_outer_paint_clip, old_group_rect, old_fade_origin, old_paint_fade_origin) = match old_parent {
+    let (old_outer_clip, old_outer_paint_clip, old_entering_cold) = match old_parent {
         Some(po) => {
             let ph = k.inh[po];
             let (pc_c, pc_pc) = k.prev_inh_clips_of(&ph);
             let oc = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-            (pc_c, pc_pc, oc.group_rect, oc.fade_origin, oc.paint_fade_origin)
+            (pc_c, pc_pc, oc)
         }
-        None => (pinh_clip, pinh_paint_clip, inh::DEFAULT_GROUP_RECT, crate::render::NO_CLIP, crate::render::NO_CLIP),
+        None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT),
     };
+    let (old_group_rect, old_fade_origin, old_paint_fade_origin) = (
+        old_entering_cold.group_rect,
+        old_entering_cold.fade_origin,
+        old_entering_cold.paint_fade_origin,
+    );
     let clip_axes = super::reclip::changed_axes(old_outer_clip, pinh_clip, old_outer_paint_clip, pinh_paint_clip);
     let clip_changed = clip_axes != 0;
     let fade_axes = super::reclip::fade_origin_changed_axes(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
@@ -494,6 +513,12 @@ pub(super) fn plan(
         return None;
     }
 
+    let contain_plan = contain::verify_shift(
+        rt, sr, pinh, pcold, old_entering_cold, old_h.rigid[0],
+        (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
+        has_scroll_err, s, is_pow2_scale(s),
+    )?;
+
     // Avoid crossing 0 on a moving axis so `f32::round` half-quantum sign flips cannot occur.
     for (axis, d, dpx) in [(1usize, ddy, ddy_px), (0, ddx, ddx_px)] {
         if d != 0.0 && !((sr.cull[axis] > 0.0 && sr.cull[axis] + dpx > 0.0) || (sr.cull[axis + 2] < 0.0 && sr.cull[axis + 2] + dpx < 0.0)) {
@@ -549,39 +574,15 @@ pub(super) fn plan(
                 return None;
             }
         }
-        let mut safe = intersect(intersect(pinh_clip, vis_clip), vp);
-        if clip_changed {
-            safe = super::reclip::safe_with_old(safe, old_outer_clip, old_outer_paint_clip);
-        }
-        // Keep clear of inherited soft-edge fades on both paint and hit channels (old and new).
-        safe = super::reclip::inset_fade_safe(safe, pcold.paint_fade, pcold.paint_fade_origin);
-        safe = super::reclip::inset_fade_safe(safe, pcold.fade, pcold.fade_origin);
-        if fade_origin_changed {
-            safe = super::reclip::inset_fade_safe(safe, pcold.paint_fade, old_paint_fade_origin);
-            safe = super::reclip::inset_fade_safe(safe, pcold.fade, old_fade_origin);
-        }
-        if let Some((mask, radii)) = pcold.rounded {
-            let e = radii.map(crate::render::corner_extent);
-            if ddx != 0.0 {
-                safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
-                safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));
-            }
-            if ddy != 0.0 {
-                safe[1] = safe[1].max(mask[1] + e[0].max(e[1]));
-                safe[3] = safe[3].min(mask[3] - e[2].max(e[3]));
-            }
-        }
-        let pad = 3.0;
-        let check_axes = clip_axes | fade_axes;
-        for (axis, moved, dpx, sh) in [(1usize, ddy != 0.0 || (check_axes & 2) != 0, ddy_px, shift_y), (0, ddx != 0.0 || (check_axes & 1) != 0, ddx_px, shift_x)] {
-            if moved {
-                let (lo, hi) = (safe[axis] + pad, safe[axis + 2] - pad);
-                if sr.bounds[axis] < lo || sr.bounds[axis + 2] > hi
-                    || sr.bounds[axis] + dpx.min(sh) < lo || sr.bounds[axis + 2] + dpx.max(sh) > hi
-                {
-                    return None;
-                }
-            }
+        if !contain::visible_safe_bounds(
+            sr, pcold, vp,
+            (old_outer_clip, old_outer_paint_clip),
+            (pinh_clip, vis_clip),
+            (old_fade_origin, old_paint_fade_origin),
+            (clip_changed, fade_origin_changed, clip_axes | fade_axes),
+            (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
+        ) {
+            return None;
         }
         ShiftMode::Visible
     };
@@ -618,6 +619,11 @@ pub(super) fn plan(
         inh_base,
         inh_full,
         flags: sr.flags,
+        contain: sr.contain,
+        contain_x_shifted: contain_plan.contain_x_shifted,
+        outer_snap_steady_x: contain_plan.outer_snap_steady_x,
+        outer_snap_contain_x: contain_plan.outer_snap_contain_x,
+        snap_layer: contain_plan.snap_layer,
     })
 }
 
@@ -638,124 +644,8 @@ pub(super) fn f32_same(a: f32, b: f32) -> bool {
 }
 
 #[inline(always)]
-fn f64_same(a: f64, b: f64) -> bool {
+pub(super) fn f64_same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
-}
-
-/// Advances a descendant's inherited vertical `(dy, scroll_dy_err)` and
-/// `(rigid[1], scroll_rigid_err)` across a scroll shift, matching `build()` bit-for-bit.
-#[inline(always)]
-pub(super) fn shift_scroll_y(
-    h: &mut Inh,
-    scroll_dy_err: &mut f64,
-    scroll_rigid_err: &mut f64,
-    plan: &ShiftPlan,
-    s: f32,
-    pow2: bool,
-) {
-    if plan.has_scroll_err {
-        if f32_same(h.dy, plan.old_dy) && f64_same(*scroll_dy_err, plan.old_scroll_dy_err) {
-            h.dy = plan.new_dy;
-            *scroll_dy_err = plan.new_scroll_dy_err;
-        } else if plan.ddy64 != 0.0 {
-            inh::add_f64_err(&mut h.dy, scroll_dy_err, plan.ddy64);
-        }
-        if f32_same(h.rigid[1], plan.old_rigid_y)
-            && f64_same(*scroll_rigid_err, plan.old_scroll_rigid_err)
-        {
-            h.rigid[1] = plan.new_rigid_y;
-            *scroll_rigid_err = plan.new_scroll_rigid_err;
-        } else if plan.ddy64 != 0.0 {
-            inh::add_f64_err(&mut h.rigid[1], scroll_rigid_err, plan.ddy64);
-        }
-    } else {
-        h.dy = shift_offset(h.dy, plan.ddy, s, pow2);
-        h.rigid[1] = shift_offset(h.rigid[1], plan.ddy, s, pow2);
-    }
-}
-
-/// Computes a node's vertical edges `[y0, y1]` in points from `scene.presented` (or
-/// `scene.exact_rect` when `snap_off`), matching `build.rs` for `drawn` and hit-rect Y updates.
-#[inline(always)]
-pub(super) fn presented_y_edges(
-    scene: &rune_motion::Scene,
-    n: &Node,
-    dy: f32,
-    row_h: f32,
-    snap_off: bool,
-    s: f32,
-) -> Option<[f32; 2]> {
-    let rect = if snap_off {
-        scene.exact_rect(n.id).or_else(|| scene.presented(n.id).map(|p| p.rect))?
-    } else {
-        scene.presented(n.id)?.rect
-    };
-    let mut raw_edges = rect.edges();
-    raw_edges[1] += dy;
-    raw_edges[3] += dy;
-    if row_h >= 0.0 {
-        raw_edges[3] = raw_edges[1] + row_h;
-    }
-    let size_frac = crate::runtime::paint::build::pose::size_frac(scene, n);
-    if size_frac[1].is_some() {
-        raw_edges = crate::runtime::paint::build::pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
-    }
-    if !snap_off {
-        let target = grid(n.local.h * size_frac[1].unwrap_or(1.0), s);
-        if ((raw_edges[3] - raw_edges[1]) - target).abs() * s < 1.0 / 32.0 {
-            raw_edges[3] = raw_edges[1] + target;
-        }
-    }
-    Some([raw_edges[1], raw_edges[3]])
-}
-
-#[inline(always)]
-pub(super) fn shift_drawn(
-    old: [f32; 4],
-    h: &Inh,
-    plan: &ShiftPlan,
-    s: f32,
-    pow2: bool,
-    (scene, n, row_h): (&rune_motion::Scene, &Node, f32),
-) -> [f32; 4] {
-    if h.snap_off() {
-        if let Some(exact) = scene.exact_rect(n.id) {
-            let mut raw = exact.edges();
-            raw[0] += h.dx;
-            raw[2] += h.dx;
-            raw[1] += h.dy;
-            raw[3] += h.dy;
-            if row_h >= 0.0 {
-                raw[3] = raw[1] + row_h;
-            }
-            let r_exact = raw.map(|v| v * s);
-            let screen_r = [r_exact[0], r_exact[1], r_exact[2].max(r_exact[0]), r_exact[3].max(r_exact[1])];
-            return [
-                screen_r[0] / s,
-                screen_r[1] / s,
-                (screen_r[2] - screen_r[0]) / s,
-                (screen_r[3] - screen_r[1]) / s,
-            ];
-        }
-        let nx = if plan.ddx == 0.0 { old[0] } else { old[0] + plan.ddx };
-        let ny = if plan.ddy == 0.0 { old[1] } else { old[1] + plan.ddy };
-        return [nx, ny, old[2], old[3]];
-    }
-    let nx = if plan.ddx == 0.0 { old[0] } else if pow2 { old[0] + plan.ddx } else { grid(old[0] + plan.ddx, s) };
-    if plan.recompute_drawn_y
-        && let Some([e1, e3]) = presented_y_edges(scene, n, h.dy, row_h, false, s)
-    {
-        let y0 = grid(e1, s) * s;
-        let y1 = (grid(e3, s) * s).max(y0);
-        return [nx, y0 / s, old[2], (y1 - y0) / s];
-    }
-    let ny = if plan.ddy == 0.0 { old[1] } else if pow2 { old[1] + plan.ddy } else { grid(old[1] + plan.ddy, s) };
-    [nx, ny, old[2], old[3]]
-}
-
-#[inline(always)]
-pub(super) fn shift_hit(rect: [f32; 4], plan: &ShiftPlan) -> [f32; 4] {
-    [rect[0] + plan.ddx, rect[1] + plan.ddy, rect[2] + plan.ddx, rect[3] + plan.ddy]
 }
 
 #[cfg(test)]
@@ -779,3 +669,6 @@ mod virtual_tests;
 #[cfg(test)]
 #[path = "shift/shape_tests.rs"]
 mod shape_tests;
+#[cfg(test)]
+#[path = "shift/contain_tests.rs"]
+mod contain_tests;

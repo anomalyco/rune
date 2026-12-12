@@ -370,7 +370,7 @@ impl El {
         /// (width leads).
         [cold(lead)] lead(lead: Spring, trail: Spring) => Some((lead, trail));
         /// The X axis springs faster (`0.78×` duration) when this element resizes or travels.
-        [el_flag(WIDTH_LEADS)] width_leads();
+        [cold(width_leads)] width_leads() => true;
         /// Spring this subtree's horizontal layout (x and width) inside a growth-stack row, and
         /// fade in children it gains while the row is in place. A row's contents otherwise snap
         /// while the row's height carries the motion, so a label that changes width in place jumps

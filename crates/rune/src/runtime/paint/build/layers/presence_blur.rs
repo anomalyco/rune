@@ -95,6 +95,7 @@ pub(in crate::runtime::paint::build) fn record_presence_blur_cohort_node(
     clip: [f32; 4],
     vp: [f32; 4],
     s: f32,
+    cur_blur_pt: f32,
 ) {
     if !enabled {
         return;
@@ -116,6 +117,7 @@ pub(in crate::runtime::paint::build) fn record_presence_blur_cohort_node(
         vp,
         s,
         max_blur_pt,
+        cur_blur_pt,
     );
 }
 
@@ -135,6 +137,7 @@ fn record_presence_blur_cohort_cold(
     vp: [f32; 4],
     s: f32,
     max_blur_pt: f32,
+    cur_blur_pt: f32,
 ) {
     let rest_pt = if (pinh_scale - 1.0).abs() > 1e-5 || anchor != anchor_to {
         [
@@ -181,11 +184,15 @@ fn record_presence_blur_cohort_cold(
             j += 1;
         }
     }
+    // Include the 1 px AA quad expansion (`GROW_RECT_PAD` / `GROW_FLAT`) added by
+    // `Instance::layer_bounds_non_scope` so Frame-1 resting tiles match their cohort slot
+    // without overflowing by 1 px on each side.
+    const QUAD_AA_PAD: f32 = 1.0;
     let mut e = [
-        (rest_pt[0] * s - bl - halo).floor(),
-        (rest_pt[1] * s - bt - halo).floor(),
-        (rest_pt[2] * s + br + halo).ceil(),
-        (rest_pt[3] * s + bb + halo).ceil(),
+        (rest_pt[0] * s - bl - QUAD_AA_PAD - halo).floor(),
+        (rest_pt[1] * s - bt - QUAD_AA_PAD - halo).floor(),
+        (rest_pt[2] * s + br + QUAD_AA_PAD + halo).ceil(),
+        (rest_pt[3] * s + bb + QUAD_AA_PAD + halo).ceil(),
     ];
     let c = if clip == NO_CLIP { vp } else { intersect(clip, vp) };
     if !(c[2] > c[0] && c[3] > c[1]) {
@@ -205,9 +212,10 @@ fn record_presence_blur_cohort_cold(
     if w <= 0 || h <= 0 {
         return;
     }
+    let cur_sigma_px = if cur_blur_pt.is_finite() { cur_blur_pt.max(0.0) * eff_scale } else { 0.0 };
     cohort.push(BlurCohortSlot {
         node_id: nodes[i].id.0,
         rect: [e[0] as i32, e[1] as i32, w, h],
-        needs_direct_scratch: (max_blur_pt * eff_scale) > 1.33,
+        needs_direct_scratch: cur_sigma_px > 1.33,
     });
 }

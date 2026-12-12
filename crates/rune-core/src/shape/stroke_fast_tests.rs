@@ -763,3 +763,36 @@ fn tight_overlapping_spiral_fails_closed_without_double_cover() {
     }
     assert!(covered > 0, "tight spiral must cover interior samples");
 }
+
+#[test]
+fn stroke_scratch_trims_on_active_trim_and_clears_to_zero() {
+    crate::shape::clear_stroke_scratch();
+    assert_eq!(super::ribbon::stroke_scratch_bytes(), 0);
+
+    let pts: Vec<[f32; 2]> = (0..=2048)
+        .map(|i| {
+            let t = i as f32;
+            [4.0 + t * 0.75, 24.0 + (t * 0.04).sin() * 14.0]
+        })
+        .collect();
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+    let (verts, tris) = expand_stroke(&pts, false, 4.0, &style);
+    assert!(!verts.is_empty() && !tris.is_empty());
+
+    let peak = super::ribbon::stroke_scratch_bytes();
+    assert!(peak > 0, "expanding a 2048-segment miter stroke must populate TLS scratch");
+
+    crate::shape::trim_stroke_scratch();
+    let trimmed = super::ribbon::stroke_scratch_bytes();
+    assert!(
+        trimmed < peak,
+        "active trim_stroke_scratch must shrink oversized TLS scratch (peak={peak}, trimmed={trimmed})"
+    );
+
+    crate::shape::clear_stroke_scratch();
+    assert_eq!(
+        super::ribbon::stroke_scratch_bytes(),
+        0,
+        "clear_stroke_scratch must release all TLS scratch buffers"
+    );
+}

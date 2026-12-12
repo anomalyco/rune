@@ -96,10 +96,9 @@ pub(crate) fn extract_published_host_spans(
 }
 
 /// Minimum spacing between passive live bar chart (`El::shape_with_rev`) revision bumps during
-/// continuous high-refresh drawing. Set below one 120 Hz refresh period (7 ms vs 8.33 ms) so
-/// 60 Hz and 120 Hz ProMotion displays step smoothly 1 bar per drawn frame without 33↔50 ms
-/// beat judder or multi-bar jumps, while still coalescing uncapped >150 Hz synthetic bursts.
-pub(crate) const LIVE_CHART_PACE: Duration = Duration::from_millis(7);
+/// calm, continuous high-refresh drawing (`33 ms` ≈ 30 Hz, matching `lifecycle/phase.rs`), while
+/// breaches, ceiling changes, and freeze transitions still flush immediately.
+pub(crate) const LIVE_CHART_PACE: Duration = Duration::from_millis(33);
 
 /// Common monotonic process launch origin shared across per-window frame and shared process
 /// memory projections so `at_ms` and `last_rest_reclaim_at_ms` align on one timeline.

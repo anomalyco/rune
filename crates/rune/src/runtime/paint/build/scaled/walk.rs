@@ -1,5 +1,6 @@
 //! Per-node isolated paint walk shared by `RuntimeCore::prepare_subtree_capture`,
-//! `RuntimeCore::paint_at_scale`, and `RuntimeCore::paint_subtree_at_scale`.
+//! `RuntimeCore::paint_at_scale`, `RuntimeCore::paint_rect_at_scale`, and
+//! `RuntimeCore::paint_subtree_at_scale`.
 
 use super::{IsolatedScaleMode, WalkScope};
 use super::super::*;
@@ -32,11 +33,19 @@ struct CaptureTarget {
 
 impl CaptureTarget {
     fn new(scope: &WalkScope<'_>) -> Self {
-        let (size, viewport) = match *scope {
-            WalkScope::Window { size } => (size, [0.0, 0.0, size.0 as f32, size.1 as f32]),
-            WalkScope::Subtree { .. } => ((0, 0), NO_CLIP),
-        };
-        Self { origin_px: [0.0; 2], size, viewport }
+        match *scope {
+            WalkScope::Window { origin_px, size, cull_pad_px } => Self {
+                origin_px,
+                size,
+                viewport: [
+                    origin_px[0] - cull_pad_px[0] as f32,
+                    origin_px[1] - cull_pad_px[1] as f32,
+                    origin_px[0] + size.0 as f32 + cull_pad_px[2] as f32,
+                    origin_px[1] + size.1 as f32 + cull_pad_px[3] as f32,
+                ],
+            },
+            WalkScope::Subtree { .. } => Self { origin_px: [0.0; 2], size: (0, 0), viewport: NO_CLIP },
+        }
     }
 
     fn fit_subtree(&mut self, mode: IsolatedScaleMode, key: &str, screen_r: [f32; 4]) -> Result<(), String> {
@@ -49,7 +58,9 @@ impl CaptureTarget {
     }
 
     fn visible(&self, rect: [f32; 4], clip: [f32; 4], margin: f32) -> bool {
-        overlaps(rect, intersect(clip, self.viewport), margin)
+        overlaps(clip, self.viewport, margin)
+            && overlaps(rect, clip, margin)
+            && overlaps(rect, self.viewport, margin)
     }
 }
 

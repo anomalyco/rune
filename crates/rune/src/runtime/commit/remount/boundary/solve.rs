@@ -207,9 +207,22 @@ impl Measurement<'_> {
         let Some(new_scroll_idx) = new_scroll_idx else {
             return Err((RemountBoundaryBlocker::Scrollport, None));
         };
-        let Some(new_list_idx) = emit_boundary.new_list_idx else {
+        if emit_boundary.new_plan_indices.is_empty()
+            || emit_boundary.new_plan_indices.iter().any(Option::is_none)
+        {
             return Err((RemountBoundaryBlocker::MultiOrItems, Some(new_scroll_idx)));
-        };
+        }
+        let new_plan_indices: Vec<usize> = emit_boundary
+            .new_plan_indices
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let projected_new_lists: Vec<usize> = emit_boundary
+            .projected_plan_positions
+            .iter()
+            .map(|&pos| new_plan_indices[pos])
+            .collect();
         let mut new_scroll_end = new_scroll_idx + 1;
         while new_scroll_end < nodes.len()
             && nodes[new_scroll_end]
@@ -218,12 +231,20 @@ impl Measurement<'_> {
         {
             new_scroll_end += 1;
         }
-        if let Err(blocker) =
-            validate_interior_subtree(taffy, nodes, new_scroll_idx, new_scroll_end, new_list_idx)
-        {
+        if let Err(blocker) = validate_interior_subtree(
+            taffy,
+            nodes,
+            new_scroll_idx,
+            new_scroll_end,
+            &new_plan_indices,
+        ) {
             return Err((blocker, Some(new_scroll_idx)));
         }
         if emit_boundary.layout_reads.interior_shadows_deferred_reads(
+            nodes,
+            new_scroll_idx,
+            new_scroll_end,
+        ) || emit_boundary.interior_shadows_exterior_above(
             nodes,
             new_scroll_idx,
             new_scroll_end,
@@ -329,7 +350,7 @@ impl Measurement<'_> {
 
         if let Err(blocker) = emit_boundary.layout_reads.check_list_projections(
             nodes,
-            new_list_idx,
+            &projected_new_lists,
             &self.layout_reads,
             &self.layout_seen,
         ) {
@@ -427,7 +448,7 @@ impl Measurement<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layout_remount_text_at(
+    pub(in crate::runtime::commit::remount) fn layout_remount_text_at(
         &mut self,
         taffy: &mut LayoutEngine,
         text: &mut TextSystem,

@@ -28,12 +28,13 @@ impl ImageAtlas {
             page.reset_shelves();
             let (x, y) = page.allocate(w, h).unwrap();
             self.rebuild_budget_indices();
+            self.dirty_whole = true;
             self.mark_page_dirty(i);
             return Some((i, x, y));
         }
         if !reclaim_stale { return None; }
         // At or past the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
-        let budget_active = crate::residency::gpu_budget_active();
+        let budget_active = self.gpu_budget_active();
         if let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
             !p.shown
                 && !p.touched
@@ -44,6 +45,7 @@ impl ImageAtlas {
             self.pages[i] = ImagePage::new(w, h, retain_cpu);
             let (x, y) = self.pages[i].allocate(w, h).unwrap();
             self.rebuild_budget_indices();
+            self.dirty_whole = true;
             self.mark_page_dirty(i);
             return Some((i, x, y));
         }

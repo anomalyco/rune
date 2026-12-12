@@ -394,7 +394,6 @@ impl StageShapes {
             .min_w(0.0)
             .h(6.5)
             .radius(2.0)
-            .clip_rounded(2.0)
             .fill(track_fill)
             .shape_with_rev(rev, move |size, _, _| match slot.get() {
                 Some(spec) => {
@@ -412,7 +411,6 @@ impl StageShapes {
             .min_w(0.0)
             .h(6.5)
             .radius(2.0)
-            .clip_rounded(2.0)
             .fill(track_fill)
             .shape_with_rev(rev, move |size, _, _| match slot.get() {
                 Some(spec) => build_waterfall_hatch_shape(

@@ -33,16 +33,6 @@ pub(crate) const MSL_VERSIONS: [(u8, u8); 6] = [
     (2, 3),
 ];
 
-/// Parses the major version number from `kern.osproductversion` (for example `"15.8.3"` -> `15`).
-/// Returns `0` when the string is empty or unparseable.
-pub(crate) fn parse_os_major(version: &str) -> u32 {
-    version
-        .split('.')
-        .next()
-        .and_then(|major| major.trim().parse().ok())
-        .unwrap_or(0)
-}
-
 /// Maps an iOS/iPadOS/tvOS major OS version onto the matching macOS major version scale used by
 /// [`select_msl_version`]. Numbering meets at 26; earlier, iOS 18..=15 align with macOS 15..=12.
 #[cfg_attr(all(not(test), target_os = "macos"), allow(dead_code))]

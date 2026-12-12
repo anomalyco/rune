@@ -80,8 +80,8 @@ impl RuntimeCore {
         }
     }
 
-    /// Universal preconditions shared by zero-patch idle skips and quiet loop/icon patching.
-    fn idle_paint_base_eligible(&self, allow_slide_moved: bool) -> bool {
+    /// Universal preconditions shared by zero-patch idle skips and quiet loop/icon/caret patching.
+    fn idle_paint_base_eligible(&self, allow_slide_moved: bool, allow_caret_pulse: bool) -> bool {
         let interaction_active = self.pointer.pos.is_some()
             || self.kbd.focus.keyboard()
             || !self.pointer.active_tracks_empty()
@@ -116,7 +116,7 @@ impl RuntimeCore {
             && !self.paint.shader_clocks_active()
             && !self.paint.scale_settling()
             && !self.paint.drawn_rect_wrote
-            && !self.edit.caret_blink.is_pulsing()
+            && (allow_caret_pulse || !self.edit.caret_blink.is_pulsing())
             && !self.edit.app_ime_composing()
             && !self.scroll.requests.has_keeps()
             && (!interaction_active || !self.pointer.hover_dirty)
@@ -162,7 +162,7 @@ impl RuntimeCore {
                             .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
             }
         };
-        self.idle_paint_base_eligible(false)
+        self.idle_paint_base_eligible(false, false)
             && !self.motion.loops_active()
             && loop_wake_ok
             && !self.paint.fast.had_painted_loop
@@ -282,19 +282,7 @@ impl RuntimeCore {
         }
         h.write_u64(scroll_mix);
 
-        let mut bh = rune_motion::Fx::default();
-        bh.write_u64(self.edit.caret_blink.paint_stamp());
-        self.caret_blink_eligible().hash(&mut bh);
-        self.caret_window_focused().hash(&mut bh);
-        if let Some(timing) = self.host.system_caret_blink {
-            let (on, off) = timing.as_secs_pair();
-            bh.write_u8(1);
-            bh.write_u64(on.to_bits());
-            bh.write_u64(off.to_bits());
-        } else {
-            bh.write_u8(0);
-        }
-
+        let caret_blink_stamp = self.compute_caret_blink_stamp();
         let active_shape_hash = self.active_shape_hash(false);
 
         IdlePaintStamp {
@@ -317,9 +305,25 @@ impl RuntimeCore {
             image_max_side: crate::pixels::max_side(),
             image_layout_gen: self.images.layout_gen(),
             active_shape_hash,
-            caret_blink_stamp: bh.finish(),
+            caret_blink_stamp,
             state_hash: h.finish(),
         }
+    }
+
+    fn compute_caret_blink_stamp(&self) -> u64 {
+        let mut bh = rune_motion::Fx::default();
+        bh.write_u64(self.edit.caret_blink.paint_stamp());
+        self.caret_blink_eligible().hash(&mut bh);
+        self.caret_window_focused().hash(&mut bh);
+        if let Some(timing) = self.host.system_caret_blink {
+            let (on, off) = timing.as_secs_pair();
+            bh.write_u8(1);
+            bh.write_u64(on.to_bits());
+            bh.write_u64(off.to_bits());
+        } else {
+            bh.write_u8(0);
+        }
+        bh.finish()
     }
 
     fn active_shape_hash(&self, painted: bool) -> u64 {
@@ -476,26 +480,46 @@ impl RuntimeCore {
     }
 
     fn try_skip_quiet_loop_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
+        let has_dirty_shapes = self.has_dirty_shape_for_mode();
         if !self.paint.fast.frame_quiet
             || !self.images.all_shown_current()
             || !matches!(
                 self.paint.passive_shape_mode,
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
-            || self.has_dirty_shape_for_mode()
-            || !self.idle_paint_base_eligible(true)
+            || !self.idle_paint_base_eligible(true, true)
             || !self.quiet_scene_and_moved_clean()
             || !self.quiet_loop_slots_eligible()
         {
             return IdleBuildSkip::Rebuild;
         }
-        let cur = self.compute_idle_paint_stamp();
-        if cur != prev {
+        if has_dirty_shapes
+            && (self.needs_commit()
+                || self.commit.relayout
+                || self.text.async_fallbacks_ready()
+                || self.frame.live_size_springs
+                || !self.frame.live_size_patches.is_empty()
+                || !self.frame.live_text_reflows.is_empty()
+                || self.motion.rewind().is_some())
+        {
             return IdleBuildSkip::Rebuild;
         }
-        let Some(animating) = self.try_patch_quiet_loops() else {
+        let cur = self.compute_idle_paint_stamp();
+        let stamp_ok = if has_dirty_shapes && self.has_dirty_active_shape() {
+            cur.matches_ignoring_active_shapes(prev)
+        } else {
+            cur == prev
+        };
+        if !stamp_ok {
+            return IdleBuildSkip::Rebuild;
+        }
+        let Some(animating) = self.try_patch_quiet_loops(has_dirty_shapes) else {
             return IdleBuildSkip::Rebuild;
         };
+        let mut next_stamp = cur;
+        next_stamp.caret_blink_stamp = self.compute_caret_blink_stamp();
+        next_stamp.active_shape_hash = self.active_shape_hash(true);
+        self.paint.fast.idle_stamp = Some(next_stamp);
         #[cfg(test)]
         {
             self.paint.fast.quiet_loop_patches += 1;
@@ -516,10 +540,15 @@ impl RuntimeCore {
             && !self.has_dirty_active_shape()
             && !self.text.has_pending_smoothing_change()
             && self.images.all_shown_current();
+        let quiet_allowed_sources =
+            AnimSource::LOOP | AnimSource::ICON_ANIM | AnimSource::CARET_PULSE;
+        let only_quiet_anim = !other_anim
+            || (self.edit.caret_blink.is_pulsing()
+                && (self.motion.anim_sources() & !quiet_allowed_sources) == 0);
         let eligible = base_ok
             && ((!animating && self.idle_paint_eligible())
-                || (!other_anim
-                    && self.idle_paint_base_eligible(false)
+                || (only_quiet_anim
+                    && self.idle_paint_base_eligible(false, true)
                     && self.quiet_loop_slots_eligible()));
         self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
     }

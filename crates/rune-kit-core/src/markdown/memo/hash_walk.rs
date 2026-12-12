@@ -326,6 +326,15 @@ impl Renderer<'_> {
         seed(&mut h);
         if !content(&mut h) { return None; }
         hash_flow(self.flow.get(), &mut h);
+        // Frame and wrap callbacks observe the fence's document-wide ordinal (`src_at`), so a
+        // settled block or list item whose earlier siblings gain or lose a fence must not reuse a
+        // cached element stamped with the previous ordinal.
+        if !srcs.is_empty()
+            && (self.code_frame.as_ref().is_some_and(|w| w.frame.is_some() || w.wrap.is_some())
+                || self.diagram_frame.is_some())
+        {
+            src_at.hash(&mut h);
+        }
         for s in srcs {
             let lang_gen = super::super::renderers::lang_generation(s.lang.as_deref());
             (&s.lang, s.len, s.coloured, s.open, lang_gen).hash(&mut h);
@@ -418,6 +427,51 @@ impl Renderer<'_> {
         if let Some(look) = &self.link_look {
             look(url).map(|(sp, _)| (sp.weight.map(f32::to_bits), sp.size.map(f32::to_bits), sp.mono, sp.italic)).hash(h);
         }
+    }
+
+    /// Computes an `O(1)` table-level column-width cache key from `pb.digest` when the table is
+    /// fully settled and no per-URL or custom-inline callbacks require row-level inspection.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::markdown) fn table_widths_fast_key(
+        &self,
+        pb: &PreBlock,
+        n: usize,
+        sampled: bool,
+        row_len: usize,
+        head_font: TextStyle,
+        body_font: TextStyle,
+        inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str),
+        epoch: u64,
+        cap: f32,
+        head_pad: [f32; 2],
+    ) -> Option<(u64, u64)> {
+        let links = pb.links();
+        if !self.can_use_pre(pb.flags, links) {
+            return None;
+        }
+        if !links.is_empty()
+            && (self.link_look.is_some()
+                || (self.link_pill.is_some() && self.link_keys.link_pill.is_none()))
+        {
+            return None;
+        }
+        let mut h = PairHasher::new();
+        (1u8, pb.digest, n, sampled, row_len, head_font, body_font).hash(&mut h);
+        (
+            inline_code_key,
+            epoch,
+            self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+            cap.to_bits(),
+            self.s.table_pad.map(f32::to_bits),
+            head_pad.map(f32::to_bits),
+            self.s.table_flush_left,
+        )
+            .hash(&mut h);
+        if self.inline_text.is_some() {
+            let flow = self.flow.get();
+            (self.base_hash(), self.s.table_head_text, self.s.text, flow.lists, flow.quoted).hash(&mut h);
+        }
+        Some(h.finish128())
     }
 
     pub(in crate::markdown) fn table_row_width_key(

@@ -274,6 +274,7 @@ impl Host {
             self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
+        self.apply_post_frame_cold_trim();
     }
 
     pub(in crate::window) fn redraw(&mut self) {

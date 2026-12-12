@@ -152,7 +152,7 @@ impl Renderer {
                 }
                 Disposition::Cached { rect, .. } => {
                     needs_tile_slot = true;
-                    (4u32, rect)
+                    (2u32, rect)
                 }
                 Disposition::InlineCutout(slot) => {
                     needs_tile_slot = true;

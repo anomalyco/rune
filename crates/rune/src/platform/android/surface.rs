@@ -596,6 +596,7 @@ impl AndroidSurface {
 
     /// Re-syncs an existing per-page [`Renderer`] after swapchain reattachment.
     pub(crate) fn sync_renderer(&self, renderer: &mut Renderer, rt: &mut RuntimeCore) {
+        rt.set_outline_gliding(self.gpu.outline_gliding());
         if let Some(attached) = &self.surface {
             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
             crate::window::rebuild_renderer_core(&self.gpu.device, renderer, target_format, rt);
@@ -657,6 +658,7 @@ impl AndroidSurface {
             None => Renderer::try_new(&self.gpu.device, target_format)?,
         };
         renderer.attach_gpu(&self.gpu);
+        rt.set_outline_gliding(self.gpu.outline_gliding());
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut renderer, target_format, rt);
         Ok(renderer)
     }

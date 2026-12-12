@@ -1,0 +1,1 @@
+- Windows: route all WinRT toast notification API calls (`post`, `permission`, `delivered`, Action Center history removals, and toast handle detachment) onto a single dedicated persistent MTA worker thread without holding toast locks across WinRT calls or activation callbacks, and suppress late clicks on already-removed notifications before async handler detachment completes.

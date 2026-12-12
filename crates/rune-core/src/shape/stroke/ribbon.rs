@@ -19,6 +19,10 @@ const MAX_RETAINED_PTS: usize = 4_096;
 const MAX_RETAINED_VERTS: usize = 16_384;
 const MAX_RETAINED_TRIS: usize = 24_576;
 
+const ACTIVE_TRIM_PTS: usize = 1_024;
+const ACTIVE_TRIM_VERTS: usize = 4_096;
+const ACTIVE_TRIM_TRIS: usize = 6_144;
+
 /// Minimum segment count at which localized hybrid direct-ribbon + local-patch decomposition
 /// beats full-polyline planar fallback.
 pub(super) const MIN_HYBRID_SEGS: usize = 16;
@@ -96,25 +100,47 @@ impl RibbonScratch {
         }
     }
 
-    fn trim_retained(&mut self) {
-        trim_vec(&mut self.clean, MAX_RETAINED_PTS);
-        trim_vec(&mut self.starts, MAX_RETAINED_PTS);
-        trim_vec(&mut self.dirs, MAX_RETAINED_PTS);
-        trim_vec(&mut self.left_n, MAX_RETAINED_PTS);
-        trim_vec(&mut self.right_n, MAX_RETAINED_PTS);
-        trim_vec(&mut self.lens, MAX_RETAINED_PTS);
-        trim_vec(&mut self.corners, MAX_RETAINED_PTS);
-        trim_vec(&mut self.r_start, MAX_RETAINED_PTS);
-        trim_vec(&mut self.r_end, MAX_RETAINED_PTS);
-        trim_vec(&mut self.l_start, MAX_RETAINED_PTS);
-        trim_vec(&mut self.l_end, MAX_RETAINED_PTS);
-        trim_vec(&mut self.arc_verts, MAX_RETAINED_VERTS);
-        trim_vec(&mut self.arc_ranges, MAX_RETAINED_PTS);
-        trim_vec(&mut self.bnd_a, MAX_RETAINED_VERTS);
-        trim_vec(&mut self.bnd_b, MAX_RETAINED_VERTS);
-        self.simple.trim_retained(MAX_RETAINED_VERTS);
-        trim_vec(&mut self.verts, MAX_RETAINED_VERTS);
-        trim_vec(&mut self.tris, MAX_RETAINED_TRIS);
+    fn trim_to(&mut self, max_pts: usize, max_verts: usize, max_tris: usize) {
+        trim_vec(&mut self.clean, max_pts);
+        trim_vec(&mut self.starts, max_pts);
+        trim_vec(&mut self.dirs, max_pts);
+        trim_vec(&mut self.left_n, max_pts);
+        trim_vec(&mut self.right_n, max_pts);
+        trim_vec(&mut self.lens, max_pts);
+        trim_vec(&mut self.corners, max_pts);
+        trim_vec(&mut self.r_start, max_pts);
+        trim_vec(&mut self.r_end, max_pts);
+        trim_vec(&mut self.l_start, max_pts);
+        trim_vec(&mut self.l_end, max_pts);
+        trim_vec(&mut self.arc_verts, max_verts);
+        trim_vec(&mut self.arc_ranges, max_pts);
+        trim_vec(&mut self.bnd_a, max_verts);
+        trim_vec(&mut self.bnd_b, max_verts);
+        self.simple.trim_retained(max_verts);
+        trim_vec(&mut self.verts, max_verts);
+        trim_vec(&mut self.tris, max_tris);
+    }
+
+    fn clear_all(&mut self) {
+        *self = Self::new();
+        self.simple.clear_all();
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        let f2 = std::mem::size_of::<[f64; 2]>();
+        let us = std::mem::size_of::<usize>();
+        (self.clean.capacity() + self.starts.capacity() + self.dirs.capacity()
+            + self.left_n.capacity() + self.right_n.capacity()) * f2
+            + self.lens.capacity() * std::mem::size_of::<f64>()
+            + self.corners.capacity() * std::mem::size_of::<CornerKind>()
+            + (self.r_start.capacity() + self.r_end.capacity() + self.l_start.capacity()
+                + self.l_end.capacity() + self.arc_verts.capacity()
+                + self.bnd_a.capacity() + self.bnd_b.capacity()) * us
+            + self.arc_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.verts.capacity() * std::mem::size_of::<[f32; 2]>()
+            + self.tris.capacity() * std::mem::size_of::<([usize; 3], u32)>()
+            + self.simple.heap_bytes()
     }
 }
 
@@ -134,7 +160,26 @@ impl StrokeScratch {
     fn trim_retained(&mut self) {
         trim_vec(&mut self.local, MAX_RETAINED_PTS);
         self.dash.trim_retained(MAX_RETAINED_PTS);
-        self.ribbon.trim_retained();
+        self.ribbon.trim_to(MAX_RETAINED_PTS, MAX_RETAINED_VERTS, MAX_RETAINED_TRIS);
+    }
+
+    fn trim_active(&mut self) {
+        trim_vec(&mut self.local, ACTIVE_TRIM_PTS);
+        self.dash.trim_retained(ACTIVE_TRIM_PTS);
+        self.ribbon.trim_to(ACTIVE_TRIM_PTS, ACTIVE_TRIM_VERTS, ACTIVE_TRIM_TRIS);
+    }
+
+    fn clear_all(&mut self) {
+        self.local = Vec::new();
+        self.dash.clear_all();
+        self.ribbon.clear_all();
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.local.capacity() * std::mem::size_of::<[f64; 2]>()
+            + self.dash.heap_bytes()
+            + self.ribbon.heap_bytes()
     }
 }
 
@@ -148,6 +193,27 @@ fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
 
 thread_local! {
     static STROKE_SCRATCH: RefCell<StrokeScratch> = const { RefCell::new(StrokeScratch::new()) };
+}
+
+pub(super) fn clear_stroke_scratch() {
+    STROKE_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            scratch.clear_all();
+        }
+    });
+}
+
+pub(super) fn trim_stroke_scratch() {
+    STROKE_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            scratch.trim_active();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn stroke_scratch_bytes() -> usize {
+    STROKE_SCRATCH.with(|cell| cell.borrow().heap_bytes())
 }
 
 pub(super) fn with_stroke_scratch<R>(f: impl FnOnce(&mut StrokeScratch) -> R) -> R {

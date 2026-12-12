@@ -75,6 +75,21 @@ impl SimpleScratch {
         trim_vec(&mut self.entries, max_verts.saturating_mul(4));
         trim_vec(&mut self.order, max_verts);
     }
+
+    pub(super) fn clear_all(&mut self) {
+        self.segs = Vec::new();
+        self.heads = Vec::new();
+        self.entries = Vec::new();
+        self.order = Vec::new();
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.segs.capacity() * std::mem::size_of::<BndSeg>()
+            + self.heads.capacity() * std::mem::size_of::<u32>()
+            + self.entries.capacity() * std::mem::size_of::<GridEntry>()
+            + self.order.capacity() * std::mem::size_of::<u32>()
+    }
 }
 
 #[inline]

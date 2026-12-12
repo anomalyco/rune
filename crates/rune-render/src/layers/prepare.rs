@@ -54,7 +54,7 @@ impl Renderer {
         if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
             self.layers.cache_budget = next;
         }
-        let spare_cap = spare_bytes_for_bpp(bpp);
+        let spare_cap = self.layers.spare_policy.max_bytes_for_bpp(bpp);
         while self.layers.targets.len() > self.layers.plan.len() {
             if let Some(t) = self.layers.targets.pop().flatten() {
                 self.layers.park(t, spare_cap);
@@ -126,6 +126,10 @@ impl Renderer {
             self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
             self.layers.drop_tiled_for_monolithic(spare_cap);
             self.layers.trim_combined_retained();
+            if self.layers.spare_policy != SparePolicy::STANDARD {
+                self.layers.trim_spare(spare_cap);
+                let _ = self.layers.compact_spare_slots();
+            }
             self.rebind_stale_slab_targets(device);
             let ctx = self.descriptor_ctx(&staging);
             self.layers.slabs.flush_cached(&staging, ctx, &mut self.layers.descriptor_commit);

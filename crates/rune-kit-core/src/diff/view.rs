@@ -186,7 +186,7 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     fn bind_list(&self, list: El, count: usize, view: Rc<View>) -> El {
         let (get, row_get, vis_mut) = (self.get.clone(), self.get.clone(), self.get_mut.clone());
         let (on_file, on_rows) = (self.on_visible_file.clone(), self.on_visible_rows.clone());
-        list.virtual_rows(count, view.look.line_h(), keys(get), move |s: &S, i| view.row(s, row_get(s), i))
+        list.virtual_rows_key_with(count, view.look.line_h(), keys(get), move |s: &S, i| view.row(s, row_get(s), i))
             .on_visible_rows(move |s: &mut S, rows| {
                 let (reported, mut rebuild) = vis_mut(s).set_visible_rows(rows.clone());
                 if let (Some(f), Some(cb)) = (reported, &on_file) {
@@ -391,9 +391,13 @@ impl<S: 'static> DiffView<S> {
     }
 }
 
-/// The row-key closure for [`El::virtual_rows`], formatting the compact key on demand.
-fn keys<S: 'static>(get: Get<S>) -> impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static {
-    move |s, i| Cow::Owned(get(s).keys[i].to_key_string())
+/// The row-key callback for [`El::virtual_rows_key_with`], formatting the compact key into a
+/// stack buffer with zero heap allocation per row.
+fn keys<S: 'static>(get: Get<S>) -> impl Fn(&S, usize, &mut dyn FnMut(&str)) + 'static {
+    move |s, i, emit| {
+        let buf = get(s).keys[i].format_buf();
+        emit(buf.as_str());
+    }
 }
 
 /// One side's line in a row: what a cell draws.
@@ -484,7 +488,11 @@ impl View {
             if !wrap {
                 list = list.min_w(self.content_width(st).max(st.view_width()));
             }
-            let list = self.bind.bind_list(list, count, self.clone()).virtual_rows_version(st.keys_rev);
+            let list = self
+                .bind
+                .bind_list(list, count, self.clone())
+                .virtual_rows_version(st.keys_rev)
+                .virtual_overscan(0.6, 0.3);
             let mut scroll =
                 col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
             if !wrap {

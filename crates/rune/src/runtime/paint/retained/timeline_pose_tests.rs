@@ -657,3 +657,116 @@ fn notched_wheel_ease_glides_step_in_pose_only_until_settled_or_refill_boundary(
         );
     }
 }
+
+#[test]
+fn retained_scrollport_pretrims_cleared_ancestor_rounded_corners_and_preserves_flush_fallback() {
+    // Test A: Ancestor with 10 pt rounded corners on all four corners containing a retained
+    // scrollport inset 12 pt at top and bottom (no dummy wrapper). Because the scrollport bounds
+    // completely clear all four ancestor corners, pre-trimming admits PoseOnly with
+    // `ClipProvenance::ProvenFixedRect` and zero `NonRectangularClip` fallback.
+    fn cleared_corners_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..18).map(|i| {
+            el().key(format!("clr-row-{i}"))
+                .size(180.0, 32.0)
+                .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(8)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 640.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("rounded-shell")
+                .absolute(20.0, 20.0)
+                .size(200.0, 200.0)
+                .clip_corners([10.0, 10.0, 10.0, 10.0])
+                .child(el().size(200.0, 12.0).fill(BG))
+                .child(
+                    col()
+                        .key("inset-scroll")
+                        .size(200.0, 176.0)
+                        .scroll(ScrollSpec::default())
+                        .gap(4.0)
+                        .children(rows)
+                        .retained_layer(spec),
+                )
+                .child(el().size(200.0, 12.0).fill(BG)),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        (),
+        cleared_corners_view,
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    let fb = rt.present_drain_feedback();
+    assert!(
+        !fb.iter().any(|item| matches!(
+            item,
+            PresenterFeedback::LayerFallback(r)
+                if r.layer == RetainedLayerId(8) && r.reason == FallbackReason::NonRectangularClip
+        )),
+        "inset scrollport clearing ancestor rounded corners must not emit NonRectangularClip: {fb:?}"
+    );
+    let content = rt
+        .present_layer_content(RetainedLayerId(8))
+        .expect("inset scrollport clearing ancestor clip_corners must remain eligible");
+    assert_eq!(
+        content.painted_coverage.clip_provenance,
+        ClipProvenance::ProvenFixedRect
+    );
+    assert!(
+        content.instances.iter().all(|i| i.fade == [0; 4]),
+        "pre-trimmed ancestor rounded mask must not leak into captured child instances"
+    );
+    let _ = rt
+        .present_arm_pose_headless([240, 240])
+        .expect("inset scrollport clearing ancestor rounded corners must arm PoseOnly");
+    rt.wheel_event(WheelEvent::new(0.0, -48.0).at(120.0, 120.0).precise(true));
+    let _ = rt
+        .present_step_pose_headless([240, 240])
+        .expect("inset scrollport clearing ancestor rounded corners must step PoseOnly");
+
+    // Test B: Ancestor with 10 pt top rounded corners and a retained scrollport flush at y = 0
+    // (`dy_top == 0`). Top corners genuinely intersect the scrollport, so `NonRectangularClip`
+    // must still fire to preserve exact rounded clipping.
+    fn flush_corners_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(9)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 640.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("flush-shell")
+                .absolute(20.0, 20.0)
+                .size(200.0, 200.0)
+                .clip_corners([10.0, 10.0, 0.0, 0.0])
+                .child(
+                    col()
+                        .key("flush-scroll")
+                        .size(200.0, 160.0)
+                        .scroll(ScrollSpec::default())
+                        .child(el().size(180.0, 500.0).fill(CARD_B))
+                        .retained_layer(spec),
+                ),
+        )
+    }
+
+    let mut rt_flush = Runtime::new((), flush_corners_view, (240.0, 240.0), Env::new(true, 1.0));
+    let _ = rt_flush.frame(0.0);
+    assert!(
+        rt_flush.present_layer_content(RetainedLayerId(9)).is_none(),
+        "flush scrollport intersecting ancestor top rounded corners must fall back"
+    );
+    let fb_flush = rt_flush.present_drain_feedback();
+    assert!(
+        fb_flush.iter().any(|item| matches!(
+            item,
+            PresenterFeedback::LayerFallback(r)
+                if r.layer == RetainedLayerId(9) && r.reason == FallbackReason::NonRectangularClip
+        )),
+        "flush scrollport intersecting ancestor top rounded corners must report NonRectangularClip: {fb_flush:?}"
+    );
+}

@@ -52,11 +52,30 @@ impl Running {
         true
     }
 
+    fn clear_touch_handles(&mut self) {
+        self.app.touch_handle_release();
+        if let Some(pose) = self.input.touch_selection.on_hide_or_blur() {
+            super::sync_touch_handles(
+                &self.input.handle,
+                pose.visible,
+                pose.start.x,
+                pose.start.top,
+                pose.start.bottom,
+                pose.start.visible,
+                pose.end.x,
+                pose.end.top,
+                pose.end.bottom,
+                pose.end.visible,
+            );
+        }
+    }
+
     fn finish_focus(&mut self, focus: web_math::platform_events::FocusChange, window: &Arc<Window>) {
         if !focus.focused {
             self.input.mods = ModifiersState::empty();
             self.app.rt_mut().set_key_modifier_state(crate::KeyModifierState::default());
             self.input.control_click = false;
+            self.clear_touch_handles();
             if focus.changed {
                 self.cursor.apply(window, crate::el::Cursor::Default, false);
             }
@@ -73,6 +92,7 @@ impl Running {
     fn commit_hidden(&mut self, window: &Arc<Window>) {
         crate::input::host_events::hide_reset(self.app.rt_mut(), &mut self.input.mods, &mut self.input.control_click);
         hide_menu(&self.input.handle);
+        self.clear_touch_handles();
         self.app.resolve_popup(None).ok();
         self.cursor.apply(window, crate::el::Cursor::Default, false);
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
@@ -81,6 +101,8 @@ impl Running {
         // shut down `PresentBridge` before `rt.release_hidden()` so retained `base_instances` /
         // `contents` free immediately, hidden `InlinePresenter` momentum wakes stop, and no stale
         // retained hit target or property splice can reference dropped atlas/image handles.
+        self.frame_cap.reset_timing();
+        let _ = crate::window::rest::step(&mut self.rest, crate::window::RestEvent::Unseen);
         self.clear_retained_present_pending();
         self.shutdown_retained_present();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
@@ -208,6 +230,7 @@ impl Running {
             Some("touch_hold_confirm") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
                 if !self.app.confirm_touch_hold(attempt) { return false; }
+                self.input.touch_selection.note_touch_selection();
                 self.frame_touch.mark_full();
                 self.commit_dom_frame(window, false);
                 return true;
@@ -220,6 +243,47 @@ impl Running {
                     if !self.app.host_touch_hold(id) { return false; }
                     crate::input::time::record_last(now);
                     self.frame_reports.note_input_dispatch(now);
+                    self.note_frame_cap_input(window, now);
+                }
+                self.input.touch_selection.note_touch_selection();
+                self.frame_touch.mark_full();
+                self.commit_dom_frame(window, false);
+                return true;
+            }
+            Some("touch_handle_grab") => {
+                let Some(handle) = event["handle"].as_str().and_then(web_math::touch_selection::parse_handle) else { return false };
+                let x = event["x"].as_f64().unwrap_or(0.0) as f32;
+                let y = event["y"].as_f64().unwrap_or(0.0) as f32;
+                hide_menu(&self.input.handle);
+                self.app.rt_mut().dismiss_front_text_menu();
+                if !self.app.touch_handle_grab(handle, x, y) { return false; }
+                self.input.touch_selection.on_handle_grab(handle);
+                self.frame_touch.mark_full();
+                self.sync_touch_handles(true);
+                return true;
+            }
+            Some("touch_handle_drag") => {
+                let x = event["x"].as_f64().unwrap_or(0.0) as f32;
+                let y = event["y"].as_f64().unwrap_or(0.0) as f32;
+                let changed = self.app.touch_handle_drag(x, y);
+                if !changed && !self.input.touch_selection.is_dragging() { return false; }
+                self.frame_touch.mark_full();
+                self.commit_dom_frame(window, false);
+                return true;
+            }
+            Some("touch_handle_release") => {
+                let cancelled = event["cancelled"].as_bool().unwrap_or(false);
+                self.app.touch_handle_release();
+                let was_dragging = self.input.touch_selection.on_handle_release();
+                if !cancelled && was_dragging {
+                    let anchor = {
+                        let rt = self.app.rt();
+                        rt.touch_selection_snapshot()
+                            .map(|snap| web_math::touch_selection::menu_anchor_view(&snap, rt.zoom()))
+                    };
+                    if let Some(anchor) = anchor {
+                        let _ = self.app.open_selection_text_menu_at(anchor);
+                    }
                 }
                 self.frame_touch.mark_full();
                 self.commit_dom_frame(window, false);
@@ -234,7 +298,12 @@ impl Running {
         // elements is live input too: stamp its arrival time (`Tx::input_time`) and `last_input`.
         let _input = event["kind"].as_str().is_some_and(crate::input::time::is_web_dom_input)
             .then(crate::input::time::arrived_now);
-        if _input.is_some() { self.frame_reports.note_input_now(); }
+        if _input.is_some() {
+            self.frame_reports.note_input_now();
+            if let Some(at) = crate::input::time::current() {
+                self.note_frame_cap_input(window, at);
+            }
+        }
         match event["kind"].as_str() {
             // Startup snapshot combining viewport, motion, primary pointer, contrast, focus and
             // visibility so cold boot runs at most one synchronous `app.frame(0.0)` pass.
@@ -242,6 +311,7 @@ impl Running {
                 let pointer_changed = self.apply_primary_pointer(event);
                 let viewport_changed = self.apply_viewport(event, window);
                 let init = self.app.apply_init(&self.shared, event, viewport_changed, pointer_changed);
+                let _ = self.frame_cap.set_focused(init.focus.focused);
                 self.finish_focus(init.focus, window);
                 if init.clear_presented { self.last_presented = None; }
                 match init.action {
@@ -257,7 +327,11 @@ impl Running {
             Some("dpr") => {
                 let size = window.inner_size();
                 let scale = event["scale"].as_f64().unwrap_or_else(|| window.scale_factor()).max(0.5) as f32;
+                if let Some(side) = self.draw.gpu_mut() { side.damage.reset(); }
                 self.resize_surface(window, size, scale);
+                self.frame_cap.arm_urgent();
+                self.resize_redraw.resized();
+                return false;
             }
             Some("motion") => if !pe::apply_motion(self.app.rt_mut(), event) { return false; },
             Some("transparency") => if !pe::apply_transparency(self.app.rt_mut(), event) { return false; },
@@ -274,17 +348,23 @@ impl Running {
             Some("text_scale") => if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; },
             Some("focus") => {
                 let focus = self.app.apply_focus(event);
+                let cap_wake = self.frame_cap.set_focused(focus.focused);
                 if focus.changed {
                     self.observability.report_focus(event["focused"].as_bool().unwrap_or(false));
                 }
                 self.finish_focus(focus, window);
-                if !focus.changed { return false; }
+                if !focus.changed { return cap_wake; }
             }
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,
                 VisibilityAction::Redraw => return true,
                 VisibilityAction::Hide => { self.frame_reports.clear_input(); self.last_presented = None; self.commit_hidden(window); return false; }
-                VisibilityAction::Show => { self.last_presented = None; return true; }
+                VisibilityAction::Show => {
+                    self.last_presented = None;
+                    self.frame_cap.reset_timing();
+                    self.frame_cap.arm_urgent();
+                    return true;
+                }
             },
             Some("leave") => {
                 if self.app.rt().touching() || self.app.rt().pointer_locked() { return false; }

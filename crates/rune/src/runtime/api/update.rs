@@ -72,7 +72,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Runs `f` with `self.split_mut()` inside [`Self::in_turn_scope`].
     #[inline(always)]
-    pub(in crate::runtime) fn with_scoped_driver<R>(
+    pub(crate) fn with_scoped_driver<R>(
         &mut self,
         f: impl FnOnce(&mut RuntimeCore, &mut AppRefMut<'_, S>) -> R,
     ) -> R {

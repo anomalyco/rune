@@ -264,7 +264,8 @@ impl RuntimeCore {
         }
 
         let stick = node.scroll.is_some_and(|s| s.stick_bottom);
-        let scale = f64::from(self.env.scale * self.zoom());
+        // `self.env.scale` already equals `window_scale * zoom`.
+        let scale = f64::from(self.env.scale);
         curve.follow(st.offset);
         if curve.target() > st.max || (stick && curve.ends_at_end() && curve.target() < st.max) {
             curve.retarget(st.max, scale);

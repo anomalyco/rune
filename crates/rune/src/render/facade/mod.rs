@@ -559,6 +559,12 @@ impl Renderer {
         self.core.trim_unused(resident, images);
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn trim_spare_to_warm(&mut self) {
+        self.core.trim_spare_to_warm();
+    }
+
     #[inline]
     pub(crate) fn trim_uploads(&self) {
         self.core.trim_uploads();

@@ -106,9 +106,7 @@ impl Renderer {
                 return;
             }
         }
-        let has_waiting_direct = page.cohort_slots.len() > page.tiles.len()
-            && page.cohort_slots.iter().any(|cs| cs.needs_direct_scratch);
-        if (direct_max[0] > 0 && direct_max[1] > 0) || has_waiting_direct {
+        if direct_max[0] > 0 && direct_max[1] > 0 {
             page.direct_extent = Some(if !page.cohort_slots.is_empty() {
                 page.size
             } else {
@@ -117,6 +115,8 @@ impl Renderer {
                     bucket_dim(direct_max[1], atlas_max_dim),
                 ]
             });
+        } else if page.cohort_slots.iter().any(|cs| cs.needs_direct_scratch) {
+            page.cohort_direct_reserve = Some(page.size);
         }
         for tile in &page.tiles {
             self.layers.plan[tile.layer_index].blur_atlas = true;
@@ -219,13 +219,25 @@ impl Renderer {
                     continue;
                 }
                 per_page_tiles[pi].sort_unstable_by_key(|t| t.layer_index);
+                let cohort_slots: Vec<CohortSlotPlacement> = page
+                    .cohort_layout
+                    .iter()
+                    .map(|&placed| CohortSlotPlacement {
+                        needs_direct_scratch: cohort
+                            .iter()
+                            .find(|cs| cs.node_id == placed.node_id)
+                            .is_some_and(|cs| cs.needs_direct_scratch),
+                        ..placed
+                    })
+                    .collect();
                 out.push(PackedPage {
                     depth: 0,
                     size: page.active_size,
                     reserved_padded_area: reserved,
                     tiles: std::mem::take(&mut per_page_tiles[pi]),
-                    cohort_slots: page.cohort_layout.clone(),
+                    cohort_slots,
                     direct_extent: None,
+                    cohort_direct_reserve: None,
                     reduced_tiles: Vec::new(),
                     reduced_extent: None,
                 });
@@ -290,6 +302,7 @@ impl Renderer {
                     tiles,
                     cohort_slots: Vec::new(),
                     direct_extent: None,
+                    cohort_direct_reserve: None,
                     reduced_tiles: Vec::new(),
                     reduced_extent: None,
                 }]);
@@ -440,6 +453,7 @@ impl Renderer {
     pub fn plan_blur_atlas(&mut self, isolate: bool) -> BlurAtlasPlan {
         let has_cohort = !self.layers.blur_atlas.cohort.is_empty();
         if !isolate
+            || self.layers.blur.is_none()
             || !self.breakers.blur_atlas.working()
             || !self.layers.blur_atlas.has_pipelines_for(
                 self.layer_format(),

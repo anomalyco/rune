@@ -72,6 +72,9 @@ pub struct PackedPage {
     /// Exact bounding extent `[w, h]` of Direct tiles (`1.33 < sigma <= 3.0`) on this page, or
     /// `None` when no tile on this page runs Direct passes.
     pub direct_extent: Option<[u32; 2]>,
+    /// Shared `ScratchPool::primary` reservation for a cohort page whose waiting/delayed tiles
+    /// still carry `sigma > SMALL_SIGMA_MAX` while active tiles on this frame are Small-tier.
+    pub cohort_direct_reserve: Option<[u32; 2]>,
     /// Packed reduced-resolution tiles `(tile_slot_idx, [rx, ry], [red_w, red_h])` for Reduced
     /// tiles (`sigma > 3.0`) on this page, and their bucketed extent.
     pub reduced_tiles: Vec<(usize, [u32; 2], [u32; 2])>,
@@ -107,7 +110,7 @@ impl BlurAtlasPlan {
             });
         };
         for p in &self.pages {
-            if let Some(d) = p.direct_extent {
+            if let Some(d) = p.direct_extent.or(p.cohort_direct_reserve) {
                 grow(&mut primary, d);
             }
             if let Some(r) = p.reduced_extent {
@@ -308,6 +311,7 @@ pub fn pack_depth_pages(items: &[PackInput], depth: u16, max_dim: u32) -> Vec<Pa
             tiles,
             cohort_slots: Vec::new(),
             direct_extent: None,
+            cohort_direct_reserve: None,
             reduced_tiles: Vec::new(),
             reduced_extent: None,
         });

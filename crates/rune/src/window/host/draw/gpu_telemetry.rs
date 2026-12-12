@@ -9,6 +9,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rune_render::gpu_timer::TimerPollMode;
+
 use crate::time::Instant;
 
 use super::super::Host;
@@ -137,11 +139,28 @@ pub(in crate::window::host) fn build_gpu_meta(
     }
 }
 
-/// Non-blockingly polls completed GPU timestamps and stashes them on [`WindowGpuTelemetry`] so
-/// they are delivered cleanly right after `frame_scope.end()` in [`deliver_post_frame_telemetry`].
-fn poll_and_stash_gpu_times(host: &mut Host) {
+/// Selects the post-frame GPU timestamp poll mode after `Queue::submit` and `FrameStageScope::end`.
+///
+/// `Queue::submit` already runs `wgpu-core`'s `device.maintain(Poll)`, which fires completed DX12
+/// `map_async` callbacks. Calling a second `device.poll(Poll)` right after triggers a `4-9 ms`
+/// post-poll `Submit` penalty on Intel DX12, so DX12 harvests already-signaled callbacks whenever
+/// at least one ring slot is idle and falls back to `PollDevice` only if all 4 slots are occupied.
+/// Metal keeps `PollDevice` to wake `on_submitted_work_done` for `deferred_resolve`.
+#[inline]
+const fn post_frame_timer_poll_mode(backend: wgpu::Backend, has_idle_slot: bool) -> TimerPollMode {
+    match backend {
+        wgpu::Backend::Dx12 if has_idle_slot => TimerPollMode::HarvestSignalsOnly,
+        _ => TimerPollMode::PollDevice,
+    }
+}
+
+/// Non-blockingly harvests or polls completed GPU timestamps according to `mode` and stashes them
+/// on [`WindowGpuTelemetry`] for delivery in [`deliver_post_frame_telemetry`].
+fn poll_and_stash_gpu_times(host: &mut Host, mode: TimerPollMode) {
     let completed = match host.gpu.as_mut() {
-        Some((gpu, renderer)) => renderer.poll_gpu_timer(&gpu.device, &gpu.queue, gpu.is_lost()),
+        Some((gpu, renderer)) => {
+            renderer.poll_gpu_timer_with_mode(&gpu.device, &gpu.queue, gpu.is_lost(), mode)
+        }
         None => return,
     };
     if completed.is_empty() {
@@ -194,7 +213,9 @@ pub(in crate::window::host) fn begin_gpu_frame_telemetry(host: &mut Host, has_po
     if let Some(t) = host.gpu_telemetry.as_deref_mut() {
         t.pending_frame_stats = None;
     }
-    poll_and_stash_gpu_times(host);
+    // Inside `FrameStage::Encode` before `Queue::submit`: harvest pre-signaled callbacks only so
+    // encoding never invokes `device.poll(Poll)` on any backend.
+    poll_and_stash_gpu_times(host, TimerPollMode::HarvestSignalsOnly);
     if let Some((gpu, renderer)) = host.gpu.as_mut() {
         renderer.reset_frame_draw_stats();
         let _ = renderer.begin_gpu_timer(&gpu.device, &gpu.queue, seq, has_post_passes);
@@ -302,14 +323,18 @@ pub(in crate::window::host) fn deliver_post_frame_telemetry(
         }
         return;
     };
-    if let Some((gpu, renderer)) = host.gpu.as_mut() {
-        if encoded.is_some() {
-            renderer.finish_gpu_timer_submit(&gpu.queue);
-        } else {
-            renderer.abort_gpu_timer();
+    let poll_mode = match host.gpu.as_mut() {
+        Some((gpu, renderer)) => {
+            if encoded.is_some() {
+                renderer.finish_gpu_timer_submit(&gpu.queue);
+            } else {
+                renderer.abort_gpu_timer();
+            }
+            post_frame_timer_poll_mode(gpu.backend(), renderer.gpu_timer_has_idle_slot())
         }
-    }
-    poll_and_stash_gpu_times(host);
+        None => TimerPollMode::HarvestSignalsOnly,
+    };
+    poll_and_stash_gpu_times(host, poll_mode);
     let Some(telemetry) = host.gpu_telemetry.as_deref_mut() else {
         return;
     };
@@ -336,5 +361,54 @@ pub(in crate::window::host) fn deliver_post_frame_telemetry(
     }
     if let Some(stats) = frame_stats {
         host.frame_reports.set_gpu_stats(stats);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune_render::gpu_timer::TimerPollMode;
+
+    use super::{WindowGpuTelemetry, post_frame_timer_poll_mode};
+
+    #[test]
+    fn post_frame_timer_poll_mode_skips_dx12_device_poll_until_ring_saturates() {
+        assert_eq!(
+            post_frame_timer_poll_mode(wgpu::Backend::Dx12, true),
+            TimerPollMode::HarvestSignalsOnly
+        );
+        assert_eq!(
+            post_frame_timer_poll_mode(wgpu::Backend::Dx12, false),
+            TimerPollMode::PollDevice
+        );
+        for backend in [
+            wgpu::Backend::Metal,
+            wgpu::Backend::Vulkan,
+            wgpu::Backend::Gl,
+            wgpu::Backend::BrowserWebGpu,
+            wgpu::Backend::Noop,
+        ] {
+            assert_eq!(
+                post_frame_timer_poll_mode(backend, true),
+                TimerPollMode::PollDevice
+            );
+            assert_eq!(
+                post_frame_timer_poll_mode(backend, false),
+                TimerPollMode::PollDevice
+            );
+        }
+    }
+
+    #[test]
+    fn telemetry_splits_layer_and_effect_whole_reasons_from_reordered() {
+        let mut t = WindowGpuTelemetry::new();
+        t.damage.record_frame(100, Some("reordered"));
+        t.damage.record_frame(100, Some("layer"));
+        t.damage.record_frame(100, Some("backdrop blur"));
+        t.damage.record_frame(100, Some("effect"));
+        t.damage.record_frame(100, Some("surface"));
+        let wr = t.damage_snapshot().whole_reasons;
+        assert_eq!(wr.reordered, 1);
+        assert_eq!(wr.layer_or_effect, 4);
+        assert_eq!(wr.total(), 5);
     }
 }

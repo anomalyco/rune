@@ -153,8 +153,12 @@ pub(super) enum Mode {
     /// It pans viewport `scroll` along one axis. `origin` records whether `press_down` ran or
     /// the pan resumed from `Mode::Caught` (with optional `FlingBoost`).
     Pan { scroll: NodeId, horizontal: bool, origin: PanOrigin },
-    /// A long press opened the menu under it: it lifts on nothing.
+    /// A long press opened the menu under it: it lifts on nothing unless the finger drags past
+    /// `TOUCH_SLOP` after selecting text, transitioning into `Mode::SelectDrag`.
     Menu,
+    /// A long press selected text and the finger kept dragging past `TOUCH_SLOP` to widen or
+    /// narrow the selection across words, lines, and selection groups.
+    SelectDrag,
 }
 
 impl Mode {
@@ -170,7 +174,8 @@ impl Mode {
             | Mode::Edge { .. }
             | Mode::Cancelled
             | Mode::Absorbed
-            | Mode::Menu => None,
+            | Mode::Menu
+            | Mode::SelectDrag => None,
         }
     }
 
@@ -196,7 +201,10 @@ impl Mode {
     /// Active (or cancelled/absorbed) edge swipes ignore a second finger so a stray contact cannot
     /// abort a back/drawer drag; an unclaimed `Pending`/`Caught` edge candidate is discarded on pinch.
     pub(super) fn pinch_eligible(self) -> bool {
-        !matches!(self, Mode::WindowDragging | Mode::Edge { .. } | Mode::Cancelled | Mode::Absorbed | Mode::Menu)
+        !matches!(
+            self,
+            Mode::WindowDragging | Mode::Edge { .. } | Mode::Cancelled | Mode::Absorbed | Mode::Menu | Mode::SelectDrag
+        )
     }
 }
 
@@ -250,14 +258,18 @@ impl TouchState {
     #[inline]
     pub(super) fn in_menu(&self) -> bool { matches!(self, Self::Single(f) if f.mode == Mode::Menu) }
 
+    #[inline]
+    pub(super) fn in_select_drag(&self) -> bool { matches!(self, Self::Single(f) if f.mode == Mode::SelectDrag) }
+
     /// Whether lifting the current touch must suppress web DOM focus activation: a long-press
-    /// menu (`Mode::Menu`), a touch that caught a coasting/rebounding viewport without pressing, a
-    /// pending press cancelled by a second finger, or remaining fingers draining after multi-touch.
+    /// menu (`Mode::Menu`), a hold-drag text selection (`Mode::SelectDrag`), a touch that caught
+    /// a coasting/rebounding viewport without pressing, a pending press cancelled by a second
+    /// finger, or remaining fingers draining after multi-touch.
     #[inline]
     pub(super) fn suppresses_activation(&self) -> bool {
         matches!(
             self,
-            Self::Single(f) if f.mode == Mode::Menu || !f.mode.has_press()
+            Self::Single(f) if matches!(f.mode, Mode::Menu | Mode::SelectDrag) || !f.mode.has_press()
         ) || matches!(self, Self::Draining(_) | Self::PostPinch(_))
     }
 
@@ -303,15 +315,24 @@ impl TouchState {
         }
         Some((f.origin, dx.abs() > dy.abs(), scroll))
     }
+
+    /// Whether finger `id` is in `Mode::Menu` and has moved past `TOUCH_SLOP` from its hold
+    /// origin so `touch.rs` can supply `SlopResolution::select_drag`.
+    #[inline]
+    pub(super) fn single_menu_select_query(&self, id: u64, pos: (f32, f32)) -> bool {
+        let Self::Single(f) = *self else { return false };
+        f.id == id && f.mode == Mode::Menu && (pos.0 - f.origin.0).hypot(pos.1 - f.origin.1) > TOUCH_SLOP
+    }
 }
 
-/// Read-only facts queried by `touch.rs` when a `Mode::Pending` finger crosses `TOUCH_SLOP`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Read-only facts queried by `touch.rs` when a finger crosses `TOUCH_SLOP`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SlopResolution {
     pub(super) press_drags: bool,
     pub(super) drag_axis: Option<bool>,
     pub(super) across: Option<NodeId>,
     pub(super) claim: Option<NodeId>,
+    pub(super) select_drag: bool,
 }
 
 /// Events fed into [`step_touch`].
@@ -346,6 +367,9 @@ pub(super) enum TouchEffect {
     CancelPointer,
     EdgeDrag { node: NodeId, edge: crate::SwipeEdge, phase: crate::Phase, origin: (f32, f32), pos: (f32, f32), cancelled: bool },
     CommitHold { origin: (f32, f32) },
+    BeginHoldSelectionDrag,
+    MoveHoldSelectionDrag((f32, f32)),
+    EndHoldSelectionDrag { pos: (f32, f32), cancelled: bool },
     EmitTouchWheel { dx: f32, dy: f32, mid: (f32, f32), hit: (f32, f32), phase: GesturePhase, cancelled: bool },
     EmitMagnify { delta: f32, mid: (f32, f32), hit: (f32, f32), phase: GesturePhase, cancelled: bool },
     EmitRotate { degrees: f32, mid: (f32, f32), hit: (f32, f32), phase: GesturePhase, cancelled: bool },
@@ -428,7 +452,8 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
                 | Mode::Cancelled
                 | Mode::Absorbed
                 | Mode::Pan { .. }
-                | Mode::Menu => {
+                | Mode::Menu
+                | Mode::SelectDrag => {
                     *state = TouchState::Single(f);
                     Effects::none()
                 }
@@ -548,7 +573,7 @@ fn step_single_move(
         effects.push(edge_drag(node, swipe_edge, crate::Phase::Down, f.origin, f.origin, false));
     } else if past_slop && let Mode::Pending { scroll, tap_focus, .. } = f.mode {
         let horizontal_bias = dx.abs() > dy.abs();
-        let res = slop.unwrap_or(SlopResolution { press_drags: false, drag_axis: None, across: None, claim: None });
+        let res = slop.unwrap_or_default();
         if res.press_drags && res.drag_axis.is_none_or(|want_x| want_x == horizontal_bias) {
             effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
             f.mode = Mode::Drag;
@@ -622,6 +647,9 @@ fn step_single_move(
             effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
             f.mode = Mode::Absorbed;
         }
+    } else if past_slop && f.mode == Mode::Menu && slop.is_some_and(|res| res.select_drag) {
+        f.mode = Mode::SelectDrag;
+        effects.push(TouchEffect::BeginHoldSelectionDrag);
     }
     // Keep cumulative travel from `f.origin` without subtracting `TOUCH_SLOP` so direct finger
     // panning preserves exact 1:1 offset and rubber-band alignment (`offset == origin - dy`).
@@ -637,6 +665,7 @@ fn step_single_move(
         Mode::Pan { scroll, .. } => effects.push(TouchEffect::PanMove { scroll, along }),
         Mode::Drag => effects.push(TouchEffect::PointerMove(pos)),
         Mode::Edge { node, edge } => effects.push(edge_drag(node, edge, crate::Phase::Move, f.origin, pos, false)),
+        Mode::SelectDrag => effects.push(TouchEffect::MoveHoldSelectionDrag(pos)),
         Mode::Pending { .. }
         | Mode::MultiPending { .. }
         | Mode::Caught { .. }
@@ -701,6 +730,11 @@ fn step_single_end(
     }
     if !f.mode.has_press() {
         effects.push(TouchEffect::PointerLeave);
+        return effects;
+    }
+    if f.mode == Mode::SelectDrag {
+        effects.push(TouchEffect::EndHoldSelectionDrag { pos, cancelled });
+        effects.push(if cancelled { TouchEffect::CancelPointer } else { TouchEffect::ReleaseWithoutClick });
         return effects;
     }
     if cancelled || f.mode == Mode::WindowDragging {

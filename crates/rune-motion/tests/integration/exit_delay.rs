@@ -163,18 +163,82 @@ fn reinsert_while_waiting_cancels_exit_cleanly() {
 #[test]
 fn removing_while_entering_ignores_exit_delay() {
     let mut s = scene();
-    let mid = NodeId(1);
-    s.insert(mid, spec(), Mount::Animated);
+    let delayed = NodeId(1);
+    let plain = NodeId(2);
+    s.insert(delayed, spec(), Mount::Animated);
+    s.insert(plain, spec(), Mount::Animated);
     s.frame_at(0.05);
-    let before = s.presented(mid).unwrap().opacity;
+    let before = s.presented(delayed).unwrap().opacity;
     assert!(before > 0.0 && before < 1.0, "mid-entrance: {before}");
+    assert!((s.presented(plain).unwrap().opacity - before).abs() < 1e-6);
 
-    s.remove_delayed(mid, 0.3);
+    s.remove_delayed(delayed, 0.3);
+    s.remove(plain);
     assert_eq!(s.store().waiting_until(), None, "mid-entrance removal ignores exit_delay");
-    s.frame_at(0.08);
-    assert!(s.presented(mid).unwrap().opacity < before, "starts fading right away");
+    assert_eq!(s.phase(delayed), Some(Phase::Exiting { generation: 1 }));
+    assert_eq!(s.phase(plain), Some(Phase::Exiting { generation: 1 }));
 
-    let unseen = NodeId(2);
+    // Skipping the exit delay matches plain `remove` frame for frame, preserving incoming spring
+    // velocity through the brief C1 turnaround (~20 ms) before fading monotonically to retirement
+    // well ahead of the skipped 0.3 s delay.
+    let mut prev_opacity = before;
+    let mut turning_down = false;
+    let mut fell_below_before = None;
+    let mut retired_at = None;
+    for step in 0..180 {
+        let now = 0.05 + step as f64 / HZ;
+        let (delayed_exited, plain_exited) = {
+            let out = s.frame_at(now);
+            (out.exited.contains(&delayed), out.exited.contains(&plain))
+        };
+        assert_eq!(
+            delayed_exited,
+            plain_exited,
+            "t={now}: delayed and plain mid-entrance exits retire on the same frame"
+        );
+        match (s.presented(delayed), s.presented(plain)) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.phase, b.phase, "t={now}: phase mismatch");
+                assert!((a.rect.y - b.rect.y).abs() < 1e-5, "t={now}: y {} vs {}", a.rect.y, b.rect.y);
+                assert!((a.opacity - b.opacity).abs() < 1e-5, "t={now}: opacity {} vs {}", a.opacity, b.opacity);
+                assert!((a.transform.scale.x - b.transform.scale.x).abs() < 1e-5, "t={now}: scale mismatch");
+                if step > 0 {
+                    if a.opacity < prev_opacity {
+                        turning_down = true;
+                    } else if turning_down {
+                        assert!(
+                            a.opacity <= prev_opacity + 1e-6,
+                            "t={now}: opacity climbed back from {prev_opacity} to {} after turnaround",
+                            a.opacity
+                        );
+                    }
+                    if fell_below_before.is_none() && a.opacity < before - 1e-3 {
+                        fell_below_before = Some(now);
+                    }
+                }
+                prev_opacity = a.opacity;
+            }
+            (None, None) => {
+                assert!(
+                    delayed_exited && plain_exited,
+                    "t={now}: retirement frame reports both nodes in exited"
+                );
+                retired_at = Some(now);
+                break;
+            }
+            (a, b) => panic!("t={now}: presence diverged: delayed={a:?} plain={b:?}"),
+        }
+    }
+    assert!(turning_down, "exiting spring reversed cleanly past C1 turnaround");
+    let fell_below = fell_below_before.expect("opacity dropped below mid-entrance snapshot");
+    assert!(fell_below < 0.15, "dropped below removal opacity promptly after turnaround: {fell_below}");
+    let retired = retired_at.expect("both mid-entrance exits retired");
+    assert!(retired < 0.05 + 0.3, "retired before the skipped 0.3 s delay would have ended: {retired}");
+    assert!(!s.contains(delayed) && !s.contains(plain), "both nodes retired");
+    assert_eq!(s.store().waiting_until(), None);
+
+    let mut s = scene();
+    let unseen = NodeId(3);
     s.insert_delayed(unseen, spec(), Mount::Animated, 0.3);
     s.frame_at(0.1);
     s.remove_delayed(unseen, 0.3);

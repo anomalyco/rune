@@ -30,6 +30,7 @@ test-gpu-counters = ["wgpu/counters"]
 
 [dependencies]
 bytemuck = { workspace = true }
+procwatch = { workspace = true }
 rune-core = { workspace = true }
 # `health::poll` lives there, below every crate that waits on the GPU.
 rune-staging = { workspace = true }

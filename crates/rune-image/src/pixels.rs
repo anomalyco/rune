@@ -45,6 +45,16 @@ impl FrameData {
         }
     }
 
+    pub(crate) fn opaque(&self) -> bool {
+        match self {
+            FrameData::Empty | FrameData::Rgba(..) | FrameData::SharedRgba(..) => false,
+            FrameData::Mips(decoded) => decoded.opaque,
+            FrameData::GpuOnly { handle, decoded } => {
+                decoded.as_ref().map_or(handle.meta.opaque, |d| d.opaque)
+            }
+        }
+    }
+
     /// Borrows tightly packed `w × h × 4` RGBA8 bytes for `(level, frame)` when present and matching.
     pub(crate) fn slice(&self, level: usize, frame: usize, w: u32, h: u32) -> Option<&[u8]> {
         let need = rgba_byte_len(w, h)?;

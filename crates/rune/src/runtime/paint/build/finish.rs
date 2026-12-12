@@ -234,10 +234,7 @@ impl RuntimeCore {
                 clip = intersect(r, clip);
             }
             if self.paint.row_mask_at(i) >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
-                let inset = self.fold_lift_clip_top(i);
-                if inset > 0.0 {
-                    clip[1] = clip[1].max((r[1] + inset * sc * s).floor());
-                }
+                clip[1] = clip[1].max(self.fold_lift_clip_top_px(i, r, sc * s));
             }
             let n = &self.tree.nodes[i];
             let mut dy = pinh.dy;
@@ -247,6 +244,7 @@ impl RuntimeCore {
             if let Some(crate::el::PaintContain::Origin(o)) = n.vis.cold.get().and_then(|c| c.paint_contain) {
                 next_cold.contain_at(&mut next_rigid, o);
             }
+            let mut scroll_drawn_y = None;
             if n.scroll.is_some()
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
             {
@@ -255,6 +253,7 @@ impl RuntimeCore {
                 let exact_f64 = offset + f64::from(st.slack.height());
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
+                scroll_drawn_y = Some(drawn);
                 let drawn32 = drawn as f32;
                 let wide = drawn != f64::from(drawn32)
                     || drawn.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
@@ -298,7 +297,7 @@ impl RuntimeCore {
             let baked_scroll = self.tree.has_retained_layer
                 && self.apply_baked_retained_fallback_scroll(i, s, &mut dx, &mut dy, &mut next_rigid, &mut next_cold);
             if !baked_scroll {
-                self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, s);
+                self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, scroll_drawn_y, s);
             }
             let n = &self.tree.nodes[i];
             if open_cache && sc > 1e-4 {

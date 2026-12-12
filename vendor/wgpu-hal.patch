@@ -37,7 +37,7 @@ index 621eea4..73f87a1 100644
          })
      }
 diff --git a/src/dx12/command.rs b/src/dx12/command.rs
-index 9e90e26..0949e9d 100644
+index 9e90e26..42d0d3e 100644
 --- a/src/dx12/command.rs
 +++ b/src/dx12/command.rs
 @@ -1,6 +1,7 @@
@@ -50,7 +50,7 @@ index 9e90e26..0949e9d 100644
  use windows::{
      core::Interface as _,
      Win32::{
-@@ -19,6 +20,377 @@ use crate::{
+@@ -19,6 +20,386 @@ use crate::{
      AccelerationStructureEntries, CommandEncoder as _,
  };
 
@@ -79,6 +79,8 @@ index 9e90e26..0949e9d 100644
 +const FREE_BARRIER_BATCH_RETAIN: usize = 8;
 +/// PCI vendor ID for NVIDIA GPUs (`0x10DE`).
 +const NVIDIA_VENDOR_ID: u32 = 0x10de;
++/// PCI vendor ID for Intel GPUs (`0x8086`).
++const INTEL_VENDOR_ID: u32 = 0x8086;
 +
 +#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 +pub(super) struct AllocatorPeak {
@@ -127,7 +129,7 @@ index 9e90e26..0949e9d 100644
 +/// `ID3D12CommandAllocator`.
 +///
 +/// `ID3D12CommandAllocator::Reset` intentionally retains its high-water-mark
-+/// allocation forever. On Intel/AMD/WARP, releasing all encoder-owned
++/// allocation forever. On AMD/WARP, releasing all encoder-owned
 +/// command-list references and the allocator lets the driver return that memory
 +/// (`Queue::submit` clears its `temp_lists` scratch slot right after
 +/// `ExecuteCommandLists` returns).
@@ -137,9 +139,16 @@ index 9e90e26..0949e9d 100644
 +/// 0 bytes, and creating the replacement before dropping the old allocator
 +/// raises peak `WC32` commit (+5.6 MiB measured on RTX 5070 Ti), so
 +/// `AllocatorTrimState::for_vendor(0x10DE)` starts in [`Self::Disabled`].
++///
++/// On Intel D3D12 (`vendor_id == 0x8086`), destroying and recreating
++/// `ID3D12CommandAllocator` and clearing `free_lists` mid-session triggers
++/// `9-31 ms` synchronous WDDM `D3DKMTCreateAllocation`/`D3DKMTDestroyAllocation`
++/// stalls on Intel Gen9.5+ UMA every 16 cooled frames after any 1 Hz spike, so
++/// `AllocatorTrimState::for_vendor(0x8086)` also starts in [`Self::Disabled`].
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(super) enum AllocatorTrimState {
-+    /// Adapter's command-allocator backing pool does not shrink on drop (NVIDIA `WC32`).
++    /// Adapter's command-allocator backing pool should not be recreated mid-session
++    /// (NVIDIA `WC32` monotonic ring, Intel UMA synchronous WDDM alloc/destroy stalls).
 +    Disabled,
 +    /// Normal steady-state or growing usage: reuse the current allocator.
 +    Steady { peak: AllocatorPeak },
@@ -174,7 +183,7 @@ index 9e90e26..0949e9d 100644
 +
 +impl AllocatorTrimState {
 +    pub(super) fn for_vendor(vendor_id: u32) -> Self {
-+        if vendor_id == NVIDIA_VENDOR_ID {
++        if matches!(vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
 +            Self::Disabled
 +        } else {
 +            Self::default()
@@ -428,7 +437,7 @@ index 9e90e26..0949e9d 100644
  fn make_box(origin: &wgt::Origin3d, size: &crate::CopyExtent) -> Direct3D12::D3D12_BOX {
      Direct3D12::D3D12_BOX {
          left: origin.x,
-@@ -75,6 +447,7 @@ impl Drop for super::CommandEncoder {
+@@ -75,6 +456,7 @@ impl Drop for super::CommandEncoder {
      fn drop(&mut self) {
          use crate::CommandEncoder;
          unsafe { self.discard_encoding() }
@@ -436,7 +445,7 @@ index 9e90e26..0949e9d 100644
 
          let mut rtv_pool = self.rtv_pool.lock();
          for handle in self.temp_rtv_handles.drain(..) {
-@@ -87,8 +460,186 @@ impl Drop for super::CommandEncoder {
+@@ -87,8 +469,186 @@ impl Drop for super::CommandEncoder {
  }
 
  impl super::CommandEncoder {
@@ -624,7 +633,7 @@ index 9e90e26..0949e9d 100644
          self.pass.kind = kind;
          if let Some(label) = label {
              let (wide_label, size) = self.temp.prepare_marker(label);
-@@ -103,10 +654,14 @@ impl super::CommandEncoder {
+@@ -103,10 +663,14 @@ impl super::CommandEncoder {
                  Some(self.shared.sampler_heap.heap().clone()),
              ])
          };
@@ -640,7 +649,7 @@ index 9e90e26..0949e9d 100644
          unsafe { list.SetDescriptorHeaps(&[]) };
          if self.pass.has_label {
              unsafe { list.EndEvent() };
-@@ -115,8 +670,11 @@ impl super::CommandEncoder {
+@@ -115,8 +679,11 @@ impl super::CommandEncoder {
      }
 
      unsafe fn prepare_vertex_buffers(&mut self) {
@@ -653,7 +662,7 @@ index 9e90e26..0949e9d 100644
              let index = self.pass.dirty_vertex_buffers.trailing_zeros();
              self.pass.dirty_vertex_buffers ^= 1 << index;
              unsafe {
-@@ -188,8 +746,14 @@ impl super::CommandEncoder {
+@@ -188,8 +755,14 @@ impl super::CommandEncoder {
      fn update_root_elements(&mut self) {
          use super::PassKind as Pk;
 
@@ -669,7 +678,7 @@ index 9e90e26..0949e9d 100644
              let index = self.pass.dirty_root_elements.trailing_zeros();
              self.pass.dirty_root_elements ^= 1 << index;
 
-@@ -383,70 +947,189 @@ impl super::CommandEncoder {
+@@ -383,70 +956,189 @@ impl super::CommandEncoder {
 
          (t, buffer)
      }
@@ -820,10 +829,10 @@ index 9e90e26..0949e9d 100644
          }
 +    }
 +}
-
++
 +impl crate::CommandEncoder for super::CommandEncoder {
 +    type A = super::Api;
-+
+
 +    unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
 +        debug_assert!(matches!(self.encoding, EncodingState::Idle));
          // Ensure clean state even if the last encoding did not complete normally.
@@ -902,7 +911,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
-@@ -494,14 +1177,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -494,14 +1186,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
 
@@ -918,7 +927,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn transition_textures<'a, T>(&mut self, barriers: T)
-@@ -593,26 +1269,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -593,26 +1278,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
 
@@ -956,7 +965,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn copy_buffer_to_buffer<T>(
-@@ -623,8 +1301,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -623,8 +1310,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::BufferCopy>,
      {
@@ -970,7 +979,7 @@ index 9e90e26..0949e9d 100644
              unsafe {
                  list.CopyBufferRegion(
                      &dst.resource,
-@@ -634,6 +1316,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -634,6 +1325,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      r.size.get(),
                  )
              };
@@ -981,7 +990,7 @@ index 9e90e26..0949e9d 100644
          }
      }
 
-@@ -646,9 +1332,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -646,9 +1341,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::TextureCopy>,
      {
@@ -997,7 +1006,7 @@ index 9e90e26..0949e9d 100644
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
                  Type: Direct3D12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-@@ -664,18 +1355,70 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -664,18 +1364,70 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  },
              };
 
@@ -1079,7 +1088,7 @@ index 9e90e26..0949e9d 100644
          }
      }
 
-@@ -688,8 +1431,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -688,8 +1440,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          T: Iterator<Item = crate::BufferTextureCopy>,
      {
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
@@ -1092,7 +1101,7 @@ index 9e90e26..0949e9d 100644
              let is_offset_aligned = naive_copy_region.buffer_layout.offset % offset_alignment == 0;
              let (final_copy_region, src) = if is_offset_aligned {
                  (naive_copy_region, src)
-@@ -715,7 +1462,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -715,7 +1471,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  (intermediate_to_dst_region, intermediate_buf)
              };
 
@@ -1101,7 +1110,7 @@ index 9e90e26..0949e9d 100644
 
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-@@ -744,7 +1491,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -744,7 +1500,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      Some(&src_box),
                  )
              };
@@ -1111,7 +1120,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn copy_texture_to_buffer<T>(
-@@ -760,7 +1509,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -760,7 +1518,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                              src: &super::Texture,
                              dst: &super::Buffer,
                              r: crate::BufferTextureCopy| {
@@ -1120,7 +1129,7 @@ index 9e90e26..0949e9d 100644
 
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-@@ -781,11 +1530,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -781,11 +1539,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe {
                  list.CopyTextureRegion(&dst_location, 0, 0, 0, &src_location, Some(&src_box))
              };
@@ -1136,7 +1145,7 @@ index 9e90e26..0949e9d 100644
              let is_offset_aligned = r.buffer_layout.offset % offset_alignment == 0;
              if is_offset_aligned {
                  copy_aligned(self, src, dst, r)
-@@ -816,24 +1569,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -816,24 +1578,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
@@ -1175,7 +1184,7 @@ index 9e90e26..0949e9d 100644
                  &set.raw,
                  Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP,
                  index,
-@@ -845,9 +1607,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -845,9 +1616,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          acceleration_structure: &super::AccelerationStructure,
          buf: &super::Buffer,
      ) {
@@ -1190,7 +1199,7 @@ index 9e90e26..0949e9d 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -874,8 +1639,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -874,8 +1648,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          offset: wgt::BufferAddress,
          _stride: wgt::BufferSize,
      ) {
@@ -1203,7 +1212,7 @@ index 9e90e26..0949e9d 100644
                  &set.raw,
                  set.raw_ty,
                  range.start,
-@@ -893,6 +1661,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -893,6 +1670,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
          desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
      ) -> Result<(), crate::DeviceError> {
          unsafe { self.begin_pass(super::PassKind::Render, desc.label) };
@@ -1213,7 +1222,7 @@ index 9e90e26..0949e9d 100644
 
          // Start timestamp if any (before all other commands but after debug marker)
          if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
-@@ -950,7 +1721,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -950,7 +1730,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          });
 
@@ -1222,7 +1231,7 @@ index 9e90e26..0949e9d 100644
          unsafe {
              list.OMSetRenderTargets(
                  desc.color_attachments.len() as u32,
-@@ -1044,7 +1815,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1044,7 +1824,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
      unsafe fn end_render_pass(&mut self) {
          if !self.pass.resolves.is_empty() {
@@ -1234,7 +1243,7 @@ index 9e90e26..0949e9d 100644
              self.temp.barriers.clear();
 
              // All the targets are expected to be in `COLOR_TARGET` state,
-@@ -1214,29 +1988,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1214,29 +1997,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn insert_debug_marker(&mut self, label: &str) {
@@ -1281,7 +1290,7 @@ index 9e90e26..0949e9d 100644
 
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
-@@ -1274,7 +2059,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1274,7 +2068,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
              Format: auxil::dxgi::conv::map_index_format(format),
          };
 
@@ -1292,7 +1301,7 @@ index 9e90e26..0949e9d 100644
      }
      unsafe fn set_vertex_buffer<'a>(
          &mut self,
-@@ -1288,6 +2075,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1288,6 +2084,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth_range: Range<f32>) {
@@ -1302,7 +1311,7 @@ index 9e90e26..0949e9d 100644
          let raw_vp = Direct3D12::D3D12_VIEWPORT {
              TopLeftX: rect.x,
              TopLeftY: rect.y,
-@@ -1296,32 +2086,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1296,32 +2095,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
              MinDepth: depth_range.start,
              MaxDepth: depth_range.end,
          };
@@ -1346,7 +1355,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn draw(
-@@ -1332,13 +2119,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1332,13 +2128,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
      ) {
          unsafe { self.prepare_draw(first_vertex as i32, first_instance) };
@@ -1369,7 +1378,7 @@ index 9e90e26..0949e9d 100644
          }
      }
      unsafe fn draw_indexed(
-@@ -1350,14 +2139,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1350,14 +2148,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
      ) {
          unsafe { self.prepare_draw(base_vertex, first_instance) };
@@ -1394,7 +1403,7 @@ index 9e90e26..0949e9d 100644
          }
      }
      unsafe fn draw_mesh_tasks(
-@@ -1367,8 +2158,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1367,8 +2167,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
          group_count_z: u32,
      ) {
          self.prepare_dispatch([group_count_x, group_count_y, group_count_z]);
@@ -1407,7 +1416,7 @@ index 9e90e26..0949e9d 100644
          unsafe {
              cmd_list6.DispatchMesh(group_count_x, group_count_y, group_count_z);
          }
-@@ -1393,16 +2186,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1393,16 +2195,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe { self.prepare_draw(0, 0) };
          }
 
@@ -1429,7 +1438,7 @@ index 9e90e26..0949e9d 100644
                  cmd_signature,
                  draw_count,
                  &buffer.resource,
-@@ -1432,16 +2228,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1432,16 +2237,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe { self.prepare_draw(0, 0) };
          }
 
@@ -1451,7 +1460,7 @@ index 9e90e26..0949e9d 100644
                  cmd_signature,
                  draw_count,
                  &buffer.resource,
-@@ -1458,9 +2257,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1458,9 +2266,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          draw_count: u32,
      ) {
          self.prepare_dispatch([0; 3]);
@@ -1466,7 +1475,7 @@ index 9e90e26..0949e9d 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1476,15 +2277,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1476,15 +2286,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          unsafe { self.prepare_draw(0, 0) };
@@ -1493,7 +1502,7 @@ index 9e90e26..0949e9d 100644
          }
      }
      unsafe fn draw_indexed_indirect_count(
-@@ -1496,15 +2299,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1496,15 +2308,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          unsafe { self.prepare_draw(0, 0) };
@@ -1520,7 +1529,7 @@ index 9e90e26..0949e9d 100644
          }
      }
      unsafe fn draw_mesh_tasks_indirect_count(
-@@ -1516,9 +2321,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1516,9 +2330,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          self.prepare_dispatch([0; 3]);
@@ -1535,7 +1544,7 @@ index 9e90e26..0949e9d 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1558,7 +2365,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1558,7 +2374,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
@@ -1546,7 +1555,7 @@ index 9e90e26..0949e9d 100644
 
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
-@@ -1571,7 +2380,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1571,7 +2389,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
      unsafe fn dispatch_workgroups(&mut self, count @ [x, y, z]: [u32; 3]) {
          self.prepare_dispatch(count);
@@ -1557,7 +1566,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn dispatch_workgroups_indirect(
-@@ -1592,16 +2403,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1592,16 +2412,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              self.prepare_dispatch([0; 3]);
          }
 
@@ -1579,7 +1588,7 @@ index 9e90e26..0949e9d 100644
                  cmd_signature,
                  1,
                  &buffer.resource,
-@@ -1626,11 +2440,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1626,11 +2449,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
              >,
          >,
      {
@@ -1596,7 +1605,7 @@ index 9e90e26..0949e9d 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1794,10 +2611,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1794,10 +2620,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
          &mut self,
          _barriers: crate::AccelerationStructureBarrier,
      ) {
@@ -1612,7 +1621,7 @@ index 9e90e26..0949e9d 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1820,9 +2640,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1820,9 +2649,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          dst: &super::AccelerationStructure,
          copy: wgt::AccelerationStructureCopy,
      ) {
@@ -1627,7 +1636,7 @@ index 9e90e26..0949e9d 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1866,3 +2689,864 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1866,3 +2698,891 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unreachable!("Ray tracing pipelines not supported")
      }
  }
@@ -1930,8 +1939,8 @@ index 9e90e26..0949e9d 100644
 +        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
 +            return;
 +        };
-+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
-+        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
++        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`) and Intel (`0x8086`).
++        if matches!(encoder.shared.vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
 +            return;
 +        }
 +
@@ -2087,8 +2096,8 @@ index 9e90e26..0949e9d 100644
 +        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
 +            return;
 +        };
-+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
-+        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
++        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`) and Intel (`0x8086`).
++        if matches!(encoder.shared.vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
 +            return;
 +        }
 +
@@ -2176,27 +2185,54 @@ index 9e90e26..0949e9d 100644
 +    }
 +
 +    #[test]
-+    fn allocator_trim_disabled_on_nvidia_enabled_elsewhere() {
-+        let mut nv = AllocatorTrimState::for_vendor(NVIDIA_VENDOR_ID);
-+        assert_eq!(nv, AllocatorTrimState::Disabled);
-+        assert_eq!(
-+            nv.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
-+            AllocatorTrimEffect::ResetInPlace
-+        );
-+        for _ in 0..(COOLDOWN_RESETS * 2) {
++    fn allocator_trim_disabled_on_nvidia_and_intel_enabled_elsewhere() {
++        for vendor in [NVIDIA_VENDOR_ID, INTEL_VENDOR_ID] {
++            let mut state = AllocatorTrimState::for_vendor(vendor);
 +            assert_eq!(
-+                nv.step(AllocatorTrimEvent::Reset(stats(1, 1))),
++                state,
++                AllocatorTrimState::Disabled,
++                "vendor 0x{vendor:04x} should start with allocator trimming disabled"
++            );
++            assert_eq!(
++                state.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
 +                AllocatorTrimEffect::ResetInPlace
 +            );
++            for _ in 0..(COOLDOWN_RESETS * 2) {
++                assert_eq!(
++                    state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
++                    AllocatorTrimEffect::ResetInPlace
++                );
++            }
++            assert_eq!(state, AllocatorTrimState::Disabled);
 +        }
-+        assert_eq!(nv, AllocatorTrimState::Disabled);
 +
-+        for vendor in [0x8086_u32, 0x1002, 0x1414, 0x0000] {
++        for vendor in [0x1002_u32, 0x1414, 0x0000] {
++            let mut state = AllocatorTrimState::for_vendor(vendor);
 +            assert_eq!(
-+                AllocatorTrimState::for_vendor(vendor),
++                state,
 +                AllocatorTrimState::default(),
 +                "vendor 0x{vendor:04x} should keep allocator trimming enabled"
 +            );
++            assert_eq!(
++                state.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
++                AllocatorTrimEffect::ResetInPlace
++            );
++            assert!(matches!(state, AllocatorTrimState::Steady { .. }));
++            for cool in 1..COOLDOWN_RESETS {
++                assert_eq!(
++                    state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
++                    AllocatorTrimEffect::ResetInPlace
++                );
++                assert!(matches!(
++                    state,
++                    AllocatorTrimState::Cooling { cool_resets, .. } if cool_resets == cool
++                ));
++            }
++            assert_eq!(
++                state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
++                AllocatorTrimEffect::RecreateAllocator
++            );
++            assert!(matches!(state, AllocatorTrimState::Recreating { .. }));
 +        }
 +    }
 +

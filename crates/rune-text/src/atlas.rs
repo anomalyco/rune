@@ -108,8 +108,15 @@ impl AtlasGlyph {
     }
 }
 
-/// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction).
+/// Steady-state shelf pages for grayscale atlases (page 0 + one secondary page).
 pub(super) const MAX_STEADY_PAGES: usize = 2;
+/// Steady-state shelf pages for desktop LCD atlases (3× subpixel mask width: keeps active UI
+/// chrome warm on two surviving pages while recycling the coldest third page).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const MAX_STEADY_PAGES_LCD: usize = 3;
+/// Steady-state shelf pages for `wasm32` LCD atlases (keeps browser VRAM bounded).
+#[cfg(target_arch = "wasm32")]
+pub(super) const MAX_STEADY_PAGES_LCD: usize = MAX_STEADY_PAGES;
 /// Hard ceiling on total glyph atlas pages if a single frame or unframed loop overflows.
 #[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -256,6 +263,9 @@ pub struct Atlas {
     /// without horizontal shelf aliasing.
     pub(super) upload_gen: u64,
     pub(super) clock: u64,
+    /// Portion of `clock` bumps caused solely by single-page eviction or overflow-page creation;
+    /// `clock.wrapping_sub(page_clock)` advances only on global/non-page invalidations.
+    pub(super) page_clock: u64,
     pub(super) map: GlyphMap<Residency>,
     /// False only when no entry in `map` is GPU-only (`Residency::Pending`, `Filled`, or
     /// `GpuMask`), so a CPU row upload has nothing to refill or evict (`rows_uploaded`). Set by
@@ -444,6 +454,27 @@ impl Atlas {
         self.resets
     }
 
+    /// Global invalidation counter that excludes single-page evictions and overflow-page additions
+    /// (which are tracked per-page via [`Self::page_epoch`] / [`Self::page_gens`]).
+    #[doc(hidden)]
+    #[inline]
+    pub fn global_clock(&self) -> u64 {
+        self.clock.wrapping_sub(self.page_clock)
+    }
+
+    /// Snapshot of all per-page eviction generations (`0` for absent pages).
+    #[doc(hidden)]
+    #[inline]
+    pub fn page_gens(&self) -> [u64; MAX_OVERFLOW_PAGES] {
+        std::array::from_fn(|p| self.page_gen(p as u16))
+    }
+
+    /// Steady-state shelf page budget for the current smoothing mode.
+    #[inline]
+    pub(super) fn steady_pages(&self) -> usize {
+        if self.lcd { MAX_STEADY_PAGES_LCD } else { MAX_STEADY_PAGES }
+    }
+
     /// Number of glyphs and icons placed into the atlas since creation.
     pub fn rasterized(&self) -> u64 {
         self.rasterized
@@ -496,6 +527,7 @@ impl Atlas {
             page0_drained_rev: 0,
             upload_gen: 0,
             clock: 1,
+            page_clock: 0,
             map: GlyphMap::default(),
             outline_fills: false,
             lcd: false,
@@ -589,6 +621,31 @@ impl Atlas {
 
     pub(super) fn write_bordered_pixels(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
         self.write_bordered_pixels_inner(slot, px, cov);
+    }
+}
+
+impl TextSystem {
+    /// Like [`Self::emit_key`], excluding single-page atlas evictions and overflow-page additions
+    /// so callers tracking per-page generations (`PaintKeep`) invalidate only subtrees on evicted
+    /// pages instead of turning caching off window-wide.
+    #[doc(hidden)]
+    pub fn emit_key_global(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rune_motion::Fx::default();
+        (
+            self.atlas.global_clock(),
+            self.color_epoch,
+            self.shaped_epoch,
+            self.smoothing,
+            self.apple.pipeline(),
+            self.atlas.lcd,
+            self.subpixel_order(),
+            self.outline_gliding,
+        )
+            .hash(&mut h);
+        self.glide.map(f32::to_bits).hash(&mut h);
+        self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
+        h.finish()
     }
 }
 

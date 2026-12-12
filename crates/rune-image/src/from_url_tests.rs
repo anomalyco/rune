@@ -100,9 +100,11 @@ fn a_source_set_loads_the_narrowest_wide_enough_and_keeps_every_size() {
 fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let image_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-image/Cargo.toml");
+    let image_default = feature_list(&image_manifest, "default")
+        .expect("rune-image manifest must declare a default feature");
     assert!(
-        image_manifest.contains(r#"default = ["png", "svg"]"#),
-        "rune-image must enable png by default"
+        image_default.contains(&"png") && image_default.contains(&"svg"),
+        "rune-image must enable png and svg by default, got {image_default:?}"
     );
     assert!(
         image_manifest.contains(r#"png = ["dep:image", "dep:moxcms", "dep:png"]"#),

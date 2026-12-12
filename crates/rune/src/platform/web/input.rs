@@ -73,6 +73,19 @@ extern "C" {
     fn schedule_touch_hold_confirm(handle: &JsValue, attempt: u32);
     #[wasm_bindgen(js_name = cancelTouchHoldConfirm)]
     pub(super) fn cancel_touch_hold_confirm(handle: &JsValue);
+    #[wasm_bindgen(js_name = syncTouchHandles)]
+    pub(super) fn sync_touch_handles(
+        handle: &JsValue,
+        visible: bool,
+        sx: f32,
+        sy0: f32,
+        sy1: f32,
+        s_vis: bool,
+        ex: f32,
+        ey0: f32,
+        ey1: f32,
+        e_vis: bool,
+    );
     #[wasm_bindgen(js_name = supportsLiveTouchContextMenu)]
     fn supports_live_touch_context_menu() -> bool;
     #[wasm_bindgen(js_name = navigatorPlatformHint)]
@@ -97,6 +110,22 @@ pub(super) struct Mode<'a> {
     pub test_id_attr: &'a str, pub automation: bool, pub click_through_empty: bool, pub preserve_host_focus: bool,
 }
 
+/// Stable window owner identity for `sync_copy` cache keys (never a runtime memory address).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyOwner {
+    Main,
+    InCanvas(usize),
+}
+
+/// Cached O(1) stamp for `sync_copy` so steady frames skip `copy_text()` scans and allocations.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum CopyStamp {
+    #[default]
+    Unchecked,
+    Empty,
+    Active { owner: CopyOwner, rev: crate::runtime::web_a11y::CopyRevision },
+}
+
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _callback: Closure<dyn FnMut(String)>,
@@ -105,7 +134,7 @@ pub(super) struct Bridge {
     pub(super) control_click: bool,
     pub(super) mirror: crate::runtime::web_runtime::Mirror,
     a11y: crate::runtime::web_a11y::A11yMirror,
-    pub(super) copy_cache: String, pub(super) fit_height: bool, pub(super) document: bool,
+    pub(super) copy_cache: String, pub(super) copy_stamp: CopyStamp, pub(super) fit_height: bool, pub(super) document: bool,
     /// The page height and control focus the page last heard.
     page: Option<(f32, bool)>,
     /// The horizontal offsets and RTL flags the mirror's containers were last set to.
@@ -125,6 +154,7 @@ pub(super) struct Bridge {
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
     media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
+    pub(super) touch_selection: web_math::touch_selection::WebTouchSelectionState,
 }
 
 /// Consumes the raw browser `WheelEvent` metadata queued in `bridge.js` whose logical
@@ -169,10 +199,11 @@ impl Bridge {
         let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
-            mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
+            mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
-            preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty) }
+            preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
+            touch_selection: Default::default() }
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror.
@@ -187,6 +218,9 @@ impl Bridge {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
         sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime, m.enter_key_hint.map_or("", crate::EnterKeyHint::as_html));
+    }
+    pub(super) fn invalidate_copy_stamp(&mut self) {
+        self.copy_stamp = CopyStamp::Unchecked;
     }
     pub(super) fn sync_rune_focus_state(&mut self, focused: bool) {
         if self.preserve_host_focus && self.rune_focused != focused { self.rune_focused = focused; sync_rune_focus(&self.handle, focused); }
@@ -205,6 +239,31 @@ impl Running {
             Some(crate::runtime::TouchHoldCommand::Confirm(a)) => schedule_touch_hold_confirm(&self.input.handle, a.0),
             Some(crate::runtime::TouchHoldCommand::Cancel) => cancel_touch_hold_confirm(&self.input.handle),
             None => {}
+        }
+    }
+    pub(super) fn sync_touch_handles(&mut self, touch_select_active: bool) {
+        let was_dragging = self.input.touch_selection.is_dragging();
+        let (snapshot, hide_during_hold_drag) = {
+            let rt = self.app.rt();
+            (rt.touch_selection_snapshot(), rt.touch_in_select_drag())
+        };
+        let next = self.input.touch_selection.sync(snapshot, touch_select_active, hide_during_hold_drag);
+        if was_dragging && !self.input.touch_selection.is_dragging() {
+            self.app.touch_handle_release();
+        }
+        if let Some(pose) = next {
+            sync_touch_handles(
+                &self.input.handle,
+                pose.visible,
+                pose.start.x,
+                pose.start.top,
+                pose.start.bottom,
+                pose.start.visible,
+                pose.end.x,
+                pose.end.top,
+                pose.end.bottom,
+                pose.end.visible,
+            );
         }
     }
     fn sync_pointer_lock(&mut self) {
@@ -241,11 +300,22 @@ impl Running {
         if !defer_touch_sync && (self.app.rt().web_context(&mut self.input.mirror) || reset) {
             self.input.sync_mirror();
         }
-        let next_copy = self.app.copy_text().unwrap_or_default();
-        if self.input.copy_cache != next_copy {
-            self.input.copy_cache = next_copy;
-            sync_copy(&self.input.handle, &self.input.copy_cache);
+        let next_stamp = match self.app.rt().web_copy_stamp() {
+            Some(rev) => CopyStamp::Active { owner: CopyOwner::Main, rev },
+            None => CopyStamp::Empty,
+        };
+        if self.input.copy_stamp != next_stamp {
+            self.input.copy_stamp = next_stamp;
+            let next_copy = match next_stamp {
+                CopyStamp::Unchecked | CopyStamp::Empty => String::new(),
+                CopyStamp::Active { .. } => self.app.copy_text().unwrap_or_default(),
+            };
+            if self.input.copy_cache != next_copy {
+                self.input.copy_cache = next_copy;
+                sync_copy(&self.input.handle, &self.input.copy_cache);
+            }
         }
+        self.sync_touch_handles(false);
         let rt = self.app.rt();
         let media_keys = rt.media_keys();
         if std::mem::replace(&mut self.input.media_keys, media_keys) != media_keys {

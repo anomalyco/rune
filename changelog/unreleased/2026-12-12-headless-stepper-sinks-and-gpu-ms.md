@@ -1,0 +1,2 @@
+- Wired `App::frame_sink` and `App::gpu_frame_sink` into `HeadlessStepper` (including synchronous per-step delivery, shutter-averaged upload fallback, companion readback compatibility, and `HeadlessStepper::finish`) so registered sinks are no longer dropped (#6624).
+- Recorded encoder-level GPU timestamp queries (`TIMESTAMP_QUERY_INSIDE_ENCODERS`) around `Compositor::render` in `HeadlessStepper`, populating `PassTimings::gpu_ms` and the `"compositor"` pass timing when supported and degrading cleanly to `None` otherwise (#6625).

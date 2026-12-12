@@ -242,6 +242,7 @@ impl OverlayCore {
         if let Some(panel) = &self.panel {
             let track = crate::platform::macos::FollowTrack::from_options(
                 &self.options,
+                self.pointer_edge,
                 self.position_owner.is_managed(),
             );
             panel.set_follow_mode(mode, track);
@@ -253,6 +254,19 @@ impl OverlayCore {
         #[cfg(x11)]
         if let Some(x11) = &self.x11 {
             x11.set_follow_mode(mode);
+        }
+    }
+
+    /// Clears the display pinned for `follow_pointer == false` pointer tracking so the next
+    /// placement or show resolves a fresh display.
+    pub(in crate::overlay) fn clear_pinned_display(&mut self) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.pinned_monitor = None;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel {
+            panel.clear_pinned_screen();
         }
     }
 
@@ -268,27 +282,55 @@ impl OverlayCore {
     }
 
     fn position_window(
-        &self,
+        &mut self,
         event_loop: &ActiveEventLoop,
         window: &Window,
     ) -> Option<winit::dpi::PhysicalPosition<i32>> {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {
-            panel.place_sized(self.at, &self.options, self.sizing.mode);
+            if self.presence.shown() {
+                panel.place_sized_live(self.at, &self.options, self.sizing.mode, self.pointer_edge);
+            } else {
+                panel.place_sized(self.at, &self.options, self.sizing.mode, self.pointer_edge);
+            }
             return None;
         }
-        let sampled = self.follow_pointer_sample();
-        let pos = if self.presence.shown() {
-            placement::position_for_live_window(
-                event_loop,
-                window,
-                self.at,
-                &self.options,
-                sampled,
-            )
-        } else {
-            placement::position_with_pointer(event_loop, self.at, &self.options, sampled)
+        #[cfg(not(target_os = "macos"))]
+        let (pos, mon) = {
+            let sampled = self.follow_pointer_sample();
+            if self.presence.shown() {
+                placement::position_for_live_window(
+                    event_loop,
+                    window,
+                    self.at,
+                    &self.options,
+                    sampled,
+                    self.pointer_edge,
+                    self.pinned_monitor.as_ref(),
+                )
+            } else {
+                placement::position_with_pointer_resolved(
+                    event_loop,
+                    self.at,
+                    &self.options,
+                    sampled,
+                    self.pointer_edge,
+                )
+            }
+            .unzip()
         };
+        #[cfg(not(target_os = "macos"))]
+        if let Some(mon) = mon {
+            self.pinned_monitor = Some(mon);
+        }
+        #[cfg(target_os = "macos")]
+        let pos = placement::position_with_pointer(
+            event_loop,
+            self.at,
+            &self.options,
+            self.follow_pointer_sample(),
+            self.pointer_edge,
+        );
         if let Some(p) = pos {
             window.set_outer_position(p);
         }
@@ -534,15 +576,18 @@ impl OverlayCore {
         let Some(window) = self.live_window().cloned() else {
             return;
         };
-        let Some(pos) = placement::position_for_live_window(
+        let Some((pos, mon)) = placement::position_for_live_window(
             event_loop,
             &window,
             self.at,
             &self.options,
             Some(point),
+            self.pointer_edge,
+            self.pinned_monitor.as_ref(),
         ) else {
             return;
         };
+        self.pinned_monitor = Some(mon);
         if self.origin == Some(pos) {
             return;
         }
@@ -617,6 +662,7 @@ impl OverlayCore {
             .live_scale()
             .is_some_and(|s| (s - target_scale).abs() <= f32::EPSILON);
         self.last_pointer = Some(point);
+        self.clear_pinned_display();
         let old_size = self.at.size;
         // Pin the sampled target across size and position resolution, then resume following.
         self.options.display = DisplayTarget::Id(crate::DisplayId::from_monitor(

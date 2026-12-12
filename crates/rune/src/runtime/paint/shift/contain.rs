@@ -1,0 +1,303 @@
+//! Paint-containment (`El::paint_contained` / `El::paint_contained_self`) and settled
+//! `snap_layer` verification for `PaintKeep` horizontal integer-pixel rigid shift reuse.
+
+use crate::el::PaintContain;
+use crate::runtime::rect::intersect;
+
+use super::super::reclip::{inset_fade_safe, safe_with_old};
+use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f32_same, grid, is_pow2_scale, pixel_snap, shift_offset};
+
+/// Subtree contains an `El::paint_contained(origin)` node (`PaintContain::Origin`).
+pub(in crate::runtime::paint::keep) const CONTAIN_ORIGIN: u8 = 1 << 0;
+/// Subtree contains an `El::paint_contained_self()` node (`PaintContain::SelfOrigin`).
+pub(in crate::runtime::paint::keep) const CONTAIN_SELF: u8 = 1 << 1;
+/// Subtree nests `PaintContain::Origin` inside `PaintContain::SelfOrigin` (shifting would
+/// cancel `SelfOrigin`'s rigid delta at `contain_at`).
+pub(in crate::runtime::paint::keep) const CONTAIN_NESTED_MIX: u8 = 1 << 2;
+/// Subtree contains a paint-containment root that cannot shift rigidly bit-for-bit.
+pub(in crate::runtime::paint::keep) const CONTAIN_UNSHIFTABLE: u8 = 1 << 3;
+
+/// Verified containment and snap-layer metadata carried by `ShiftPlan`.
+#[derive(Clone, Copy)]
+pub(super) struct ContainPlan {
+    pub(super) contain_x_shifted: bool,
+    pub(super) outer_snap_steady_x: f32,
+    pub(super) outer_snap_contain_x: f32,
+    pub(super) snap_layer: u32,
+}
+
+/// Classifies node `i`'s own `paint_contain` configuration during `note_painted`.
+pub(super) fn classify_node(rt: &RuntimeCore, i: usize, info: ShiftNode, c: &InhCold) -> u8 {
+    let n = &rt.tree.nodes[i];
+    let Some(pc) = n.vis.cold.get().and_then(|vc| vc.paint_contain) else {
+        return 0;
+    };
+    let s = rt.env.scale;
+    let pow2 = is_pow2_scale(s);
+    let max_mag = if pow2 { 65536.0 } else { 8192.0 };
+    match pc {
+        PaintContain::Origin(o) => {
+            let parent_contain_x = n
+                .parent()
+                .map_or(0.0, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]).snap_contain[0]);
+            let next_rigid_x = rt.paint.inh_scratch[i].rigid[0];
+            let away_from_half_q = |x: f32| {
+                let q = x * s * 64.0;
+                grid(x, s) == x || (q - q.round()).abs() < 0.49
+            };
+            let quant_safe = away_from_half_q(o[0]) && away_from_half_q(next_rigid_x);
+            let nested_safe = parent_contain_x == 0.0
+                || (grid(o[0], s) == o[0] && grid(parent_contain_x, s) == parent_contain_x);
+            if o[0].is_finite()
+                && o[1].is_finite()
+                && o[0].abs() < max_mag
+                && quant_safe
+                && nested_safe
+            {
+                CONTAIN_ORIGIN
+            } else {
+                CONTAIN_ORIGIN | CONTAIN_UNSHIFTABLE
+            }
+        }
+        PaintContain::SelfOrigin => {
+            let (rest_o, live_delta) = rt
+                .paint
+                .self_origin_delta
+                .get(i)
+                .copied()
+                .unwrap_or(([0.0; 2], [0.0; 2]));
+            let rest_px_ok = pow2 || (rest_o[0] * s).fract() == 0.0;
+            let active_self = info.can_snap
+                && !info.gliding
+                && n.above.is_none()
+                && (rt.paint.inh_scratch[i].scale - 1.0).abs() <= 1e-5
+                && c.snap_layer == 0
+                && live_delta == [0.0; 2]
+                && rest_o[0].is_finite()
+                && rest_o[1].is_finite()
+                && rest_o[0].abs() < max_mag
+                && rest_px_ok
+                && f32_same(c.snap_contain[0], rest_o[0])
+                && f32_same(c.snap_steady[0], rest_o[0]);
+            if active_self {
+                CONTAIN_SELF
+            } else {
+                CONTAIN_SELF | CONTAIN_UNSHIFTABLE
+            }
+        }
+    }
+}
+
+/// Folds child containment flags into parent `p`, marking `CONTAIN_NESTED_MIX` when a
+/// `PaintContain::Origin` sits inside a `PaintContain::SelfOrigin` ancestor.
+#[inline(always)]
+pub(super) fn fold_contain(parent_node: &Node, parent_contain: u8, child_contain: u8) -> u8 {
+    let mut out = parent_contain | child_contain;
+    if (child_contain & CONTAIN_ORIGIN) != 0
+        && parent_node.vis.cold.get().and_then(|vc| vc.paint_contain)
+            == Some(PaintContain::SelfOrigin)
+    {
+        out |= CONTAIN_NESTED_MIX;
+    }
+    out
+}
+
+/// Verifies `old_x -> new_x` (points) quantizes on the 1/64 px grid with an exact `ddx_px`
+/// delta and preserves fractional rounding phase (`floor(q + 0.5) - q`), rejecting half-quantum
+/// tie-break flips across zero under `f32::round()` (e.g. `0.4921875 -> -0.5078125` at 1x).
+#[inline(always)]
+fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
+    let old_q = pixel_snap::quantize_px(old_x * s);
+    let new_q = pixel_snap::quantize_px(new_x * s);
+    if new_q - old_q != ddx_px {
+        return false;
+    }
+    let old_eff = (old_q + 0.5).floor();
+    let new_eff = (new_q + 0.5).floor();
+    new_eff - old_eff == ddx_px && (old_eff - old_q).to_bits() == (new_eff - new_q).to_bits()
+}
+
+/// Verifies strict pixel-equivalence invariants for shifting a subtree that either contains
+/// `paint_contain` roots, inherits a shifted horizontal containment origin, or sits inside a
+/// settled `snap_layer != 0`.
+///
+/// Outside those three cases (`sr.contain == 0`, unchanged entering containment X, and
+/// `snap_layer == 0`), returns immediately without constraining ordinary scroll shifts
+/// (except guarding horizontal shifts inside a `paint_contained` ancestor against half-quantum
+/// zero-crossing phase divergence).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_shift(
+    rt: &RuntimeCore,
+    sr: ShiftRec,
+    pinh: &Inh,
+    pcold: &InhCold,
+    old_entering_cold: &InhCold,
+    old_out_rigid_x: f32,
+    (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y): (f32, f32, f32, f32, f32, f32),
+    has_scroll_err: bool,
+    s: f32,
+    pow2: bool,
+) -> Option<ContainPlan> {
+    let steady_moved =
+        pcold.snap_steady[0].to_bits() != old_entering_cold.snap_steady[0].to_bits();
+    let contain_moved =
+        pcold.snap_contain[0].to_bits() != old_entering_cold.snap_contain[0].to_bits();
+    let contain_x_shifted = steady_moved || contain_moved;
+    let has_layer = pcold.snap_layer != 0 || old_entering_cold.snap_layer != 0;
+    let in_contained_x = pcold.snap_contain[0] != 0.0
+        || pcold.snap_steady[0] != 0.0
+        || old_entering_cold.snap_contain[0] != 0.0
+        || old_entering_cold.snap_steady[0] != 0.0;
+    if sr.contain == 0 && !contain_x_shifted && !has_layer {
+        if ddx != 0.0
+            && in_contained_x
+            && (!ddx_px.is_finite()
+                || ddx_px != ddx_px.trunc()
+                || shift_x != ddx_px
+                || !rigid_quant_x_shift_ok(sr.origin[2], pinh.rigid[0], ddx_px, s))
+        {
+            return None;
+        }
+        return Some(ContainPlan {
+            contain_x_shifted: false,
+            outer_snap_steady_x: pcold.snap_steady[0],
+            outer_snap_contain_x: pcold.snap_contain[0],
+            snap_layer: 0,
+        });
+    }
+
+    // Strict horizontal integer physical-pixel rigid shift only: no vertical motion, no
+    // fractional pixel phase shift, no rigid glide, and no compensated vertical scroll error.
+    if ddy != 0.0
+        || ddy_px != 0.0
+        || shift_y != 0.0
+        || has_scroll_err
+        || !ddx_px.is_finite()
+        || ddx_px != ddx_px.trunc()
+        || shift_x != ddx_px
+        || pcold.rigid_gliding[0]
+        || old_entering_cold.rigid_gliding[0]
+        || pcold.rigid_corr[0] != 0.0
+        || old_entering_cold.rigid_corr[0] != 0.0
+        || !rigid_quant_x_shift_ok(sr.origin[2], pinh.rigid[0], ddx_px, s)
+        || !rigid_quant_x_shift_ok(old_out_rigid_x, shift_offset(old_out_rigid_x, ddx, s, pow2), ddx_px, s)
+    {
+        return None;
+    }
+
+    if (sr.contain & (CONTAIN_NESTED_MIX | CONTAIN_UNSHIFTABLE)) != 0 {
+        return None;
+    }
+
+    if contain_x_shifted {
+        // A nested `PaintContain::Origin` cancels a shifting ancestor's `snap_contain[0]` delta.
+        if !steady_moved || !contain_moved || (sr.contain & CONTAIN_ORIGIN) != 0 {
+            return None;
+        }
+        let exp_steady = shift_offset(old_entering_cold.snap_steady[0], ddx, s, pow2);
+        let exp_contain = shift_offset(old_entering_cold.snap_contain[0], ddx, s, pow2);
+        if pcold.snap_steady[0].to_bits() != exp_steady.to_bits()
+            || pcold.snap_contain[0].to_bits() != exp_contain.to_bits()
+        {
+            return None;
+        }
+        // Verify `primitives.rs`'s `contain_shift[0]` and `steady` phase stay bit-identical.
+        let old_cpx = old_entering_cold.snap_contain[0] * s;
+        let new_cpx = pcold.snap_contain[0] * s;
+        let old_cshift = (old_cpx + 0.5).floor() - old_cpx;
+        let new_cshift = (new_cpx + 0.5).floor() - new_cpx;
+        if old_cshift.to_bits() != new_cshift.to_bits() {
+            return None;
+        }
+        let old_st = pixel_snap::quantize_px(old_entering_cold.snap_steady[0] * s);
+        let new_st = pixel_snap::quantize_px(pcold.snap_steady[0] * s);
+        if new_st != old_st + ddx_px {
+            return None;
+        }
+        let old_sshift = (old_st + 0.5).floor() - old_st;
+        let new_sshift = (new_st + 0.5).floor() - new_st;
+        if old_sshift.to_bits() != new_sshift.to_bits() {
+            return None;
+        }
+    }
+
+    if has_layer
+        && (pcold.snap_layer != old_entering_cold.snap_layer
+            || pinh.scale_motion != ScaleMotion::Still
+            || (sr.contain & CONTAIN_SELF) != 0
+            || !rt.paint.pixel_snap.layer_horizontal_shift_ok(pcold.snap_layer, ddx_px))
+    {
+        return None;
+    }
+
+    Some(ContainPlan {
+        contain_x_shifted,
+        outer_snap_steady_x: pcold.snap_steady[0],
+        outer_snap_contain_x: pcold.snap_contain[0],
+        snap_layer: pcold.snap_layer,
+    })
+}
+
+/// Verifies a visible shifted subtree stays strictly inside its pre-shift safe region on the old
+/// frame and strictly inside its post-shift safe region on the new frame, so no clipped-out child
+/// becomes newly visible, no visible child gets newly clipped, and inner clips never collide with
+/// outer clip edges.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn visible_safe_bounds(
+    sr: ShiftRec,
+    pcold: &InhCold,
+    vp: [f32; 4],
+    (old_outer_clip, old_outer_paint_clip): ([f32; 4], [f32; 4]),
+    (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
+    (old_fade_origin, old_paint_fade_origin): ([f32; 4], [f32; 4]),
+    (clip_changed, fade_origin_changed, check_axes): (bool, bool, u8),
+    (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y): (f32, f32, f32, f32, f32, f32),
+) -> bool {
+    let mut new_safe = intersect(intersect(pinh_clip, vis_clip), vp);
+    let mut old_safe = if clip_changed {
+        safe_with_old(vp, old_outer_clip, old_outer_paint_clip)
+    } else {
+        new_safe
+    };
+    // Keep clear of inherited soft-edge fades on both paint and hit channels (old and new).
+    new_safe = inset_fade_safe(new_safe, pcold.paint_fade, pcold.paint_fade_origin);
+    new_safe = inset_fade_safe(new_safe, pcold.fade, pcold.fade_origin);
+    let (old_fo, old_pfo) = if fade_origin_changed {
+        (old_fade_origin, old_paint_fade_origin)
+    } else {
+        (pcold.fade_origin, pcold.paint_fade_origin)
+    };
+    old_safe = inset_fade_safe(old_safe, pcold.paint_fade, old_pfo);
+    old_safe = inset_fade_safe(old_safe, pcold.fade, old_fo);
+    if let Some((mask, radii)) = pcold.rounded {
+        let e = radii.map(crate::render::corner_extent);
+        for safe in [&mut old_safe, &mut new_safe] {
+            if ddx != 0.0 {
+                safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
+                safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));
+            }
+            if ddy != 0.0 {
+                safe[1] = safe[1].max(mask[1] + e[0].max(e[1]));
+                safe[3] = safe[3].min(mask[3] - e[2].max(e[3]));
+            }
+        }
+    }
+    let pad = 3.0;
+    for (axis, moved, dpx, sh) in [
+        (1usize, ddy != 0.0 || (check_axes & 2) != 0, ddy_px, shift_y),
+        (0, ddx != 0.0 || (check_axes & 1) != 0, ddx_px, shift_x),
+    ] {
+        if moved {
+            let (old_lo, old_hi) = (old_safe[axis] + pad, old_safe[axis + 2] - pad);
+            let (new_lo, new_hi) = (new_safe[axis] + pad, new_safe[axis + 2] - pad);
+            if sr.bounds[axis] < old_lo
+                || sr.bounds[axis + 2] > old_hi
+                || sr.bounds[axis] + dpx.min(sh) < new_lo
+                || sr.bounds[axis + 2] + dpx.max(sh) > new_hi
+            {
+                return false;
+            }
+        }
+    }
+    true
+}

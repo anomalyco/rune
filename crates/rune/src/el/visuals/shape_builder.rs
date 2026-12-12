@@ -139,6 +139,33 @@ impl ShapeBuilder {
         Self::from_source(ShapeSource::LiveShape(shape))
     }
 
+    /// Approximate heap bytes owned by this [`ShapeBuilder`] (cached resolved [`Shape`] and
+    /// source storage, excluding the enclosing `Rc` header).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let mut bytes = std::mem::size_of::<Self>();
+        match &self.source {
+            ShapeSource::Static(_) | ShapeSource::LiveRev { .. } => {}
+            ShapeSource::PassiveRev { .. } => {
+                bytes = bytes
+                    .saturating_add(rc_hdr)
+                    .saturating_add(std::mem::size_of::<Cell<u64>>());
+            }
+            ShapeSource::LiveShape(live) => {
+                bytes = bytes.saturating_add(live.retained_bytes());
+            }
+        }
+        if let Ok(guard) = self.cached.try_borrow()
+            && let Some((_, shape)) = guard.as_ref()
+        {
+            bytes = bytes
+                .saturating_add(rc_hdr)
+                .saturating_add(std::mem::size_of::<Shape>())
+                .saturating_add(shape.retained_bytes());
+        }
+        bytes
+    }
+
     #[inline]
     pub(crate) fn is_versioned(&self) -> bool {
         !matches!(self.source, ShapeSource::Static(_))

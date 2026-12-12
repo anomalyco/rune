@@ -428,3 +428,363 @@ fn host_text_menus_precedence_long_press_blank_paste_and_cut_paste_flow() {
     }
     assert_eq!(rt.state.app_picks, [Some("one".to_owned())]);
 }
+#[test]
+fn touch_hold_selects_word_without_host_text_menus_while_mouse_right_click_preserves_desktop_behavior() {
+    let board = crate::clipboard::memory();
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 120.0).child(
+            text("hello world here")
+                .font(TextStyle::new(14.0, 400.0))
+                .key("t")
+                .selectable(true),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    assert!(!rt.core().host.text_menus, "default host (web/desktop) leaves host.text_menus false");
+    rt.frame(0.0);
+
+    let r = rt.presented("t").unwrap().0;
+    let (wx, wy) = (r[0] + 10.0, r[1] + r[3] * 0.5);
+
+    // 1. Desktop mouse right-click keeps existing per-OS policy (Windows/Linux/web do not select).
+    rt.secondary_down(wx, wy);
+    rt.secondary_up(wx, wy);
+    rt.frame(0.0);
+    if !cfg!(target_os = "macos") {
+        assert_eq!(
+            rt.selected_text(),
+            None,
+            "desktop mouse right-click must not select a word when host.text_menus is false"
+        );
+    }
+    rt.resolve_popup(None).unwrap();
+    rt.core_mut().clear_text_selection();
+    rt.frame(0.0);
+
+    // 2. Touch long-press ALWAYS selects the word under the finger even when host.text_menus is false.
+    let t0 = rt.core().clock;
+    rt.touch(1, TouchPhase::Started, wx, wy, t0);
+    rt.frame(0.6);
+    rt.touch(1, TouchPhase::Ended, wx, wy, t0 + 0.6);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("hello"));
+    let menu = rt.core().popup_menu().expect("Copy pop-up queued on touch hold");
+    assert!(menu.find("copy").is_some_and(|i| i.is_enabled()));
+    rt.resolve_popup(Some("copy")).unwrap();
+    rt.frame(0.0);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("hello"));
+}
+
+#[test]
+fn secondary_target_inside_virtual_rows_resolves_descendant_selectable_text_without_piercing_overlay() {
+    use crate::GrowthSpec;
+
+    #[derive(Default)]
+    struct S {
+        row_secondary: usize,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        let vlist = col()
+            .key("vlist")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                5,
+                32.0,
+                |_: &S, i| format!("vr{i}").into(),
+                |_: &S, i| {
+                    let mut row_el = col()
+                        .key(format!("row-{i}"))
+                        .w_full()
+                        .h(32.0)
+                        .hit()
+                        .child(
+                            text(format!("alpha beta row{i}"))
+                                .font(TextStyle::new(14.0, 400.0))
+                                .key(format!("txt-{i}"))
+                                .selectable(true),
+                        );
+                    if i == 3 {
+                        // Non-selectable opaque painted sibling inside the same hit wrapper (no `.hit()`).
+                        row_el = row_el.child(
+                            el().key("inner-cover")
+                                .absolute(0.0, 0.0)
+                                .size(320.0, 32.0)
+                                .fill(crate::Color::WHITE),
+                        );
+                    }
+                    if i == 2 {
+                        row_el.on_secondary_press(|s: &mut S, _, _| s.row_secondary += 1)
+                    } else {
+                        row_el
+                    }
+                },
+            );
+        col()
+            .key("root")
+            .size(320.0, 200.0)
+            .selection_group(true)
+            .child(
+                col()
+                    .key("scroller")
+                    .size(320.0, 200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(vlist),
+            )
+            // Opaque sibling overlay painted above row 1 inside the same selection_group.
+            .child(el().key("overlay").absolute(0.0, 32.0).size(320.0, 32.0).hit())
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. When top_hit_id_at lands on the virtual_rows row wrapper (child selectable text beneath
+    //    it in hits), secondary_target resolves the descendant selectable text and touch hold selects.
+    let row0_rect = rt.presented("row-0").unwrap().0;
+    let txt0_rect = rt.presented("txt-0").unwrap().0;
+    let row0_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("row-0")).unwrap().id;
+    let (x0, y0) = (txt0_rect[0] + 10.0, txt0_rect[1] + txt0_rect[3] * 0.5);
+    rt.core_mut().hit.push_hit(
+        row0_id,
+        [row0_rect[0], row0_rect[1], row0_rect[0] + row0_rect[2], row0_rect[1] + row0_rect[3]],
+    );
+    rt.core_mut().hit.invalidate_grids();
+    assert_eq!(rt.core().top_hit_id_at(x0, y0), Some(row0_id), "top hit must be the row wrapper");
+    assert_eq!(
+        rt.core().secondary_target(x0, y0),
+        None,
+        "desktop mouse right-click on untargeted wrapper must not fall through to descendants"
+    );
+    let target0 = rt
+        .core()
+        .secondary_target_for(x0, y0, true)
+        .expect("touch descendant selectable text resolved");
+    assert!(target0.ends_with("txt-0"), "expected txt-0 target, got {target0}");
+
+    rt.touch(1, TouchPhase::Started, x0, y0, 0.0);
+    // Keep the row wrapper on top of hits across the hold frame so CommitHold exercises the fallback.
+    rt.core_mut().hit.push_hit(
+        row0_id,
+        [row0_rect[0], row0_rect[1], row0_rect[0] + row0_rect[2], row0_rect[1] + row0_rect[3]],
+    );
+    rt.core_mut().hit.invalidate_grids();
+    rt.frame(0.6);
+    rt.touch(1, TouchPhase::Ended, x0, y0, 0.6);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("alpha"));
+    rt.resolve_popup(None).unwrap();
+    rt.core_mut().clear_text_selection();
+
+    // 2. Opaque sibling overlay above row 1 must NOT steal hits to txt-1 beneath it.
+    let txt1_rect = rt.presented("txt-1").unwrap().0;
+    let overlay_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("overlay")).unwrap().id;
+    let (x1, y1) = (txt1_rect[0] + 10.0, txt1_rect[1] + txt1_rect[3] * 0.5);
+    assert_eq!(rt.core().top_hit_id_at(x1, y1), Some(overlay_id));
+    assert_eq!(
+        rt.core().secondary_target_for(x1, y1, true),
+        None,
+        "opaque sibling overlay must not leak secondary target to covered selectable text"
+    );
+
+    // 2b. Non-selectable opaque painted sibling overlay INSIDE the same hit wrapper (no .hit())
+    //     occludes txt-3 beneath it, so touch fallback must not pierce it.
+    let row3_rect = rt.presented("row-3").unwrap().0;
+    let txt3_rect = rt.presented("txt-3").unwrap().0;
+    let row3_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("row-3")).unwrap().id;
+    let (x3, y3) = (txt3_rect[0] + 10.0, txt3_rect[1] + txt3_rect[3] * 0.5);
+    rt.core_mut().hit.push_hit(
+        row3_id,
+        [row3_rect[0], row3_rect[1], row3_rect[0] + row3_rect[2], row3_rect[1] + row3_rect[3]],
+    );
+    rt.core_mut().hit.invalidate_grids();
+    assert_eq!(rt.core().top_hit_id_at(x3, y3), Some(row3_id));
+    assert_eq!(
+        rt.core().secondary_target_for(x3, y3, true),
+        None,
+        "non-selectable opaque painted sibling inside same wrapper must occlude selectable text"
+    );
+
+    // 3. Explicit on_secondary_press on row 2 still wins over descendant selectable text.
+    let txt2_rect = rt.presented("txt-2").unwrap().0;
+    let (x2, y2) = (txt2_rect[0] + 10.0, txt2_rect[1] + txt2_rect[3] * 0.5);
+    let target2 = rt.core().secondary_target(x2, y2).expect("row-2 target");
+    assert!(target2.ends_with("row-2"), "row on_secondary_press must win, got {target2}");
+    rt.secondary_down(x2, y2);
+    rt.secondary_up(x2, y2);
+    rt.frame(0.0);
+    assert_eq!(rt.state.row_secondary, 1);
+}
+
+#[test]
+fn touch_hold_then_drag_widens_selection_and_handle_drag_refines_without_host_text_menus() {
+    let board = crate::clipboard::memory();
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("grp")
+            .selection_group(true)
+            .size(320.0, 160.0)
+            .child(
+                text("alpha beta gamma")
+                    .font(TextStyle::new(14.0, 400.0))
+                    .key("r0")
+                    .selectable(true),
+            )
+            .child(
+                text("delta epsilon zeta")
+                    .font(TextStyle::new(14.0, 400.0))
+                    .key("r1")
+                    .selectable(true),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 160.0), Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    assert!(!rt.core().host.text_menus);
+    rt.frame(0.0);
+
+    let r0 = rt.presented("r0").unwrap().0;
+    let r1 = rt.presented("r1").unwrap().0;
+    let (x0, y0) = (r0[0] + 10.0, r0[1] + r0[3] * 0.5);
+
+    // 1. Long-press "alpha" on row 0 without lifting: selects "alpha" and queues initial Copy menu.
+    rt.touch(1, TouchPhase::Started, x0, y0, 0.0);
+    rt.frame(0.6);
+    assert!(rt.core().touch_in_menu());
+    assert_eq!(rt.selected_text().as_deref(), Some("alpha"));
+    assert!(rt.core().popup_menu().is_some());
+
+    // 2. Keep finger down and drag past TOUCH_SLOP onto row 1: enters SelectDrag, hides initial
+    //    menu, and widens the selection across words and rows.
+    let (x1, y1) = (r1[0] + 85.0, r1[1] + r1[3] * 0.5);
+    rt.touch(1, TouchPhase::Moved, x1, y1, 0.65);
+    rt.frame(0.0);
+    assert!(rt.core().touch_in_select_drag());
+    assert!(rt.core().popup_menu().is_none(), "initial Copy menu dismisses while hold-dragging");
+    assert!(
+        rt.core().touch_selection_snapshot().is_none(),
+        "touch_selection_snapshot hides during hold-drag so native Android/iOS toolbars dismiss"
+    );
+    let widened = rt.selected_text().expect("widened hold-drag selection");
+    assert!(
+        widened.contains("alpha beta gamma") && widened.contains("delta"),
+        "expected selection across rows, got {widened:?}"
+    );
+
+    // 3. Lift finger: exits SelectDrag, keeps widened selection, and re-queues Copy menu.
+    rt.touch(1, TouchPhase::Ended, x1, y1, 0.7);
+    rt.frame(0.0);
+    assert!(!rt.core().touch_in_select_drag());
+    assert_eq!(rt.selected_text().as_deref(), Some(widened.as_str()));
+    assert!(
+        rt.core().popup_menu().and_then(|m| m.find("copy")).is_some_and(|i| i.is_enabled()),
+        "Copy menu re-opens on hold-drag release"
+    );
+    rt.core_mut().dismiss_front_text_menu();
+
+    // 4. Grab Start handle and drag right across row 0 to narrow selection, then reopen Copy menu.
+    let snap = rt.core().touch_selection_snapshot().expect("touch selection snapshot");
+    assert_eq!(snap.kind, TouchSelectionKind::SelectableRange);
+    assert!(rt.core_mut().touch_handle_grab(Handle::Start, snap.start.x, y0));
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(core.touch_handle_drag(&mut app, r0[0] + 55.0, y0));
+    }
+    rt.core_mut().touch_handle_release();
+    rt.frame(0.0);
+    let narrowed = rt.selected_text().expect("narrowed selection");
+    assert!(narrowed.len() < widened.len(), "Start handle drag must narrow selection: {narrowed:?} vs {widened:?}");
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(core.open_selection_text_menu_at(&mut app, (x1, y1)));
+    }
+    rt.resolve_popup(Some("copy")).unwrap();
+    rt.frame(0.0);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some(narrowed.as_str()));
+}
+
+#[test]
+fn touch_hold_on_custom_secondary_press_does_not_enter_select_drag() {
+    #[derive(Default)]
+    struct S {
+        custom: usize,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(300.0, 140.0)
+            .child(
+                text("selectable alpha beta")
+                    .font(TextStyle::new(14.0, 400.0))
+                    .key("txt")
+                    .selectable(true),
+            )
+            .child(
+                el().key("btn")
+                    .size(200.0, 50.0)
+                    .on_secondary_press(|s: &mut S, _, _| s.custom += 1),
+            )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (300.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // First select "selectable" via long press.
+    let tr = rt.presented("txt").unwrap().0;
+    rt.touch(1, TouchPhase::Started, tr[0] + 10.0, tr[1] + tr[3] * 0.5, 0.0);
+    rt.frame(0.6);
+    rt.touch(1, TouchPhase::Ended, tr[0] + 10.0, tr[1] + tr[3] * 0.5, 0.6);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("selectable"));
+    rt.resolve_popup(None).unwrap();
+
+    // Long-press on the custom secondary-press button and drag past slop: must stay Mode::Menu.
+    let (bx, by) = rt.find("btn").unwrap();
+    let t1 = rt.core().clock;
+    rt.touch(2, TouchPhase::Started, bx, by, t1);
+    rt.frame(0.6);
+    assert_eq!(rt.state.custom, 1);
+    assert!(rt.core().touch_in_menu());
+    rt.touch(2, TouchPhase::Moved, bx + 40.0, by, t1 + 0.65);
+    rt.frame(0.0);
+    assert!(
+        !rt.core().touch_in_select_drag(),
+        "custom secondary-press hold must not enter SelectDrag"
+    );
+    rt.touch(2, TouchPhase::Ended, bx + 40.0, by, t1 + 0.7);
+    rt.frame(0.0);
+}
+
+#[test]
+fn touch_double_tap_selects_word_and_bumps_touch_selection_revision() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 100.0).child(
+            text("hello world here")
+                .font(TextStyle::new(14.0, 400.0))
+                .key("t")
+                .selectable(true),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let r = rt.presented("t").unwrap().0;
+    let (x, y) = (r[0] + 10.0, r[1] + r[3] * 0.5);
+    let rev0 = rt.core().edit.touch_selection_rev;
+
+    // First tap: no range selected yet.
+    rt.touch(1, TouchPhase::Started, x, y, 0.0);
+    rt.frame(0.02);
+    rt.touch(1, TouchPhase::Ended, x, y, 0.05);
+    rt.frame(0.02);
+    assert_eq!(rt.selected_text(), None);
+
+    // Second tap within double-click interval: selects word and bumps touch_selection_rev.
+    rt.touch(2, TouchPhase::Started, x, y, 0.12);
+    rt.frame(0.02);
+    rt.touch(2, TouchPhase::Ended, x, y, 0.15);
+    rt.frame(0.02);
+    assert_eq!(rt.selected_text().as_deref(), Some("hello"));
+    let snap = rt.core().touch_selection_snapshot().expect("double-tap range snapshot");
+    assert_eq!(snap.kind, TouchSelectionKind::SelectableRange);
+    assert!(snap.revision > rev0, "touch double-tap must bump touch_selection_rev");
+}

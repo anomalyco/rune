@@ -61,6 +61,9 @@ pub(crate) struct PendingWrite {
     pub(crate) slot_h: u32,
     pub(crate) level: usize,
     pub(crate) frame: usize,
+    /// True when this write targets freshly allocated virgin shelf texels never sampled by any
+    /// prior GPU frame, allowing direct `replaceRegion` without waiting or rotating.
+    pub(crate) disjoint: bool,
     pub(crate) data: PendingData,
 }
 

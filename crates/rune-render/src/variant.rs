@@ -589,11 +589,12 @@ impl Renderer {
             atlas_changed = true;
         }
         let page_height = |page: usize, cur: u32, ext: u32| {
+            let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
             let rows = atlas.page_rows(page);
             if rows == 0 && ext == 0 {
-                ATLAS_START_ROWS
+                min_rows
             } else {
-                cur.max(rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE))
+                cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
             }
         };
         let h0 = page_height(0, self.atlas.height(), self.uploads.external_atlas_rows(0));

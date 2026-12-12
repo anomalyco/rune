@@ -388,7 +388,6 @@ pub(crate) fn render_memory_section<S: 'static>(
                                 .child(
                                     el().size(4.5, 4.5)
                                         .radius(1.0)
-                                        .clip_rounded(1.0)
                                         .shrink_by(0.0)
                                         .shape(build_hatch_swatch_shape([4.5, 4.5], surf2, hatch)),
                                 )

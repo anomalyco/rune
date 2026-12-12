@@ -166,7 +166,9 @@ impl Measurement<'_> {
         let prev_version = v.keys_version;
         let same = match source {
             Some(rows) => rows.count == v.keys.len()
-                && ((!restored && self.state_unchanged) || (version.is_some() && version == prev_version) || (0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i])),
+                && ((!restored && self.state_unchanged)
+                    || (version.is_some() && version == prev_version)
+                    || rows.all_keys_match(state, &v.keys)),
             None => v.same_keys(el.children.iter().map(|c| c.key.as_deref())),
         };
         v.keys_version = version;
@@ -174,7 +176,7 @@ impl Measurement<'_> {
         let prev_len = v.keys.len();
         let appended = source
             .filter(|_| el.cold.virtual_rows_append_only && version == prev_version)
-            .and_then(|rows| v.try_append_rows(path, rows.count, self.commits, (!pinned && !v.passed()).then_some(offset), |i| (rows.key)(state, i)));
+            .and_then(|rows| v.try_append_rows(path, rows, state, self.commits, (!pinned && !v.passed()).then_some(offset)));
         let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor = if same {
             if pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
@@ -183,7 +185,7 @@ impl Measurement<'_> {
         } else {
             let mut had_unkeyed = false;
             let keys: Vec<crate::el::virtual_list::RowKey> = match source {
-                Some(rows) => (0..rows.count).map(|i| crate::el::virtual_list::RowKey::from((rows.key)(state, i))).collect(),
+                Some(rows) => rows.collect_keys(state),
                 None => el.children.iter().enumerate().map(|(i, c)| match c.key.as_deref() {
                     Some(k) => crate::el::virtual_list::RowKey::from(k),
                     None => {
@@ -291,7 +293,10 @@ impl Measurement<'_> {
             false
         };
         let shown = std::mem::take(&mut v.shown);
-        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_overscan_fill(), &shown);
+        // Keep early retries on fresh windows viewport-first so viewport-height discovery or modest
+        // row-height overestimates do not dump full overscan on Frame 1; later retries widen before Forced.
+        let budgets_fresh_retry = matches!(self.pass, Pass::Retry { n: ..=4 });
+        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), budgets_fresh_retry, rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_overscan_fill(), &shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.

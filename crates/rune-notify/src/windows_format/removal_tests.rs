@@ -488,3 +488,35 @@ fn posted_tracker_reserves_pre_show_seq_survives_retention_eviction_and_tracks_c
     assert_eq!(detached_tags, vec!["same-tag".to_owned()]);
     assert!(!tracker.has_group_posted_after("g:team", grp_seq));
 }
+
+#[test]
+fn activation_gate_suppresses_late_clicks_and_remove_tag_in_group_targets_exact_group() {
+    use super::super::removal::ActivationGate;
+
+    let tracker_init = PrebootHistoryTracker::new();
+    assert_eq!(tracker_init, PrebootHistoryTracker::default());
+
+    let gate_a = ActivationGate::new();
+    let callback_gate_a = gate_a.clone();
+    let gate_b = ActivationGate::new();
+    let callback_gate_b = gate_b.clone();
+
+    let mut posted = PostedTracker::new();
+    posted.insert_grouped("long-id-a".into(), "tag-a".into(), "g:one".into(), gate_a);
+    posted.insert_grouped("long-id-b".into(), "tag-b".into(), "g:two".into(), gate_b);
+
+    assert!(callback_gate_a.is_live());
+    assert!(callback_gate_b.is_live());
+
+    // Removing `tag-a` from `g:two` must not touch `tag-a` in `g:one`.
+    assert!(posted.remove_tag_in_group("tag-a", "g:two").is_empty());
+    assert!(callback_gate_a.is_live());
+
+    // Removing `tag-a` from `g:one` returns its handle and cancelling it immediately suppresses
+    // any late activation callback before async `RemoveActivated` runs.
+    let removed = posted.remove_tag_in_group("tag-a", "g:one");
+    assert_eq!(removed.len(), 1);
+    removed[0].handle.cancel();
+    assert!(!callback_gate_a.is_live());
+    assert!(callback_gate_b.is_live());
+}

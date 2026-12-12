@@ -43,6 +43,7 @@ impl RuntimeCore {
         }
         self.time_scale = time_scale;
         if tx.commit.lands() { self.motion.clear_flights(); }
+        if tx.commit.lands() || self.reduced_motion { self.motion.launches_mut().clear_recent_sources(); }
         let (scale, tracing) = (self.env.scale, self.tracing());
         // Culling is not a model removal. Retire offscreen scene/growth state immediately;
         // re-entering historical rows mount settled and don't replay streaming words.

@@ -1,5 +1,5 @@
 use rune_motion::prelude::*;
-use rune_motion::{Choreography, PhaseAnimator, When, stagger};
+use rune_motion::{Choreography, MotionEvent, PhaseAnimator, Prop, PropClass, When, stagger};
 
 #[test]
 fn stagger_delays_ripple_from_the_origin() {
@@ -222,4 +222,240 @@ fn a_phase_started_frozen_advances_after_resuming() {
     assert_eq!(switches(&phases[1..120]), 0, "frozen in its first animated phase");
     // 0.3 s per phase for 3 s ≈ 10 switches.
     assert!(switches(&phases[120..]) >= 8, "{}", switches(&phases[120..]));
+}
+
+#[test]
+fn choreography_first_use_syncs_scene_across_properties_and_follow_up_steps() {
+    const CUSTOM: Prop<f32> = Prop::custom(64, PropClass::Other);
+    let node = NodeId(42);
+    let mut scene = Scene::new();
+    scene.insert(node, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
+    scene.frame_at(0.0);
+
+    let mut sequence = Choreography::new();
+    let s1 = sequence.step(Cue::now(), |ops| {
+        ops.animate(node, prop::SCALE, 1.5, Spring::new(0.2, 0.0))
+            .animate(node, prop::OPACITY, 0.4, Spring::new(0.2, 0.0))
+            .animate(node, prop::OFFSET, Vec2::new(14.0, -6.0), Curve::ease_in_out(0.2))
+            .animate(node, prop::ROTATION, 0.75, Curve::linear(0.15))
+            .animate(node, prop::BLUR, 4.0, Curve::Instant)
+            .animate(node, CUSTOM, 3.25, Spring::new(0.2, 0.0));
+    });
+
+    scene.set_time(0.1);
+    sequence.tick(scene.store_mut());
+    assert_eq!(scene.store().active_len(), 0, "first-use ops set dormant tracks");
+    {
+        let out = scene.frame();
+        assert!(out.changed.iter().any(|p| p.node == node), "first-use choreography must report changed node");
+    }
+    assert!(scene.paint_changed().contains(&node), "first-use choreography must mark paint_changed");
+    for prop_id in [prop::SCALE.id, prop::OPACITY.id, prop::OFFSET.id, prop::ROTATION.id, prop::BLUR.id, CUSTOM.id] {
+        let touches = scene.store().touched().filter(|&(n, p)| n == node && p == prop_id).count();
+        assert_eq!(touches, 1, "first-use property {prop_id:?} must be touched exactly once");
+    }
+    assert_eq!(scene.store().get(node, prop::SCALE), Some(1.5));
+    assert_eq!(scene.store().get(node, CUSTOM), Some(3.25));
+
+    let first = scene.presented(node).expect("node presented after first-use choreography");
+    assert_eq!(first.transform.scale, Vec2::new(1.5, 1.5));
+    assert_eq!(first.opacity, 0.4);
+    assert_eq!(first.rect, Rect::new(14.0, -6.0, 20.0, 20.0));
+    assert_eq!(first.transform.rotate, 0.75);
+    assert_eq!(first.blur, 4.0);
+
+    // Follow-up step added after first-use animates smoothly from the presented pose.
+    let s2 = sequence.step(Cue::arrived(s1).after(0.2), |ops| {
+        ops.animate(node, prop::SCALE, 2.0, Spring::new(0.2, 0.0))
+            .animate(node, prop::OFFSET, Vec2::new(24.0, 10.0), Curve::linear(0.2));
+    });
+    scene.set_time(0.2);
+    sequence.tick(scene.store_mut());
+    assert!(sequence.start_time(s2).is_some());
+    scene.frame();
+
+    scene.set_time(0.4);
+    sequence.tick(scene.store_mut());
+    scene.frame();
+    let mid = scene.presented(node).unwrap();
+    assert!(mid.transform.scale.x > 1.5 && mid.transform.scale.x < 2.0, "mid-spring scale: {}", mid.transform.scale.x);
+    assert!(mid.rect.x > 14.0 && mid.rect.x < 24.0, "mid-tween offset x: {}", mid.rect.x);
+
+    scene.frame_at(2.0);
+    assert!(sequence.is_done(scene.store()));
+    let done = scene.presented(node).unwrap();
+    assert!((done.transform.scale.x - 2.0).abs() < 1e-3, "final scale: {}", done.transform.scale.x);
+    assert_eq!(done.rect, Rect::new(24.0, 10.0, 20.0, 20.0));
+}
+
+#[test]
+fn choreography_first_use_handles_completion_delay_impulse_and_frozen_clock() {
+    let token_node = NodeId(10);
+    let delayed_node = NodeId(11);
+    let op_delayed_node = NodeId(14);
+    let impulse_node = NodeId(12);
+    let frozen_node = NodeId(13);
+
+    let mut scene = Scene::new();
+    for id in [token_node, delayed_node, op_delayed_node, impulse_node, frozen_node] {
+        scene.insert(id, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
+    }
+    scene.set_time_scale(frozen_node, 0.0);
+    scene.frame_at(0.0);
+
+    let mut ch = Choreography::new();
+    ch.step(Cue::now(), |ops| {
+        ops.animate(token_node, prop::SCALE, 1.5, Spring::new(0.2, 0.0).completion(77))
+            .animate(
+                impulse_node,
+                prop::SCALE,
+                1.5,
+                Spring::new(0.2, 0.0).velocity(Velocity::Uniform(6.0)),
+            )
+            .animate(
+                op_delayed_node,
+                prop::SCALE,
+                1.35,
+                Spring::new(0.2, 0.0).delay(0.5),
+            )
+            .animate(frozen_node, prop::SCALE, 1.75, Spring::new(0.2, 0.0));
+    });
+    let delayed_step = ch.step(Cue::at(0.5), |ops| {
+        ops.animate(delayed_node, prop::SCALE, 1.25, Spring::new(0.2, 0.0));
+    });
+
+    scene.set_time(0.1);
+    ch.tick(scene.store_mut());
+    {
+        let out = scene.frame();
+        assert!(
+            out.events.contains(&MotionEvent::Completed {
+                token: 77,
+                node: token_node,
+                prop: prop::SCALE.id,
+                finished: true,
+            }),
+            "first-use completion token fires immediately: {:?}",
+            out.events
+        );
+    }
+    assert_eq!(
+        scene.store().touched().filter(|&(n, p)| n == impulse_node && p == prop::SCALE.id).count(),
+        1,
+        "first-use velocity impulse is touched once without duplicate set_touched entry"
+    );
+    assert_eq!(scene.presented(token_node).unwrap().transform.scale.x, 1.5);
+    assert_eq!(scene.presented(frozen_node).unwrap().transform.scale.x, 1.75);
+
+    // Delayed first-use cues scheduled for 0.6 s must NOT publish early at 0.1 s or 0.59 s.
+    assert!(ch.start_time(delayed_step).is_none());
+    assert_eq!(scene.store().get(delayed_node, prop::SCALE), None);
+    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.0);
+    assert_eq!(scene.store().get(op_delayed_node, prop::SCALE), None);
+    assert_eq!(scene.presented(op_delayed_node).unwrap().transform.scale.x, 1.0);
+    assert!(!ch.is_done(scene.store()));
+
+    // Impulse animates away from 1.5 while delayed first-use cues remain untouched.
+    scene.set_time(0.13);
+    ch.tick(scene.store_mut());
+    scene.frame();
+    assert!(
+        scene.presented(impulse_node).unwrap().transform.scale.x > 1.54,
+        "velocity impulse visibly overshoots: {}",
+        scene.presented(impulse_node).unwrap().transform.scale.x
+    );
+    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.0);
+    assert_eq!(scene.presented(op_delayed_node).unwrap().transform.scale.x, 1.0);
+
+    // Just before the 0.6 s deadline: still untouched in both store and scene.
+    scene.set_time(0.59);
+    ch.tick(scene.store_mut());
+    scene.frame();
+    assert_eq!(scene.store().get(delayed_node, prop::SCALE), None);
+    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.0);
+    assert_eq!(scene.store().get(op_delayed_node, prop::SCALE), None);
+    assert_eq!(scene.presented(op_delayed_node).unwrap().transform.scale.x, 1.0);
+    assert!(!ch.is_done(scene.store()));
+
+    // At the 0.6 s deadline: both delayed first-use cues fire and sync to Scene immediately.
+    scene.set_time(0.6);
+    ch.tick(scene.store_mut());
+    scene.frame();
+    assert!(ch.start_time(delayed_step).is_some());
+    assert_eq!(scene.store().get(delayed_node, prop::SCALE), Some(1.25));
+    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.25);
+    assert_eq!(scene.store().get(op_delayed_node, prop::SCALE), Some(1.35));
+    assert_eq!(scene.presented(op_delayed_node).unwrap().transform.scale.x, 1.35);
+
+    scene.set_time(2.0);
+    ch.tick(scene.store_mut());
+    scene.frame();
+    assert!(ch.is_done(scene.store()));
+    assert!((scene.presented(impulse_node).unwrap().transform.scale.x - 1.5).abs() < 1e-3);
+}
+
+#[test]
+fn seeded_store_track_survives_idle_shrink_to_live_and_springs_mid_flight() {
+    let node = NodeId(30);
+    let mut scene = Scene::new();
+    scene.insert(node, NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 20.0)), Mount::Initial);
+    scene.store_mut().set(node, prop::SCALE, 1.0);
+    scene.frame_at(0.0);
+
+    // Idle compaction must not retire an explicitly seeded store track at base 1.0.
+    scene.shrink_to_live();
+    assert_eq!(scene.store().get(node, prop::SCALE), Some(1.0));
+
+    let mut ch = Choreography::new();
+    ch.step(Cue::now(), |ops| {
+        ops.animate(node, prop::SCALE, 1.5, Spring::new(0.2, 0.0));
+    });
+    scene.set_time(0.1);
+    ch.tick(scene.store_mut());
+    scene.frame();
+
+    scene.frame_at(0.15);
+    let mid = scene.presented(node).unwrap().transform.scale.x;
+    assert!(mid > 1.05 && mid < 1.45, "seeded scale must spring smoothly mid-flight, got {mid}");
+
+    scene.frame_at(2.0);
+    assert!(ch.is_done(scene.store()));
+    assert!((scene.presented(node).unwrap().transform.scale.x - 1.5).abs() < 1e-3);
+}
+
+#[test]
+fn phase_animator_and_reduced_motion_keyframes_first_use_sync_scene() {
+    let phased = NodeId(20);
+    let keyframed = NodeId(21);
+    let mut scene = Scene::new();
+    scene.insert(phased, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
+    scene.insert(keyframed, NodeSpec::new(Rect::new(0.0, 30.0, 20.0, 20.0)), Mount::Initial);
+    scene.frame_at(0.0);
+
+    // Phase 0 sets OPACITY; phase 1 introduces SCALE for the first time via `set == false`.
+    let mut ph = PhaseAnimator::new()
+        .phase(|ops| {
+            ops.animate(phased, prop::OPACITY, 1.0, motion::SETTLE);
+        })
+        .phase(|ops| {
+            ops.animate(phased, prop::OPACITY, 0.5, motion::SETTLE)
+                .animate(phased, prop::SCALE, 1.4, motion::SETTLE);
+        })
+        .once();
+
+    scene.set_time(0.1);
+    ph.tick(scene.store_mut());
+    scene.frame();
+    assert_eq!(scene.presented(phased).unwrap().transform.scale.x, 1.4);
+    scene.frame_at(2.0);
+    assert!((scene.presented(phased).unwrap().opacity - 0.5).abs() < 1e-3);
+    assert_eq!(scene.presented(phased).unwrap().transform.scale.x, 1.4);
+
+    // Reduced-motion keyframes whose first and final values match still sync a brand-new track.
+    scene.set_reduced_motion(true);
+    let pulse = Keyframes::new().linear(1.5, 0.1).linear(1.5, 0.1);
+    assert!(scene.store_mut().play_keyframes(keyframed, prop::SCALE, &pulse).is_some());
+    scene.frame_at(2.1);
+    assert_eq!(scene.store().get(keyframed, prop::SCALE), Some(1.5));
+    assert_eq!(scene.presented(keyframed).unwrap().transform.scale.x, 1.5);
 }

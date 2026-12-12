@@ -149,3 +149,92 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
         assert_eq!(text.cached_layout_count(), 1);
     }
 }
+#[test]
+fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_preserving_mounted() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: keep one mounted layout Rc alive and populate ~3.85 MiB of unreferenced stale
+    // layouts on desktop (strictly below the 4 MiB STALE_BYTES ceiling).
+    let held = text.layout_rich(
+        "Mounted memoized label that must survive cold trim",
+        &[],
+        style,
+        1.0,
+        Some(400.0),
+    );
+    let body = "fn render_code_line(idx: usize, payload: &str) -> usize { payload.len() + idx } ";
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let target_stale_bytes: u64 = 3_850_000;
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    let target_stale_bytes: u64 = 128 << 10;
+    let mut i = 0usize;
+    while text.cached_layout_bytes() < target_stale_bytes {
+        let s = format!("line {i:04}: {body}{body}{body}{body}");
+        drop(text.layout_rich(&s, &[], style, 1.0, Some(600.0)));
+        i += 1;
+    }
+    text.end_commit();
+
+    // Commit 1: small active view caption.
+    let current = text.layout_rich("Current mounted caption", &[], style, 1.0, Some(400.0));
+    text.end_commit();
+
+    let before_bytes = text.cached_layout_bytes();
+    assert!(
+        before_bytes >= target_stale_bytes,
+        "expected >= {target_stale_bytes} stale bytes before trim, got {before_bytes}",
+    );
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        assert!(
+            before_bytes <= super::super::STALE_BYTES as u64,
+            "fixture must stay below desktop 4 MiB STALE_BYTES ({before_bytes})",
+        );
+        // Active soft trim_unused keeps sub-4 MiB recent stale layouts warm.
+        text.trim_unused();
+        assert_eq!(
+            text.cached_layout_bytes(),
+            before_bytes,
+            "desktop trim_unused must retain sub-4 MiB stale layouts inside STALE_BYTES",
+        );
+    }
+
+    // Trigger oversized parley::LayoutContext scratch (>16 KiB) in Commit 2, then Commit 3 with
+    // only the current caption so the oversized layout is stale and scratch is still Oversized.
+    let huge = "x".repeat(super::super::evict::LAYOUT_CX_RESET_TEXT_BYTES + 256);
+    drop(text.layout_rich(&huge, &[], style, 1.0, Some(600.0)));
+    text.end_commit();
+    drop(text.layout_rich("Current mounted caption", &[], style, 1.0, Some(400.0)));
+    text.end_commit();
+    assert_ne!(
+        text.layout_cx_scratch,
+        super::super::LayoutCxScratch::Normal,
+        "oversized shape must arm LayoutCxScratch::Oversized before cold trim",
+    );
+
+    // Explicit post-close cold trim reclaims stale layouts down to <= 512 KiB (0 on mobile/web)
+    // and resets oversized LayoutContext scratch immediately while keeping held + current intact.
+    text.trim_after_view_close();
+
+    assert_eq!(
+        text.layout_cx_scratch,
+        super::super::LayoutCxScratch::Normal,
+        "trim_after_view_close must reset oversized LayoutContext scratch",
+    );
+    let after_bytes = text.cached_layout_bytes();
+    assert!(
+        after_bytes <= (512 << 10) + (64 << 10),
+        "trim_after_view_close must reclaim stale layouts down to ~512 KiB floor (before={before_bytes}, after={after_bytes})",
+    );
+    assert!(
+        text.layouts.values().any(|e| std::rc::Rc::ptr_eq(&e.value, &held)),
+        "mounted held Rc layout must survive trim_after_view_close",
+    );
+    assert!(
+        text.layouts.values().any(|e| std::rc::Rc::ptr_eq(&e.value, &current)),
+        "last-commit layout must survive trim_after_view_close",
+    );
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+}

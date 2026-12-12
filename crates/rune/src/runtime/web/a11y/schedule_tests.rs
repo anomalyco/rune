@@ -6,7 +6,7 @@ use crate::time::Instant;
 use crate::{Cx, El, Env, Runtime, ScrollSpec};
 
 use super::{
-    IDLE_TIMEOUT, SCROLL_MAX_DEFER, SCROLL_SETTLE, ScheduleEffect, ScheduleEvent, ScheduleState,
+    COMMIT_COALESCE, IDLE_TIMEOUT, SCROLL_MAX_DEFER, SCROLL_SETTLE, ScheduleEffect, ScheduleEvent, ScheduleState,
     step,
 };
 
@@ -250,7 +250,7 @@ fn scrolling_and_virtual_shifts_defer_all_raf_syncs_until_settle_and_idle() {
         }),
         vec![ScheduleEffect::FlushNow],
     );
-    assert_eq!(state, ScheduleState::Clean);
+    assert!(state.is_clean());
 }
 
 #[test]
@@ -463,7 +463,7 @@ fn host_scroll_on_idle_page_flushes_without_follow_up_frame_and_consumer_demand_
     // Without any follow-up frame, timers alone settle and flush cleanly.
     host.advance_timers_to(host.now + SCROLL_SETTLE + host.idle_delay);
     assert_eq!(host.flushes.len(), 1, "idle page flushed after settle timer without extra frame");
-    assert_eq!(host.state, ScheduleState::Clean);
+    assert!(host.state.is_clean());
     assert!(host.settle_timer.is_none() && host.idle_timer.is_none());
 
     // ConsumerDemand during active scroll flushes immediately and cancels pending timers.
@@ -557,4 +557,244 @@ fn max_defer_bound_prevents_starvation_under_repeated_scrolling_signals() {
         "expected forced off-rAF flush in [{SCROLL_MAX_DEFER:?}, {:?}], got {elapsed:?}",
         SCROLL_MAX_DEFER + IDLE_TIMEOUT,
     );
+}
+
+#[test]
+fn rapid_streaming_commits_coalesce_to_commit_coalesce_cadence() {
+    let t0 = crate::time::now();
+    let mut seq = Seq::default();
+    let mut state = ScheduleState::default();
+
+    // First commit on a quiet page schedules an immediate off-rAF idle flush.
+    let e0 = effects(&mut seq, &mut state, ScheduleEvent::Frame {
+        now: t0,
+        document: false,
+        dirty: true,
+        scrolling: false,
+        non_virtual_commit: true,
+    });
+    let first_attempt = match e0.as_slice() {
+        [ScheduleEffect::ScheduleIdle { attempt, timeout }] => {
+            assert_eq!(*timeout, IDLE_TIMEOUT);
+            *attempt
+        }
+        other => panic!("expected immediate idle schedule on quiet page, got {other:?}"),
+    };
+    let flush0 = t0 + Duration::from_millis(4);
+    assert_eq!(
+        effects(&mut seq, &mut state, ScheduleEvent::IdleDue { attempt: first_attempt, now: flush0, scrolling: false }),
+        vec![ScheduleEffect::FlushNow],
+    );
+    assert!(state.is_clean());
+
+    // 14 rapid 60 Hz streaming commits inside COMMIT_COALESCE arm ONE settle timer and trigger
+    // zero intermediate idle flushes.
+    let mut armed = None;
+    for frame in 1..=14u64 {
+        let now = flush0 + Duration::from_millis(frame * 16);
+        let ef = effects(&mut seq, &mut state, ScheduleEvent::Frame {
+            now,
+            document: false,
+            dirty: true,
+            scrolling: false,
+            non_virtual_commit: true,
+        });
+        if frame == 1 {
+            match ef.as_slice() {
+                [ScheduleEffect::ScheduleSettle { attempt, delay }] => {
+                    assert_eq!(*delay, COMMIT_COALESCE - Duration::from_millis(16));
+                    armed = Some(*attempt);
+                }
+                other => panic!("expected single ScheduleSettle for rapid streaming, got {other:?}"),
+            }
+        } else {
+            assert!(ef.is_empty(), "frame {frame} must coalesce without extra timers: {ef:?}");
+        }
+    }
+
+    // Once COMMIT_COALESCE elapses, SettleDue schedules one off-rAF idle flush.
+    let settled_at = flush0 + COMMIT_COALESCE;
+    let se = effects(&mut seq, &mut state, ScheduleEvent::SettleDue {
+        attempt: armed.expect("armed settle attempt"),
+        now: settled_at,
+        scrolling: false,
+    });
+    let idle_attempt = match se.as_slice() {
+        [ScheduleEffect::ScheduleIdle { attempt, timeout }] => {
+            assert_eq!(*timeout, IDLE_TIMEOUT);
+            *attempt
+        }
+        other => panic!("expected ScheduleIdle after COMMIT_COALESCE, got {other:?}"),
+    };
+    assert_eq!(
+        effects(&mut seq, &mut state, ScheduleEvent::IdleDue {
+            attempt: idle_attempt,
+            now: settled_at + Duration::from_millis(3),
+            scrolling: false,
+        }),
+        vec![ScheduleEffect::FlushNow],
+    );
+
+    // ConsumerDemand during CommitDefer cancels the timer and flushes immediately.
+    let burst_t = settled_at + Duration::from_millis(20);
+    let _ = effects(&mut seq, &mut state, ScheduleEvent::Frame {
+        now: burst_t,
+        document: false,
+        dirty: true,
+        scrolling: false,
+        non_virtual_commit: true,
+    });
+    assert!(matches!(state, ScheduleState::CommitDefer { .. }));
+    assert_eq!(
+        effects(&mut seq, &mut state, ScheduleEvent::ConsumerDemand),
+        vec![ScheduleEffect::CancelTimers, ScheduleEffect::FlushNow],
+    );
+    assert_eq!(state, ScheduleState::Clean);
+}
+
+#[test]
+fn visual_only_animations_trigger_zero_web_a11y_rebuilds() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col()
+            .w_full()
+            .h_full()
+            .child(crate::text("Working...").key("status").looping(rune_motion::LoopSpec::opacity(1.0, 0.0, 0.3, 1.0)))
+            .child(crate::el().key("spinner").w(16.0).h(16.0).looping(rune_motion::LoopSpec::rotation(1.0)))
+    }
+
+    let t0 = crate::time::now();
+    let rt = Runtime::new((), view, (390.0, 400.0), Env::new(false, 1.0));
+    let mut host = HostHarness::new(rt, t0);
+
+    // First frame builds the initial mirror off rAF.
+    host.step_frame(Duration::ZERO);
+    host.advance_timers_to(t0 + Duration::from_millis(10));
+    assert_eq!(host.flushes.len(), 1);
+    host.flushes.clear();
+
+    // Run 60 frames (~1 second, well past MOVING_EVERY = 0.1 s) of continuous opacity/spinner loops.
+    for _ in 0..60 {
+        host.step_frame(Duration::from_millis(16));
+    }
+    assert!(host.rt.animating, "spinner/shimmer keeps runtime animating");
+    assert!(!host.rt.core().web_a11y_spatial_moving(&host.mirror), "visual-only loops must not mark spatial motion");
+    assert!(host.flushes.is_empty(), "visual-only animations must cause 0 a11y mirror rebuilds");
+    assert!(host.settle_timer.is_none() && host.idle_timer.is_none());
+}
+
+#[test]
+fn safari_periodic_scroll_bursts_never_starve_past_max_defer() {
+    // Regression test: on Safari (no requestIdleCallback -> 250 ms fallback timer), scrolling
+    // every 200 ms transitions ScrollDefer -> IdlePending -> ScrollDefer; carrying `dirty_since`
+    // across IdlePending guarantees an off-rAF flush within SCROLL_MAX_DEFER + IDLE_TIMEOUT.
+    let t0 = crate::time::now();
+    let mut seq = Seq::default();
+    let mut state = ScheduleState::default();
+    let mut settle_timer: Option<(Attempt, Instant)> = None;
+    let mut idle_timer: Option<(Attempt, Instant)> = None;
+    let mut flushed_at: Option<Instant> = None;
+
+    let apply = |effs: Vec<ScheduleEffect>,
+                 at: Instant,
+                 settle_timer: &mut Option<(Attempt, Instant)>,
+                 idle_timer: &mut Option<(Attempt, Instant)>,
+                 flushed_at: &mut Option<Instant>| {
+        for eff in effs {
+            match eff {
+                ScheduleEffect::FlushNow => *flushed_at = Some(at),
+                ScheduleEffect::ScheduleSettle { attempt, delay } => {
+                    *idle_timer = None;
+                    *settle_timer = Some((attempt, at + delay));
+                }
+                ScheduleEffect::ScheduleIdle { attempt, timeout } => {
+                    *settle_timer = None;
+                    // Safari fallback timer fires at the full timeout (250 ms).
+                    *idle_timer = Some((attempt, at + timeout));
+                }
+                ScheduleEffect::CancelTimers => {
+                    *settle_timer = None;
+                    *idle_timer = None;
+                }
+            }
+        }
+    };
+
+    // Scroll burst every 200 ms: at 150 ms settle expires and arms a 250 ms idle timer; at 200 ms
+    // another scroll burst arrives before the 250 ms idle timer fires.
+    for burst in 0..=10u64 {
+        let burst_at = t0 + Duration::from_millis(burst * 200);
+        loop {
+            let next_s = settle_timer.filter(|&(_, at)| at <= burst_at);
+            let next_i = idle_timer.filter(|&(_, at)| at <= burst_at);
+            match (next_s, next_i) {
+                (Some((a, at)), None) => {
+                    settle_timer = None;
+                    let ef = effects(&mut seq, &mut state, ScheduleEvent::SettleDue { attempt: a, now: at, scrolling: false });
+                    apply(ef, at, &mut settle_timer, &mut idle_timer, &mut flushed_at);
+                }
+                (None, Some((a, at))) => {
+                    idle_timer = None;
+                    let ef = effects(&mut seq, &mut state, ScheduleEvent::IdleDue { attempt: a, now: at, scrolling: true });
+                    apply(ef, at, &mut settle_timer, &mut idle_timer, &mut flushed_at);
+                }
+                (Some((sa, sat)), Some((ia, iat))) => {
+                    if sat <= iat {
+                        settle_timer = None;
+                        let ef = effects(&mut seq, &mut state, ScheduleEvent::SettleDue { attempt: sa, now: sat, scrolling: false });
+                        apply(ef, sat, &mut settle_timer, &mut idle_timer, &mut flushed_at);
+                    } else {
+                        idle_timer = None;
+                        let ef = effects(&mut seq, &mut state, ScheduleEvent::IdleDue { attempt: ia, now: iat, scrolling: true });
+                        apply(ef, iat, &mut settle_timer, &mut idle_timer, &mut flushed_at);
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+        if flushed_at.is_some() {
+            break;
+        }
+        let ef = effects(&mut seq, &mut state, ScheduleEvent::Frame {
+            now: burst_at,
+            document: false,
+            dirty: true,
+            scrolling: true,
+            non_virtual_commit: false,
+        });
+        apply(ef, burst_at, &mut settle_timer, &mut idle_timer, &mut flushed_at);
+    }
+
+    let at = flushed_at.expect("200 ms scroll bursts with 250 ms idle fallback must flush, not starve");
+    let elapsed = at.saturating_duration_since(t0);
+    assert!(
+        elapsed >= SCROLL_MAX_DEFER && elapsed <= SCROLL_MAX_DEFER + IDLE_TIMEOUT,
+        "expected flush in [{SCROLL_MAX_DEFER:?}, {:?}], got {elapsed:?}",
+        SCROLL_MAX_DEFER + IDLE_TIMEOUT,
+    );
+}
+
+#[test]
+fn spatial_slide_loop_marks_web_a11y_spatial_moving_and_updates_mirror() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().w_full().h_full().child(
+            crate::text("Sliding")
+                .key("slider")
+                .w(100.0)
+                .h(24.0)
+                .looping(rune_motion::LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0])),
+        )
+    }
+
+    let t0 = crate::time::now();
+    let rt = Runtime::new((), view, (390.0, 400.0), Env::new(false, 1.0));
+    let mut host = HostHarness::new(rt, t0);
+    host.step_frame(Duration::ZERO);
+    host.advance_timers_to(t0 + Duration::from_millis(10));
+    assert_eq!(host.flushes.len(), 1);
+    host.flushes.clear();
+
+    for _ in 0..10 {
+        host.step_frame(Duration::from_millis(16));
+    }
+    assert!(host.rt.core().web_a11y_spatial_moving(&host.mirror), "slide loop must report spatial motion");
 }

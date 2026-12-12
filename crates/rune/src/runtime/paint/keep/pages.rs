@@ -1,0 +1,161 @@
+//! Per-page glyph atlas generation tracking for `PaintKeep`.
+//!
+//! Keeps `PaintKeep` enabled across single-page atlas evictions and overflow-page additions,
+//! invalidating only the subtrees whose recorded `prev_pages` sample an evicted page (both
+//! across frame boundaries in `keep_begin` and mid-frame in `keep_open`).
+
+use super::*;
+use crate::text::MAX_OVERFLOW_PAGES;
+
+#[derive(Default)]
+pub(super) struct PageTrack {
+    cur_gens: [u64; MAX_OVERFLOW_PAGES],
+    prev_gens: [u64; MAX_OVERFLOW_PAGES],
+    seen_resets: u64,
+    evicted_mask: u32,
+}
+
+impl PageTrack {
+    /// Captures the outgoing frame's page generations into `prev_gens` ahead of
+    /// `TextSystem::begin_frame_with_pins`. When no eviction occurred after the last `keep_open`,
+    /// also stamps any newly created overflow pages whose `cur_gens` slot was still `0`.
+    pub(super) fn swap(&mut self, atlas: &crate::text::Atlas) {
+        if atlas.resets() == self.seen_resets {
+            let cur = atlas.page_gens();
+            for (slot, gen_id) in self.cur_gens.iter_mut().zip(cur) {
+                if *slot == 0 {
+                    *slot = gen_id;
+                }
+            }
+        }
+        self.prev_gens = self.cur_gens;
+        self.evicted_mask = 0;
+    }
+
+    pub(super) fn reset_retry(&mut self, atlas: &crate::text::Atlas) {
+        self.cur_gens = atlas.page_gens();
+        self.seen_resets = atlas.resets();
+        self.evicted_mask = 0;
+    }
+
+    /// Snapshots current page generations at `keep_begin` and returns the bitmask of pages whose
+    /// generation diverged from `prev_gens`.
+    pub(super) fn begin(&mut self, atlas: &crate::text::Atlas) -> u32 {
+        let cur = atlas.page_gens();
+        self.cur_gens = cur;
+        self.seen_resets = atlas.resets();
+        let mut evicted = 0u32;
+        for (p, (&prev, &now)) in self.prev_gens.iter().zip(&cur).enumerate() {
+            if prev != now {
+                evicted |= 1u32 << p;
+            }
+        }
+        self.evicted_mask = evicted;
+        evicted
+    }
+
+    #[inline]
+    pub(super) fn has_mid_frame_reset(&self, atlas: &crate::text::Atlas) -> bool {
+        atlas.resets() != self.seen_resets
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_recording(&mut self, atlas: &crate::text::Atlas) {
+        self.seen_resets = atlas.resets();
+        self.cur_gens = atlas.page_gens();
+    }
+
+    /// Cold path called from `keep_open` only when a mid-frame page eviction advanced
+    /// `atlas.resets()`: clears `SCAN_CLEAN` solely on nodes whose recorded `prev_pages` sample a
+    /// newly evicted page, leaving surviving-page and non-text subtrees clean.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_mid_frame(
+        &mut self,
+        atlas: &crate::text::Atlas,
+        prev: &[PaintRec],
+        prev_extras: &[[u32; 2]],
+        prev_pages: &[(u16, u32)],
+        old: &[u32],
+        scan_flags: &mut [u8],
+    ) {
+        self.seen_resets = atlas.resets();
+        let cur = atlas.page_gens();
+        self.cur_gens = cur;
+        let mut newly_evicted = 0u32;
+        for (p, (&prev_gen, &now_gen)) in self.prev_gens.iter().zip(&cur).enumerate() {
+            let bit = 1u32 << p;
+            if prev_gen != now_gen && (self.evicted_mask & bit) == 0 {
+                newly_evicted |= bit;
+            }
+        }
+        if newly_evicted == 0 {
+            return;
+        }
+        self.evicted_mask |= newly_evicted;
+        for (j, flag) in scan_flags.iter_mut().enumerate() {
+            if (*flag & SCAN_CLEAN) == 0 {
+                continue;
+            }
+            let o = old[j];
+            if o != NONE && rec_touches_mask(&prev[o as usize], prev_extras, prev_pages, newly_evicted) {
+                *flag &= !SCAN_CLEAN;
+            }
+        }
+    }
+}
+
+/// Returns `true` if `rec`'s recorded `prev_pages` range references any page in `evicted_mask`.
+#[inline]
+pub(super) fn rec_touches_mask(
+    rec: &PaintRec,
+    extras: &[[u32; 2]],
+    pages: &[(u16, u32)],
+    evicted_mask: u32,
+) -> bool {
+    if evicted_mask == 0 || (rec.range_mask & RANGE_PAGES) == 0 {
+        return false;
+    }
+    let r = rec.pages(extras);
+    pages[r[0] as usize..r[1] as usize]
+        .iter()
+        .any(|&(page, _)| {
+            let idx = usize::from(page);
+            idx >= MAX_OVERFLOW_PAGES || (evicted_mask & (1u32 << idx)) != 0
+        })
+}
+
+impl RuntimeCore {
+    /// Resets current-frame `PaintKeep` recording buffers before a same-frame fresh fallback retry
+    /// without swapping away the previous frame's kept buffers.
+    pub(in crate::runtime) fn keep_reset_retry(&mut self) {
+        let k = &mut self.paint.keep;
+        k.page_track.reset_retry(&self.text.atlas);
+        k.has_outlines = false;
+        k.cycles.begin(self.commit.commits);
+        k.recs.clear();
+        k.recs.resize(self.tree.nodes.len(), PaintRec::default());
+        k.shift.clear();
+        k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
+        k.rec_extras.clear();
+        k.pages.clear();
+        k.images.clear();
+        k.dot_cycles.clear();
+        k.open.clear();
+        k.open_starts.clear();
+        k.has_lifted = false;
+        k.in_lifted = false;
+        k.retained.clear_cur();
+        k.clip_remap.fill(0);
+        k.cold_remap.fill(0);
+        k.sticky_remap.fill(0);
+        k.cur_nodes_gen = None;
+        k.cur_max_id = 0;
+        k.hi = 0;
+        k.kept = 0;
+        k.unshifted_kept = 0;
+        k.base_cache = None;
+        k.off_once = true;
+    }
+}

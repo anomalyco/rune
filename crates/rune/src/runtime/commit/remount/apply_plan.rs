@@ -21,7 +21,268 @@ fn build_indexed_row(
     row
 }
 
+const EMPTY_ROLE_IN_SCOPE: u8 = 1 << 0;
+const EMPTY_ROLE_ANCESTOR: u8 = 1 << 1;
+const EMPTY_ROLE_PORTAL: u8 = 1 << 2;
+
+/// Marks nodes that belong to a protected role during `finish_empty_remount`: any scrollport or
+/// virtual container, every interior descendant inside one, every ancestor on their spine to the
+/// root, and any portal/overlay node (plus its descendants). Only unmarked nodes are proven
+/// exterior and eligible for resting `live_width` / `live_height` admission.
+fn empty_remount_protected_roles(nodes: &[Node]) -> Vec<u8> {
+    let mut roles = vec![0u8; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        let is_scope_root = n.scroll.is_some() || n.virtual_list() || n.virtual_items();
+        if is_scope_root
+            || n.parent()
+                .is_some_and(|p| (roles[p] & EMPTY_ROLE_IN_SCOPE) != 0)
+        {
+            roles[i] |= EMPTY_ROLE_IN_SCOPE;
+        }
+        if n.has_portal_state()
+            || n.parent()
+                .is_some_and(|p| (roles[p] & EMPTY_ROLE_PORTAL) != 0)
+        {
+            roles[i] |= EMPTY_ROLE_PORTAL;
+        }
+        if is_scope_root {
+            let mut cur = n.parent();
+            while let Some(p) = cur {
+                if (roles[p] & EMPTY_ROLE_ANCESTOR) != 0 {
+                    break;
+                }
+                roles[p] |= EMPTY_ROLE_ANCESTOR;
+                cur = nodes[p].parent();
+            }
+        }
+    }
+    roles
+}
+
 impl Measurement<'_> {
+    /// Fast path when `had_eligible == true && plans.is_empty()`: every virtual window stayed
+    /// unchanged, so carry node geometry verbatim with zero Taffy solve and zero `MultiOrItems`
+    /// blocker count (falling back to full-root `solve` without recording `MultiOrItems` if
+    /// text/font epoch or secure/inline/aspect invariants require relayout).
+    fn finish_empty_remount(
+        mut self,
+        text: &mut TextSystem,
+        boundary_env: &RemountBoundaryEnv,
+    ) -> RemountOutcome {
+        text.sync_external_fonts();
+        let start_text_epoch = text.text_epoch();
+        let old_len = self.nodes.len();
+        let scale = self.env.scale;
+        let scale_bits = scale.to_bits();
+
+        let mut can_skip_solve = old_len > 0
+            && start_text_epoch == self.text_epoch
+            && !self.content_sizing.fits_any()
+            && boundary_env.above_fit_styles.is_empty()
+            && self.viewport.0.is_finite()
+            && self.viewport.0 > 0.0
+            && self.viewport.1.is_finite()
+            && self.viewport.1 > 0.0
+            && scale.is_finite()
+            && scale > 0.0;
+        #[cfg(test)]
+        if boundary_env.force_full_solve {
+            can_skip_solve = false;
+        }
+
+        let mut any_kept = false;
+        let mut relayout_text: Vec<usize> = Vec::new();
+        let mut protected_roles: Option<Vec<u8>> = None;
+        if can_skip_solve {
+            for (i, n) in self.nodes.iter().enumerate() {
+                if n.is_secure()
+                    || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
+                {
+                    can_skip_solve = false;
+                    break;
+                }
+                if boundary::node_has_boundary_hazard(n) {
+                    let roles = protected_roles
+                        .get_or_insert_with(|| empty_remount_protected_roles(self.nodes));
+                    if roles[i] != 0
+                        || boundary::node_has_exterior_hazard(
+                            n,
+                            true,
+                            boundary_env.has_active_live_sizes,
+                            self.live_clock,
+                            self.clock,
+                        )
+                    {
+                        can_skip_solve = false;
+                        break;
+                    }
+                }
+                if let Some(spec) = n.text_spec() {
+                    if text_layout::needs_inline_placement(spec)
+                        || n.text_epoch() != start_text_epoch
+                    {
+                        can_skip_solve = false;
+                        break;
+                    }
+                    if n.input.is_some() || spec.cold.advance_in.is_some() {
+                        if spec.redacted {
+                            can_skip_solve = false;
+                            break;
+                        }
+                        relayout_text.push(i);
+                    } else {
+                        let can_keep = if spec.cold.live.is_some() {
+                            n.text_layout().is_some()
+                        } else {
+                            n.text_layout().is_some()
+                                && !spec.redacted
+                                && spec.cold.advance_in.is_none()
+                                && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
+                        };
+                        if can_keep {
+                            any_kept = true;
+                        } else {
+                            can_skip_solve = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+        taffy.begin_commit();
+        let mut nodes = std::mem::take(self.spare_nodes);
+        nodes.clear();
+        nodes.reserve(old_len.max(32));
+        let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+        pending.clear();
+        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+        reused.clear();
+        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        old_to_new.clear();
+        old_to_new.resize(old_len, u32::MAX);
+
+        emit::move_slice(
+            self.nodes,
+            0..old_len,
+            &mut nodes,
+            &mut old_to_new,
+            &mut taffy,
+            &mut reused,
+            None,
+            None,
+        );
+        old_to_new.clear();
+        self.memo.remount_old_to_new = old_to_new;
+        taffy.finish_flatten();
+
+        let root_id = nodes[0].taffy;
+        let mut skipped_solve = false;
+        let (layout, mut nodes, above_fit_styles) = if can_skip_solve {
+            for (old, n) in self.nodes.iter().zip(nodes.iter_mut()) {
+                n.local = old.local;
+                n.target = old.target;
+                n.copy_inset_from(old);
+            }
+            let mut text_visited = 0usize;
+            let mut span_idx = 0usize;
+            for &i in &relayout_text {
+                if self.layout_remount_text_at(
+                    &mut taffy,
+                    text,
+                    &mut nodes,
+                    &reused,
+                    &mut span_idx,
+                    i,
+                    scale,
+                    &mut any_kept,
+                ) {
+                    text_visited += 1;
+                }
+            }
+            if text.text_epoch() == start_text_epoch {
+                if any_kept && self.committing {
+                    text.touch_kept_layouts();
+                }
+                self.stats.layout_nodes = nodes.len();
+                if self.committing {
+                    self.stats.layout_total_nodes = nodes.len();
+                    self.stats.layout_text_visited_nodes = self
+                        .stats
+                        .layout_text_visited_nodes
+                        .saturating_add(text_visited);
+                }
+                skipped_solve = true;
+                (taffy, nodes, Vec::new())
+            } else {
+                for n in nodes.iter().filter(|n| n.text().is_some()) {
+                    taffy.mark_dirty_and_ancestors(
+                        n.taffy,
+                        std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                            .map(|p| nodes[p].taffy),
+                    );
+                }
+                self.solve(text, taffy, root_id, nodes, &reused)
+            }
+        } else {
+            self.solve(text, taffy, root_id, nodes, &reused)
+        };
+
+        if self.measure_virtuals(&nodes, false, None) {
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            self.node_index.rebuild(self.nodes.len());
+            for (i, n) in self.nodes.iter().enumerate() {
+                self.node_index.insert(n.id, i);
+            }
+            nodes.clear();
+            *self.spare_nodes = nodes;
+            pending.clear();
+            reused.clear();
+            self.memo.pending_scratch = pending;
+            self.memo.reused_scratch = reused;
+            self.virtual_items.clear_staged();
+            *self.layout = layout;
+            return RemountOutcome::Retry;
+        }
+        if self.committing {
+            if skipped_solve {
+                self.stats.layout_commit_kind = Some("remount_empty");
+            } else {
+                self.stats.layout_commit_kind = Some("remount_full");
+            }
+        }
+        RemountOutcome::Measured(Measured {
+            kind: relayout::CommitKind::Remount,
+            layout,
+            owns_layout: true,
+            nodes,
+            reduced_motion: self.reduced_motion,
+            time_scale: self.time_scale,
+            zoom: self.zoom,
+            defaults: self.defaults.clone(),
+            titlebar: self.titlebar,
+            caret_read: self.caret_read,
+            window_size_read: Some(self.window_size_read),
+            wm_state_read: None,
+            primary_pointer_read: None,
+            edr_headroom_read: Some(self.edr_headroom_read),
+            shader_status_reads: Some(self.shader_status_reads),
+            network_status_read: Some(self.network_status_read),
+            view_wall_wake: Some(self.view_wall_wake),
+            app_drag_read: None,
+            layout_reads: self.layout_reads,
+            memo_flattened: Some(pending),
+            memo_reused: reused,
+            selection: Vec::new(),
+            above_fit_styles,
+            root_authored_height: None,
+            retained_rebuilt: 0,
+            #[cfg(debug_assertions)]
+            retained_snapshots: Vec::new(),
+        })
+    }
+
     pub(super) fn apply_remount_plan(
         mut self,
         text: &mut TextSystem,
@@ -29,6 +290,9 @@ impl Measurement<'_> {
         mut plans: Vec<Plan>,
         skipped: &SkippedVirtuals,
     ) -> RemountOutcome {
+        if plans.is_empty() {
+            return self.finish_empty_remount(text, &boundary_env);
+        }
         let mut kept_rows = HashSet::default();
         for plan in &plans {
             match plan {
@@ -137,7 +401,7 @@ impl Measurement<'_> {
                             let key = &v.keys[row_i];
                             if !plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
                                 #[cfg(debug_assertions)]
-                                v.check_append_row_key(&plan.path, row_i, self.commits, |i| (plan.rows.key)(state, i));
+                                v.check_append_row_key(&plan.path, row_i, self.commits, &plan.rows, state);
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
                                 let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
@@ -146,6 +410,7 @@ impl Measurement<'_> {
                                     break;
                                 }
                                 if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                    || row.flags.has(crate::el::ElFlags::HAS_PORTAL)
                                     || ((crate::el::portal::portal_gen() != p_before
                                         || crate::el::portal::overlay_target_gen() != t_before)
                                         && crate::el::portal::scan_portal_flags(&row) != (false, false))
@@ -178,6 +443,7 @@ impl Measurement<'_> {
                                     break;
                                 }
                                 if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                    || item.flags.has(crate::el::ElFlags::HAS_PORTAL)
                                     || ((crate::el::portal::portal_gen() != p_before
                                         || crate::el::portal::overlay_target_gen() != t_before)
                                         && crate::el::portal::scan_portal_flags(&item) != (false, false))
@@ -270,7 +536,6 @@ impl Measurement<'_> {
         let start_text_epoch = text.text_epoch();
         let (emit_boundary, mut pre_blocker) = match self.admit_pre_emit(
             &plans,
-            &skipped.indices,
             &on_spine,
             start_text_epoch,
             &boundary_env,
@@ -333,14 +598,13 @@ impl Measurement<'_> {
 
         on_spine.clear();
         self.memo.remount_spine = on_spine;
-        old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
         path_buf.clear();
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
         let mut solved_boundary_idx: Option<usize> = None;
         let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+            let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(
                 text,
                 &mut taffy,
@@ -351,7 +615,19 @@ impl Measurement<'_> {
             ) {
                 Ok(b_idx) => {
                     solved_boundary_idx = Some(b_idx);
-                    (taffy, nodes, Vec::new())
+                    let mut preserved_above_fit = Vec::new();
+                    for (old_idx, orig_style) in boundary_env.above_fit_styles {
+                        if !(old_scroll_idx..old_scroll_end).contains(&old_idx)
+                            && let Some(&new_idx_u32) = old_to_new.get(old_idx)
+                            && new_idx_u32 != u32::MAX
+                        {
+                            let new_idx = new_idx_u32 as usize;
+                            if new_idx < nodes.len() {
+                                preserved_above_fit.push((new_idx, orig_style));
+                            }
+                        }
+                    }
+                    (taffy, nodes, preserved_above_fit)
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
@@ -373,6 +649,8 @@ impl Measurement<'_> {
         } else {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
+        old_to_new.clear();
+        self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
             if let Some(b_idx) = solved_boundary_idx {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);

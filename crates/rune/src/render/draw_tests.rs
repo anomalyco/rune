@@ -2,7 +2,7 @@ use bytemuck::Zeroable as _;
 
 use super::draw::{
     LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MAX_RUNS, MIN_RUN, RunKind, RunPipeline,
-    can_use_pinned, emit_span_draws, is_fast_image, pipeline_runs,
+    SpanRunPolicy, can_use_pinned, emit_span_draws, is_fast_image, pipeline_runs,
 };
 use super::{
     Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE,
@@ -40,15 +40,16 @@ const MASK_NONE: [bool; super::variant::PINNED_SLOTS] = [false; super::variant::
 const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false, false, false];
 const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false, false, false];
 
-fn collect_draws(
+fn collect_draws_with(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
     pinned: Option<[bool; super::variant::PINNED_SLOTS]>,
     lcd_pass: bool,
     force_split: bool,
+    policy: SpanRunPolicy,
 ) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
     let mut draws = Vec::new();
-    let split = emit_span_draws(kinds, span.clone(), pinned, lcd_pass, force_split, |run, slot| {
+    let split = emit_span_draws(kinds, span.clone(), pinned, lcd_pass, force_split, policy, |run, slot| {
         draws.push((run, slot));
     });
     if span.is_empty() {
@@ -62,6 +63,21 @@ fn collect_draws(
         }
     }
     (split, draws)
+}
+
+fn collect_draws(
+    kinds: &[RunKind],
+    span: std::ops::Range<u32>,
+    pinned: Option<[bool; super::variant::PINNED_SLOTS]>,
+    lcd_pass: bool,
+    force_split: bool,
+) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
+    let policy = if pinned == Some(MASK_VULKAN) {
+        SpanRunPolicy::VulkanWide
+    } else {
+        SpanRunPolicy::Standard
+    };
+    collect_draws_with(kinds, span, pinned, lcd_pass, force_split, policy)
 }
 
 #[test]
@@ -377,6 +393,12 @@ fn fast_image_classification_covers_flags_wrap_corners_fade_and_area() {
     };
     assert!(is_fast_image(&base));
     assert_eq!(RunKind::of(&base), RunKind::FastImageLarge);
+    let opaque_pm = Instance {
+        params: [0.0, KIND_IMAGE, (shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_OPAQUE) as f32, 1.0],
+        ..base
+    };
+    assert!(is_fast_image(&opaque_pm));
+    assert_eq!(RunKind::of(&opaque_pm), RunKind::FastImageLarge);
 
     // Small (`< LARGE_IMAGE_MIN_AREA`) fast image (e.g. 24x24 icon / emoji).
     let small = Instance { rect: [0.0, 0.0, 24.0, 24.0], ..base };
