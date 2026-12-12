@@ -433,7 +433,7 @@ impl Renderer {
                             }
                         }
                         let compact_buf_addr =
-                            std::ptr::from_ref::<wgpu::Buffer>(&cg.vertex_buffer).addr();
+                            std::ptr::from_ref(cg.vertex_buffer.buffer()).addr();
                         if state.set_vertex(renderer_id, compact_buf_addr) {
                             raw_pass.set_vertex_buffer(0, cg.vertex_buffer.slice(..));
                             if let Some(stats) = &mut local_glyph_pack {
