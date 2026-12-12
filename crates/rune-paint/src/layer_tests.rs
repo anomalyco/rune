@@ -220,3 +220,53 @@ fn begin_layer_preserves_filter_and_composite_fields_with_continuous_clip() {
     assert_eq!(layer_blur_sigma(f32::NAN), 0.0);
     assert_eq!(layer_blur_sigma(128.0), MAX_LAYER_BLUR_SIGMA);
 }
+
+#[test]
+fn layer_isolated_bit_roundtrips_orthogonally_with_blend_and_blend_mode() {
+    use crate::BlendMode;
+
+    let plain = Instance::begin_layer(BOUNDS, CLIP, LayerSpec::default());
+    assert!(!plain.layer_isolated());
+    assert_eq!(plain.params[0], 0.0);
+
+    // Non-layer instances ignore with_isolated / isolated and report false.
+    let end = Instance::end_layer().isolated();
+    assert!(!end.layer_isolated());
+    assert_eq!(end.params[0], 0.0);
+
+    for blend in [Blend::SourceOver, Blend::PlusLighter] {
+        for &mode in &BlendMode::ALL {
+            let base = Instance::begin_layer(
+                BOUNDS,
+                CLIP,
+                LayerSpec { blend, ..Default::default() },
+            )
+            .with_blend_mode(mode);
+            assert!(!base.layer_isolated());
+
+            let mut iso = base.isolated();
+            assert!(iso.layer_isolated(), "isolated() must set flag for ({blend:?}, {mode:?})");
+            assert_eq!(iso.layer_blend(), blend);
+            assert_eq!(iso.layer_blend_mode(), mode);
+
+            // Setting blend_mode after isolated() preserves the isolation bit.
+            let changed = iso.with_blend_mode(BlendMode::SrcIn);
+            assert!(changed.layer_isolated());
+            assert_eq!(changed.layer_blend(), blend);
+            assert_eq!(changed.layer_blend_mode(), BlendMode::SrcIn);
+
+            // scale_opacity preserves isolation, blend, and blend_mode.
+            iso.scale_opacity(0.5);
+            assert!(iso.layer_isolated());
+            assert_eq!(iso.layer_blend(), blend);
+            assert_eq!(iso.layer_blend_mode(), mode);
+
+            // Clearing isolation restores the exact legacy params[0] encoding.
+            let cleared = iso.with_isolated(false);
+            assert!(!cleared.layer_isolated());
+            assert_eq!(cleared.layer_blend(), blend);
+            assert_eq!(cleared.layer_blend_mode(), mode);
+            assert_eq!(cleared.params[0], base.params[0]);
+        }
+    }
+}

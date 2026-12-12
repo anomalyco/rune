@@ -27,38 +27,150 @@ pub struct Spring {
 }
 
 impl Spring {
-    /// `Spring(duration:bounce:)`. Panics (also in `const` contexts) on a non-positive duration or
-    /// a bounce outside (−1, 1).
+    /// Shortest valid spring duration in seconds (`Spring::NONE`), keeping `ω²` and layer
+    /// coefficients well inside finite `f32` range.
+    const MIN_DURATION: f32 = 1e-6;
+
+    /// Fallible [`Spring::new`]. Returns `None` if `duration` is not in `[1e-6, 1e4)` or if
+    /// `bounce` is not in `(−1, 1)`.
+    pub const fn try_new(duration: f32, bounce: f32) -> Option<Spring> {
+        if duration >= Self::MIN_DURATION && duration < 1e4 && bounce > -1.0 && bounce < 1.0 {
+            Some(Spring { duration, bounce })
+        } else {
+            None
+        }
+    }
+
+    /// `Spring(duration:bounce:)`. Panics (also in `const` contexts) on a duration outside
+    /// `[1e-6, 1e4)` or a bounce outside `(−1, 1)`.
     pub const fn new(duration: f32, bounce: f32) -> Spring {
-        assert!(duration > 0.0 && duration < 1e4, "spring duration must be positive seconds");
-        assert!(bounce > -1.0 && bounce < 1.0, "spring bounce must be in (-1, 1)");
-        Spring { duration, bounce }
+        if let Some(spring) = Spring::try_new(duration, bounce) {
+            return spring;
+        }
+        assert!(
+            duration >= Self::MIN_DURATION && duration < 1e4,
+            "spring duration must be positive seconds"
+        );
+        panic!("spring bounce must be in (-1, 1)");
+    }
+
+    /// Fallible [`Spring::from_response`]. Returns `None` if `response` is not a valid spring
+    /// duration or `damping_fraction` is non-finite or non-positive.
+    pub const fn try_from_response(response: f32, damping_fraction: f32) -> Option<Spring> {
+        if !(response >= Self::MIN_DURATION && response < 1e4) {
+            return None;
+        }
+        Spring::try_from_omega_zeta(core::f32::consts::TAU / response, damping_fraction)
     }
 
     /// SwiftUI `.spring(response:dampingFraction:)`: ω = 2π/response, ζ = dampingFraction.
-    pub fn from_response(response: f32, damping_fraction: f32) -> Spring {
-        Spring::from_omega_zeta(core::f32::consts::TAU / response, damping_fraction)
+    pub const fn from_response(response: f32, damping_fraction: f32) -> Spring {
+        if let Some(spring) = Spring::try_from_response(response, damping_fraction) {
+            return spring;
+        }
+        assert!(
+            damping_fraction.is_finite() && damping_fraction > 0.0,
+            "omega and zeta must be positive"
+        );
+        panic!("spring duration must be positive seconds");
+    }
+
+    /// Fallible [`Spring::from_omega_zeta`]. Returns `None` if `omega` or `zeta` is non-finite or
+    /// non-positive, or if the resulting period `2π / omega` is not a valid spring duration.
+    pub const fn try_from_omega_zeta(omega: f32, zeta: f32) -> Option<Spring> {
+        if !(omega.is_finite() && omega > 0.0 && zeta.is_finite() && zeta > 0.0) {
+            return None;
+        }
+        let bounce = if zeta <= 1.0 { 1.0 - zeta } else { 1.0 / zeta - 1.0 };
+        #[allow(clippy::manual_clamp)]
+        let bounce = if bounce < -0.999 {
+            -0.999
+        } else if bounce > 0.999 {
+            0.999
+        } else {
+            bounce
+        };
+        Spring::try_new(core::f32::consts::TAU / omega, bounce)
     }
 
     /// From angular frequency ω (rad/s) and damping ratio ζ (> 0).
-    pub fn from_omega_zeta(omega: f32, zeta: f32) -> Spring {
-        assert!(omega > 0.0 && zeta > 0.0, "omega and zeta must be positive");
-        let bounce = if zeta <= 1.0 { 1.0 - zeta } else { 1.0 / zeta - 1.0 };
-        Spring::new(core::f32::consts::TAU / omega, bounce.clamp(-0.999, 0.999))
+    pub const fn from_omega_zeta(omega: f32, zeta: f32) -> Spring {
+        if let Some(spring) = Spring::try_from_omega_zeta(omega, zeta) {
+            return spring;
+        }
+        assert!(
+            omega.is_finite() && omega > 0.0 && zeta.is_finite() && zeta > 0.0,
+            "omega and zeta must be positive"
+        );
+        panic!("spring duration must be positive seconds");
+    }
+
+    /// Fallible [`Spring::from_stiffness_damping`]. Returns `None` if `stiffness`, `damping`, or
+    /// `mass` is non-finite or non-positive, or if the derived angular frequency or damping ratio
+    /// cannot form a valid spring.
+    pub fn try_from_stiffness_damping(stiffness: f32, damping: f32, mass: f32) -> Option<Spring> {
+        if !(stiffness.is_finite()
+            && stiffness > 0.0
+            && damping.is_finite()
+            && damping > 0.0
+            && mass.is_finite()
+            && mass > 0.0)
+        {
+            return None;
+        }
+        let k = f64::from(stiffness);
+        let c = f64::from(damping);
+        let m = f64::from(mass);
+        let omega = (k / m).sqrt() as f32;
+        let zeta = (c / (2.0 * (k * m).sqrt())) as f32;
+        Spring::try_from_omega_zeta(omega, zeta)
     }
 
     /// SwiftUI `Spring(mass:stiffness:damping:)` / CSS-physics / Motion `{ stiffness, damping, mass }`.
     pub fn from_stiffness_damping(stiffness: f32, damping: f32, mass: f32) -> Spring {
-        let omega = (stiffness / mass).sqrt();
-        let zeta = damping / (2.0 * (stiffness * mass).sqrt());
-        Spring::from_omega_zeta(omega, zeta)
+        if let Some(spring) = Spring::try_from_stiffness_damping(stiffness, damping, mass) {
+            return spring;
+        }
+        assert!(
+            stiffness.is_finite()
+                && stiffness > 0.0
+                && damping.is_finite()
+                && damping > 0.0
+                && mass.is_finite()
+                && mass > 0.0,
+            "omega and zeta must be positive"
+        );
+        let k = f64::from(stiffness);
+        let c = f64::from(damping);
+        let m = f64::from(mass);
+        let omega = (k / m).sqrt() as f32;
+        let zeta = (c / (2.0 * (k * m).sqrt())) as f32;
+        assert!(
+            omega.is_finite() && omega > 0.0 && zeta.is_finite() && zeta > 0.0,
+            "omega and zeta must be positive"
+        );
+        panic!("spring duration must be positive seconds");
+    }
+
+    /// Fallible [`Spring::from_motion`]. Returns `None` if `visual_duration * 1.2` is not a valid
+    /// spring duration or `bounce` is outside `(−1, 1)`.
+    pub const fn try_from_motion(visual_duration: f32, bounce: f32) -> Option<Spring> {
+        Spring::try_new(visual_duration * 1.2, bounce)
     }
 
     /// Motion's `{ visualDuration, bounce }`: Motion uses ω = 2π / (1.2 · visualDuration).
     /// So Motion `visualDuration: 0.45` is `Spring::new(0.54, ..)`. Psychopomp's
     /// `SpringPlan::visual(d, b)` uses the same 1.2 factor.
-    pub fn from_motion(visual_duration: f32, bounce: f32) -> Spring {
-        Spring::new(visual_duration * 1.2, bounce)
+    pub const fn from_motion(visual_duration: f32, bounce: f32) -> Spring {
+        if let Some(spring) = Spring::try_from_motion(visual_duration, bounce) {
+            return spring;
+        }
+        let duration = visual_duration * 1.2;
+        assert!(
+            duration >= Self::MIN_DURATION && duration < 1e4,
+            "spring duration must be positive seconds"
+        );
+        panic!("spring bounce must be in (-1, 1)");
     }
 
     /// The `visualDuration` to hand Motion for the same physical spring.

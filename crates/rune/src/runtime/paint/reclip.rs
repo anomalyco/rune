@@ -450,4 +450,10 @@ impl super::PaintKeep {
         self.off_once = true;
         self.key = None;
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
 }

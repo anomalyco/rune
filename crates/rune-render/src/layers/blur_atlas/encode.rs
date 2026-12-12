@@ -127,12 +127,20 @@ impl Renderer {
                                         .fetch_add(1, Ordering::Relaxed);
                                     active_additive = additive;
                                 }
+                                let bg = match bind {
+                                    BatchBind::Image(p) => {
+                                        page.capture.images.get(p).and_then(Option::as_ref).unwrap_or(&page.capture.base)
+                                    }
+                                    BatchBind::Glyph(p) => match page.capture.glyphs.get(p).and_then(Option::as_ref) {
+                                        Some(bg) => bg,
+                                        None => {
+                                            debug_assert!(false, "missing blur-atlas glyph bind group for page {}", p + 1);
+                                            continue;
+                                        }
+                                    },
+                                };
                                 if bound_group != Some(bind) {
-                                    let bg = match bind {
-                                        BatchBind::Image(p) => page.capture.images.get(p).and_then(Option::as_ref),
-                                        BatchBind::Glyph(p) => page.capture.glyphs.get(p).and_then(Option::as_ref),
-                                    };
-                                    pass.set_bind_group(0, bg.unwrap_or(&page.capture.base), &[]);
+                                    pass.set_bind_group(0, bg, &[]);
                                     #[cfg(any(test, feature = "test-hooks"))]
                                     self.layers
                                         .blur_atlas

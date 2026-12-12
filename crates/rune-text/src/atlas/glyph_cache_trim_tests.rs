@@ -538,7 +538,7 @@ fn cold_trim_and_rest_reclaim_idle_overflow_pages_and_sparse_tall_page0() {
     // Frame 1: page 1 is `LastFrame` (not idle yet) -> ColdTrim keeps it.
     ts.begin_frame();
     ts.touch_quad(0, 32 * 32);
-    ts.trim_after_view_close();
+    assert!(!ts.trim_after_view_close());
     assert!(
         ts.atlas.page_count() >= 2,
         "LastFrame overflow page must survive ColdTrim"
@@ -551,7 +551,7 @@ fn cold_trim_and_rest_reclaim_idle_overflow_pages_and_sparse_tall_page0() {
     ts.begin_frame();
     ts.touch_quad(0, 32 * 32);
     let bytes_before = ts.atlas.cpu_bytes();
-    ts.trim_after_view_close();
+    assert!(ts.trim_after_view_close(), "evicting/popping idle page 1 must report reclaimed=true");
     assert_eq!(
         ts.atlas.page_count(),
         1,
@@ -583,7 +583,7 @@ fn cold_trim_and_rest_reclaim_idle_overflow_pages_and_sparse_tall_page0() {
     // Dirty rows still pending -> must NOT reclaim yet.
     ts0.begin_frame();
     ts0.begin_frame();
-    ts0.rest();
+    assert!(!ts0.rest(), "dirty page 0 must not report reclaimed");
     assert!(
         ts0.atlas.page_used_rows(0) >= 1024,
         "dirty page 0 must not reset before upload"
@@ -592,7 +592,7 @@ fn cold_trim_and_rest_reclaim_idle_overflow_pages_and_sparse_tall_page0() {
     // Drain dirty rows: now `Use::Idle`, `used_rows >= 1024`, live density = 0 < 12.5% -> resets!
     let _ = ts0.atlas.take_dirty_rect(0);
     assert!(ts0.atlas.cpu_bytes() >= (1024 * ATLAS_SIZE) as usize);
-    ts0.rest();
+    assert!(ts0.rest(), "resetting idle sparse tall page 0 must report reclaimed=true");
     assert_eq!(
         ts0.atlas.page_used_rows(0),
         0,

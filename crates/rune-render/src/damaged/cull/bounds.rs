@@ -110,6 +110,7 @@ pub fn is_plain_inline_layer(inst: &Instance) -> bool {
         && inst.fill[3] == 1.0
         && inst.layer_blend() == crate::Blend::SourceOver
         && inst.layer_blend_mode().is_normal()
+        && !inst.layer_isolated()
         && crate::layer_blur::sigma(inst.params[2]) == 0.0
         && inst.layer_transform().is_none()
         && inst.fade == [0; 4]
@@ -125,19 +126,54 @@ pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> 
     out.clear();
     let (w, h) = (size.0 as i32, size.1 as i32);
     let mut n = 0;
-    let mut plain_depth = 0u32;
+    // Stack of open plain-inline layers: `(out_index_of_open, open_inst_index)`.
+    // Up to 64 nested plain layers stay strictly on the stack (zero heap allocation, preserving
+    // `LoopUnitsState::sync_for_loop`'s zero-alloc rebuild contract); deeper nesting spills lazily.
+    let mut plain_inline = [(0usize, 0usize); 64];
+    let mut plain_len = 0usize;
+    let mut plain_overflow: Vec<(usize, usize)> = Vec::new();
+    let pop_plain = |len: &mut usize,
+                     inline: &[(usize, usize); 64],
+                     overflow: &mut Vec<(usize, usize)>| {
+        if let Some(entry) = overflow.pop() {
+            Some(entry)
+        } else if *len > 0 {
+            *len -= 1;
+            Some(inline[*len])
+        } else {
+            None
+        }
+    };
     while n < instances.len() {
         let start = n;
         let inst = &instances[n];
         let kind = inst.kind();
         if kind == Some(Kind::Layer) {
             if is_plain_inline_layer(inst) {
-                plain_depth += 1;
+                let entry = (out.len(), start);
+                if plain_len < plain_inline.len() {
+                    plain_inline[plain_len] = entry;
+                    plain_len += 1;
+                } else {
+                    plain_overflow.push(entry);
+                }
                 n += 1;
                 out.push((start as u32..n as u32, [0; 4]));
                 continue;
             }
-            let mut b = inst.pixel_bounds(w, h);
+            // A non-normal `BlendMode` child prevents its enclosing plain parent from inlining
+            // (`Planner::decide_with_target_cap`), so collapse that parent into one indivisible unit.
+            let collapse_start = if !inst.layer_blend_mode().is_normal()
+                && let Some((parent_out, parent_start)) =
+                    pop_plain(&mut plain_len, &plain_inline, &mut plain_overflow)
+            {
+                out.truncate(parent_out);
+                n = parent_start;
+                parent_start
+            } else {
+                start
+            };
+            let mut b = instances[collapse_start].pixel_bounds(w, h);
             let mut depth = 1u32;
             while depth > 0 {
                 n += 1;
@@ -156,11 +192,11 @@ pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> 
                 }
             }
             n += 1;
-            out.push((start as u32..n as u32, b));
+            out.push((collapse_start as u32..n as u32, b));
             continue;
         }
         if kind == Some(Kind::LayerEnd) {
-            plain_depth = plain_depth.saturating_sub(1);
+            let _ = pop_plain(&mut plain_len, &plain_inline, &mut plain_overflow);
             n += 1;
             out.push((start as u32..n as u32, [0; 4]));
             continue;
@@ -172,7 +208,7 @@ pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> 
         n += 1;
         out.push((start as u32..n as u32, b));
     }
-    if plain_depth != 0 {
+    if plain_len != 0 || !plain_overflow.is_empty() {
         out.clear();
         return Err("open layer");
     }

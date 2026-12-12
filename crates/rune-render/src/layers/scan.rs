@@ -498,6 +498,7 @@ impl Renderer {
                 opacity,
                 blend: i.layer_blend(),
                 blend_mode: i.layer_blend_mode(),
+                isolated: i.layer_isolated(),
                 blur,
                 blur_atlas: false,
                 shader,

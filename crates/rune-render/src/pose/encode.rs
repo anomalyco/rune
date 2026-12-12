@@ -303,34 +303,46 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.instances.slice(..));
                 vertex_bound = true;
             }
-            if bound_group != Some(*bind_kind) {
-                let bind = match (mode, *bind_kind) {
-                    (PoseBindMode::Normal, BatchBind::Image(page)) => self
-                        .images
+            let bind_opt = match (mode, *bind_kind) {
+                (PoseBindMode::Normal, BatchBind::Image(page)) => Some(
+                    self.images
                         .get(page)
                         .and_then(Option::as_ref)
                         .map_or(&self.bind_group, |(_, b)| b),
-                    (PoseBindMode::Normal, BatchBind::Glyph(page)) => self
-                        .atlas_pages
-                        .get(page)
-                        .map_or(&self.bind_group, |(_, b)| b),
-                    (PoseBindMode::RetainedPose, BatchBind::Image(page)) => {
-                        pose_state.map_or(&self.bind_group, |ps| {
-                            ps.image_binds
-                                .get(page)
-                                .and_then(Option::as_ref)
-                                .unwrap_or(&ps.base_bind)
-                        })
-                    }
-                    (PoseBindMode::RetainedPose, BatchBind::Glyph(page)) => {
-                        pose_state.map_or(&self.bind_group, |ps| {
-                            ps.glyph_binds
-                                .get(page)
-                                .and_then(Option::as_ref)
-                                .unwrap_or(&ps.base_bind)
-                        })
-                    }
-                };
+                ),
+                (PoseBindMode::Normal, BatchBind::Glyph(page)) => {
+                    crate::draw::runs::resolve_glyph_bind(
+                        self.atlas_pages.get(page).map(|(_, b)| b),
+                        &self.bind_group,
+                        crate::draw::runs::span_has_glyph(&self.kinds, span.clone()),
+                        page,
+                    )
+                }
+                (PoseBindMode::RetainedPose, BatchBind::Image(page)) => Some(
+                    pose_state.map_or(&self.bind_group, |ps| {
+                        ps.image_binds
+                            .get(page)
+                            .and_then(Option::as_ref)
+                            .unwrap_or(&ps.base_bind)
+                    }),
+                ),
+                (PoseBindMode::RetainedPose, BatchBind::Glyph(page)) => {
+                    let (bound, base) = match pose_state {
+                        Some(ps) => (ps.glyph_binds.get(page).and_then(Option::as_ref), &ps.base_bind),
+                        None => (None, &self.bind_group),
+                    };
+                    crate::draw::runs::resolve_glyph_bind(
+                        bound,
+                        base,
+                        crate::draw::runs::span_has_glyph(&self.kinds, span.clone()),
+                        page,
+                    )
+                }
+            };
+            let Some(bind) = bind_opt else {
+                continue;
+            };
+            if bound_group != Some(*bind_kind) {
                 pass.set_bind_group(0, bind, &[]);
                 bound_group = Some(*bind_kind);
             }
