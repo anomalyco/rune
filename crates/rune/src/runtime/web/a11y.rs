@@ -451,3 +451,6 @@ mod automation_tests;
 #[cfg(test)]
 #[path = "a11y/positioned_tests.rs"]
 mod positioned_tests;
+#[cfg(test)]
+#[path = "a11y/focus_tests.rs"]
+mod focus_tests;

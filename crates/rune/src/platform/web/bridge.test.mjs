@@ -10258,3 +10258,132 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
     assert.equal(bridge.takeWheelMeta(fit.h, 0, -90, out), false, 'destroy must clear queued wheel metadata');
     void win;
 });
+
+test('focusA11y wraps context-owned proxies in persistent semantic container/row wrappers, hides inactive proxy, and cleans up on destroy', () => {
+    const { canvas, h } = setup();
+    try {
+        // 1. 1-level item role (`listitem` -> `list`): sets container role + label, keeps row role="none",
+        //    and hides the inactive proxy with aria-hidden="true".
+        bridge.focusA11y(h, JSON.stringify({ o: 'listitem', t: 'Row 1', co: 'list', cl: 'Inbox', n: [1, 3] }));
+        assert.ok(h.focusContainer && h.focusRow, 'focus wrappers lazily allocated');
+        assert.equal(canvas.children.length, 1, 'canvas owns a single persistent wrapper root');
+        assert.equal(canvas.children[0], h.focusContainer);
+        assert.equal(h.focusContainer.getAttribute('data-rune-focus-container'), '');
+        assert.equal(h.focusContainer.children[0], h.focusRow);
+        assert.equal(h.focusRow.getAttribute('data-rune-focus-row'), '');
+        assert.deepEqual(h.focusRow.children, h.focusProxies, 'focusProxies stay under focusRow in order');
+
+        let active = h.focusProxies[h.focusTurn];
+        let inactive = h.focusProxies[h.focusTurn ^ 1];
+        assert.equal(canvas.getAttribute('aria-activedescendant'), active.id);
+        assert.equal(h.focusContainer.getAttribute('role'), 'list');
+        assert.equal(h.focusContainer.getAttribute('aria-label'), 'Inbox');
+        assert.equal(h.focusRow.getAttribute('role'), 'none');
+        assert.equal(h.focusRow.getAttribute('aria-rowindex'), null);
+        assert.equal(active.getAttribute('role'), 'listitem');
+        assert.equal(active.getAttribute('aria-label'), 'Row 1');
+        assert.equal(active.getAttribute('aria-posinset'), '1');
+        assert.equal(active.getAttribute('aria-setsize'), '3');
+        assert.equal(active.getAttribute('aria-hidden'), null, 'active proxy is visible to AT');
+        assert.equal(inactive.getAttribute('aria-hidden'), 'true', 'inactive proxy is hidden from AT');
+        assert.equal(inactive.getAttribute('role'), null);
+
+        // 2. Container attributes (`listbox` with aria-label, aria-multiselectable, aria-orientation).
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option', t: 'Apple', co: 'listbox', cl: 'Fruits', cms: true, cor: 'vertical', s: true, n: [1, 4],
+        }));
+        active = h.focusProxies[h.focusTurn];
+        inactive = h.focusProxies[h.focusTurn ^ 1];
+        assert.equal(h.focusContainer.getAttribute('role'), 'listbox');
+        assert.equal(h.focusContainer.getAttribute('aria-label'), 'Fruits');
+        assert.equal(h.focusContainer.getAttribute('aria-multiselectable'), 'true');
+        assert.equal(h.focusContainer.getAttribute('aria-orientation'), 'vertical');
+        assert.equal(h.focusRow.getAttribute('role'), 'none');
+        assert.equal(active.getAttribute('role'), 'option');
+        assert.equal(active.getAttribute('aria-hidden'), null);
+        assert.equal(inactive.getAttribute('aria-hidden'), 'true');
+
+        // 3. 2-level cell roles (`gridcell` / `columnheader` / `rowheader` / `cell`): sets table/grid
+        //    container + rowcount/colcount AND role="row" + aria-rowindex on focusRow.
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'gridcell', t: 'Q1', co: 'table', cl: 'Summary', crc: 10, ccc: 4, rri: 3, ci: 2,
+        }));
+        active = h.focusProxies[h.focusTurn];
+        assert.equal(h.focusContainer.getAttribute('role'), 'table');
+        assert.equal(h.focusContainer.getAttribute('aria-label'), 'Summary');
+        assert.equal(h.focusContainer.getAttribute('aria-rowcount'), '10');
+        assert.equal(h.focusContainer.getAttribute('aria-colcount'), '4');
+        assert.equal(h.focusContainer.getAttribute('aria-multiselectable'), null, 'stale container attrs cleared');
+        assert.equal(h.focusContainer.getAttribute('aria-orientation'), null, 'stale container attrs cleared');
+        assert.equal(h.focusRow.getAttribute('role'), 'row');
+        assert.equal(h.focusRow.getAttribute('aria-rowindex'), '3');
+        assert.equal(active.getAttribute('role'), 'gridcell');
+        assert.equal(active.getAttribute('aria-colindex'), '2');
+
+        // 4. WAI-ARIA required-parent fallback map when JSON omits `co`.
+        for (const [role, expectedContainer, expectRow] of [
+            ['listitem', 'list', false],
+            ['option', 'listbox', false],
+            ['treeitem', 'tree', false],
+            ['tab', 'tablist', false],
+            ['menuitem', 'menu', false],
+            ['menuitemcheckbox', 'menu', false],
+            ['menuitemradio', 'menu', false],
+            ['row', 'grid', false],
+            ['gridcell', 'grid', true],
+            ['cell', 'grid', true],
+            ['columnheader', 'grid', true],
+            ['rowheader', 'grid', true],
+        ]) {
+            bridge.focusA11y(h, JSON.stringify({ o: role, t: `Item ${role}`, ri: expectRow ? 5 : undefined }));
+            assert.equal(h.focusContainer.getAttribute('role'), expectedContainer, `fallback container for ${role}`);
+            assert.equal(h.focusRow.getAttribute('role'), expectRow ? 'row' : 'none', `row wrapper for ${role}`);
+            assert.equal(h.focusRow.getAttribute('aria-rowindex'), expectRow ? '5' : null, `rowindex for ${role}`);
+        }
+
+        // 5. Explicit `co` overrides default fallback (`menubar`, `radiogroup`, `feed`, `treegrid`).
+        for (const [role, co] of [
+            ['menuitem', 'menubar'],
+            ['radio', 'radiogroup'],
+            ['article', 'feed'],
+            ['row', 'treegrid'],
+        ]) {
+            bridge.focusA11y(h, JSON.stringify({ o: role, t: `Named ${role}`, co }));
+            assert.equal(h.focusContainer.getAttribute('role'), co);
+            assert.equal(h.focusRow.getAttribute('role'), 'none');
+        }
+
+        // 6. Standalone controls reset both wrappers to role="none" and strip all container/row ARIA.
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save' }));
+        assert.equal(h.focusContainer.getAttribute('role'), 'none');
+        assert.equal(h.focusContainer.getAttribute('aria-label'), null);
+        assert.equal(h.focusContainer.getAttribute('aria-rowcount'), null);
+        assert.equal(h.focusContainer.getAttribute('aria-colcount'), null);
+        assert.equal(h.focusRow.getAttribute('role'), 'none');
+        assert.equal(h.focusRow.getAttribute('aria-rowindex'), null);
+        assert.equal(h.focusProxies[h.focusTurn].getAttribute('role'), 'button');
+        assert.equal(h.focusProxies[h.focusTurn].getAttribute('aria-hidden'), null);
+        assert.equal(h.focusProxies[h.focusTurn ^ 1].getAttribute('aria-hidden'), 'true');
+
+        // 7. Native textbox focus and clearing focus reset both wrappers and hide both proxies.
+        bridge.focusA11y(h, JSON.stringify({ o: 'listitem', t: 'Row 2', co: 'list', cl: 'Inbox' }));
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search' }));
+        assert.equal(h.focusContainer.getAttribute('role'), 'none');
+        assert.equal(h.focusContainer.getAttribute('aria-label'), null);
+        assert.equal(h.focusRow.getAttribute('role'), 'none');
+        for (const p of h.focusProxies) assert.equal(p.getAttribute('aria-hidden'), 'true');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'gridcell', t: 'Cell', co: 'grid', rri: 2 }));
+        bridge.focusA11y(h, '');
+        assert.equal(h.focusContainer.getAttribute('role'), 'none');
+        assert.equal(h.focusRow.getAttribute('role'), 'none');
+        assert.equal(h.focusRow.getAttribute('aria-rowindex'), null);
+        for (const p of h.focusProxies) assert.equal(p.getAttribute('aria-hidden'), 'true');
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.equal(h.focusContainer, null);
+    assert.equal(h.focusRow, null);
+    assert.equal(h.focusProxies, null);
+    assert.equal(canvas.children.length, 0, 'destroy removes focusContainer and all proxies from canvas');
+});
