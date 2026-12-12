@@ -736,9 +736,11 @@ impl Markdown {
             render::clear_streamed_greedy_doc(doc_id);
         }
         let trailing_last_line = RefCell::new(self.trailing_last_line.take());
+        let fence_doc = doc_id.or_else(render::view_doc_id);
         let r = Renderer {
             trailing_last_line,
             doc_id,
+            fence_doc,
             settled_greedy_tail,
             ..self.renderer(src_ref, style, sources, tasks)
         };
@@ -775,6 +777,8 @@ mod inline_code_features_tests;
 mod justify_stream_tests;
 #[cfg(test)]
 mod justify_tests;
+#[cfg(test)]
+mod mermaid_stream_tests;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]

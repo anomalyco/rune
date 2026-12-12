@@ -38,6 +38,9 @@ pub(super) struct Renderer<'a> {
     pub(super) current_top_block: Cell<usize>,
     /// Stable per-document identity key for live runtime builds (never derived from raw source text alone).
     pub(super) doc_id: Option<u64>,
+    /// What this draw's streaming Mermaid fences are held by between frames: [`Self::doc_id`], or
+    /// the mounted view's memo scope when the document is unkeyed.
+    pub(super) fence_doc: Option<u64>,
     /// `Markdown::code_frame`, `Markdown::code_wrap` and `Markdown::wrap_code`, resolved once.
     pub(super) code_frame: Option<CodeWire>,
     /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
@@ -236,6 +239,14 @@ fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item:
 
 pub(super) use crate::syntax::hash_of;
 
+/// A document identity for a fence drawn by an unkeyed document: the mounted view and virtual
+/// row it draws in (stable frame to frame), since nothing else tells two fences apart between
+/// renders. `None` outside a live view build, where a drawing could not be held between frames
+/// anyway.
+pub(super) fn view_doc_id() -> Option<u64> {
+    rune::memo::build_scope().map(|(scope, row)| hash_of((scope, row)))
+}
+
 /// A renderer over `cfg` and `style` for tests: the per-draw state a real draw starts empty.
 #[cfg(test)]
 pub(super) fn test_renderer<'a>(
@@ -256,6 +267,7 @@ pub(super) fn test_renderer<'a>(
         current_block_key: RefCell::new("b0".into()),
         current_top_block: Cell::new(0),
         doc_id: None,
+        fence_doc: None,
         code_frame: None,
         trailing_last_line: RefCell::new(None),
         flow: Cell::default(),

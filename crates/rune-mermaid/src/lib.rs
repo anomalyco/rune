@@ -105,6 +105,13 @@
 //! closes. [`render_streamed`] lays the finished source out as [`render`] and
 //! [`render_with_hover`] do (they draw everything the frame it mounts), so a diagram settles in
 //! one glide once it has all arrived and doesn't move after.
+//!
+//! A complete line that draws nothing must not take the drawing before it off screen.
+//! [`try_render_streaming_fence`] draws one open fence by its [`FenceId`]: the same complete
+//! lines cost a comparison, a line that only extends the last one builds once held to its
+//! layouts, and a line that reads into no drawing at all leaves the last drawing that did paint
+//! in place (`held`) until a later line draws again, the fence closes ([`forget_fence`]), or
+//! the stream ends. The drawing is kept per fence, never as the answer for its failing text.
 
 #![forbid(unsafe_code)]
 
@@ -112,6 +119,7 @@ mod canvas;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod chart;
 mod error;
+mod fence;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod graph;
 mod header;
@@ -127,6 +135,9 @@ mod steady_mem;
 mod style;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod syntax;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[path = "fence_tests.rs"]
+mod fence_tests;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -161,6 +172,7 @@ pub use canvas::drawing::prepare_drawing;
 pub use canvas::drawing::try_prepare_drawing;
 pub use canvas::model::Hover;
 pub use error::MermaidError;
+pub use fence::{FenceDrawing, FenceId, forget_fence, try_render_streaming_fence};
 pub use style::DiagramStyle;
 pub use web_state::set_web_mermaid_url;
 pub use web_state::set_web_waker;
