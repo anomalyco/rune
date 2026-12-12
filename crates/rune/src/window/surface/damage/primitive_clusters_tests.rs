@@ -198,10 +198,14 @@ fn dense_disjoint_sparklines_cluster_and_adversarial_hazards_fail_closed() {
     };
     assert_eq!(reo_rects.len(), 2);
     assert_disjoint_valid_rects(&reo_rects, size, "reordered >MANY");
-    //    (b) Pure reorder of identical top + bottom (>MOST union) fails closed to Area::All.
+    //    (b) Pure reorder of disjoint dense top + bottom (>MOST union) clusters into 2 disjoint rects.
     let mut pure_swap = build_sparkline_band(860.0, 600, 700.0, NO_CLIP);
     pure_swap.extend(build_sparkline_band(32.0, 600, 1.0, NO_CLIP));
-    assert_eq!(changed(&added_only, &pure_swap, size, &mut s), Area::All);
+    let Area::Rects(swap_rects) = changed(&added_only, &pure_swap, size, &mut s) else {
+        panic!("pure reorder of dense disjoint top + bottom must cluster into 2 disjoint rects");
+    };
+    assert_eq!(swap_rects.len(), 2);
+    assert_disjoint_valid_rects(&swap_rects, size, "pure swap");
 
     // 3. Disappearing shapes & opposite-edge sliding shapes (bounds BOTH old and new records!).
     let Area::Rects(disappear_rects) = changed(&added_only, &[], size, &mut s) else {

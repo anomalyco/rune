@@ -1,4 +1,4 @@
-use crate::render::{Instance, Kind};
+use crate::render::{Instance, Kind, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM};
 
 use super::super::occlude;
 use super::{
@@ -11,10 +11,20 @@ struct UnionCtx { size: (u32, u32), prefix_clip: Option<[u32; 4]>, max_area: f32
 
 enum MiddleStep { Done(usize), Most, Unsafe }
 
-/// Pointwise `Kind::Layer` check (no blur, rotation, or custom element shader; `params[3]` is
-/// `0.0` plain or `1.0` `El::cache`).
+/// Pointwise `Kind::Layer` check (no blur, rotation, affine/perspective transform, or
+/// non-pointwise shader/effect; `params[3]` is `0.0` plain, `1.0` `El::cache`,
+/// `LAYER_MASK_PARAM` (`4.0`), or `LAYER_FADE_STOPS_PARAM` (`9.0`), matching `rune-render`'s
+/// `LayerPartialMode::Pointwise`).
 pub(in crate::window::surface::damage) fn layer_is_in_place(inst: &Instance) -> bool {
-    inst.params[2].is_finite() && inst.params[2] <= 0.0 && inst.border[1] == 0.0 && (inst.params[3] == 0.0 || inst.params[3] == 1.0)
+    inst.params[2].is_finite()
+        && inst.params[2] <= 0.0
+        && inst.border[1] == 0.0
+        && !inst.is_affine_layer()
+        && !inst.is_perspective_layer()
+        && (inst.params[3] == 0.0
+            || inst.params[3] == 1.0
+            || inst.params[3] == LAYER_MASK_PARAM
+            || inst.params[3] == LAYER_FADE_STOPS_PARAM)
 }
 
 /// Validates open `Kind::Layer` scopes in `prefix` and returns their intersected clip, or `None`
@@ -41,6 +51,49 @@ fn prefix_layer_clip(prefix: &[Instance], size: (u32, u32), clip_stack: &mut Vec
     unsafe_depth.is_none().then(|| clip_stack.last().copied())
 }
 
+#[inline]
+fn step_union_inst(
+    inst: &Instance,
+    ctx: UnionCtx,
+    clip_stack: &mut Vec<[u32; 4]>,
+    acc: &mut Option<[u32; 4]>,
+    accumulate: bool,
+) -> Option<MiddleStep> {
+    let active_clip = clip_stack.last().copied().or(ctx.prefix_clip);
+    let clip_for_inst = match inst.kind() {
+        Some(Kind::Layer) => {
+            if !layer_is_in_place(inst) || inst.clip.iter().any(|v| v.is_nan()) {
+                return Some(MiddleStep::Unsafe);
+            }
+            let layer_clip = clip_bounds(inst.clip, ctx.size);
+            let next = active_clip.map_or(layer_clip, |p| intersect_rect(p, layer_clip).unwrap_or([0; 4]));
+            clip_stack.push(next);
+            Some(next)
+        }
+        Some(Kind::LayerEnd) => {
+            if clip_stack.pop().is_none() {
+                return Some(MiddleStep::Unsafe);
+            }
+            return None;
+        }
+        Some(Kind::Effect | Kind::BackdropBlur) | None => return Some(MiddleStep::Unsafe),
+        Some(_) => active_clip,
+    };
+    let Some(maybe_r) = checked_bounds(inst, ctx.size) else {
+        return Some(MiddleStep::Unsafe);
+    };
+    if accumulate
+        && let Some(r) = maybe_r.and_then(|r| clip_for_inst.map_or(Some(r), |c| intersect_rect(r, c)))
+    {
+        let u = acc.map_or(r, |a| join(a, r));
+        if ctx.check_max && area_u64(u) as f32 > ctx.max_area {
+            return Some(MiddleStep::Most);
+        }
+        *acc = Some(u);
+    }
+    None
+}
+
 /// Walks `full[start..slice_end]` and any suffix tail needed to close layers opened in that slice.
 fn accumulate_slice_union(
     full: &[Instance], start: usize, slice_end: usize, ctx: UnionCtx,
@@ -50,37 +103,137 @@ fn accumulate_slice_union(
     let mut k = start;
     while k < slice_end || !clip_stack.is_empty() {
         let Some(inst) = full.get(k) else { return MiddleStep::Unsafe; };
-        let active_clip = clip_stack.last().copied().or(ctx.prefix_clip);
-        let clip_for_inst = match inst.kind() {
-            Some(Kind::Layer) => {
-                if !layer_is_in_place(inst) || inst.clip.iter().any(|v| v.is_nan()) { return MiddleStep::Unsafe; }
-                let layer_clip = clip_bounds(inst.clip, ctx.size);
-                let next = active_clip.map_or(layer_clip, |p| intersect_rect(p, layer_clip).unwrap_or([0; 4]));
-                clip_stack.push(next);
-                Some(next)
-            }
-            Some(Kind::LayerEnd) => {
-                if clip_stack.pop().is_none() { return MiddleStep::Unsafe; }
-                k += 1;
-                continue;
-            }
-            Some(Kind::Effect | Kind::BackdropBlur) | None => return MiddleStep::Unsafe,
-            Some(_) => active_clip,
-        };
-        let Some(maybe_r) = checked_bounds(inst, ctx.size) else { return MiddleStep::Unsafe; };
-        if let Some(r) = maybe_r.and_then(|r| clip_for_inst.map_or(Some(r), |c| intersect_rect(r, c))) {
-            let u = acc.map_or(r, |a| join(a, r));
-            if ctx.check_max && area_u64(u) as f32 > ctx.max_area { return MiddleStep::Most; }
-            *acc = Some(u);
+        if let Some(stop) = step_union_inst(inst, ctx, clip_stack, acc, true) {
+            return stop;
         }
         k += 1;
     }
     MiddleStep::Done(k - slice_end)
 }
 
-/// Bounds a reordered or `> MANY` middle slice (plus any matching suffix layer tail) as one union
-/// rect, narrowing around static opaque suffix occluders when `allow_suffix_occlude` is true, and
-/// returning `Area::All` if unsafe or `fallback` if the remaining area exceeds `MOST` of `size`.
+/// Monotonic two-pointer union over unequal-length middle slices (`old_mid.len() != new_mid.len()`)
+/// that skips byte-identical interior runs under synced layer stacks while still validating every
+/// skipped instance for non-pointwise layers, effects, and `NaN` geometry.
+fn accumulate_unequal_union(
+    old_mid: &[Instance],
+    new_mid: &[Instance],
+    suffix: &[Instance],
+    ctx: UnionCtx,
+    old_stack: &mut Vec<[u32; 4]>,
+    acc: &mut Option<[u32; 4]>,
+) -> MiddleStep {
+    old_stack.clear();
+    let mut new_stack = Vec::new();
+    let mut synced_depth = 0usize;
+    let mut probe_budget = primitive_clusters::SYNC_PROBE_BUDGET;
+    let (mut oi, mut ni) = (0usize, 0usize);
+
+    while oi < old_mid.len() && ni < new_mid.len() {
+        let synced = old_stack.len() == synced_depth && new_stack.len() == synced_depth;
+        if synced && primitive_clusters::fast_same_inst(&old_mid[oi], &new_mid[ni]) {
+            let prev_len = old_stack.len();
+            if let Some(stop) = step_union_inst(&old_mid[oi], ctx, old_stack, acc, false) {
+                return stop;
+            }
+            if old_stack.len() > prev_len {
+                new_stack.push(*old_stack.last().unwrap());
+                synced_depth += 1;
+            } else if old_stack.len() < prev_len {
+                new_stack.pop();
+                synced_depth -= 1;
+            }
+            oi += 1;
+            ni += 1;
+            continue;
+        }
+        if synced
+            && let Some(shift) =
+                primitive_clusters::find_sync_shift(old_mid, oi, new_mid, ni, &mut probe_budget)
+        {
+            match shift {
+                primitive_clusters::SyncShift::AdvanceNew(d) => {
+                    for inst in &new_mid[ni..ni + d] {
+                        if let Some(stop) = step_union_inst(inst, ctx, &mut new_stack, acc, true) {
+                            return stop;
+                        }
+                        synced_depth = synced_depth.min(new_stack.len());
+                    }
+                    ni += d;
+                    continue;
+                }
+                primitive_clusters::SyncShift::AdvanceOld(d) => {
+                    for inst in &old_mid[oi..oi + d] {
+                        if let Some(stop) = step_union_inst(inst, ctx, old_stack, acc, true) {
+                            return stop;
+                        }
+                        synced_depth = synced_depth.min(old_stack.len());
+                    }
+                    oi += d;
+                    continue;
+                }
+            }
+        }
+        if let Some(stop) = step_union_inst(&old_mid[oi], ctx, old_stack, acc, true) {
+            return stop;
+        }
+        synced_depth = synced_depth.min(old_stack.len());
+        if let Some(stop) = step_union_inst(&new_mid[ni], ctx, &mut new_stack, acc, true) {
+            return stop;
+        }
+        synced_depth = synced_depth.min(new_stack.len());
+        oi += 1;
+        ni += 1;
+    }
+
+    for inst in &old_mid[oi..] {
+        if let Some(stop) = step_union_inst(inst, ctx, old_stack, acc, true) {
+            return stop;
+        }
+        synced_depth = synced_depth.min(old_stack.len());
+    }
+    for inst in &new_mid[ni..] {
+        if let Some(stop) = step_union_inst(inst, ctx, &mut new_stack, acc, true) {
+            return stop;
+        }
+        synced_depth = synced_depth.min(new_stack.len());
+    }
+    if old_stack.len() != new_stack.len() {
+        return MiddleStep::Unsafe;
+    }
+    let mut tail = 0usize;
+    while !old_stack.is_empty() {
+        let Some(inst) = suffix.get(tail) else { return MiddleStep::Unsafe; };
+        if old_stack.len() == synced_depth && new_stack.len() == synced_depth {
+            let prev_len = old_stack.len();
+            if let Some(stop) = step_union_inst(inst, ctx, old_stack, acc, false) {
+                return stop;
+            }
+            if old_stack.len() > prev_len {
+                new_stack.push(*old_stack.last().unwrap());
+                synced_depth += 1;
+            } else if old_stack.len() < prev_len {
+                new_stack.pop();
+                synced_depth -= 1;
+            }
+        } else {
+            if let Some(stop) = step_union_inst(inst, ctx, old_stack, acc, true) {
+                return stop;
+            }
+            synced_depth = synced_depth.min(old_stack.len());
+            if let Some(stop) = step_union_inst(inst, ctx, &mut new_stack, acc, true) {
+                return stop;
+            }
+            synced_depth = synced_depth.min(new_stack.len());
+        }
+        tail += 1;
+    }
+    MiddleStep::Done(tail)
+}
+
+/// Bounds a reordered or `> MANY` middle slice (plus any matching suffix layer tail) into tight
+/// disjoint clusters or one union rect, narrowing around static opaque suffix occluders when
+/// `allow_suffix_occlude` is true, and returning `Area::All` if unsafe or `fallback` if the
+/// remaining area exceeds `MOST` of `size`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn middle_union_with_occlude(
     old_full: &[Instance], new_full: &[Instance], start: usize, end: usize,
@@ -99,10 +252,16 @@ pub(super) fn middle_union_with_occlude(
         max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32,
         check_max: s.suffix_occluders.is_empty(),
     };
-    if fallback == Area::Many {
-        let (old_end, new_end) = (old_full.len() - end, new_full.len() - end);
-        let (old_mid, new_mid, suffix) = (&old_full[start..old_end], &new_full[start..new_end], &old_full[old_end..]);
-        let cluster_ctx = primitive_clusters::ClusterCtx { size, prefix_clip, prefix_depth, max_area: ctx.max_area };
+    let (old_end, new_end) = (old_full.len() - end, new_full.len() - end);
+    let (old_mid, new_mid, suffix) = (&old_full[start..old_end], &new_full[start..new_end], &old_full[old_end..]);
+    if matches!(fallback, Area::Many | Area::All) {
+        let cluster_ctx = primitive_clusters::ClusterCtx {
+            size,
+            prefix_clip,
+            prefix_depth,
+            max_area: ctx.max_area,
+            is_reordered: fallback == Area::All,
+        };
         match primitive_clusters::try_cluster_middle(old_mid, new_mid, suffix, cluster_ctx, &s.suffix_occluders, &mut s.sub_scratch) {
             primitive_clusters::ClusterOutcome::Clustered(rects) => return Area::Rects(rects),
             primitive_clusters::ClusterOutcome::Many => return fallback,
@@ -111,13 +270,21 @@ pub(super) fn middle_union_with_occlude(
         }
     }
     let mut acc = None;
-    let old_tail = match accumulate_slice_union(old_full, start, old_full.len() - end, ctx, &mut s.clip_stack, &mut acc) {
-        MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
-    };
-    let new_tail = match accumulate_slice_union(new_full, start, new_full.len() - end, ctx, &mut s.clip_stack, &mut acc) {
-        MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
-    };
-    if old_tail != new_tail { return Area::All; }
+    if old_mid.len() != new_mid.len() {
+        match accumulate_unequal_union(old_mid, new_mid, suffix, ctx, &mut s.clip_stack, &mut acc) {
+            MiddleStep::Done(_) => {}
+            MiddleStep::Most => return fallback,
+            MiddleStep::Unsafe => return Area::All,
+        }
+    } else {
+        let old_tail = match accumulate_slice_union(old_full, start, old_end, ctx, &mut s.clip_stack, &mut acc) {
+            MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
+        };
+        let new_tail = match accumulate_slice_union(new_full, start, new_end, ctx, &mut s.clip_stack, &mut acc) {
+            MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
+        };
+        if old_tail != new_tail { return Area::All; }
+    }
     let Some(u) = acc else { return Area::Rects(Vec::new()); };
     if !s.suffix_occluders.is_empty() {
         let rects = occlude::subtract_occluders(vec![u], &s.suffix_occluders, &mut s.sub_scratch);

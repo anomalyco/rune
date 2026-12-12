@@ -762,3 +762,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "upload_prefix_tests.rs"]
 mod upload_prefix_tests;
+#[cfg(test)]
+#[path = "upload_prefix_layers_tests.rs"]
+mod upload_prefix_layers_tests;

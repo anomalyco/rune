@@ -1,19 +1,22 @@
-//! Bounded spatial clustering for dense primitive changes (`> MANY` instances).
+//! Bounded spatial clustering for dense or reordered primitive changes (`Area::Many` and
+//! reordered `Area::All` fallbacks).
 //!
-//! When dense charts, sparklines, or perf dashboards (`Shape`, `Kind::Triangle`, `Kind::Segment`,
-//! `Kind::Rect`, plus mixed `Kind::Glyph` readouts) change more than `MANY` primitives across
-//! disjoint screen regions (for example a live performance overlay and a timeline indicator),
-//! folding the differing middle slice into a single bounding box can span more than `MOST` of the
-//! target and force a full-window redraw.
+//! When dense charts, sparklines, perf dashboards (`Shape`, `Kind::Triangle`, `Kind::Segment`,
+//! `Kind::Rect`, plus mixed `Kind::Glyph` readouts), or reordered/length-shifted streaming panes
+//! change across disjoint screen regions (for example a live performance overlay and a timeline
+//! indicator), folding the differing middle slice into a single bounding box can span more than
+//! `MOST` of the target and force a full-window redraw.
 //!
-//! This module runs only on the `Area::Many` middle-union fallback after `prefix_layer_clip` has
-//! validated any open enclosing `Kind::Layer` scopes. It tracks an inline clip stack across
-//! balanced pointwise (`layer_is_in_place`) `Kind::Layer .. Kind::LayerEnd` markers, bins every
-//! changed old and new record into a fixed `8x8` stack grid under a strict work cap, and merges
-//! clusters into at most `RECTS` strictly non-overlapping dirty rectangles. Any non-pointwise
-//! layer (blur, rotation, custom shader, transform, filter), unbalanced or overflowing layer
-//! depth, effect, backdrop blur, unknown kind, non-finite geometry, work-cap overrun, or `> MOST`
-//! coverage fails closed cleanly.
+//! This module runs on both `Area::Many` and reordered `Area::All` middle-union fallbacks after
+//! `prefix_layer_clip` has validated any open enclosing `Kind::Layer` scopes. It tracks an inline
+//! clip stack across balanced pointwise (`layer_is_in_place`) `Kind::Layer .. Kind::LayerEnd`
+//! markers, skips synced byte-identical interior runs on both equal-length and unequal-length
+//! slices (monotonic two-pointer alignment), bins every changed or reordered old and new record
+//! into a fixed `8x8` stack grid under a strict work cap, and merges clusters into at most
+//! `RECTS` strictly non-overlapping dirty rectangles. Any non-pointwise layer (blur, rotation,
+//! affine/perspective transform, custom shader, drop shadow, motion blur, scroll-fade blur),
+//! unbalanced or overflowing layer depth, effect, backdrop blur, unknown kind, non-finite
+//! geometry, work-cap overrun, or `> MOST` coverage fails closed cleanly.
 
 use crate::render::{Instance, Kind};
 
@@ -28,12 +31,96 @@ const GRID: usize = 8;
 const MAX_CLUSTER_INSTANCES: usize = 32_768;
 /// Maximum balanced `Kind::Layer` nesting depth tracked inline inside `try_cluster_middle`.
 const MAX_LAYER_DEPTH: usize = 8;
+/// Maximum local shift probed on either side when resyncing unequal-length middle slices.
+const SYNC_WINDOW: usize = 32;
+/// Total probe budget per frame for unequal-length interior resync so worst-case work stays O(N).
+pub(super) const SYNC_PROBE_BUDGET: usize = 4_096;
 
-/// Outcome of attempting to spatially cluster a `> MANY` middle slice.
+/// Direction and offset to advance one side to lock onto an unchanged interior run.
+#[derive(Clone, Copy)]
+pub(super) enum SyncShift {
+    AdvanceNew(usize),
+    AdvanceOld(usize),
+}
+
+#[inline]
+pub(super) fn fast_same_inst(a: &Instance, b: &Instance) -> bool {
+    a.params[1].to_bits() == b.params[1].to_bits()
+        && a.rect[0].to_bits() == b.rect[0].to_bits()
+        && bytemuck::bytes_of(a) == bytemuck::bytes_of(b)
+}
+
+#[inline]
+fn anchor_matches(old_mid: &[Instance], oi: usize, new_mid: &[Instance], ni: usize) -> bool {
+    if !fast_same_inst(&old_mid[oi], &new_mid[ni]) {
+        return false;
+    }
+    if oi + 1 < old_mid.len() && ni + 1 < new_mid.len() {
+        fast_same_inst(&old_mid[oi + 1], &new_mid[ni + 1])
+    } else {
+        true
+    }
+}
+
+/// Searches for a monotonic shift `(oi, ni + d)` or `(oi + d, ni)` locking onto a shared
+/// unchanged interior run, probing the exact remaining length delta in `O(1)` first before a
+/// bounded `SYNC_WINDOW` scan.
+pub(super) fn find_sync_shift(
+    old_mid: &[Instance],
+    oi: usize,
+    new_mid: &[Instance],
+    ni: usize,
+    budget: &mut usize,
+) -> Option<SyncShift> {
+    if *budget == 0 || oi >= old_mid.len() || ni >= new_mid.len() {
+        return None;
+    }
+    let old_rem = old_mid.len() - oi;
+    let new_rem = new_mid.len() - ni;
+    if new_rem > old_rem {
+        let d = new_rem - old_rem;
+        *budget = budget.saturating_sub(1);
+        if anchor_matches(old_mid, oi, new_mid, ni + d) {
+            return Some(SyncShift::AdvanceNew(d));
+        }
+    } else if old_rem > new_rem {
+        let d = old_rem - new_rem;
+        *budget = budget.saturating_sub(1);
+        if anchor_matches(old_mid, oi + d, new_mid, ni) {
+            return Some(SyncShift::AdvanceOld(d));
+        }
+    }
+    let max_new = SYNC_WINDOW.min(new_rem.saturating_sub(1));
+    let max_old = SYNC_WINDOW.min(old_rem.saturating_sub(1));
+    let limit = max_new.max(max_old);
+    for d in 1..=limit {
+        if d <= max_new {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            if anchor_matches(old_mid, oi, new_mid, ni + d) {
+                return Some(SyncShift::AdvanceNew(d));
+            }
+        }
+        if d <= max_old {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            if anchor_matches(old_mid, oi + d, new_mid, ni) {
+                return Some(SyncShift::AdvanceOld(d));
+            }
+        }
+    }
+    None
+}
+
+/// Outcome of attempting to spatially cluster a `> MANY` or reordered middle slice.
 pub(super) enum ClusterOutcome {
     /// Strictly non-overlapping dirty rectangles (`<= RECTS`) whose total area is `<= MOST`.
     Clustered(Vec<[u32; 4]>),
-    /// Total dirty area exceeds `MOST` of the target; escalate directly to `Area::Many`.
+    /// Total dirty area exceeds `MOST` of the target; escalate directly to the caller's fallback.
     Many,
     /// Encountered a non-local hazard (non-pointwise `Kind::Layer`, `Kind::Effect`,
     /// `Kind::BackdropBlur`, unknown kind, or non-finite geometry); fail closed directly to
@@ -224,6 +311,32 @@ fn apply_step(
 }
 
 #[inline]
+fn step_synced_skip(
+    inst: &Instance,
+    size: (u32, u32),
+    old_stack: &mut ClipStack,
+    new_stack: &mut ClipStack,
+    synced_depth: &mut usize,
+) -> Option<ClusterOutcome> {
+    match step_instance(inst, size, old_stack) {
+        Step::Layer(_) => {
+            new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
+            new_stack.depth += 1;
+            *synced_depth += 1;
+            None
+        }
+        Step::LayerEnd => {
+            new_stack.pop();
+            *synced_depth -= 1;
+            None
+        }
+        Step::Plain { .. } => None,
+        Step::Fallback => Some(ClusterOutcome::Fallback),
+        Step::Unsafe => Some(ClusterOutcome::Unsafe),
+    }
+}
+
+#[inline]
 fn rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
@@ -257,15 +370,16 @@ pub(super) struct ClusterCtx {
     pub prefix_clip: Option<[u32; 4]>,
     pub prefix_depth: usize,
     pub max_area: f32,
+    pub is_reordered: bool,
 }
 
 /// Attempts to cluster the differing middle slices `old_mid` and `new_mid` (plus any matching
 /// closing tail in `suffix`) into at most `RECTS` strictly non-overlapping dirty rectangles whose
 /// total area stays within `ctx.max_area`.
 ///
-/// Caller must have already verified `fallback == Area::Many` and validated any open enclosing
-/// prefix `Kind::Layer` scopes via `prefix_layer_clip`, passing their intersected
-/// `ctx.prefix_clip` and nesting count `ctx.prefix_depth`.
+/// Caller must have validated any open enclosing prefix `Kind::Layer` scopes via
+/// `prefix_layer_clip`, passing their intersected `ctx.prefix_clip` and nesting count
+/// `ctx.prefix_depth`.
 pub(super) fn try_cluster_middle(
     old_mid: &[Instance],
     new_mid: &[Instance],
@@ -290,7 +404,7 @@ pub(super) fn try_cluster_middle(
         check_max,
     };
     let mut buckets: [Option<[u32; 4]>; GRID * GRID] = [None; GRID * GRID];
-    let (mut geom_count, mut other_count) = (0usize, 0usize);
+    let (mut geom_count, mut other_count, mut skipped_unchanged) = (0usize, 0usize, 0usize);
     let mut old_stack = ClipStack::new(ctx.prefix_clip);
     let mut new_stack = ClipStack::new(ctx.prefix_clip);
     let mut synced_depth = 0usize;
@@ -300,22 +414,14 @@ pub(super) fn try_cluster_middle(
         for (o, n) in old_mid.iter().zip(new_mid) {
             if old_stack.depth == synced_depth
                 && new_stack.depth == synced_depth
-                && bytemuck::bytes_of(o) == bytemuck::bytes_of(n)
+                && fast_same_inst(o, n)
             {
-                match step_instance(o, ctx.size, &mut old_stack) {
-                    Step::Layer(_) => {
-                        new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
-                        new_stack.depth += 1;
-                        synced_depth += 1;
-                    }
-                    Step::LayerEnd => {
-                        new_stack.pop();
-                        synced_depth -= 1;
-                    }
-                    Step::Plain { .. } => {}
-                    Step::Fallback => return ClusterOutcome::Fallback,
-                    Step::Unsafe => return ClusterOutcome::Unsafe,
+                if let Some(stop) =
+                    step_synced_skip(o, ctx.size, &mut old_stack, &mut new_stack, &mut synced_depth)
+                {
+                    return stop;
                 }
+                skipped_unchanged += 1;
                 continue;
             }
             let o_step = step_instance(o, ctx.size, &mut old_stack);
@@ -330,14 +436,80 @@ pub(super) fn try_cluster_middle(
             }
         }
     } else {
-        for inst in old_mid {
+        let mut probe_budget = SYNC_PROBE_BUDGET;
+        let (mut oi, mut ni) = (0usize, 0usize);
+        while oi < old_mid.len() && ni < new_mid.len() {
+            let synced = old_stack.depth == synced_depth && new_stack.depth == synced_depth;
+            if synced && fast_same_inst(&old_mid[oi], &new_mid[ni]) {
+                if let Some(stop) = step_synced_skip(
+                    &old_mid[oi],
+                    ctx.size,
+                    &mut old_stack,
+                    &mut new_stack,
+                    &mut synced_depth,
+                ) {
+                    return stop;
+                }
+                skipped_unchanged += 1;
+                oi += 1;
+                ni += 1;
+                continue;
+            }
+            if synced
+                && let Some(shift) = find_sync_shift(old_mid, oi, new_mid, ni, &mut probe_budget)
+            {
+                match shift {
+                    SyncShift::AdvanceNew(d) => {
+                        for inst in &new_mid[ni..ni + d] {
+                            let step = step_instance(inst, ctx.size, &mut new_stack);
+                            synced_depth = synced_depth.min(new_stack.depth);
+                            if let Some(stop) =
+                                apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin)
+                            {
+                                return stop;
+                            }
+                        }
+                        ni += d;
+                        continue;
+                    }
+                    SyncShift::AdvanceOld(d) => {
+                        for inst in &old_mid[oi..oi + d] {
+                            let step = step_instance(inst, ctx.size, &mut old_stack);
+                            synced_depth = synced_depth.min(old_stack.depth);
+                            if let Some(stop) =
+                                apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin)
+                            {
+                                return stop;
+                            }
+                        }
+                        oi += d;
+                        continue;
+                    }
+                }
+            }
+            let o_step = step_instance(&old_mid[oi], ctx.size, &mut old_stack);
+            synced_depth = synced_depth.min(old_stack.depth);
+            if let Some(stop) = apply_step(o_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                return stop;
+            }
+            let n_step = step_instance(&new_mid[ni], ctx.size, &mut new_stack);
+            synced_depth = synced_depth.min(new_stack.depth);
+            if let Some(stop) = apply_step(n_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                return stop;
+            }
+            oi += 1;
+            ni += 1;
+        }
+        for inst in &old_mid[oi..] {
             let step = step_instance(inst, ctx.size, &mut old_stack);
+            synced_depth = synced_depth.min(old_stack.depth);
             if let Some(stop) = apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin) {
                 return stop;
             }
         }
-        for inst in new_mid {
+        for inst in &new_mid[ni..] {
             let step = step_instance(inst, ctx.size, &mut new_stack);
+            synced_depth = synced_depth.min(new_stack.depth);
             if let Some(stop) = apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin) {
                 return stop;
             }
@@ -360,20 +532,11 @@ pub(super) fn try_cluster_middle(
         if scanned > MAX_CLUSTER_INSTANCES {
             return ClusterOutcome::Fallback;
         }
-        if same_len && old_stack.depth == synced_depth && new_stack.depth == synced_depth {
-            match step_instance(inst, ctx.size, &mut old_stack) {
-                Step::Layer(_) => {
-                    new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
-                    new_stack.depth += 1;
-                    synced_depth += 1;
-                }
-                Step::LayerEnd => {
-                    new_stack.pop();
-                    synced_depth -= 1;
-                }
-                Step::Plain { .. } => {}
-                Step::Fallback => return ClusterOutcome::Fallback,
-                Step::Unsafe => return ClusterOutcome::Unsafe,
+        if old_stack.depth == synced_depth && new_stack.depth == synced_depth {
+            if let Some(stop) =
+                step_synced_skip(inst, ctx.size, &mut old_stack, &mut new_stack, &mut synced_depth)
+            {
+                return stop;
             }
         } else {
             let o_step = step_instance(inst, ctx.size, &mut old_stack);
@@ -417,10 +580,20 @@ pub(super) fn try_cluster_middle(
         }
     }
 
-    if !(geom_count > MANY / 4
-        || (geom_count > 0 && geom_count >= other_count)
-        || (geom_count >= 16 && geom_count.saturating_mul(8) >= other_count))
-    {
+    let admit = if ctx.is_reordered {
+        (!same_len && (geom_count > 0 || other_count > 0))
+            || (skipped_unchanged >= 16 && (geom_count > 0 || other_count > 0))
+            || (geom_count >= 16
+                && (geom_count > MANY / 4
+                    || geom_count >= other_count
+                    || geom_count.saturating_mul(8) >= other_count))
+    } else {
+        geom_count > MANY / 4
+            || (geom_count > 0 && geom_count >= other_count)
+            || (geom_count >= 16 && geom_count.saturating_mul(8) >= other_count)
+            || (!same_len && skipped_unchanged >= 16 && (geom_count > 0 || other_count > 0))
+    };
+    if !admit {
         return ClusterOutcome::Fallback;
     }
 
@@ -469,3 +642,7 @@ pub(super) fn try_cluster_middle(
     rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
     ClusterOutcome::Clustered(rects)
 }
+
+#[cfg(test)]
+#[path = "primitive_clusters_reorder_tests.rs"]
+mod reorder_tests;

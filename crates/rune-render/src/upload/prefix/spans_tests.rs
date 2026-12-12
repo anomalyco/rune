@@ -306,53 +306,29 @@ fn validate_clean_spans_admits_same_and_changed_length_and_fails_closed_on_misma
         }
     ));
 
-    // 4. Rejects invalid bounds: unsorted, overlapping, empty, out-of-range, span_count > 4.
-    let bad_spans: &[(u8, [UploadCleanSpan; 4])] = &[
+    // 4. Rejects invalid bounds: unsorted, overlapping, empty, out-of-range, span_count > MAX_UPLOAD_CLEAN_SPANS.
+    let make_spans = |items: &[UploadCleanSpan]| {
+        let mut arr = [UploadCleanSpan::EMPTY; MAX_UPLOAD_CLEAN_SPANS];
+        for (dst, &src) in arr.iter_mut().zip(items) {
+            *dst = src;
+        }
+        arr
+    };
+    let bad_spans: &[(u8, [UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS])] = &[
         (
-            5,
-            [
-                UploadCleanSpan::new(101, 200),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
+            MAX_UPLOAD_CLEAN_SPANS as u8 + 1,
+            make_spans(&[UploadCleanSpan::new(101, 200)]),
         ),
-        (
-            1,
-            [
-                UploadCleanSpan::new(101, 101),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
-        ),
-        (
-            1,
-            [
-                UploadCleanSpan::new(50, 200),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
-        ),
+        (1, make_spans(&[UploadCleanSpan::new(101, 101)])),
+        (1, make_spans(&[UploadCleanSpan::new(50, 200)])),
         (
             2,
-            [
+            make_spans(&[
                 UploadCleanSpan::new(101, 250),
                 UploadCleanSpan::new(240, 400),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
+            ]),
         ),
-        (
-            1,
-            [
-                UploadCleanSpan::new(101, 700),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
-        ),
+        (1, make_spans(&[UploadCleanSpan::new(101, 700)])),
     ];
     for &(cnt, sp) in bad_spans {
         let mut bad = proof;
@@ -427,4 +403,112 @@ fn validate_clean_spans_admits_same_and_changed_length_and_fails_closed_on_misma
         assert_eq!(u.prefix_stats.reject_reasons.guard_mismatch, 1);
         assert_eq!(u.prefix_stats.skipped_prefix_instances, 0);
     }
+}
+
+#[test]
+fn validate_clean_spans_admits_16_spans_and_balanced_interior_layer_descent() {
+    let dev = DeviceKey::next();
+    let mut held = make_scene(1024);
+    // Outer balanced layer wrapping [10..990] with 16 disjoint 32-instance clean spans inside it.
+    held[10].params[1] = KIND_LAYER;
+    held[990].params[1] = KIND_LAYER_END;
+    let scopes = [(10u32, 990u32)];
+
+    let mut live = held.clone();
+    live[20].fill[0] = 0.91;
+    let (mut stamp, mut env, mut proof) = base_fixture(dev, held.len());
+    stamp.nonlayered = false;
+    env.baseline_nonlayered = false;
+    proof.prefix_len = 0;
+    proof.prefix_has_layers = true;
+    proof.span_count = MAX_UPLOAD_CLEAN_SPANS as u8;
+    for k in 0..MAX_UPLOAD_CLEAN_SPANS {
+        let s = (32 + k * 56) as u32;
+        proof.clean_spans[k] = UploadCleanSpan::new(s, s + 32);
+    }
+
+    let check = |p: &UploadPrefixProof, insts: &[Instance], full: bool| {
+        validate_prefix_proof_with_mode(
+            Some(p),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            insts,
+            full,
+        )
+    };
+
+    // Admits all 16 spans strictly inside the balanced top-level layer (10..=990).
+    assert!(matches!(
+        check(&proof, &live, true),
+        PrefixDecision::Admitted {
+            prefix_len: 0,
+            suffix_len: 0,
+            span_count: 16,
+            ..
+        }
+    ));
+
+    // Rejects when `prefix_has_layers` is false for a span inside a layer scope.
+    let mut missing_flag = proof;
+    missing_flag.prefix_has_layers = false;
+    assert_eq!(
+        check(&missing_flag, &live, true),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+
+    // Rejects when the outer opening `Kind::Layer` was removed in the live stream (unbalanced).
+    let mut unbalanced = live.clone();
+    unbalanced[10].params[1] = KIND_RECT;
+    assert_eq!(
+        check(&proof, &unbalanced, true),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+
+    // Rejects a span straddling the closing `Kind::LayerEnd` at 990.
+    let mut straddle = proof;
+    straddle.span_count = 1;
+    straddle.clean_spans[0] = UploadCleanSpan::new(900, 1000);
+    assert_eq!(
+        check(&straddle, &live, true),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+
+    // Rejects an interior span carrying an unclosed nested `Kind::Layer` even when its matching
+    // `Kind::LayerEnd` was removed in a later dirty gap (leaving outer depth balanced at 0).
+    let mut nested_held = held.clone();
+    nested_held[40].params[1] = KIND_LAYER;
+    nested_held[75].params[1] = KIND_LAYER_END;
+    let mut nested_live = nested_held.clone();
+    nested_live[75].params[1] = KIND_RECT; // closing marker removed in dirty gap!
+    let mut nested_proof = proof;
+    nested_proof.span_count = 1;
+    nested_proof.clean_spans[0] = UploadCleanSpan::new(32, 64);
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&nested_proof),
+            true,
+            Some((&nested_held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            &nested_live,
+            false,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
 }
