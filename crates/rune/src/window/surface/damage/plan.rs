@@ -103,16 +103,7 @@ impl Damage {
 
     /// Like [`Self::plan`], skipping prefix comparisons across a renderer-certified `[0..skip_prefix)`.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(
-        not(any(
-            test,
-            target_arch = "wasm32",
-            target_vendor = "apple",
-            target_os = "android",
-            desktop_embed
-        )),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn plan_with_prefix(
         &mut self,
         prev: Option<&[Instance]>,
@@ -538,19 +529,46 @@ impl Damage {
                     let inplace_atlas = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
                     if allow_scroll
                         && matches!(now, InlineArea::All | InlineArea::Many)
-                        && dirty_images.is_empty()
                         && surface_rects.is_empty()
                         && !inplace_atlas
                         && why != "glyph atlas"
+                        && why != "image"
                     {
-                        scroll_plan = scroll::plan_scroll(last, instances, size, &mut self.scroll);
-                        if let Some(sp) = scroll_plan {
-                            seen = Some([
-                                sp.blit.dst_x,
-                                sp.blit.dst_y,
-                                sp.blit.dst_x + sp.blit.width,
-                                sp.blit.dst_y + sp.blit.height,
-                            ]);
+                        let image_damage = if dirty_images.is_empty() {
+                            Some((Vec::new(), None))
+                        } else {
+                            match images::collect_image_damage(
+                                instances,
+                                dirty_images,
+                                size,
+                                &mut self.scratch.clip_stack,
+                            ) {
+                                images::ImageDamage::Whole => None,
+                                images::ImageDamage::None => Some((Vec::new(), None)),
+                                images::ImageDamage::Rects { rects, first_idx } => {
+                                    Some((rects, Some(first_idx)))
+                                }
+                            }
+                        };
+                        if let Some((extra_dirty, img_first_idx)) = image_damage {
+                            scroll_plan = scroll::plan_scroll(
+                                last,
+                                instances,
+                                size,
+                                &extra_dirty,
+                                &mut self.scroll,
+                            );
+                            if let Some(sp) = scroll_plan {
+                                if img_first_idx.is_some() {
+                                    first_dirty_image = img_first_idx;
+                                }
+                                seen = Some([
+                                    sp.blit.dst_x,
+                                    sp.blit.dst_y,
+                                    sp.blit.dst_x + sp.blit.width,
+                                    sp.blit.dst_y + sp.blit.height,
+                                ]);
+                            }
                         }
                     }
                 }

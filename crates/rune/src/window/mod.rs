@@ -179,12 +179,10 @@ pub use state::frame::FrameLanded;
 pub use state::heap_trim::test_support as heap_trim_test;
 pub(crate) use state::hold as frame_hold;
 pub(crate) use state::opacity;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use state::rest;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use state::{
-    FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts, Rest, RestEffect, RestEvent,
-};
+pub(crate) use state::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts};
+pub(crate) use state::{Rest, RestEffect, RestEvent};
 pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::COPY_SRC_IDLE_FRAMES;

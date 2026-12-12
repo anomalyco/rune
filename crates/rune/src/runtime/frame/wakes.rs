@@ -10,13 +10,10 @@ impl RuntimeCore {
         self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
     }
 
-    /// Clock seconds stamped on memo entries as they go cold, for native age expiry on
-    /// `RestEffect::TrimUnused`; `NaN` (never stamped) on `wasm32`, which has no such sweep.
+    /// Clock seconds stamped on memo entries as they go cold for age expiry on
+    /// `RestEffect::TrimUnused`.
     #[inline]
     pub(in crate::runtime) fn memo_cold_clock(&self) -> f64 {
-        #[cfg(target_arch = "wasm32")]
-        return f64::NAN;
-        #[cfg(not(target_arch = "wasm32"))]
         self.now_clock()
     }
 

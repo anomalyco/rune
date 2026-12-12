@@ -1,6 +1,12 @@
 //! One runtime frame, from queued input and polling to the final paint.
 
 use super::*;
+use crate::frame::stage::{FrameStage, StageGuard};
+
+#[inline]
+fn stage_if(on: bool, stage: FrameStage) -> StageGuard {
+    if on { StageGuard::enter(stage) } else { StageGuard::default() }
+}
 
 impl RuntimeCore {
     /// `elapsed` advances the logical clock when no wall clock drives it; `catch_up` steps
@@ -98,12 +104,15 @@ impl RuntimeCore {
         // Bring old tracks, growth and scroll to this frame's time before a poll or update
         // retargets them. Presenting waits for `step_motion`, so the frame is sampled and
         // built once.
-        if catch_up > 0.0 {
-            self.catch_up_motion(catch_up);
+        {
+            let _motion = StageGuard::enter(FrameStage::Motion);
+            if catch_up > 0.0 {
+                self.catch_up_motion(catch_up);
+            }
+            self.step_keyboard_inset(catch_up + dt);
+            self.motion
+                .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         }
-        self.step_keyboard_inset(catch_up + dt);
-        self.motion
-            .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self
             .pointer
@@ -136,6 +145,15 @@ impl RuntimeCore {
         if self.frame.drain_due_wakes(due) {
             self.commit.dirty = true;
         }
+        let mut input_timers = stage_if(
+            due_repeat || due_arena || due_touch || due_keymap || due_paste
+                || self.pointer.hover_delays.waiting()
+                || self.edit.selectable.edge.running()
+                || self.scroll.drag_edge.active()
+                || self.pointer.autoscroll_active()
+                || self.edit.spell_watch.is_some(),
+            FrameStage::Input,
+        );
         self.fire_hover_delays();
         self.fire_press_repeat();
         self.fire_edge_scroll();
@@ -160,6 +178,7 @@ impl RuntimeCore {
         {
             self.schedule_wakes([delay]);
         }
+        input_timers.end();
         self.frame.set_poll_capped(false);
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
@@ -194,10 +213,21 @@ impl RuntimeCore {
             self.commit(app, &Tx::default());
         }
         let mut ran_layout = false;
-        self.report_visible_rows();
+        if !self.commit.virtuals.is_empty() {
+            let _commit = StageGuard::enter(FrameStage::Commit);
+            self.report_visible_rows();
+        }
         // Hosts take a drag-out inside the move that asked for it; by now nothing will.
         self.drop_drag_out_request();
         self.sync_remote_app_drag();
+        let mut input_stage = stage_if(
+            !self.frame.queue.is_empty()
+                || !self.pointer.drag_ends.borrow().is_empty()
+                || deferred_touch_hold
+                || tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some())
+                || self.edit.selection_basis_changed(self.commit.commits),
+            FrameStage::Input,
+        );
         let ended: Vec<_> = self.pointer.drag_ends.borrow_mut().drain(..).collect();
         let queue = order_drag_ends(
             std::mem::take(&mut self.frame.queue),
@@ -296,6 +326,7 @@ impl RuntimeCore {
                 &mut ran_other,
             );
         }
+        input_stage.end();
         if app.has_poll() {
             self.run_poll_follow_ups(
                 app,
@@ -315,62 +346,62 @@ impl RuntimeCore {
         self.latch_requests(app, &mut tx);
         // A handler asked for a menu: the hover it takes ends in this commit, not a frame later.
         // An open in-window fallback menu takes clicks on its items, so it keeps the pointer.
-        if !self.host.popup_fallback.is_active() && self.release_pointer_for_popup() {
-            let mut popup_handler_ran = false;
-            for queued in std::mem::take(&mut self.frame.queue) {
-                if !matches!(
-                    queued.action,
-                    Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)
-                ) {
-                    self.frame.queue.push_queued(queued);
-                    continue;
-                }
-                #[cfg(debug_assertions)]
-                let checks = self.frame.live_checks();
-                let res = self.run_action(
-                    app,
-                    queued.action,
-                    queued.press_activation,
-                    queued.mods_snapshot,
-                    &mut tx,
-                );
-                #[cfg(debug_assertions)]
-                let non_live = res.ran && checks == self.frame.live_checks();
-                #[cfg(not(debug_assertions))]
-                let non_live = res.ran;
-                #[cfg(debug_assertions)]
-                {
-                    ran_other |= non_live;
-                }
-                popup_handler_ran |= non_live;
-                ran_shared |= res.shared;
-                if res.ran {
-                    ran = true;
-                    why |= if queued.input {
-                        CommitWhy::INPUT
-                    } else {
-                        CommitWhy::DIRTY
-                    };
-                }
-            }
-            if app.has_poll() && !self.frame.poll_capped() && (popup_handler_ran || tx.request_poll)
-            {
-                self.run_poll_follow_ups(
-                    app,
-                    &mut tx,
-                    &mut ran,
-                    &mut ran_shared,
-                    &mut ran_layout,
-                    &mut why,
-                    &mut pointer_hover,
-                    &mut popup_handler_ran,
-                    &mut frame_had_input,
+        if !self.host.popup_fallback.is_active() && !self.host.popups.is_empty() {
+            let mut popup_input = StageGuard::enter(FrameStage::Input);
+            if self.release_pointer_for_popup() {
+                let mut popup_handler_ran = false;
+                for queued in std::mem::take(&mut self.frame.queue) {
+                    if !matches!(
+                        queued.action,
+                        Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)
+                    ) {
+                        self.frame.queue.push_queued(queued);
+                        continue;
+                    }
                     #[cfg(debug_assertions)]
-                    &mut ran_other,
-                );
+                    let checks = self.frame.live_checks();
+                    let res = self.run_action(
+                        app,
+                        queued.action,
+                        queued.press_activation,
+                        queued.mods_snapshot,
+                        &mut tx,
+                    );
+                    #[cfg(debug_assertions)]
+                    let non_live = res.ran && checks == self.frame.live_checks();
+                    #[cfg(not(debug_assertions))]
+                    let non_live = res.ran;
+                    #[cfg(debug_assertions)]
+                    {
+                        ran_other |= non_live;
+                    }
+                    popup_handler_ran |= non_live;
+                    ran_shared |= res.shared;
+                    if res.ran {
+                        ran = true;
+                        why |= if queued.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
+                    }
+                }
+                popup_input.end();
+                if app.has_poll() && !self.frame.poll_capped() && (popup_handler_ran || tx.request_poll)
+                {
+                    self.run_poll_follow_ups(
+                        app,
+                        &mut tx,
+                        &mut ran,
+                        &mut ran_shared,
+                        &mut ran_layout,
+                        &mut why,
+                        &mut pointer_hover,
+                        &mut popup_handler_ran,
+                        &mut frame_had_input,
+                        #[cfg(debug_assertions)]
+                        &mut ran_other,
+                    );
+                }
+                end_of_frame.extend_from(&mut tx);
+                self.latch_requests(app, &mut tx);
             }
-            end_of_frame.extend_from(&mut tx);
-            self.latch_requests(app, &mut tx);
         }
         self.release_files();
         self.schedule_tx_wakes(&mut tx);
@@ -432,19 +463,22 @@ impl RuntimeCore {
                 self.frame.clear_live_check();
             }
             let tracing = self.tracing();
-            self.motion.capture_flights(
-                &self.tree.nodes,
-                &self.tree.tables,
-                &mut self.paint,
-                &mut self.text,
-                self.env.scale,
-                self.viewport,
-                self.t,
-                tracing,
-                &mut tx,
-            );
-            self.capture_highlight_read_anchors(&mut tx);
-            self.capture_keeps(&mut tx);
+            {
+                let _motion = StageGuard::enter(FrameStage::Motion);
+                self.motion.capture_flights(
+                    &self.tree.nodes,
+                    &self.tree.tables,
+                    &mut self.paint,
+                    &mut self.text,
+                    self.env.scale,
+                    self.viewport,
+                    self.t,
+                    tracing,
+                    &mut tx,
+                );
+                self.capture_highlight_read_anchors(&mut tx);
+                self.capture_keeps(&mut tx);
+            }
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
             // Motion has a cause: the user, in this window. A commit nothing in this frame's
             // input asked for shows what it brings in its final state (`Tx::unprompted`).
@@ -478,7 +512,10 @@ impl RuntimeCore {
                 let check = self.frame.take_live_check();
                 self.compare_live_check(check);
             }
-            self.apply_keeps(app);
+            {
+                let _motion = StageGuard::enter(FrameStage::Motion);
+                self.apply_keeps(app);
+            }
         }
         self.finish_deferred_field_menu(app, &mut tx, Some(&mut end_of_frame));
         self.finish_deferred_popup_menu(app, &mut tx, Some(&mut end_of_frame));
@@ -486,6 +523,17 @@ impl RuntimeCore {
         {
             self.frame.clear_live_check();
         }
+        let mut post_commit_stage = stage_if(
+            self.commit.commits != commits0
+                || self.commit.mounted_gen() != self.commit.commit_gen()
+                || self.edit.caret_follow
+                || self.edit.selectable.pending_move.is_seeking()
+                || defer_shift
+                || !self.commit.virtuals.is_empty()
+                || tx.cold().is_some_and(|c| c.scrolls() || c.select.is_some())
+                || self.needs_frame_interaction(),
+            FrameStage::Commit,
+        );
         let (mount_rounds, mount_shared) = self.deliver_mounts(
             app,
             &mut tx,
@@ -586,6 +634,7 @@ impl RuntimeCore {
             self.land_carried_interaction();
             false
         };
+        post_commit_stage.end();
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) {
             publish();
@@ -602,7 +651,13 @@ impl RuntimeCore {
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
         let live_mutated = self.frame.last_latch_mutated;
-        let live_size = self.apply_live_sizes(app);
+        let live_size = {
+            let _layout = stage_if(
+                !self.frame.live_size_patches.is_empty() || !self.frame.live_text_reflows.is_empty(),
+                FrameStage::Layout,
+            );
+            self.apply_live_sizes(app)
+        };
         if live_size.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
         }
@@ -642,6 +697,7 @@ impl RuntimeCore {
             || live_size.layout_reads_moved
             || self.host.keyboard_inset_animating();
         if self.paint.has_presenter() {
+            let _motion = StageGuard::enter(FrameStage::Motion);
             animating |= self.step_retained_present_after_motion();
         }
         self.paint.fast.frame_quiet = false;
@@ -650,7 +706,10 @@ impl RuntimeCore {
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }
-        self.run_post_layout_highlight_reads(app, &mut tx);
+        if tx.cold().is_some_and(|cold| !cold.highlight_reads.is_empty()) {
+            let _motion = StageGuard::enter(FrameStage::Motion);
+            self.run_post_layout_highlight_reads(app, &mut tx);
+        }
         let rechecks = tx.take_cold(|cold| &mut cold.recheck_held_drag);
         if !rechecks.is_empty() {
             self.arm_recheck_held_drags(rechecks);
@@ -706,7 +765,10 @@ impl RuntimeCore {
                 title,
             );
         }
-        self.interaction_built();
+        if crate::tooling::interaction::on() {
+            let _commit = StageGuard::enter(FrameStage::Commit);
+            self.interaction_built();
+        }
         self.fulfill_headless_subtree_captures();
         if !end_of_frame.open_urls.is_empty() {
             self.open_urls(end_of_frame.open_urls);

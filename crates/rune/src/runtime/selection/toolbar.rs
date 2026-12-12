@@ -139,6 +139,9 @@ impl RuntimeCore {
                     origin
                 };
                 self.select_step(phase::Event::Press { path: path.to_string(), content, unit, origin });
+                if touch && clicks >= 2 {
+                    self.edit.bump_touch_selection_rev();
+                }
             }
         }
     }
@@ -173,6 +176,9 @@ impl RuntimeCore {
                     origin
                 };
                 self.select_step(phase::Event::Press { path: path.to_string(), content, unit, origin });
+                if touch && clicks >= 2 {
+                    self.edit.bump_touch_selection_rev();
+                }
             }
         }
     }

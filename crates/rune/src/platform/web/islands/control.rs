@@ -78,29 +78,99 @@ impl IslandManager {
                         to_unmount.push(slot.id);
                         continue;
                     }
-                    let had_updates = {
+                    if requests.urgent {
+                        r.frame_cap.arm_urgent();
+                    }
+                    let mut urgent_redraw = requests.urgent;
+                    let stale_before = r.app.rt().stale();
+                    let (had_updates, any_updated) = {
                         let _receiving = r.shortcuts.receiving();
-                        r.app.drain_updates()
+                        r.app.drain_updates_checked()
                     };
-                    if had_updates || requests.woken {
-                        r.frame_touch.mark_full();
-                        if !had_updates {
-                            r.app.rt_mut().invalidate();
-                        }
-                        if web_math::raf_wake::web_canvas_wake_covered(
+                    if r.app.rt_mut().take_urgent_frame() {
+                        r.frame_cap.arm_urgent();
+                        urgent_redraw = true;
+                    }
+                    if had_updates || requests.woken || urgent_redraw {
+                        let updates_changed = any_updated
+                            || stale_before
+                            || r.app.rt().stale()
+                            || r.app.rt().needs_commit()
+                            || r.app.rt().patch_pending()
+                            || r.app.rt().has_pending_input()
+                            || r.app.rt().has_pending_frame_captures()
+                            || r.app.rt().has_pending_after_presented();
+                        let host_changed = requests.color_scheme.is_some()
+                            || requests.urgent
+                            || r.app.rt().text.full_faces_behind()
+                            || r.app.rt().text.families_behind()
+                            || r.native_views.has_pending_focus_events();
+                        let covered = web_math::raf_wake::web_canvas_wake_covered(
                             r.raf_wake,
                             !slot.shared.is_visible(),
                             r.suspended,
-                        ) {
-                            if r.app.covered_wake() || r.app.rt().needs_commit() {
-                                r.note_covered_dirty();
+                        );
+                        let plan = web_math::raf_wake::plan_web_app_wake(web_math::raf_wake::WebAppWakeInput {
+                            is_app_wake: true,
+                            covered,
+                            host_changed,
+                            had_updates,
+                            updates_changed,
+                            explicit_wake: requests.woken,
+                            compositor_animating: r.app.compositor_animating(),
+                        });
+                        let mut needs_redraw = false;
+                        match plan {
+                            web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
+                                r.commit_requests(&slot.window);
+                                if r.app.rt_mut().shell_request.take().is_some() {
+                                    to_unmount.push(slot.id);
+                                }
+                                r.app.rt_mut().schedule_pending_wakes();
                             }
-                            r.commit_requests(&slot.window);
-                            if r.app.rt_mut().shell_request.take().is_some() {
-                                to_unmount.push(slot.id);
+                            web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
+                                r.app.rt_mut().cancel_timer_frame();
+                                match r.app.app_wake() {
+                                    Some(false) => {
+                                        r.commit_requests(&slot.window);
+                                        if r.app.rt_mut().shell_request.take().is_some() {
+                                            to_unmount.push(slot.id);
+                                        }
+                                    }
+                                    Some(true) | None => {
+                                        if r.app.rt_mut().take_urgent_frame() {
+                                            r.frame_cap.arm_urgent();
+                                            urgent_redraw = true;
+                                        }
+                                        r.frame_touch.mark_full();
+                                        needs_redraw = true;
+                                    }
+                                }
                             }
-                        } else {
-                            r.request_redraw(&slot.window);
+                            web_math::raf_wake::WebAppWakePlan::Redraw { invalidate } => {
+                                r.frame_touch.mark_full();
+                                if invalidate {
+                                    r.app.rt_mut().invalidate();
+                                }
+                                if covered {
+                                    if r.app.covered_wake() || r.app.rt().needs_commit() {
+                                        r.note_covered_dirty();
+                                    }
+                                    r.commit_requests(&slot.window);
+                                    if r.app.rt_mut().shell_request.take().is_some() {
+                                        to_unmount.push(slot.id);
+                                    }
+                                } else {
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                        if needs_redraw {
+                            if urgent_redraw {
+                                r.request_redraw_uncapped(&slot.window);
+                            } else {
+                                r.request_redraw_capped(&slot.window, crate::time::Instant::now());
+                            }
                         }
                     }
                 }

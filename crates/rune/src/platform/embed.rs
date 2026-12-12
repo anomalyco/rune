@@ -209,6 +209,7 @@ impl LayerHostCore {
     fn configure_runtime(&mut self, rt: &mut RuntimeCore, now: Instant) {
         rt.set_os_drag(false);
         rt.set_pointer_lock_supported(false);
+        rt.set_outline_gliding(self.gpu.outline_gliding());
         rt.set_transparent(self.transparent);
         if self.transparent {
             rt.set_subpixel_order(crate::text::SubpixelOrder::Flat);

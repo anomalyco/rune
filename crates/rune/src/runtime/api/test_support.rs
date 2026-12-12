@@ -152,7 +152,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(in crate::runtime) fn selection_menu(&mut self, path: &str, x: f32, y: f32) -> bool {
         let (core, app) = self.split_mut();
-        core.selection_menu(&app, path, x, y)
+        core.selection_menu(&app, path, x, y, false)
     }
 
     #[cfg(test)]

@@ -529,6 +529,7 @@ impl FrameHost for WindowFrame<'_> {
             && !self.state.hidden
             && !virtual_clock
         {
+            let _motion = StageGuard::enter(FrameStage::Motion);
             match self.host.try_step_retained_pose_only() {
                 Ok(plan) => Some(plan),
                 Err(_) => {

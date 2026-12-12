@@ -414,7 +414,6 @@ fn build_parked_subtree(
         hover_withins: hover_withins.into_boxed_slice(),
         nested_flats,
         estimated_bytes,
-        #[cfg(not(target_arch = "wasm32"))]
         parked_at: ParkedAt::Pending,
     })
 }

@@ -1113,7 +1113,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('display'), 'block');
         assert.equal(props.get('width'), '100%');
         assert.equal(props.get('height'), '560px');
-        assert.equal(props.get('touch-action'), 'pinch-zoom');
+        assert.equal(props.get('touch-action'), 'none');
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
@@ -2715,4 +2715,20 @@ test('writeStaticSnapshot, readStaticSnapshot, and clearStaticSnapshot round-tri
         if (saved) Object.defineProperty(globalThis, 'localStorage', saved);
         else delete globalThis.localStorage;
     }
+});
+test('disposeAllViewports detaches active viewport listeners idempotently', () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    const events = [];
+    const dispose = platform.viewport(
+        doc.createElement('canvas'),
+        (raw) => events.push(JSON.parse(raw)),
+        false,
+    );
+    platform.disposeAllViewports();
+    // Second call and calling the returned disposer must be safe no-ops.
+    platform.disposeAllViewports();
+    dispose();
+    win.dispatchEvent({ type: 'focus' });
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.equal(events.length, 0);
 });

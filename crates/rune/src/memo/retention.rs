@@ -648,7 +648,6 @@ impl MemoCache {
     /// then shrinks table and scratch capacities to retained bounds, keeping younger in-grace cold
     /// memos warm for fast tab switches during sustained continuous drawing
     /// (`RestEffect::TrimUnused`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self, now_s: f64) {
         self.expire_aged_cold(now_s, super::cold_age::COLD_MAX_AGE_SECS);
         self.shrink_sparse();

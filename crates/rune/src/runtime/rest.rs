@@ -316,7 +316,6 @@ impl RuntimeCore {
     /// virtual lists warm, skips full companion thread-local rest hooks, O(words) rewind-tape
     /// compaction (shrinking only slack rewind buffer capacities with 2× hysteresis), and
     /// `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_unused(&mut self) {
         // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
         // references from prior commits drop their strong counts on this pass; if zero view
@@ -324,17 +323,8 @@ impl RuntimeCore {
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(drop_spare, !self.commit.memo.is_empty());
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let now_s = self.now_clock();
-            self.commit.trim_unused(now_s);
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.commit.retained.trim_unused();
-            self.commit.layout.trim_in_place(false);
-            self.commit.sync_layout_gauge();
-        }
+        let now_s = self.now_clock();
+        self.commit.trim_unused(now_s);
         self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
