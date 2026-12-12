@@ -728,7 +728,7 @@ fn explicit_keep_on_screen_fold_rearms_stick_bottom_when_closed_doc_fits_viewpor
             .scroll(ScrollSpec::stick_bottom())
             .child(rows)
     }
-    let settle = |rt: &mut Runtime<Page>, dt: f32| {
+    let settle = |rt: &mut Runtime<Page>, dt: f64| {
         let frames = (2.0 / dt).ceil() as usize;
         for _ in 0..frames {
             rt.frame(dt);
@@ -745,7 +745,7 @@ fn explicit_keep_on_screen_fold_rearms_stick_bottom_when_closed_doc_fits_viewpor
     // Boundary table across 60 Hz and 30 Hz: closed documents that exhaust available space
     // beneath the kept header (428..=778 pt, including shorter-than-viewport st.max == 0)
     // re-arm `stick_bottom`, while the 1278 pt control (tail = 950) stays detached.
-    for dt in [1.0 / 60.0, 1.0 / 30.0] {
+    for dt in [1.0_f64 / 60.0, 1.0_f64 / 30.0] {
         for (tail, expect_pin) in [
             (100.0_f32, true),
             (260.0, true),
@@ -836,4 +836,61 @@ fn explicit_keep_on_screen_fold_rearms_stick_bottom_when_closed_doc_fits_viewpor
     settle(&mut rt, 1.0 / 60.0);
     assert_eq!(rt.scroll_pinned("v"), Some(false), "ordinary shrink stays detached on subsequent growth");
     assert_eq!(rt.scroll_at_bottom("v"), Some(false), "ordinary shrink does not jump to bottom on growth");
+
+    // Mid-collapse upward wheel interruption to offset 0 (direct wheel and notched wheel ease)
+    // cancels the keep and must remain detached after `max` shrinks to 0 and through subsequent
+    // growth, until a downward wheel explicitly returns to the bottom.
+    for notched in [false, true] {
+        let mut rt = Runtime::new(Page { open: true, tail: 100.0 }, view, (400.0, 600.0), Env::new(true, 1.25));
+        rt.frame(0.0);
+        settle(&mut rt, 1.0 / 60.0);
+        rt.wheel(120.0, 220.0, 800.0);
+        settle(&mut rt, 1.0 / 60.0);
+        assert_eq!(rt.scroll_pinned("v"), Some(false));
+
+        rt.update(|p, tx| {
+            p.open = false;
+            tx.keep_on_screen("head");
+            tx.animated();
+        });
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+        if notched {
+            rt.wheel_event(crate::WheelEvent::new(0.0, 600.0).at(120.0, 220.0).notch(true));
+        } else {
+            rt.wheel(120.0, 220.0, 600.0);
+        }
+        assert!(!rt.scroll.requests.has_keeps(), "notched={notched}: upward wheel cancels keep");
+        settle(&mut rt, 1.0 / 60.0);
+        assert_eq!(
+            rt.scroll_pinned("v"),
+            Some(false),
+            "notched={notched}: mid-collapse upward wheel must not re-pin when max reaches 0"
+        );
+
+        rt.update(|p, tx| {
+            p.tail += 800.0;
+            tx.animated();
+        });
+        settle(&mut rt, 1.0 / 60.0);
+        assert_eq!(
+            rt.scroll_pinned("v"),
+            Some(false),
+            "notched={notched}: remains detached after subsequent growth"
+        );
+        assert_eq!(
+            rt.scroll_at_bottom("v"),
+            Some(false),
+            "notched={notched}: stays at top instead of following subsequent growth"
+        );
+
+        rt.wheel(120.0, 220.0, -900.0);
+        settle(&mut rt, 1.0 / 60.0);
+        assert_eq!(
+            rt.scroll_pinned("v"),
+            Some(true),
+            "notched={notched}: explicit downward wheel to bottom re-arms stick_bottom"
+        );
+    }
 }

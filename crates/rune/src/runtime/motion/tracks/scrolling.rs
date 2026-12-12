@@ -280,10 +280,9 @@ impl RuntimeCore {
                 moving |= active;
                 continue;
             }
-            let held = !self.scroll.requests.is_empty() && {
-                let path = &self.tree.nodes[i].path;
-                self.scroll.requests.owns(path) && self.viewport_growing(i)
-            };
+            let owned = !self.scroll.requests.is_empty()
+                && self.scroll.requests.owns(&self.tree.nodes[i].path);
+            let held = owned && self.viewport_growing(i);
             let laid = if axes.y() {
                 self.ease_to_shrunk_end(i, overflow)
             } else {
@@ -291,15 +290,16 @@ impl RuntimeCore {
             };
             let has_stop =
                 sp.stick_bottom && axes.y() && self.tree.nodes[i].stick_bottom_stop.is_some();
-            let Some((was_pinned, was_direct, handled_stop)) =
+            let Some((was_pinned, was_direct, prev_max, handled_stop)) =
                 self.scroll.scrolls.get_mut(&id).map(|st| {
                     let was_direct = st.mode.hand().direct;
                     let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
                     st.user_scrolling = st.user_direct || st.coast().abs() > 1.0;
                     st.user_direct = false;
+                    let prev_max = st.max;
                     st.max = overflow.max(0.0);
                     let was_pinned = st.pinned();
-                    (was_pinned, was_direct, was_pinned && has_stop)
+                    (was_pinned, was_direct, prev_max, was_pinned && has_stop)
                 })
             else {
                 continue;
@@ -311,6 +311,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 continue;
             };
+            let was_rest = matches!(st.mode, ScrollMode::Rest(_));
             let mut hand_frame = false;
             match st.mode {
                 ScrollMode::Pinned(_) if sp.stick_bottom && !handled_stop => {
@@ -348,7 +349,7 @@ impl RuntimeCore {
                     st.offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
                     let edge = st.offset <= 0.0 || st.offset >= st.max;
                     st.mode = if edge {
-                        st.let_down = false;
+                        st.let_down = sp.stick_bottom && v < 0.0 && st.max <= 0.5;
                         st.mode.to_rest()
                     } else {
                         st.mode.to_momentum(v * decay)
@@ -399,7 +400,17 @@ impl RuntimeCore {
                         hand_frame = true;
                     }
                     if curve.done() || pins {
-                        st.land(sp.stick_bottom);
+                        if sp.stick_bottom
+                            && !pins
+                            && !curve.ends_at_end()
+                            && st.offset <= before
+                            && st.offset >= st.max - 0.5
+                        {
+                            st.land(false);
+                            st.let_down = true;
+                        } else {
+                            st.land(sp.stick_bottom);
+                        }
                     } else {
                         st.mode = st.mode.to_wheel(curve);
                         moving = true;
@@ -416,6 +427,18 @@ impl RuntimeCore {
                 }
                 st.offset = clamped;
                 st.note_source(crate::ScrollSource::Programmatic);
+            } else if was_rest
+                && !was_pinned
+                && sp.stick_bottom
+                && !owned
+                && st.max < prev_max - 1e-6
+                && st.offset < prev_max - 0.5
+                && st.offset >= st.max - 0.5
+            {
+                // Content shrank down to meet a detached reader already at or below the new end
+                // (e.g. wheeled upward to offset 0 mid-collapse before `max` reached 0): stay
+                // detached rather than silently re-arming `stick_bottom`.
+                st.let_down = true;
             }
             if !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 {
                 st.let_down = false;

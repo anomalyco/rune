@@ -439,7 +439,12 @@ impl RuntimeCore {
         };
         let interrupted_motion = !mode_settled;
         if moved || interrupted_motion {
-            st.land(stick);
+            if stick && dy > 0.0 && st.offset >= st.max - 0.5 {
+                st.land(false);
+                st.let_down = true;
+            } else {
+                st.land(stick);
+            }
         }
         if moved && track_hand {
             self.note_hand_scroll_step(id, now);
