@@ -240,7 +240,7 @@ impl Renderer {
         let sweep_due = (stamp & 15) == 0;
         let mut evicted = if sweep_due {
             self.layers
-                .expire_aged_spares(stamp, SPARE_TRIM_GRACE_FRAMES)
+                .expire_aged_spares(stamp, self.layers.spare_policy.trim_grace_frames)
         } else {
             0
         };
@@ -702,6 +702,188 @@ mod tests {
         assert!(
             bytes_after <= warm_spare_bytes(4),
             "iGPU SDR trim_spare_to_warm must cap spares at <= 1 MiB (got {bytes_after})",
+        );
+    }
+
+    #[test]
+    fn mobile_tbdr_policy_selects_mobile_hardware_gpus_and_preserves_desktop_igpu_cap() {
+        let info = |backend, device_type, vendor, name: &str| wgpu::AdapterInfo {
+            name: name.into(),
+            vendor,
+            ..wgpu::AdapterInfo::new(device_type, backend)
+        };
+
+        let adreno = info(
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::IntegratedGpu,
+            rune_gpu::present_policy::QUALCOMM_VENDOR_ID,
+            "Adreno (TM) 740",
+        );
+        let mali_gles = info(
+            wgpu::Backend::Gl,
+            wgpu::DeviceType::Other,
+            rune_gpu::present_policy::ARM_VENDOR_ID,
+            "Mali-G715",
+        );
+        let apple_a = info(
+            wgpu::Backend::Metal,
+            wgpu::DeviceType::IntegratedGpu,
+            0x106B,
+            "Apple A18 Pro",
+        );
+        let swiftshader = info(
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::Cpu,
+            0x1AE0,
+            "SwiftShader Device (LLVM 16.0.0)",
+        );
+        let desktop_intel = info(
+            wgpu::Backend::Dx12,
+            wgpu::DeviceType::IntegratedGpu,
+            rune_gpu::present_policy::INTEL_VENDOR_ID,
+            "Intel(R) Iris(R) Xe Graphics",
+        );
+        let desktop_adreno = info(
+            wgpu::Backend::Dx12,
+            wgpu::DeviceType::IntegratedGpu,
+            rune_gpu::present_policy::QUALCOMM_VENDOR_ID,
+            "Qualcomm(R) Adreno(TM) X1-85 GPU",
+        );
+
+        for mobile_hw in [&adreno, &mali_gles, &apple_a] {
+            let p = SparePolicy::for_adapter_info_for_target(mobile_hw, true);
+            assert_eq!(p, SparePolicy::MOBILE_TBDR, "mobile hardware {}", mobile_hw.name);
+            assert_eq!(p.max_targets, MOBILE_TBDR_MAX_SPARE_TARGETS);
+            assert_eq!(p.max_bytes_for_bpp(4), 16 * 1024 * 1024);
+            assert_eq!(p.max_bytes_for_bpp(8), 32 * 1024 * 1024);
+            assert_eq!(p.trim_grace_frames, MOBILE_TBDR_SPARE_GRACE_FRAMES);
+            assert_eq!(p.excess_trim_grace_frames, None);
+        }
+        assert_eq!(
+            SparePolicy::for_adapter_info_for_target(&swiftshader, true),
+            SparePolicy::STANDARD,
+            "mobile software CPU adapter must not take MOBILE_TBDR",
+        );
+        for desktop_igpu in [&desktop_intel, &desktop_adreno] {
+            let p = SparePolicy::for_adapter_info_for_target(desktop_igpu, false);
+            assert_eq!(p, SparePolicy::INTEGRATED_GPU);
+            assert_eq!(p.max_bytes_for_bpp(4), 2 * 1024 * 1024);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give_back() {
+        use bytemuck::Zeroable;
+
+        use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let viewport = (1220u32, 2712u32);
+        let sheet = [
+            Instance::begin_layer(
+                [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+                NO_CLIP,
+                LayerSpec {
+                    opacity: 0.9,
+                    ..Default::default()
+                },
+            ),
+            Instance {
+                rect: [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+                fill: [0.1, 0.1, 0.12, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 0.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            },
+            Instance::end_layer(),
+        ];
+
+        // 1. Mobile TBDR keeps the ~12.6 MiB (1280x2752 bucketed = 13.44 MiB) SDR target parked
+        //    across sheet close, holds it past 120 frames, recycles it on reopen with zero new
+        //    allocation, and drops it immediately on give_back().
+        let mut mobile = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        if mobile.max_texture_dim < 2752 {
+            return;
+        }
+        mobile.layers.spare_policy = SparePolicy::MOBILE_TBDR;
+        mobile.prepare_layers(&device, &queue, &sheet, viewport);
+        let allocs_after_first_open = mobile.layers.allocations;
+        assert_eq!(allocs_after_first_open, 1);
+        mobile.prepare_layers(&device, &queue, &[], viewport);
+        assert_eq!(mobile.spare_layers(), 1, "MOBILE_TBDR must retain 1220x2712 SDR sheet spare");
+        let spare_bytes = Renderer::target_bytes(&mobile.layers.spare[0]);
+        assert!(spare_bytes >= u64::from(viewport.0) * u64::from(viewport.1) * 4);
+        assert!(spare_bytes <= SparePolicy::MOBILE_TBDR.max_bytes_for_bpp(4));
+
+        // Stays warm past desktop's 120-frame grace while foregrounded.
+        let parked_stamp = mobile.layers.spare[0].last_used;
+        while mobile.layers.frame_stamp < parked_stamp + SPARE_TRIM_GRACE_FRAMES + 32 {
+            mobile.tick_retained_age_and_expire_spares(&device);
+        }
+        assert_eq!(
+            mobile.spare_layers(),
+            1,
+            "MOBILE_TBDR spare must stay warm past 120 frames while foregrounded",
+        );
+
+        // Reopening the sheet recycles the parked spare with zero new texture allocation.
+        mobile.prepare_layers(&device, &queue, &sheet, viewport);
+        assert_eq!(mobile.spare_layers(), 0);
+        assert_eq!(
+            mobile.layers.allocations,
+            allocs_after_first_open,
+            "reopening sheet must recycle spare without allocating a new texture",
+        );
+
+        // Offscreen -> Inline -> Offscreen (e.g. sheet settles to opacity 1.0 then animates
+        // again) must also park and recycle through Planner::decide_with_target_cap without
+        // hitting desktop's 8 MiB SDR cap or allocating a new texture.
+        let inline_sheet = [
+            Instance::begin_layer(
+                [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+                NO_CLIP,
+                LayerSpec {
+                    opacity: 1.0,
+                    ..Default::default()
+                },
+            ),
+            sheet[1],
+            Instance::end_layer(),
+        ];
+        mobile.prepare_layers(&device, &queue, &inline_sheet, viewport);
+        assert_eq!(
+            mobile.spare_layers(),
+            1,
+            "MOBILE_TBDR must park 1220x2712 target when sheet settles inline",
+        );
+        mobile.prepare_layers(&device, &queue, &sheet, viewport);
+        assert_eq!(mobile.spare_layers(), 0);
+        assert_eq!(
+            mobile.layers.allocations,
+            allocs_after_first_open,
+            "Offscreen -> Inline -> Offscreen must recycle parked sheet target with zero alloc",
+        );
+
+        // Closing and calling give_back() (rest / onTrimMemory / backgrounding) releases it.
+        mobile.prepare_layers(&device, &queue, &[], viewport);
+        assert_eq!(mobile.spare_layers(), 1);
+        let mut resident = std::collections::HashMap::new();
+        let images = rune_image::pixels::ImageAtlas::default();
+        mobile.give_back(false, &mut resident, &images);
+        assert_eq!(mobile.spare_layers(), 0, "give_back() must release parked mobile spares");
+
+        // 2. Desktop IntegratedGpu keeps its tight 2 MiB SDR cap and drops the 1220x2712 target.
+        let mut igpu = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        igpu.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
+        igpu.prepare_layers(&device, &queue, &sheet, viewport);
+        igpu.prepare_layers(&device, &queue, &[], viewport);
+        assert_eq!(
+            igpu.spare_layers(),
+            0,
+            "desktop IntegratedGpu must keep its 2 MiB SDR cap and drop 1220x2712 targets",
         );
     }
 }

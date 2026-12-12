@@ -7,7 +7,9 @@ use super::{
 use crate::Blend;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::layers::MAX_RETAINED_TARGETS;
-use crate::layers::{MAX_SPARE_TARGETS, spare_bytes_for_bpp};
+#[cfg(test)]
+use crate::layers::spare_bytes_for_bpp;
+use crate::layers::SparePolicy;
 
 /// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`), used alike
 /// when keeping a slot's target, handing one to a later layer, and claiming a parked spare.
@@ -53,6 +55,7 @@ impl Planner {
             pools,
             budget,
             MAX_RETAINED_TARGETS,
+            SparePolicy::STANDARD,
             isolate,
             max_dim,
             max_target,
@@ -66,11 +69,14 @@ impl Planner {
         pools: &Pools<'_, T>,
         budget: u64,
         max_caches: usize,
+        spare_policy: SparePolicy,
         isolate: bool,
         max_dim: u32,
         max_target: u32,
     ) {
         let bpp = pools.bpp;
+        let spare_cap = spare_policy.max_bytes_for_bpp(bpp);
+        let max_spare_targets = spare_policy.max_targets;
         self.dispositions.clear();
         self.dispositions.resize(plan.len(), Disposition::Skip);
         self.slots.clear();
@@ -232,9 +238,9 @@ impl Planner {
                                     || prev_kept_bytes
                                         <= needed.saturating_add(budget.saturating_sub(active)));
                             let slot_empty_or_oversized = self.slots[index]
-                                .is_none_or(|s| pools.held(s).bytes > spare_bytes_for_bpp(bpp));
+                                .is_none_or(|s| pools.held(s).bytes > spare_cap);
                             if prev_fits || slot_empty_or_oversized {
-                                if self.park_slot_untrimmed(index, pools) {
+                                if self.park_slot_untrimmed(index, spare_cap, pools) {
                                     parked_needs_trim = true;
                                 }
                                 self.slots[index] = Some(self.kept.swap_remove(at));
@@ -357,7 +363,7 @@ impl Planner {
             let (bounds, is_cached) = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
                 Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {
-                    if self.park_slot_untrimmed(index, pools) {
+                    if self.park_slot_untrimmed(index, spare_cap, pools) {
                         parked_needs_trim = true;
                     }
                     continue;
@@ -431,7 +437,6 @@ impl Planner {
                     // oscillating targets whose combined size exceeds `spare_cap`, while each
                     // fits on its own). Defer `trim_parked` until before any `Move::Create` or
                     // end of Pass 3 so later layers can still claim their spares first.
-                    let spare_cap = spare_bytes_for_bpp(bpp);
                     if held.bytes <= spare_cap {
                         let at = self
                             .parked
@@ -466,7 +471,7 @@ impl Planner {
                             }
                             parked_needs_trim = true;
                         } else {
-                            if self.park_slot_untrimmed(index, pools) {
+                            if self.park_slot_untrimmed(index, spare_cap, pools) {
                                 parked_needs_trim = true;
                             }
                             spare_missed = true;
@@ -515,7 +520,7 @@ impl Planner {
                     }
                     None => {
                         if parked_needs_trim {
-                            self.trim_parked(spare_bytes_for_bpp(bpp), pools);
+                            self.trim_parked(spare_cap, max_spare_targets, pools);
                             parked_needs_trim = false;
                         }
                         self.slots[index] = Some(Source::New(bucket));
@@ -535,7 +540,7 @@ impl Planner {
             }
         }
         if parked_needs_trim {
-            self.trim_parked(spare_bytes_for_bpp(bpp), pools);
+            self.trim_parked(spare_cap, max_spare_targets, pools);
         }
     }
 
@@ -572,13 +577,17 @@ impl Planner {
     }
 
     /// Parks slot `index`'s target into `self.parked` without running spare-pool LRU eviction yet
-    /// (dropping it directly if it exceeds `spare_bytes_for_bpp(pools.bpp)`). Returns `true` when
-    /// a target was pushed onto `self.parked` and a subsequent `trim_parked` is required.
-    fn park_slot_untrimmed<T: Describe>(&mut self, index: usize, pools: &Pools<'_, T>) -> bool {
+    /// (dropping it directly if it exceeds `spare_cap`). Returns `true` when a target was pushed
+    /// onto `self.parked` and a subsequent `trim_parked` is required.
+    fn park_slot_untrimmed<T: Describe>(
+        &mut self,
+        index: usize,
+        spare_cap: u64,
+        pools: &Pools<'_, T>,
+    ) -> bool {
         let Some(source) = self.slots[index].take() else {
             return false;
         };
-        let spare_cap = spare_bytes_for_bpp(pools.bpp);
         if pools.held(source).bytes > spare_cap {
             self.moves.push(Move::DropSlot(index));
             return false;
@@ -589,10 +598,15 @@ impl Planner {
     }
 
     /// Evicts least recently used spares until `self.parked` fits within `spare_cap` and
-    /// `MAX_SPARE_TARGETS`.
-    fn trim_parked<T: Describe>(&mut self, spare_cap: u64, pools: &Pools<'_, T>) {
+    /// `max_spare_targets`.
+    fn trim_parked<T: Describe>(
+        &mut self,
+        spare_cap: u64,
+        max_spare_targets: usize,
+        pools: &Pools<'_, T>,
+    ) {
         let mut bytes = self.parked.bytes(pools);
-        while bytes > spare_cap || self.parked.len as usize > MAX_SPARE_TARGETS {
+        while bytes > spare_cap || self.parked.len as usize > max_spare_targets {
             let oldest = self.parked.oldest(pools);
             bytes -= self.parked.held(oldest, pools).bytes;
             self.parked.swap_remove(oldest);
@@ -1075,6 +1089,111 @@ mod tests {
             final_spare_bytes <= spare_cap,
             "final spare bytes {final_spare_bytes} must be <= {spare_cap}",
         );
+    }
+
+    #[test]
+    fn mobile_tbdr_inline_transition_parks_and_reclaims_fullscreen_sheet_spare() {
+        let mk = |size: [u32; 2], last_used: u64| {
+            HeldTarget(super::super::Held {
+                size,
+                bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
+                cache: None,
+                last_used,
+                content: [0.0; 2],
+            })
+        };
+        let sheet_bucket = [1280u32, 2752u32]; // 1220x2712 rounded to 64 px = 13.44 MiB SDR
+        let budget = crate::layers::default_cache_budget_for_bpp(4);
+        let inline_plan = [layer_with(1220.0, 2712.0, 1.0, 0.0, None)];
+        let offscreen_plan = [layer_with(1220.0, 2712.0, 0.9, 0.0, None)];
+
+        // 1. MOBILE_TBDR (16 MiB SDR cap): Offscreen -> Inline parks the 13.44 MiB target instead
+        //    of dropping it, and Inline -> Offscreen reclaims it from Spare without Move::Create.
+        let mut planner = Planner::default();
+        let slots_open = [Some(mk(sheet_bucket, 1))];
+        let pools_inline = Pools {
+            slots: &slots_open,
+            retained: &[],
+            spare: &[],
+            bpp: 4,
+        };
+        planner.decide_with_target_cap(
+            &inline_plan,
+            &pools_inline,
+            budget,
+            MAX_RETAINED_TARGETS,
+            SparePolicy::MOBILE_TBDR,
+            true,
+            4096,
+            16384,
+        );
+        assert_eq!(planner.dispositions, [Disposition::Inline]);
+        assert!(
+            planner.moves.contains(&Move::Park(0)),
+            "MOBILE_TBDR must park 1220x2712 target on Offscreen -> Inline: {:?}",
+            planner.moves,
+        );
+        assert!(
+            !planner.moves.contains(&Move::DropSlot(0)),
+            "MOBILE_TBDR must not drop 1220x2712 target on Offscreen -> Inline: {:?}",
+            planner.moves,
+        );
+        assert!(
+            !planner.moves.contains(&Move::Drop(Kept::Spare(0))),
+            "MOBILE_TBDR must not trim parked 13.44 MiB spare: {:?}",
+            planner.moves,
+        );
+
+        let slots_empty: [Option<HeldTarget>; 1] = [None];
+        let spare_parked = [mk(sheet_bucket, 1)];
+        let pools_reopen = Pools {
+            slots: &slots_empty,
+            retained: &[],
+            spare: &spare_parked,
+            bpp: 4,
+        };
+        planner.decide_with_target_cap(
+            &offscreen_plan,
+            &pools_reopen,
+            budget,
+            MAX_RETAINED_TARGETS,
+            SparePolicy::MOBILE_TBDR,
+            true,
+            4096,
+            16384,
+        );
+        assert!(
+            planner.moves.contains(&Move::Set {
+                slot: 0,
+                from: Kept::Spare(0),
+            }),
+            "MOBILE_TBDR must reclaim parked 1220x2712 target on Inline -> Offscreen: {:?}",
+            planner.moves,
+        );
+        assert!(
+            !planner.moves.iter().any(|m| matches!(m, Move::Create { .. })),
+            "MOBILE_TBDR must not allocate a fresh texture on reopen: {:?}",
+            planner.moves,
+        );
+
+        // 2. Desktop STANDARD (8 MiB SDR) and INTEGRATED_GPU (2 MiB SDR) keep dropping 13.44 MiB.
+        for policy in [SparePolicy::STANDARD, SparePolicy::INTEGRATED_GPU] {
+            planner.decide_with_target_cap(
+                &inline_plan,
+                &pools_inline,
+                budget,
+                MAX_RETAINED_TARGETS,
+                policy,
+                true,
+                4096,
+                16384,
+            );
+            assert!(
+                planner.moves.contains(&Move::DropSlot(0)),
+                "{policy:?} must drop 13.44 MiB target on Offscreen -> Inline: {:?}",
+                planner.moves,
+            );
+        }
     }
 
     fn plain_scissor_layer(

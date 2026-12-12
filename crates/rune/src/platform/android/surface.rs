@@ -777,7 +777,13 @@ impl AndroidSurface {
     }
 
     /// Creates a per-page [`Renderer`] sharing this surface's [`Gpu`] device.
-    pub(crate) fn new_renderer(&self, rt: &mut RuntimeCore) -> Result<Renderer, String> {
+    pub(crate) fn new_renderer(
+        &self,
+        rt: &mut RuntimeCore,
+        prewarm_effects: crate::PrewarmEffects,
+        prewarm_effects_explicit: bool,
+        prewarm_shaders: &[crate::ShaderSpec],
+    ) -> Result<Renderer, String> {
         let target_format = self.surface.as_ref()
             .map_or(wgpu::TextureFormat::Rgba8Unorm, |a| crate::window::blend_target(a.config.format, rt.srgb_blend()));
         let mut renderer = match super::prewarm::take_renderer(&self.gpu, target_format) {
@@ -785,6 +791,15 @@ impl AndroidSurface {
             None => Renderer::try_new(&self.gpu.device, target_format)?,
         };
         renderer.attach_gpu(&self.gpu);
+        let info = self.gpu.adapter.get_info();
+        renderer.set_frame_wake(rt.live_wake());
+        renderer.set_prewarm_effects(super::prewarm::resolve_android_prewarm_effects(
+            prewarm_effects,
+            prewarm_effects_explicit,
+            info.backend,
+            info.device_type,
+        ));
+        renderer.set_prewarm_shaders(prewarm_shaders.iter().cloned());
         rt.set_outline_gliding(self.gpu.outline_gliding());
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut renderer, target_format, rt);
         Ok(renderer)

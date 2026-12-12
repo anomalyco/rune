@@ -22,7 +22,7 @@ use super::{
 struct PreparedPageFrame {
     frame: wgpu::SurfaceTexture,
     target: wgpu::TextureView,
-    encoder: wgpu::CommandEncoder,
+    encoder: rune_render::draw::TrackedEncoder,
     size: (u32, u32),
     format: wgpu::TextureFormat,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
@@ -93,6 +93,39 @@ impl AndroidSurface {
         ok
     }
 
+    /// Drains queued runtime `Tx::prewarm_shader` / `Tx::prewarm_shaders` requests from `rt`,
+    /// merges them into the renderer (and optional page-persisted list), schedules off-thread
+    /// compiles on the shared device cache, and watches status notifications.
+    pub(crate) fn apply_prewarm_shaders(
+        &self,
+        renderer: &mut Renderer,
+        rt: &mut RuntimeCore,
+        persisted: Option<&mut Vec<crate::ShaderSpec>>,
+    ) {
+        let prewarm = rt.take_prewarm_shaders();
+        if prewarm.is_empty() {
+            return;
+        }
+        renderer.set_frame_wake(rt.live_wake());
+        if let Some(list) = persisted {
+            if rune_render::element_shader::merge_prewarm_specs(list, prewarm.iter().cloned()) {
+                renderer.set_prewarm_shaders(list.iter().cloned());
+            }
+        } else {
+            let mut merged = renderer.prewarm_shaders().to_vec();
+            if rune_render::element_shader::merge_prewarm_specs(
+                &mut merged,
+                prewarm.iter().cloned(),
+            ) {
+                renderer.set_prewarm_shaders(merged);
+            }
+        }
+        for spec in &prewarm {
+            renderer.prewarm_shader(&self.gpu.device, spec);
+        }
+        host_step::watch_element_shaders(renderer, &self.gpu, rt);
+    }
+
     fn prepare_draw(
         &mut self,
         renderer: &mut Renderer,
@@ -154,8 +187,9 @@ impl AndroidSurface {
         let mut pre_surface_revs = Vec::new();
         #[cfg(feature = "media")]
         Presented::capture_surface_revisions(rt, &mut pre_surface_revs);
+        self.apply_prewarm_shaders(renderer, rt, None);
         damage.prepare(renderer, &self.gpu, rt, dmg_target);
-        let encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let encoder = renderer.core.track_command_encoder(host_step::create_frame_encoder(&self.gpu));
         PreparedPageFrame {
             frame,
             target,
@@ -193,14 +227,14 @@ impl AndroidSurface {
             let submit_nanos = Arc::clone(&self.last_submit_nanos);
             worker.run(move || {
                 let t0 = crate::time::now();
-                queue.submit([encoder.finish()]);
+                encoder.submit_on(&queue);
                 drop(submit_pins);
                 submit_nanos.store(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Release);
                 queue.present(frame);
             });
         } else {
             self.last_submit_nanos.store(0, Ordering::Release);
-            renderer.submit(&self.gpu.queue, prepared.encoder);
+            renderer.core.submit_tracked(&self.gpu.queue, prepared.encoder);
             renderer.finish_gpu_timer_submit(&self.gpu.queue);
             if let Some(batch) = prepared.capture {
                 batch.spawn_native(Arc::clone(&self.gpu), capture_sink);

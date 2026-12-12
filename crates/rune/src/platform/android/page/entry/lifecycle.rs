@@ -336,6 +336,28 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
+    /// Releases retained damage and parked offscreen spare targets when the Android activity moves
+    /// to the background (`Event::Stopped` -> `Effect::SetVisible(false)`) so mobile `16 MiB`
+    /// spare layer pools never linger while backgrounded.
+    #[cfg(target_os = "android")]
+    fn release_background_resources(&mut self) {
+        self.damage.reset();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_damage_retained();
+            if let Some(rt) = &mut self.rt {
+                let core = rt.core_mut();
+                renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
+                let _ = renderer.give_back(
+                    false,
+                    &mut core.text.atlas.resident_caches,
+                    &core.images,
+                );
+            } else {
+                renderer.trim_spare_to_warm();
+            }
+        }
+    }
+
     pub(in super::super) fn set_active_inner(
         &mut self,
         active: bool,
@@ -391,7 +413,7 @@ impl<S: 'static> TypedPage<S> {
     pub(in super::super) fn set_host_visible_inner(&mut self, visible: bool) {
         #[cfg(target_os = "android")]
         if !visible {
-            self.release_hidden_damage();
+            self.release_background_resources();
         }
         self.shared.set_visible(visible);
         if let Some(rt) = &mut self.rt {
@@ -598,6 +620,7 @@ impl<S: 'static> TypedPage<S> {
             let core = rt.core_mut();
             core.invalidate_text_atlas();
             core.images.invalidate();
+            let _ = core.reset_shader_statuses();
         }
     }
 
@@ -630,8 +653,14 @@ impl<S: 'static> TypedPage<S> {
                 let core = rt.core_mut();
                 core.invalidate_text_atlas();
                 core.images.invalidate();
+                let _ = core.reset_shader_statuses();
             }
-            let renderer = surface.new_renderer(rt.core_mut())?;
+            let renderer = surface.new_renderer(
+                rt.core_mut(),
+                self.prewarm_effects,
+                self.prewarm_effects_explicit,
+                &self.prewarm_shaders,
+            )?;
             self.renderer = Some(renderer);
             self.damage.reset();
             self.renderer_generation = generation;
@@ -651,6 +680,10 @@ impl<S: 'static> TypedPage<S> {
         let outcome = rt.with_runtime_mut(|rt| {
             surface.draw_page(renderer, damage, clock, &mut self.compositor, rt, target, capture_sink)
         });
+        surface.apply_prewarm_shaders(renderer, rt.core_mut(), Some(&mut self.prewarm_shaders));
+        if renderer.prewarm_shaders() != self.prewarm_shaders.as_slice() {
+            self.prewarm_shaders = renderer.prewarm_shaders().to_vec();
+        }
         self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
