@@ -11,7 +11,7 @@ use super::{
     decode_scene_result, decode_style_request, decode_svg_result, encode_scene_result,
     encode_style_request, encode_svg_result,
 };
-use crate::DiagramStyle;
+use crate::{DiagramStyle, FlowchartGeometry};
 use crate::canvas::model::{Code, Hover, Kind, Label, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
 use crate::steady_mem::{SteadyMemo, SteadyMemory};
@@ -153,11 +153,18 @@ fn sample_steady() -> SteadyMemory {
 
 #[test]
 fn style_request_round_trips_all_fields_and_steady_memory() {
+    let geom = FlowchartGeometry::default()
+        .rect_min_size([120.0, 28.0])
+        .rect_padding([12.0, 4.0])
+        .rect_radius(6.0)
+        .node_spacing(16.0)
+        .rank_spacing(24.0);
     let mut style = DiagramStyle::neutral(true)
         .min_scale(0.5)
         .max_items(900)
         .analytic_fills(true)
-        .path_budget(PathBudget::DEFAULT.with_max_total_curves(128));
+        .path_budget(PathBudget::DEFAULT.with_max_total_curves(128))
+        .flowchart_geometry(geom);
     style.font = TextStyle::new(14.0, 500.0)
         .lh(20.0)
         .family(Family::Named("Inter, 'IBM Plex Sans'"))
@@ -191,6 +198,7 @@ fn style_request_round_trips_all_fields_and_steady_memory() {
     assert_eq!(decoded.style.max_items, 900);
     assert!(decoded.style.analytic_fills);
     assert_eq!(decoded.style.path_budget.max_total_curves, 128);
+    assert_eq!(decoded.style.flowchart, geom);
     assert_eq!(decoded.style.font.optical_size, OpticalSize::Fixed(16.0));
     assert_eq!(decoded.style.font.tracking, 0.25);
     assert!(decoded.style.font.italic);
@@ -652,8 +660,8 @@ fn max_width_validation_and_steady_rank_cap_fail_closed() {
     encode_style_request(&style, None, Some(&valid_steady), &mut buf).expect("encode valid steady");
     // Patch the first rank entry (sample_steady has rank = [0, 1, 2]) to u32::MAX.
     let mut mutated_rank = buf.clone();
-    // After style request without hover: magic(4)+kind(1)+10*color(160)+font(19)+max_width(4)+min_scale(4)+max_items(4)+analytic(1)+budget(20)+hover_tag(1)+steady_tag(1)+layouts_len(4)+rank_len(4) = 227
-    let first_rank_off = mw_off + 4 + 4 + 4 + 1 + 20 + 1 + 1 + 4 + 4;
+    // After style request without hover: magic(4)+kind(1)+10*color(160)+font(19)+max_width(4)+min_scale(4)+max_items(4)+analytic(1)+budget(20)+flowchart(28)+hover_tag(1)+steady_tag(1)+layouts_len(4)+rank_len(4) = 255
+    let first_rank_off = mw_off + 4 + 4 + 4 + 1 + 20 + 28 + 1 + 1 + 4 + 4;
     assert_eq!(
         u32::from_le_bytes(
             mutated_rank[first_rank_off..first_rank_off + 4]

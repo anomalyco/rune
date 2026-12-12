@@ -19,6 +19,11 @@ pub(crate) fn ellipse(ctr: [f32; 2], rx: f32, ry: f32) -> ([f32; 2], DiagramPath
 
 /// An axis-aligned rounded rectangle starting at `origin` with size `(w, h)` and corner radius `r`.
 pub(crate) fn rounded_rect(origin: [f32; 2], w: f32, h: f32, r: f32) -> ([f32; 2], DiagramPathSpec) {
+    let r = if r.is_finite() {
+        r.min(w * 0.5).min(h * 0.5).max(0.0)
+    } else {
+        0.0
+    };
     let r = if r < 0.5 { 0.0 } else { r };
     (origin, DiagramPathSpec::rounded_rect([0.0, 0.0, w, h], r))
 }
@@ -144,10 +149,20 @@ fn bow_rect(origin: [f32; 2], w: f32, h: f32) -> Option<([f32; 2], DiagramPathSp
 /// Preserved analytic fill curve for `shape` centered at `ctr` with box `size`, or `None` when
 /// the shape stays on the sampled triangulated polyline path (unfilled text/braces, sampled
 /// sine-wave documents/flags, radial clouds/bangs, or self-touching hourglasses).
+#[cfg(test)]
 pub(crate) fn node_fill(
     shape: NodeShape,
     ctr: [f32; 2],
     size: [f32; 2],
+) -> Option<([f32; 2], DiagramPathSpec)> {
+    node_fill_with_radius(shape, ctr, size, super::shape::RECT_RADIUS)
+}
+
+pub(crate) fn node_fill_with_radius(
+    shape: NodeShape,
+    ctr: [f32; 2],
+    size: [f32; 2],
+    rect_radius: f32,
 ) -> Option<([f32; 2], DiagramPathSpec)> {
     use NodeShape as S;
     let [w, h] = size;
@@ -156,8 +171,9 @@ pub(crate) fn node_fill(
     }
     let origin = [ctr[0] - w * 0.5, ctr[1] - h * 0.5];
     match shape {
-        S::Rect | S::Subroutine | S::DividedRect | S::LinedRect | S::WindowPane | S::TaggedRect => {
-            Some(rounded_rect(origin, w, h, 3.0))
+        S::Rect => Some(rounded_rect(origin, w, h, rect_radius)),
+        S::Subroutine | S::DividedRect | S::LinedRect | S::WindowPane | S::TaggedRect => {
+            Some(rounded_rect(origin, w, h, super::shape::RECT_RADIUS))
         }
         S::Round => Some(rounded_rect(origin, w, h, 10.0)),
         S::Stadium => Some(rounded_rect(origin, w, h, h * 0.5)),

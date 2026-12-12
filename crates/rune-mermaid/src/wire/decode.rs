@@ -13,7 +13,7 @@ use super::{
 use crate::canvas::model::{Code, Hover, Kind, Label, LabelKey, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
 use crate::steady_mem::{SteadyMemo, SteadyMemory};
-use crate::{DiagramStyle, MAX_ITEMS_CEILING};
+use crate::{DiagramStyle, FlowchartGeometry, MAX_ITEMS_CEILING};
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -630,6 +630,12 @@ pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireErr
     let max_items = (r.read_u32()? as usize).clamp(1, MAX_ITEMS_CEILING);
     let analytic_fills = r.read_bool()?;
     let path_budget = r.read_budget()?;
+    let flowchart = FlowchartGeometry::default()
+        .rect_min_size([r.read_nonneg_f32()?, r.read_nonneg_f32()?])
+        .rect_padding([r.read_nonneg_f32()?, r.read_nonneg_f32()?])
+        .rect_radius(r.read_nonneg_f32()?)
+        .node_spacing(r.read_nonneg_f32()?)
+        .rank_spacing(r.read_nonneg_f32()?);
 
     let hover = match r.read_u8()? {
         0 => None,
@@ -680,6 +686,7 @@ pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireErr
         max_items,
         analytic_fills,
         path_budget,
+        flowchart,
     };
     Ok(StyleRequest {
         style,

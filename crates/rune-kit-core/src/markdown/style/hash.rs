@@ -148,8 +148,12 @@ impl std::hash::Hash for MarkdownStyle {
             max_items,
             hover,
             hover_neighbours,
+            #[cfg(feature = "mermaid")]
+            flowchart,
         } = diagram;
         (text, muted, surface, surface_border, node_fill, node_border, line, cluster_fill, note_fill, note_border).hash(state);
         (font, f32_bits(max_width), f32_bits(min_scale), max_items, hover, hover_neighbours).hash(state);
+        #[cfg(feature = "mermaid")]
+        flowchart.hash(state);
     }
 }

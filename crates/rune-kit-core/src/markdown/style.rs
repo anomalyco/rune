@@ -177,6 +177,8 @@ pub struct DiagramPaint {
     pub max_items: usize,
     pub hover: Color,
     pub hover_neighbours: bool,
+    #[cfg(feature = "mermaid")]
+    pub flowchart: rune_mermaid::FlowchartGeometry,
 }
 
 impl MarkdownStyle {
@@ -307,6 +309,8 @@ impl MarkdownStyle {
                 max_items: DEFAULT_DIAGRAM_MAX_ITEMS,
                 hover: k.alpha(c.text_base, 0.9),
                 hover_neighbours: false,
+                #[cfg(feature = "mermaid")]
+                flowchart: rune_mermaid::FlowchartGeometry::default(),
             },
         }
     }

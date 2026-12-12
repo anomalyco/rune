@@ -310,3 +310,25 @@ impl MarkdownStyle {
         self
     }
 }
+
+#[cfg(feature = "mermaid")]
+impl MarkdownStyle {
+    /// Plain-rectangle sizing, corner radius, and node/rank spacing for Mermaid flowcharts
+    /// ([`rune_mermaid::FlowchartGeometry::default`] by default). Other node shapes and diagram
+    /// types are unchanged.
+    ///
+    /// ```no_run
+    /// # use rune_kit_core::MarkdownStyle;
+    /// # use rune_kit_core::mermaid::FlowchartGeometry;
+    /// let _s = MarkdownStyle::neutral(false).diagram_flowchart_geometry(
+    ///     FlowchartGeometry::default().rect_min_size([120.0, 28.0]).rect_radius(6.0),
+    /// );
+    /// ```
+    pub fn diagram_flowchart_geometry(
+        mut self,
+        geometry: rune_mermaid::FlowchartGeometry,
+    ) -> Self {
+        self.diagram.flowchart = geometry;
+        self
+    }
+}

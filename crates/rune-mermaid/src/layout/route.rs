@@ -11,7 +11,7 @@ mod lanes;
 
 use std::collections::HashMap;
 
-use super::draw::{NodeShape, boundary, outline};
+use super::draw::{NodeShape, boundary, outline, outline_with_radius};
 use super::fan::{FanEnd, departure, spread};
 use super::grid::{Grid, overlaps};
 use super::layered::Placed;
@@ -82,9 +82,9 @@ pub(crate) struct Route {
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(placed: &'a Placed, sizes: &[[f32; 2]], shapes: Vec<NodeShape>, labels: Vec<Option<[f32; 2]>>, across: bool, ends: Vec<(usize, usize)>) -> Self {
+    pub(crate) fn new(placed: &'a Placed, sizes: &[[f32; 2]], shapes: Vec<NodeShape>, labels: Vec<Option<[f32; 2]>>, across: bool, ends: Vec<(usize, usize)>, rect_radius: f32) -> Self {
         let swap = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
-        let outlines = (0..sizes.len()).map(|v| outline(shapes[v], swap(placed.centers[v]), sizes[v]).into_iter().map(swap).collect()).collect();
+        let outlines = (0..sizes.len()).map(|v| outline_with_radius(shapes[v], swap(placed.centers[v]), sizes[v], rect_radius).into_iter().map(swap).collect()).collect();
         let centers = placed.centers.clone();
         let twins = compute_twins(&ends);
         let node_boxes: Vec<[f32; 4]> = (0..sizes.len())

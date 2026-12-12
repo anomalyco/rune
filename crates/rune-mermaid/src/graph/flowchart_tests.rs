@@ -314,3 +314,173 @@ fn boundary_points_sit_on_the_outline() {
     let e = boundary(NodeShape::Circle, c, [40.0, 40.0], [30.0, 40.0]);
     assert!((dist(c, e) - 20.0).abs() < 1e-4);
 }
+
+fn region_bounds(pts: &[[f32; 2]]) -> [f32; 4] {
+    pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
+        [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+    })
+}
+
+#[test]
+fn flowchart_geometry_default_matches_baseline_dimensions_radius_and_spacing() {
+    let base = DiagramStyle::neutral(false);
+    let explicit = base.flowchart_geometry(crate::FlowchartGeometry::default());
+    assert_eq!(base, explicit);
+
+    let src = "flowchart TD\n  A[Hi] --> B[Left]\n  C[Hi] --> D[Right]";
+    let s0 = crate::scene(src, &base, None).expect("baseline scene");
+    let s1 = crate::scene(src, &explicit, None).expect("default FlowchartGeometry scene");
+    assert_eq!(s0.size, s1.size);
+    assert_eq!(s0.full, s1.full);
+    assert_eq!(s0.ops, s1.ops);
+    assert_eq!(s0.labels, s1.labels);
+
+    let f = flow(src);
+    let c = draw_canvas(&f, &base, None).expect("baseline canvas");
+    let ab = region_bounds(&c.regions[0]);
+    let bb = region_bounds(&c.regions[1]);
+    let cb = region_bounds(&c.regions[2]);
+    // Default min size [60, 36], corner radius 3, node spacing 36, rank spacing 44.
+    assert!((ab[2] - ab[0] - 60.0).abs() < 1e-3, "default min width: {ab:?}");
+    assert!((ab[3] - ab[1] - 36.0).abs() < 1e-3, "default min height: {ab:?}");
+    assert_eq!(c.regions[0].len(), 28, "default rounded rect has 4 * 7 corner samples");
+    assert!((ab[2] - c.regions[0][0][0] - 3.0).abs() < 1e-3, "default corner radius 3 pt");
+    let (left, right) = if ab[0] <= cb[0] { (ab, cb) } else { (cb, ab) };
+    assert!((right[0] - left[2] - 36.0).abs() < 1e-3, "default node spacing 36 pt");
+    assert!((bb[1] - ab[3] - 44.0).abs() < 1e-3, "default rank spacing 44 pt");
+}
+
+#[test]
+fn flowchart_geometry_overrides_rect_size_padding_radius_and_independent_spacing() {
+    use crate::FlowchartGeometry;
+
+    let base = DiagramStyle::neutral(false);
+    let custom = FlowchartGeometry::default()
+        .rect_min_size([120.0, 28.0])
+        .rect_padding([12.0, 4.0])
+        .rect_radius(6.0);
+    let style = base.flowchart_geometry(custom);
+
+    let sizing_src = "flowchart TD\n  A[Hi] --> B[SuperLongUnbrokenNodeLabelIdentifier<br/>Second line]\n  A --> C(Round)\n  A --> D{Decide}";
+    let f = flow(sizing_src);
+    let c_def = draw_canvas(&f, &base, None).expect("default canvas");
+    let c_custom = draw_canvas(&f, &style, None).expect("custom canvas");
+
+    let a_box = region_bounds(&c_custom.regions[0]);
+    let b_box = region_bounds(&c_custom.regions[1]);
+    assert!((a_box[2] - a_box[0] - 120.0).abs() < 1e-3, "short rect honours min width: {a_box:?}");
+    assert!((a_box[3] - a_box[1] - 28.0).abs() < 1e-3, "short rect honours min height: {a_box:?}");
+    assert!(b_box[2] - b_box[0] > 120.0, "long rect grows past min width: {b_box:?}");
+    assert!(b_box[3] - b_box[1] > 28.0, "multiline rect grows past min height: {b_box:?}");
+    assert_eq!(c_custom.regions[0].len(), 28);
+    assert!((a_box[2] - c_custom.regions[0][0][0] - 6.0).abs() < 1e-3, "custom corner radius 6 pt");
+    assert!(c_custom.labels.iter().all(|l| l.font.size == base.font.size), "text font size unchanged");
+
+    // Non-Rect shapes keep their exact dimensions.
+    let round_def = region_bounds(&c_def.regions[2]);
+    let round_custom = region_bounds(&c_custom.regions[2]);
+    assert!(((round_custom[2] - round_custom[0]) - (round_def[2] - round_def[0])).abs() < 1e-3);
+    assert!(((round_custom[3] - round_custom[1]) - (round_def[3] - round_def[1])).abs() < 1e-3);
+    let diam_def = region_bounds(&c_def.regions[3]);
+    let diam_custom = region_bounds(&c_custom.regions[3]);
+    assert!(((diam_custom[2] - diam_custom[0]) - (diam_def[2] - diam_def[0])).abs() < 1e-3);
+    assert!(((diam_custom[3] - diam_custom[1]) - (diam_def[3] - diam_def[1])).abs() < 1e-3);
+
+    // Sharp corners (radius 0) and oversized radius clamped to min(w, h) / 2.
+    let sharp = draw_canvas(&f, &base.flowchart_geometry(custom.rect_radius(0.0)), None).expect("sharp");
+    assert_eq!(sharp.regions[0].len(), 4, "zero radius produces sharp 4-vertex rectangle");
+    let pill = draw_canvas(&f, &base.flowchart_geometry(custom.rect_radius(999.0)), None).expect("pill");
+    let p_box = region_bounds(&pill.regions[0]);
+    assert!((p_box[2] - pill.regions[0][0][0] - 14.0).abs() < 1e-3, "radius clamped to min(120, 28) / 2");
+
+    // Analytic fills also succeed with custom rect radius.
+    let analytic = crate::scene(sizing_src, &style.analytic_fills(true), None).expect("analytic scene");
+    assert!(!analytic.pieces.is_empty());
+
+    // Independent node_spacing vs rank_spacing on two aligned parallel columns (zero horizontal bend).
+    let grid_src = "flowchart TD\n  A[Hi] --> B[Lo]\n  C[Hi] --> D[Lo]";
+    let gf = flow(grid_src);
+    let measure_gaps = |geom: FlowchartGeometry| -> (f32, f32) {
+        let c = draw_canvas(&gf, &base.flowchart_geometry(geom), None).expect("grid canvas");
+        let (ab, bb, cb) = (region_bounds(&c.regions[0]), region_bounds(&c.regions[1]), region_bounds(&c.regions[2]));
+        let (left, right) = if ab[0] <= cb[0] { (ab, cb) } else { (cb, ab) };
+        (right[0] - left[2], bb[1] - ab[3])
+    };
+    let (n_wide, r_keep) = measure_gaps(FlowchartGeometry::default().node_spacing(72.0));
+    assert!((n_wide - 72.0).abs() < 1e-3 && (r_keep - 44.0).abs() < 1e-3, "node_spacing only: ({n_wide}, {r_keep})");
+    let (n_keep, r_tight) = measure_gaps(FlowchartGeometry::default().rank_spacing(20.0));
+    assert!((n_keep - 36.0).abs() < 1e-3 && (r_tight - 20.0).abs() < 1e-3, "rank_spacing only: ({n_keep}, {r_tight})");
+
+    // SVG export uses the same geometry and keeps font size unchanged.
+    let svg_def = crate::render_svg_bare(grid_src, &base).expect("default svg");
+    let svg_custom = crate::render_svg_bare(grid_src, &style).expect("custom svg");
+    assert_ne!(svg_def, svg_custom);
+    assert!(svg_custom.contains("font-size=\"13\""), "SVG text font size unchanged");
+
+    // Other diagram types are unaffected by FlowchartGeometry.
+    for other in ["stateDiagram-v2\n  Idle --> Running", "sequenceDiagram\n  A->>B: ping"] {
+        let o0 = crate::scene(other, &base, None).expect("other default");
+        let o1 = crate::scene(other, &style, None).expect("other with flowchart override");
+        assert_eq!(o0.size, o1.size);
+        assert_eq!(o0.ops, o1.ops);
+    }
+}
+
+#[test]
+fn flowchart_geometry_sanitizes_non_finite_and_negative_inputs_and_keys_cache() {
+    use std::hash::{Hash, Hasher};
+    use crate::FlowchartGeometry;
+
+    let hash_of = |s: &DiagramStyle| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    };
+
+    let bad = FlowchartGeometry::default()
+        .rect_min_size([f32::NAN, -12.0])
+        .rect_padding([f32::INFINITY, f32::NEG_INFINITY])
+        .rect_radius(f32::NAN)
+        .node_spacing(-5.0)
+        .rank_spacing(f32::INFINITY);
+    let zero = FlowchartGeometry::default()
+        .rect_min_size([0.0, 0.0])
+        .rect_padding([-0.0, 0.0])
+        .rect_radius(-4.0)
+        .node_spacing(-0.0)
+        .rank_spacing(0.0);
+    assert_eq!(bad, zero);
+
+    let base = DiagramStyle::neutral(false);
+    let s_bad = base.flowchart_geometry(bad);
+    let s_zero = base.flowchart_geometry(zero);
+    assert_eq!(hash_of(&s_bad), hash_of(&s_zero));
+    assert_ne!(hash_of(&base), hash_of(&s_zero));
+
+    let src = "flowchart TD\n  A[Alpha] --> B[Beta]";
+    let sc = crate::scene(src, &s_bad, None).expect("sanitized geometry still renders");
+    assert!(sc.size[0].is_finite() && sc.size[1].is_finite());
+    assert!(sc.labels.iter().all(|l| l.at[0].is_finite() && l.at[1].is_finite()));
+
+    let huge = FlowchartGeometry::default()
+        .rect_min_size([1.0e30, 1.0e30])
+        .rect_padding([1.0e30, 1.0e30])
+        .rect_radius(1.0e30)
+        .node_spacing(1.0e30)
+        .rank_spacing(1.0e30);
+    let sc_huge = crate::scene(src, &base.flowchart_geometry(huge), None).expect("clamped huge geometry renders");
+    assert!(sc_huge.size[0].is_finite() && sc_huge.size[1].is_finite());
+
+    // Every metric participates in DiagramStyle hashing and scene cache lookup.
+    let wide_node = base.flowchart_geometry(FlowchartGeometry::default().rect_min_size([160.0, 36.0]));
+    let tall_pad = base.flowchart_geometry(FlowchartGeometry::default().rect_padding([14.0, 20.0]));
+    let big_rad = base.flowchart_geometry(FlowchartGeometry::default().rect_radius(10.0));
+    let wide_gap = base.flowchart_geometry(FlowchartGeometry::default().node_spacing(60.0));
+    let deep_gap = base.flowchart_geometry(FlowchartGeometry::default().rank_spacing(80.0));
+    for variant in [&wide_node, &tall_pad, &big_rad, &wide_gap, &deep_gap] {
+        assert_ne!(hash_of(&base), hash_of(variant));
+    }
+    let b0 = crate::canvas::scenes::built(src, &base, None, None).0.expect("cached base");
+    let b1 = crate::canvas::scenes::built(src, &wide_node, None, None).0.expect("cached wide");
+    assert!(b1.full[0] > b0.full[0], "scene cache differentiates FlowchartGeometry");
+}

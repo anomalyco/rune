@@ -23,7 +23,8 @@ use rune::El;
 use crate::markdown::{DiagramPaint, MarkdownStyle};
 
 pub use rune_mermaid::{
-    DiagramStyle, Drawing, DrawingModel, Hover, MermaidError, may_draw, render_svg,
+    DiagramStyle, Drawing, DrawingModel, FlowchartGeometry, Hover, MermaidError, may_draw,
+    render_svg,
     render_svg_bare, set_web_mermaid_url, set_web_waker, supported, supported_with,
     try_prepare_drawing, try_render_drawing, try_render_svg, try_render_svg_bare,
     try_render_with_hover, web_ready_generation,
@@ -175,7 +176,10 @@ fn kind(src: &str) -> &'static str {
 
 /// `paint` as `rune_mermaid`'s style.
 fn style(paint: &DiagramPaint) -> DiagramStyle {
-    let mut s = DiagramStyle::neutral(false).min_scale(paint.min_scale).max_items(paint.max_items);
+    let mut s = DiagramStyle::neutral(false)
+        .min_scale(paint.min_scale)
+        .max_items(paint.max_items)
+        .flowchart_geometry(paint.flowchart);
     s.text = paint.text;
     s.muted = paint.muted;
     s.surface = paint.surface;
@@ -270,5 +274,36 @@ mod tests {
         let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
         assert!(keys.iter().any(|k| k == "diagram"), "valid fence renders diagram: {keys:?}");
         assert!(keys.iter().any(|k| k == "source"), "invalid fence falls back to code block: {keys:?}");
+    }
+
+    #[test]
+    fn kit_markdown_style_flowchart_geometry_hashes_and_renders() {
+        use std::hash::{Hash, Hasher};
+
+        let hash_of = |s: &MarkdownStyle| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+
+        let base = MarkdownStyle::neutral(false);
+        let geom = FlowchartGeometry::default()
+            .rect_min_size([140.0, 32.0])
+            .rect_padding([12.0, 4.0])
+            .rect_radius(6.0)
+            .node_spacing(16.0)
+            .rank_spacing(24.0);
+        let custom = base.clone().diagram_flowchart_geometry(geom);
+        assert_eq!(custom.diagram_paint().flowchart, geom);
+        assert_ne!(hash_of(&base), hash_of(&custom));
+
+        let flow_src = "flowchart LR\n  A[One] --> B[Two]\n";
+        let d0 = drawing(flow_src, &base, 680.0).expect("default drawing");
+        let d1 = drawing(flow_src, &custom, 680.0).expect("custom drawing");
+        assert!(d1.size[0] > d0.size[0], "wider min rects grow flowchart width: {:?} vs {:?}", d1.size, d0.size);
+        assert_ne!(svg_bare(flow_src, &base), svg_bare(flow_src, &custom));
+
+        let state_src = "stateDiagram-v2\n  Idle --> Running\n";
+        assert_eq!(svg_bare(state_src, &base), svg_bare(state_src, &custom));
     }
 }

@@ -80,6 +80,17 @@ impl<'a> Writer<'a> {
     }
 
     #[inline]
+    fn push_nonneg_f32(&mut self, v: f32) -> Result<(), WireError> {
+        if !v.is_finite() {
+            return Err(WireError::NonFiniteFloat);
+        }
+        if v < 0.0 {
+            return Err(WireError::NegativeDimension);
+        }
+        self.push_f32_raw(v)
+    }
+
+    #[inline]
     fn push_font_metrics(
         &mut self,
         size: f32,
@@ -614,6 +625,13 @@ pub(crate) fn encode_style_request(
     w.push_usize_u32(style.max_items)?;
     w.push_bool(style.analytic_fills)?;
     w.push_budget(&style.path_budget)?;
+    w.push_nonneg_f32(style.flowchart.rect_min_size[0])?;
+    w.push_nonneg_f32(style.flowchart.rect_min_size[1])?;
+    w.push_nonneg_f32(style.flowchart.rect_padding[0])?;
+    w.push_nonneg_f32(style.flowchart.rect_padding[1])?;
+    w.push_nonneg_f32(style.flowchart.rect_radius)?;
+    w.push_nonneg_f32(style.flowchart.node_spacing)?;
+    w.push_nonneg_f32(style.flowchart.rank_spacing)?;
     match hover {
         None => w.push_u8(0)?,
         Some((mode, color)) => {
