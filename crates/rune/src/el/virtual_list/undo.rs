@@ -283,7 +283,7 @@ impl VirtualListDelta {
                 v.estimates.clear();
             }
             v.extents
-                .splice(self.prev_rows..cur_rows, std::iter::empty());
+                .replace_range_fresh(self.prev_rows..cur_rows, std::iter::empty());
         } else {
             if !self.had_known {
                 v.known.clear();

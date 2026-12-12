@@ -171,7 +171,7 @@ impl RuntimeCore {
             stats: &mut self.stats, key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
-            windowed: HashMap::default(), kept_lists: Vec::new(), splice_undo: None,
+            windowed: HashMap::default(), kept_lists: Vec::new(),
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
             frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
