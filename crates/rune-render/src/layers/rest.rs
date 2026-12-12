@@ -530,6 +530,7 @@ impl Renderer {
         if all || self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
             drop(self.backdrop_blur.take());
         }
+        crate::upload::drain_pending_head_drops();
         self.shrink_idle_text_textures();
         if !all {
             self.uploads.trim_oversized();
