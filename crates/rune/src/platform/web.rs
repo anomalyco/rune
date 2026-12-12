@@ -196,12 +196,13 @@ enum Wake {
     SyncTimer,
 }
 
-/// How a page's frames start (`crate::window::WebStart`): on the CPU until WebGPU/WebGL2 takes
-/// over (a full-window app under `CpuFirst::Auto`, the default, or `CpuFirst::Gpu`, which also
-/// accepts software/fallback adapters), on the CPU only (`CpuFirst::Only`), or on the GPU from
-/// the first frame (`CpuFirst::Off`, or a document or inline canvas). `globalThis.RUNE_CPU_FIRST`
-/// (`"0"`/`"off"`, `"only"`, `"auto"`, `"gpu"`/`"prefer-gpu"`) overrides `App::cpu_first` without
-/// a rebuild.
+/// How a page's or island's frames start (`crate::window::WebStart`): on the CPU until
+/// WebGPU/WebGL2 takes over (a full-window app under `CpuFirst::Auto`, the default, or
+/// `CpuFirst::Gpu`, which also accepts software/fallback adapters), on the CPU only
+/// (`CpuFirst::Only` on a full-window app, inline canvas, or web island), or on the GPU from the
+/// first frame (`CpuFirst::Off`, a document page, or an inline canvas/island under `Auto`/`Gpu`).
+/// `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`, `"gpu"`/`"prefer-gpu"`)
+/// overrides `App::cpu_first` / `WebIsland::cpu_first` without a rebuild.
 type Start = crate::window::WebStart;
 
 fn cpu_first_asked() -> Option<String> {
@@ -441,24 +442,27 @@ impl Running {
         }
     }
 
-    /// Ends the app: runs `App::on_quit` if not yet flushed, removes listeners off the page,
-    /// then destroys the GPU device, which the WebGPU backend doesn't destroy on drop.
-    fn close(mut self) {
+    /// Ends the app or island: runs `App::on_quit` if not yet flushed, removes listeners off the
+    /// page, marks `SharedCore` invisible only when `mark_invisible` is true (never when other
+    /// mounted sibling islands still share it), then destroys any owned GPU device.
+    fn close(mut self, mark_invisible: bool) {
         self.flush_on_quit();
-        self.teardown_handles();
+        self.teardown_handles(mark_invisible);
     }
 
     /// Fatal panic teardown: detaches native views, presenter, subwindows, and all DOM listener
     /// guards without invoking `App::on_quit`, then destroys any owned GPU device.
     fn panic_teardown(self) {
-        self.teardown_handles();
+        self.teardown_handles(true);
     }
 
-    fn teardown_handles(mut self) {
+    fn teardown_handles(mut self, mark_invisible: bool) {
         self.native_views.detach_all();
         self.shutdown_retained_present();
         self.in_canvas.shutdown();
-        self.shared.set_visible(false);
+        if mark_invisible {
+            self.shared.set_visible(false);
+        }
         let device = self.owns_gpu_device.then(|| self.draw.gpu().map(|side| side.gpu.device.clone())).flatten();
         drop(self);
         if let Some(device) = device { device.destroy(); }
@@ -489,7 +493,7 @@ impl Browser {
         if let Some(mut r) = self.running.borrow_mut().take() {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             r.app.cancel_after_presented();
-            r.close();
+            r.close(true);
         }
         self.panic_target = None;
         self.occluded = false;

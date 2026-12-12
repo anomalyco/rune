@@ -11609,3 +11609,24 @@ test('typed fastCallback routes all 10 non-text tags without JSON, preserves 9-b
         bridge.destroy(h);
     }
 });
+
+test('adjacent in-place CPU island canvas (data-rune-canvas + data-rune-cpu) is never shifted as an underlay sibling', () => {
+    const { doc, body, canvas, h } = setup({ coarsePointer: true });
+    const prevIsland = doc.createElement('canvas');
+    prevIsland.setAttribute('data-rune-canvas', '');
+    prevIsland.setAttribute('data-rune-cpu', '');
+    prevIsland.style.transform = 'translate3d(10px, 0, 0)';
+    body.insertBefore(prevIsland, canvas);
+    try {
+        bridge.sync(h, 'bottom', 'hi', 0, 2, 2, false);
+        bridge.activate(h);
+        bridge.syncCaret(h, 24, 520, 2, 24);
+        bridge.syncVisualViewport(h, 0, 362, 699);
+        assert.equal(canvas.style.transform, 'translate3d(0, -198px, 0)');
+        assert.equal(prevIsland.style.transform, 'translate3d(10px, 0, 0)', 'preceding in-place island must stay untouched');
+    } finally {
+        bridge.destroy(h);
+        assert.equal(prevIsland.style.transform, 'translate3d(10px, 0, 0)', 'destroy must not clear preceding island transform');
+        prevIsland.remove();
+    }
+});

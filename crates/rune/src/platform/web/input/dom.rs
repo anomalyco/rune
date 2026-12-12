@@ -315,10 +315,15 @@ impl Running {
             rt.rest();
             rt.release_hidden();
         }
-        if let Some(cpu) = self.draw.cpu_mut()
-            && cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches)
-        {
-            self.app.rt_mut().invalidate();
+        if let Some(cpu) = self.draw.cpu_mut() {
+            let outcome = cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches);
+            if outcome.evicted_caches {
+                self.app.rt_mut().invalidate();
+            }
+            if outcome.cleared_backing {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
+            }
         }
         if let Some(side) = self.draw.gpu_mut() {
             side.damage.reset();

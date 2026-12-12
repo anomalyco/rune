@@ -195,15 +195,21 @@ impl ApplicationHandler<Wake> for Browser {
         // A full-window app starts on the CPU, under the GPU's canvas, which stays see-through
         // (and takes the input) until the GPU's first frame is done; one with a compositor too:
         // its effect slots draw from the hand-over on, and never where the browser has no GPU
-        // (starting on the GPU would leave such a page with nothing at all). A page that is the
-        // document or sits inline starts on the GPU.
+        // (starting on the GPU would leave such a page with nothing at all). Inline canvases honor
+        // `CpuFirst::Only` by painting directly onto their own 2D canvas without an underlay or
+        // opacity hand-off; document pages and inline canvases under Auto/Gpu/Off start on the GPU.
         let asked = cpu_first_asked();
-        self.start = if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal || app.gpu.is_some() {
-            Start::GpuFirst
-        } else {
-            app.cpu_first.resolve(asked.as_deref()).web_start(self.document, self.embedded)
-        };
-        if self.start != Start::GpuFirst { canvas.style().set_property("opacity", "0").ok(); }
+        self.start = web_math::cpu_canvas::resolve_web_start(
+            app.cpu_first,
+            asked.as_deref(),
+            self.document,
+            self.embedded,
+            self.gpu_loss_policy,
+            app.gpu.is_some(),
+        );
+        if web_math::cpu_canvas::hide_host_canvas_for_underlay(self.start, self.embedded) {
+            canvas.style().set_property("opacity", "0").ok();
+        }
         // The fonts download while the GPU starts; the CPU's first frame needs only them. When no
         // font URLs were requested, mark fonts ready synchronously to avoid an extra microtask and
         // `Wake::Start` event-loop turn before Frame 1.
@@ -749,7 +755,7 @@ impl ApplicationHandler<Wake> for Browser {
         self.webgl_watch = None;
         self.islands.close_all();
         let running = self.running.borrow_mut().take();
-        if let Some(r) = running { r.close(); }
+        if let Some(r) = running { r.close(true); }
         let pending = self.pending.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
             drop(ready.renderer);

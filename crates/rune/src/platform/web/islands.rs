@@ -71,6 +71,8 @@ struct IslandSlot {
     independent_quit_unmounts: bool,
     running: Rc<RefCell<Option<Running>>>,
     resize_redraw: frame::ResizeRedraw,
+    start: super::Start,
+    adopted_gpu: bool,
     fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
     pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     pending: Option<PendingIsland>,
@@ -110,17 +112,18 @@ impl IslandSlot {
         );
     }
 
-    fn close(self) {
+    fn close(self, mark_invisible: bool) {
         self.control.mark_mounted(false);
         let running = self.running.borrow_mut().take();
         if let Some(mut r) = running {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             r.app.cancel_after_presented();
-            r.close();
+            r.close(mark_invisible);
         }
         let pending = self.pending_gpu.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
-            let own_device = ready.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
+            let own_device = !self.adopted_gpu
+                && ready.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
             drop(ready.renderer);
             if own_device {
                 ready.gpu.device.destroy();
@@ -234,7 +237,16 @@ impl IslandManager {
         if let Some(pos) = self.slots.iter().position(|s| s.id == id) {
             let slot = self.slots.swap_remove(pos);
             self.registry.borrow_mut().unregister(slot.id);
-            slot.close();
+            let other_slots_sharing_core = self
+                .slots
+                .iter()
+                .any(|other| Arc::ptr_eq(&other.shared, &slot.shared));
+            let mark_invisible = web_math::islands::should_mark_shared_invisible_on_close(
+                other_slots_sharing_core,
+                !slot.independent_shared,
+                self.registry.borrow().primary_alive(),
+            );
+            slot.close(mark_invisible);
         }
     }
 
@@ -473,7 +485,7 @@ impl IslandManager {
         self.queued.borrow_mut().clear();
         for slot in std::mem::take(&mut self.slots) {
             self.registry.borrow_mut().unregister(slot.id);
-            slot.close();
+            slot.close(true);
         }
     }
 }
