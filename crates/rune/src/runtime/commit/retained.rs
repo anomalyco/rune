@@ -392,7 +392,10 @@ impl Measurement<'_> {
                 if can_subtree {
                     for n in &nodes[(new_container_idx + 1)..plan.new_subtree_end] {
                         if node_has_external_layout_dep(n)
-                            || n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some())
+                            || n.text_spec().is_some_and(|t| {
+                                t.cold.trailing_last_line.is_some()
+                                    || inline::has_auto_line_widgets(t)
+                            })
                         {
                             can_subtree = false;
                             break;

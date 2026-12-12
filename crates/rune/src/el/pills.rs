@@ -348,17 +348,37 @@ impl El {
     /// On a non-`text_input`, [`El::single_line`], [`El::secure`], non-positive or non-finite
     /// `height`, or an out-of-range / non-char-boundary `at`, this is a no-op.
     ///
+    /// Pass an `f32` (or [`LineWidgetHeight::Fixed`](crate::LineWidgetHeight::Fixed)) for an
+    /// explicit fixed height, or [`LineWidgetHeight::Auto`](crate::LineWidgetHeight::Auto) (or
+    /// [`El::line_widget_auto`]) to measure `child` at the field's current content width and
+    /// reserve its exact laid-out height automatically.
+    ///
     /// ```
-    /// # use rune::{Color, TextEdit, TextStyle, el, text_input};
+    /// # use rune::{Color, LineWidgetHeight, TextEdit, TextStyle, col, el, text, text_input};
     /// let edit = TextEdit::new("![diagram](chart.svg)\nNext paragraph");
     /// let body = TextStyle::new(14.0, 400.0);
     /// let preview = el().key("chart-0").fill(Color::WHITE.alpha(0.08));
-    /// let _field = text_input(&edit, body).w(320.0).line_widget(0, 120.0, preview);
+    /// let table = col().key("tbl-0").child(text("Wrapped table cell").font(body).wrap());
+    /// let _field = text_input(&edit, body)
+    ///     .w(320.0)
+    ///     .line_widget(0, 120.0, preview)
+    ///     .line_widget(0, LineWidgetHeight::Auto, table);
     /// ```
-    pub fn line_widget(mut self, at: usize, height: f32, child: El) -> Self {
-        if !height.is_finite() || height <= 0.0 {
-            return self;
-        }
+    pub fn line_widget(
+        mut self,
+        at: usize,
+        height: impl Into<crate::text::LineWidgetHeight>,
+        child: El,
+    ) -> Self {
+        let (fixed_height, auto) = match height.into() {
+            crate::text::LineWidgetHeight::Fixed(h) => {
+                if !h.is_finite() || h <= 0.0 {
+                    return self;
+                }
+                (h, false)
+            }
+            crate::text::LineWidgetHeight::Auto => (0.0, true),
+        };
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
         let has_memo = self.cold.has_memo();
         let valid = self.cold.input.as_deref().is_some_and(|inp| {
@@ -370,19 +390,47 @@ impl El {
         if !valid || self.text.is_none() {
             return self;
         }
-        let child = child.w_full().h(height);
+        let child = if auto { child.w_full() } else { child.w_full().h(fixed_height) };
         self.flags.propagate_from(child.flags);
         self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
         let ord = memo_len + self.children.len();
         self.children.push(child);
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.line_widgets.push(crate::text::LineWidgetRun { at: at as u32, height, child: ord as u32 });
+            inp.line_widgets.push(crate::text::LineWidgetRun {
+                at: at as u32,
+                height: fixed_height,
+                child: ord as u32,
+                auto,
+            });
         }
         self.sync_input_rich();
         if let Some(t) = self.text.as_mut() {
             t.clear_shape();
         }
         self
+    }
+
+    /// Shorthand for [`El::line_widget`] with [`LineWidgetHeight::Auto`](crate::LineWidgetHeight::Auto):
+    /// measures `child` at the text field's available content width and reserves its exact
+    /// laid-out height immediately below the visual line holding UTF-8 byte offset `at`.
+    ///
+    /// Whenever the field's width, display scale, fonts, or `child`'s content changes, `child` is
+    /// re-measured on the same frame so following lines, carets, selection rectangles, hit-testing,
+    /// and scroll bounds stay aligned with zero overlap.
+    ///
+    /// On a non-`text_input`, [`El::single_line`], [`El::secure`], or an out-of-range /
+    /// non-char-boundary `at`, this is a no-op.
+    ///
+    /// ```
+    /// # use rune::{TextEdit, TextStyle, col, text, text_input};
+    /// let edit = TextEdit::new("| A | B |\nNext paragraph");
+    /// let body = TextStyle::new(14.0, 400.0);
+    /// let table = col().key("tbl-0").child(text("Rendered table").font(body).wrap());
+    /// let _field = text_input(&edit, body).w(320.0).line_widget_auto(0, table);
+    /// ```
+    #[inline]
+    pub fn line_widget_auto(self, at: usize, child: El) -> Self {
+        self.line_widget(at, crate::text::LineWidgetHeight::Auto, child)
     }
 
     pub(crate) fn drop_widget_children(&mut self, mut ords: Vec<usize>) {

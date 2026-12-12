@@ -311,12 +311,16 @@ impl RuntimeCore {
         );
         taffy.finish_flatten();
 
-        let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
+        let mut solve_room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
         let trailing = inline::measure_trailing_children(&mut taffy, &nodes, &tables, &mut self.text, scale);
-        text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, &nodes, &tables, &mut self.text, scale, &trailing);
+        text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         if w_auto && self.viewport.0 > 0.0 && taffy.box_layout(root_id).size().width > self.viewport.0 {
-            let wrapped = Size { width: AvailableSpace::Definite(self.viewport.0), ..room };
-            text_layout::compute_layout_with_trailing(&mut taffy, root_id, wrapped, &nodes, &tables, &mut self.text, scale, &trailing);
+            solve_room.width = AvailableSpace::Definite(self.viewport.0);
+            text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
+        }
+        for _ in 0..3 {
+            if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, &tables, &mut self.text, scale, &trailing) { break; }
+            text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
 
         let mut node_index = NodeIndex::default();

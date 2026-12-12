@@ -193,6 +193,7 @@ impl Measurement<'_> {
                     trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
                     text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
                 }
+                let mut solve_room = room;
                 if self.content_sizing.fits_width()
                     && let Some((max_w, _)) = self.content_limits.1
                     && max_w.is_finite()
@@ -202,8 +203,8 @@ impl Measurement<'_> {
                     let mut style = taffy.style(root_id).clone();
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
-                    let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, wrapped_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
                 // at its ratio inside it and lay out again, so siblings and alignment follow.
@@ -216,7 +217,16 @@ impl Measurement<'_> {
                     }
                 }
                 if refit {
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                }
+                // Auto-height `El::line_widget` children measure at their enclosing text field's
+                // resolved content width and feed the measured height back into paragraph gaps on
+                // the same frame.
+                for _ in 0..3 {
+                    if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                        break;
+                    }
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
                 }
             }
             self.stats.layout_nodes = nodes.len();
@@ -228,6 +238,12 @@ impl Measurement<'_> {
             above_fit_styles.clear();
             if self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles) {
                 text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                for _ in 0..3 {
+                    if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                        break;
+                    }
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                }
                 self.place(&taffy, &mut nodes);
                 placed_nodes = placed_nodes.saturating_add(nodes.len());
             }

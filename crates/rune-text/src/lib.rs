@@ -294,6 +294,7 @@ pub use layout::span::InlineBox;
 #[doc(hidden)]
 pub use layout::span::InlineBoxRun;
 pub use layout::span::LineHeightMode;
+pub use layout::span::LineWidgetHeight;
 #[doc(hidden)]
 pub use layout::span::LineWidgetRun;
 pub use layout::span::Link;

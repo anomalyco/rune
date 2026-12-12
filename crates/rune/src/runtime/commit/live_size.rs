@@ -361,6 +361,7 @@ impl RuntimeCore {
                     };
                     indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
+                let mut solve_room = room;
                 if fits_w
                     && let Some((max_w, _)) = content_limits.1
                     && max_w.is_finite()
@@ -370,15 +371,23 @@ impl RuntimeCore {
                     let mut style = taffy.style(root_id).clone();
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
-                    let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    indices::compute_layout(&mut taffy, root_id, wrapped_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
+                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if indices::fit_aspect_fit_nodes(
                     &mut taffy,
                     nodes,
                     use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
                 ) {
-                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                }
+                if !use_indices || scratch.has_auto_line_widgets {
+                    for _ in 0..3 {
+                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
+                            break;
+                        }
+                        indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    }
                 }
             }
             self.stats.layout_nodes = taffy.last_computed_nodes();
@@ -393,6 +402,14 @@ impl RuntimeCore {
             };
             if refit_above {
                 indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                if !use_indices || scratch.has_auto_line_widgets {
+                    for _ in 0..3 {
+                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
+                            break;
+                        }
+                        indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    }
+                }
                 let mut m = self.light_measurement(app, content_sizing, content_limits);
                 m.place(&taffy, nodes);
             }

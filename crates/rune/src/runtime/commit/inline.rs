@@ -10,7 +10,11 @@ use super::*;
 use crate::el::{Flow, Pin};
 use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
 
+mod line_widgets;
 mod trailing;
+pub(in crate::runtime) use line_widgets::{
+    has_auto_line_widgets, measure_auto_line_widgets_mut, measure_auto_line_widgets_recording,
+};
 pub(in crate::runtime) use trailing::{
     measure_trailing_children, measure_trailing_children_mut, measure_trailing_children_recording,
     trailing_layout, trailing_size,
@@ -307,17 +311,27 @@ fn place_line_widgets(
     }
 
     let mut placed: Vec<Option<[f32; 4]>> = vec![None; direct.len()];
+    let mut is_auto: Vec<bool> = vec![false; direct.len()];
+    for w in &spec.cold.line_widgets {
+        if let Some(flag) = is_auto.get_mut(w.child as usize) {
+            *flag = w.auto;
+        }
+    }
     for pw in &pl.line_widgets {
         if let Some(slot) = placed.get_mut(pw.child as usize) {
             *slot = Some([x0, oy + pw.y / scale, content_w, pw.height / scale]);
         }
     }
 
-    for (&(child_idx, _), rect) in direct.iter().zip(&placed) {
+    for ((&(child_idx, _), rect), &auto) in direct.iter().zip(&placed).zip(&is_auto) {
         let Some([_, _, w, h]) = *rect else { continue };
         let room = Size {
             width: AvailableSpace::Definite(w.max(0.0)),
-            height: AvailableSpace::Definite(h.max(0.0)),
+            height: if auto {
+                AvailableSpace::MaxContent
+            } else {
+                AvailableSpace::Definite(h.max(0.0))
+            },
         };
         let child_taffy = nodes[child_idx].taffy;
         if let Some(released) = released.as_deref_mut() {

@@ -41,6 +41,7 @@ pub(in crate::runtime) struct LiveSizeScratch {
     pub(in crate::runtime) aspect_fit_nodes: Vec<usize>,
     pub(in crate::runtime) released_text: text_layout::ReleasedTextMap,
     pub(in crate::runtime) has_trailing: bool,
+    pub(in crate::runtime) has_auto_line_widgets: bool,
     stamp: Option<IndexStamp>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_scan: bool,
@@ -61,6 +62,7 @@ impl LiveSizeScratch {
         self.aspect_fit_nodes.clear();
         self.released_text.clear();
         self.has_trailing = false;
+        self.has_auto_line_widgets = false;
         self.stamp = None;
     }
 
@@ -103,6 +105,9 @@ impl LiveSizeScratch {
                     if spec.cold.trailing_last_line.is_some() {
                         self.has_trailing = true;
                     }
+                    if inline::has_auto_line_widgets(spec) {
+                        self.has_auto_line_widgets = true;
+                    }
                 }
                 if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.aspect_fit.is_some()) {
                     self.aspect_fit_nodes.push(i);
@@ -124,6 +129,9 @@ impl LiveSizeScratch {
                 self.text_nodes.push(subroot + offset);
                 if spec.cold.trailing_last_line.is_some() {
                     self.has_trailing = true;
+                }
+                if inline::has_auto_line_widgets(spec) {
+                    self.has_auto_line_widgets = true;
                 }
             }
         }
@@ -161,6 +169,7 @@ impl LiveSizeScratch {
     /// Clears and shrinks scratch buffers to bounded floors during rest and periodic trim.
     pub(in crate::runtime) fn rest(&mut self) {
         self.has_trailing = false;
+        self.has_auto_line_widgets = false;
         self.stamp = None;
         crate::runtime::rest::shrink_clear(&mut self.prev, 64);
         crate::runtime::rest::shrink_clear(&mut self.text_nodes, 64);
@@ -299,6 +308,33 @@ pub(super) fn measure_trailing(
         inline::measure_trailing_children_recording(taffy, nodes, tables, text, scale, released)
     } else {
         inline::measure_trailing_children(taffy, nodes, tables, text, scale)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn measure_auto_line_widgets(
+    taffy: &mut LayoutEngine,
+    nodes: &mut [Node],
+    tables: &types::NodeTables,
+    text: &mut TextSystem,
+    scale: f32,
+    trailing_sizes: &[(usize, [f32; 2])],
+    released: &mut text_layout::ReleasedTextMap,
+    reuse_text: bool,
+) -> bool {
+    if reuse_text {
+        inline::measure_auto_line_widgets_recording(
+            taffy,
+            nodes,
+            tables,
+            text,
+            scale,
+            trailing_sizes,
+            released,
+        )
+    } else {
+        inline::measure_auto_line_widgets_mut(taffy, nodes, tables, text, scale, trailing_sizes)
     }
 }
 

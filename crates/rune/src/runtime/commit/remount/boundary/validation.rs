@@ -539,9 +539,9 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
                 }
             }
         }
-        if n.text_spec()
-            .is_some_and(|spec| spec.cold.trailing_last_line.is_some())
-        {
+        if n.text_spec().is_some_and(|spec| {
+            spec.cold.trailing_last_line.is_some() || inline::has_auto_line_widgets(spec)
+        }) {
             return Err(RemountBoundaryBlocker::InteriorHazard);
         }
         match taffy.style(n.taffy).position() {
