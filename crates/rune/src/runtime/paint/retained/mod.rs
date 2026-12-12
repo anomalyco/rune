@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use rune_paint::{Kind, NO_CLIP};
 
+use super::content::clip::trim_round_mask;
 use super::state::PaintState;
 use crate::present::{
     CapturedLayer, LayerTraits, OpenRetainedCapture, PresentBridge, PresentRect,
@@ -12,6 +13,7 @@ use crate::present::{
     instances_bytes_eq,
 };
 use crate::runtime::RuntimeCore;
+use crate::runtime::rect::intersect;
 
 mod chrome;
 #[cfg(test)]
@@ -49,6 +51,7 @@ pub(in crate::runtime::paint) use fallback::repack_fade_for_clip;
 pub(in crate::runtime::paint) struct RetainedOpenArgs {
     pub(in crate::runtime::paint) node_index: usize,
     pub(in crate::runtime::paint) scale: f32,
+    pub(in crate::runtime::paint) r_px: [f32; 4],
     pub(in crate::runtime::paint) r_exact: [f32; 4],
     pub(in crate::runtime::paint) clip_px: [f32; 4],
     pub(in crate::runtime::paint) fade: [f32; 4],
@@ -246,10 +249,11 @@ impl RuntimeCore {
     /// scroll offset, outer clip, and isolated opacity seamlessly.
     pub(in crate::runtime::paint) fn maybe_open_retained_layer(
         &mut self,
-        args: RetainedOpenArgs,
+        mut args: RetainedOpenArgs,
         baked: Option<BakedRetainedFallback>,
         clip: &mut [f32; 4],
         pinh_clip: &mut [f32; 4],
+        rounded: &mut Option<([f32; 4], [f32; 4])>,
         visible: &mut bool,
     ) {
         if self.paint.is_snapshot() {
@@ -319,6 +323,42 @@ impl RuntimeCore {
         let (proven_interval, cull_rect_px, scroll_axes_mask) =
             Self::compute_bounded_capture_window(&spec, base_bounds, baked_offset, scroll_axes, s);
 
+        let identity_box_pose = spec.translation == rune_motion::Vec2::ZERO
+            && spec.translation_spring.is_none()
+            && (spec.opacity - 1.0).abs() <= 1e-4
+            && spec.opacity_spring.is_none()
+            && !spec.force_isolated
+            && self.paint.present.as_deref().is_none_or(|b| {
+                let fp = b.fallback_pose_for(&spec);
+                fp.translation == rune_motion::Vec2::ZERO
+                    && (fp.opacity - 1.0).abs() <= 1e-4
+                    && !fp.force_isolated
+            });
+        let stationary_scrollport = !args.isolate
+            && !self.tree.nodes[i].vis_flags.cache()
+            && self.tree.nodes[i].scroll.is_some()
+            && spec.scroll.is_some()
+            && identity_box_pose;
+
+        // Pre-trim ancestor rounded masks before `open_node_layers` runs: an inset rectangular
+        // clip or stationary scrollport whose bounds clear every ancestor corner stays eligible
+        // for `PoseOnly` instead of triggering `NonRectangularClip`.
+        let mut eff_round = *rounded;
+        if eff_round.is_some() {
+            let mut eff_clip = args.clip_px;
+            if stationary_scrollport {
+                let r_hull = [
+                    args.r_px[0].min(args.r_exact[0]),
+                    args.r_px[1].min(args.r_exact[1]),
+                    args.r_px[2].max(args.r_exact[2]),
+                    args.r_px[3].max(args.r_exact[3]),
+                ];
+                eff_clip = intersect(eff_clip, r_hull);
+            }
+            trim_round_mask(&mut eff_clip, &mut eff_round, false);
+        }
+        args.has_rounded_clip = eff_round.is_some();
+
         let (subtree_traits, has_pose_blocking_descendants) = self.detect_subtree_traits(i, args);
         let mut detected = spec.traits.union(subtree_traits);
         let duplicate_id = self
@@ -332,25 +372,9 @@ impl RuntimeCore {
         let early_fallback = detected
             .first_unsupported()
             .or_else(|| baked.and_then(|b| b.reason_override));
-        let identity_box_pose = spec.translation == rune_motion::Vec2::ZERO
-            && spec.translation_spring.is_none()
-            && (spec.opacity - 1.0).abs() <= 1e-4
-            && spec.opacity_spring.is_none()
-            && !spec.force_isolated
-            && self.paint.present.as_deref().is_none_or(|b| {
-                let fp = b.fallback_pose_for(&spec);
-                fp.translation == rune_motion::Vec2::ZERO
-                    && (fp.opacity - 1.0).abs() <= 1e-4
-                    && !fp.force_isolated
-            });
         // Keep a stationary scroll viewport's own background, border, shadows, and root wheel/hit
         // targets in the fixed non-posed prefix so scrolling content never slides the viewport box.
-        let fixed_viewport_box = early_fallback.is_none()
-            && !args.isolate
-            && !self.tree.nodes[i].vis_flags.cache()
-            && self.tree.nodes[i].scroll.is_some()
-            && spec.scroll.is_some()
-            && identity_box_pose;
+        let fixed_viewport_box = early_fallback.is_none() && stationary_scrollport;
 
         if !fixed_viewport_box {
             if let Some(baked) = baked {
@@ -367,6 +391,9 @@ impl RuntimeCore {
             } else {
                 *clip = NO_CLIP;
                 *pinh_clip = NO_CLIP;
+                if early_fallback.is_none() {
+                    *rounded = None;
+                }
                 if !*visible
                     && args.r_exact[2] >= cull_rect_px[0]
                     && args.r_exact[0] <= cull_rect_px[2]

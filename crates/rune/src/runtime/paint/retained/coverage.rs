@@ -240,6 +240,11 @@ impl RuntimeCore {
                 NO_CLIP,
                 NO_CLIP,
             );
+            if self.paint.inh_cold_of(&inh).rounded.is_some() {
+                let mut cold = *self.paint.inh_cold_of(&inh);
+                cold.rounded = None;
+                inh.cold = self.paint.store_inh_cold(inh.cold, cold);
+            }
             self.paint.inh_scratch[node_index] = inh;
         }
     }
