@@ -150,12 +150,12 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
     }
 }
 #[test]
-fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_preserving_mounted() {
+fn trim_after_view_close_reclaims_sub_2mib_stale_layouts_and_oversized_scratch_preserving_mounted() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: keep one mounted layout Rc alive and populate ~3.85 MiB of unreferenced stale
-    // layouts on desktop (strictly below the 4 MiB STALE_BYTES ceiling).
+    // Commit 0: keep one mounted layout Rc alive and populate ~1.7 MiB of unreferenced stale
+    // layouts on desktop (strictly below the 2 MiB STALE_BYTES ceiling including map_bytes).
     let held = text.layout_rich(
         "Mounted memoized label that must survive cold trim",
         &[],
@@ -165,7 +165,7 @@ fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_p
     );
     let body = "fn render_code_line(idx: usize, payload: &str) -> usize { payload.len() + idx } ";
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    let target_stale_bytes: u64 = 3_850_000;
+    let target_stale_bytes: u64 = 1_700_000;
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let target_stale_bytes: u64 = 128 << 10;
     let mut i = 0usize;
@@ -189,15 +189,16 @@ fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_p
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
         assert!(
-            before_bytes <= super::super::STALE_BYTES as u64,
-            "fixture must stay below desktop 4 MiB STALE_BYTES ({before_bytes})",
+            text.layouts.heap_bytes() <= super::super::STALE_BYTES,
+            "fixture must stay below desktop 2 MiB STALE_BYTES ({})",
+            text.layouts.heap_bytes(),
         );
-        // Active soft trim_unused keeps sub-4 MiB recent stale layouts warm.
+        // Active soft trim_unused keeps sub-2 MiB recent stale layouts warm.
         text.trim_unused();
         assert_eq!(
             text.cached_layout_bytes(),
             before_bytes,
-            "desktop trim_unused must retain sub-4 MiB stale layouts inside STALE_BYTES",
+            "desktop trim_unused must retain sub-2 MiB stale layouts inside STALE_BYTES",
         );
     }
 
@@ -237,4 +238,50 @@ fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_p
         "last-commit layout must survive trim_after_view_close",
     );
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+}
+
+#[test]
+fn active_soft_clears_layout_hints_and_aux_caches_attribute_to_caches_gauge() {
+    assert_eq!(super::super::PROBE_BYTES, 128 << 10);
+
+    let mut text = TextSystem::default();
+    let style = TextStyle {
+        features: "'tnum' 1",
+        ..TextStyle::new(14.0, 400.0)
+    };
+    assert_eq!(text.shapes.gauge_bytes(), 0);
+    assert_eq!(text.family_stacks.gauge_bytes(), 0);
+    assert_eq!(text.feature_cache.gauge_bytes(), 0);
+
+    let _ = text.content_widths("Probe hint text for active soft trim", &[], style);
+    assert!(text.layouts.has_hints(), "content_widths populates LayoutHints");
+    let _ = text.layout_rich("0123456789 shaped label", &[], style, 1.0, Some(240.0));
+    text.end_commit();
+
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.shapes.gauge_bytes(), text.shapes.map_bytes());
+        assert!(text.shapes.gauge_bytes() > 0);
+        assert_eq!(text.family_stacks.gauge_bytes(), text.family_stacks.heap_bytes());
+        assert!(text.family_stacks.gauge_bytes() > 0);
+        assert_eq!(text.feature_cache.gauge_bytes(), text.feature_cache.heap_bytes());
+        assert!(text.feature_cache.gauge_bytes() > 0);
+        let aux_sum = text.shapes.gauge_bytes()
+            + text.family_stacks.gauge_bytes()
+            + text.feature_cache.gauge_bytes();
+        assert!(super::super::CACHES_GAUGE.get() >= aux_sum as i64);
+    }
+
+    // ActiveSoft clears LayoutHints and family_stacks on desktop as well as mobile/web.
+    text.trim_unused();
+    assert!(!text.layouts.has_hints(), "ActiveSoft must clear LayoutHints on desktop");
+    assert_eq!(text.family_stacks.gauge_bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert!(text.feature_cache.gauge_bytes() > 0, "soft trim keeps feature cache warm");
+    }
+
+    // Idle rest drops feature_cache; release_hidden drops shapes to 0 B.
+    text.rest();
+    assert_eq!(text.feature_cache.gauge_bytes(), 0);
+    text.release_hidden();
+    assert_eq!(text.shapes.gauge_bytes(), 0);
 }

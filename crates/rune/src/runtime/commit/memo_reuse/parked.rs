@@ -20,7 +20,7 @@ pub(super) use splice::{try_splice_parked_memo, try_splice_parked_sibling_range}
 
 /// Maximum number of parked flattened subtrees retained across inactive tabs.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 256;
+pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 96;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 16;
 
@@ -28,8 +28,9 @@ pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 16;
 pub(in crate::runtime) const MAX_PARKED_NODES: usize = 16_384;
 
 /// Upper bound on approximate Rust-heap backing bytes held across all parked flattened subtrees.
+/// Paired with `MemoCache`'s `2 MiB` `COLD_MAX_BYTES` so `rune.runtime.memo.cold` stays under `4 MiB`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 4 << 20;
+pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 2 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 2 << 20;
 

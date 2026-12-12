@@ -401,8 +401,13 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
             .children(blocks)
     }
 
-    // Use 32 lightweight 16-node memos per tab so 9+ tab switches exceed `MAX_PARKED_SUBTREES`
-    // (256 desktop / 16 mobile) while staying well under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (96, 2 << 20));
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (16, 2 << 20));
+
+    // Use 32 lightweight 16-node memos per tab so 4+ tab switches exceed `MAX_PARKED_SUBTREES`
+    // (96 desktop / 16 mobile) while staying well under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`,
     // and `MAX_PARKED_BYTES`.
     let blocks_per_tab = if MAX_PARKED_SUBTREES > 32 { 32 } else { 4 };
     let total_tabs = MAX_PARKED_SUBTREES / blocks_per_tab + 2;
@@ -932,7 +937,7 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     );
 }
 #[test]
-fn warm_nine_tab_switching_retains_bounded_text_layouts_and_drops_oversized_custom() {
+fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
     let init = |use_memo| TabState { use_memo, active_tab: 0, tab_outer_ver: 0, tick: 0, inert: false };
     let mut rt_m = Runtime::new(init(true), tab_view, (480.0, 360.0), Env::new(true, 1.0));
     let mut rt_f = Runtime::new(init(false), tab_view, (480.0, 360.0), Env::new(true, 1.0));
@@ -944,7 +949,11 @@ fn warm_nine_tab_switching_retains_bounded_text_layouts_and_drops_oversized_cust
         });
     }
     assert_eq!(rt_m.commit.memo.parked.len(), 8);
-    assert!(rt_m.commit.memo.parked.retained_text_layout_count() >= 64);
+    assert_eq!(
+        rt_m.commit.memo.parked.retained_text_layout_count(),
+        0,
+        "parked subtrees must drop Rc<Layout<Ink>> clones so TextSystem::trim_unused is never pinned"
+    );
     assert!(rt_m.commit.memo.parked.total_bytes() <= super::MAX_PARKED_BYTES);
     let splices0 = rt_m.commit.memo.parked.splice_count();
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "warm9-return-0", |rt| {
@@ -952,8 +961,7 @@ fn warm_nine_tab_switching_retains_bounded_text_layouts_and_drops_oversized_cust
     });
     assert!(rt_m.commit.memo.parked.splice_count() > splices0);
 
-    // Oversized single-line `CustomTextLayout` (2,500 clusters + 2,500 carets > 64 KiB) must drop
-    // its layout on park while still parking the enclosing subtree cleanly.
+    // Single-line `CustomTextLayout` also drops its layout on park while parking cleanly.
     use crate::text::{CaretSide, CaretStop, LineEnd, MeasuredLine, MeasuredText, TextMeasureRequest, TextMeasurer, VisualCluster};
     struct HeavyClusterMeasurer;
     impl TextMeasurer for HeavyClusterMeasurer {

@@ -15,9 +15,9 @@ use crate::*;
 mod replay;
 mod retain;
 
-/// Bytes all entries may hold before the least recently painted go.
+/// Bytes all entries may hold before the least recently painted go (1.25 MiB desktop).
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_BYTES: usize = 4 << 20;
+const MAX_BYTES: usize = 1280 << 10;
 /// Bytes all entries may hold on `wasm32` before the least recently painted go (2 MiB).
 #[cfg(target_arch = "wasm32")]
 const MAX_BYTES: usize = 2 * 1024 * 1024;

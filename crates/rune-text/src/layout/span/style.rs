@@ -631,13 +631,35 @@ pub(crate) struct FeatureCache {
     /// FIFO in insertion order: evicting the oldest is an O(1) `pop_front`.
     entries: VecDeque<(&'static str, ParsedStyleFeatures)>,
     bytes: usize,
+    lease: crate::layout::cache::CacheLease,
 }
 
 impl FeatureCache {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let slack = self
+            .entries
+            .capacity()
+            .saturating_sub(self.entries.len())
+            .saturating_mul(std::mem::size_of::<(&'static str, ParsedStyleFeatures)>());
+        self.bytes.saturating_add(slack)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.lease.set(self.heap_bytes());
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.entries.shrink_to(0);
         self.bytes = 0;
+        self.sync_gauge();
     }
 
     #[cfg(test)]
@@ -687,6 +709,7 @@ impl FeatureCache {
             }
             self.bytes = self.bytes.saturating_add(cost);
             self.entries.push_back((css, parsed.clone()));
+            self.sync_gauge();
         }
         parsed
     }

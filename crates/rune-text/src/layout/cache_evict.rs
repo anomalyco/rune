@@ -90,15 +90,15 @@ impl LayoutCxScratch {
     }
 }
 
-/// Heap bytes of `layouts` kept after the commits that used them, so recently visited dense tabs
-/// stay warm on back-and-forth return without hoarding unbounded inactive tabs while active.
-/// Native desktop budgets 4 MiB (`5 MiB` combined across all four active stale caches); `wasm32`,
-/// `ios`, and `android` keep a tighter 384 KiB (`672 KiB` combined) ceiling for mobile/Safari
-/// memory headroom. Live entries used in the current and previous commits (or still held by
-/// mounted nodes via `touch_kept_layouts`) are never evicted regardless of budget, and
-/// `TextSystem::rest` still evicts every stale entry to 0 on idle.
+/// Heap bytes of `layouts` (entry payloads plus hashbrown `map_bytes()`) kept after the commit
+/// that used them, so recently visited tabs stay warm on back-and-forth return without hoarding
+/// unbounded inactive tabs while active. Native desktop budgets 2 MiB (`3 MiB` combined across
+/// all four active stale caches); `wasm32`, `ios`, and `android` keep a tighter 384 KiB
+/// (`672 KiB` combined) ceiling for mobile/Safari memory headroom. Live entries used in the
+/// current commit (or still held by mounted nodes via `touch_kept_layouts`) are never evicted
+/// regardless of budget, and `TextSystem::rest` still evicts every stale entry to 0 on idle.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const STALE_BYTES: usize = 4 << 20;
+pub(crate) const STALE_BYTES: usize = 2 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_BYTES: usize = 384 << 10;
 
@@ -121,8 +121,8 @@ pub(crate) const STALE_RUN_BYTES: usize = 256 << 10;
 pub(crate) const STALE_RUN_BYTES: usize = 96 << 10;
 
 /// Stale byte floor for `layouts` during an explicit post-close cold trim
-/// (`TextSystem::trim_after_view_close` / `Tx::request_cold_trim`): immediately reclaims multi-MiB
-/// closed views below the `4 MiB` desktop `STALE_BYTES` ceiling while keeping a compact `512 KiB`
+/// (`TextSystem::trim_after_view_close` / `Tx::request_cold_trim`): immediately reclaims
+/// closed views below the `2 MiB` desktop `STALE_BYTES` ceiling while keeping a compact `512 KiB`
 /// warm cushion for recent labels.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const COLD_TRIM_STALE_BYTES: usize = 512 << 10;
@@ -144,21 +144,24 @@ pub(crate) const COLD_TRIM_RUN_BYTES: usize = 64 << 10;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) const TRIM_MAX_AGE_COMMITS: u32 = 128;
 
-/// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
-/// least recently used first. A view's layouts all share the commit it was last shown in, so
-/// that commit's are kept while the budget lasts rather than all dropped together.
+/// Drops what `cache` hasn't used in the current commit (`age >= 1`) once stale entries plus
+/// hashbrown `map_bytes()` outgrow `budget` bytes, least recently used first. A view's layouts all
+/// share the commit it was last shown in, so the outgoing view enters the `budget` LRU immediately
+/// instead of stacking unbudgeted on top of it.
 pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
-    // Stale bytes are a subset of all cached bytes; skip the bucket scan when the whole cache fits.
-    if cache.total_bytes() <= budget as u64 {
+    // Stale entry payloads + map table overhead are a subset of `heap_bytes()`; skip the bucket
+    // scan when the whole cache fits inside `budget`.
+    if cache.heap_bytes() <= budget {
         return;
     }
-    let stale = |used: u32| g.wrapping_sub(used) >= 2;
+    let stale = |used: u32| g.wrapping_sub(used) >= 1;
+    let entry_budget = budget.saturating_sub(cache.map_bytes());
     let total: usize = cache
         .values()
         .filter(|e| stale(e.used))
         .map(|e| e.cost as usize)
         .sum();
-    if total <= budget {
+    if total <= entry_budget {
         return;
     }
     let mut ages: Vec<(u32, usize)> = cache
@@ -173,12 +176,12 @@ pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
             younger = kept;
         }
         kept = kept.saturating_add(cost);
-        if kept > budget {
+        if kept > entry_budget {
             cutoff = age;
             break;
         }
     }
-    let mut room = budget.saturating_sub(younger);
+    let mut room = entry_budget.saturating_sub(younger);
     cache.retain(|_, e| {
         let (age, cost) = (g.wrapping_sub(e.used), e.cost as usize);
         age < cutoff
@@ -191,8 +194,9 @@ pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
 
 /// Retains entries matching `keep_always(e)` (last-commit or mounted held `Rc` entries) plus the
 /// most recently used remaining entries whose commit age `g.wrapping_sub(e.used)` is `< max_age`,
-/// up to `budget` total stale bytes. Skips temporary allocations when non-pinned entries already
-/// satisfy `(budget, max_age)`, keeping repeated `trim_unused()` calls allocation-free.
+/// up to `budget` total stale bytes (including `cache.map_bytes()`). Skips temporary allocations
+/// when non-pinned entries already satisfy `(budget, max_age)`, keeping repeated `trim_unused()`
+/// calls allocation-free.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn evict_stale_to<T>(
     cache: &mut Cache<T>,
@@ -201,6 +205,7 @@ pub(super) fn evict_stale_to<T>(
     max_age: u32,
     mut keep_always: impl FnMut(&Entry<T>) -> bool,
 ) {
+    let entry_budget = budget.saturating_sub(cache.map_bytes());
     let mut has_over_age = false;
     let mut stale_bytes: usize = 0;
     for e in cache.values() {
@@ -214,10 +219,10 @@ pub(super) fn evict_stale_to<T>(
             stale_bytes = stale_bytes.saturating_add(e.cost as usize);
         }
     }
-    if !has_over_age && stale_bytes <= budget {
+    if !has_over_age && stale_bytes <= entry_budget {
         return;
     }
-    if stale_bytes <= budget {
+    if stale_bytes <= entry_budget {
         cache.retain(|_, e| keep_always(e) || g.wrapping_sub(e.used) < max_age);
         return;
     }
@@ -236,12 +241,12 @@ pub(super) fn evict_stale_to<T>(
             younger = kept;
         }
         kept = kept.saturating_add(cost);
-        if kept > budget {
+        if kept > entry_budget {
             cutoff = age;
             break;
         }
     }
-    let mut room = budget.saturating_sub(younger);
+    let mut room = entry_budget.saturating_sub(younger);
     cache.retain(|_, e| {
         if keep_always(e) {
             return true;
