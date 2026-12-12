@@ -278,7 +278,7 @@ impl PaintKeep {
     pub(in crate::runtime::paint) fn subtree_shift_vis_cleared(&self, node_idx: usize) -> bool {
         !self.recording
             || self.in_lifted
-            || self.shift.get(node_idx).is_none_or(|sr| (sr.flags & shift::SHIFT_VIS) == 0)
+            || self.shift.get(node_idx).is_none_or(|sr| (sr.flags & shift::SHIFT_VIS) == 0 || sr.contain != 0)
     }
 
 

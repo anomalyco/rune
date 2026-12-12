@@ -97,7 +97,7 @@ pub(in crate::runtime::paint::keep) fn check_shifted(rt: &mut RuntimeCore, r: us
     }
     if plan.mode == ShiftMode::Visible && (plan.clip_changed || (plan.flags & (INNER_CLIP | HAS_LAYER)) != 0) && layers::visible_inh_clips_differ((&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_clips, &rt.paint.inh_cold), (&k.inh[o..o + len], &k.inh_clips, &k.inh_cold), &k.prev[o..o + len], &k.prev_shift[o..o + len], o, &plan) { differ.push("inh clips"); }
     if plan.mode == ShiftMode::Visible && (plan.flags & INNER_ROUND) != 0 && layers::visible_rounded_differ(&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold, &k.inh[o..o + len], &k.inh_cold, plan.shift_x, plan.shift_y) { differ.push("rounded clips"); }
-    if layers::shifted_inh_cold_differ(&rt.tree.nodes, r, (&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold), (&k.inh[o..o + len], &k.inh_cold), &plan, exact_y) { differ.push("inh cold"); }
+    if layers::shifted_inh_cold_differ(&rt.tree.nodes, r, (&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold), (&k.inh[o..o + len], &k.inh_cold), &k.prev[o..o + len], o, s, &plan, exact_y) { differ.push("inh cold"); }
     if plan.mode == ShiftMode::Visible && layers::overlay_hits_differ(&rt.hit.overlay_hits[range(now.overlay(&k.rec_extras))], prev_paint_slices(&rt.paint, was).overlay, &plan, exact_y) { differ.push("overlay hits"); }
     rt.check_kept_common_tails(r, now, was, &mut differ, true, plan.mode == ShiftMode::Visible);
 }

@@ -89,11 +89,18 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
     let has_round = (plan.flags & INNER_ROUND) != 0;
     let shift_round = has_round && plan.mode == ShiftMode::Visible;
     let has_hover = (plan.flags & INNER_HOVER) != 0;
+    let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
     let has_sticky = rt.tree.has_sticky;
-    let (mut last_cold, mut last_clip, mut layer_end) = ((0u32, 0u32), (0u16, 0u16), 0usize);
+    let (mut last_cold, mut last_clip, mut layer_end, mut self_contain_end) = ((0u32, 0u32), (0u16, 0u16), 0usize, 0usize);
     for d in 0..len {
         if has_layer && (k.prev_shift[o + d].flags & SELF_LAYER) != 0 {
             layer_end = layer_end.max((k.prev[o + d].end as usize).saturating_sub(o));
+        }
+        if has_self_contain
+            && rt.tree.nodes[i + d].vis.cold.get().and_then(|vc| vc.paint_contain)
+                == Some(crate::el::PaintContain::SelfOrigin)
+        {
+            self_contain_end = self_contain_end.max((k.prev[o + d].end as usize).saturating_sub(o));
         }
         let idx = i + d;
         let old_idx = o + d;
@@ -114,7 +121,8 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
         let row_h = if h.snap_off() || plan.recompute_drawn_y { rt.paint.row_h_at(idx) } else { -1.0 };
         let new_drawn = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, (&rt.scene, &rt.tree.nodes[idx], row_h));
         rt.paint.drawn[idx] = new_drawn;
-        if has_hover || shift_round || plan.group_rect_moved || plan.fade_origin_changed || cold_opt.is_some() {
+        let shift_contain_x = plan.ddx != 0.0 && (plan.contain_x_shifted || d < self_contain_end);
+        if has_hover || shift_round || plan.group_rect_moved || plan.fade_origin_changed || shift_contain_x || cold_opt.is_some() {
             let mut cold = cold_opt.unwrap_or_else(|| {
                 if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] }
             });
@@ -132,6 +140,10 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
             if plan.fade_origin_changed {
                 cold.fade_origin = plan.outer_fade_origin;
                 cold.paint_fade_origin = plan.outer_paint_fade_origin;
+            }
+            if shift_contain_x {
+                cold.snap_steady[0] = shift_offset(cold.snap_steady[0], plan.ddx, s, pow2);
+                cold.snap_contain[0] = shift_offset(cold.snap_contain[0], plan.ddx, s, pow2);
             }
             if shift_round {
                 layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y);
@@ -230,7 +242,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 shift_offset(ps.origin[2], plan.ddx, s, pow2),
                 shift_offset(ps.origin[3], plan.ddy, s, pow2),
             ];
-            if !has_clip && !has_layer && !has_hover && !has_round && !plan.group_rect_moved && !plan.fade_origin_changed {
+            if !has_clip && !has_layer && !has_hover && !has_round && !plan.group_rect_moved && !plan.fade_origin_changed && plan.contain == 0 && !plan.contain_x_shifted && plan.snap_layer == 0 {
                 let parent_idx = rt.tree.nodes[idx].parent().unwrap();
                 let cp_cold = rt.paint.inh_scratch[parent_idx].cold;
                 let cp_err = if cp_cold == 0 {
@@ -239,7 +251,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                     let c = &rt.paint.inh_cold[cp_cold as usize - 1];
                     [c.scroll_dy_err, c.scroll_rigid_err]
                 };
-                inh_key_from_base(ps.inh_base, ps.origin, cp_err, plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
+                inh_key_from_base(ps.inh_base, ps.origin, cp_err, [plan.outer_snap_steady_x, plan.outer_snap_contain_x, 0.0, 0.0], plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
             } else {
                 let parent_idx = rt.tree.nodes[idx].parent().unwrap();
                 let mut cpinh = rt.paint.inh_scratch[parent_idx];
@@ -266,6 +278,9 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 && !has_round
                 && !plan.group_rect_moved
                 && !plan.fade_origin_changed
+                && plan.contain == 0
+                && !plan.contain_x_shifted
+                && plan.snap_layer == 0
                 && f32_same(cpinh.dy, plan.new_dy)
                 && f32_same(cpinh.rigid[1], plan.new_rigid_y)
             {
@@ -276,7 +291,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                     [c.scroll_dy_err, c.scroll_rigid_err]
                 };
                 ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
-                inh_key_from_base(ps.inh_base, ps.origin, cp_err, plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
+                inh_key_from_base(ps.inh_base, ps.origin, cp_err, [plan.outer_snap_steady_x, plan.outer_snap_contain_x, 0.0, 0.0], plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
             } else {
                 let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
                 cp_cold.first_fade = 1.0;
@@ -362,4 +377,120 @@ fn recompute_shifted_hit_y(
             (rect[1], rect[3]) = (y0, y1);
         }
     }
+}
+
+/// Advances a descendant's inherited vertical `(dy, scroll_dy_err)` and
+/// `(rigid[1], scroll_rigid_err)` across a scroll shift, matching `build()` bit-for-bit.
+#[inline(always)]
+pub(in crate::runtime::paint::keep) fn shift_scroll_y(
+    h: &mut Inh,
+    scroll_dy_err: &mut f64,
+    scroll_rigid_err: &mut f64,
+    plan: &ShiftPlan,
+    s: f32,
+    pow2: bool,
+) {
+    if plan.has_scroll_err {
+        if f32_same(h.dy, plan.old_dy) && f64_same(*scroll_dy_err, plan.old_scroll_dy_err) {
+            h.dy = plan.new_dy;
+            *scroll_dy_err = plan.new_scroll_dy_err;
+        } else if plan.ddy64 != 0.0 {
+            inh::add_f64_err(&mut h.dy, scroll_dy_err, plan.ddy64);
+        }
+        if f32_same(h.rigid[1], plan.old_rigid_y)
+            && f64_same(*scroll_rigid_err, plan.old_scroll_rigid_err)
+        {
+            h.rigid[1] = plan.new_rigid_y;
+            *scroll_rigid_err = plan.new_scroll_rigid_err;
+        } else if plan.ddy64 != 0.0 {
+            inh::add_f64_err(&mut h.rigid[1], scroll_rigid_err, plan.ddy64);
+        }
+    } else {
+        h.dy = shift_offset(h.dy, plan.ddy, s, pow2);
+        h.rigid[1] = shift_offset(h.rigid[1], plan.ddy, s, pow2);
+    }
+}
+
+/// Computes a node's vertical edges `[y0, y1]` in points from `scene.presented` (or
+/// `scene.exact_rect` when `snap_off`), matching `build.rs` for `drawn` and hit-rect Y updates.
+#[inline(always)]
+fn presented_y_edges(
+    scene: &rune_motion::Scene,
+    n: &Node,
+    dy: f32,
+    row_h: f32,
+    snap_off: bool,
+    s: f32,
+) -> Option<[f32; 2]> {
+    let rect = if snap_off {
+        scene.exact_rect(n.id).or_else(|| scene.presented(n.id).map(|p| p.rect))?
+    } else {
+        scene.presented(n.id)?.rect
+    };
+    let mut raw_edges = rect.edges();
+    raw_edges[1] += dy;
+    raw_edges[3] += dy;
+    if row_h >= 0.0 {
+        raw_edges[3] = raw_edges[1] + row_h;
+    }
+    let size_frac = crate::runtime::paint::build::pose::size_frac(scene, n);
+    if size_frac[1].is_some() {
+        raw_edges = crate::runtime::paint::build::pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
+    }
+    if !snap_off {
+        let target = grid(n.local.h * size_frac[1].unwrap_or(1.0), s);
+        if ((raw_edges[3] - raw_edges[1]) - target).abs() * s < 1.0 / 32.0 {
+            raw_edges[3] = raw_edges[1] + target;
+        }
+    }
+    Some([raw_edges[1], raw_edges[3]])
+}
+
+#[inline(always)]
+pub(in crate::runtime::paint::keep) fn shift_drawn(
+    old: [f32; 4],
+    h: &Inh,
+    plan: &ShiftPlan,
+    s: f32,
+    pow2: bool,
+    (scene, n, row_h): (&rune_motion::Scene, &Node, f32),
+) -> [f32; 4] {
+    if h.snap_off() {
+        if let Some(exact) = scene.exact_rect(n.id) {
+            let mut raw = exact.edges();
+            raw[0] += h.dx;
+            raw[2] += h.dx;
+            raw[1] += h.dy;
+            raw[3] += h.dy;
+            if row_h >= 0.0 {
+                raw[3] = raw[1] + row_h;
+            }
+            let r_exact = raw.map(|v| v * s);
+            let screen_r = [r_exact[0], r_exact[1], r_exact[2].max(r_exact[0]), r_exact[3].max(r_exact[1])];
+            return [
+                screen_r[0] / s,
+                screen_r[1] / s,
+                (screen_r[2] - screen_r[0]) / s,
+                (screen_r[3] - screen_r[1]) / s,
+            ];
+        }
+        let nx = if plan.ddx == 0.0 { old[0] } else { old[0] + plan.ddx };
+        let ny = if plan.ddy == 0.0 { old[1] } else { old[1] + plan.ddy };
+        return [nx, ny, old[2], old[3]];
+    }
+    let nx = if plan.ddx == 0.0 { old[0] } else if pow2 { old[0] + plan.ddx } else { grid(old[0] + plan.ddx, s) };
+    if plan.recompute_drawn_y
+        && let Some([e1, e3]) = presented_y_edges(scene, n, h.dy, row_h, false, s)
+    {
+        let y0 = grid(e1, s) * s;
+        let y1 = (grid(e3, s) * s).max(y0);
+        return [nx, y0 / s, old[2], (y1 - y0) / s];
+    }
+    let ny = if plan.ddy == 0.0 { old[1] } else if pow2 { old[1] + plan.ddy } else { grid(old[1] + plan.ddy, s) };
+    [nx, ny, old[2], old[3]]
+}
+
+#[inline(always)]
+pub(in crate::runtime::paint::keep) fn shift_hit(rect: [f32; 4], plan: &ShiftPlan) -> [f32; 4] {
+    [rect[0] + plan.ddx, rect[1] + plan.ddy, rect[2] + plan.ddx, rect[3] + plan.ddy]
 }
