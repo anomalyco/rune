@@ -722,12 +722,24 @@ fn retained_upload_prefix_certifies_suffix_and_interior_spans_past_early_spinner
     assert!(rt.core().has_active_retained_layers());
     let prev1 = rt.instances.clone();
 
-    // 1. Same-length frame with early spinner ticking: prefix stops early, yet retained layer +
-    //    clean trailing suffix and clean leading interior block are certified (no 0% collapse).
+    // 1. Same-length full build with early spinner ticking: force full build (clearing idle_stamp)
+    //    so `compute_retained_certified_upload_prefix` actually executes and certifies retained
+    //    layer + trailing suffix + leading interior block (no 0% collapse).
+    let build0 = rt.core().tree.build_gen;
+    let scans0 = rt.core().paint.fast.upload_prefix.cert_scans.get();
+    rt.core_mut().paint.fast.idle_stamp = None;
     rt.frame(1.0 / 60.0);
+    assert!(
+        rt.core().tree.build_gen > build0,
+        "test must run full build() rather than quiet loop skip"
+    );
     let p1 = rt
         .upload_prefix_proof()
         .expect("retained frame past early spinner must emit UploadPrefixProof");
+    assert!(
+        rt.core().paint.fast.upload_prefix.cert_scans.get() > scans0,
+        "retained UploadPrefix certification must execute on full build"
+    );
     assert_ne!(p1.base_stream_gen, 0, "must not collapse to base=(0,0,0)");
     assert!(p1.prefix_len < 16, "early spinner stops prefix_len (got {})", p1.prefix_len);
     assert!(

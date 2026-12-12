@@ -446,6 +446,22 @@ fn retained_direct_slide_mirrors_in_place_and_non_direct_fails_closed() {
         );
     }
 
+    // 1b. Static recomposition (`SetTranslation`) without changing the splice fingerprint must
+    //     immediately revalidate and fail closed in `loop_step` before mutating instances.
+    let _ = live.present_send_property(crate::present::PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(9102),
+        target: rune_motion::Vec2::new(10.0, 0.0),
+        spring: None,
+    });
+    assert!(
+        !live.core().has_busy_retained_layers(),
+        "static SetTranslation jump leaves presenter non-busy"
+    );
+    assert!(
+        live.core_mut().loop_step(step_dt).is_err(),
+        "recomposed translated retained Slide must fail closed in loop_step"
+    );
+
     // 2. Non-Direct (IsolatedGroup opacity < 1.0) and translated Direct captures fail closed.
     for (label, opacity, translate_x, layer_id) in [
         ("isolated", 0.6, 0.0, 9103),

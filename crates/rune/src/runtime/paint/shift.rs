@@ -380,7 +380,7 @@ pub(super) fn plan(
                 return false;
             };
             let Some(h_idx) = rt.tree.index_of_path(&hold.path) else {
-                return false;
+                return true;
             };
             let h_end = k.end.get(h_idx).copied().unwrap_or(h_idx as u32 + 1) as usize;
             (i <= h_idx && h_idx < i_end) || (h_idx <= i && i < h_end)

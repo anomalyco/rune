@@ -164,6 +164,8 @@ pub(super) struct ScanCtx {
     has_loops: bool,
     has_active_growth: bool,
     has_active_rigid: bool,
+    has_unresolved_hold: bool,
+    has_unresolved_fold_header: bool,
     has_exits: bool,
     any_per_node_dynamic: bool,
     plain_own: Option<u64>,
@@ -214,18 +216,23 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
             }
         }
     }
+    let mut has_unresolved_hold = false;
     if rt.scroll.requests.has_keeps() {
         let tree = &rt.tree;
         let scan_flags = &mut rt.paint.keep.scan_flags;
         for keep in rt.scroll.requests.keeps() {
-            if let Some(hold) = &keep.hold
-                && let Some(i) = tree.index_of_path(&hold.path)
-                && i < n
-            {
-                scan_flags[i] |= SCAN_DYNAMIC_EXCL;
+            if let Some(hold) = &keep.hold {
+                if let Some(i) = tree.index_of_path(&hold.path)
+                    && i < n
+                {
+                    scan_flags[i] |= SCAN_DYNAMIC_EXCL;
+                } else {
+                    has_unresolved_hold = true;
+                }
             }
         }
     }
+    let mut has_unresolved_fold_header = false;
     if !rt.motion.fold_headers.is_empty() {
         let tree = &rt.tree;
         let scan_flags = &mut rt.paint.keep.scan_flags;
@@ -234,6 +241,8 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
                 && i < n
             {
                 scan_flags[i] |= SCAN_DYNAMIC_EXCL;
+            } else {
+                has_unresolved_fold_header = true;
             }
         }
     }
@@ -265,6 +274,8 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
         || has_loops
         || has_active_growth
         || has_active_rigid
+        || has_unresolved_hold
+        || has_unresolved_fold_header
         || has_exits;
     ScanCtx {
         has_dissolve,
@@ -276,6 +287,8 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
         has_loops,
         has_active_growth,
         has_active_rigid,
+        has_unresolved_hold,
+        has_unresolved_fold_header,
         has_exits,
         any_per_node_dynamic,
         plain_own,
@@ -387,6 +400,16 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     if (ctx.has_active_growth || ctx.has_active_rigid)
         && rt.tree.nodes[i].growth.is_some()
         && rt.growth_rigid_active(rt.tree.nodes[i].id)
+    {
+        return false;
+    }
+    if (ctx.has_unresolved_hold && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some())
+        || (ctx.has_unresolved_fold_header
+            && rt
+                .motion
+                .fold_headers
+                .values()
+                .any(|p| p == &rt.tree.nodes[i].path))
     {
         return false;
     }

@@ -847,40 +847,61 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
     fresh.paint.keep.off_once = true;
     fresh.frame(1.0 / 60.0);
 
-    // Scroll `vp-b` while `vp-a` still holds `held-hdr`: `vp-b` rows must shift-copy cleanly.
-    for rt in [&mut copy, &mut fresh] {
-        rt.scroll.requests.step(
-            crate::runtime::scroll::requests::Event::Arrive(
-                crate::runtime::scroll::requests::Request::Capture(
-                    crate::runtime::scroll::sticky::Keep {
+    // Scroll both `vp-b` (unrelated sibling) and `vp-a` (which holds `held-hdr`) in verify mode
+    // first so `verify_shift` proves `b-2` was accepted by `shift::plan` while `held-badge` (inside
+    // `held-hdr`) was rejected.
+    let held_badge = node_idx_by_key(&copy, "held-badge");
+    let hold_ev = || {
+        crate::runtime::scroll::requests::Event::Arrive(
+            crate::runtime::scroll::requests::Request::Capture(
+                crate::runtime::scroll::sticky::Keep {
+                    path: hdr_path.clone(),
+                    viewport: vpa_path.clone(),
+                    was: 0.0,
+                    virtual_row: None,
+                    hold: Some(crate::runtime::scroll::sticky::Hold {
                         path: hdr_path.clone(),
-                        viewport: vpa_path.clone(),
-                        was: 0.0,
-                        virtual_row: None,
-                        hold: Some(crate::runtime::scroll::sticky::Hold {
-                            path: hdr_path.clone(),
-                            inset: 0.0,
-                            just_finished_give: false,
-                            just_finished_shut: false,
-                        }),
-                        fallbacks: Vec::new(),
-                        explicit: false,
-                    },
-                ),
+                        inset: 0.0,
+                        just_finished_give: false,
+                        just_finished_shut: false,
+                    }),
+                    fallbacks: Vec::new(),
+                    explicit: false,
+                },
             ),
-        );
+        )
+    };
+    copy.set_paint_keep_copies(false);
+    for rt in [&mut copy, &mut fresh] {
+        rt.scroll.requests.step(hold_ev());
+        let vpa_id = rt.tree.nodes[node_idx_by_key(rt, "vp-a")].id;
         let vpb_id = rt.tree.nodes[node_idx_by_key(rt, "vp-b")].id;
+        rt.scroll.scrolls.get_mut(&vpa_id).unwrap().offset = 16.0;
         rt.scroll.scrolls.get_mut(&vpb_id).unwrap().offset = 16.0;
     }
     copy.frame(1.0 / 60.0);
     fresh.paint.keep.off_once = true;
     fresh.frame(1.0 / 60.0);
-
     assert!(
-        copy.paint.keep.last_kept >= b_range.1 - b_range.0,
-        "unrelated vp-b rows must copy_shifted even while vp-a holds a sticky header (kept={})",
-        copy.paint.keep.last_kept
+        copy.paint.keep.verify_shift[b_range.0].is_some(),
+        "unrelated vp-b row b-2 must plan copy_shifted even while vp-a holds held-hdr"
     );
+    assert!(
+        copy.paint.keep.verify_shift[held_badge].is_none(),
+        "descendant held-badge inside held-hdr must fail closed in shift::plan"
+    );
+
+    // Execute actual `copy_shifted` replay while `vp-a` still holds `held-hdr` and verify parity.
+    copy.set_paint_keep_copies(true);
+    for rt in [&mut copy, &mut fresh] {
+        rt.scroll.requests.step(hold_ev());
+        let vpb_id = rt.tree.nodes[node_idx_by_key(rt, "vp-b")].id;
+        rt.scroll.scrolls.get_mut(&vpb_id).unwrap().offset = 32.0;
+    }
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert!(copy.paint.keep.last_kept >= b_range.1 - b_range.0);
     assert_eq!(copy.paint_keep_mismatches(), 0);
     super::tests::assert_matches_fresh(&mut copy, &mut fresh, "scoped sticky hold shift");
 }

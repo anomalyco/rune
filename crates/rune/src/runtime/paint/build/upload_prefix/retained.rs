@@ -83,6 +83,7 @@ pub(super) struct PrevSingleRetainedLayer {
     z_slot: usize,
     inserted: usize,
     outer_clip_bits: [u32; 4],
+    bounds_px_bits: [u32; 4],
     dx_bits: u32,
     dy_bits: u32,
     has_layers: bool,
@@ -152,6 +153,19 @@ fn single_retained_sig_for_frame(
     }
     let outer_clip =
         rune_present::composite::sample_outer_clip_px(sample, frame.viewport, frame.dpi_scale)?;
+    let s = if frame.dpi_scale.is_finite() && frame.dpi_scale > 0.0 {
+        frame.dpi_scale
+    } else {
+        1.0
+    };
+    // Match `rune_present::composite::sample_bounds_px` (for `!sample.has_active_motion`), so any
+    // synthesized outer `Direct` wrapper `Kind::Layer` rect change invalidates certification.
+    let bounds_px = [
+        (sample.screen_bounds.x * s).round(),
+        (sample.screen_bounds.y * s).round(),
+        (sample.screen_bounds.w * s).round(),
+        (sample.screen_bounds.h * s).round(),
+    ];
     let (dx_px, dy_px) = sample_translation_px(sample, content, frame.dpi_scale);
     let end = entry.z_slot.checked_add(entry.inserted)?;
     let slice = composited.get(entry.z_slot..end)?;
@@ -167,6 +181,7 @@ fn single_retained_sig_for_frame(
         z_slot: entry.z_slot,
         inserted: entry.inserted,
         outer_clip_bits: outer_clip.map(f32::to_bits),
+        bounds_px_bits: bounds_px.map(f32::to_bits),
         dx_bits: dx_px.to_bits(),
         dy_bits: dy_px.to_bits(),
         has_layers,
@@ -318,6 +333,7 @@ impl RuntimeCore {
                 && cur_s.content_key == prev_s.content_key
                 && cur_s.content_hash == prev_s.content_hash
                 && cur_s.outer_clip_bits == prev_s.outer_clip_bits
+                && cur_s.bounds_px_bits == prev_s.bounds_px_bits
                 && cur_s.dx_bits == prev_s.dx_bits
                 && cur_s.dy_bits == prev_s.dy_bits
                 && !cur_s.has_effects

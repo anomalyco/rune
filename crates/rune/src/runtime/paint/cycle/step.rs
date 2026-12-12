@@ -388,6 +388,7 @@ impl RuntimeCore {
             && c.track_slots.iter().all(|s| s.holds(&self.instances))
             && c.scrolls.iter().all(|s| s.holds(&self.instances))
             && c.caret_pulse.as_ref().is_none_or(|cp| cp.holds(&self.instances))
+            && self.retained_slides_pose_valid()
     }
 
     /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step

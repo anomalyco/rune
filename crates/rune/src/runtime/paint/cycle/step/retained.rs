@@ -32,7 +32,141 @@ fn inst_body_eq(a: &Instance, b: &Instance) -> bool {
         && f32_4_bits_eq(a.uv, b.uv)
 }
 
+#[inline]
+fn retained_slide_slice_safe(
+    sl: &super::super::super::slide::Slide,
+    raw_slice: &[Instance],
+    comp_slice: &[Instance],
+    outer_clip_px: [f32; 4],
+) -> bool {
+    if raw_slice.len() != comp_slice.len()
+        || raw_slice
+            .iter()
+            .zip(comp_slice)
+            .any(|(raw, comp)| !inst_clip_fade_eq(raw, comp))
+    {
+        return false;
+    }
+    match sl.counter_outer_clip() {
+        Some(counter_outer) => {
+            rect_inside(counter_outer, outer_clip_px)
+                || raw_slice.iter().all(|q| {
+                    q.fade != [0; 4]
+                        && q.quad_bounds()
+                            .is_some_and(|qb| rect_inside(qb, outer_clip_px))
+                })
+        }
+        None => raw_slice.iter().all(|q| rect_inside(q.clip, outer_clip_px)),
+    }
+}
+
 impl RuntimeCore {
+    /// Closes an open `Slide` wholly owned by `cap` right before `close_open_retained_capture`
+    /// inspects/drains the capture slice, so a last-child shimmer inside a retained layer closes
+    /// with its pre-drain instance end while boundary-crossing slides still trip `retained_conflict`.
+    pub(in crate::runtime::paint) fn close_retained_capture_slide(
+        &mut self,
+        cap: &crate::present::OpenRetainedCapture,
+    ) {
+        let Some(k) = self.paint.keep.cycles.open else {
+            return;
+        };
+        let sl_window = self.paint.keep.cycles.slides[k].window;
+        let inside_cap = if sl_window == cap.node_index {
+            !cap.fixed_viewport_box
+        } else {
+            self.tree.is_descendant(sl_window, cap.node_index)
+        };
+        if inside_cap {
+            self.paint.close_slide(self.instances.len(), self.env.scale);
+        }
+    }
+
+    /// Revalidates every retained-owned `Slide` against the live `PresentBridge` frame before
+    /// `loop_step` or `try_patch_quiet_loops` mutates `self.instances`, failing closed if a
+    /// same-fingerprint recomposition (`SetTranslation`, `SetClip`, `SetOpacity`) invalidated the
+    /// stationary `Direct` pose or tightened `outer_clip_px` onto the slide's instances.
+    pub(in crate::runtime::paint) fn retained_slides_pose_valid(&self) -> bool {
+        let slides = &self.paint.keep.cycles.slides;
+        if slides.is_empty() || !self.paint.has_active_retained_layers() {
+            return true;
+        }
+        let Some(bridge) = self.paint.present.as_deref() else {
+            return true;
+        };
+        if !bridge.has_active_layers() {
+            return true;
+        }
+        let Some(frame) = bridge.latest_frame() else {
+            return false;
+        };
+        if bridge.last_composited_frame_id() != Some(frame.frame_id) {
+            return false;
+        }
+        let owner_capture = |node_idx: usize| -> Option<usize> {
+            let mut cur = Some(node_idx);
+            while let Some(idx) = cur {
+                for (ci, content) in bridge.contents.iter().enumerate() {
+                    if self.tree.node_index.get(&content.root_node).copied() == Some(idx) {
+                        return (!content.painted_coverage.fixed_viewport_box || node_idx != idx)
+                            .then_some(ci);
+                    }
+                }
+                cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
+            }
+            None
+        };
+        for sl in slides {
+            let Some(ci) = owner_capture(sl.window) else {
+                continue;
+            };
+            let content = &bridge.contents[ci];
+            let Some(sample) = frame.layer(content.layer_id) else {
+                return false;
+            };
+            if sample.compositing != crate::present::CompositingMode::Direct
+                || !sample.is_visible()
+                || sample.has_active_motion
+            {
+                return false;
+            }
+            let (dx, dy) = crate::present::sample_translation_px(sample, content, frame.dpi_scale);
+            if dx != 0.0 || dy != 0.0 {
+                return false;
+            }
+            let Some(outer_clip_px) = rune_present::composite::sample_outer_clip_px(
+                sample,
+                frame.viewport,
+                frame.dpi_scale,
+            ) else {
+                return false;
+            };
+            let comp_start = bridge.composited_offset_for_capture(content.z_slot, ci);
+            let comp_end = bridge.composited_offset_for_capture(content.z_slot, ci + 1);
+            let len = content.instances.len();
+            if len == 0
+                || comp_end.saturating_sub(comp_start) != len
+                || bridge.shifts.base_index_for(comp_start).is_some()
+                || sl.instances.start < comp_start
+                || sl.instances.end > comp_end
+                || sl.instances.start > sl.instances.end
+            {
+                return false;
+            }
+            let local_start = sl.instances.start - comp_start;
+            let local_end = sl.instances.end - comp_start;
+            let (Some(raw_slice), Some(comp_slice)) = (
+                content.instances.get(local_start..local_end),
+                self.instances.get(sl.instances.clone()),
+            ) else {
+                return false;
+            };
+            if !retained_slide_slice_safe(sl, raw_slice, comp_slice, outer_clip_px) {
+                return false;
+            }
+        }
+        true
+    }
     /// Maps recorded loop-step slot indices into composited `RuntimeCore::instances` indices for
     /// both base-stream slots and stationary `CompositingMode::Direct` retained-layer slots
     /// (including `Slide` windows whose instances lie cleanly inside a stationary `Direct` capture).
@@ -206,26 +340,7 @@ impl RuntimeCore {
                         ok = false;
                         break;
                     };
-                    if raw_slice
-                        .iter()
-                        .zip(comp_slice)
-                        .any(|(raw, comp)| !inst_clip_fade_eq(raw, comp))
-                    {
-                        ok = false;
-                        break;
-                    }
-                    let outer_safe = match sl.counter_outer_clip() {
-                        Some(counter_outer) => {
-                            rect_inside(counter_outer, outer_clip_px)
-                                || raw_slice.iter().all(|q| {
-                                    q.fade != [0; 4]
-                                        && q.quad_bounds()
-                                            .is_some_and(|qb| rect_inside(qb, outer_clip_px))
-                                })
-                        }
-                        None => raw_slice.iter().all(|q| rect_inside(q.clip, outer_clip_px)),
-                    };
-                    if !outer_safe {
+                    if !retained_slide_slice_safe(sl, raw_slice, comp_slice, outer_clip_px) {
                         ok = false;
                         break;
                     }

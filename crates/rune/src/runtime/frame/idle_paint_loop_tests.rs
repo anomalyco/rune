@@ -775,12 +775,10 @@ fn passive_scroll_keep_allows_idle_build_skip_and_moved_target_rebuilds() {
             ),
         )
     };
-    fast.core_mut().scroll.requests.step(make_keep(&fast, was));
-    reference
-        .core_mut()
-        .scroll
-        .requests
-        .step(make_keep(&reference, was));
+    let fast_ev = make_keep(&fast, was);
+    fast.core_mut().scroll.requests.step(fast_ev);
+    let ref_ev = make_keep(&reference, was);
+    reference.core_mut().scroll.requests.step(ref_ev);
     // Establish the IdlePaintStamp with the passive keep present.
     fast.frame(DT_120);
     reference.frame(DT_120);
@@ -803,10 +801,8 @@ fn passive_scroll_keep_allows_idle_build_skip_and_moved_target_rebuilds() {
     assert_bit_identical(&fast, &reference, "passive scroll keep idle skip");
 
     // Perturbing the keep anchor (`was`) fails closed to a full rebuild.
-    fast.core_mut()
-        .scroll
-        .requests
-        .step(make_keep(&fast, was + 8.0));
+    let moved_ev = make_keep(&fast, was + 8.0);
+    fast.core_mut().scroll.requests.step(moved_ev);
     let build_before_move = fast.core().tree.build_gen;
     fast.frame(DT_120);
     assert!(
