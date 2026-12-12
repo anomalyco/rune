@@ -7,7 +7,10 @@ use super::LAYOUT_CX_RESETS;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::LayoutCxScratch;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use super::evict::{TRIM_MAX_AGE_COMMITS, evict_stale_to};
+use super::evict::{
+    COLD_TRIM_ELISION_BYTES, COLD_TRIM_PARAGRAPH_BYTES, COLD_TRIM_RUN_BYTES, COLD_TRIM_STALE_BYTES,
+    TRIM_MAX_AGE_COMMITS, evict_stale_to,
+};
 use super::{
     Cache, CachedElision, Entry, LayoutCxScratchEffect, LayoutCxScratchEvent, PREPARED_MASK,
     STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES, evict_to,
@@ -26,6 +29,11 @@ enum TrimMode {
     /// commit-age bounds while keeping normal `layout_cx` / `parley_engine` caches warm on native
     /// desktop; drops unreferenced stale entries aggressively on `wasm32`, `ios`, and `android`.
     ActiveSoft,
+    /// Explicit post-close cold trim (`TextSystem::trim_after_view_close` / `Tx::request_cold_trim`):
+    /// immediately evicts unreferenced stale layouts down to `COLD_TRIM_STALE_BYTES` (`512 KiB` on
+    /// desktop, `0` on mobile/web) and resets oversized `layout_cx` scratch while keeping mounted
+    /// and last-commit layouts warm.
+    ColdTrim,
     /// Thread-local fallback worker measurer (`TextSystem::trim_unused_local`): drops
     /// unreferenced entries outside the last commit so worker threads stay small.
     LocalMeasurer,
@@ -132,6 +140,16 @@ impl TextSystem {
         self.trim_caches(TrimMode::ActiveSoft);
     }
 
+    /// Explicit post-close cold trim (`Tx::request_cold_trim` / `RuntimeCore::trim_after_view_close`):
+    /// immediately evicts unreferenced stale layouts down to `512 KiB` on desktop (`0` on
+    /// mobile/web) while keeping last-commit and live mounted (`Rc::strong_count > 1`) layouts
+    /// intact, resets oversized `parley::LayoutContext` scratch, and trims sparse tables and glyph
+    /// caches without waiting for `REST_AFTER` or hitting `STALE_BYTES`.
+    #[doc(hidden)]
+    pub fn trim_after_view_close(&mut self) {
+        self.trim_caches(TrimMode::ColdTrim);
+    }
+
     /// Like [`Self::trim_unused`], without invoking `crate::measure::rest()` so the thread-local
     /// fallback `Measurer` can trim itself while its `RefCell` is borrowed.
     pub(crate) fn trim_unused_local(&mut self) {
@@ -190,38 +208,54 @@ impl TextSystem {
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                 }
                 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-                TrimMode::ActiveSoft => {
+                TrimMode::ActiveSoft | TrimMode::ColdTrim => {
+                    let (layout_budget, para_budget, elision_budget, run_budget) =
+                        if mode == TrimMode::ColdTrim {
+                            (
+                                COLD_TRIM_STALE_BYTES,
+                                COLD_TRIM_PARAGRAPH_BYTES,
+                                COLD_TRIM_ELISION_BYTES,
+                                COLD_TRIM_RUN_BYTES,
+                            )
+                        } else {
+                            (
+                                STALE_BYTES,
+                                STALE_PARAGRAPH_BYTES,
+                                STALE_ELISION_BYTES,
+                                STALE_RUN_BYTES,
+                            )
+                        };
                     evict_stale_to(
                         &mut self.layouts,
                         g,
-                        STALE_BYTES,
+                        layout_budget,
                         TRIM_MAX_AGE_COMMITS,
                         |e| e.used == g || Rc::strong_count(&e.value) > 1,
                     );
                     evict_stale_to(
                         &mut self.paragraphs,
                         g,
-                        STALE_PARAGRAPH_BYTES,
+                        para_budget,
                         TRIM_MAX_AGE_COMMITS,
                         |e| e.used == g || Rc::strong_count(&e.value) > 1,
                     );
                     evict_stale_to(
                         &mut self.elisions,
                         g,
-                        STALE_ELISION_BYTES,
+                        elision_budget,
                         TRIM_MAX_AGE_COMMITS,
                         |e| e.used == g || Rc::strong_count(&e.value.layout) > 1,
                     );
                     evict_stale_to(
                         &mut self.runs,
                         g,
-                        STALE_RUN_BYTES,
+                        run_budget,
                         TRIM_MAX_AGE_COMMITS,
                         |e| e.used == g || Rc::strong_count(&e.value) > 1,
                     );
                 }
                 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-                TrimMode::ActiveSoft => {
+                TrimMode::ActiveSoft | TrimMode::ColdTrim => {
                     self.layouts
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                     self.paragraphs
@@ -275,7 +309,7 @@ impl TextSystem {
             self.superseded.shrink_to(0);
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        if mode != TrimMode::ActiveSoft {
+        if !matches!(mode, TrimMode::ActiveSoft | TrimMode::ColdTrim) {
             self.layout_cx.reset();
             parley_engine::trim_thread_caches();
             self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
@@ -473,6 +507,11 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn cached_layout_count(&self) -> usize {
         self.layouts.len()
+    }
+
+    #[doc(hidden)]
+    pub fn cached_layout_bytes(&self) -> u64 {
+        self.layouts.total_bytes()
     }
 
     #[doc(hidden)]

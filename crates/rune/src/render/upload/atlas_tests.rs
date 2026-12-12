@@ -406,48 +406,52 @@ fn explicit_dirty_rows_survive_windfoil_promotion_and_resend_uploads() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let grown_h = ATLAS_PAGE0_START_ROWS * 2;
+    let y0 = ATLAS_PAGE0_START_ROWS + 44;
+    let y1 = y0 + 20;
+    let y_mid = y0 + 10;
     let mut atlas = crate::text::Atlas::new();
-    atlas.data.resize((ATLAS_SIZE * 512) as usize, 0);
-    for y in 300..320usize {
+    atlas.data.resize((ATLAS_SIZE * grown_h) as usize, 0);
+    for y in y0 as usize..y1 as usize {
         atlas.data[y * ATLAS_SIZE as usize + 17] = 199;
     }
     outlined(&mut atlas);
-    atlas.dirty = Some((300, 320));
+    atlas.dirty = Some((y0, y1));
 
-    // Windfoil promotion replaces the page texture and calls `atlas.invalidate()`; rows 300..320
-    // must grow the texture past ATLAS_START_ROWS (256 -> 512) and upload intact.
+    // Windfoil promotion replaces the page texture and calls `atlas.invalidate()`; rows y0..y1
+    // must grow the texture past ATLAS_PAGE0_START_ROWS and upload intact.
     renderer.prepare(device, queue, &mut atlas, &[], SIZE);
-    assert_eq!(renderer.atlas.height(), 512, "replacement texture covers pending explicit rows");
+    assert_eq!(renderer.atlas.height(), grown_h, "replacement texture covers pending explicit rows");
     renderer.submit_uploads();
     let gpu_px = read_page(device, queue, &renderer.atlas);
-    for y in 300..320usize {
+    for y in y0 as usize..y1 as usize {
         assert_eq!(gpu_px[y * ATLAS_SIZE as usize + 17], 199, "row {y} survived Windfoil invalidate");
     }
 
     // Pending explicit rows also survive dropped-staging `resend_uploads()` -> `resend_rows()`.
-    atlas.data[310 * ATLAS_SIZE as usize + 23] = 244;
-    atlas.dirty = Some((310, 311));
+    atlas.data[y_mid as usize * ATLAS_SIZE as usize + 23] = 244;
+    atlas.dirty = Some((y_mid, y_mid + 1));
     renderer.resend_uploads(&mut atlas);
-    assert_eq!(atlas.dirty, Some((310, 311)));
+    assert_eq!(atlas.dirty, Some((y_mid, y_mid + 1)));
     renderer.prepare(device, queue, &mut atlas, &[], SIZE);
     renderer.submit_uploads();
     let gpu_px = read_page(device, queue, &renderer.atlas);
-    assert_eq!(gpu_px[310 * ATLAS_SIZE as usize + 23], 244, "row 310 survived resend_uploads");
+    assert_eq!(gpu_px[y_mid as usize * ATLAS_SIZE as usize + 23], 244, "row {y_mid} survived resend_uploads");
 
     // Subsequent unchanged prepare and trim_unused must NOT wipe externally populated rows even
     // though `atlas.page_rows(0) == 0` after `dirty` was drained.
     assert_eq!(atlas.page_rows(0), 0);
     renderer.prepare(device, queue, &mut atlas, &[], SIZE);
     renderer.submit_uploads();
-    assert_eq!(renderer.atlas.height(), 512, "unchanged prepare must preserve external glyph page height");
+    assert_eq!(renderer.atlas.height(), grown_h, "unchanged prepare must preserve external glyph page height");
     let gpu_px = read_page(device, queue, &renderer.atlas);
-    assert_eq!(gpu_px[310 * ATLAS_SIZE as usize + 23], 244, "row 310 survived unchanged prepare");
+    assert_eq!(gpu_px[y_mid as usize * ATLAS_SIZE as usize + 23], 244, "row {y_mid} survived unchanged prepare");
 
     let images = ImageAtlas::default();
     renderer.trim_unused(&mut atlas.resident_caches, &images);
-    assert_eq!(renderer.atlas.height(), 512, "trim_unused must preserve external glyph page height");
+    assert_eq!(renderer.atlas.height(), grown_h, "trim_unused must preserve external glyph page height");
     let gpu_px = read_page(device, queue, &renderer.atlas);
-    assert_eq!(gpu_px[310 * ATLAS_SIZE as usize + 23], 244, "row 310 survived trim_unused");
+    assert_eq!(gpu_px[y_mid as usize * ATLAS_SIZE as usize + 23], 244, "row {y_mid} survived trim_unused");
 }
 
 /// GPU `prepare` drops flat `2048 × H` CPU page shadows to 0 bytes while preserving exact GPU
@@ -560,19 +564,19 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     let images = ImageAtlas::default();
     outlined(&mut text.atlas);
 
-    // 1. Emptied page 0 shrinks back to ATLAS_START_ROWS on all backends with zero COPY_SRC.
+    // 1. Emptied page 0 shrinks back to ATLAS_PAGE0_START_ROWS on all backends with zero COPY_SRC.
     text.begin_frame();
-    assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 1030, [0.0, 0.0]).is_some());
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
-    assert_eq!(renderer.atlas.height(), 1024);
+    assert_eq!(renderer.atlas.height(), 2048);
 
     text.release_masks_keeping_backing();
     assert_eq!(text.atlas.page_rows(0), 0);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert_eq!(
         renderer.atlas.height(),
-        ATLAS_START_ROWS,
-        "emptied page 0 must shrink back to ATLAS_START_ROWS",
+        ATLAS_PAGE0_START_ROWS,
+        "emptied page 0 must shrink back to ATLAS_PAGE0_START_ROWS",
     );
 
     // Placing a fresh icon after shrink lands exact texels on the rebound texture.
@@ -584,32 +588,37 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after emptied page 0 shrink");
     }
 
-    // 2. Non-Apple 4x hysteresis shrink on trim_unused preserves live texels GPU-to-GPU;
-    // Apple Silicon stays off COPY_SRC / zero-blit.
+    // 2. Non-Apple 4x hysteresis shrink on trim_unused preserves live texels GPU-to-GPU on
+    // secondary page 1 (which floors at ATLAS_START_ROWS = 256); Apple Silicon stays off COPY_SRC.
+    text.release_masks_keeping_backing();
     text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
     assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    assert_eq!(text.atlas.page_count(), 2);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
-    assert_eq!(renderer.atlas.height(), 1024);
+    assert_eq!(renderer.atlas_pages[0].0.height(), 1024);
 
     text.release_masks_keeping_backing();
     text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
     assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
-    assert!(text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+    assert_eq!(text.atlas.page_count(), 2);
+    assert!(text.atlas.page_rows(1) <= ATLAS_START_ROWS);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
-    assert_eq!(renderer.atlas.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
+    assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
 
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
     if cfg!(target_vendor = "apple") {
-        assert_eq!(renderer.atlas.height(), 1024, "Apple Silicon keeps non-empty page off blit shrink");
+        assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "Apple Silicon keeps non-empty page off blit shrink");
     } else {
         assert_eq!(
-            renderer.atlas.height(),
+            renderer.atlas_pages[0].0.height(),
             ATLAS_START_ROWS,
             "non-Apple trim_unused must shrink 4x oversized live glyph atlas page",
         );
         if gpu.backend() != wgpu::Backend::Noop {
-            assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after 4x hysteresis shrink");
+            assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "after 4x hysteresis shrink");
         }
     }
 
@@ -712,11 +721,11 @@ fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
     text.glyphs_for_layout(&l20, 1.0, [0.0, 40.0], true, &mut quads);
     assert!(!quads.is_empty());
     assert!(text.atlas.outlines.rows() > crate::render::outlines::MIN_ROWS);
-    assert!(text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+    assert!(text.atlas.page_rows(0) <= ATLAS_PAGE0_START_ROWS);
 
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
-    assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
+    assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS);
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
     assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
     let before_px = (gpu.backend() != wgpu::Backend::Noop).then(|| read_page(device, queue, &renderer.atlas));
@@ -733,14 +742,15 @@ fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
     );
     assert!(text.atlas.has_gpu_masks_on_page(0));
 
-    // Grow page 0 past ATLAS_START_ROWS (256 -> 512) without evicting promoted GpuMasks.
+    // Grow page 0 past ATLAS_PAGE0_START_ROWS without evicting promoted GpuMasks.
+    let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
     let clock_before = text.atlas.clock();
     text.begin_frame();
-    assert!(text.icon_quad(&ICON, 300, [0.0, 0.0]).is_some());
-    assert!(text.atlas.page_rows(0) > ATLAS_START_ROWS);
+    assert!(text.icon_quad(&ICON, grow_icon, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) > ATLAS_PAGE0_START_ROWS);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
-    assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS * 2);
+    assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
     assert!(text.atlas.has_gpu_masks_on_page(0), "copy_gpu growth must keep promoted GpuMasks");
     assert_eq!(text.atlas.clock(), clock_before, "copy_gpu growth must not evict promoted GpuMasks");
 

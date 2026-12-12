@@ -425,6 +425,7 @@ impl WindowFrame<'_> {
             let frame_time = self.state.target.unwrap_or(now);
             self.host.latch_post_frame_requests(frame_time);
         }
+        self.host.apply_post_frame_cold_trim();
     }
 }
 

@@ -2,7 +2,7 @@
 
 use rune_staging::Staging;
 
-use crate::{ATLAS_SIZE, ATLAS_START_ROWS, Atlas, Renderer};
+use crate::{ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS, Atlas, Renderer};
 
 /// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
 /// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
@@ -124,7 +124,7 @@ impl Renderer {
         let filled = self.uber.outlines().is_some();
         if rows > self.atlas.height() {
             self.submit_fills();
-            let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let height = rows.next_power_of_two().clamp(ATLAS_PAGE0_START_ROWS, ATLAS_SIZE);
             let grown = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, height));
             let old = std::mem::replace(&mut self.atlas, grown);
             if self.can_copy_grown_atlas_page(atlas, 0, &old, staging_lost) {
@@ -137,11 +137,11 @@ impl Renderer {
             atlas_mutated = true;
         } else if rows == 0
             && self.uploads.external_atlas_rows(0) == 0
-            && self.atlas.height() > ATLAS_START_ROWS
+            && self.atlas.height() > ATLAS_PAGE0_START_ROWS
         {
-            // Emptied shelf-managed page 0: shrink straight back to `ATLAS_START_ROWS` on all backends (zero `COPY_SRC`).
+            // Emptied shelf-managed page 0: shrink straight back to `ATLAS_PAGE0_START_ROWS` on all backends (zero `COPY_SRC`).
             self.submit_fills();
-            self.atlas = Self::atlas_texture(device, filled, ATLAS_START_ROWS).into();
+            self.atlas = Self::atlas_texture(device, filled, ATLAS_PAGE0_START_ROWS).into();
             self.uploads.set_atlas_page_state(0, (0, 0));
             self.rebind_all(device);
             atlas_mutated = true;

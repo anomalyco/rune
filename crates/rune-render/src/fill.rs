@@ -344,7 +344,7 @@ impl Renderer {
         let mut copied = false;
 
         if let Some(&used0) = self.uploads.atlas_used_rows.first() {
-            let target0 = used0.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let target0 = used0.next_power_of_two().clamp(ATLAS_PAGE0_START_ROWS, ATLAS_SIZE);
             if self.atlas.height() >= target0.saturating_mul(4)
                 && self.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC)
             {
@@ -395,7 +395,7 @@ impl Renderer {
         }
         if rebind_page0 || page_replaced {
             self.refresh_layer_bindings(&device);
-            self.layers.bump_atlas_content_gen();
+            self.layers.bump_atlas_structural_gen();
             if copied {
                 staging.submit();
             }
@@ -448,7 +448,7 @@ impl Renderer {
             self.uploads.atlas_external_rows.clear();
         }
         self.refresh_layer_bindings(&device);
-        self.layers.bump_atlas_content_gen();
+        self.layers.bump_atlas_structural_gen();
         self.uploads.atlas_used_rows.clear();
         self.uploads.atlas_used_rows.push(0);
         true
