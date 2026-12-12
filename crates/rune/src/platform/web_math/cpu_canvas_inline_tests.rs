@@ -182,7 +182,7 @@ fn occlusion_release_without_cached_layers_forces_full_repaint_on_reveal() {
     }
     let before_occlude = buffer.clone();
 
-    let now = crate::time::Instant::now();
+    let now = crate::time::now();
     let mut raf = initial_web_raf_state(false, false);
     let mut cap = FrameCap::new(None, None, true);
     let mut rest = Rest::default();
