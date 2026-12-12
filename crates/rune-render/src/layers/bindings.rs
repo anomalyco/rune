@@ -226,6 +226,7 @@ impl Layers {
         if let Some(slots) = self.page_bindings.uploaded_image_slots.get_mut(index) {
             slots.clear();
         }
+        self.bump_image_structural_gen_only();
     }
 
     pub fn sync_uploaded_image_slots(&mut self, page: usize, images: &rune_image::pixels::ImageAtlas) {
@@ -235,6 +236,7 @@ impl Layers {
     pub fn bump_image_version(&mut self, index: usize) {
         let v = self.page_bindings.alloc_version();
         self.page_bindings.image_versions[index] = v;
+        self.bump_image_structural_gen_only();
     }
 
     pub fn bump_all_image_content_versions(&mut self) {

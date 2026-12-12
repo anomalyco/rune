@@ -383,12 +383,9 @@ pub(super) fn prepare_window_render(
         #[cfg(not(all(target_os = "windows", feature = "media")))]
         let _ = info;
         // The paint the instances come from, and on a loop-only frame the only ones it changed.
-        renderer.next_instances_with_prefix(
-            rt.paint_count(),
-            looped.cloned(),
-            rt.upload_prefix_proof(looped.is_some()),
-            &rt.instances,
-        );
+        let proof = rt.upload_prefix_proof(looped.is_some());
+        rt.note_upload_prefix_submitted(rt.paint_count(), proof, rt.instances.len());
+        renderer.next_instances_with_prefix(rt.paint_count(), looped.cloned(), proof, &rt.instances);
     }
     let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
     // Check retained pose arming BEFORE damage planning so an arming frame neither wastes

@@ -367,12 +367,9 @@ pub(super) fn prepare_gpu_frame(
     // `window/host/render.rs`).
     let paint = rt.paint_count();
     let is_loop = looped.is_some();
-    side.renderer.next_instances_with_prefix(
-        paint,
-        looped.clone(),
-        rt.upload_prefix_proof(is_loop),
-        &rt.instances,
-    );
+    let proof = rt.upload_prefix_proof(is_loop);
+    rt.note_upload_prefix_submitted(paint, proof, rt.instances.len());
+    side.renderer.next_instances_with_prefix(paint, looped.clone(), proof, &rt.instances);
     let copy_dst = side.config.usage.contains(wgpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);

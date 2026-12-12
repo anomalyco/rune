@@ -690,7 +690,7 @@ impl RuntimeCore {
             && !live_size.layout_reads_moved
             && !self.settled
             && self.commit.commits == commits0;
-        self.paint.fast.frame_quiet = frame_no_commit && !live_woke && !live_pending;
+        self.paint.fast.frame_quiet = frame_no_commit && !live_mutated && !self.live_pending();
         self.paint.fast.frame_pixels_candidate = frame_no_commit && !live_mutated;
         self.paint.fast.frame_active_shape_candidate = frame_no_commit
             && !frame_had_input

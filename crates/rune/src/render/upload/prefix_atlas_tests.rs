@@ -622,3 +622,341 @@ fn between_custom_layer_draws_certifies_and_admits_depth_zero_clean_span() {
         "between-custom-draw clean-span admission must match full render bit-for-bit",
     );
 }
+
+#[test]
+fn unchanged_build_between_drawn_frames_preserves_upload_prefix_without_stream_mismatch() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (320u32, 240u32);
+    let vp = (320.0, 240.0);
+    let dt = 1.0 / 60.0;
+
+    let mut rt_fast = Runtime::new(
+        AppendScene { tail: LiveText::new("v0") },
+        append_view,
+        vp,
+        Env::new(true, 1.0),
+    );
+    let mut rt_ref = Runtime::new(
+        AppendScene { tail: LiveText::new("v0") },
+        append_view,
+        vp,
+        Env::new(true, 1.0),
+    );
+    rt_fast.set_paint_keep_strict(true);
+    rt_ref.set_paint_keep_strict(true);
+
+    let mut fast = Renderer::new(device, OFFSCREEN_FORMAT);
+    fast.attach_gpu(&gpu);
+    let mut ref_r = Renderer::new(device, OFFSCREEN_FORMAT);
+    ref_r.attach_gpu(&gpu);
+    let fast_target = Offscreen::new(device, size.0, size.1);
+    let ref_target = Offscreen::new(device, size.0, size.1);
+
+    let render_fast = |rt: &mut Runtime<AppendScene>, renderer: &mut Renderer| -> UploadPrefixStats {
+        renderer.set_strict_upload_prefix_check(true);
+        renderer.reset_upload_prefix_stats();
+        renderer.set_fade_stops(rt.fade_stops());
+        let proof = rt.upload_prefix_proof();
+        let paint = rt.paint_count();
+        let len = rt.instances.len();
+        rt.core_mut().note_upload_prefix_submitted(paint, proof, len);
+        let inst = rt.instances.clone();
+        renderer.next_instances_with_prefix(paint, None, proof, &inst);
+        renderer.prepare_ui(device, queue, &mut rt.text.atlas, &inst, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &fast_target.view, [0.0, 0.0, 0.0, 1.0]);
+        fast_target.copy(&mut enc);
+        renderer.submit(queue, enc);
+        renderer.upload_prefix_stats()
+    };
+
+    let render_ref = |rt: &mut Runtime<AppendScene>, renderer: &mut Renderer| {
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.uploads.forget_instances();
+        let inst = rt.instances.clone();
+        renderer.prepare_ui(device, queue, &mut rt.text.atlas, &inst, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &ref_target.view, [0.0, 0.0, 0.0, 1.0]);
+        ref_target.copy(&mut enc);
+        renderer.submit(queue, enc);
+    };
+
+    // Frame 0 (seed) and Frame 1 (warm): drawn and submitted to Renderer.
+    rt_fast.frame(0.0);
+    rt_ref.frame(0.0);
+    let _ = render_fast(&mut rt_fast, &mut fast);
+    render_ref(&mut rt_ref, &mut ref_r);
+
+    rt_fast.state.tail.set("v1");
+    rt_ref.state.tail.set("v1");
+    rt_fast.frame(dt);
+    rt_ref.frame(dt);
+    let warm = render_fast(&mut rt_fast, &mut fast);
+    render_ref(&mut rt_ref, &mut ref_r);
+    assert_eq!(warm.prefix_hits, 1);
+
+    // Two consecutive Unchanged builds (advancing paint_count and rebuilding instances identically,
+    // then skipping Renderer::prepare_ui just like WindowFrame::handle_unchanged).
+    let uploaded_snapshot = rt_fast.instances.clone();
+    for step in 0..2 {
+        let paints_before = rt_fast.paint_count();
+        rt_fast.core_mut().paint.fast.idle_stamp = None;
+        rt_fast.frame(dt);
+        assert!(
+            rt_fast.paint_count() > paints_before,
+            "unchanged step {step}: must exercise full build()"
+        );
+        assert!(
+            same(&rt_fast.instances, &uploaded_snapshot),
+            "unchanged step {step}: rebuilt instances must match uploaded frame"
+        );
+        rt_fast.core_mut().restore_unchanged_upload_prefix();
+    }
+
+    // Next drawn frame must hit UploadPrefixProof with 0 StreamOrPaintMismatch rejections.
+    rt_fast.state.tail.set("v2");
+    rt_ref.state.tail.set("v2");
+    rt_fast.frame(dt);
+    rt_ref.frame(dt);
+    let after = render_fast(&mut rt_fast, &mut fast);
+    render_ref(&mut rt_ref, &mut ref_r);
+    assert_eq!(
+        (
+            after.prefix_hits,
+            after.prefix_fallbacks,
+            after.reject_reasons.stream_or_paint_mismatch,
+        ),
+        (1, 0, 0),
+        "drawn frame after Unchanged builds must not trip StreamOrPaintMismatch"
+    );
+    assert_eq!(
+        fast_target.read(device),
+        ref_target.read(device),
+        "drawn frame after Unchanged builds must match reference render bit-for-bit"
+    );
+}
+
+#[test]
+fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (320u32, 240u32);
+    let vp = (320.0, 240.0);
+    let dt = 1.0 / 60.0;
+
+    struct ImageScene {
+        badge: crate::pixels::Pixels,
+        tail: LiveText,
+    }
+
+    fn image_view(s: &ImageScene, _: &mut Cx<ImageScene>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        let rows = col()
+            .key("static_rows")
+            .w_full()
+            .children((0..72).map(|i| {
+                row()
+                    .key(format!("r{i}"))
+                    .w_full()
+                    .h(18.0)
+                    .fill(if i % 2 == 0 {
+                        rgb(0.10, 0.12, 0.16)
+                    } else {
+                        rgb(0.12, 0.14, 0.19)
+                    })
+                    .child(
+                        text(format!("Row {i} image prefix"))
+                            .key(format!("t{i}"))
+                            .font(font)
+                            .color(Color::WHITE),
+                    )
+            }));
+        let tail = row()
+            .key("tail_card")
+            .w_full()
+            .h(24.0)
+            .fill(rgb(0.18, 0.15, 0.24))
+            .child(crate::el().key("badge").size(16.0, 16.0).pixels(&s.badge))
+            .child(
+                text("v0")
+                    .key("tail_live")
+                    .size(200.0, 20.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.tail),
+            );
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(rows)
+            .child(tail)
+    }
+
+    let badge_rgba = [40u8, 180, 240, 255].repeat(16 * 16);
+    let badge_fast = crate::pixels::Pixels::from_rgba(16, 16, badge_rgba.clone());
+    let badge_ref = crate::pixels::Pixels::from_rgba(16, 16, badge_rgba);
+    let mut rt_fast = Runtime::new(
+        ImageScene { badge: badge_fast, tail: LiveText::new("v0") },
+        image_view,
+        vp,
+        Env::new(true, 1.0),
+    );
+    let mut rt_ref = Runtime::new(
+        ImageScene { badge: badge_ref, tail: LiveText::new("v0") },
+        image_view,
+        vp,
+        Env::new(true, 1.0),
+    );
+    rt_fast.set_paint_keep_strict(true);
+    rt_ref.set_paint_keep_strict(true);
+
+    let mut fast = Renderer::new(device, OFFSCREEN_FORMAT);
+    fast.attach_gpu(&gpu);
+    let mut ref_r = Renderer::new(device, OFFSCREEN_FORMAT);
+    ref_r.attach_gpu(&gpu);
+    let fast_target = Offscreen::new(device, size.0, size.1);
+    let ref_target = Offscreen::new(device, size.0, size.1);
+
+    let render_fast = |rt: &mut Runtime<ImageScene>, renderer: &mut Renderer| -> UploadPrefixStats {
+        renderer.set_strict_upload_prefix_check(true);
+        renderer.reset_upload_prefix_stats();
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.upload_images(device, queue, &mut rt.images);
+        let proof = rt.upload_prefix_proof();
+        let inst = rt.instances.clone();
+        renderer.next_instances_with_prefix(rt.paint_count(), None, proof, &inst);
+        renderer.prepare_ui(device, queue, &mut rt.text.atlas, &inst, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &fast_target.view, [0.0, 0.0, 0.0, 1.0]);
+        fast_target.copy(&mut enc);
+        renderer.submit(queue, enc);
+        renderer.upload_prefix_stats()
+    };
+
+    let render_ref = |rt: &mut Runtime<ImageScene>, renderer: &mut Renderer| {
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.uploads.forget_instances();
+        renderer.upload_images(device, queue, &mut rt.images);
+        let inst = rt.instances.clone();
+        renderer.prepare_ui(device, queue, &mut rt.text.atlas, &inst, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &ref_target.view, [0.0, 0.0, 0.0, 1.0]);
+        ref_target.copy(&mut enc);
+        renderer.submit(queue, enc);
+    };
+
+    // Seed frame 0 and warm frame 1.
+    rt_fast.frame(0.0);
+    rt_ref.frame(0.0);
+    let _ = render_fast(&mut rt_fast, &mut fast);
+    render_ref(&mut rt_ref, &mut ref_r);
+    assert_eq!(rt_fast.images.pages.len(), 1);
+    let page0_height = rt_fast.images.pages[0].height;
+
+    rt_fast.state.tail.set("v1");
+    rt_ref.state.tail.set("v1");
+    rt_fast.frame(dt);
+    rt_ref.frame(dt);
+    assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
+    render_ref(&mut rt_ref, &mut ref_r);
+
+    // 1. Append-only fresh shelf sprite write on existing page 0 advances `image_content_gen`
+    //    without bumping `image_structural_gen`, so UploadPrefixProof HITS cleanly.
+    let content_before = fast.layers.image_content_gen;
+    let struct_before = fast.layers.image_structural_gen;
+    let sprite2 = crate::pixels::Pixels::from_rgba(32, 32, [90u8, 220, 110, 255].repeat(32 * 32));
+    rt_fast.state.tail.set("v2");
+    rt_ref.state.tail.set("v2");
+    rt_fast.frame(dt);
+    rt_ref.frame(dt);
+    assert!(rt_fast.images.place(&sprite2, [32.0, 32.0]).is_some());
+    assert_eq!(rt_fast.images.pages.len(), 1);
+    assert_eq!(rt_fast.images.pages[0].height, page0_height);
+    let append_stats = render_fast(&mut rt_fast, &mut fast);
+    render_ref(&mut rt_ref, &mut ref_r);
+    assert!(
+        fast.layers.image_content_gen > content_before,
+        "append-only shelf write must advance image_content_gen for cached layers"
+    );
+    assert_eq!(
+        fast.layers.image_structural_gen, struct_before,
+        "append-only shelf write must preserve image_structural_gen"
+    );
+    assert_eq!(
+        (
+            append_stats.prefix_hits,
+            append_stats.prefix_fallbacks,
+            append_stats.reject_reasons.image_epoch_changed,
+        ),
+        (1, 0, 0),
+        "append-only shelf write must not trip RejectReason::ImageEpochChanged"
+    );
+    assert_eq!(
+        fast_target.read(device),
+        ref_target.read(device),
+        "append-only image shelf hit must match reference render bit-for-bit"
+    );
+
+    // 2. Shelf page-0 resize (> page0_height rows) MUST bump `image_structural_gen` and reject.
+    let struct_before_grow = fast.layers.image_structural_gen;
+    let tall_h = page0_height + 40;
+    let big_sprite =
+        crate::pixels::Pixels::from_rgba(64, tall_h, [200u8, 80, 220, 255].repeat((64 * tall_h) as usize));
+    rt_fast.state.tail.set("v3");
+    rt_fast.frame(dt);
+    assert!(rt_fast.images.place(&big_sprite, [64.0, tall_h as f32]).is_some());
+    assert!(
+        rt_fast.images.pages[0].height > page0_height,
+        "placing taller sprite must grow shelf page 0"
+    );
+    let grow_stats = render_fast(&mut rt_fast, &mut fast);
+    assert!(
+        fast.layers.image_structural_gen > struct_before_grow,
+        "shelf page resize must advance image_structural_gen"
+    );
+    assert_eq!(
+        (
+            grow_stats.prefix_hits,
+            grow_stats.prefix_fallbacks,
+            grow_stats.reject_reasons.image_epoch_changed,
+        ),
+        (0, 1, 1),
+        "shelf page resize must fail closed with RejectReason::ImageEpochChanged"
+    );
+
+    // 3. Page eviction / shrink prune (`rest()` + `prune_images()`) MUST bump
+    //    `image_structural_gen` and fail closed with `RejectReason::ImageEpochChanged`.
+    rt_fast.state.tail.set("v4");
+    rt_fast.frame(dt);
+    assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
+    let struct_before_prune = fast.layers.image_structural_gen;
+    rt_fast.images.rest();
+    assert_eq!(
+        rt_fast.images.pages[0].height, page0_height,
+        "at-rest eviction of unshown big_sprite must shrink shelf page 0 back to start rows"
+    );
+    assert!(fast.prune_images(&rt_fast.images));
+    assert!(
+        fast.layers.image_structural_gen > struct_before_prune,
+        "prune_images eviction must advance image_structural_gen"
+    );
+    rt_fast.state.tail.set("v5");
+    rt_fast.frame(dt);
+    let prune_stats = render_fast(&mut rt_fast, &mut fast);
+    assert_eq!(
+        (
+            prune_stats.prefix_hits,
+            prune_stats.prefix_fallbacks,
+            prune_stats.reject_reasons.image_epoch_changed,
+        ),
+        (0, 1, 1),
+        "pruning resized/evicted image pages must fail closed with RejectReason::ImageEpochChanged"
+    );
+}

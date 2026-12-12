@@ -131,7 +131,7 @@ pub struct UploadPrefixRejectReasons {
     pub device_or_buffer_changed: u64,
     /// Glyph atlas reset, page count/rebind, LCD mode, `text_emit_key`, or `atlas_structural_gen` changed.
     pub atlas_epoch_changed: u64,
-    /// Image atlas `image_content_gen` changed (upload, refresh, resize, or prune).
+    /// Image atlas `image_structural_gen` changed (drop, unbind, resize, compaction, relocation, or prune).
     pub image_epoch_changed: u64,
     /// Viewport, scale, sRGB/fade mode, or custom layer draws changed.
     pub surface_or_env_changed: u64,
@@ -713,7 +713,7 @@ impl Renderer {
             atlas_binding_gen: self.layers.binding_generation(),
             atlas_page_count: self.atlas_pages.len(),
             lcd_frame: self.lcd_frame,
-            image_epoch: self.layers.image_content_gen,
+            image_epoch: self.layers.image_structural_gen,
             target_viewport,
             srgb_mode,
             has_surfaces,
@@ -762,7 +762,7 @@ impl Renderer {
             atlas_structural_gen: self.layers.atlas_structural_gen,
             lcd_frame: self.lcd_frame,
             text_emit_key: proof.text_emit_key,
-            image_epoch: self.layers.image_content_gen,
+            image_epoch: self.layers.image_structural_gen,
             scale_bits: proof.scale_bits,
             paint_vp_bits: proof.paint_vp_bits,
             target_viewport,

@@ -170,7 +170,10 @@ impl RuntimeCore {
             && !self.has_pull_video_surface()
             && !self.paint.fast.had_unkeepable_image
             && !self.paint.fast.image_resume_pending
-            && !self.paint.fast.last_build_interaction
+            && (!self.paint.fast.last_build_interaction
+                || (!self.pointer.hover_dirty
+                    && !self.scene.store().running()
+                    && self.frame.queue.is_empty()))
             && !self.paint.videos_active()
             && !self.paint.shader_clocks_active()
             && !self.paint.scale_settling()
