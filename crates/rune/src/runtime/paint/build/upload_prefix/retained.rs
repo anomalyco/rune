@@ -14,7 +14,8 @@ use crate::render::Kind;
 
 use super::*;
 use crate::present::{
-    CompositingMode, LayerContentKey, PresentBridge, RetainedLayerId, sample_translation_px,
+    CompositingMode, FrameId, LayerContentKey, PresentBridge, PresentedFrame, RetainedLayerId,
+    sample_translation_px,
 };
 
 /// Maximum pre-child box instances compared on an open ancestor container along the root-to-dirty
@@ -29,6 +30,7 @@ const MAX_DIRECT_SUFFIX_COMPARE: usize = 256;
 /// stream, used to advance certified upload prefixes past an unchanged reused layer.
 #[derive(Clone, Copy)]
 pub(super) struct PrevSingleRetainedLayer {
+    frame_id: FrameId,
     layer_id: RetainedLayerId,
     content_key: LayerContentKey,
     content_hash: u64,
@@ -78,11 +80,16 @@ fn classify_layer_and_effect(slice: &[Instance]) -> (bool, bool, bool) {
 }
 
 #[inline]
-fn current_single_retained_sig(
+fn single_retained_sig_for_frame(
     bridge: &PresentBridge,
+    frame: &PresentedFrame,
     composited: &[Instance],
 ) -> Option<PrevSingleRetainedLayer> {
-    if !bridge.has_base_stream() || bridge.contents.len() != 1 || bridge.shifts.entries.len() != 1 {
+    if !bridge.has_base_stream()
+        || bridge.contents.len() != 1
+        || bridge.shifts.entries.len() != 1
+        || bridge.last_composited_frame_id() != Some(frame.frame_id)
+    {
         return None;
     }
     let content = &bridge.contents[0];
@@ -90,7 +97,6 @@ fn current_single_retained_sig(
     if entry.z_slot != content.z_slot || entry.inserted == 0 {
         return None;
     }
-    let frame = bridge.latest_frame()?;
     let sample = frame.layer(content.layer_id)?;
     if sample.compositing != CompositingMode::Direct
         || !sample.is_visible()
@@ -108,6 +114,7 @@ fn current_single_retained_sig(
         return None;
     }
     Some(PrevSingleRetainedLayer {
+        frame_id: frame.frame_id,
         layer_id: content.layer_id,
         content_key: content.key,
         content_hash: content.content_hash,
@@ -122,11 +129,30 @@ fn current_single_retained_sig(
 }
 
 impl RuntimeCore {
+    /// Captures the atomic CPU-composited single retained-layer signature from the exact `frame`
+    /// just spliced into `self.instances` (never re-querying a racy `ThreadedPresenter` frame).
+    #[inline]
+    pub(in crate::runtime::paint) fn record_active_retained_upload_sig(
+        &mut self,
+        bridge: &PresentBridge,
+        frame: &PresentedFrame,
+    ) {
+        self.paint.fast.upload_prefix.active_retained_single =
+            single_retained_sig_for_frame(bridge, frame, &self.instances);
+    }
+
+    /// Clears the active retained-layer upload signature when no retained layer was composited.
+    #[inline]
+    pub(in crate::runtime::paint) fn clear_active_retained_upload_sig(&mut self) {
+        self.paint.fast.upload_prefix.active_retained_single = None;
+    }
+
     /// Snapshots the previous frame's composited retained-layer geometry into
     /// `UploadPrefixTracker` right before `PresentBridge::begin_paint` swaps `base_instances`
     /// back into `self.instances`.
     #[inline]
     pub(in crate::runtime::paint) fn record_retained_upload_prefix_baseline(&mut self) {
+        let active_sig = self.paint.fast.upload_prefix.active_retained_single.take();
         let Some(bridge) = self.paint.present.as_deref() else {
             self.paint.fast.upload_prefix.retained_prev = None;
             return;
@@ -145,7 +171,13 @@ impl RuntimeCore {
             .iter()
             .find(|e| e.inserted > 0)
             .map_or(bridge.base_instances.len(), |e| e.z_slot);
-        let single = current_single_retained_sig(bridge, &self.instances);
+        let single = active_sig.filter(|sig| {
+            bridge.last_composited_frame_id() == Some(sig.frame_id)
+                && bridge.contents.len() == 1
+                && bridge.contents[0].layer_id == sig.layer_id
+                && bridge.contents[0].key == sig.content_key
+                && bridge.contents[0].content_hash == sig.content_hash
+        });
         self.paint.fast.upload_prefix.retained_prev = Some(PrevRetainedUpload {
             comp_len: self.instances.len(),
             base_len: bridge.base_instances.len(),
@@ -368,7 +400,8 @@ impl RuntimeCore {
         if let Some(prev) = t.retained_prev
             && let Some(prev_s) = prev.single
             && frontier == prev_s.z_slot
-            && let Some(cur_s) = current_single_retained_sig(bridge, &self.instances)
+            && let Some(cur_s) = t.active_retained_single
+            && bridge.last_composited_frame_id() == Some(cur_s.frame_id)
             && cur_s.layer_id == prev_s.layer_id
             && cur_s.content_key == prev_s.content_key
             && cur_s.content_hash == prev_s.content_hash

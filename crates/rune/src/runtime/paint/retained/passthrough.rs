@@ -1,17 +1,26 @@
-//! Zero-penalty pass-through checks and late demotion for stationary scrollports that fail
-//! `PoseOnly` invariants, ensuring ineligible frames never block `upload_prefix`, `loop_step`, or
-//! `ScrollBlit`.
+//! Zero-penalty pass-through checks for stationary scrollports that fail `PoseOnly` invariants,
+//! ensuring ineligible frames never block `upload_prefix`, `loop_step`, or `ScrollBlit`.
 
 #![forbid(unsafe_code)]
 
 use rune_motion::Vec2;
 
 use crate::present::{
-    CapturedLayer, ClampedEdges, ClipProvenance, CompositingMode, FallbackReason, LayerSample,
-    LayerTraits, OpenRetainedCapture, PaintedCoverage, PresentRect, RetainedLayerSpec,
-    TargetGeneration, append_sampled_layer_instances,
+    CapturedLayer, ClipProvenance, FallbackPose, FallbackReason, LayerTraits, OpenRetainedCapture,
+    PaintedCoverage, RetainedLayerSpec,
 };
 use crate::runtime::RuntimeCore;
+
+/// Identity fallback pose used for stationary real scrollports whose `ScrollState` already bakes
+/// the authoritative scroll offset directly into pass-through paint (never double-applying a
+/// prior capture's relative `scroll_delta`).
+pub(super) const IDENTITY_FALLBACK_POSE: FallbackPose = FallbackPose {
+    translation: Vec2::ZERO,
+    opacity: 1.0,
+    scroll_delta: Vec2::ZERO,
+    force_isolated: false,
+    has_active_motion: false,
+};
 
 impl RuntimeCore {
     /// Returns `true` when a real scrollport (`node.scroll.is_some()`) has no active presenter
@@ -25,6 +34,33 @@ impl RuntimeCore {
                 .present
                 .as_deref()
                 .is_none_or(|b| !b.fallback_pose_for(spec).has_active_motion)
+    }
+
+    /// Returns `true` when node `i` is a stationary, non-isolated, non-cached real scrollport
+    /// with identity box pose and no active presenter scroll impulse or motion.
+    pub(super) fn is_stationary_idle_scrollport(&self, i: usize, spec: &RetainedLayerSpec) -> bool {
+        let Some(node) = self.tree.nodes.get(i) else {
+            return false;
+        };
+        if node.vis_flags.cache()
+            || node.scroll.is_none()
+            || spec.scroll.is_none()
+            || spec.translation != Vec2::ZERO
+            || spec.translation_spring.is_some()
+            || (spec.opacity - 1.0).abs() > 1e-4
+            || spec.opacity_spring.is_some()
+            || spec.force_isolated
+            || spec.scroll_impulse.is_some()
+        {
+            return false;
+        }
+        self.paint.present.as_deref().is_none_or(|b| {
+            let fp = b.fallback_pose_for(spec);
+            fp.translation == Vec2::ZERO
+                && (fp.opacity - 1.0).abs() <= 1e-4
+                && !fp.force_isolated
+                && !fp.has_active_motion
+        })
     }
 
     /// Pre-paint check for whether `vp_idx`'s attached declarative `scroll_chrome` cannot certify
@@ -101,21 +137,26 @@ impl RuntimeCore {
         layer_depth: usize,
         duplicate_id: bool,
     ) -> bool {
+        let forced_retry = self
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
         if !stationary_scrollport
             || !self.retained_presenter_scroll_idle(spec)
-            || !(has_pose_blocking_descendants
+            || !(forced_retry
+                || has_pose_blocking_descendants
                 || layer_depth > 0
                 || self.scroll_chrome_blocks_open(node_index))
         {
             return false;
         }
         let bridge = self.ensure_present_bridge(false);
-        let pose = bridge.fallback_pose_for(spec);
         bridge.frame_captures.push(CapturedLayer::Fallback {
             id: spec.id,
             traits: LayerTraits::SUPPORTED_2D,
             reason: FallbackReason::StickyOverlap,
-            pose,
+            pose: IDENTITY_FALLBACK_POSE,
             duplicate_id,
         });
         true
@@ -137,170 +178,34 @@ impl RuntimeCore {
                 || cov.clip_provenance != ClipProvenance::ProvenFixedRect)
     }
 
-    /// Demotes a stationary scrollport capture that failed post-paint scroll-chrome certification
-    /// back into the base instance and hit streams as a zero-feedback pass-through `Fallback`.
-    pub(super) fn demote_ineligible_scrollport_capture(&mut self, idx: usize) {
-        let Some((spec, content)) = self.paint.present.as_deref_mut().and_then(|p| {
-            let (id, pose) = match p.frame_captures.get(idx)? {
-                CapturedLayer::Eligible { spec, .. } => (spec.id, p.fallback_pose_for(spec)),
-                CapturedLayer::Fallback { .. } => return None,
+    /// Returns `true` when any pass-through scrollport fallback in `bridge.frame_captures` belongs
+    /// to a structural vertical `virtual_rows` viewport whose OWN virtual list still has deferred
+    /// overscan fill in flight (scoping same-gesture rearm strictly to that owning viewport).
+    pub(super) fn passthrough_scrollport_virtual_filling(
+        &self,
+        bridge: &crate::present::PresentBridge,
+    ) -> bool {
+        for cap in &bridge.frame_captures {
+            let CapturedLayer::Fallback { id, traits, .. } = cap else {
+                continue;
             };
-            let placeholder = CapturedLayer::Fallback {
-                id,
-                traits: LayerTraits::SUPPORTED_2D,
-                reason: FallbackReason::StickyOverlap,
-                pose,
-                duplicate_id: false,
-            };
-            match core::mem::replace(&mut p.frame_captures[idx], placeholder) {
-                CapturedLayer::Eligible { spec, content } => Some((spec, content)),
-                CapturedLayer::Fallback { .. } => None,
+            if !traits.is_eligible() {
+                continue;
             }
-        }) else {
-            return;
-        };
-        let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
-        let visible_bounds = content.base_bounds.intersect(content.base_clip);
-        let sample = LayerSample {
-            id: spec.id,
-            content_id: Some(content.key.0),
-            generation: TargetGeneration(1),
-            local_bounds: content.base_bounds,
-            screen_bounds: content.base_bounds,
-            clip_rect: content.base_clip,
-            visible_bounds,
-            translation: Vec2::ZERO,
-            snapped_translation: Vec2::ZERO,
-            translation_velocity: Vec2::ZERO,
-            scroll_offset: content.base_scroll_offset,
-            snapped_scroll_offset: content.base_scroll_offset,
-            scroll_velocity: Vec2::ZERO,
-            populated_scroll: spec.scroll.map(|sc| sc.populated),
-            clamped_edges: ClampedEdges::NONE,
-            opacity: 1.0,
-            compositing: CompositingMode::Direct,
-            has_active_motion: false,
-            pinned_for_composition: false,
-        };
-        let mut spliced = Vec::with_capacity(content.instances.len());
-        let mut spliced_marks = self
-            .track_marks
-            .then(|| Vec::with_capacity(content.instances.len()));
-        let inserted = append_sampled_layer_instances(
-            &sample,
-            &content,
-            vp,
-            content.dpi_scale,
-            &mut spliced,
-            spliced_marks.as_mut(),
-        );
-        let z_slot = content.z_slot.min(self.instances.len());
-        if inserted > 0 {
-            self.instances.splice(z_slot..z_slot, spliced);
-            if let Some(m) = spliced_marks {
-                let ms = z_slot.min(self.marks.len());
-                self.marks.splice(ms..ms, m);
-            }
-            let add_u32 = inserted as u32;
-            #[cfg(feature = "media")]
-            for (si, surf) in self.surfaces.iter_mut().enumerate() {
-                if (surf.before_instance as usize) > z_slot
-                    || ((surf.before_instance as usize) == z_slot && si >= content.surface_slot)
+            for (idx, node) in self.tree.nodes.iter().enumerate() {
+                let matches_id = node
+                    .cold
+                    .get()
+                    .and_then(|c| c.retained_layer.as_deref())
+                    .is_some_and(|s| s.id == *id);
+                if matches_id
+                    && let Ok(Some((_, v))) = self.structural_virtual_list_for_viewport(idx)
+                    && v.has_deferred_overscan_fill()
                 {
-                    surf.before_instance = surf.before_instance.saturating_add(add_u32);
-                }
-            }
-            for sh in &mut self.paint.element_shaders {
-                if sh.layer_instance as usize >= z_slot {
-                    sh.layer_instance = sh.layer_instance.saturating_add(add_u32);
-                }
-            }
-            for m in &mut self.paint.layer_masks {
-                if m.layer_instance as usize >= z_slot {
-                    m.layer_instance = m.layer_instance.saturating_add(add_u32);
-                }
-            }
-            for ds in &mut self.paint.layer_drop_shadows {
-                ds.shift_instances_from(z_slot as u32, add_u32);
-            }
-            for bf in &mut self.paint.backdrop_filters {
-                if bf.instance as usize >= z_slot {
-                    bf.instance = bf.instance.saturating_add(add_u32);
+                    return true;
                 }
             }
         }
-        let eff_clip = visible_bounds.and_then(|v| v.intersect(vp));
-        let ox = content.base_bounds.x - content.base_scroll_offset.x;
-        let oy = content.base_bounds.y - content.base_scroll_offset.y;
-        let to_world = |local: PresentRect| -> Option<[f32; 4]> {
-            let clip = eff_clip?;
-            PresentRect::new(ox + local.x, oy + local.y, local.w, local.h)
-                .intersect(clip)
-                .map(PresentRect::edges)
-        };
-        let hit_slot = content.hit_slot.min(self.hit.hits.len());
-        let restored_hits: Vec<_> = content
-            .targets
-            .iter()
-            .filter_map(|t| to_world(t.local_rect).map(|r| (t.node_id, r)))
-            .collect();
-        let added_hits = restored_hits.len();
-        self.hit.hits.splice(hit_slot..hit_slot, restored_hits);
-        let wheel_slot = content.wheel_slot.min(self.hit.wheel_hits.len());
-        let restored_wheel: Vec<_> = content
-            .wheel_targets
-            .iter()
-            .filter_map(|&(id, lr)| to_world(lr).map(|r| (id, r)))
-            .collect();
-        let added_wheel = restored_wheel.len();
-        self.hit
-            .wheel_hits
-            .splice(wheel_slot..wheel_slot, restored_wheel);
-        let help_slot = content.help_slot.min(self.hit.help_hits.len());
-        let restored_help: Vec<_> = content
-            .help_targets
-            .iter()
-            .filter_map(|&(id, lr, seq, link)| {
-                to_world(lr).map(|r| (id, r, hit_slot.saturating_add(seq), link))
-            })
-            .collect();
-        let added_help = restored_help.len();
-        self.hit
-            .help_hits
-            .splice(help_slot..help_slot, restored_help);
-        let overlay_slot = content.overlay_slot.min(self.hit.overlay_hits.len());
-        let restored_ov: Vec<_> = content
-            .overlay_local_rects
-            .iter()
-            .filter_map(|&lr| to_world(lr))
-            .collect();
-        let added_ov = restored_ov.len();
-        self.hit
-            .overlay_hits
-            .splice(overlay_slot..overlay_slot, restored_ov);
-        if let Some(p) = self.paint.present.as_deref_mut() {
-            for later in p.frame_captures.iter_mut().skip(idx + 1) {
-                if let CapturedLayer::Eligible { content: c, .. } = later {
-                    if c.z_slot >= z_slot {
-                        c.z_slot = c.z_slot.saturating_add(inserted);
-                    }
-                    if c.hit_slot >= hit_slot {
-                        c.hit_slot = c.hit_slot.saturating_add(added_hits);
-                    }
-                    if c.wheel_slot >= wheel_slot {
-                        c.wheel_slot = c.wheel_slot.saturating_add(added_wheel);
-                    }
-                    if c.help_slot >= help_slot {
-                        c.help_slot = c.help_slot.saturating_add(added_help);
-                    }
-                    if c.overlay_slot >= overlay_slot {
-                        c.overlay_slot = c.overlay_slot.saturating_add(added_ov);
-                    }
-                }
-            }
-        }
-        self.hit.invalidate_grids();
-        self.paint.keep.off_once = true;
-        self.paint.keep.cycles.mark_retained_conflict();
+        false
     }
 }

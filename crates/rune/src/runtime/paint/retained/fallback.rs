@@ -24,8 +24,8 @@ impl RuntimeCore {
         if self.paint.present.is_none() || self.paint.is_snapshot() {
             return;
         }
-        self.populate_overlay_occluders();
         self.certify_captured_scroll_chrome();
+        self.populate_overlay_occluders();
 
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let scale = self.env.scale;
@@ -34,24 +34,15 @@ impl RuntimeCore {
         let Some(mut bridge) = self.paint.present.take() else {
             return;
         };
-        let had_passthrough_scrollport = bridge
-            .frame_captures
-            .iter()
-            .any(|c| matches!(c, CapturedLayer::Fallback { traits, .. } if traits.is_eligible()));
-        let keep_rearm = had_passthrough_scrollport
-            && bridge.wants_lazy_pose_arm()
-            && (self
-                .commit
-                .virtuals
-                .values()
-                .any(|v| v.has_deferred_overscan_fill())
-                || self.commit.virtual_fill.resuming(self.now_clock()));
+        let keep_rearm = bridge.wants_lazy_pose_arm()
+            && self.passthrough_scrollport_virtual_filling(&bridge);
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
             bridge.clear_base_stream();
             if keep_rearm {
                 bridge.request_same_gesture_rearm();
             }
+            self.clear_active_retained_upload_sig();
         } else if let Some(mut frame) = frame {
             self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
             bridge.save_base_and_composite(
@@ -85,7 +76,10 @@ impl RuntimeCore {
             for bf in &mut self.paint.backdrop_filters {
                 bf.instance = bridge.shifts.offset_for(bf.instance);
             }
+            self.record_active_retained_upload_sig(&bridge, &frame);
             self.apply_retained_cycle_shifts(&bridge, &frame);
+        } else {
+            self.clear_active_retained_upload_sig();
         }
         self.paint.present = Some(bridge);
         self.sync_captured_drawn_rects_latest();
@@ -100,18 +94,24 @@ impl RuntimeCore {
         traits: LayerTraits,
         reason: FallbackReason,
     ) {
-        let pose = self
-            .paint
-            .present
-            .as_deref()
-            .map(|b| b.fallback_pose_for(&cap.spec))
-            .unwrap_or(crate::present::FallbackPose {
-                translation: cap.spec.translation,
-                opacity: cap.spec.opacity,
-                scroll_delta: rune_motion::Vec2::ZERO,
-                force_isolated: cap.spec.force_isolated || cap.spec.opacity < 1.0 - 1e-4,
-                has_active_motion: false,
-            });
+        // Stationary real scrollports (`fixed_viewport_box` or pass-through `traits.is_eligible()`)
+        // already baked the live `ScrollState` offset into `self.instances[inst_start..]`; use an
+        // identity pose so fallback never double-applies a prior capture's relative `scroll_delta`.
+        let pose = if traits.is_eligible() || cap.fixed_viewport_box {
+            super::passthrough::IDENTITY_FALLBACK_POSE
+        } else {
+            self.paint
+                .present
+                .as_deref()
+                .map(|b| b.fallback_pose_for(&cap.spec))
+                .unwrap_or(crate::present::FallbackPose {
+                    translation: cap.spec.translation,
+                    opacity: cap.spec.opacity,
+                    scroll_delta: rune_motion::Vec2::ZERO,
+                    force_isolated: cap.spec.force_isolated || cap.spec.opacity < 1.0 - 1e-4,
+                    has_active_motion: false,
+                })
+        };
         let s = cap.dpi_scale;
         let dx_pt = pose.translation.x - pose.scroll_delta.x;
         let dy_pt = pose.translation.y - pose.scroll_delta.y;

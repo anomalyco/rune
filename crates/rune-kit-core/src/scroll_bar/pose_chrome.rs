@@ -165,8 +165,23 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
                 }
             )
         {
+            let was_pulsing = matches!(
+                self.bar.state.get(),
+                BarState::Overlay { phase: Phase::Pulsing { .. }, .. }
+            );
             let hold_until = now + self.bar.style().track.hold.as_secs_f64();
-            self.bar.state.set(BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, glide: Glide::Idle });
+            self.bar.state.set(BarState::Overlay {
+                phase: Phase::HeldScrolled { hold_until },
+                glide: Glide::Idle,
+            });
+            if was_pulsing {
+                // Synchronize the underlying live opacity/hit slots with `HeldScrolled` without
+                // waking `live_pending`, so subsequent `settled_visuals()` checks see `opacity == 1.0`
+                // instead of `Live::pulse`'s rest value `0.0`.
+                self.bar.opacity.store_quiet(1.0);
+                self.bar.hit.store_quiet(0.019);
+                self.bar.hit_gate.set(super::bar::HitGate::Ready);
+            }
         }
         self.bar.slot.store_quiet(slot_local_rect);
         self.bar.slot_hit.store_quiet([0.0, 0.0, slot_local_rect[2], slot_local_rect[3]]);

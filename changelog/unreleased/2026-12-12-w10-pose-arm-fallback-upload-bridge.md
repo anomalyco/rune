@@ -1,1 +1,0 @@
-- Fix GPU `PoseOnly` retained scroll arming, stationary ineligible scrollport pass-through, scoped outer-clip compositing, `upload_prefix` and `loop_step` preservation across stationary `Direct` retained layers, bounded `virtual_rows` capture overscan, and tighter `PresentBridge` pool/memory limits and heap accounting.

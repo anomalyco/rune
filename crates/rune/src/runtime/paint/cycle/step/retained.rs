@@ -14,11 +14,14 @@ impl RuntimeCore {
         bridge: &crate::present::PresentBridge,
         frame: &crate::present::PresentedFrame,
     ) {
-        if bridge.shifts.entries.is_empty() {
+        // Never return early when `bridge.shifts.entries` is empty while `bridge.contents` is
+        // non-empty: an invisible/clipped-out retained layer still drained its captured cycle slots
+        // and must mark `retained_conflict = true` so `loop_step` cannot patch unrelated base slots.
+        if bridge.contents.is_empty() && bridge.shifts.entries.is_empty() {
             return;
         }
-        // Per-content stationary Direct mapping: `Some((z_slot, comp_start, inst_len))` when
-        // `composited[comp_start..comp_start + inst_len]` is 1:1 with `content.instances[0..inst_len]`.
+        // Per-content stationary Direct mapping: `Some((z_slot, comp_start, inst_len))` only when
+        // the layer actually spliced a non-empty 1:1 visible slice into `composited`.
         let cap_meta: Vec<(Option<usize>, bool, Option<(usize, usize, usize)>)> = bridge
             .contents
             .iter()
@@ -43,11 +46,11 @@ impl RuntimeCore {
                     let comp_end =
                         bridge.composited_offset_for_capture(content.z_slot, content_idx + 1);
                     let len = content.instances.len();
-                    (comp_end.saturating_sub(comp_start) == len).then_some((
-                        content.z_slot,
-                        comp_start,
-                        len,
-                    ))
+                    let inserted = comp_end.saturating_sub(comp_start);
+                    (len > 0
+                        && inserted == len
+                        && bridge.shifts.base_index_for(comp_start).is_none())
+                    .then_some((content.z_slot, comp_start, len))
                 });
                 (root_idx, fixed_box, direct_start)
             })
@@ -100,6 +103,12 @@ impl RuntimeCore {
             ok &= map_for(s.node, &mut s.first_inst);
         }
         for r in &mut cycles.rotations {
+            // Rotating glyphs change their swept `quad_bounds()` each tick, which could cross
+            // `outer_clip_px` after `composite/clip.rs` evaluated the capture-time quad shortcut.
+            if owner_capture(r.node).is_some() {
+                ok = false;
+                break;
+            }
             ok &= map_for(r.node, &mut r.at);
         }
         for ic in &mut cycles.icons {
@@ -229,12 +238,15 @@ impl RuntimeCore {
                 content.glyph_pages_mask = crate::present::glyph_pages_mask(&content.instances);
             }
         }
-        if any_dirty && bridge.pose_state().armed_or_pending().is_some() {
-            let _ = bridge.invalidate_pose(
-                crate::present::PoseRejectReason::UnrelatedDirtyOrCommit,
-                None,
-                rune_motion::Vec2::ZERO,
-            );
+        if any_dirty {
+            bridge.refresh_glyph_pages();
+            if bridge.pose_state().armed_or_pending().is_some() {
+                let _ = bridge.invalidate_pose(
+                    crate::present::PoseRejectReason::UnrelatedDirtyOrCommit,
+                    None,
+                    rune_motion::Vec2::ZERO,
+                );
+            }
         }
         true
     }

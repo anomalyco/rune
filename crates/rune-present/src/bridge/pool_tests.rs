@@ -298,13 +298,13 @@ fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_la
     );
 
     // A single buffer larger than 512 KiB (5,000 instances = 640 KiB) must be dropped, not pooled.
-    bridge.trim_unused();
-    push_pooled_capture(&mut bridge, RetainedLayerId(99), 0, 5_000, 1, false);
-    let _ = bridge.commit_captures(vp, 1.0, 0.064);
-    push_pooled_capture(&mut bridge, RetainedLayerId(99), 1, 5_000, 1, false);
-    let _ = bridge.commit_captures(vp, 1.0, 0.080);
+    let mut big_bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+    push_pooled_capture(&mut big_bridge, RetainedLayerId(99), 0, 5_000, 1, false);
+    let _ = big_bridge.commit_captures(vp, 1.0, 0.064);
+    push_pooled_capture(&mut big_bridge, RetainedLayerId(99), 1, 5_000, 1, false);
+    let _ = big_bridge.commit_captures(vp, 1.0, 0.080);
     assert_eq!(
-        bridge.pooled_instance_arc_count(),
+        big_bridge.pooled_instance_arc_count(),
         0,
         "buffers exceeding MAX_POOL_BYTES (512 KiB) must be released immediately"
     );

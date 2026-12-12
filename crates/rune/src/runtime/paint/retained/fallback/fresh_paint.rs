@@ -24,6 +24,9 @@ pub(in crate::runtime::paint) struct BakedRetainedFallback {
 impl RuntimeCore {
     /// Fast pre-paint check for static subtree traits that force a retained layer onto fallback.
     fn subtree_has_static_fallback_trait(&self, root_idx: usize) -> bool {
+        let root_scroll_axes = self.tree.nodes[root_idx]
+            .scroll
+            .map(|_| self.tree.nodes[root_idx].scroll_axes);
         let app_ime = self.edit.app_ime_composing();
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
@@ -39,11 +42,20 @@ impl RuntimeCore {
                         .scene
                         .presented(node.id)
                         .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4]));
+            let same_scroll_axis = node.scroll.is_some()
+                && match root_scroll_axes {
+                    Some(axes) => {
+                        (axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y())
+                    }
+                    None => true,
+                };
+            let blocking_scroll_fade = node.scroll_edges.fade != 0.0
+                && (j == root_idx || node.scroll.is_none() || same_scroll_axis);
             if node.vis.has_surface()
                 || node.vis.slant != 0.0
                 || root_non_rect_clip
                 || !node.vis.cutouts.is_empty()
-                || node.scroll_edges.fade != 0.0
+                || blocking_scroll_fade
                 || (j > root_idx && node.vis_flags.raise())
                 || (j == root_idx && node.vis_flags.cache())
                 || (node.ime_cursor() && app_ime)
@@ -177,9 +189,18 @@ impl RuntimeCore {
                 .iter()
                 .find_map(|&(id, reason)| (id == spec.id).then_some(reason))
         });
-        let early_fallback = forced_reason.is_some()
-            || spec.traits.first_unsupported().is_some()
+        let static_trait = spec.traits.first_unsupported().is_some()
             || self.subtree_has_static_fallback_trait(i);
+        if forced_reason.is_some()
+            && !static_trait
+            && self.is_stationary_idle_scrollport(i, &spec)
+        {
+            // Late pass-through retry (e.g. uncertified scroll_chrome or straddling inner fade on
+            // a stationary real scrollport): `ScrollState` already bakes the authoritative offset,
+            // so leave `pinh` untouched and let `maybe_open_retained_layer` pass through directly.
+            return None;
+        }
+        let early_fallback = forced_reason.is_some() || static_trait;
         if !early_fallback {
             return None;
         }
@@ -338,12 +359,14 @@ impl RuntimeCore {
         true
     }
 
-    /// Consumes a late retained-fallback rejection retry request and prepares `PresentBridge` +
-    /// `layers` scratch for one fresh same-frame paint pass.
+    /// Consumes a late retained-fallback rejection retry request (including stationary scrollports
+    /// that failed post-paint scroll-chrome certification) and prepares `PresentBridge` + `layers`
+    /// scratch for one fresh same-frame ordinary paint pass.
     pub(in crate::runtime::paint) fn take_retained_fallback_retry(
         &mut self,
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> bool {
+        self.request_retry_for_uncertified_scroll_chrome();
         let needs_retry = self
             .paint
             .present

@@ -64,7 +64,19 @@ impl RuntimeCore {
                         .scene
                         .presented(node.id)
                         .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4]));
-            if root_non_rect_clip || !node.vis.cutouts.is_empty() || node.scroll_edges.fade != 0.0 {
+            let same_scroll_axis = node.scroll.is_some()
+                && match root_scroll_axes {
+                    Some(axes) => {
+                        (axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y())
+                    }
+                    None => true,
+                };
+            // Allow orthogonal content-local scroll-edge fades on inner scrollers (e.g. horizontal
+            // `.scroll_x().scroll_edge_fade(...)` Markdown code blocks and tables inside a vertical
+            // retained layer): their horizontal fade edges translate cleanly with vertical `PoseOnly`.
+            let blocking_scroll_fade = node.scroll_edges.fade != 0.0
+                && (j == root_idx || node.scroll.is_none() || same_scroll_axis);
+            if root_non_rect_clip || !node.vis.cutouts.is_empty() || blocking_scroll_fade {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
             if (j > root_idx && node.vis_flags.raise()) || (j == root_idx && node.vis_flags.cache())
@@ -80,13 +92,6 @@ impl RuntimeCore {
             if node.virtual_items() || node.vis_flags.cache() {
                 pose_blocked = true;
             }
-            let same_scroll_axis = node.scroll.is_some()
-                && match root_scroll_axes {
-                    Some(axes) => {
-                        (axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y())
-                    }
-                    None => true,
-                };
             if allowed_vlist_idx.is_some()
                 && j > root_idx
                 && (same_scroll_axis || self.is_exiting(node.id))

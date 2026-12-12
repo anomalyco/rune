@@ -42,6 +42,17 @@ impl PresentBridge {
             .or_else(|| self.prev_contents.get(&id))
     }
 
+    /// Recomputes the aggregate pinned glyph-atlas page mask from live `contents` after an
+    /// in-place `loop_step` icon-slot mirror updates `content.glyph_pages_mask`.
+    #[inline]
+    pub fn refresh_glyph_pages(&mut self) {
+        let mut mask = 0u32;
+        for content in &self.contents {
+            mask |= content.glyph_pages_mask;
+        }
+        self.glyph_pages = mask;
+    }
+
     /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
     #[inline]
     pub fn alloc_content_key(&mut self) -> LayerContentKey {

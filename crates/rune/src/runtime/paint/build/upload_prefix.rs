@@ -53,6 +53,7 @@ pub(in crate::runtime) struct UploadPrefixTracker {
     pub(in crate::runtime) prev_len: usize,
     pub(in crate::runtime) prev_keep_len: usize,
     pub(super) retained_prev: Option<retained::PrevRetainedUpload>,
+    pub(super) active_retained_single: Option<retained::PrevSingleRetainedLayer>,
     pub(in crate::runtime) loop_dirty_min_inst: usize,
     pub(in crate::runtime) loop_dirty_max_end: usize,
     pub(in crate::runtime) prev_loop_dirty_min: usize,
@@ -81,6 +82,7 @@ impl Default for UploadPrefixTracker {
             prev_len: 0,
             prev_keep_len: 0,
             retained_prev: None,
+            active_retained_single: None,
             loop_dirty_min_inst: usize::MAX,
             loop_dirty_max_end: 0,
             prev_loop_dirty_min: usize::MAX,
@@ -117,6 +119,7 @@ impl UploadPrefixTracker {
         self.prev_len = 0;
         self.prev_keep_len = 0;
         self.retained_prev = None;
+        self.active_retained_single = None;
         self.loop_dirty_min_inst = usize::MAX;
         self.loop_dirty_max_end = 0;
         self.prev_loop_dirty_min = usize::MAX;
@@ -281,6 +284,7 @@ impl RuntimeCore {
         };
         t.prev_len = gpu_len;
         t.prev_keep_len = keep_len;
+        t.active_retained_single = None;
         t.prev_loop_dirty_min = t.loop_dirty_min_inst;
         t.prev_loop_dirty_max_end = t.loop_dirty_max_end;
         t.loop_dirty_min_inst = usize::MAX;

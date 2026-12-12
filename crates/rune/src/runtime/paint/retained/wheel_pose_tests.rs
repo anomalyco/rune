@@ -575,6 +575,7 @@ fn horizontal_inner_scroller_admits_vertical_pose_preserves_upload_prefix_loop_s
                         .w(180.0)
                         .h(24.0)
                         .scroll_x()
+                        .scroll_edge_fade(24.0)
                         .child(el().size(480.0, 24.0).fill(CARD_A));
                     let mut row_el = col().key(format!("r-{i}")).size(180.0, 32.0).child(inner);
                     if i == 0 {
@@ -679,9 +680,49 @@ fn horizontal_inner_scroller_admits_vertical_pose_preserves_upload_prefix_loop_s
         "wheel_only gate must not double-count NoArmedLayer already logged by route_wheel_*"
     );
 
-    // 5. After arming, vertical PoseOnly succeeds even with horizontal inner `.scroll_x()`.
+    // 5. After arming, vertical PoseOnly succeeds even with horizontal `.scroll_x().scroll_edge_fade(24.0)`.
     let _ = rt.frame(1.0 / 60.0);
     let _ = rt
         .present_arm_pose_headless([240, 190])
-        .expect("vertical virtual_rows with horizontal inner .scroll_x() must arm PoseOnly");
+        .expect("vertical virtual_rows with horizontal .scroll_x().scroll_edge_fade() must arm PoseOnly");
+
+    // 6. An invisible (`opacity == 0.0`) retained layer containing a cycle must refuse `loop_step`
+    //    instead of patching unrelated base instances when `bridge.shifts` is empty.
+    fn hidden_retained_view(_: &(), _: &mut Cx<()>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(el().key("base-a").size(40.0, 40.0).fill(CARD_A))
+            .child(
+                el().key("hidden-ret")
+                    .size(40.0, 40.0)
+                    .fill(CARD_B)
+                    .child(
+                        el().key("hidden-spin")
+                            .size(8.0, 8.0)
+                            .fill(CARD_A)
+                            .a11y_hidden()
+                            .cycle(crate::Cycle {
+                                period: 1.0,
+                                phase: 0.0,
+                                stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                                still: 0.5,
+                                fps: crate::Cycle::DISPLAY_RATE,
+                            }),
+                    )
+                    .retained_layer(
+                        RetainedLayerSpec::new(RetainedLayerId(42)).with_opacity(0.0),
+                    ),
+            )
+            .child(el().key("base-b").size(40.0, 40.0).fill(CARD_B))
+    }
+    let mut rt_hidden = Runtime::new((), hidden_retained_view, (200.0, 120.0), Env::new(true, 1.0));
+    rt_hidden.wall_start = Some(crate::time::now());
+    let _ = rt_hidden.frame(0.0);
+    rt_hidden.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(0.25));
+    assert_eq!(
+        rt_hidden.core_mut().loop_step(1.0 / 20.0),
+        Err("retained present"),
+        "invisible retained layer with captured cycle must fail closed on loop_step"
+    );
 }
