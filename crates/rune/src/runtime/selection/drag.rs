@@ -242,6 +242,7 @@ impl RuntimeCore {
         if shift || clicks != 1 {
             return false;
         }
+        self.fill_text_near_node(ji);
         let Some(sel) = self.point_in_input_selection(ji, x, y) else {
             return false;
         };
@@ -263,11 +264,12 @@ impl RuntimeCore {
     /// Computes the snapped drop-caret `(byte, affinity)` in `text_input` node `ji` for window
     /// point `(x, y)`.
     pub(in crate::runtime) fn input_drop_caret_at(
-        &self,
+        &mut self,
         ji: usize,
         x: f32,
         y: f32,
     ) -> Option<(usize, parley::Affinity)> {
+        self.fill_text_near_node(ji);
         let n = self.tree.nodes.get(ji)?;
         let inp = n.input.as_deref()?;
         let laid = n.text_layout()?;
@@ -282,7 +284,7 @@ impl RuntimeCore {
     /// hovering outside any editable field, over a read-only/disabled field, or back inside
     /// `source_sel` of `source_path`.
     fn text_drag_drop_target_at(
-        &self,
+        &mut self,
         x: f32,
         y: f32,
         source_path: &str,

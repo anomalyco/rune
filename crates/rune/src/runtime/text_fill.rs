@@ -102,8 +102,9 @@ impl types::TreeState {
 }
 
 impl RuntimeCore {
-    /// Shapes waiting paragraphs of each field for up to [`BUDGET`], the rows it drew last
-    /// first. True while some still wait, so another frame comes.
+    /// Shapes waiting paragraphs of each field for up to [`BUDGET`], prioritizing visible and
+    /// focused fields and rotating across waiting candidates so no field starves. True while some
+    /// still wait, so another frame comes.
     pub(super) fn fill_text(&mut self) -> bool {
         self.fill_text_within(BUDGET, None, TextFillScope::All)
     }
@@ -114,10 +115,29 @@ impl RuntimeCore {
         self.fill_text_within(std::time::Duration::MAX, Some(1.0), TextFillScope::All);
     }
 
-    /// Before an input action that reads text layout (a caret key, a press, a drag): shapes
-    /// waiting paragraphs within a window's height of the drawn rows only for `action`'s target
-    /// subtree or focused node, leaving unrelated off-target `by_line` blocks to background
-    /// [`BUDGET`] [`Self::fill_text`].
+    /// Before a targeted layout read (such as a post-dismiss secondary repost or text drag-drop
+    /// caret lookup): shapes waiting paragraphs within a window's height of the drawn rows only
+    /// inside `target`'s subtree.
+    pub(in crate::runtime) fn fill_text_near_node(&mut self, target: usize) {
+        if self.paint.text_rows.is_empty()
+            && self
+                .tree
+                .fresh_input_indices()
+                .is_some_and(|ix| ix.inputs.is_empty())
+        {
+            return;
+        }
+        self.fill_text_within(
+            std::time::Duration::MAX,
+            Some(1.0),
+            TextFillScope::Subtrees([Some(target), None]),
+        );
+    }
+
+    /// Before an input action that reads text layout (a caret key, a press, a drag, focus, field
+    /// menu, or touch handle drag): shapes waiting paragraphs within a window's height of the
+    /// drawn rows only for `action`'s target subtree or focused node, leaving unrelated off-target
+    /// `by_line` blocks to background [`BUDGET`] [`Self::fill_text`].
     pub(super) fn fill_text_near_for(&mut self, action: &Action) {
         let Some(scope) = self.text_fill_scope_for(action) else {
             return;
@@ -130,11 +150,14 @@ impl RuntimeCore {
             Action::Key { .. }
             | Action::KeyboardEdit { .. }
             | Action::Physical(..)
-            | Action::EditCommands(_) => {
+            | Action::EditCommands(_)
+            | Action::HandleDrag(..) => {
                 let fi = self.kbd.focused_index(&self.tree)?;
                 Some(TextFillScope::Subtrees([Some(fi), None]))
             }
-            Action::Press(path, ..)
+            Action::Focus(path, ..)
+            | Action::FieldMenu(path, ..)
+            | Action::Press(path, ..)
             | Action::DoublePress(path, ..)
             | Action::MiddlePress(path, ..)
             | Action::ModifiedPress(path, ..)
@@ -151,7 +174,6 @@ impl RuntimeCore {
                 let dst = self.tree.index_of_path(&drop.target_path);
                 (src.is_some() || dst.is_some()).then_some(TextFillScope::Subtrees([src, dst]))
             }
-            Action::SecondaryRepost { .. } => Some(TextFillScope::All),
             _ => None,
         }
     }
@@ -239,7 +261,11 @@ impl RuntimeCore {
         }
         let unwrapped = !spec.wrap;
         let p = p.clone();
-        let _text_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Text);
+        // Enter `FrameStage::Text` directly instead of `frame::profile::Scope(Phase::Text)` so
+        // nested `rune-text` shaping scopes unwind cleanly in `AttemptReducer` without
+        // double-accumulating `Phase::Text` wall time in `frame/profile.rs`.
+        let _text_stage =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
         if let Some((built, moved)) =
             self.text
                 .fill_paragraphs(&p, std::time::Duration::MAX, rows, 0.0)
@@ -264,7 +290,11 @@ impl RuntimeCore {
         reach: Option<f32>,
         scope: TextFillScope,
     ) -> bool {
-        let mut candidates: Vec<(usize, bool, (f32, f32))> = Vec::new();
+        // Candidate entry: `(node_idx, is_input, rows, priority_tier)`.
+        // Tier 0: visible painted nodes (`paint.text_rows`) and the focused node.
+        // Tier 1: unpainted off-screen waiting `input` nodes.
+        let focused = self.kbd.focused_index(&self.tree);
+        let mut candidates: Vec<(usize, bool, (f32, f32), u8)> = Vec::new();
         let mut needs_prune = false;
 
         for (&id, &rows) in &self.paint.text_rows {
@@ -287,7 +317,7 @@ impl RuntimeCore {
             let is_input = n.input.is_some();
             let eff_reach = effective_reach(is_input, rows, reach);
             if has_waiting_in_reach(p, rows, eff_reach) {
-                candidates.push((i, is_input, rows));
+                candidates.push((i, is_input, rows, 0));
             }
         }
 
@@ -303,7 +333,8 @@ impl RuntimeCore {
                 let rows = (0.0, 0.0);
                 let eff_reach = effective_reach(true, rows, reach);
                 if has_waiting_in_reach(p, rows, eff_reach) {
-                    candidates.push((i, true, rows));
+                    let tier = u8::from(Some(i) != focused);
+                    candidates.push((i, true, rows, tier));
                 }
             }
         } else {
@@ -320,12 +351,17 @@ impl RuntimeCore {
                 let rows = (0.0, 0.0);
                 let eff_reach = effective_reach(true, rows, reach);
                 if has_waiting_in_reach(p, rows, eff_reach) {
-                    candidates.push((i, true, rows));
+                    let tier = u8::from(Some(i) != focused);
+                    candidates.push((i, true, rows, tier));
                 }
             }
         }
 
+        let bounded = budget != std::time::Duration::MAX;
         if candidates.is_empty() {
+            if bounded {
+                self.paint.text_fill_cursor = 0;
+            }
             if needs_prune && !self.paint.text_rows.is_empty() {
                 self.prune_text_rows();
             }
@@ -333,15 +369,29 @@ impl RuntimeCore {
         }
 
         if candidates.len() > 1 {
-            candidates.sort_unstable_by_key(|&(i, _, _)| i);
+            candidates.sort_unstable_by_key(|&(i, _, _, tier)| (tier, Some(i) != focused, i));
+            if bounded {
+                let cursor = self.paint.text_fill_cursor;
+                let split = candidates.partition_point(|&(_, _, _, tier)| tier == 0);
+                let (front, back) = candidates.split_at_mut(split);
+                if front.len() > 1 {
+                    let shift = cursor % front.len();
+                    front.rotate_left(shift);
+                }
+                if back.len() > 1 {
+                    let shift = cursor % back.len();
+                    back.rotate_left(shift);
+                }
+            }
         }
 
-        let _text_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Text);
-        let started = (budget != std::time::Duration::MAX).then(crate::time::now);
+        let _text_stage =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
+        let started = bounded.then(crate::time::now);
         let mut more = false;
         let mut shaped_any = false;
 
-        for &(i, is_input, rows) in &candidates {
+        for &(i, is_input, rows, _) in &candidates {
             let rem_budget = if let Some(start) = started {
                 let elapsed = start.elapsed();
                 if shaped_any && elapsed >= budget {
@@ -398,6 +448,13 @@ impl RuntimeCore {
             }
         }
 
+        if bounded {
+            if more {
+                self.paint.text_fill_cursor = self.paint.text_fill_cursor.wrapping_add(1);
+            } else {
+                self.paint.text_fill_cursor = 0;
+            }
+        }
         if (shaped_any || needs_prune) && !self.paint.text_rows.is_empty() {
             self.prune_text_rows();
         }

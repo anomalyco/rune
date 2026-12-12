@@ -151,6 +151,9 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) node_caches: HashMap<NodeId, NodeCache>,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     pub(in crate::runtime) text_rows: HashMap<NodeId, (f32, f32)>,
+    /// Round-robin cursor rotated across waiting `text_fill` candidates when a budgeted pass
+    /// saturates, so an early or continuously-edited field cannot starve later visible fields.
+    pub(in crate::runtime) text_fill_cursor: usize,
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
     pub(in crate::runtime) text_quads: quads::TextQuads,
@@ -292,6 +295,7 @@ impl PaintState {
             cache_inside_scratch: BitVec::new(),
             node_caches: HashMap::default(),
             text_rows: HashMap::default(),
+            text_fill_cursor: 0,
             text_quads: quads::TextQuads::new(),
             gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),

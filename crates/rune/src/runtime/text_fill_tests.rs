@@ -94,17 +94,21 @@ fn two_doc_view(s: &DocState, _: &mut Cx<DocState>) -> El {
         .child(make_doc("wrap-b", "scroll-b", "doc-b"))
 }
 
+/// 300 short single-line ASCII lines (`< 260 px` wide so `AsciiLine::one_line` defers the middle
+/// interior beyond the 48-line eager head/tail).
 fn lazy_doc_state() -> DocState {
     DocState {
-        body: (0..220)
-            .map(|i| format!("line {i:03} plain ascii content for lazy paragraph fill"))
+        body: (0..300)
+            .map(|i| format!("line {i:03} ok"))
             .collect::<Vec<_>>()
             .join("\n"),
     }
 }
 
-#[test]
-fn fill_text_near_for_scopes_to_target_subtree_and_emits_text_stage() {
+/// Scrolls both `by_line` containers into their deferred interior (`> 48` eager leading lines,
+/// `< 252` trailing eager lines) and paints one frame so `paint.text_rows` holds the scrolled clip
+/// while the surrounding margin remains unshaped.
+fn setup_deferred_interior() -> Runtime<DocState> {
     let mut rt = Runtime::new(
         lazy_doc_state(),
         two_doc_view,
@@ -112,9 +116,28 @@ fn fill_text_near_for_scopes_to_target_subtree_and_emits_text_stage() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
+    for scroll_key in ["scroll-a", "scroll-b"] {
+        let id = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.named(scroll_key))
+            .unwrap()
+            .id;
+        rt.core_mut().scroll.scrolls.get_mut(&id).unwrap().offset = 1400.0;
+    }
+    // `fill_text()` runs before `build()` against the pre-scroll rows (inside eager lines 0..48),
+    // then `build()` shapes only the visible 100 pt clip at y = 1400 and leaves the 1-viewport
+    // margin around y = 1400 unshaped and waiting in `paint.text_rows`.
+    rt.frame(1.0 / 60.0);
+    rt
+}
 
-    // After frame 0, `build()` has populated `paint.text_rows` for both `by_line` docs while
-    // shaping only their visible clips, leaving margin paragraphs waiting inside `eff_reach`.
+#[test]
+fn fill_text_near_for_scopes_to_target_subtree_and_emits_text_stage() {
+    let mut rt = setup_deferred_interior();
+
     assert!(waiting_in_reach(&rt, "doc-a"));
     assert!(waiting_in_reach(&rt, "doc-b"));
     let a0 = shaped_count(&rt, "doc-a");
@@ -198,13 +221,9 @@ fn fill_text_near_for_scopes_to_target_subtree_and_emits_text_stage() {
 
 #[test]
 fn frame_emits_input_motion_and_nested_text_stages_and_skips_idle_text_fill() {
-    let mut rt = Runtime::new(
-        lazy_doc_state(),
-        two_doc_view,
-        (320.0, 240.0),
-        Env::new(true, 1.0),
-    );
-    rt.frame(0.0);
+    let mut rt = setup_deferred_interior();
+    assert!(waiting_in_reach(&rt, "doc-a"));
+    assert!(waiting_in_reach(&rt, "doc-b"));
 
     let events = Rc::new(RefCell::new(Vec::<(FrameStage, StageBoundary)>::new()));
     let sink = events.clone();
@@ -275,5 +294,39 @@ fn frame_emits_input_motion_and_nested_text_stages_and_skips_idle_text_fill() {
     assert!(
         !idle.iter().any(|&(s, _)| s == FrameStage::Text),
         "idle frame with no waiting in-reach paragraphs must not emit FrameStage::Text: {idle:?}"
+    );
+}
+
+#[test]
+fn budgeted_fill_text_rotates_cursor_so_later_visible_blocks_are_not_starved() {
+    let mut rt = setup_deferred_interior();
+    assert!(waiting_in_reach(&rt, "doc-a"));
+    assert!(waiting_in_reach(&rt, "doc-b"));
+    let a0 = shaped_count(&rt, "doc-a");
+    let b0 = shaped_count(&rt, "doc-b");
+
+    // A zero-duration budget simulates a saturated frame where the first candidate consumes the
+    // entire budget: frame 1 shapes `doc-a` and advances `text_fill_cursor`, so frame 2 rotates to
+    // `doc-b` and guarantees forward progress for later visible fields.
+    assert!(
+        rt.core_mut()
+            .fill_text_within(std::time::Duration::ZERO, None, TextFillScope::All)
+    );
+    let a1 = shaped_count(&rt, "doc-a");
+    let b1 = shaped_count(&rt, "doc-b");
+    assert!(a1 > a0, "first budgeted pass must advance doc-a");
+    assert_eq!(
+        b1, b0,
+        "zero budget stops before second candidate on pass 1"
+    );
+    assert_eq!(rt.core().paint.text_fill_cursor, 1);
+
+    assert!(
+        rt.core_mut()
+            .fill_text_within(std::time::Duration::ZERO, None, TextFillScope::All)
+    );
+    assert!(
+        shaped_count(&rt, "doc-b") > b1,
+        "second budgeted pass must rotate cursor and advance doc-b instead of starving it"
     );
 }

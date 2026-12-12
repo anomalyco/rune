@@ -458,30 +458,38 @@ impl RuntimeCore {
     }
 }
 
-/// Whether `action` reads a text's layout away from its caret: caret movement, a press or a
-/// drag. Text typed, deleted or composed at the caret doesn't.
-fn reads_text_layout(action: &Action) -> bool {
+fn key_reads_text_layout(ev: &KeyEvent) -> bool {
     use crate::Key;
+    match &ev.key {
+        Key::Text(_) | Key::Backspace | Key::Delete => ev.mods.cmd || ev.mods.ctrl || ev.mods.alt,
+        Key::Modifier { .. } => false,
+        _ => true,
+    }
+}
+
+/// Whether `action` reads a text's layout away from its caret: caret movement, a press, focus,
+/// field menu, handle drag, or text drag. Text typed, deleted or composed at the caret doesn't.
+fn reads_text_layout(action: &Action) -> bool {
     match action {
         Action::Key { ev, .. }
         | Action::KeyboardEdit {
             edit: app_ime::KeyboardEdit::Key(ev),
             ..
-        } => match &ev.key {
-            Key::Text(_) | Key::Backspace | Key::Delete => {
-                ev.mods.cmd || ev.mods.ctrl || ev.mods.alt
-            }
-            Key::Modifier { .. } => false,
-            _ => true,
-        },
-        Action::Physical(_, Some(fb), _) if fb.has_commands() => true,
-        Action::EditCommands(_) => true,
-        Action::Press(..)
+        } => key_reads_text_layout(ev),
+        Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _)
+            if fb.has_commands() || fb.key().is_some_and(key_reads_text_layout) =>
+        {
+            true
+        }
+        Action::EditCommands(_)
+        | Action::Focus(..)
+        | Action::FieldMenu(..)
+        | Action::HandleDrag(..)
+        | Action::Press(..)
         | Action::DoublePress(..)
         | Action::MiddlePress(..)
         | Action::ModifiedPress(..)
         | Action::SecondaryPress(..)
-        | Action::SecondaryRepost { .. }
         | Action::LongPress(..)
         | Action::LongPressDrag(..)
         | Action::Drag(..)
