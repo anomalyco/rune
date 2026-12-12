@@ -442,6 +442,13 @@ impl Host {
         self.idle = true;
         self.app.set_live_visible(visible);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
+        self.native_handle.set_shown(visible);
+        #[cfg(target_os = "windows")]
+        self.native_handle.set_win32_hwnd(&window);
+        #[cfg(target_os = "macos")]
+        let miniaturize_observer = self
+            .native_handle
+            .attach_macos_minimized(&window, panel.is_some());
         #[cfg(target_os = "linux")]
         if let Some(app_id) = self.app_id.as_deref() {
             crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
@@ -530,6 +537,7 @@ impl Host {
             mode: crate::window::macos::SurfaceMode::Gpu,
             _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
             _drop: drop_target,
+            _miniaturize: miniaturize_observer,
         };
         // Making the GPU and surface took part of the cloak's wait; the frame gets all of it.
         #[cfg(target_os = "windows")]
