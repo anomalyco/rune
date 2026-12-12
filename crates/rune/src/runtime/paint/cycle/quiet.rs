@@ -209,7 +209,11 @@ impl RuntimeCore {
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
-        self.sync_quiet_idle_upload_prefix(&patched, pre);
+        if self.paint.has_active_retained_layers() && !patched.is_empty() {
+            self.sync_loop_step_upload_prefix(&patched, None);
+        } else {
+            self.sync_quiet_idle_upload_prefix(&patched, pre);
+        }
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         let mut sources = 0u16;
         if self.motion.loops_active() {

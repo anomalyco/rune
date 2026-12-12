@@ -555,3 +555,221 @@ fn dot_cycle_30hz_substeps_certify_prefix_and_interior_spans_skip_body_on_ticks_
     }
     assert_eq!(disp.paint_keep_mismatches(), 0);
 }
+#[test]
+fn prefix_spine_descends_balanced_self_layer_and_rejects_non_pointwise_layer() {
+    struct SpineLayerScene {
+        tail: LiveText,
+        rotated: bool,
+    }
+
+    fn view(s: &SpineLayerScene, _: &mut Cx<SpineLayerScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        // `scroll` keeps the panel container itself non-keepable (`static_ok == false`), while
+        // `layer_opacity(0.92)` makes it a balanced in-place `SELF_LAYER` with 40 clean children.
+        let mut panel = col()
+            .key("panel")
+            .size(300.0, 260.0)
+            .fill(rgb(0.10, 0.12, 0.16))
+            .scroll(crate::ScrollSpec::default())
+            .layer_opacity(0.92);
+        if s.rotated {
+            panel = panel.rotate(0.25);
+        }
+        for i in 0..40usize {
+            panel = panel.child(
+                row()
+                    .key(format!("p-{i}"))
+                    .w_full()
+                    .h(4.0)
+                    .fill(rgb(0.16, 0.18, 0.25))
+                    .child(el().key(format!("pd-{i}")).size(3.0, 3.0).fill(rgb(0.4, 0.7, 0.9))),
+            );
+        }
+        let tail = text("seed")
+            .key("tail")
+            .size(160.0, 18.0)
+            .font(font)
+            .color(Color::WHITE)
+            .live_text(&s.tail);
+        col()
+            .key("root")
+            .size(320.0, 320.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(panel)
+            .child(tail)
+    }
+
+    let mut rt = Runtime::new(
+        SpineLayerScene {
+            tail: LiveText::new("a1"),
+            rotated: false,
+        },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    let prev = rt.instances.clone();
+    rt.state.tail.set("a2");
+    rt.frame(1.0 / 60.0);
+
+    let proof = rt
+        .upload_prefix_proof()
+        .expect("balanced SELF_LAYER spine must emit UploadPrefixProof");
+    assert!(
+        proof.prefix_len >= 80,
+        "prefix_len must descend through closed balanced SELF_LAYER panel (got {})",
+        proof.prefix_len
+    );
+    assert!(proof.prefix_has_layers);
+    assert!(same(&rt.instances[..proof.prefix_len], &prev[..proof.prefix_len]));
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+
+    // Rotated (non-in-place) SELF_LAYER fails closed on spine descent.
+    let mut rot = Runtime::new(
+        SpineLayerScene {
+            tail: LiveText::new("b1"),
+            rotated: true,
+        },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rot.set_paint_keep_strict(true);
+    rot.set_paint_keep_copies(true);
+    rot.frame(0.0);
+    rot.state.tail.set("b2");
+    rot.frame(1.0 / 60.0);
+    let rot_proof = rot.upload_prefix_proof().expect("proof record present");
+    assert!(
+        rot_proof.prefix_len < 16,
+        "rotated SELF_LAYER must fail closed on spine descent (got prefix_len={})",
+        rot_proof.prefix_len
+    );
+}
+
+#[test]
+fn retained_upload_prefix_certifies_suffix_and_interior_spans_past_early_spinner() {
+    use crate::present::{RetainedLayerId, RetainedLayerSpec};
+
+    const STOPS: &[(f32, f32)] = &[(0.0, 0.25), (0.5, 1.0), (1.0, 0.25)];
+
+    struct RetainedPrefixScene {
+        tail: LiveText,
+    }
+
+    fn block(prefix: &str, count: usize) -> El {
+        let mut c = col().key(prefix).w_full();
+        for i in 0..count {
+            c = c.child(
+                el().key(format!("{prefix}-{i}"))
+                    .size(16.0, 2.0)
+                    .fill(rgb(0.15 + (i % 4) as f32 * 0.05, 0.24, 0.44)),
+            );
+        }
+        c
+    }
+
+    fn view(s: &RetainedPrefixScene, _: &mut Cx<RetainedPrefixScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let spinner = el()
+            .key("early-spin")
+            .size(10.0, 10.0)
+            .fill(Color::WHITE)
+            .a11y_hidden()
+            .cycle(crate::Cycle {
+                period: 1.0,
+                phase: 0.0,
+                stops: STOPS,
+                still: 0.5,
+                fps: crate::Cycle::DISPLAY_RATE,
+            });
+        let retained_body = col()
+            .key("ret-layer")
+            .size(200.0, 170.0)
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9201)))
+            .child(block("ret-item", 80));
+        let tail = text("v0")
+            .key("tail")
+            .size(160.0, 16.0)
+            .font(font)
+            .color(Color::WHITE)
+            .live_text(&s.tail);
+        col()
+            .key("root")
+            .size(320.0, 420.0)
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(spinner)
+            .child(block("lead-clean", 40))
+            .child(retained_body)
+            .child(block("trail-clean", 40))
+            .child(tail)
+    }
+
+    let mut rt = Runtime::new(
+        RetainedPrefixScene {
+            tail: LiveText::new("v0"),
+        },
+        view,
+        (320.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    assert!(rt.core().has_active_retained_layers());
+    let prev1 = rt.instances.clone();
+
+    // 1. Same-length frame with early spinner ticking: prefix stops early, yet retained layer +
+    //    clean trailing suffix and clean leading interior block are certified (no 0% collapse).
+    rt.frame(1.0 / 60.0);
+    let p1 = rt
+        .upload_prefix_proof()
+        .expect("retained frame past early spinner must emit UploadPrefixProof");
+    assert_ne!(p1.base_stream_gen, 0, "must not collapse to base=(0,0,0)");
+    assert!(p1.prefix_len < 16, "early spinner stops prefix_len (got {})", p1.prefix_len);
+    assert!(
+        p1.suffix_len >= 120,
+        "retained layer (80) + trailing block (40) must certify as suffix_len (got {})",
+        p1.suffix_len
+    );
+    assert!(
+        p1.span_count >= 1,
+        "clean 40-instance block between spinner and z_slot must certify as interior clean_span"
+    );
+    assert!(p1.total_clean_instances() >= 160);
+    let suf1 = rt.instances.len() - p1.suffix_len;
+    assert!(same(&rt.instances[suf1..], &prev1[suf1..]));
+    for &sp in p1.clean_spans() {
+        assert!(same(
+            &rt.instances[sp.start as usize..sp.end as usize],
+            &prev1[sp.start as usize..sp.end as usize]
+        ));
+    }
+
+    // 2. Changed-length frame (tail text grows): suffix_len must stay 0 while interior clean_spans
+    //    still certifies both the 40-instance base block and the 80-instance unchanged retained layer.
+    let prev2 = rt.instances.clone();
+    rt.state.tail.set("v2-longer-streaming-tail");
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.instances.len(), prev2.len());
+    let p2 = rt
+        .upload_prefix_proof()
+        .expect("changed-length retained frame must emit UploadPrefixProof");
+    assert_ne!(p2.base_stream_gen, 0);
+    assert_eq!(p2.suffix_len, 0);
+    assert!(
+        p2.span_count >= 2,
+        "expected clean_spans for base block + retained layer, got {}",
+        p2.span_count
+    );
+    assert!(p2.total_clean_instances() >= 120);
+    for &sp in p2.clean_spans() {
+        assert!(same(
+            &rt.instances[sp.start as usize..sp.end as usize],
+            &prev2[sp.start as usize..sp.end as usize]
+        ));
+    }
+}

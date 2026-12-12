@@ -288,3 +288,189 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
             >= 4
     );
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn retained_direct_slide_mirrors_in_place_and_non_direct_fails_closed() {
+    use crate::present::{RetainedLayerId, RetainedLayerSpec};
+
+    struct SlideRetainedScene {
+        opacity: f32,
+        translate_x: f32,
+        layer_id: u64,
+    }
+
+    fn view(s: &SlideRetainedScene, _: &mut Cx<SlideRetainedScene>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        let w = 30.0f32;
+        let spec = |a: f32, b: f32| {
+            rune_motion::LoopSpec::slide(1.0, [a, 0.0], [b, 0.0])
+                .easing(rune_motion::Easing::LINEAR)
+        };
+        let lit = el()
+            .key("lit")
+            .absolute(0.0, 0.0)
+            .w(w)
+            .h_full()
+            .looping(spec(1.0, -52.0 / w))
+            .child(
+                crate::text("Working")
+                    .font(font)
+                    .color(Color::WHITE)
+                    .absolute(0.0, 0.0),
+            );
+        let sheen = el()
+            .key("sheen")
+            .absolute(0.0, 0.0)
+            .w(w)
+            .h_full()
+            .clip_fade(w / 2.0, 0.0, w / 2.0, 0.0)
+            .looping(spec(-1.0, 52.0 / w))
+            .child(lit);
+        let label = crate::row()
+            .key("label-row")
+            .child(
+                crate::text("Working")
+                    .key("label")
+                    .font(font)
+                    .color(Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.4,
+                    }),
+            )
+            .child(sheen);
+        let mut ret_spec = RetainedLayerSpec::new(RetainedLayerId(s.layer_id));
+        if (s.opacity - 1.0).abs() > 1e-4 {
+            ret_spec = ret_spec.with_opacity(s.opacity);
+        }
+        if s.translate_x != 0.0 {
+            ret_spec = ret_spec.with_translation(rune_motion::Vec2::new(s.translate_x, 0.0));
+        }
+        el().w_full().h_full().fill(Color::BLACK).child(
+            el().key("ret")
+                .absolute(20.0, 20.0)
+                .size(180.0, 40.0)
+                .retained_layer(ret_spec)
+                .child(label),
+        )
+    }
+
+    // 1. Stationary Direct retained capture unblocks `loop_step` for its `Slide` window,
+    //    stays bit-identical to ordinary frames, and mirrors updated clip/fade into retained content.
+    let mut checked = Runtime::new(
+        SlideRetainedScene {
+            opacity: 1.0,
+            translate_x: 0.0,
+            layer_id: 9101,
+        },
+        view,
+        (260.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    assert!(checked.frame(0.0));
+    assert!(checked.core().has_active_retained_layers());
+    assert!(
+        !checked.core().paint.keep.cycles.retained_conflict,
+        "stationary Direct retained Slide must not set retained_conflict"
+    );
+    assert!(!checked.core().paint.keep.cycles.slides.is_empty());
+
+    let step_dt = 1.0 / 30.0;
+    for step in 1..=4 {
+        let err = checked
+            .core_mut()
+            .loop_step_checked(step_dt)
+            .expect_err("checked mode defers to ordinary frame");
+        assert_eq!(err, "checked against an ordinary frame", "step {step}");
+        checked.frame(step_dt);
+        let (differ, worst) = checked
+            .core_mut()
+            .loop_checked()
+            .expect("loop_checked result");
+        assert_eq!(
+            differ, 0,
+            "step {step}: retained Direct Slide loop_step diverged (worst={worst})"
+        );
+    }
+
+    let mut live = Runtime::new(
+        SlideRetainedScene {
+            opacity: 1.0,
+            translate_x: 0.0,
+            layer_id: 9102,
+        },
+        view,
+        (260.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    live.wall_start = Some(crate::time::now());
+    assert!(live.frame(0.0));
+    let slide_range = live.core().paint.keep.cycles.slides[0].instances.clone();
+    assert!(!slide_range.is_empty());
+    let before_hash = live
+        .core()
+        .paint
+        .present
+        .as_deref()
+        .expect("bridge present")
+        .contents[0]
+        .content_hash;
+    live.wall_start = Some(crate::time::now() - Duration::from_secs_f64(0.15));
+    let patched = live
+        .core_mut()
+        .loop_step(step_dt)
+        .expect("stationary Direct retained Slide must succeed in loop_step");
+    assert!(
+        !patched.is_empty(),
+        "loop_step must patch the retained Slide instances"
+    );
+    let bridge = live
+        .core()
+        .paint
+        .present
+        .as_deref()
+        .expect("bridge still present");
+    let content = &bridge.contents[0];
+    assert_ne!(
+        content.content_hash, before_hash,
+        "mirrored Slide clip/fade updates must advance retained content_hash"
+    );
+    let comp_start = bridge.composited_offset_for_capture(content.z_slot, 0);
+    for comp_idx in slide_range {
+        let local = comp_idx - comp_start;
+        assert_eq!(
+            bytemuck::bytes_of(&content.instances[local]),
+            bytemuck::bytes_of(&live.instances[comp_idx]),
+            "mirrored retained instance {local} must match patched composited clip/fade"
+        );
+    }
+
+    // 2. Non-Direct (IsolatedGroup opacity < 1.0) and translated Direct captures fail closed.
+    for (label, opacity, translate_x, layer_id) in [
+        ("isolated", 0.6, 0.0, 9103),
+        ("translated", 1.0, 12.0, 9104),
+    ] {
+        let mut rt = Runtime::new(
+            SlideRetainedScene {
+                opacity,
+                translate_x,
+                layer_id,
+            },
+            view,
+            (260.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        assert!(rt.frame(0.0));
+        assert!(rt.core().has_active_retained_layers());
+        assert!(
+            rt.core().paint.keep.cycles.retained_conflict,
+            "{label}: non-stationary or non-Direct retained Slide must fail closed"
+        );
+        assert_eq!(
+            rt.core_mut().loop_step_checked(step_dt).unwrap_err(),
+            "retained present",
+            "{label}: loop_step must decline"
+        );
+    }
+}
