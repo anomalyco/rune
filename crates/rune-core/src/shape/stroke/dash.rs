@@ -17,6 +17,15 @@ pub(super) struct DashPieceRange {
     pub(super) dot_dir: [f64; 2],
 }
 
+/// Outcome of streaming SVG 2 / Canvas 2D dashes along a single open straight segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DashStraightOutcome {
+    /// Draw the segment undashed (invalid pattern or segment budget cap).
+    Solid,
+    /// Pattern produced zero ink or finished emitting all dash segments into `on_segment`.
+    Done,
+}
+
 /// Outcome of dashing a polyline into [`DashScratch`].
 #[derive(Clone, Copy)]
 pub(super) enum DashOutcome {
@@ -226,6 +235,19 @@ pub(super) fn dash_polyline_into(
                 if rem <= DASH_EPS {
                     return DashOutcome::Solid;
                 }
+                if !dash_idx.is_multiple_of(2)
+                    && let Some(start) = cur_start.take()
+                {
+                    if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
+                        return DashOutcome::Solid;
+                    }
+                    let len = (out.pts.len() as u32) - start;
+                    if len >= 2 {
+                        out.pieces.push(DashPieceRange { start, len, closed: false, dot_dir: dir });
+                    } else {
+                        out.pts.truncate(start as usize);
+                    }
+                }
                 continue;
             }
 
@@ -327,6 +349,161 @@ pub(super) fn dash_polyline_into(
     }
 
     if out.pieces.is_empty() { DashOutcome::Empty } else { DashOutcome::Pieces }
+}
+
+/// Streams SVG 2 / Canvas 2D dash endpoints for a single open straight segment directly into
+/// `on_segment` without touching `DashScratch` or allocating on the heap.
+///
+/// Mirrors [`dash_polyline_into`] on every edge case (modulo-wrapped `offset`, zero-length
+/// `Round` dots including trailing dots at `p1`, zero-length gaps merging adjacent dashes, and
+/// `MAX_STROKE_DASH_SEGMENTS` solid fallback). Caller must ensure `p0` and `p1` are finite and
+/// `cap != LineCap::Square`.
+pub(super) fn dash_straight_segment(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    dash: &[f32],
+    offset: f32,
+    cap: LineCap,
+    on_segment: &mut impl FnMut([f32; 2], [f32; 2]),
+) -> DashStraightOutcome {
+    if dash.len() < 2 || !dash.len().is_multiple_of(2) || !offset.is_finite() {
+        return DashStraightOutcome::Solid;
+    }
+    let period: f64 = dash.iter().map(|&v| f64::from(v)).sum();
+    if !period.is_finite() || period <= 0.0 {
+        return DashStraightOutcome::Solid;
+    }
+    let all_on_zero = dash.iter().step_by(2).all(|&v| v == 0.0);
+    if all_on_zero && cap == LineCap::Butt {
+        return DashStraightOutcome::Done;
+    }
+
+    let (x0, y0) = (f64::from(p0[0]), f64::from(p0[1]));
+    let (x1, y1) = (f64::from(p1[0]), f64::from(p1[1]));
+    let anchor = [x0.min(x1) + (x0.max(x1) - x0.min(x1)) * 0.5, y0.min(y1) + (y0.max(y1) - y0.min(y1)) * 0.5];
+    let a = [x0 - anchor[0], y0 - anchor[1]];
+    let b = [x1 - anchor[0], y1 - anchor[1]];
+    let edge_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if !edge_len.is_finite() {
+        return DashStraightOutcome::Solid;
+    }
+
+    let (mut dash_idx, mut rem) = initial_dash_state(dash, period, f64::from(offset));
+    if edge_len <= DASH_EPS {
+        if dash_idx.is_multiple_of(2) && cap != LineCap::Butt {
+            on_segment(p0, p0);
+        }
+        return DashStraightOutcome::Done;
+    }
+
+    let est_segments = (edge_len / period) * (dash.len() / 2) as f64;
+    if !est_segments.is_finite() || est_segments > MAX_STROKE_DASH_SEGMENTS as f64 {
+        return if all_on_zero && cap == LineCap::Butt {
+            DashStraightOutcome::Done
+        } else {
+            DashStraightOutcome::Solid
+        };
+    }
+
+    let mut walked = 0.0f64;
+    let mut cur_start: Option<[f64; 2]> = None;
+    let mut cur_end = a;
+    let mut pieces = 0usize;
+
+    while walked < edge_len - DASH_EPS {
+        let is_on = dash_idx.is_multiple_of(2);
+        if rem <= DASH_EPS {
+            let mut zero_guard = 0usize;
+            while rem <= DASH_EPS && zero_guard < dash.len() {
+                if dash_idx.is_multiple_of(2) && cur_start.is_none() && cap != LineCap::Butt {
+                    if pieces >= MAX_STROKE_DASH_SEGMENTS {
+                        return DashStraightOutcome::Solid;
+                    }
+                    let pt = lerp2(a, b, walked / edge_len);
+                    let w = [(pt[0] + anchor[0]) as f32, (pt[1] + anchor[1]) as f32];
+                    on_segment(w, w);
+                    pieces += 1;
+                }
+                dash_idx = (dash_idx + 1) % dash.len();
+                rem = f64::from(dash[dash_idx]);
+                zero_guard += 1;
+            }
+            if rem <= DASH_EPS {
+                return DashStraightOutcome::Solid;
+            }
+            if !dash_idx.is_multiple_of(2)
+                && let Some(s) = cur_start.take()
+            {
+                if pieces >= MAX_STROKE_DASH_SEGMENTS {
+                    return DashStraightOutcome::Solid;
+                }
+                if dist2_sq(s, cur_end) > DASH_EPS * DASH_EPS {
+                    let wa = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
+                    let wb = [(cur_end[0] + anchor[0]) as f32, (cur_end[1] + anchor[1]) as f32];
+                    on_segment(wa, wb);
+                    pieces += 1;
+                }
+            }
+            continue;
+        }
+
+        let step = rem.min(edge_len - walked);
+        let p0_step = lerp2(a, b, walked / edge_len);
+        let p1_step = lerp2(a, b, (walked + step) / edge_len);
+        if is_on {
+            if cur_start.is_none() {
+                cur_start = Some(p0_step);
+                cur_end = p0_step;
+            }
+            if dist2_sq(cur_end, p1_step) > DASH_EPS * DASH_EPS {
+                cur_end = p1_step;
+            }
+        }
+        walked += step;
+        rem -= step;
+
+        if rem <= DASH_EPS {
+            let finished_on = is_on;
+            dash_idx = (dash_idx + 1) % dash.len();
+            rem = f64::from(dash[dash_idx]);
+            if finished_on
+                && rem > DASH_EPS
+                && let Some(s) = cur_start.take()
+            {
+                if pieces >= MAX_STROKE_DASH_SEGMENTS {
+                    return DashStraightOutcome::Solid;
+                }
+                if dist2_sq(s, cur_end) > DASH_EPS * DASH_EPS {
+                    let wa = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
+                    let wb = [(cur_end[0] + anchor[0]) as f32, (cur_end[1] + anchor[1]) as f32];
+                    on_segment(wa, wb);
+                    pieces += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(s) = cur_start.take() {
+        if dist2_sq(s, cur_end) > DASH_EPS * DASH_EPS {
+            if pieces >= MAX_STROKE_DASH_SEGMENTS {
+                return DashStraightOutcome::Solid;
+            }
+            let wa = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
+            let wb = [(cur_end[0] + anchor[0]) as f32, (cur_end[1] + anchor[1]) as f32];
+            on_segment(wa, wb);
+        }
+    } else if dash_idx.is_multiple_of(2)
+        && rem <= DASH_EPS
+        && f64::from(dash[dash_idx]) <= DASH_EPS
+        && cap != LineCap::Butt
+        && pieces < MAX_STROKE_DASH_SEGMENTS
+    {
+        // Trailing zero-length dash dot landing on the exact end of the segment.
+        let wb = [(b[0] + anchor[0]) as f32, (b[1] + anchor[1]) as f32];
+        on_segment(wb, wb);
+    }
+
+    DashStraightOutcome::Done
 }
 
 /// Resolves `(dash_index, remaining_in_interval)` for `offset` wrapped modulo `period`.

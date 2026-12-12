@@ -4,13 +4,13 @@
 use std::f64::consts::SQRT_2;
 
 use super::contours::triangulate_snapped_contours;
-use super::dash::{DashOutcome, dash_polyline_into};
+use super::dash::{DashOutcome, DashStraightOutcome, dash_polyline_into, dash_straight_segment};
 use super::hybrid::try_expand_hybrid_ribbon;
 use super::joins::{cluster_aabbs_into, f32_ulp_at};
-use super::ribbon::{DirectOutcome, try_expand_direct_ribbon, with_stroke_scratch};
+use super::ribbon::{DirectOutcome, RibbonScratch, try_expand_direct_ribbon, with_stroke_scratch};
 use super::{
-    LineCap, LineJoin, MAX_MITER_LIMIT, MAX_STROKE_COORD, MAX_STROKE_SPAN, MAX_STROKE_WIDTH,
-    StrokeStyle, expand_piece_contours,
+    DASH_EPS, GEOM_EPS, LineCap, LineJoin, MAX_MITER_LIMIT, MAX_STROKE_COORD, MAX_STROKE_SPAN,
+    MAX_STROKE_WIDTH, StrokeStyle, expand_piece_contours,
 };
 
 /// Which expansion path handled a stroke (used by tests to verify direct/hybrid fast paths).
@@ -87,72 +87,20 @@ pub(super) fn expand_stroke_into_impl(
 
         match dashed {
             DashOutcome::Empty => ExpandMode::Planar,
-            DashOutcome::Solid => {
-                match try_expand_direct_ribbon(
-                    &scratch.local, closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
-                ) {
-                    DirectOutcome::Done => {
-                        append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
-                        return ExpandMode::Direct;
-                    }
-                    DirectOutcome::NeedHybrid { failed_seg } => {
-                        if let Some(res) = try_expand_hybrid_ribbon(
-                            closed, anchor, hw, style.cap, style.join, miter_limit, failed_seg, &mut scratch.ribbon,
-                        ) {
-                            append_direct_world_mesh(
-                                &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
-                            );
-                            return ExpandMode::Hybrid {
-                                direct_segs: res.direct_segs,
-                                patch_segs: res.patch_segs,
-                            };
-                        }
-                    }
-                    DirectOutcome::Fallback => {}
-                }
-                let raw = expand_piece_contours(
-                    &scratch.local, closed, [1.0, 0.0], hw, style.cap, style.join, miter_limit,
-                );
-                if !raw.is_empty() && !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
-                    return ExpandMode::Planar;
-                }
-                ExpandMode::Planar
-            }
+            DashOutcome::Solid => expand_single_piece_into(
+                &scratch.local, closed, [1.0, 0.0], anchor, hw, style.cap, style.join, miter_limit,
+                &mut scratch.ribbon, out_verts, out_tris,
+            )
+            .unwrap_or(ExpandMode::Planar),
             DashOutcome::Pieces => {
                 if scratch.dash.pieces.len() == 1 {
                     let p = scratch.dash.pieces[0];
                     let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
-                    match try_expand_direct_ribbon(
-                        pts, p.closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
-                    ) {
-                        DirectOutcome::Done => {
-                            append_direct_world_mesh(
-                                &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
-                            );
-                            return ExpandMode::Direct;
-                        }
-                        DirectOutcome::NeedHybrid { failed_seg } => {
-                            if let Some(res) = try_expand_hybrid_ribbon(
-                                p.closed, anchor, hw, style.cap, style.join, miter_limit, failed_seg, &mut scratch.ribbon,
-                            ) {
-                                append_direct_world_mesh(
-                                    &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
-                                );
-                                return ExpandMode::Hybrid {
-                                    direct_segs: res.direct_segs,
-                                    patch_segs: res.patch_segs,
-                                };
-                            }
-                        }
-                        DirectOutcome::Fallback => {}
-                    }
-                    let raw = expand_piece_contours(
-                        pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit,
-                    );
-                    if !raw.is_empty() && !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
-                        return ExpandMode::Planar;
-                    }
-                    return ExpandMode::Planar;
+                    return expand_single_piece_into(
+                        pts, p.closed, p.dot_dir, anchor, hw, style.cap, style.join, miter_limit,
+                        &mut scratch.ribbon, out_verts, out_tris,
+                    )
+                    .unwrap_or(ExpandMode::Planar);
                 }
 
                 // Conservative bound for every piece's expanded silhouette so disjoint dashes stay
@@ -235,6 +183,305 @@ pub(super) fn expand_stroke_into_impl(
             }
         }
     })
+}
+
+/// Expands one dash or solid piece via direct ribbon, localized hybrid patching, or snapped
+/// contour triangulation. Returns `None` if fallback triangulation failed closed.
+#[allow(clippy::too_many_arguments)]
+fn expand_single_piece_into(
+    pts: &[[f64; 2]],
+    closed: bool,
+    dot_dir: [f64; 2],
+    anchor: [f64; 2],
+    hw: f64,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f64,
+    ribbon: &mut RibbonScratch,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) -> Option<ExpandMode> {
+    match try_expand_direct_ribbon(pts, closed, anchor, hw, cap, join, miter_limit, ribbon) {
+        DirectOutcome::Done => {
+            append_direct_world_mesh(&ribbon.verts, &ribbon.tris, out_verts, out_tris);
+            return Some(ExpandMode::Direct);
+        }
+        DirectOutcome::NeedHybrid { failed_seg } => {
+            if let Some(res) = try_expand_hybrid_ribbon(
+                closed, anchor, hw, cap, join, miter_limit, failed_seg, ribbon,
+            ) {
+                append_direct_world_mesh(&ribbon.verts, &ribbon.tris, out_verts, out_tris);
+                return Some(ExpandMode::Hybrid {
+                    direct_segs: res.direct_segs,
+                    patch_segs: res.patch_segs,
+                });
+            }
+        }
+        DirectOutcome::Fallback => {}
+    }
+    let raw = expand_piece_contours(pts, closed, dot_dir, hw, cap, join, miter_limit);
+    if !raw.is_empty() && !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
+        return None;
+    }
+    Some(ExpandMode::Planar)
+}
+
+/// Returns `Some((start, end))` when an open multi-vertex piece is a single strictly forward
+/// collinear segment (no corners or 180° reversals), matching [`super::joins::collapse_collinear_vertices`].
+fn collinear_straight_endpoints(pts: &[[f64; 2]]) -> Option<([f64; 2], [f64; 2])> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let first = pts[0];
+    let last = *pts.last()?;
+    let chord = [last[0] - first[0], last[1] - first[1]];
+    let chord_len = chord[0].hypot(chord[1]);
+    if chord_len <= GEOM_EPS {
+        return None;
+    }
+    let dir = [chord[0] / chord_len, chord[1] / chord_len];
+    let mut prev = first;
+    for &p in &pts[1..] {
+        let seg = [p[0] - prev[0], p[1] - prev[1]];
+        let seg_len = seg[0].hypot(seg[1]);
+        if seg_len > GEOM_EPS {
+            let u = [seg[0] / seg_len, seg[1] / seg_len];
+            let cross = (dir[0] * u[1] - dir[1] * u[0]).abs();
+            let dot = dir[0] * u[0] + dir[1] * u[1];
+            if cross > GEOM_EPS || dot <= 0.0 {
+                return None;
+            }
+        }
+        let perp = ((p[0] - first[0]) * dir[1] - (p[1] - first[1]) * dir[0]).abs();
+        if perp > 1e-6 {
+            return None;
+        }
+        prev = p;
+    }
+    Some((first, last))
+}
+
+#[inline]
+fn polyline_is_zero_length(pts: &[[f64; 2]], closed: bool) -> bool {
+    let n = pts.len();
+    let edge_count = if closed { n } else { n.saturating_sub(1) };
+    let mut total = 0.0f64;
+    for i in 0..edge_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let d = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if !d.is_finite() {
+            return false;
+        }
+        total += d;
+        if total > DASH_EPS {
+            return false;
+        }
+    }
+    true
+}
+
+/// Splits an opaque dashed `Butt`/`Round` stroke into straight `KIND_SEGMENT` endpoints via
+/// `on_segment` and expands only corner-crossing pieces requiring non-round joins into
+/// `out_verts` / `out_tris`.
+///
+/// Returns `false` when an open 2-point segment fell back to solid (invalid pattern or
+/// `MAX_STROKE_DASH_SEGMENTS` cap), so the caller can truncate any segments emitted so far and
+/// emit the single solid segment instead.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expand_opaque_dashed_stroke_into_impl(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    dash_array: &[f32],
+    dash_offset: f32,
+    mut on_segment: impl FnMut([f32; 2], [f32; 2]),
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) -> bool {
+    out_verts.clear();
+    out_tris.clear();
+    if points.len() < 2
+        || cap == LineCap::Square
+        || !width.is_finite()
+        || width <= 0.0
+        || width > MAX_STROKE_WIDTH
+    {
+        return true;
+    }
+
+    // Zero-scratch hot path for open 2-point straight lines: no corners, no wrap-around, no TLS.
+    if !closed && points.len() == 2 {
+        let (p0, p1) = (points[0], points[1]);
+        if !p0[0].is_finite()
+            || !p0[1].is_finite()
+            || !p1[0].is_finite()
+            || !p1[1].is_finite()
+            || p0[0].abs() > MAX_STROKE_COORD
+            || p0[1].abs() > MAX_STROKE_COORD
+            || p1[0].abs() > MAX_STROKE_COORD
+            || p1[1].abs() > MAX_STROKE_COORD
+        {
+            return true;
+        }
+        let (x0, y0) = (f64::from(p0[0]), f64::from(p0[1]));
+        let (x1, y1) = (f64::from(p1[0]), f64::from(p1[1]));
+        let span = (x0.max(x1) - x0.min(x1)).max(y0.max(y1) - y0.min(y1));
+        if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
+            return true;
+        }
+        return match dash_straight_segment(p0, p1, dash_array, dash_offset, cap, &mut on_segment) {
+            DashStraightOutcome::Done => true,
+            DashStraightOutcome::Solid => false,
+        };
+    }
+
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in points {
+        if !x.is_finite()
+            || !y.is_finite()
+            || x.abs() > MAX_STROKE_COORD
+            || y.abs() > MAX_STROKE_COORD
+        {
+            return true;
+        }
+        let (fx, fy) = (f64::from(x), f64::from(y));
+        min_x = min_x.min(fx);
+        max_x = max_x.max(fx);
+        min_y = min_y.min(fy);
+        max_y = max_y.max(fy);
+    }
+    let span = (max_x - min_x).max(max_y - min_y);
+    if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
+        return true;
+    }
+
+    let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
+    let hw = f64::from(width) * 0.5;
+    let miter_limit = f64::from(miter_limit.clamp(1.0, MAX_MITER_LIMIT));
+    let round_join_ok = cap == LineCap::Round && join == LineJoin::Round;
+
+    with_stroke_scratch(|scratch| {
+        scratch.local.clear();
+        scratch.local.reserve(points.len());
+        for &[x, y] in points {
+            scratch.local.push([f64::from(x) - anchor[0], f64::from(y) - anchor[1]]);
+        }
+
+        let dashed = if dash_array.is_empty() {
+            DashOutcome::Solid
+        } else {
+            dash_polyline_into(
+                &scratch.local, closed, dash_array, dash_offset, cap, &mut scratch.dash,
+            )
+        };
+
+        match dashed {
+            DashOutcome::Empty => {}
+            DashOutcome::Solid => {
+                if polyline_is_zero_length(&scratch.local, closed) {
+                    if cap == LineCap::Round {
+                        on_segment(points[0], points[0]);
+                    }
+                    return;
+                }
+                if !closed
+                    && let Some((s, e)) = collinear_straight_endpoints(&scratch.local)
+                {
+                    let a = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
+                    let b = [(e[0] + anchor[0]) as f32, (e[1] + anchor[1]) as f32];
+                    on_segment(a, b);
+                    return;
+                }
+                if round_join_ok {
+                    let first = points[0];
+                    let mut prev = first;
+                    for &next in &points[1..] {
+                        on_segment(prev, next);
+                        prev = next;
+                    }
+                    if closed {
+                        on_segment(prev, first);
+                    }
+                    return;
+                }
+                let _ = expand_single_piece_into(
+                    &scratch.local,
+                    closed,
+                    [1.0, 0.0],
+                    anchor,
+                    hw,
+                    cap,
+                    join,
+                    miter_limit,
+                    &mut scratch.ribbon,
+                    out_verts,
+                    out_tris,
+                );
+            }
+            DashOutcome::Pieces => {
+                for &p in &scratch.dash.pieces {
+                    let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
+                    if pts.len() == 1 {
+                        if cap == LineCap::Round {
+                            let pt = [(pts[0][0] + anchor[0]) as f32, (pts[0][1] + anchor[1]) as f32];
+                            on_segment(pt, pt);
+                        }
+                        continue;
+                    }
+                    if pts.len() == 2 && !p.closed {
+                        let a = [(pts[0][0] + anchor[0]) as f32, (pts[0][1] + anchor[1]) as f32];
+                        let b = [(pts[1][0] + anchor[0]) as f32, (pts[1][1] + anchor[1]) as f32];
+                        on_segment(a, b);
+                        continue;
+                    }
+                    if !p.closed
+                        && let Some((s, e)) = collinear_straight_endpoints(pts)
+                    {
+                        let a = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
+                        let b = [(e[0] + anchor[0]) as f32, (e[1] + anchor[1]) as f32];
+                        on_segment(a, b);
+                        continue;
+                    }
+                    if round_join_ok {
+                        let first = [(pts[0][0] + anchor[0]) as f32, (pts[0][1] + anchor[1]) as f32];
+                        let mut prev = first;
+                        for &[x, y] in &pts[1..] {
+                            let next = [(x + anchor[0]) as f32, (y + anchor[1]) as f32];
+                            on_segment(prev, next);
+                            prev = next;
+                        }
+                        if p.closed {
+                            on_segment(prev, first);
+                        }
+                        continue;
+                    }
+                    if expand_single_piece_into(
+                        pts,
+                        p.closed,
+                        p.dot_dir,
+                        anchor,
+                        hw,
+                        cap,
+                        join,
+                        miter_limit,
+                        &mut scratch.ribbon,
+                        out_verts,
+                        out_tris,
+                    )
+                    .is_none()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    true
 }
 
 /// Appends already-verified world-space ribbon vertices and triangles into output buffers.
