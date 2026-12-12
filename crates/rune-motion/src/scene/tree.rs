@@ -48,8 +48,15 @@ impl Scene {
     /// difference from [`presented`](Self::presented) is the motion still in flight. Only a
     /// node whose [`Presented::flags`] has `ANIMATED` or `ANCESTOR_ANIMATED` can be moving.
     pub fn rest(&self, id: NodeId) -> Option<Rect> {
-        let r = &self.rests[self.slot(id)?];
-        r.moving.then(|| snap_rect(r.rect(), self.store.pixel_scale()))
+        let i = self.slot(id)?;
+        let r = &self.rests[i];
+        if !r.moving {
+            return None;
+        }
+        let n = &self.nodes[i];
+        let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
+        let target = snap_rect(r.rect(), self.presented_scale);
+        (target != snap_rect(shown, self.presented_scale)).then_some(target)
     }
     /// Unquantized root-space presented horizontal origin (points) accumulated in `f64`.
     pub fn exact_x_f64(&self, id: NodeId) -> Option<f64> {

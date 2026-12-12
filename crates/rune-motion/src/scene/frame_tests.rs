@@ -421,3 +421,80 @@ fn exact_scroll_pose_and_exact_rest_with_y_f64_match_individual_queries() {
     assert_eq!(scene.exact_scroll_pose(anchored_child), None);
     assert_eq!(scene.exact_rest_with_y_f64(anchored_child), None);
 }
+
+#[test]
+fn rest_omits_same_grid_cell_deltas_while_preserving_exact_rest_and_multi_cell_motion() {
+    let mut scene = Scene::new();
+    scene.set_pixel_scale(2.0);
+    let id = NodeId(1);
+    scene.insert(id, NodeSpec::new(Rect::new(0.0, 200.0, 400.0, 50.0)), Mount::Initial);
+    scene.frame_at(0.0);
+
+    // Animate by +1.0 pt on a 1.0 s linear tween so we can sample exact sub-grid and >= 1-cell
+    // residuals without spring early-settling.
+    scene.animate(id, prop::OFFSET, Vec2::new(0.0, 1.0), Curve::linear(1.0));
+    let target = Rect::new(0.0, 201.0, 400.0, 50.0);
+
+    // At 2x scale one grid cell is 1/128 pt (0.0078125).
+    // 1. Exactly 1 grid cell away: presented and target land on distinct grid cells.
+    scene.frame_at(127.0 / 128.0);
+    assert_eq!(scene.presented(id).unwrap().rect, Rect::new(0.0, 200.0 + 127.0 / 128.0, 400.0, 50.0));
+    assert_eq!(scene.rest(id), Some(target));
+    assert_eq!(scene.exact_rest(id), Some(target));
+
+    // 2. Within half a grid cell (0.002 pt): both snap to the exact same presented cell.
+    scene.frame_at(0.998);
+    assert_eq!(scene.presented(id).unwrap().rect, target);
+    assert_eq!(scene.rest(id), None);
+    assert_eq!(scene.exact_rest(id), Some(target));
+    assert_ne!(scene.exact_rect(id).unwrap(), target);
+
+    // 3. Single f32 ULP below 201.0 (1/65536 pt): rest() reports no motion, exact_rest() keeps it.
+    scene.frame_at(1.0 - 1.0 / 65_536.0);
+    assert_eq!(scene.presented(id).unwrap().rect, target);
+    assert_eq!(scene.rest(id), None);
+    assert_eq!(scene.exact_rest(id), Some(target));
+    assert_eq!(scene.exact_rect(id).unwrap().y, 201.0f32 - (1.0f32 / 65_536.0));
+}
+
+#[test]
+fn rest_uses_last_presented_pixel_scale_and_snaps_fractional_targets() {
+    let mut scene = Scene::new();
+    scene.set_pixel_scale(1.0);
+    let id = NodeId(1);
+    scene.insert(id, NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 20.0)), Mount::Initial);
+    scene.frame_at(0.0);
+
+    // At 1x scale one grid cell is 1/64 pt (0.015625), half a cell is 1/128 pt (0.0078125).
+    // At t = 0.994 the remaining delta is 0.006 pt: same cell at 1x, distinct cell at 4x (1/256 pt).
+    scene.animate(id, prop::OFFSET, Vec2::new(0.0, 1.0), Curve::linear(1.0));
+    scene.frame_at(0.994);
+    let target = Rect::new(0.0, 1.0, 40.0, 20.0);
+    assert_eq!(scene.presented(id).unwrap().rect, target);
+    assert_eq!(scene.rest(id), None);
+    assert_eq!(scene.exact_rest(id), Some(target));
+
+    // Changing pixel scale before presenting must keep rest() on the last presented 1x grid.
+    scene.set_pixel_scale(4.0);
+    assert_eq!(scene.presented(id).unwrap().rect, target);
+    assert_eq!(scene.rest(id), None);
+
+    // Presenting on the 4x grid resolves the 0.006 pt delta onto distinct cells.
+    scene.present();
+    assert_eq!(scene.presented(id).unwrap().rect, Rect::new(0.0, 254.0 / 256.0, 40.0, 20.0));
+    assert_eq!(scene.rest(id), Some(target));
+
+    // Genuine >= 1-cell motion toward a non-grid-aligned target returns the snapped target while
+    // exact_rest() stays unquantized.
+    let frac_id = NodeId(2);
+    scene.insert(frac_id, NodeSpec::new(Rect::new(0.0, 200.0, 400.0, 50.0)), Mount::Initial);
+    scene.frame_at(2.0);
+    scene.set_pixel_scale(2.0);
+    scene.animate(frac_id, prop::OFFSET, Vec2::new(0.0, 1.01), Curve::linear(1.0));
+    scene.frame_at(2.5);
+    let exact_target = Rect::new(0.0, 201.01, 400.0, 50.0);
+    let snapped_target = snap_rect(exact_target, 2.0);
+    assert_ne!(snapped_target, exact_target);
+    assert_eq!(scene.rest(frac_id), Some(snapped_target));
+    assert_eq!(scene.exact_rest(frac_id), Some(exact_target));
+}
