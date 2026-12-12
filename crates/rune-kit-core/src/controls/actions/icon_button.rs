@@ -169,8 +169,21 @@ impl IconButton {
         let (radius, glyph) = (m.radius, m.icon);
         let state = self.common.state;
         let active = self.common.is_active();
-        let (s, allow_variant_hover_ink) = match self.common.skin.take() {
-            Some(SkinOverride::Fixed(custom)) => (custom, false),
+        let toggle_active = active
+            && matches!(
+                self.variant,
+                IconButtonVariant::Ghost
+                    | IconButtonVariant::GhostMuted
+                    | IconButtonVariant::GhostDanger
+                    | IconButtonVariant::Outline
+            );
+        let (mut s, allow_variant_hover_ink) = match self.common.skin.take() {
+            Some(SkinOverride::Fixed(mut custom)) => {
+                if toggle_active {
+                    custom.fill = custom.pressed;
+                }
+                (custom, false)
+            }
             other => {
                 let mut s = match self.variant {
                     IconButtonVariant::Neutral => ButtonSkin::for_variant(k, ButtonVariant::Neutral),
@@ -191,24 +204,7 @@ impl IconButton {
                         icon: k.c.icon_muted, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
                     },
                 };
-                let has_hover_fill = s.hover.a > 0.0;
-                if self.variant == IconButtonVariant::GhostMuted
-                    && (state == State::Pressed || (state == State::Hover && has_hover_fill))
-                {
-                    s.icon = k.c.icon_base;
-                }
-                if matches!(state, State::Hover | State::Pressed) && self.variant == IconButtonVariant::GhostDanger {
-                    s.icon = k.c.danger.fg;
-                }
-                if active
-                    && matches!(
-                        self.variant,
-                        IconButtonVariant::Ghost
-                            | IconButtonVariant::GhostMuted
-                            | IconButtonVariant::GhostDanger
-                            | IconButtonVariant::Outline
-                    )
-                {
+                if toggle_active {
                     let look = k.icon_button_look();
                     s.fill = look.active_fill.unwrap_or(s.pressed);
                     match self.variant {
@@ -239,6 +235,16 @@ impl IconButton {
             }
         };
         let has_hover_fill = s.hover.a > 0.0;
+        if allow_variant_hover_ink && !toggle_active {
+            if self.variant == IconButtonVariant::GhostMuted
+                && (state == State::Pressed || (state == State::Hover && has_hover_fill))
+            {
+                s.icon = k.c.icon_base;
+            }
+            if matches!(state, State::Hover | State::Pressed) && self.variant == IconButtonVariant::GhostDanger {
+                s.icon = k.c.danger.fg;
+            }
+        }
         let (ink, disabled_alpha) = (s.icon, s.disabled_opacity);
         let enabled = state != State::Disabled;
         let live_inactive = state == State::Rest && !self.common.aria_disabled && !active;

@@ -339,19 +339,24 @@ impl Button {
                 (m.height, m.padding_x, m.radius, m.icon, if c == ControlSize::Mini { 4.0 } else { 6.0 }, Some(c))
             }
         };
+        let ghostly = matches!(
+            self.variant,
+            ButtonVariant::Ghost | ButtonVariant::GhostMuted | ButtonVariant::GhostFaint
+        );
+        let ghost_active = self.common.is_active()
+            && ghostly
+            && self.common.state != State::Disabled
+            && !self.common.aria_disabled;
         let s = match self.common.skin.take() {
-            Some(SkinOverride::Fixed(custom)) => custom,
+            Some(SkinOverride::Fixed(mut custom)) => {
+                if ghost_active {
+                    custom.fill = custom.pressed;
+                }
+                custom
+            }
             other => {
                 let mut s = ButtonSkin::for_variant(k, self.variant);
-                let ghostly = matches!(
-                    self.variant,
-                    ButtonVariant::Ghost | ButtonVariant::GhostMuted | ButtonVariant::GhostFaint
-                );
-                if self.common.is_active()
-                    && ghostly
-                    && self.common.state != State::Disabled
-                    && !self.common.aria_disabled
-                {
+                if ghost_active {
                     s.fill = s.pressed;
                     if self.variant == ButtonVariant::GhostMuted {
                         (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);

@@ -23,6 +23,8 @@ const FOCUS_COLOR: Color = rgb(0.25, 0.55, 0.98);
 fn skin_test_kit() -> Kit {
     let mut k = Kit::neutral(true);
     k.c.border_focus = FOCUS_COLOR;
+    k.c.icon_base = rgb(0.84, 0.86, 0.88);
+    k.c.icon_muted = rgb(0.50, 0.52, 0.56);
     k.metrics.focus_ring = Some(FocusRingMetrics::inset(1.5));
     k
 }
@@ -169,7 +171,8 @@ fn button_custom_skin_overrides_colors_while_keeping_kit_metrics_and_focus_ring(
     assert_eq!(find_key(&els, "custom-hover").fill, over(CUSTOM_HOVER, CUSTOM_FILL));
     assert_eq!(find_key(&els, "custom-pressed").fill, over(CUSTOM_PRESSED, CUSTOM_FILL));
 
-    let ring_shadows = rt.presented_pose("custom-rest").expect("custom-rest pose").shadows();
+    let pose = rt.presented_pose("custom-rest").expect("custom-rest pose");
+    let ring_shadows = pose.shadows();
     assert_eq!(ring_shadows.len(), 1);
     assert!(ring_shadows[0].inset && ring_shadows[0].spread == 1.0 && ring_shadows[0].blur == 0.0);
     assert_eq!(ring_shadows[0].color, CUSTOM_RING);
@@ -480,4 +483,186 @@ fn icon_button_custom_skin_and_skin_with_keep_metrics_and_override_colors() {
     assert_eq!((sw.rect[2], sw.rect[3], sw.radius), (reg.size, reg.size, reg.radius));
     assert_eq!(sw.fill, ALT_FILL);
     assert_eq!(find_sub(&els, "icon-skin-with", "icon").text_color, Some(ALT_ICON));
+}
+
+#[test]
+fn custom_skin_preserves_active_toggle_pressed_fill_on_ghost_button_and_icon_button() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = skin_test_kit();
+        let green = custom_green_skin(&k);
+        col()
+            .padding(8.0)
+            .gap(8.0)
+            .child(
+                Button::new("Bold")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(k.glyph.check)
+                    .pressed(true)
+                    .skin(green.clone())
+                    .build(&k)
+                    .key("btn-ghost-pressed"),
+            )
+            .child(
+                Button::new("Menu")
+                    .variant(ButtonVariant::GhostMuted)
+                    .expanded(true)
+                    .skin(green.clone())
+                    .build(&k)
+                    .key("btn-ghost-muted-expanded"),
+            )
+            .child(
+                Button::new("Disabled toggle")
+                    .variant(ButtonVariant::Ghost)
+                    .pressed(true)
+                    .disabled(true)
+                    .skin(green.clone())
+                    .build(&k)
+                    .key("btn-ghost-disabled"),
+            )
+            .child(
+                Button::new("Neutral toggle")
+                    .variant(ButtonVariant::Neutral)
+                    .pressed(true)
+                    .skin(green.clone())
+                    .build(&k)
+                    .key("btn-neutral-pressed"),
+            )
+            .child(
+                IconButton::new(k.glyph.check)
+                    .variant(IconButtonVariant::Ghost)
+                    .pressed(true)
+                    .skin(green.clone())
+                    .label("Pin")
+                    .build(&k)
+                    .key("icon-ghost-pressed"),
+            )
+            .child(
+                IconButton::new(k.glyph.check)
+                    .variant(IconButtonVariant::Outline)
+                    .expanded(true)
+                    .skin(green.clone())
+                    .label("More")
+                    .build(&k)
+                    .key("icon-outline-expanded"),
+            )
+            .child(
+                IconButton::new(k.glyph.check)
+                    .variant(IconButtonVariant::Neutral)
+                    .pressed(true)
+                    .skin(green)
+                    .label("Neutral pin")
+                    .build(&k)
+                    .key("icon-neutral-pressed"),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let els = rt.elements();
+
+    // Active ghost Buttons with fixed `.skin(...)` hold the custom skin's `pressed` fill and keep custom inks.
+    assert_eq!(find_key(&els, "btn-ghost-pressed").fill, CUSTOM_PRESSED);
+    assert_eq!(find_sub(&els, "btn-ghost-pressed", "label").text_color, Some(CUSTOM_INK));
+    assert_eq!(find_sub(&els, "btn-ghost-pressed", "icon").text_color, Some(CUSTOM_ICON));
+    assert_eq!(find_key(&els, "btn-ghost-muted-expanded").fill, CUSTOM_PRESSED);
+    assert_eq!(find_sub(&els, "btn-ghost-muted-expanded", "label").text_color, Some(CUSTOM_INK));
+
+    // Disabled ghost Button and non-ghost Neutral Button keep the custom skin's rest fill.
+    assert_eq!(find_key(&els, "btn-ghost-disabled").fill, CUSTOM_FILL);
+    assert!((find_key(&els, "btn-ghost-disabled").layer_opacity - 0.35).abs() < 1e-5);
+    assert_eq!(find_key(&els, "btn-neutral-pressed").fill, CUSTOM_FILL);
+
+    // Active ghost/outline IconButtons with fixed `.skin(...)` hold the custom skin's `pressed` fill and custom icon ink.
+    assert_eq!(find_key(&els, "icon-ghost-pressed").fill, CUSTOM_PRESSED);
+    assert_eq!(find_sub(&els, "icon-ghost-pressed", "icon").text_color, Some(CUSTOM_ICON));
+    assert_eq!(find_key(&els, "icon-outline-expanded").fill, CUSTOM_PRESSED);
+    assert_eq!(find_sub(&els, "icon-outline-expanded", "icon").text_color, Some(CUSTOM_ICON));
+    assert_eq!(find_key(&els, "icon-neutral-pressed").fill, CUSTOM_FILL);
+}
+
+#[test]
+fn ghost_muted_skin_with_transparent_hover_matches_between_forced_and_live_hover() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = skin_test_kit();
+        let mut no_hover_kit = skin_test_kit();
+        no_hover_kit.c.hover = Color::TRANSPARENT;
+        col()
+            .padding(8.0)
+            .gap(8.0)
+            .child(
+                IconButton::new(k.glyph.check)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .skin_with(|s| s.hover(Color::TRANSPARENT))
+                    .state(State::Hover)
+                    .label("Forced transparent hover")
+                    .build(&k)
+                    .key("gm-forced-transparent"),
+            )
+            .child(
+                IconButton::new(k.glyph.check)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .skin_with(|s| s.hover(Color::TRANSPARENT))
+                    .label("Live transparent hover")
+                    .build(&k)
+                    .key("gm-live-transparent"),
+            )
+            .child(
+                IconButton::new(k.glyph.check)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .skin_with(|s| s.hover(CUSTOM_HOVER))
+                    .state(State::Hover)
+                    .label("Forced added hover")
+                    .build(&no_hover_kit)
+                    .key("gm-forced-added"),
+            )
+            .child(
+                IconButton::new(k.glyph.check)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .skin_with(|s| s.hover(CUSTOM_HOVER))
+                    .label("Live added hover")
+                    .build(&no_hover_kit)
+                    .key("gm-live-added"),
+            )
+    }
+
+    let k = skin_test_kit();
+    assert_ne!(k.c.icon_muted, k.c.icon_base, "test kit must use distinct muted and base icon inks");
+    let mut rt = Runtime::new((), view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // Setting a transparent hover via `skin_with` keeps `icon_muted` on both forced and live hover.
+    let els = rt.elements();
+    assert_eq!(find_key(&els, "gm-forced-transparent").fill, Color::TRANSPARENT);
+    assert_eq!(find_sub(&els, "gm-forced-transparent", "icon").text_color, Some(k.c.icon_muted));
+
+    let (tx, ty) = rt.find("gm-live-transparent").unwrap();
+    rt.pointer_move(tx, ty);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.032);
+    let els = rt.elements();
+    assert_eq!(
+        find_sub(&els, "gm-live-transparent", "icon").text_color,
+        find_sub(&els, "gm-forced-transparent", "icon").text_color,
+    );
+    assert_eq!(find_sub(&els, "gm-live-transparent", "icon").text_color, Some(k.c.icon_muted));
+
+    // Conversely, adding a non-transparent hover via `skin_with` brightens to `icon_base` on both forced and live hover.
+    assert_eq!(find_sub(&els, "gm-forced-added", "icon").text_color, Some(k.c.icon_base));
+    let (ax, ay) = rt.find("gm-live-added").unwrap();
+    rt.pointer_move(ax, ay);
+    rt.frame(0.048);
+    rt.settle_all();
+    rt.frame(0.064);
+    let els = rt.elements();
+    assert_eq!(find_key(&els, "gm-live-added").hover, 1.0);
+    assert_eq!(
+        find_sub(&els, "gm-live-added", "icon").text_color,
+        find_sub(&els, "gm-forced-added", "icon").text_color,
+    );
+    assert_eq!(find_sub(&els, "gm-live-added", "icon").text_color, Some(k.c.icon_base));
 }
