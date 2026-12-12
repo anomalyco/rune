@@ -165,14 +165,17 @@ fn set_cap_bytes<T, S>(s: &std::collections::HashSet<T, S>) -> usize {
         .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
 }
 
+/// Matches `memo::built::seal::CLOSURE_BOX_BYTES` (whose re-export in `built.rs` is `#[cfg(test)]`).
+const CLOSURE_BOX_BYTES: usize = 64;
+#[cfg(test)]
+const _: () = assert!(CLOSURE_BOX_BYTES == super::built::CLOSURE_BOX_BYTES);
+
 fn el_handler_closure_excess(el: &El) -> u64 {
     let mut excess = if let Some(h) = el.handlers.get()
         && (el.memo_children().is_none() || el.handlers.strong_count() == 1)
     {
         let actual = h.closure_heap_bytes();
-        let estimated = h
-            .closure_count()
-            .saturating_mul(super::built::CLOSURE_BOX_BYTES);
+        let estimated = h.closure_count().saturating_mul(CLOSURE_BOX_BYTES);
         actual.saturating_sub(estimated) as u64
     } else {
         0
