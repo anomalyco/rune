@@ -149,4 +149,3 @@ compact_accessors! {
     backdrop_filter_pipelines: get_backdrop_filter_pipeline / put_backdrop_filter_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> BackdropFilterPipelines;
 }
 
-
