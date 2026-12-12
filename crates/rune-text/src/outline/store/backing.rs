@@ -59,7 +59,8 @@ impl OutlineStore {
     }
 
     /// Whether `record` (and optional 3-texel `hint`) are currently readable in CPU `texels`.
-    pub(crate) fn has_cpu_record(&self, record: u32, hint: u32) -> bool {
+    #[doc(hidden)]
+    pub fn has_cpu_record(&self, record: u32, hint: u32) -> bool {
         let avail_end = self.texel_base.saturating_add(self.texels.len());
         let has = |idx: u32, len: usize| {
             let start = idx as usize;

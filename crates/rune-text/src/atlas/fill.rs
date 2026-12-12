@@ -330,6 +330,9 @@ impl Atlas {
                     && usize::from(g.page) == page
                     && fill.is_lcd_bgr()
                 {
+                    if !outlines.has_cpu_record(fill.record, fill.hint) {
+                        return true;
+                    }
                     let rect = [
                         u32::from(g.x),
                         u32::from(g.y),
@@ -387,7 +390,10 @@ impl Atlas {
             return Vec::new();
         }
         let pending = std::mem::take(&mut self.fills);
-        let mut out = Vec::with_capacity(pending.len());
+        let page_count = pending.len();
+        let cpu_only = matches!(ran, ResidencyEvent::FilledOnCpu);
+        let mut deferred = Vec::new();
+        let mut out = Vec::with_capacity(page_count);
         for (page, keys) in pending.into_iter().enumerate() {
             let mut fills = Vec::with_capacity(keys.len());
             for key in keys {
@@ -398,7 +404,18 @@ impl Atlas {
                 if let Residency::Pending(g, fill) = *entry
                     && usize::from(g.page) == page
                 {
-                    debug_assert!(!matches!(ran, ResidencyEvent::FillRan) || !fill.is_lcd_bgr());
+                    if cpu_only && !self.outlines.has_cpu_record(fill.record, fill.hint) {
+                        // Never fabricate an all-zero CPU mask when the outline record was already
+                        // dropped from CPU texels: keep the entry pending for GPU `FillPass`.
+                        deferred.push((page, key));
+                        continue;
+                    }
+                    if !cpu_only && fill.is_lcd_bgr() {
+                        // GPU `FillPass` does not render BGR subpixel coverage; leave pending if
+                        // `flush_cpu_only_fills` could not rasterize it on CPU.
+                        deferred.push((page, key));
+                        continue;
+                    }
                     let rect = [
                         u32::from(g.x),
                         u32::from(g.y),
@@ -412,7 +429,12 @@ impl Atlas {
             if !fills.is_empty() {
                 out.push((page, fills));
             }
-            if matches!(ran, ResidencyEvent::FillRan) {
+        }
+        for (page, key) in deferred {
+            self.queue(page, key);
+        }
+        if matches!(ran, ResidencyEvent::FillRan) {
+            for page in 0..page_count {
                 self.maybe_mark_page_drained(page);
             }
         }

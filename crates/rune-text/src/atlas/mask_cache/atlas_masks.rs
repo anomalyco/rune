@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     Item, Mask, OFFERED, OutlineRebuild, SINK, Saving, SavingEffect, SavingEvent, Snapshot,
-    StableKey, build_stamp, font_identity,
+    StableKey, build_stamp, font_identity, is_poisoned_zero_mask,
 };
 use crate::atlas::fill::{QueuedFill, Residency};
 use crate::{
@@ -20,12 +20,16 @@ impl TextSystem {
         if cache.is_empty() { return None; }
         let font = self.font_hash(face);
         let entry = *cache.entries.get(&StableKey::of(key, font))?;
-        if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         if entry.w == 0 || entry.h == 0 {
+            if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
             self.atlas.map.insert(*key, Residency::Blank);
             return Some(Rasterized::Empty);
         }
         let bytes = &cache.data[entry.range()];
+        if is_poisoned_zero_mask(u32::from(entry.w), u32::from(entry.h), bytes) {
+            return None;
+        }
+        if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         let mut mask = self.atlas.put(u32::from(entry.w), u32::from(entry.h), bytes, i32::from(entry.left), i32::from(entry.top))?;
         mask.lcd = entry.lcd();
         self.atlas.map.insert(*key, Residency::Uploaded(mask));
@@ -45,7 +49,9 @@ impl TextSystem {
             return Some(Rasterized::Empty);
         }
         if u32::from(entry.w) != px || u32::from(entry.h) != px || entry.color() { return None; }
-        let (slot, _) = self.atlas.put_bordered(px, &cache.data[entry.range()])?;
+        let bytes = &cache.data[entry.range()];
+        if is_poisoned_zero_mask(px, px, bytes) { return None; }
+        let (slot, _) = self.atlas.put_bordered(px, bytes)?;
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         Some(Rasterized::Placed(slot))
     }
@@ -57,10 +63,12 @@ impl TextSystem {
         if !cache.color { return None; }
         let font = self.font_hash(face);
         let entry = *cache.entries.get(&StableKey::color(key, font))?;
+        let (w, h) = (u32::from(entry.w), u32::from(entry.h));
+        let bytes = &cache.data[entry.range()];
+        if is_poisoned_zero_mask(w, h, bytes) { return None; }
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         let pixels = rune_image::pixels::Pixels::new();
-        let (w, h) = (u32::from(entry.w), u32::from(entry.h));
-        pixels.set(w, h, cache.data[entry.range()].to_vec());
+        pixels.set(w, h, bytes.to_vec());
         Some((pixels, zeno::Placement { left: i32::from(entry.left), top: i32::from(entry.top), width: w, height: h }))
     }
 
@@ -156,6 +164,7 @@ impl TextSystem {
                 Residency::Uploaded(g) => {
                     let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
                     let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), x, y, w, h) else { continue };
+                    if is_poisoned_zero_mask(w, h, &bytes) { continue; }
                     items.push((*key, Item::Bytes(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, bytes)));
                 }
                 Residency::Pending(g, fill) | Residency::Filled(g, fill) => {
@@ -188,7 +197,7 @@ impl TextSystem {
             if !self.masks.fonts.contains_key(&key.font) { continue; }
             let Some(pixels) = self.color_pixels.get(glyph.index as usize - 1) else { continue };
             let bytes = pixels.rgba();
-            if bytes.len() != (glyph.w * glyph.h * 4) as usize { continue; }
+            if bytes.len() != (glyph.w * glyph.h * 4) as usize || is_poisoned_zero_mask(glyph.w, glyph.h, &bytes) { continue; }
             items.push((*key, Item::Bytes(Mask { w: glyph.w, h: glyph.h, left: glyph.left, top: glyph.top, lcd: false, color: true }, bytes)));
         }
         // Icons, each its coverage inside its slot's one-texel border.
@@ -201,6 +210,7 @@ impl TextSystem {
             };
             let px = u32::from(g.w).saturating_sub(2);
             let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), u32::from(g.x) + 1, u32::from(g.y) + 1, px, px) else { continue };
+            if is_poisoned_zero_mask(px, px, &bytes) { continue; }
             icons.push((stable, Item::Bytes(Mask { w: px, h: px, left: 0, top: 0, lcd: false, color: false }, bytes)));
         }
         let (store, rebuild) = if fills.is_empty() {
