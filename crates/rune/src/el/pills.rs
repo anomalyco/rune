@@ -265,9 +265,7 @@ impl El {
         };
         let child = child.w(slot.width()).h(slot.height());
         let at32 = at as u32;
-        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
-            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
-        }
+        self.flags.propagate_from(child.flags);
         if !has_memo && self.children.len() == t.cold.inline_boxes.len() {
             let pos = t.cold.inline_boxes.partition_point(|b| b.at <= at32);
             self.children.insert(pos, child);
@@ -315,16 +313,15 @@ impl El {
         let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
         let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
-        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
-            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
-        }
         if let Some(prev) = t.cold.trailing_last_line
             && !has_memo
             && (prev.child as usize) < self.children.len()
         {
             self.children[prev.child as usize] = child;
             t.cold.trailing_last_line = Some(crate::el::TrailingLastLine { gap, child: prev.child });
+            self.recompute_propagated_flags();
         } else {
+            self.flags.propagate_from(child.flags);
             self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
             let ord = memo_len + self.children.len();
             self.children.push(child);
@@ -374,9 +371,7 @@ impl El {
             return self;
         }
         let child = child.w_full().h(height);
-        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
-            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
-        }
+        self.flags.propagate_from(child.flags);
         self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
         let ord = memo_len + self.children.len();
         self.children.push(child);
@@ -393,10 +388,33 @@ impl El {
     pub(crate) fn drop_widget_children(&mut self, mut ords: Vec<usize>) {
         ords.sort_unstable();
         ords.dedup();
+        let mut removed = false;
         for ord in ords.into_iter().rev() {
             if ord < self.children.len() {
                 self.children.remove(ord);
+                removed = true;
             }
+        }
+        if removed {
+            self.recompute_propagated_flags();
+        }
+    }
+
+    /// Recomputes bottom-up subtree markers (`HAS_VIRTUAL`, `HAS_PORTAL`, `HAS_RETAINED`) after
+    /// replacing or removing a child in place so cleared features do not stay sticky.
+    pub(crate) fn recompute_propagated_flags(&mut self) {
+        use crate::el::ElFlags;
+        let own_virtual = self.cold.get().is_some_and(|c| c.virtual_estimate.is_some() || c.virtual_items.is_some())
+            || self.cold.memo_ref().is_some_and(|b| b.children.has_virtual || b.root.flags.has(ElFlags::HAS_VIRTUAL));
+        let own_portal = self.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()))
+            || self.cold.memo_ref().is_some_and(|b| b.has_portal);
+        let own_retained = self.cold.get().is_some_and(|c| c.retained.is_some())
+            || self.cold.memo_ref().is_some_and(|b| b.has_retained);
+        self.flags.set(ElFlags::HAS_VIRTUAL, own_virtual);
+        self.flags.set(ElFlags::HAS_PORTAL, own_portal);
+        self.flags.set(ElFlags::HAS_RETAINED, own_retained);
+        for child in &self.children {
+            self.flags.propagate_from(child.flags);
         }
     }
 }

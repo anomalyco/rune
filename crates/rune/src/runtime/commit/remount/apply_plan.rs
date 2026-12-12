@@ -146,6 +146,7 @@ impl Measurement<'_> {
                                     break;
                                 }
                                 if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                    || row.flags.has(crate::el::ElFlags::HAS_PORTAL)
                                     || ((crate::el::portal::portal_gen() != p_before
                                         || crate::el::portal::overlay_target_gen() != t_before)
                                         && crate::el::portal::scan_portal_flags(&row) != (false, false))
@@ -178,6 +179,7 @@ impl Measurement<'_> {
                                     break;
                                 }
                                 if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                    || item.flags.has(crate::el::ElFlags::HAS_PORTAL)
                                     || ((crate::el::portal::portal_gen() != p_before
                                         || crate::el::portal::overlay_target_gen() != t_before)
                                         && crate::el::portal::scan_portal_flags(&item) != (false, false))

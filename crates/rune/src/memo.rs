@@ -474,15 +474,6 @@ pub(crate) fn note_retained_seen() {
     });
 }
 
-#[inline]
-pub(crate) fn take_retained_seen() -> bool {
-    SCOPES.with_borrow_mut(|scopes| {
-        scopes
-            .last_mut()
-            .is_some_and(|s| std::mem::take(&mut s.replayed.retained_seen))
-    })
-}
-
 struct ScopeFieldGuard {
     prev: Option<u64>,
     slot: fn(&mut Scope) -> &mut u64,
