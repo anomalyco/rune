@@ -370,9 +370,16 @@ fn diff_frame_wraps_diff_and_patch_fences_and_leaves_code_frame_unchanged() {
         "code_frame indices and callbacks must stay untouched by diff fences"
     );
 
-    // Inner diff card keeps key("card") and role("code"), and button inside diff_frame is interactive & accessible.
-    let card0 = find_by_suffix(&rt, "md/b1/card");
+    // Explicit frame keys survive inside outer block containers (top-level and nested), and inner
+    // cards keep key("card") and role("code") while frame buttons stay interactive & accessible.
+    let code0 = find_by_suffix(&rt, "md/b0/code-wrap-0/card");
+    assert_eq!(code0.role, "code");
+    let card0 = find_by_suffix(&rt, "md/b1/diff-wrap-0/card");
     assert_eq!(card0.role, "code");
+    let quote_diff = find_by_suffix(&rt, "md/b4/#1/b0/diff-wrap-2/card");
+    assert_eq!(quote_diff.role, "code");
+    let list_diff = find_by_suffix(&rt, "md/b5/i0/#1/b1/diff-wrap-3/card");
+    assert_eq!(list_diff.role, "code");
     let a11y = rt.a11y_json();
     assert!(a11y.contains("Copy patch 0"), "diff_frame button must reach accessibility tree: {a11y}");
     assert!(a11y.contains("Copy patch 1"), "second diff_frame button must reach accessibility tree: {a11y}");
@@ -470,6 +477,45 @@ fn diff_frame_never_skipped_by_memo_while_inner_card_and_siblings_memoize_and_hi
     rt.frame(0.0);
     assert_eq!(calls.get(), 3);
     assert!(block_builds() > 0, "toggling wrap_anywhere must invalidate cached blocks and diff card");
+}
+
+#[test]
+fn memoized_code_frame_preserves_both_block_and_frame_keys_across_stream_appends() {
+    struct State {
+        src: String,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w(480.0).child(
+            Markdown::new(s.src.as_str())
+                .streaming(true)
+                .code_frame(|card, c| col().key(format!("code-{}", c.index)).w_full().child(card))
+                .code_frame_key(1u64)
+                .render(&MarkdownStyle::neutral(true))
+                .key("md"),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { src: "```rust\nlet x = 1;\n```\n\n```js\nconst y = 2;\n```\n\nTail ".to_owned() },
+        view,
+        (520.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(find_by_suffix(&rt, "md/b0/code-0/card").role, "code");
+    assert_eq!(find_by_suffix(&rt, "md/b1/code-1/card").role, "code");
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Appending to the streaming tail hits the settled-block memo for both framed code blocks
+    // without rebuilding them, while keeping both b{i} and code-{i} keys intact.
+    reset_block_builds();
+    rt.update(|s, _| s.src.push_str("keeps streaming."));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(block_builds(), 0, "settled keyed code_frame blocks must hit rune::memo::cached");
+    assert_eq!(find_by_suffix(&rt, "md/b0/code-0/card").role, "code");
+    assert_eq!(find_by_suffix(&rt, "md/b1/code-1/card").role, "code");
+    assert!(rt.duplicate_keys().is_empty());
 }
 
 #[test]
