@@ -216,19 +216,10 @@ fn gate(backend: GpuBackend, os_major: Option<u32>, unavailable: bool) -> GpuBac
     }
 }
 
-/// The OS's major version (`kern.osproductversion`), read once.
+/// The OS's major version (`kern.osproductversion`), cached by [`procwatch::os_version`].
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 fn os_major() -> Option<u32> {
-    static MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *MAJOR.get_or_init(|| {
-        let mut buf = [0u8; 32];
-        let mut len = buf.len();
-        // SAFETY: sysctlbyname writes at most `len` bytes into `buf` and the length it wrote into `len`.
-        #[allow(unsafe_code)]
-        let ok = unsafe { libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
-        if !ok { return None; }
-        String::from_utf8_lossy(&buf[..len.saturating_sub(1)]).split('.').next()?.trim().parse().ok()
-    })
+    procwatch::os_version().and_then(procwatch::OsVersion::major)
 }
 
 #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]

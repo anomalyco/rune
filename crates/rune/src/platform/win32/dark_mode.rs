@@ -9,7 +9,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED};
 
@@ -295,35 +295,10 @@ fn uxtheme() -> Option<&'static Uxtheme> {
     }).as_ref()
 }
 
-/// `OSVERSIONINFOW`, as `RtlGetVersion` fills it.
-#[repr(C)]
-struct VersionInfo {
-    size: u32,
-    major: u32,
-    minor: u32,
-    build: u32,
-    platform: u32,
-    service_pack: [u16; 128],
-}
-
-/// The Windows build number, cached for the process. `RtlGetVersion` reports it whatever the
-/// app's manifest says, which `GetVersionEx` doesn't.
+/// The Windows build number, cached for the process by [`procwatch::os_version`] via
+/// `RtlGetVersion` (which reports the true build regardless of the app's manifest).
 pub(crate) fn windows_build() -> Option<u32> {
-    static BUILD: OnceLock<Option<u32>> = OnceLock::new();
-    *BUILD.get_or_init(query_build)
-}
-
-fn query_build() -> Option<u32> {
-    // SAFETY: ntdll is loaded in every process; RtlGetVersion fills the struct whose size it is
-    // given and returns an NTSTATUS.
-    unsafe {
-        let ntdll = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
-        if ntdll.is_null() { return None; }
-        let get = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast())?;
-        let get = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*mut VersionInfo) -> i32>(get);
-        let mut info = VersionInfo { size: size_of::<VersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, service_pack: [0; 128] };
-        (get(&mut info) == 0).then_some(info.build)
-    }
+    procwatch::os_version().and_then(procwatch::OsVersion::build)
 }
 
 /// Whether a `WM_SETTINGCHANGE` area string (`lParam`) should trigger an uxtheme color-policy
