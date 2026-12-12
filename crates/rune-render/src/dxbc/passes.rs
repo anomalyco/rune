@@ -57,6 +57,16 @@ pub const BLUR_ATLAS_COMPOSITE: [&[u8]; 2] = crate::uber_wgsl::BLUR_ATLAS_COMPOS
 /// The 5x4 color-matrix filtered backdrop composite pass (`backdrop_blur::filter`): `[vs, fs]`.
 pub const BACKDROP_FILTER_COMPOSITE: [&[u8]; 2] =
     crate::uber_wgsl::BACKDROP_FILTER_COMPOSITE_DXBC_BYTES;
+/// The 2x3 affine and 3x3 perspective layer composite pass (`layers::affine`): `[vs, fs]`.
+pub const AFFINE: [&[u8]; 2] = crate::uber_wgsl::AFFINE_DXBC_BYTES;
+/// The linear-gradient alpha-masked layer composite pass (`layers::mask`): `[vs, fs]`.
+pub const LAYER_MASK: [&[u8]; 2] = crate::uber_wgsl::LAYER_MASK_DXBC_BYTES;
+/// `ScrollFade::blur` Pass 1 fade-axis Gaussian strip pass (`layers::scroll_fade_blur`): `[vs, fs]`.
+pub const SCROLL_FADE_BLUR_PASS1: [&[u8]; 2] =
+    crate::uber_wgsl::SCROLL_FADE_BLUR_PASS1_DXBC_BYTES;
+/// `ScrollFade::blur` Pass 2 cross-axis Gaussian + fade composite (`layers::scroll_fade_blur`): `[vs, fs]`.
+pub const SCROLL_FADE_BLUR_COMPOSITE: [&[u8]; 2] =
+    crate::uber_wgsl::SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES;
 
 /// The straight-alpha pass (render/surface_alpha.rs) from its precompiled stages, when they were
 /// compiled from `wgsl` and the driver takes them.
@@ -511,48 +521,126 @@ paired_dxbc_pass!(
     rec_abi = BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64,
 );
 
-/// Whether the shipped `backdrop_filter_composite` DXBC matches `backdrop_blur::filter`'s ABI.
-pub const BACKDROP_FILTER_COMPOSITE_ABI_MATCHES: bool =
-    crate::backdrop_blur::filter::backdrop_filter_composite_abi_hash()
-        == BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64;
-
-/// Compile-time freshness of `backdrop_filter_composite.{vs,fs}.dxbc` against stage hashes and ABI
-/// (`backdrop_filter_composite` verifies the assembled WGSL hash at load time).
-pub const BACKDROP_FILTER_COMPOSITE_FRESH: bool = {
-    use crate::uber_wgsl::same;
-    glyph_compact_ready(
-        BACKDROP_FILTER_COMPOSITE[0],
-        BACKDROP_FILTER_COMPOSITE[1],
-        BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64,
-    ) && BACKDROP_FILTER_COMPOSITE_ABI_MATCHES
-        && same(
-            crate::uber_wgsl::BACKDROP_FILTER_COMPOSITE_VS_BLAKE3,
-            BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3,
-        )
-        && same(
-            crate::uber_wgsl::BACKDROP_FILTER_COMPOSITE_FS_BLAKE3,
-            BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3,
-        )
-};
-
-/// The 5x4 color-matrix filtered backdrop composite pass (`backdrop_blur::filter`): returns the
-/// precompiled vertex and fragment shader stages when fresh and matching ABI.
-pub fn backdrop_filter_composite(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
-    load_paired_pass(
-        device,
-        BACKDROP_FILTER_COMPOSITE,
-        ["vs", "fs"],
-        "backdrop blur filter composite",
-        wgsl,
-        crate::backdrop_blur::filter::backdrop_filter_composite_abi_hash(),
-        BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64,
-        |_| (),
-    )
-    .map(|(shaders, ())| shaders)
+macro_rules! paired_inline_dxbc_pass {
+    (
+        $(#[$doc:meta])*
+        $fn_name:ident,
+        blobs = $blobs:ident,
+        abi_const = $abi_const:ident,
+        fresh_const = $fresh_const:ident,
+        abi_fn = $abi_fn:expr,
+        what = $what:literal,
+        build_vs = $build_vs:path,
+        build_fs = $build_fs:path,
+        rec_wgsl = $rec_wgsl:ident,
+        rec_vs = $rec_vs:ident,
+        rec_fs = $rec_fs:ident,
+        rec_abi = $rec_abi:ident $(,)?
+    ) => {
+        pub const $abi_const: bool = ($abi_fn) == $rec_abi;
+        pub const $fresh_const: bool = {
+            use crate::uber_wgsl::same;
+            glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
+                && $abi_const
+                && same($build_vs, $rec_vs)
+                && same($build_fs, $rec_fs)
+        };
+        $(#[$doc])*
+        pub fn $fn_name(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
+            load_paired_pass(
+                device,
+                $blobs,
+                ["vs", "fs"],
+                $what,
+                wgsl,
+                $abi_fn,
+                $rec_wgsl,
+                $rec_vs,
+                $rec_fs,
+                $rec_abi,
+                |_| (),
+            )
+            .map(|(shaders, ())| shaders)
+        }
+    };
 }
+
+paired_inline_dxbc_pass!(
+    /// The 5x4 color-matrix filtered backdrop composite pass (`backdrop_blur::filter`).
+    backdrop_filter_composite,
+    blobs = BACKDROP_FILTER_COMPOSITE,
+    abi_const = BACKDROP_FILTER_COMPOSITE_ABI_MATCHES,
+    fresh_const = BACKDROP_FILTER_COMPOSITE_FRESH,
+    abi_fn = crate::backdrop_blur::filter::backdrop_filter_composite_abi_hash(),
+    what = "backdrop blur filter composite",
+    build_vs = crate::uber_wgsl::BACKDROP_FILTER_COMPOSITE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::BACKDROP_FILTER_COMPOSITE_FS_BLAKE3,
+    rec_wgsl = BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3,
+    rec_vs = BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3,
+    rec_fs = BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3,
+    rec_abi = BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// The 2x3 affine and 3x3 perspective layer composite pass (`layers::affine`).
+    affine,
+    blobs = AFFINE,
+    abi_const = AFFINE_ABI_MATCHES,
+    fresh_const = AFFINE_FRESH,
+    abi_fn = crate::variant::windfoil_abi_hash(),
+    what = "affine layer composite",
+    build_vs = crate::uber_wgsl::AFFINE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::AFFINE_FS_BLAKE3,
+    rec_wgsl = AFFINE_DXBC_WGSL_BLAKE3,
+    rec_vs = AFFINE_DXBC_VS_BLAKE3,
+    rec_fs = AFFINE_DXBC_FS_BLAKE3,
+    rec_abi = AFFINE_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// The linear-gradient alpha-masked layer composite pass (`layers::mask`).
+    layer_mask,
+    blobs = LAYER_MASK,
+    abi_const = LAYER_MASK_ABI_MATCHES,
+    fresh_const = LAYER_MASK_FRESH,
+    abi_fn = crate::layers::mask::layer_mask_abi_hash(),
+    what = "linear mask layer composite",
+    build_vs = crate::uber_wgsl::LAYER_MASK_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::LAYER_MASK_FS_BLAKE3,
+    rec_wgsl = LAYER_MASK_DXBC_WGSL_BLAKE3,
+    rec_vs = LAYER_MASK_DXBC_VS_BLAKE3,
+    rec_fs = LAYER_MASK_DXBC_FS_BLAKE3,
+    rec_abi = LAYER_MASK_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// The `ScrollFade::blur` Pass 1 fade-axis Gaussian strip pass (`layers::scroll_fade_blur`).
+    scroll_fade_blur_pass1,
+    blobs = SCROLL_FADE_BLUR_PASS1,
+    abi_const = SCROLL_FADE_BLUR_PASS1_ABI_MATCHES,
+    fresh_const = SCROLL_FADE_BLUR_PASS1_FRESH,
+    abi_fn = crate::layers::scroll_fade_blur::scroll_fade_blur_pass1_abi_hash(),
+    what = "scroll fade blur pass1",
+    build_vs = crate::uber_wgsl::SCROLL_FADE_BLUR_PASS1_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::SCROLL_FADE_BLUR_PASS1_FS_BLAKE3,
+    rec_wgsl = SCROLL_FADE_BLUR_PASS1_DXBC_WGSL_BLAKE3,
+    rec_vs = SCROLL_FADE_BLUR_PASS1_DXBC_VS_BLAKE3,
+    rec_fs = SCROLL_FADE_BLUR_PASS1_DXBC_FS_BLAKE3,
+    rec_abi = SCROLL_FADE_BLUR_PASS1_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// The `ScrollFade::blur` Pass 2 cross-axis blur + fade composite pass (`layers::scroll_fade_blur`).
+    scroll_fade_blur_composite,
+    blobs = SCROLL_FADE_BLUR_COMPOSITE,
+    abi_const = SCROLL_FADE_BLUR_COMPOSITE_ABI_MATCHES,
+    fresh_const = SCROLL_FADE_BLUR_COMPOSITE_FRESH,
+    abi_fn = crate::layers::scroll_fade_blur::scroll_fade_blur_composite_abi_hash(),
+    what = "scroll fade blur composite",
+    build_vs = crate::uber_wgsl::SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3,
+    rec_wgsl = SCROLL_FADE_BLUR_COMPOSITE_DXBC_WGSL_BLAKE3,
+    rec_vs = SCROLL_FADE_BLUR_COMPOSITE_DXBC_VS_BLAKE3,
+    rec_fs = SCROLL_FADE_BLUR_COMPOSITE_DXBC_FS_BLAKE3,
+    rec_abi = SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64,
+);

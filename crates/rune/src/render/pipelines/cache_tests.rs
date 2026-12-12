@@ -719,12 +719,12 @@ fn drop_effect_shader_modules_releases_modules_keeps_pipelines_and_recreates_on_
     let device = &gpu.device;
     let mut r = Renderer::new(device, OFFSCREEN_FORMAT);
 
-    let mut affine = AffinePipelines::new(device, &r.bind_layout);
+    let mut affine = AffinePipelines::new(device, &r.bind_layout, r.uber_key);
     affine.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
     assert!(affine.has_shader_module());
     r.layers.affine = Some(affine);
 
-    let mut mask = MaskPipelines::new(device, &r.bind_layout);
+    let mut mask = MaskPipelines::new(device, &r.bind_layout, r.uber_key);
     mask.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
     assert!(mask.has_shader_module());
     r.layers.mask = Some(mask);
@@ -734,7 +734,7 @@ fn drop_effect_shader_modules_releases_modules_keeps_pipelines_and_recreates_on_
     assert!(mb.has_shader_module());
     r.layers.motion_blur = Some(mb);
 
-    let mut sfb = ScrollFadeBlurPipelines::new(device, &r.bind_layout);
+    let mut sfb = ScrollFadeBlurPipelines::new(device, &r.bind_layout, r.uber_key);
     sfb.ensure_pass1(device, OFFSCREEN_FORMAT);
     sfb.ensure_pass2(device, OFFSCREEN_FORMAT, BlendMode::Normal);
     assert_eq!(sfb.has_shader_modules(), (true, true));

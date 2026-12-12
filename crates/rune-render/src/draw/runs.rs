@@ -1,5 +1,13 @@
-//! Per-instance pipeline classification, short-triangle island coalescing, and run splitting for
-//! frame-pass draw dispatch.
+//! Per-instance pipeline classification, short-triangle island coalescing, run splitting, and
+//! disjoint `Rect`/`Glyph` draw-run hoisting for frame-pass draw dispatch.
+
+pub mod hoist;
+
+pub use hoist::{
+    BoundsSource, DisjointHoistScheduler, HOIST_AA_APRON_PX, HOIST_LOOKAHEAD, HoistKey, RunBound,
+    ScheduledDraw, ScheduledDrawPayload, boxes_strictly_disjoint, build_run_bounds,
+    hoist_instance_bounds,
+};
 
 use super::super::variant;
 use super::super::{Instance, Kind, shader_consts, unpack_clip_radii};

@@ -945,3 +945,33 @@ fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
     assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Pending);
 }
 
+#[test]
+fn secondary_prewarm_warms_affine_mask_and_scroll_fade_blur_fxc_free() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_prewarm_effects(PrewarmEffects::SECONDARY);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let target = Offscreen::new(&gpu.device, 32, 32);
+
+    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &[rect([0.0, 0.0, 32.0, 32.0], [1.0; 4])]);
+    let misses_before = crate::render::precompiled_misses(&gpu.device);
+    renderer.warm_effects(&gpu.device);
+    renderer.wait_effect_warm();
+    match &renderer.effect_warm.state {
+        State::Ready(w) => {
+            assert!(w.affine.is_some(), "SECONDARY must warm AFFINE");
+            assert!(w.mask.is_some(), "SECONDARY must warm MASK");
+            assert!(w.scroll_fade_blur.is_some(), "SECONDARY must warm SCROLL_FADE_BLUR");
+        }
+        _ => panic!("expected State::Ready after SECONDARY warm"),
+    }
+    #[cfg(target_os = "windows")]
+    if gpu.backend() == wgpu::Backend::Dx12 {
+        assert_eq!(
+            crate::render::precompiled_misses(&gpu.device),
+            misses_before,
+            "SECONDARY prewarm must stay 100% FXC-free on Windows DX12",
+        );
+    }
+}
+

@@ -228,6 +228,18 @@ fn main() {
         opt_dxbc("shaders/dxbc/backdrop_filter_composite.vs.dxbc");
     let (backdrop_filter_fs_hash, backdrop_filter_fs_bytes) =
         opt_dxbc("shaders/dxbc/backdrop_filter_composite.fs.dxbc");
+    let (affine_vs_hash, affine_vs_bytes) = opt_dxbc("shaders/dxbc/affine.vs.dxbc");
+    let (affine_fs_hash, affine_fs_bytes) = opt_dxbc("shaders/dxbc/affine.fs.dxbc");
+    let (layer_mask_vs_hash, layer_mask_vs_bytes) = opt_dxbc("shaders/dxbc/layer_mask.vs.dxbc");
+    let (layer_mask_fs_hash, layer_mask_fs_bytes) = opt_dxbc("shaders/dxbc/layer_mask.fs.dxbc");
+    let (sfb_pass1_vs_hash, sfb_pass1_vs_bytes) =
+        opt_dxbc("shaders/dxbc/scroll_fade_blur_pass1.vs.dxbc");
+    let (sfb_pass1_fs_hash, sfb_pass1_fs_bytes) =
+        opt_dxbc("shaders/dxbc/scroll_fade_blur_pass1.fs.dxbc");
+    let (sfb_comp_vs_hash, sfb_comp_vs_bytes) =
+        opt_dxbc("shaders/dxbc/scroll_fade_blur_composite.vs.dxbc");
+    let (sfb_comp_fs_hash, sfb_comp_fs_bytes) =
+        opt_dxbc("shaders/dxbc/scroll_fade_blur_composite.fs.dxbc");
 
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
     // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
@@ -515,6 +527,34 @@ fn main() {
          pub(crate) const BACKDROP_FILTER_COMPOSITE_VS_BLAKE3: &str = \"{backdrop_filter_vs_hash}\";\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const BACKDROP_FILTER_COMPOSITE_FS_BLAKE3: &str = \"{backdrop_filter_fs_hash}\";\n\
+         /// Embedded DXBC bytes for affine/perspective layer composite (`affine.{{vs,fs}}.dxbc`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const AFFINE_DXBC_BYTES: [&[u8]; 2] = [{affine_vs_bytes}, {affine_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const AFFINE_VS_BLAKE3: &str = \"{affine_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const AFFINE_FS_BLAKE3: &str = \"{affine_fs_hash}\";\n\
+         /// Embedded DXBC bytes for linear-mask layer composite (`layer_mask.{{vs,fs}}.dxbc`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const LAYER_MASK_DXBC_BYTES: [&[u8]; 2] = [{layer_mask_vs_bytes}, {layer_mask_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const LAYER_MASK_VS_BLAKE3: &str = \"{layer_mask_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const LAYER_MASK_FS_BLAKE3: &str = \"{layer_mask_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `ScrollFade::blur` Pass 1 (`scroll_fade_blur_pass1.{{vs,fs}}.dxbc`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const SCROLL_FADE_BLUR_PASS1_DXBC_BYTES: [&[u8]; 2] = [{sfb_pass1_vs_bytes}, {sfb_pass1_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const SCROLL_FADE_BLUR_PASS1_VS_BLAKE3: &str = \"{sfb_pass1_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const SCROLL_FADE_BLUR_PASS1_FS_BLAKE3: &str = \"{sfb_pass1_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `ScrollFade::blur` Pass 2 composite (`scroll_fade_blur_composite.{{vs,fs}}.dxbc`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [{sfb_comp_vs_bytes}, {sfb_comp_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3: &str = \"{sfb_comp_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3: &str = \"{sfb_comp_fs_hash}\";\n\
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
