@@ -281,3 +281,295 @@ fn styled_and_headless_checkbox_match_a11y_and_keyboard_activation() {
     }
     assert_eq!(rt.state.disabled_toggles, 0);
 }
+
+#[test]
+fn hide_label_omits_empty_content_column_and_keeps_a11y_name() {
+    #[derive(Default)]
+    struct App {
+        toggles: usize,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut custom_k = Kit::neutral(true);
+        custom_k.metrics.checkbox = Some(crate::CheckboxColors { size: 20.0, ..crate::CheckboxColors::kit(&custom_k) });
+
+        col()
+            .items_start()
+            .gap(8.0)
+            .child(
+                row()
+                    .key("hidden-row")
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Checkbox::new(false)
+                            .label("Complete task")
+                            .hide_label()
+                            .on_toggle(|s: &mut App| s.toggles += 1)
+                            .build(&k)
+                            .key("cb-hidden"),
+                    )
+                    .child(el().key("after-hidden").size(20.0, 16.0)),
+            )
+            .child(
+                row()
+                    .key("bare-row")
+                    .gap(8.0)
+                    .center_y()
+                    .child(Checkbox::new(false).build(&k).key("cb-bare"))
+                    .child(el().key("after-bare").size(20.0, 16.0)),
+            )
+            .child(row().child(Checkbox::new(false).label("").build(&k).key("cb-empty-label")))
+            .child(
+                row().child(
+                    Checkbox::new(false)
+                        .label("Complete task")
+                        .hide_label()
+                        .description("")
+                        .build(&k)
+                        .key("cb-empty-desc"),
+                ),
+            )
+            .child(
+                row().child(
+                    Checkbox::new(true)
+                        .label("Custom size")
+                        .hide_label()
+                        .build(&custom_k)
+                        .key("cb-custom"),
+                ),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(Checkbox::new(true).label("Checked").hide_label().build(&k).key("cb-checked"))
+                    .child(Checkbox::new(false).indeterminate(true).label("Mixed").hide_label().build(&k).key("cb-mixed"))
+                    .child(Checkbox::new(false).label("Disabled").hide_label().disabled(true).build(&k).key("cb-disabled"))
+                    .child(Checkbox::new(false).label("Hover").hide_label().state(State::Hover).build(&k).key("cb-hover"))
+                    .child(Checkbox::new(false).label("Focus").hide_label().state(State::Focus).build(&k).key("cb-focus")),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (320.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let els = rt.elements();
+    let by_key = |key: &str| {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let child_under = |root_key: &str, child_key: &str| {
+        let root_path = &by_key(root_key).path;
+        els.iter().find(|e| {
+            e.key.as_deref() == Some(child_key)
+                && e.path.starts_with(root_path)
+                && e.path.as_bytes().get(root_path.len()) == Some(&b'/')
+        })
+    };
+
+    let cb_hidden = by_key("cb-hidden");
+    let ctrl_hidden = child_under("cb-hidden", "control").expect("cb-hidden control");
+    let after_hidden = by_key("after-hidden");
+    let cb_bare = by_key("cb-bare");
+    let after_bare = by_key("after-bare");
+
+    // Exact 16×16 box width/height with no phantom 12pt gap or empty content column.
+    assert!((cb_hidden.rect[2] - 16.0).abs() < 0.01, "cb-hidden width: {:?}", cb_hidden.rect);
+    assert!((cb_hidden.rect[3] - 16.0).abs() < 0.01, "cb-hidden height: {:?}", cb_hidden.rect);
+    assert_eq!(cb_hidden.rect[2], ctrl_hidden.rect[2], "root width matches control box");
+    assert_eq!(cb_hidden.rect[3], ctrl_hidden.rect[3], "root height matches control box");
+    assert_eq!(cb_hidden.rect[2], cb_bare.rect[2], "hide_label matches bare checkbox width");
+    assert!(
+        (after_hidden.rect[0] - (cb_hidden.rect[0] + 16.0 + 8.0)).abs() < 0.01,
+        "adjacent sibling sits right after 8pt row gap: {:?} vs {:?}",
+        cb_hidden.rect,
+        after_hidden.rect,
+    );
+    assert!((after_hidden.rect[0] - after_bare.rect[0]).abs() < 0.01, "hidden-label row aligns with bare row");
+    assert!(child_under("cb-hidden", "content").is_none(), "no empty content column");
+    assert!(child_under("cb-hidden", "label").is_none(), "no visible label element");
+
+    // Empty label and hidden label + empty description also omit the empty content column.
+    for key in ["cb-empty-label", "cb-empty-desc"] {
+        let e = by_key(key);
+        assert!((e.rect[2] - 16.0).abs() < 0.01, "{key} width: {:?}", e.rect);
+        assert!((e.rect[3] - 16.0).abs() < 0.01, "{key} height: {:?}", e.rect);
+        assert!(child_under(key, "content").is_none(), "{key} omits content column");
+    }
+
+    // Custom box size is respected with no extra width.
+    let cb_custom = by_key("cb-custom");
+    assert!((cb_custom.rect[2] - 20.0).abs() < 0.01, "cb-custom width: {:?}", cb_custom.rect);
+    assert!((cb_custom.rect[3] - 20.0).abs() < 0.01, "cb-custom height: {:?}", cb_custom.rect);
+    assert!(child_under("cb-custom", "content").is_none());
+
+    // All visual states stay exact box size with control aligned to root.
+    for key in ["cb-checked", "cb-mixed", "cb-disabled", "cb-hover", "cb-focus"] {
+        let root = by_key(key);
+        let ctrl = child_under(key, "control").unwrap_or_else(|| panic!("missing control in {key}"));
+        assert!((root.rect[2] - 16.0).abs() < 0.01, "{key} width: {:?}", root.rect);
+        assert!((root.rect[3] - 16.0).abs() < 0.01, "{key} height: {:?}", root.rect);
+        assert_eq!(ctrl.rect, root.rect, "{key} control fills root without shift");
+    }
+
+    // Accessible name and role are preserved when label is hidden.
+    let tree = rt.accessibility_json();
+    let hidden_a11y = find_a11y(&tree, "cb-hidden").expect("cb-hidden a11y");
+    assert_eq!(hidden_a11y["role"], "check-box");
+    assert_eq!(hidden_a11y["name"], "Complete task");
+    let empty_desc_a11y = find_a11y(&tree, "cb-empty-desc").expect("cb-empty-desc a11y");
+    assert_eq!(empty_desc_a11y["role"], "check-box");
+    assert_eq!(empty_desc_a11y["name"], "Complete task");
+
+    // Hit area covers the 16×16 box and does not extend into the old 12pt phantom gap.
+    let r = cb_hidden.rect;
+    rt.pointer_down(r[0] + 20.0, r[1] + 8.0);
+    rt.pointer_up(r[0] + 20.0, r[1] + 8.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.toggles, 0, "click past 16pt box must not toggle checkbox");
+
+    rt.pointer_down(r[0] + 8.0, r[1] + 8.0);
+    rt.pointer_up(r[0] + 8.0, r[1] + 8.0);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.toggles, 1, "click on 16pt box toggles checkbox");
+}
+
+#[test]
+fn hide_label_with_description_and_visible_label_layouts() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .items_start()
+            .gap(8.0)
+            .child(
+                row().child(
+                    Checkbox::new(false)
+                        .label("Complete task")
+                        .hide_label()
+                        .description("Extra")
+                        .build(&k)
+                        .key("cb-hidden-with-desc"),
+                ),
+            )
+            .child(
+                row().child(
+                    Checkbox::new(false)
+                        .description("Only desc")
+                        .build(&k)
+                        .key("cb-desc-only"),
+                ),
+            )
+            .child(
+                row().child(
+                    Checkbox::new(false)
+                        .label("Complete task")
+                        .build(&k)
+                        .key("cb-visible"),
+                ),
+            )
+            .child(
+                row().child(
+                    Checkbox::new(true)
+                        .label("Complete task")
+                        .description("Extra")
+                        .build(&k)
+                        .key("cb-visible-with-desc"),
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let els = rt.elements();
+    let by_key = |key: &str| {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let child_under = |root_key: &str, child_key: &str| {
+        let root_path = &by_key(root_key).path;
+        els.iter().find(|e| {
+            e.key.as_deref() == Some(child_key)
+                && e.path.starts_with(root_path)
+                && e.path.as_bytes().get(root_path.len()) == Some(&b'/')
+        })
+    };
+
+    // Hidden label + description: renders description in content column without label text,
+    // keeps 12pt gap, and preserves both accessible name and description.
+    let hidden_desc = by_key("cb-hidden-with-desc");
+    let hidden_desc_ctrl = child_under("cb-hidden-with-desc", "control").expect("control");
+    let hidden_desc_content = child_under("cb-hidden-with-desc", "content").expect("content");
+    let hidden_desc_text = child_under("cb-hidden-with-desc", "description").expect("description");
+    assert!(child_under("cb-hidden-with-desc", "label").is_none(), "hidden label text is not rendered");
+    assert!(hidden_desc_text.rect[2] > 0.0, "description has non-zero width: {:?}", hidden_desc_text.rect);
+    assert!(
+        (hidden_desc_content.rect[0] - (hidden_desc_ctrl.rect[0] + hidden_desc_ctrl.rect[2] + 12.0)).abs() < 0.5,
+        "12pt gap between control {:?} and content {:?}",
+        hidden_desc_ctrl.rect,
+        hidden_desc_content.rect,
+    );
+    assert!(
+        (hidden_desc.rect[2] - (16.0 + 12.0 + hidden_desc_content.rect[2])).abs() < 0.5,
+        "root width equals box + gap + description: {:?} vs {:?}",
+        hidden_desc.rect,
+        hidden_desc_content.rect,
+    );
+
+    // Description without label: renders description in content column.
+    assert!(child_under("cb-desc-only", "label").is_none());
+    let desc_only_text = child_under("cb-desc-only", "description").expect("desc-only description");
+    assert!(desc_only_text.rect[2] > 0.0);
+
+    // Visible-label checkbox layout is unchanged: box + 12pt gap + label column.
+    let vis = by_key("cb-visible");
+    let vis_ctrl = child_under("cb-visible", "control").expect("visible control");
+    let vis_content = child_under("cb-visible", "content").expect("visible content");
+    let vis_label = child_under("cb-visible", "label").expect("visible label");
+    assert!(child_under("cb-visible", "description").is_none());
+    assert!(vis_label.rect[2] > 0.0);
+    assert!(
+        (vis_content.rect[0] - (vis_ctrl.rect[0] + vis_ctrl.rect[2] + 12.0)).abs() < 0.5,
+        "visible label keeps 12pt gap: {:?} vs {:?}",
+        vis_ctrl.rect,
+        vis_content.rect,
+    );
+    assert!(
+        (vis.rect[2] - (16.0 + 12.0 + vis_content.rect[2])).abs() < 0.5,
+        "visible root width equals box + gap + content: {:?} vs {:?}",
+        vis.rect,
+        vis_content.rect,
+    );
+
+    // Visible label + description renders both stacked in content column.
+    let both_label = child_under("cb-visible-with-desc", "label").expect("both label");
+    let both_desc = child_under("cb-visible-with-desc", "description").expect("both description");
+    assert!(both_label.rect[1] + both_label.rect[3] <= both_desc.rect[1] + 0.5);
+
+    // Accessibility check for all variants.
+    let tree = rt.accessibility_json();
+    let hidden_desc_a11y = find_a11y(&tree, "cb-hidden-with-desc").expect("cb-hidden-with-desc a11y");
+    assert_eq!(hidden_desc_a11y["role"], "check-box");
+    assert_eq!(hidden_desc_a11y["name"], "Complete task");
+    assert_eq!(hidden_desc_a11y["description"], "Extra");
+
+    let desc_only_a11y = find_a11y(&tree, "cb-desc-only").expect("cb-desc-only a11y");
+    assert_eq!(desc_only_a11y["role"], "check-box");
+    assert_eq!(desc_only_a11y["description"], "Only desc");
+
+    let vis_a11y = find_a11y(&tree, "cb-visible").expect("cb-visible a11y");
+    assert_eq!(vis_a11y["role"], "check-box");
+    assert_eq!(vis_a11y["name"], "Complete task");
+
+    let both_a11y = find_a11y(&tree, "cb-visible-with-desc").expect("cb-visible-with-desc a11y");
+    assert_eq!(both_a11y["role"], "check-box");
+    assert_eq!(both_a11y["name"], "Complete task");
+    assert_eq!(both_a11y["description"], "Extra");
+}

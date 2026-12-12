@@ -1,0 +1,1 @@
+- Fix `Checkbox::hide_label()` in `rune-kit-core` so it no longer adds an empty `content` column or 12 pt row gap when neither a visible label nor a description is rendered, while preserving the hidden label as the checkbox's accessible name and still rendering any non-empty description cleanly.
