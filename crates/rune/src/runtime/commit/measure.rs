@@ -530,6 +530,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height,
             retained_rebuilt: 0,
+            retained_window_reads: Vec::new(),
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }
@@ -764,6 +765,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
+    pub(in crate::runtime) retained_window_reads: Vec<(u64, cx::WindowSizeRead)>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
 }

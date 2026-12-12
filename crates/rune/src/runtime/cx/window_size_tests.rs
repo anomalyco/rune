@@ -560,7 +560,7 @@ fn memo_axis_scoped_window_reads_stay_cached_across_unread_axis_and_replay_axis(
         col().w_full().h_full().child(memo("width-only", 0u32, || {
             s.memo_builds.set(s.memo_builds.get() + 1);
             let mode = if cx.window_width() < 600.0 { "narrow" } else { "wide" };
-            el().key(mode).size(20.0, 20.0)
+            col().child(el().key(mode).size(20.0, 20.0))
         }))
     }
 
@@ -603,11 +603,11 @@ fn memo_axis_scoped_window_reads_stay_cached_across_unread_axis_and_replay_axis(
         col().w_full().h_full()
             .child(memo("by-width", 0u32, || {
                 s.w_builds.set(s.w_builds.get() + 1);
-                el().key(if cx.window_width() < 600.0 { "w-narrow" } else { "w-wide" }).size(10.0, 10.0)
+                col().child(el().key(if cx.window_width() < 600.0 { "w-narrow" } else { "w-wide" }).size(10.0, 10.0))
             }))
             .child(memo("by-height", 0u32, || {
                 s.h_builds.set(s.h_builds.get() + 1);
-                el().key(if cx.window_height() < 600.0 { "h-short" } else { "h-tall" }).size(10.0, 10.0)
+                col().child(el().key(if cx.window_height() < 600.0 { "h-short" } else { "h-tall" }).size(10.0, 10.0))
             }))
     }
 
@@ -749,6 +749,90 @@ fn retained_region_preserves_axis_reads_and_upgrades_on_splice() {
     assert_eq!(rt_iso.state.views.get(), 2, "height read during retained splice must trigger rebuild on height resize");
     assert_eq!(rt_iso.state.panel_builds.get(), 4);
     assert_eq!(rt_iso.state.seen_panel_h.get(), 420.0);
+
+    // Switching the retained region back off height on an isolated splice must drop its stale height bit
+    // so subsequent pure height resizes return to fast Relayout without re-running the outer view.
+    rt_iso.update_retained(|s, tx| {
+        s.read_height = false;
+        s.phase = 2;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_iso.frame(1.0 / 60.0);
+    assert_eq!(rt_iso.state.views.get(), 2);
+    assert_eq!(rt_iso.state.panel_builds.get(), 5);
+    assert_eq!(rt_iso.retained_stats().splices, 3);
+
+    let relayouts2 = rt_iso.stats.relayouts;
+    rt_iso.set_viewport((800.0, 380.0), 1.0);
+    rt_iso.frame(1.0 / 60.0);
+    assert_eq!(rt_iso.state.views.get(), 2, "dropping height read in retained splice must restore Relayout on height resize");
+    assert_eq!(rt_iso.stats.relayouts, relayouts2 + 1);
+}
+
+#[test]
+fn fitted_overlay_schedules_rebuild_only_when_observed_axis_changes() {
+    struct State {
+        read_width: bool,
+        views: Cell<u32>,
+        seen_w: Cell<f32>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        let key = if s.read_width {
+            let w = cx.window_width();
+            s.seen_w.set(w);
+            if w < 350.0 { "narrow" } else { "wide" }
+        } else {
+            "static"
+        };
+        col().key("root").child(el().key(key).size(120.0, 48.0))
+    }
+
+    let mut rt = Runtime::new(
+        State { read_width: true, views: Cell::new(0), seen_w: Cell::new(0.0) },
+        view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().host.native_overlay = true;
+    rt.core_mut().host.content_sizing = crate::ContentSizing::Fit;
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.state.seen_w.get(), 400.0);
+    assert!(has_live_key(&rt, "wide"));
+
+    // Changing only the unread fitted height must not schedule a commit or rebuild.
+    let relayouts0 = rt.stats.relayouts;
+    rt.set_viewport((400.0, 260.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 1, "unread fitted height must not rebuild width-only overlay");
+    assert_eq!(rt.stats.relayouts, relayouts0, "unread fitted height must not schedule relayout");
+
+    // Changing the observed fitted width must schedule a commit and rebuild immediately.
+    rt.set_viewport((300.0, 260.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 2, "observed fitted width change must schedule rebuild");
+    assert_eq!(rt.state.seen_w.get(), 300.0);
+    assert!(has_live_key(&rt, "narrow"));
+
+    // A fitted overlay that reads no window axis still skips relayout/rebuild on fitted size updates.
+    let mut plain = Runtime::new(
+        State { read_width: false, views: Cell::new(0), seen_w: Cell::new(0.0) },
+        view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    plain.core_mut().host.native_overlay = true;
+    plain.core_mut().host.content_sizing = crate::ContentSizing::Fit;
+    plain.frame(0.0);
+    assert_eq!(plain.state.views.get(), 1);
+    let plain_relayouts = plain.stats.relayouts;
+    plain.set_viewport((300.0, 260.0), 1.0);
+    plain.frame(1.0 / 60.0);
+    assert_eq!(plain.state.views.get(), 1, "fitted overlay without window-axis reads stays idle");
+    assert_eq!(plain.stats.relayouts, plain_relayouts);
 }
 
 #[test]

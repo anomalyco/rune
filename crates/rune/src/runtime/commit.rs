@@ -433,7 +433,7 @@ impl CommitState {
 
     #[inline]
     pub(in crate::runtime) fn window_size_read(&self) -> cx::WindowSizeRead {
-        self.reuse.window_size_read
+        self.reuse.window_size_read.merge(self.retained.window_size_read())
     }
 
     #[inline]

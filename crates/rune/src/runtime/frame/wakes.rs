@@ -69,6 +69,10 @@ impl RuntimeCore {
         let fixed_h_same = self.host.content_sizing.fits_height() || viewport.1 == self.viewport.1;
         if self.host.content_sizing.fits_any() && fixed_w_same && fixed_h_same && scale == self.env.scale {
             self.viewport = viewport;
+            if self.window_size_moved() {
+                self.commit.relayout = true;
+                return true;
+            }
             return false;
         }
         let scale_changed = scale != self.env.scale;

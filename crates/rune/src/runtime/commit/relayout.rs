@@ -154,7 +154,7 @@ impl RuntimeCore {
     /// Whether any window axis read by the last committed view changed since that view built.
     #[inline]
     pub(in crate::runtime) fn window_size_moved(&self) -> bool {
-        self.commit.reuse.window_size_read.moved(self.commit.reuse.window_size, self.cx_window_size())
+        self.commit.window_size_read().moved(self.commit.reuse.window_size, self.cx_window_size())
     }
 
     /// Which way this commit measures, together with the blocking virtual list (if a scroll-only

@@ -392,6 +392,43 @@ fn end_recording(
     reads
 }
 
+/// Runs `f` scoped to retained region `region_id`, isolating and returning the window-size reads
+/// replayed by memos reused inside `f` without leaking them into the enclosing scope's
+/// `replayed.window_size`.
+pub(crate) fn in_retained_region_window_reads<R>(
+    region_id: u64,
+    f: impl FnOnce() -> R,
+) -> (R, crate::runtime::WindowSizeRead) {
+    struct Restore(Option<crate::runtime::WindowSizeRead>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                SCOPES.with_borrow_mut(|scopes| {
+                    if let Some(s) = scopes.last_mut() {
+                        s.replayed.window_size = prev;
+                    }
+                });
+            }
+        }
+    }
+    let prev = SCOPES.with_borrow_mut(|scopes| {
+        scopes.last_mut().map(|s| {
+            std::mem::replace(&mut s.replayed.window_size, crate::runtime::WindowSizeRead::NONE)
+        })
+    });
+    let mut restore = Restore(prev);
+    let out = super::in_retained_region(region_id, f);
+    let inner = SCOPES.with_borrow_mut(|scopes| {
+        if let Some(s) = scopes.last_mut() {
+            let prev = restore.0.take().unwrap_or(crate::runtime::WindowSizeRead::NONE);
+            std::mem::replace(&mut s.replayed.window_size, prev)
+        } else {
+            crate::runtime::WindowSizeRead::NONE
+        }
+    });
+    (out, inner)
+}
+
 /// Runs `f` recording what it reads, for a caller that reuses what `f` built while the reads hold.
 #[inline]
 pub(crate) fn recording<R>(f: impl FnOnce() -> R) -> (R, Reads) {

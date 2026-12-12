@@ -41,6 +41,7 @@ pub(super) struct SplicePlan {
     provided: Option<Rc<cx::provided::ScopeNode>>,
     builder: RetainedBuilderFn,
     child: Option<El>,
+    window_size_read: cx::WindowSizeRead,
     #[cfg(debug_assertions)]
     snapshot: Vec<String>,
 }
@@ -113,7 +114,6 @@ impl Measurement<'_> {
         let mut fallback: Option<RetainedFallbackReason> = None;
         let mut extra_a11y_read = false;
         let mut extra_caret_read = false;
-        let mut extra_window_size_read = cx::WindowSizeRead::NONE;
         let mut extra_edr_read = false;
         let mut extra_shader_reads = Vec::new();
         let mut extra_network_read = false;
@@ -138,13 +138,14 @@ impl Measurement<'_> {
                     sub_cx.titlebar = base_titlebar;
                     sub_cx.provided = plan.provided.clone();
 
-                    let (mut child, child_cx) = crate::memo::in_retained_region(plan.id, || {
-                        crate::runtime::with_provided(plan.provided.as_ref(), || {
-                            input::focus::access_keys::with_keyboard_cues(cues, || {
-                                (plan.builder)(state, sub_cx)
+                    let ((mut child, child_cx), region_replayed) =
+                        crate::memo::in_retained_region_window_reads(plan.id, || {
+                            crate::runtime::with_provided(plan.provided.as_ref(), || {
+                                input::focus::access_keys::with_keyboard_cues(cues, || {
+                                    (plan.builder)(state, sub_cx)
+                                })
                             })
-                        })
-                    });
+                        });
                     #[cfg(test)]
                     built_order.push(plan.id);
                     repair_child_keys(&mut child, &plan.path, key_diagnostics);
@@ -167,7 +168,7 @@ impl Measurement<'_> {
                     }
                     extra_a11y_read |= child_cx.a11y_read.get();
                     extra_caret_read |= child_cx.caret_read.get();
-                    extra_window_size_read = extra_window_size_read.merge(child_cx.window_size_read.get());
+                    plan.window_size_read = child_cx.window_size_read.get().merge(region_replayed);
                     extra_edr_read |= child_cx.edr_headroom_read.get();
                     for hash in child_cx.shader_status_reads.into_inner() {
                         cx::shader_status::note_shader_read(&mut extra_shader_reads, hash);
@@ -220,7 +221,6 @@ impl Measurement<'_> {
             return SpliceOutcome::Fallback;
         }
         self.caret_read |= extra_caret_read || replayed.caret;
-        self.window_size_read = self.window_size_read.merge(extra_window_size_read).merge(replayed.window_size);
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
         for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
@@ -546,6 +546,10 @@ impl Measurement<'_> {
             self.retained.last_splice_order = built_order;
         }
         let retained_rebuilt = plans.len() as u64;
+        let retained_window_reads: Vec<(u64, cx::WindowSizeRead)> = plans
+            .iter()
+            .map(|p| (p.id, p.window_size_read))
+            .collect();
         #[cfg(debug_assertions)]
         let retained_snapshots: Vec<(u64, Vec<String>)> = plans
             .into_iter()
@@ -563,7 +567,7 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
-            window_size_read: Some(self.window_size_read),
+            window_size_read: None,
             wm_state_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
@@ -578,6 +582,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: None,
             retained_rebuilt,
+            retained_window_reads,
             #[cfg(debug_assertions)]
             retained_snapshots,
         })
