@@ -3,10 +3,13 @@
 use super::{IconPaint, *};
 
 /// Destination rect (device px) for an inline or pill image of native size `size` fitted inside
-/// `[at[0], at[1], drawn[0], drawn[1]]`. At rest, near-1:1 sizes snap to exact native texels and
-/// the origin snaps onto the 1/64-quantised device grid (against `0.0` because `at` comes from
-/// the snapped text box `r`, whose edges already carry `round(rigid)` rather than raw `rigid`).
-fn inline_image_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: bool) -> [f32; 4] {
+/// `[at[0], at[1], drawn[0], drawn[1]]`, where `at` is the unglided resting origin before adding
+/// sub-pixel translation `glide`. At rest and under 1:1 rigid translation, near-1:1 sizes snap
+/// to exact native texels and the unglided origin snaps onto the 1/64-quantised device grid
+/// (against `0.0` because `base_rest` comes from the integer-rounded box origin `r.round()`);
+/// adding `glide` afterwards keeps stationary axes bit-identical to rest while gliding axes
+/// translate continuously sub-pixel in lockstep with surrounding glyphs.
+fn inline_image_rect(at: [f32; 2], glide: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: bool) -> [f32; 4] {
     let [w, h] = size;
     let k = (drawn[0] / w).min(drawn[1] / h);
     let (dw, dh) = if resting && (w * k - w).abs() < 0.05 && (h * k - h).abs() < 0.05 {
@@ -16,9 +19,9 @@ fn inline_image_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: boo
     };
     let (x, y) = (at[0] + (drawn[0] - dw) * 0.5, at[1] + (drawn[1] - dh) * 0.5);
     if resting {
-        [on_grid(x, 0.0, 0.0), on_grid(y, 0.0, 0.0), dw, dh]
+        [on_grid(x, 0.0, 0.0) + glide[0], on_grid(y, 0.0, 0.0) + glide[1], dw, dh]
     } else {
-        [x, y, dw, dh]
+        [x + glide[0], y + glide[1], dw, dh]
     }
 }
 
@@ -437,8 +440,8 @@ impl RuntimeCore {
         let mut pill_images = std::mem::take(&mut self.paint.pill_images_scratch);
         for (pixels, px, at, img_byte) in pill_images.drain(..) {
             let at = [
-                base_rest[0] + (at[0] - base_d_origin[0]) * tk + glide[0],
-                base_rest[1] + (at[1] - base_d_origin[1]) * tk + glide[1],
+                base_rest[0] + (at[0] - base_d_origin[0]) * tk,
+                base_rest[1] + (at[1] - base_d_origin[1]) * tk,
             ];
             let drawn = px * tk;
             let (w, h) = pixels.size();
@@ -446,7 +449,7 @@ impl RuntimeCore {
                 self.paint.fast.had_unkeepable_image = true;
                 continue;
             }
-            let rect = inline_image_rect(at, [drawn, drawn], [w as f32, h as f32], resting_image);
+            let rect = inline_image_rect(at, glide, [drawn, drawn], [w as f32, h as f32], resting_image);
             let img_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(img_byte, deco_time));
             place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, &pixels, rect, [0.0; 4], img_o, now, clip, fade, shown, shown_x, &mut inline_image_wake, invert_inline);
         }
@@ -456,8 +459,8 @@ impl RuntimeCore {
             let Some(pill) = self.tree.nodes[i].text().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
             let Some(b) = pill.bare.as_deref() else { continue };
             let mut at = [
-                base_rest[0] + (at[0] - base_d_origin[0]) * tk + glide[0],
-                base_rest[1] + (at[1] - base_d_origin[1]) * tk + glide[1],
+                base_rest[0] + (at[0] - base_d_origin[0]) * tk,
+                base_rest[1] + (at[1] - base_d_origin[1]) * tk,
             ];
             let mut drawn = [px[0] * tk, px[1] * tk];
             // A replacing image's clear margins draw past its box.
@@ -469,7 +472,7 @@ impl RuntimeCore {
             if let Some(pixels) = &b.image {
                 let (w, h) = pixels.size();
                 if w > 0 && h > 0 {
-                    let rect = inline_image_rect(at, drawn, [w as f32, h as f32], resting_image);
+                    let rect = inline_image_rect(at, glide, drawn, [w as f32, h as f32], resting_image);
                     let radii = [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4];
                     let bare_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, deco_time));
                     place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, pixels, rect, radii, bare_o, now, clip, fade, shown, shown_x, &mut inline_image_wake, invert_inline);
@@ -484,12 +487,13 @@ impl RuntimeCore {
             let scope_id = super::icon::pill_icon_scope(node_id, pill.start);
             let px_r = (px[0] * raster).round().max(1.0) as u32;
             let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, deco_time));
+            let icon_at = [at[0] + glide[0], at[1] + glide[1]];
             IconPaint {
                 text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
                 t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
             }
-            .inline(icon, px_r, drawn[0], at, pill_fg, rate, playback, scope_id);
+            .inline(icon, px_r, drawn[0], icon_at, pill_fg, rate, playback, scope_id);
         }
         self.paint.bare_all_scratch.clear();
         leaf.inline_image_wake = inline_image_wake;

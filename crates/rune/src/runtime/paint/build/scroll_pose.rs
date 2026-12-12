@@ -444,8 +444,7 @@ impl RuntimeCore {
     fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
         let n = &self.tree.nodes[i];
         let id = n.id;
-        let stack_moving = self.motion.has_active_growth
-            && self.scroll_stack(i).is_some_and(|ci| self.growth_stack_moving(self.tree.nodes[ci].id));
+        let stack_moving = self.viewport_growth_moving(i);
         let touch_y = self
             .pointer
             .touch_scroll()

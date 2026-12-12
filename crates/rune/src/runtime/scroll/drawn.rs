@@ -528,27 +528,100 @@ impl RuntimeCore {
         }
         let use_local = cur == i;
         let top64 = f64::from(top);
-        let row_entry = |j: usize| -> RowSample {
+        let row_entry = |j: usize, base_y: f64, anc_dy: f64, anc_settled: bool| -> RowSample {
             let n = &self.tree.nodes[j];
             let row_h = self.paint.row_h_at(j);
             let h_settled = row_h < 0.0 || (row_h - n.local.h).abs() <= 1e-4;
-            let row_dy = f64::from(self.paint.row_dy_at(j));
-            let settled = row_dy.abs() <= 1e-4 && h_settled;
+            let local_dy = f64::from(self.paint.row_dy_at(j));
+            let row_dy = anc_dy + local_dy;
+            let settled = anc_settled && local_dy.abs() <= 1e-4 && h_settled;
             let (row_top, row_bottom) = if use_local {
-                let y = base_y64 + f64::from(n.local.y);
+                let y = base_y + f64::from(n.local.y);
                 (y, y + f64::from(n.local.h))
             } else {
                 (f64::from(n.target[1]) - top64, f64::from(n.target[3]) - top64)
             };
             RowSample { edges: TailEdges { id: n.id, top: row_top, bottom: row_bottom }, settled, h_settled, row_dy }
         };
-        let kids = live_children(container);
-        let last = if pinned {
-            rows.extend(kids.map(row_entry));
-            rows.last().copied()
+        let (mut tail_node, mut last) = if pinned {
+            let mut last_idx = None;
+            for j in live_children(container) {
+                rows.push(row_entry(j, base_y64, 0.0, true));
+                last_idx = Some(j);
+            }
+            (last_idx, rows.last().copied())
         } else {
-            kids.last().map(row_entry)
+            let last_idx = live_children(container).last();
+            (last_idx, last_idx.map(|j| row_entry(j, base_y64, 0.0, true)))
         };
+        // When the tail row wraps a nested growth stack (e.g. a `fold_glide` group containing an
+        // inner `.growth()` stack with a stationary suffix below a folding row), descend into that
+        // nested stack so `SnapPhase` sees the stationary inner tail row and its accumulated
+        // `row_dy` on frame 0 instead of waiting for the enclosing fold to settle.
+        let has_nested_stacks = !self.motion.stacks.is_empty()
+            && (self.tree.nodes[container].growth.is_none() || self.motion.stacks.len() > 1);
+        if has_nested_stacks {
+            let mut anc_base_y64 = base_y64;
+            let mut anc_row_dy = 0.0f64;
+            let mut anc_settled = true;
+            while let Some(cur_j) = tail_node
+                && let Some(cur_entry) = last
+            {
+                let mut probe = cur_j;
+                let mut extra_y64 = f64::from(self.tree.nodes[cur_j].local.y);
+                if self.tree.nodes[cur_j].virtual_list()
+                    && let Some(v) = self.commit.virtuals.get(self.tree.nodes[cur_j].path.as_str())
+                {
+                    extra_y64 += v.layout_origin;
+                }
+                let mut extra_dy = f64::from(self.paint.row_dy_at(cur_j));
+                let mut extra_settled = cur_entry.settled;
+                let mut found_stack = None;
+                for _ in 0..8 {
+                    let Some(child) = live_children(probe).last() else { break };
+                    let cn = &self.tree.nodes[child];
+                    if cn.scroll.is_some() {
+                        break;
+                    }
+                    extra_y64 += f64::from(cn.local.y);
+                    if cn.virtual_list()
+                        && let Some(v) = self.commit.virtuals.get(cn.path.as_str())
+                    {
+                        extra_y64 += v.layout_origin;
+                    }
+                    let c_dy = f64::from(self.paint.row_dy_at(child));
+                    let c_rh = self.paint.row_h_at(child);
+                    let c_h_settled = c_rh < 0.0 || (c_rh - cn.local.h).abs() <= 1e-4;
+                    extra_dy += c_dy;
+                    extra_settled &= c_dy.abs() <= 1e-4 && c_h_settled;
+                    if cn.growth.is_some() && self.motion.stacks.contains_key(&cn.id) {
+                        found_stack = Some(child);
+                        break;
+                    }
+                    probe = child;
+                }
+                let Some(nested) = found_stack else { break };
+                anc_base_y64 += extra_y64;
+                anc_row_dy += extra_dy;
+                anc_settled &= extra_settled;
+                let (next_node, next_last) = if pinned {
+                    let mut last_idx = None;
+                    for j in live_children(nested) {
+                        rows.push(row_entry(j, anc_base_y64, anc_row_dy, anc_settled));
+                        last_idx = Some(j);
+                    }
+                    (last_idx, last_idx.and_then(|_| rows.last().copied()))
+                } else {
+                    let last_idx = live_children(nested).last();
+                    (last_idx, last_idx.map(|j| row_entry(j, anc_base_y64, anc_row_dy, anc_settled)))
+                };
+                if next_node.is_none() {
+                    break;
+                }
+                tail_node = next_node;
+                last = next_last;
+            }
+        }
         let (tail, tail_settled, tail_h_settled, tail_row_dy) =
             last.map_or((None, true, true, 0.0), |r| (Some(r.edges), r.settled, r.h_settled, r.row_dy));
         // True when `container`'s direct-child branch is the tallest scroll child controlling overflow.

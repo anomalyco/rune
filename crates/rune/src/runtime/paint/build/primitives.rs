@@ -683,7 +683,7 @@ impl RuntimeCore {
                 rotated,
                 rigid,
                 rigid_shift: eff_shift,
-                rigid_gliding: pcold.rigid_gliding[0] || pcold.rigid_gliding[1],
+                rigid_gliding: pcold.rigid_gliding,
                 snaps,
                 radii,
                 sc, stroke_sc,
