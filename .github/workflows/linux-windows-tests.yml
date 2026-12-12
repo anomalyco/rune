@@ -81,7 +81,7 @@ jobs:
           status=0
           cargo test -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-transfer --lib --no-fail-fast || status=1
           cargo test -j 2 -p rune --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune --test pixel_stability --test public_api --no-fail-fast || status=1
+          cargo test -j 2 -p rune --test pixel_stability --test nested_fold_stability --test public_api --no-fail-fast || status=1
           cargo test -p rune-headless -p rune-mermaid --lib --no-fail-fast || status=1
           cargo test -j 2 -p rune-kit-core -p rune-kit --lib --no-fail-fast || status=1
           cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast || status=1
@@ -114,7 +114,7 @@ jobs:
           cargo test -p rune -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-transfer -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit
           --lib --no-fail-fast
       - name: Run rune public-API integration tests (WARP)
-        run: cargo test -p rune --test pixel_stability --test public_api --no-fail-fast
+        run: cargo test -p rune --test pixel_stability --test nested_fold_stability --test public_api --no-fail-fast
       - name: Run rune-perf-monitor ui tests
         run: cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast
       - name: Run rune-cli unit and integration tests

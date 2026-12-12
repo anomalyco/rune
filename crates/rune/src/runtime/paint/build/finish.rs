@@ -234,10 +234,7 @@ impl RuntimeCore {
                 clip = intersect(r, clip);
             }
             if self.paint.row_mask_at(i) >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
-                let inset = self.fold_lift_clip_top(i);
-                if inset > 0.0 {
-                    clip[1] = clip[1].max((r[1] + inset * sc * s).floor());
-                }
+                clip[1] = clip[1].max(self.fold_lift_clip_top_px(i, r, sc * s));
             }
             let n = &self.tree.nodes[i];
             let mut dy = pinh.dy;

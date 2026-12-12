@@ -379,10 +379,8 @@ impl RuntimeCore {
         if mask >= 0.0 {
             let mut next_clip = clip;
             next_clip[3] = next_clip[3].min(r[3]);
-            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i).then(|| {
-                let inset = self.fold_lift_clip_top(i);
-                if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] }
-            });
+            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i)
+                .then(|| self.fold_lift_clip_top_px(i, r, sc * s));
             if let Some(top) = lift_top {
                 next_clip[1] = next_clip[1].max(top);
             }

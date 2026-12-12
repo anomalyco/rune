@@ -436,6 +436,9 @@ name = "integration"
 name = "pixel_stability"
 
 [[test]]
+name = "nested_fold_stability"
+
+[[test]]
 name = "public_api"
 
 [[test]]

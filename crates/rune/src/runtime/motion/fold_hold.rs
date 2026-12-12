@@ -74,6 +74,27 @@ impl RuntimeCore {
         Some((self.scroll.stuck[was][1], hold.path.clone())).filter(|&(s, _)| s > 0.5)
     }
 
+    /// A nested fold in growth stack `c` cut `cut` points above its held header
+    /// (`GrowTrack::hide_above`), and `scroll_by_cut` is about to drop the enclosing viewport's
+    /// offset by the same amount. Subtract `cut` from every enclosing `shutting_fold()` track up
+    /// to that viewport (without lifting its own contents, which the inner fold already lifted) so
+    /// outer and inner fold heights stay locked 1:1 and rows below never jump.
+    pub(in crate::runtime) fn cut_enclosing_shutting_folds(&mut self, nodes: &[Node], c: usize, cut: f32) {
+        if cut <= 0.0 {
+            return;
+        }
+        for anc in std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent()) {
+            if nodes[anc].scroll.is_some() && nodes[anc].scroll_axes.y() {
+                break;
+            }
+            if let Some(g_anc) = self.motion.grows.get_mut(&nodes[anc].id)
+                && g_anc.shutting_fold()
+            {
+                g_anc.cut_nested_above(cut);
+            }
+        }
+    }
+
     /// The scroll viewport around growth stack `c` of the commit's `nodes` steps `cut` points
     /// back, as the folds in it dropped that much above what shows.
     pub(in crate::runtime) fn scroll_by_cut(&mut self, nodes: &[Node], c: usize, cut: f32) {
@@ -127,7 +148,12 @@ impl RuntimeCore {
     pub(in crate::runtime) fn end_takes_over(&mut self) {
         if self.motion.fold_headers.is_empty() || !self.scroll.requests.has_keeps() { return; }
         let giving: Vec<&String> = self.motion.fold_headers.iter()
-            .filter(|(id, _)| self.motion.grows.get(id).is_some_and(|g| g.give.is_some_and(|share| (g.h - g.target) * (1.0 - share) < 0.5)))
+            .filter(|(id, _)| self.motion.grows.get(id).is_some_and(|g| {
+                g.give.is_some_and(|share| {
+                    let rem = g.h - g.target;
+                    if share >= 1.0 - 1e-4 { rem < 0.5 } else { rem * (1.0 - share) < 0.5 }
+                })
+            }))
             .map(|(_, p)| p).collect();
         if giving.is_empty() { return; }
         let pinned = |viewport: &str| self.tree.path_ids.get(viewport).and_then(|id| self.scroll.scrolls.get(id)).is_some_and(|st| st.pinned());
