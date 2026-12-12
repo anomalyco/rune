@@ -217,6 +217,12 @@ pub(crate) struct ScrollState {
     pub(super) stop: super::scroll::stop::StopState,
     /// Retained CSS Scroll Snap target and settle-report state (`runtime/scroll/snap.rs`).
     pub(super) snap: super::scroll::snap::SnapState,
+    /// Direct/user or explicit scroll (`ScrollState::moved`) ran since the last scroll step;
+    /// promoted into `user_scrolling` by `step_scroll` independently of scroll observers.
+    pub(super) user_direct: bool,
+    /// A direct/user or explicit scroll (or vertical coast) was active on the last scroll step;
+    /// cleared on every `step_scroll` independently of scroll observers.
+    pub(super) user_scrolling: bool,
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.

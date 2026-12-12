@@ -156,12 +156,42 @@ impl RuntimeCore {
         }
     }
 
+    /// Whether `header_path` belongs to a fold row currently shutting with `give_way`.
+    #[inline]
+    pub(in crate::runtime) fn fold_header_giving(&self, header_path: &str) -> bool {
+        !self.motion.fold_headers.is_empty()
+            && self.motion.fold_headers.iter().any(|(id, path)| {
+                path == header_path
+                    && self.motion.grows.get(id).is_some_and(|g| g.give.is_some())
+            })
+    }
+
+    /// Whether scroll viewport `i` currently holds a fold header descending via `give_way`.
+    #[inline]
+    pub(in crate::runtime) fn viewport_giving_way(&self, i: usize) -> bool {
+        if !self.scroll.requests.has_keeps() {
+            return false;
+        }
+        let vp = self.tree.nodes[i].path.as_str();
+        self.scroll.requests.keeps().any(|k| {
+            k.viewport == vp
+                && k.hold
+                    .as_ref()
+                    .is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path))
+        })
+    }
+
     /// Fold `row`, shutting under its held header with `GrowTrack::give`, shut `d` points
-    /// further times its share: the hold on its header expects it that much lower.
-    pub(in crate::runtime) fn lower_hold(&mut self, row: NodeId, d: f32) {
+    /// further times its share: the hold on its header expects it that much lower. When `finished`
+    /// is true (`GrowTrack::give` just cleared on its final step), marks `Hold::just_finished_give`
+    /// for the single `follow_keeps` pass that consumes this final descent delta.
+    pub(in crate::runtime) fn lower_hold(&mut self, row: NodeId, d: f32, finished: bool) {
         let Some(header) = self.motion.fold_headers.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.hold.as_ref().is_some_and(|h| h.path == *header)) {
             k.was += d;
+            if finished && let Some(h) = &mut k.hold {
+                h.just_finished_give = true;
+            }
         }
     }
 

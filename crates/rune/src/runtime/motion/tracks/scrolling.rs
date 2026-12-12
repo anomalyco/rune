@@ -253,13 +253,15 @@ impl RuntimeCore {
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
                 let mut repinned = false;
                 if !active
-                    && sp.stick_bottom
-                    && self.pointer.touch_scroll().is_none()
                     && let Some(st) = self.scroll.scrolls.get_mut(&id)
                 {
-                    let was_pinned = st.pinned();
-                    st.land(true);
-                    repinned = !was_pinned && st.pinned();
+                    st.user_scrolling = st.user_direct || st.coast().abs() > 1.0;
+                    st.user_direct = false;
+                    if sp.stick_bottom && self.pointer.touch_scroll().is_none() {
+                        let was_pinned = st.pinned();
+                        st.land(true);
+                        repinned = !was_pinned && st.pinned();
+                    }
                 }
                 if repinned {
                     self.disarm_stop_if_past(i);
@@ -292,6 +294,8 @@ impl RuntimeCore {
                 self.scroll.scrolls.get_mut(&id).map(|st| {
                     let was_direct = st.mode.hand().direct;
                     let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
+                    st.user_scrolling = st.user_direct || st.coast().abs() > 1.0;
+                    st.user_direct = false;
                     st.max = overflow.max(0.0);
                     let was_pinned = st.pinned();
                     (was_pinned, was_direct, was_pinned && has_stop)
