@@ -804,7 +804,7 @@ fn packed_ops_paint_and_export_svg_identically_across_rect_corners_styled_tris_a
     let nodes = rt.export_nodes();
     let node = nodes.iter().find(|n| n.path.ends_with("packed")).expect("packed canvas node");
     assert!(
-        node.inner.contains(r#"<rect x="2" y="4" width="20" height="10" rx="3" ry="3" fill="#ffffff"/>"#),
+        node.inner.contains(r##"<rect x="2" y="4" width="20" height="10" rx="3" ry="3" fill="#ffffff"/>"##),
         "uniform Op::Rect must export as <rect>: {}",
         node.inner
     );
