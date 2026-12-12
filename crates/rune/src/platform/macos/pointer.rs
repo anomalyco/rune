@@ -55,7 +55,13 @@ pub(crate) struct PointerState {
 }
 
 impl PointerState {
-    pub(crate) fn new(input: OverlayInput, follow: FollowMode, follow_track: Option<FollowTrack>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(input: OverlayInput, follow: bool) -> Self {
+        let mode = if follow { FollowMode::DisplayChange } else { FollowMode::None };
+        Self::with_follow(input, mode, None)
+    }
+
+    pub(crate) fn with_follow(input: OverlayInput, follow: FollowMode, follow_track: Option<FollowTrack>) -> Self {
         Self {
             input: Cell::new(input),
             follow: Cell::new(follow),

@@ -533,7 +533,7 @@ fn window_resize_in_overlay_is_drained_without_starting_a_drag() {
 #[test]
 fn macos_window_drag_in_overlay_starts_drag_and_pointer_released_clears_native_capture() {
     let mut overlay = drag_bar_overlay(true);
-    let pointer = crate::platform::macos::PointerState::new(crate::OverlayInput::All, crate::input::pointer_observer::FollowMode::None, None);
+    let pointer = crate::platform::macos::PointerState::new(crate::OverlayInput::All, false);
     pointer.record_click(true, 220.0, 20.0);
     assert!(pointer.captured(), "native click establishes capture");
     overlay.native_left(&pointer, true);

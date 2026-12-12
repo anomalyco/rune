@@ -205,14 +205,17 @@ fn a_press_lost_before_any_sample_cancels_at_its_own_down_and_keeps_the_run() {
 
 #[test]
 fn regions_without_hit_areas_rest_the_poll_and_resume_when_one_arrives() {
-    let pointer = PointerState::new(OverlayInput::Regions, FollowMode::None, None);
+    let pointer = PointerState::new(OverlayInput::Regions, false);
     let now = crate::time::now();
     pointer.sync_poll(true, now);
     assert_eq!(pointer.poll_deadline(false), None, "an idle Regions overlay with no hit areas does not poll");
-    pointer.follow.set(true);
+    pointer.follow.set(FollowMode::DisplayChange);
     pointer.sync_poll(true, now);
     assert_eq!(pointer.poll_deadline(false), None, "following the pointer uses monitors without a 120 Hz poll");
-    pointer.follow.set(false);
+    pointer.follow.set(FollowMode::Continuous);
+    pointer.sync_poll(true, now);
+    assert_eq!(pointer.poll_deadline(false), None, "continuous FollowPointer uses monitors without a 120 Hz poll");
+    pointer.follow.set(FollowMode::None);
 
     // Gaining a hit region while hidden keeps the poll disarmed until shown.
     assert!(pointer.set_regions(&[[10.0, 10.0, 30.0, 30.0]], false, now));
@@ -249,7 +252,7 @@ fn regions_without_hit_areas_rest_the_poll_and_resume_when_one_arrives() {
 
 #[test]
 fn regions_poll_holds_through_capture_and_cursor_then_disarms_once_cleared() {
-    let pointer = PointerState::new(OverlayInput::Regions, FollowMode::None, None);
+    let pointer = PointerState::new(OverlayInput::Regions, false);
     let now = crate::time::now();
     assert!(pointer.set_regions(&[[10.0, 10.0, 30.0, 30.0]], true, now));
     pointer.record_click(true, 20.0, 20.0);

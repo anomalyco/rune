@@ -633,7 +633,7 @@ fn macos_pointer_state_stays_in_window_points_and_delivers_view_points_at_zoom_0
     use crate::platform::macos::PointerState;
 
     let mut overlay = make_panel_overlay(0.9, OverlayInput::Regions, panel_click_view);
-    let pointer = PointerState::new(OverlayInput::Regions, crate::input::pointer_observer::FollowMode::None, None);
+    let pointer = PointerState::new(OverlayInput::Regions, false);
     let now = crate::time::now();
     assert!(pointer.set_regions(&window_hit_regions(overlay.rt.core()), true, now));
 
@@ -660,7 +660,7 @@ fn macos_pointer_state_stays_in_window_points_and_delivers_view_points_at_zoom_0
 
     // Lost release sampled on PointerState before winit's next CursorMoved (already in view pts).
     let mut drag_overlay = make_panel_overlay(0.9, OverlayInput::All, panel_drag_view);
-    let drag_ptr = PointerState::new(OverlayInput::All, crate::input::pointer_observer::FollowMode::None, None);
+    let drag_ptr = PointerState::new(OverlayInput::All, false);
     drag_ptr.record_click(true, 90.0, 45.0);
     drag_overlay.native_left(&drag_ptr, true);
     assert!(drag_ptr.read(0, now, (135.0, 63.0), true, false));
@@ -770,7 +770,7 @@ fn overlay_whole_window_modal_preserves_native_input_regions_while_normal_overla
 
         #[cfg(target_os = "macos")]
         {
-            let pointer = crate::platform::macos::PointerState::new(OverlayInput::Regions, crate::input::pointer_observer::FollowMode::None, None);
+            let pointer = crate::platform::macos::PointerState::new(OverlayInput::Regions, false);
             assert!(pointer.set_regions(&while_open, true, crate::time::now()));
             assert!(pointer.hit(50.0, 25.0), "macOS PointerState accepts modal hits");
             assert!(pointer.hit(250.0, 150.0), "macOS PointerState accepts click-outside hits");

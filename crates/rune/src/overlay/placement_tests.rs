@@ -370,3 +370,53 @@ fn follow_pointer_wayland_and_sizing_degrade_cleanly_like_at_pointer() {
     assert_eq!(CompositorSizedAxes::for_placement(ScreenEdge::Top, follow, true), CompositorSizedAxes::NONE);
     assert_eq!(target_area_px(follow, (1920, 1080), Some((1920, 1032))), (1920, 1032));
 }
+
+#[test]
+fn resolve_display_index_keeps_fixed_targets_pinned_and_skips_redundant_sampler() {
+    let bounds = [[0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 3840.0, 1080.0]];
+
+    // DisplayTarget::Primary (requested: None, under_pointer: false) stays on primary (0) even
+    // when sampled pointer lies on monitor 1, and never calls the OS sampler.
+    let mut sampled_calls = 0;
+    assert_eq!(
+        resolve_display_index(&bounds, Some(0), None, false, Some((2500, 300)), || {
+            sampled_calls += 1;
+            Some((2500, 300))
+        }),
+        Some(0),
+        "Primary target must never migrate to another monitor when sampled pointer is passed",
+    );
+    assert_eq!(sampled_calls, 0);
+
+    // Disconnected Id/Native (requested: None, under_pointer: false) falls back to primary (0),
+    // not to sampled monitor 1.
+    assert_eq!(
+        resolve_display_index(&bounds, Some(0), None, false, Some((2500, 300)), || {
+            sampled_calls += 1;
+            Some((2500, 300))
+        }),
+        Some(0),
+    );
+    assert_eq!(sampled_calls, 0);
+
+    // DisplayTarget::UnderPointer with an already-sampled desktop coordinate selects monitor 1
+    // directly without calling the OS sampler.
+    assert_eq!(
+        resolve_display_index(&bounds, Some(0), None, true, Some((2500, 300)), || {
+            sampled_calls += 1;
+            Some((100, 100))
+        }),
+        Some(1),
+    );
+    assert_eq!(sampled_calls, 0, "existing sampled pointer must not invoke redundant OS query");
+
+    // DisplayTarget::UnderPointer without a sampled coordinate falls back to the OS sampler once.
+    assert_eq!(
+        resolve_display_index(&bounds, Some(0), None, true, None, || {
+            sampled_calls += 1;
+            Some((2500, 300))
+        }),
+        Some(1),
+    );
+    assert_eq!(sampled_calls, 1);
+}

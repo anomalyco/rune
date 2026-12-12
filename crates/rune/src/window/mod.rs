@@ -298,9 +298,11 @@ pub(crate) use helpers::pointer_button;
 pub(crate) use helpers::touch_core_at;
 #[cfg(test)]
 pub(crate) use helpers::winit_force_to_pressure;
+#[cfg(target_os = "macos")]
+pub(crate) use helpers::screen_origin;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use helpers::{
-    backing_scale, is_wayland, screen_origin, sync_screen_origin_core, touch_core,
+    backing_scale, is_wayland, sync_screen_origin_core, touch_core,
 };
 pub(in crate::window) use startup::Factory;
 #[cfg(test)]
@@ -311,6 +313,8 @@ pub(crate) use startup::{Start, start, start_shared};
 pub(in crate::window) use startup::{Windows, start_all};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(crate) use helpers::screen_origin_for;
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};

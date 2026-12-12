@@ -14,14 +14,26 @@ impl OverlayCore {
         event_loop: &ActiveEventLoop,
         window: &Window,
     ) {
-        self.position_window(event_loop, window);
+        let placed = self.position_window(event_loop, window);
         // From the window itself: `window()` places it before it's live.
-        self.sync_origin(rt, window);
-        let Ok(origin) = window.outer_position() else {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(p) = placed {
+            self.sync_origin_at(rt, window, (p.x, p.y));
+        } else {
+            self.sync_origin(rt, window);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = placed;
+            self.sync_origin(rt, window);
+        }
+        let origin = placed.or_else(|| window.outer_position().ok());
+        let Some(origin) = origin else {
             return;
         };
         if let Some(before) = self.origin.replace(origin)
             && before != origin
+            && self.options.input.resolved(self.interactive) != OverlayInput::None
         {
             let scale = window.scale_factor();
             let points = |a: i32, b: i32| (f64::from(a - b) / scale) as f32;
@@ -45,12 +57,45 @@ impl OverlayCore {
     }
 
     /// Tells the runtime where the overlay's content is on screen (see `El::on_screen_layout`).
+    /// On non-macOS hosts queries `window.inner_position()` at most once so X11 moves never
+    /// issue triple `XTranslateCoordinates` round trips.
     pub(in crate::overlay) fn sync_origin(&mut self, rt: &mut RuntimeCore, window: &Window) {
-        rt.set_window_pixels(window.inner_position().ok().map(|p| (p.x, p.y)));
-        if let Some(origin) = crate::window::screen_origin(window) {
-            self.origin_moved(rt, origin);
+        #[cfg(target_os = "macos")]
+        {
+            rt.set_window_pixels(window.inner_position().ok().map(|p| (p.x, p.y)));
+            if let Some(origin) = crate::window::screen_origin(window) {
+                self.origin_moved(rt, origin);
+            }
+            self.publish_screen_transform(rt);
         }
-        self.publish_screen_transform(rt);
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Ok(p) = window.inner_position() {
+                self.sync_origin_at(rt, window, (p.x, p.y));
+            } else {
+                rt.set_window_pixels(None);
+                self.clear_screen_transform();
+            }
+        }
+    }
+
+    /// Synchronizes runtime pixel/logical origin and `screen_transform` from an already-known
+    /// physical window origin `pos` (undecorated overlays have outer == inner position), avoiding
+    /// synchronous X11 `XTranslateCoordinates` round trips.
+    #[cfg(not(target_os = "macos"))]
+    pub(in crate::overlay) fn sync_origin_at(
+        &mut self,
+        rt: &mut RuntimeCore,
+        window: &Window,
+        pos: (i32, i32),
+    ) {
+        rt.set_window_pixels(Some(pos));
+        let origin = crate::window::screen_origin_for(window, pos);
+        self.origin_moved(rt, origin);
+        let scale = self
+            .live_scale()
+            .unwrap_or_else(|| crate::window::backing_scale(window));
+        self.publish_screen_origin(pos, scale);
     }
 
     /// The overlay's live winit window, on either the GPU or Windows CPU layered path.
@@ -149,6 +194,18 @@ impl OverlayCore {
         self.sync_origin(rt, &window);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    pub(in crate::overlay) fn sync_live_origin_at(
+        &mut self,
+        rt: &mut RuntimeCore,
+        pos: (i32, i32),
+    ) {
+        let Some(window) = self.live_window().cloned() else {
+            return;
+        };
+        self.sync_origin_at(rt, &window, pos);
+    }
+
     /// Hidden too, the moved rects wait in the queue and mark the overlay dirty, so a retained
     /// reveal steps once (`refresh_for_reveal_at`) and delivers them; only a drawing overlay
     /// turns the loop for them now.
@@ -199,22 +256,38 @@ impl OverlayCore {
         }
     }
 
-    fn position_window(&self, event_loop: &ActiveEventLoop, window: &Window) {
+    /// Cached desktop pointer sample for live `FollowPointer` resizes/repositions; always `None`
+    /// for `AtPointer` so one-shot placement reads the fresh current pointer.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(in crate::overlay) fn follow_pointer_sample(&self) -> Option<(i32, i32)> {
+        self.options
+            .placement
+            .is_some_and(OverlayPlacement::is_follow_pointer)
+            .then_some(self.last_pointer)
+            .flatten()
+    }
+
+    fn position_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+        window: &Window,
+    ) -> Option<winit::dpi::PhysicalPosition<i32>> {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {
             panel.place_sized(self.at, &self.options, self.sizing.mode);
-            return;
+            return None;
         }
+        let sampled = self.follow_pointer_sample();
         let pos = if self.presence.shown() {
             placement::position_for_live_window(
                 event_loop,
                 window,
                 self.at,
                 &self.options,
-                self.last_pointer,
+                sampled,
             )
         } else {
-            placement::position_with_pointer(event_loop, self.at, &self.options, self.last_pointer)
+            placement::position_with_pointer(event_loop, self.at, &self.options, sampled)
         };
         if let Some(p) = pos {
             window.set_outer_position(p);
@@ -223,6 +296,14 @@ impl OverlayCore {
         if let Some(x11) = &self.x11 {
             x11.update_geometry();
         }
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        ))]
+        if crate::window::is_wayland(event_loop) {
+            return None;
+        }
+        pos
     }
 
     /// Puts the window on screen without focusing it or activating the app.
@@ -470,7 +551,7 @@ impl OverlayCore {
         if let Some(x11) = &self.x11 {
             x11.update_geometry();
         }
-        self.sync_origin(app.rt_mut(), &window);
+        self.sync_origin_at(app.rt_mut(), &window, (pos.x, pos.y));
         if let Some(before) = self.origin.replace(pos)
             && before != pos
             && self.options.input.resolved(self.interactive) != OverlayInput::None
@@ -531,14 +612,30 @@ impl OverlayCore {
         let Some(target) = self.pointer_display_away(event_loop, point) else {
             return false;
         };
+        let target_scale = target.scale_factor() as f32;
+        let same_scale = self
+            .live_scale()
+            .is_some_and(|s| (s - target_scale).abs() <= f32::EPSILON);
         self.last_pointer = Some(point);
+        let old_size = self.at.size;
         // Pin the sampled target across size and position resolution, then resume following.
         self.options.display = DisplayTarget::Id(crate::DisplayId::from_monitor(
             target,
             crate::window::is_wayland(event_loop),
         ));
         self.resolve_size(event_loop);
-        self.resized(app, event_loop);
+        if self.at.size != old_size || !same_scale {
+            self.resized(app, event_loop);
+        } else if let Some(window) = self.live_window().cloned() {
+            self.place_window(app.rt_mut(), event_loop, &window);
+            if let Some(gpu) = self.gpu.clone() {
+                self.rescale(app, &gpu, crate::window::backing_scale(&window));
+            }
+            #[cfg(target_os = "windows")]
+            if self.has_cpu() {
+                self.rescale_cpu(app, crate::window::backing_scale(&window));
+            }
+        }
         self.options.display = DisplayTarget::UnderPointer;
         true
     }

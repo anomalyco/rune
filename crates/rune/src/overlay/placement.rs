@@ -398,18 +398,34 @@ pub(crate) fn monitor_at(
             ]
         })
         .collect();
-    let pointer = (*target == DisplayTarget::UnderPointer)
-        .then(|| sample_pointer(event_loop))
-        .flatten();
-    let i = crate::overlay::options::choose_display(
+    let i = resolve_display_index(
         &bounds,
         primary,
         requested,
-        sampled
-            .or(pointer)
-            .map(|(x, y)| (f64::from(x), f64::from(y))),
+        *target == DisplayTarget::UnderPointer,
+        sampled,
+        || sample_pointer(event_loop),
     )?;
     Some(monitors[i].clone())
+}
+
+/// Resolves the monitor index for a `DisplayTarget`. Only `DisplayTarget::UnderPointer` consults
+/// the pointer, preferring an already-sampled desktop coordinate over calling `sample_fn` so
+/// fixed targets (`Primary`, `Id`, `Native`) never migrate and live pointer tracking avoids
+/// redundant OS cursor queries.
+pub(crate) fn resolve_display_index(
+    bounds: &[[f64; 4]],
+    primary: Option<usize>,
+    requested: Option<usize>,
+    under_pointer: bool,
+    sampled: Option<(i32, i32)>,
+    sample_fn: impl FnOnce() -> Option<(i32, i32)>,
+) -> Option<usize> {
+    let pointer = under_pointer
+        .then(|| sampled.or_else(sample_fn))
+        .flatten()
+        .map(|(x, y)| (f64::from(x), f64::from(y)));
+    crate::overlay::options::choose_display(bounds, primary, requested, pointer)
 }
 
 #[cfg(test)]

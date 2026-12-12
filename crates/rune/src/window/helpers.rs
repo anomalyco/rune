@@ -42,7 +42,7 @@ pub(crate) fn screen_origin_from_position(
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
-fn screen_origin_for(window: &Window, inner: (i32, i32)) -> (f32, f32) {
+pub(crate) fn screen_origin_for(window: &Window, inner: (i32, i32)) -> (f32, f32) {
     let o = window
         .primary_monitor()
         .map_or(winit::dpi::PhysicalPosition::new(0, 0), |m| m.position());
@@ -55,6 +55,7 @@ fn screen_origin_for(window: &Window, inner: (i32, i32)) -> (f32, f32) {
 /// primary's origin over the window's scale, as `overlay::position` converts the other way.
 /// Wayland hides it.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn screen_origin(window: &Window) -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
     return crate::platform::macos::content_origin(window);

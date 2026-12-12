@@ -397,9 +397,11 @@ impl OverlayCore {
         if let Some(display) = requests.display {
             self.options.display = display;
         }
+        if options_changed {
+            self.last_pointer = None;
+        }
         if requests.follow_pointer.is_some()
-            || requests.placement.is_some()
-            || requests.display.is_some()
+            || options_changed
             || requests.refollow
             || reset_position
         {

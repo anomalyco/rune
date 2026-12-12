@@ -71,7 +71,7 @@ fn click_through_follow_pointer_moves_with_zero_rebuilds_zero_draws_and_no_hover
             awaiting_frame: false,
             dirty: overlay.dirty
                 || overlay.rt.has_input_waiting()
-                || overlay.rt.has_pending_after_presented(),
+                || overlay.rt.core().has_pending_after_presented(),
             idle: overlay.idle,
             retry: overlay.backoff.deadline(),
             missed_this_turn: overlay.turn_frame.missed(),
@@ -273,7 +273,43 @@ fn headless_follow_pointer_tracks_clamps_across_displays_migrates_and_centers_wh
     ov.drain(&desktop, 0.064);
     assert_eq!(ov.frame(), [380.0, 280.0, 240.0, 40.0]);
 
-    // 2. Cross-display + within-display tracking (`UnderPointer` + `follow_pointer: true`)
+    // 2. UnderPointer with follow_pointer: false opens on the pointer's initial display (Display 1),
+    //    then stays pinned to Display 1's right edge when the cursor crosses onto Display 2.
+    let pinned_spec = OverlaySpec::new("pinned-under-ptr", (100.0, 40.0), fit_badge).options(
+        OverlayOptions {
+            display: DisplayTarget::UnderPointer,
+            follow_pointer: false,
+            placement: Some(OverlayPlacement::FollowPointer { offset: (10.0, 10.0) }),
+            input: OverlayInput::None,
+            ..Default::default()
+        },
+    );
+    let (pinned_host, _) =
+        OverlayHost::new(pinned_spec, false, &app_spec, AppOverlayDefaults::default());
+    let mut pinned = HeadlessOverlay::prepare(
+        pinned_host,
+        &Args::default(),
+        false,
+        true,
+        None,
+        1.0,
+        true,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    desktop.pointer = Some((150.0, 100.0));
+    pinned.drain(&desktop, 0.08);
+    assert_eq!(pinned.frame(), [160.0, 110.0, 100.0, 40.0]);
+
+    desktop.pointer = Some((1350.0, 200.0));
+    pinned.drain(&desktop, 0.09);
+    assert_eq!(
+        pinned.frame(),
+        [900.0, 210.0, 100.0, 40.0],
+        "UnderPointer with follow_pointer: false must stay pinned to Display 1's edge instead of migrating",
+    );
+
+    // 3. Cross-display + within-display tracking (`UnderPointer` + `follow_pointer: true`)
     //    migrates smoothly onto Display 2 when the cursor crosses monitors.
     let cross_spec = OverlaySpec::new("cross-badge", (100.0, 40.0), fit_badge).options(
         OverlayOptions {

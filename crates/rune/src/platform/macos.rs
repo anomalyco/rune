@@ -553,7 +553,7 @@ impl Panel {
         panel.setContentView(Some(&view));
         let follow_mode = crate::input::pointer_observer::FollowMode::from_options(options);
         let follow_track = FollowTrack::from_options(options, true);
-        let pointer = Rc::new(PointerState::new(options.input.resolved(interactive), follow_mode, follow_track));
+        let pointer = Rc::new(PointerState::with_follow(options.input.resolved(interactive), follow_mode, follow_track));
         let bridge = if ordinary { crate::platform::macos::panel_bridge::Bridge::new_window(&ns_window, &panel, &view) }
             else { crate::platform::macos::panel_bridge::Bridge::new(&ns_window, &panel, &view, Some(pointer.clone())) };
         if bridge.is_none() {

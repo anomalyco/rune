@@ -310,8 +310,15 @@ impl AnyHost for OverlayHost {
             return core.theme_changed(app.rt_mut(), dark);
         }
         // Hidden too: the queued rects are delivered with the next shown frame.
-        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
-            core.sync_live_origin(app.rt_mut());
+        match &event {
+            #[cfg(not(target_os = "macos"))]
+            WindowEvent::Moved(pos) => core.sync_live_origin_at(app.rt_mut(), (pos.x, pos.y)),
+            #[cfg(target_os = "macos")]
+            WindowEvent::Moved(_) => core.sync_live_origin(app.rt_mut()),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                core.sync_live_origin(app.rt_mut());
+            }
+            _ => {}
         }
         if !core.presence.shown() { return; }
         #[cfg(x11)]

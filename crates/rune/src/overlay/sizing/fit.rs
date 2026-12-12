@@ -228,7 +228,7 @@ impl crate::overlay::OverlayCore {
                             &window,
                             self.at,
                             &self.options,
-                            self.last_pointer,
+                            self.follow_pointer_sample(),
                         ) {
                             crate::platform::win32::set_window_rect(&window, (pos.x, pos.y), phys);
                             self.origin = Some(pos);
@@ -314,7 +314,7 @@ impl crate::overlay::OverlayCore {
                 &window,
                 self.at,
                 &self.options,
-                self.last_pointer,
+                self.follow_pointer_sample(),
             )
         {
             self.origin = Some(pos);
