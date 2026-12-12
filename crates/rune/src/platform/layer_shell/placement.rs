@@ -9,6 +9,10 @@ impl LayerSurface {
         self.finish_catcher_config_update(dirty);
     }
 
+    pub fn set_pointer_edge(&mut self, policy: crate::PointerEdgePolicy) {
+        self.pointer_edge = policy;
+    }
+
     /// True when the bound `zwlr_layer_surface_v1` supports live `set_layer` (protocol v2+).
     pub fn supports_set_layer(&self) -> bool {
         self.role.layer().is_some_and(|layer| placement_machine::supports_live_layer_change(layer.version()))
@@ -41,12 +45,13 @@ impl LayerSurface {
 
     pub fn place(&mut self, at: Placement) {
         let Some(layer) = self.role.layer() else { return };
-        let geom = placement_machine::compute_with(
+        let geom = placement_machine::compute_with_policy(
             at,
             self.options.placement,
             self.layer_config,
             self.output_area,
             self.pointer_anchor,
+            self.pointer_edge,
         );
         self.state.surface_origin = geom.origin;
         layer.set_exclusive_zone(geom.exclusive_zone);

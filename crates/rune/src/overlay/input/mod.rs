@@ -394,14 +394,31 @@ impl OverlayCore {
                 }
             }
         }
+        let prev_policy = self.pointer_edge;
+        let policy_changed = requests.pointer_edge.is_some_and(|p| p != prev_policy);
+        if let Some(policy) = requests.pointer_edge {
+            self.pointer_edge = policy;
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            if policy_changed && let Some(layer) = self.active_layer_mut() { layer.set_pointer_edge(policy); }
+        }
+        let reposition_policy = policy_changed
+            && self.position_owner.is_managed()
+            && self.options.placement.is_some_and(|p| p.pointer_offset().is_some());
+        let policy_bounds_changed = cfg!(target_os = "windows")
+            && reposition_policy
+            && (prev_policy == crate::PointerEdgePolicy::AllowOverflow || self.pointer_edge == crate::PointerEdgePolicy::AllowOverflow);
         if let Some(display) = requests.display {
             self.options.display = display;
         }
         if options_changed {
             self.last_pointer = None;
         }
+        if options_changed || requests.follow_pointer == Some(true) {
+            self.clear_pinned_display();
+        }
         if requests.follow_pointer.is_some()
             || options_changed
+            || policy_changed
             || requests.refollow
             || reset_position
         {
@@ -431,7 +448,7 @@ impl OverlayCore {
             }
         }
         at.size = size.unwrap_or(at.size);
-        if at != self.at || options_changed || layer_changed || reset_position {
+        if at != self.at || options_changed || layer_changed || reset_position || reposition_policy {
             self.at = at;
             let newly_stretched = (next_stretched.width && !prev_stretched.width)
                 || (next_stretched.height && !prev_stretched.height);
@@ -442,6 +459,7 @@ impl OverlayCore {
             if self.sizing_active()
                 && (requests.size.is_some()
                     || options_changed
+                    || policy_bounds_changed
                     || span_changed
                     || pre_configure_insets_changed
                     || requests.edge.is_some()
@@ -612,7 +630,7 @@ impl OverlayCore {
                 .is_some_and(OverlayPlacement::is_follow_pointer)
                 && let Some(panel) = &self.panel
             {
-                panel.place_sized(self.at, &self.options, self.sizing.mode);
+                panel.place_sized(self.at, &self.options, self.sizing.mode, self.pointer_edge);
                 self.sync_live_origin(app.rt_mut());
             }
         }

@@ -6,21 +6,27 @@ use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSPanel, NSScreen, NSWind
 use objc2_foundation::NSPoint;
 use crate::input::pointer_observer::FollowMode;
 use crate::{OverlayInput, OverlaySupport};
-use super::{Panel, cursor::set_ns_cursor, geometry::{contains_pointer, follow_rect_in_appkit_screen, overlay_rect_on_sized_with, screen_id}, hold::{self, Effect, Event, Hold, Point}};
+use super::{Panel, cursor::set_ns_cursor, geometry::{contains_pointer, follow_rect_in_appkit_screen, overlay_rect_on_sized_with, resolve_follow_screen_id, screen_id}, hold::{self, Effect, Event, Hold, Point}};
 
 /// Event-time continuous follow parameters shared with the main-thread `NSEvent` monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FollowTrack {
     pub offset: (f32, f32),
+    pub policy: crate::PointerEdgePolicy,
     pub cross_display: bool,
     pub managed: bool,
 }
 
 impl FollowTrack {
-    pub(crate) fn from_options(options: &crate::OverlayOptions, managed: bool) -> Option<Self> {
+    pub(crate) fn from_options(
+        options: &crate::OverlayOptions,
+        policy: crate::PointerEdgePolicy,
+        managed: bool,
+    ) -> Option<Self> {
         match options.placement {
             Some(crate::OverlayPlacement::FollowPointer { offset }) => Some(Self {
                 offset,
+                policy,
                 cross_display: options.follow_pointer
                     && options.display == crate::DisplayTarget::UnderPointer,
                 managed,
@@ -43,6 +49,9 @@ pub(crate) struct PointerState {
     last: Cell<Option<(f32, f32)>>,
     inside: Cell<bool>,
     display: Cell<Option<u32>>,
+    /// Originally resolved display id pinned while shown under `follow_pointer == false`,
+    /// independent of AppKit's `panel.screen()` when `AllowOverflow` crosses monitor borders.
+    pinned_screen: Cell<Option<u32>>,
     follow: Cell<FollowMode>,
     follow_track: Cell<Option<FollowTrack>>,
     origin_dirty: Cell<bool>,
@@ -211,8 +220,11 @@ impl PointerState {
             |w| w.convertPointToScreen(ev.locationInWindow()),
         );
         let screens = NSScreen::screens(mtm);
-        let Some(current_screen) = panel.screen().or_else(|| screens.iter().next()) else { return };
-        let current_id = screen_id(&current_screen);
+        let screen_ids: Vec<u32> = screens.iter().map(|s| screen_id(&s)).collect();
+        let panel_id = panel.screen().map(|s| screen_id(&s));
+        let Some(current_id) = resolve_follow_screen_id(&screen_ids, self.pinned_screen.get(), panel_id) else { return };
+        let Some(current_screen) = screens.iter().find(|s| screen_id(s) == current_id) else { return };
+        self.pinned_screen.set(Some(current_id));
         if track.cross_display
             && let Some(target) = screens.iter().find(|s| contains_pointer(s, pt))
             && screen_id(&target) != current_id
@@ -227,6 +239,7 @@ impl PointerState {
             current_frame.size,
             track.offset,
             pt,
+            track.policy,
         );
         if current_frame != next_frame {
             window.setFrame_display(next_frame, false);
@@ -318,32 +331,43 @@ impl Panel {
     }
     pub fn take_origin_dirty(&self) -> bool { self.pointer.origin_dirty.replace(false) }
     pub fn take_display_changed(&self) -> bool { self.pointer.display_changed.replace(false) }
-    pub fn place_follow(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing) {
+    pub fn clear_pinned_screen(&self) { self.pointer.pinned_screen.set(None); }
+    pub(super) fn pinned_or_panel_screen(&self) -> Option<u32> {
+        self.pointer.pinned_screen.get().or_else(|| self.panel.screen().map(|s| screen_id(&s)))
+    }
+    pub(super) fn record_pinned_screen(&self, sid: u32) { self.pointer.pinned_screen.set(Some(sid)); }
+    pub fn place_follow(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
         let prefer_previous = !options.follow_pointer;
-        let Some(rect) = overlay_rect_on_sized_with(
+        let Some((rect, sid)) = overlay_rect_on_sized_with(
             at,
             options,
-            self.panel.screen().map(|s| screen_id(&s)),
+            self.pinned_or_panel_screen(),
             sizing,
             prefer_previous,
+            policy,
         ) else { return };
+        self.record_pinned_screen(sid);
         if self.panel.frame() != rect {
             self.window.setFrame_display(rect, false);
             self.panel.setFrame_display(rect, false);
             if self.presence.get().visible() { self.pointer.observe(&self.panel, self.wake.as_ref()); }
         }
     }
-    pub fn place_sized_live(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing) {
+    pub fn place_sized_live(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
+        let pinned = self.pointer.pinned_screen.get();
         let prefer_previous = self.presence.get().visible()
             && !options.follow_pointer
-            && options.placement.is_some_and(crate::OverlayPlacement::is_follow_pointer);
-        let Some(rect) = overlay_rect_on_sized_with(
+            && options.placement.is_some_and(|p| p.pointer_offset().is_some())
+            && pinned.is_some();
+        let Some((rect, sid)) = overlay_rect_on_sized_with(
             at,
             options,
-            self.panel.screen().map(|s| screen_id(&s)),
+            pinned.or_else(|| self.panel.screen().map(|s| screen_id(&s))),
             sizing,
             prefer_previous,
+            policy,
         ) else { return };
+        self.record_pinned_screen(sid);
         if self.panel.frame() != rect {
             self.window.setFrame_display(rect, false);
             self.panel.setFrame_display(rect, true);

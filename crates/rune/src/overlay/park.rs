@@ -20,7 +20,7 @@ impl OverlayCore {
     /// before the view moves into the panel; elsewhere without one (`parked`).
     pub(in crate::overlay) fn window(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<()> {
         let mut attrs = self.base_window_attributes(true).with_visible(false);
-        if let Some(p) = position(event_loop, self.at, &self.options) {
+        if let Some(p) = position(event_loop, self.at, &self.options, self.pointer_edge) {
             attrs = attrs.with_position(p);
         }
         #[cfg(x11)]
@@ -67,7 +67,7 @@ impl OverlayCore {
         #[cfg(target_os = "macos")]
         {
             let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-            let Some(panel) = crate::platform::macos::Panel::adopt(&window, self.at, self.interactive, &self.options, self.macos_color_space, self.wide_color, wake) else {
+            let Some(panel) = crate::platform::macos::Panel::adopt(&window, self.at, self.interactive, &self.options, self.pointer_edge, self.macos_color_space, self.wide_color, wake) else {
                 crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
                 return None;
             };

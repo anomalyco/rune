@@ -171,8 +171,40 @@ pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
 
 /// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
 /// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`, using optional display-local
-/// logical `pointer` coordinates for `OverlayPlacement::AtPointer`.
+/// logical `pointer` coordinates and `policy` for pointer-anchored placements.
 #[cfg_attr(not(any(test, x11)), allow(dead_code))]
+pub(crate) fn monitor_window_rect_with_pointer_policy(
+    bounds: [f64; 4],
+    at: crate::overlay::Placement,
+    options: &crate::OverlayOptions,
+    sizing: crate::ContentSizing,
+    scale: f32,
+    pointer: Option<(f32, f32)>,
+    policy: crate::PointerEdgePolicy,
+) -> (i16, i16, u16, u16) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let mon_w = (bounds[2] - bounds[0]).max(1.0) as f32;
+    let mon_h = (bounds[3] - bounds[1]).max(1.0) as f32;
+    let area = (mon_w / scale, mon_h / scale);
+    let r = crate::overlay::sizing::local_rect_for_pointer_with_policy(
+        at,
+        options.placement,
+        area,
+        sizing,
+        pointer,
+        policy,
+    );
+    let px = |v: f32| (v * scale).round();
+    let x = (bounds[0] as f32 + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let y = (bounds[1] as f32 + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
+    (x, y, size(r[2]), size(r[3]))
+}
+
+/// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
+/// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`, using optional display-local
+/// logical `pointer` coordinates for `OverlayPlacement::AtPointer` with `PointerEdgePolicy::Clamp`.
+#[cfg(test)]
 pub(crate) fn monitor_window_rect_with_pointer(
     bounds: [f64; 4],
     at: crate::overlay::Placement,
@@ -181,16 +213,15 @@ pub(crate) fn monitor_window_rect_with_pointer(
     scale: f32,
     pointer: Option<(f32, f32)>,
 ) -> (i16, i16, u16, u16) {
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let mon_w = (bounds[2] - bounds[0]).max(1.0) as f32;
-    let mon_h = (bounds[3] - bounds[1]).max(1.0) as f32;
-    let area = (mon_w / scale, mon_h / scale);
-    let r = crate::overlay::sizing::local_rect_for_pointer(at, options.placement, area, sizing, pointer);
-    let px = |v: f32| (v * scale).round();
-    let x = (bounds[0] as f32 + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-    let y = (bounds[1] as f32 + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-    let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
-    (x, y, size(r[2]), size(r[3]))
+    monitor_window_rect_with_pointer_policy(
+        bounds,
+        at,
+        options,
+        sizing,
+        scale,
+        pointer,
+        crate::PointerEdgePolicy::Clamp,
+    )
 }
 
 /// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
@@ -336,10 +367,12 @@ mod native {
         /// input region needs. `input` is the overlay's resolved input; anything but `None` asks
         /// for pointer events once `show` maps the window, and `wake` turns the event loop when
         /// they arrive.
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             name: &str,
             at: Placement,
             options: &OverlayOptions,
+            pointer_edge: crate::PointerEdgePolicy,
             sizing: crate::ContentSizing,
             input: OverlayInput,
             wake: Option<Waker>,
@@ -360,7 +393,7 @@ mod native {
             let wake = (input != OverlayInput::None).then_some(wake).flatten();
             let state = SurfaceState::new(input, wake.is_some());
             let mut this = Self { watch: None, wake, connection, screen, root, window: 0, colormap, scale, state, regions: None, size: (1, 1) };
-            let (x, y, w, h) = this.rect(at, options, sizing, event_loop)?;
+            let (x, y, w, h) = this.rect(at, options, pointer_edge, sizing, event_loop)?;
             this.size = (w, h);
             let aux = CreateWindowAux::new().override_redirect(1).background_pixel(0).border_pixel(0).colormap(colormap)
                 .event_mask(EventMask::NO_EVENT);
@@ -465,10 +498,11 @@ mod native {
             &mut self,
             at: Placement,
             options: &OverlayOptions,
+            pointer_edge: crate::PointerEdgePolicy,
             sizing: crate::ContentSizing,
             event_loop: Option<&ActiveEventLoop>,
         ) {
-            let Some((x, y, w, h)) = self.rect(at, options, sizing, event_loop) else { return };
+            let Some((x, y, w, h)) = self.rect(at, options, pointer_edge, sizing, event_loop) else { return };
             self.size = (w, h);
             let mut aux = ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y)).width(u32::from(w)).height(u32::from(h));
             if self.state.shown() { aux = aux.stack_mode(StackMode::ABOVE); }
@@ -506,6 +540,7 @@ mod native {
             &self,
             at: Placement,
             options: &OverlayOptions,
+            pointer_edge: crate::PointerEdgePolicy,
             sizing: crate::ContentSizing,
             event_loop: Option<&ActiveEventLoop>,
         ) -> Option<(i16, i16, u16, u16)> {
@@ -610,7 +645,7 @@ mod native {
             } else {
                 None
             };
-            Some(super::monitor_window_rect_with_pointer(bounds, at, options, sizing, self.scale, local_pointer))
+            Some(super::monitor_window_rect_with_pointer_policy(bounds, at, options, sizing, self.scale, local_pointer, pointer_edge))
         }
     }
 

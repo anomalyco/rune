@@ -23,13 +23,13 @@ impl LayerSurface {
     /// Wayland, the compositor lacks layer-shell, or the display connection fails.
     #[cfg(test)]
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, Default::default(), output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, Default::default(), output_id, hold_keys, None, None)
     }
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_layer_config(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, layer_config: crate::overlay::wayland_layer::WaylandLayerConfig, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, layer_config, output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, layer_config, output_id, hold_keys, None, None)
     }
 
     /// Like [`LayerSurface::new`], carrying the Wayland layer-shell configuration, target output's
@@ -42,6 +42,7 @@ impl LayerSurface {
         at: Placement,
         interactive: bool,
         options: &OverlayOptions,
+        pointer_edge: crate::PointerEdgePolicy,
         layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
         output_id: Option<u32>,
         hold_keys: bool,
@@ -119,6 +120,7 @@ impl LayerSurface {
             regions: std::cell::RefCell::new(Some(Vec::new())),
             seat,
             options: options.clone(),
+            pointer_edge,
             layer_config,
             output_area,
             pointer_anchor,
