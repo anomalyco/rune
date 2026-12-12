@@ -54,6 +54,9 @@ impl RuntimeCore {
             return false;
         };
         if !bridge.has_active_layers() {
+            if moved {
+                self.request_lazy_pose_arm_for_passthrough_wheel(viewport_id);
+            }
             return false;
         }
         let (sx, sy) = self
@@ -73,6 +76,11 @@ impl RuntimeCore {
                     &bridge.contents[0],
                 ) || self.viewport_allows_lazy_pose_arm(
                     viewport_id,
+                    aim_offset,
+                    &bridge.contents[0],
+                ) || self.viewport_allows_scroll_chrome_prearm(
+                    viewport_id,
+                    cur_offset,
                     aim_offset,
                     &bridge.contents[0],
                 ));
@@ -140,6 +148,112 @@ impl RuntimeCore {
             }
         }
         true
+    }
+
+    /// Requests lazy GPU pose arming immediately on the first wheel/notch event targeting a
+    /// retained scrollport currently in pass-through (e.g. an unrevealed `Phase::Hidden` or
+    /// fading overlay `.hover_target()` scrollbar), so `PoseOnly` arms on the first settled frame
+    /// instead of waiting through an entire fade-in / glide without an arm request.
+    pub(in crate::runtime) fn request_lazy_pose_arm_for_passthrough_wheel(
+        &mut self,
+        viewport_id: NodeId,
+    ) {
+        if !self.viewport_allows_passthrough_pose_prearm(viewport_id) {
+            return;
+        }
+        let Some(bridge) = self.paint.present.as_deref_mut() else {
+            return;
+        };
+        if bridge.armed_pose_layer().is_some() || !bridge.contents.is_empty() {
+            return;
+        }
+        bridge.record_pose_wheel_frame();
+        bridge.request_lazy_pose_arm();
+        bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+    }
+
+    fn viewport_allows_passthrough_pose_prearm(&self, viewport_id: NodeId) -> bool {
+        let Some(&vi) = self.tree.node_index.get(&viewport_id) else {
+            return false;
+        };
+        let n = &self.tree.nodes[vi];
+        if n.hidden()
+            || n.inert()
+            || self.subtree_exiting(vi)
+            || n.virtual_list()
+            || n.virtual_items()
+            || n.scroll_snap.is_some()
+        {
+            return false;
+        }
+        let has_retained = n
+            .cold
+            .get()
+            .and_then(|c| c.retained_layer.as_deref())
+            .is_some();
+        if !has_retained {
+            return false;
+        }
+        let Some(sc) = n.scroll else {
+            return false;
+        };
+        let Some(st) = self.scroll.scrolls.get(&viewport_id) else {
+            return false;
+        };
+        if st.laid().is_some()
+            || (sc.stick_bottom
+                && (st.pinned()
+                    || st.slack.height() != 0.0
+                    || st.slack.moving()
+                    || st.offset >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+        {
+            return false;
+        }
+        if let Some(h) = n.handlers.get()
+            && super::virtual_window::has_blocking_viewport_root_observer(h)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn viewport_allows_scroll_chrome_prearm(
+        &self,
+        viewport_id: NodeId,
+        cur_offset: Vec2,
+        aim_offset: Vec2,
+        content: &crate::present::RetainedLayerContent,
+    ) -> bool {
+        let Some(&vi) = self.tree.node_index.get(&viewport_id) else {
+            return false;
+        };
+        let has_chrome = self.tree.nodes[vi]
+            .cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.scroll_chrome.as_ref())
+            .is_some();
+        if !has_chrome || !self.viewport_allows_passthrough_pose_prearm(viewport_id) {
+            return false;
+        }
+        match self.structural_virtual_list_for_viewport(vi) {
+            Ok(None) => {
+                super::virtual_window::coverage_allows_refill_arm(
+                    &content.painted_coverage,
+                    content.instances.len(),
+                ) && (content
+                    .painted_coverage
+                    .covers_scroll_offset(cur_offset, content.base_bounds.size())
+                    || content
+                        .painted_coverage
+                        .covers_scroll_offset(aim_offset, content.base_bounds.size()))
+            }
+            Ok(Some(_)) => super::virtual_window::coverage_allows_refill_arm(
+                &content.painted_coverage,
+                content.instances.len(),
+            ),
+            Err(()) => false,
+        }
     }
 
     /// Returns `true` when any scroll viewport currently holds an active `WheelEase` curve.

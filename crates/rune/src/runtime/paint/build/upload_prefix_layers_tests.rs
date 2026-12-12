@@ -179,3 +179,107 @@ fn interior_clean_spans_support_more_than_four_32_instance_spans() {
         ));
     }
 }
+
+#[test]
+fn same_frame_second_build_before_gpu_upload_emits_no_candidate() {
+    struct TwoPassScene {
+        label: LiveText,
+    }
+
+    fn view(s: &TwoPassScene, _: &mut Cx<TwoPassScene>) -> El {
+        col()
+            .key("root")
+            .size(320.0, 800.0)
+            .gap(1.0)
+            .child(clean_block("head", 48))
+            .child(
+                row().key("mid").w_full().h(18.0).child(
+                    text("seed")
+                        .key("mid-text")
+                        .size(120.0, 18.0)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(Color::WHITE)
+                        .live_text(&s.label),
+                ),
+            )
+            .child(clean_block("tail", 48))
+    }
+
+    let mut rt = Runtime::new(
+        TwoPassScene {
+            label: LiveText::new("frame-0"),
+        },
+        view,
+        (320.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let proof0 = rt.core().upload_prefix_proof(false);
+    let paint0 = rt.core().paint_count();
+    let len0 = rt.instances.len();
+    rt.core_mut()
+        .note_upload_prefix_submitted(paint0, proof0, len0);
+
+    // Frame 1 Pass #1 builds (without submitting to GPU).
+    rt.state.label.set("pass-1");
+    rt.frame(1.0 / 60.0);
+    let pass1_gen = rt
+        .core()
+        .upload_prefix_proof(false)
+        .expect("pass-1 proof")
+        .next_stream_gen;
+    assert_ne!(pass1_gen, 0);
+
+    // Frame 1 Pass #2 rebuilds in the same frame before GPU upload: must NOT anchor to Pass #1's
+    // unsubmitted generation (emits `NoCandidate` with `base_stream_gen == 0` instead).
+    rt.core_mut().build();
+    let proof2 = rt.core().upload_prefix_proof(false).expect("pass-2 proof");
+    assert_eq!(
+        proof2.base_stream_gen, 0,
+        "same-frame 2nd build before GPU upload must emit NoCandidate, not Pass #1 gen {pass1_gen}"
+    );
+    assert_eq!(proof2.prefix_len, 0);
+    assert_eq!(proof2.suffix_len, 0);
+}
+
+#[test]
+fn post_unchanged_loop_only_preserves_uploaded_baseline_paint() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(320.0, 800.0)
+            .gap(1.0)
+            .child(clean_block("body", 80))
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let paint0 = rt.core().paint_count();
+    let len0 = rt.instances.len();
+    let proof0 = rt.core().upload_prefix_proof(false).expect("frame-0 proof");
+    rt.core_mut()
+        .note_upload_prefix_submitted(paint0, Some(proof0), len0);
+
+    // Next frame runs `build()` (advancing `paint_count()` to `paint0 + 1`), produces bit-identical
+    // bytes (`Unchanged`), skips GPU upload, and restores the uploaded upload-prefix anchor.
+    rt.core_mut().build();
+    assert_eq!(rt.core().paint_count(), paint0 + 1);
+    rt.core_mut().restore_unchanged_upload_prefix();
+
+    // Post-`Unchanged` `LoopOnly` #1 must anchor to `paint0` (matching the renderer's shadow).
+    rt.core_mut().note_upload_prefix_loop_patch(&[0]);
+    assert_eq!(rt.core().upload_baseline_paint(true), paint0);
+    assert_eq!(rt.core().upload_baseline_paint(false), paint0 + 1);
+    let loop_proof1 = rt.core().upload_prefix_proof(true).expect("loop-1 proof");
+    assert_eq!(loop_proof1.base_paint, paint0);
+    assert_eq!(loop_proof1.base_stream_gen, proof0.next_stream_gen);
+
+    // Submit `LoopOnly` #1 with `upload_baseline_paint(true)` (`paint0`) and chain `LoopOnly` #2.
+    rt.core_mut()
+        .note_upload_prefix_submitted(paint0, Some(loop_proof1), len0);
+    rt.core_mut().note_upload_prefix_loop_patch(&[0]);
+    assert_eq!(rt.core().upload_baseline_paint(true), paint0);
+    let loop_proof2 = rt.core().upload_prefix_proof(true).expect("loop-2 proof");
+    assert_eq!(loop_proof2.base_paint, paint0);
+    assert_eq!(loop_proof2.base_stream_gen, loop_proof1.next_stream_gen);
+}

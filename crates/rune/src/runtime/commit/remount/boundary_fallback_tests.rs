@@ -284,10 +284,12 @@ fn ineligible_sticky_header_and_escaping_absolute_child_fail_closed_with_exact_p
             false,
         ),
         ("sticky-top-child", InteriorCase::StickyTopChild, true),
+        // `vp` already clips both axes and `row()` is `Position::Relative` (`p >= new_scroll_idx`),
+        // so contained `.pin(...)` nodes inside unclipped rows now admit bounded remounts cleanly.
         (
             "escaping-absolute-child",
             InteriorCase::EscapingAbsoluteChild,
-            false,
+            true,
         ),
         (
             "clipped-interior-badge",

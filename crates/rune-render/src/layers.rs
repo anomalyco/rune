@@ -157,6 +157,135 @@ impl Layers {
     #[inline]
     pub fn plan_is_empty(&self) -> bool { self.plan.is_empty() }
 
+    /// Returns `true` when every planned layer lies strictly outside
+    /// `retained_start..retained_end` (wholly in the stationary prefix `0..retained_start` or
+    /// suffix `retained_end..`), with no `ScrollFadeBlur`, `BackdropBlur`, or custom shader.
+    pub fn plan_disjoint_from_pose_range(&self, retained_start: usize, retained_end: usize) -> bool {
+        if retained_start > retained_end
+            || !self.pending_backdrop_filters.is_empty()
+            || !self.pending_scroll_fade_blurs.is_empty()
+            || !self.pending_shaders.is_empty()
+        {
+            return false;
+        }
+        self.plan.iter().enumerate().all(|(index, l)| {
+            let begin = l.begin as usize;
+            let end = l.end as usize;
+            begin <= end
+                && (end < retained_start || begin >= retained_end)
+                && l.scroll_fade_blur.is_none()
+                && l.shader.is_none()
+                && !matches!(
+                    self.planner.dispositions.get(index),
+                    Some(Disposition::ScrollFadeBlur { .. })
+                )
+        })
+    }
+
+    /// Returns `true` when every planned stationary layer's GPU composite target/slot is resident
+    /// and ready to composite with zero offscreen passes on a `PoseOnly` frame.
+    pub(crate) fn has_ready_pose_targets(&self, format: wgpu::TextureFormat, instance_count: u32) -> bool {
+        if self.plan.is_empty() {
+            return true;
+        }
+        if self.planner.dispositions.len() < self.plan.len() {
+            return false;
+        }
+        let has_base_pipeline = self.pipelines.iter().any(|(f, _)| *f == format);
+        for (index, l) in self.plan.iter().enumerate() {
+            if l.end >= instance_count {
+                return false;
+            }
+            match self.planner.dispositions[index] {
+                Disposition::Skip | Disposition::Inline => {}
+                Disposition::InlineCutout(slot) => {
+                    if self.cutout.is_none() || (slot as usize) >= self.inline_cutouts.len() {
+                        return false;
+                    }
+                }
+                Disposition::Render { .. } | Disposition::Cached { .. } => {
+                    let Some(t) = self.targets.get(index).and_then(Option::as_ref) else {
+                        return false;
+                    };
+                    if self.slabs.quad_slice(t.slab_slot.index()).is_none() {
+                        return false;
+                    }
+                    if l.drop_shadow.is_some() {
+                        if self.drop_shadow.get(index).is_none() {
+                            return false;
+                        }
+                    } else if l.motion_blur.is_some() {
+                        if self.motion_blur.is_none() {
+                            return false;
+                        }
+                    } else if l.mask.is_some() {
+                        if self.mask.is_none() {
+                            return false;
+                        }
+                    } else if matches!(
+                        l.turn,
+                        Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
+                    ) {
+                        if self.affine.is_none() {
+                            return false;
+                        }
+                    } else if !l.blend_mode.is_normal() {
+                        if !self
+                            .blend_pipelines
+                            .iter()
+                            .any(|(f, m, _)| *f == format && *m == l.blend_mode)
+                        {
+                            return false;
+                        }
+                    } else if !has_base_pipeline {
+                        return false;
+                    }
+                }
+                Disposition::Tiled { .. } => {
+                    if !has_base_pipeline {
+                        return false;
+                    }
+                    let Some(al) = self.tiled.get(index) else {
+                        return false;
+                    };
+                    if al.tiles.is_empty()
+                        || al
+                            .tiles
+                            .iter()
+                            .any(|tile| self.slabs.quad_slice(tile.target.slab_slot.index()).is_none())
+                    {
+                        return false;
+                    }
+                }
+                Disposition::BlurAtlas { .. } => {
+                    if self.blur_atlas.lookup(index).is_none() {
+                        return false;
+                    }
+                }
+                Disposition::ScrollFadeBlur { .. } => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when no certified scroll-chrome quad slot in `plan` falls inside a baked
+    /// isolated layer scope (whose offscreen texture is not re-encoded on `PoseOnly` frames).
+    pub(crate) fn chrome_quads_outside_isolated_layers(&self, plan: &rune_present::PosePlan) -> bool {
+        if self.plan.is_empty() || plan.chrome_count == 0 {
+            return true;
+        }
+        plan.chrome_quads().iter().all(|q| {
+            !self.plan.iter().enumerate().any(|(index, l)| {
+                q.slot >= l.begin
+                    && q.slot <= l.end
+                    && !matches!(
+                        self.planner.dispositions.get(index),
+                        Some(Disposition::Inline | Disposition::Skip) | None
+                    )
+            })
+        })
+    }
+
     pub fn binding_generation(&self) -> u64 {
         self.bindings
     }

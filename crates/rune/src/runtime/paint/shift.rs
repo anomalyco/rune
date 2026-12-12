@@ -394,11 +394,21 @@ pub(super) fn plan(
     {
         return None;
     }
-    let has_scroll_err = pcold.scroll_dy_err != 0.0
+    let raw_scroll_err = pcold.scroll_dy_err != 0.0
         || pcold.scroll_rigid_err != 0.0
         || pcold.snap_phase_err != 0.0
         || old_cold.scroll_dy_err != 0.0
         || old_cold.scroll_rigid_err != 0.0;
+    // Above 8,192 pt at non-pow2 DPI (1.25x, 1.5x, 1.75x), engage the f64-compensated scroll-shift
+    // path even when the instantaneous f64 residual happens to be 0.0 so deep scroll reuse matches
+    // pow2's 65,536 pt reach without f32 drawn/origin drift.
+    let deep_scroll_y = pcold.in_scroll
+        && !is_pow2_scale(rt.env.scale)
+        && (pinh.dy.abs() >= 8192.0
+            || sr.origin[1].abs() >= 8192.0
+            || pinh.rigid[1].abs() >= 8192.0
+            || sr.origin[3].abs() >= 8192.0);
+    let has_scroll_err = raw_scroll_err || deep_scroll_y;
     if has_scroll_err
         && (!pcold.in_scroll
             || rt.tree.nodes[i].scroll.is_some()
@@ -480,11 +490,16 @@ pub(super) fn plan(
         }
         false
     };
-    let max_mag = if is_pow2_scale(s) { 65536.0 } else { 8192.0 };
-    if pinh.dx.abs() >= max_mag || pinh.dy.abs() >= max_mag
-        || sr.origin[0].abs() >= max_mag || sr.origin[1].abs() >= max_mag
-        || pinh.rigid[0].abs() >= max_mag || pinh.rigid[1].abs() >= max_mag
-        || sr.origin[2].abs() >= max_mag || sr.origin[3].abs() >= max_mag
+    let max_mag_x = if is_pow2_scale(s) { 65536.0 } else { 8192.0 };
+    let max_mag_y = if is_pow2_scale(s) || (has_scroll_err && pcold.in_scroll) {
+        65536.0
+    } else {
+        8192.0
+    };
+    if pinh.dx.abs() >= max_mag_x || pinh.dy.abs() >= max_mag_y
+        || sr.origin[0].abs() >= max_mag_x || sr.origin[1].abs() >= max_mag_y
+        || pinh.rigid[0].abs() >= max_mag_x || pinh.rigid[1].abs() >= max_mag_y
+        || sr.origin[2].abs() >= max_mag_x || sr.origin[3].abs() >= max_mag_y
     {
         return None;
     }

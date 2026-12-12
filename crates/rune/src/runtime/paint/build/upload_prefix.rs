@@ -165,7 +165,13 @@ impl RuntimeCore {
         let (fallback_paint, keep_len) = (self.paint_count(), self.instances.len());
         let t = &mut self.paint.fast.upload_prefix;
         let gpu_len = t.retained_prev.map_or(keep_len, |r| r.comp_len);
-        let active_valid = t.active_stream_gen != 0 && t.active_len == gpu_len;
+        // When a second `build()` runs in the same frame before GPU upload (`uploaded_stream_gen`
+        // is non-zero and still lags `active_stream_gen`), do NOT anchor `prev_stream_gen` to the
+        // unsubmitted Pass #1 generation; emit `NoCandidate` cleanly instead of `StreamOrPaintMismatch`.
+        let active_submitted =
+            t.uploaded_stream_gen == 0 || t.active_stream_gen == t.uploaded_stream_gen;
+        let active_valid =
+            t.active_stream_gen != 0 && t.active_len == gpu_len && active_submitted;
         t.prev_paint = if active_valid && t.active_paint != 0 {
             t.active_paint
         } else {
@@ -363,7 +369,9 @@ impl RuntimeCore {
         );
         let t = &mut self.paint.fast.upload_prefix;
         (t.prev_paint, t.prev_stream_gen, t.prev_len) = (base_paint, base_gen, cur_len);
-        t.active_paint = cur_paint;
+        // Preserve `base_paint` across `LoopOnly` patches so post-`Unchanged` loops keep matching
+        // the renderer's live shadow `held_paint` instead of jumping to an unsubmitted `paint_count`.
+        t.active_paint = base_paint;
         (t.active_stream_gen, t.active_len, t.hold_build_frame) = (next_gen, cur_len, None);
         t.loop_dirty_min_inst = t.loop_dirty_min_inst.min(min_slot);
         t.loop_dirty_max_end = t.loop_dirty_max_end.max(max_end);
@@ -425,7 +433,10 @@ impl RuntimeCore {
                 hold.prefix_len,
                 s_cap,
             )
-        } else if t.active_stream_gen != 0 && t.active_len == pre_len {
+        } else if t.active_stream_gen != 0
+            && t.active_len == pre_len
+            && (t.uploaded_stream_gen == 0 || t.active_stream_gen == t.uploaded_stream_gen)
+        {
             let base_paint = if t.active_paint != 0 {
                 t.active_paint
             } else {
@@ -600,6 +611,24 @@ impl RuntimeCore {
             cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
         }
         (lo, hi)
+    }
+
+    /// Returns the baseline paint ID matching the renderer's live shadow buffer for this frame:
+    /// on `LoopOnly` frames after an `Unchanged` frame restored `uploaded_paint`, returns the
+    /// uploaded baseline paint ID so `write_instances` and `arm_loop_inline_damage` hit the `O(K)`
+    /// `patched` fast path instead of mismatching against the unsubmitted `paint_count()`.
+    #[inline]
+    pub(crate) fn upload_baseline_paint(&self, looped: bool) -> u64 {
+        if looped {
+            let t = &self.paint.fast.upload_prefix;
+            if t.uploaded_paint != 0 && t.uploaded_len == self.instances.len() {
+                return t.uploaded_paint;
+            }
+            if t.active_paint != 0 && t.active_len == self.instances.len() {
+                return t.active_paint;
+            }
+        }
+        self.paint_count()
     }
 
     /// Records the `(paint, stream_gen, len)` actually handed to `Renderer::next_instances_with_prefix`

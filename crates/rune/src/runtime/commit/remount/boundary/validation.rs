@@ -540,16 +540,21 @@ fn validate_interior_node(
             return Err(RemountBoundaryBlocker::InteriorHazard);
         }
         Position::Absolute => {
+            // `admit_pre_emit` already proves `nodes[new_scroll_idx].clips_both_axes()` and
+            // `try_solve_remount_boundary` solves the full subtree under `scroll_taffy`, so any
+            // positioned containing block `p >= new_scroll_idx` stays contained inside the
+            // remounted boundary without requiring an inner wrapper to also clip both axes.
             let mut cur = n.parent();
             let mut contained = false;
             while let Some(p) = cur {
-                if p <= new_scroll_idx || nodes[p].virtual_list() || nodes[p].virtual_items() {
+                if p < new_scroll_idx {
                     break;
                 }
-                if nodes[p].clips_both_axes()
-                    && taffy.style(nodes[p].taffy).position().is_positioned()
-                {
+                if taffy.style(nodes[p].taffy).position().is_positioned() {
                     contained = true;
+                    break;
+                }
+                if p == new_scroll_idx {
                     break;
                 }
                 cur = nodes[p].parent();

@@ -29,9 +29,10 @@ pub(crate) fn draw_default_ui(
         return;
     }
     renderer.core.disarm_damage_if_target_differs(size, clear);
+    let ui_paint = rt.upload_baseline_paint(true);
     let shadow_matches = renderer
         .core
-        .held_instances(rt.paint_count(), rt.instances.len())
+        .held_instances(ui_paint, rt.instances.len())
         .is_some();
     match rt.frame.take_default_ui_prepared(
         renderer.core.prepare_seq(),
@@ -39,7 +40,7 @@ pub(crate) fn draw_default_ui(
         clear,
         renderer.fade_stops(),
         renderer.srgb_blend(),
-        rt.paint_count(),
+        ui_paint,
         rt.instances.len(),
         shadow_matches,
     ) {
@@ -145,6 +146,11 @@ fn try_consume_staged_pose_ui(
                 rt.invalidate();
             }
             let Some(armed_draw) = armed_draw else {
+                if let Some(bridge) = rt.paint.present.as_deref_mut() {
+                    bridge.record_pose_rejection(
+                        crate::present::PoseRejectReason::CompositorOrEffectPass,
+                    );
+                }
                 return false;
             };
             if let Some(bridge) = rt.paint.present.as_deref_mut()

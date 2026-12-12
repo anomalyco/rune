@@ -137,7 +137,12 @@ impl Renderer {
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
             && armed.binding_epoch == binding_epoch
-            && self.layers.plan_is_empty()
+            && self
+                .layers
+                .plan_disjoint_from_pose_range(plan.retained_start as usize, plan.retained_end as usize)
+            && self.layers.has_ready_pose_targets(self.format, self.count)
+            && !self.layers.has_pending_cache_renders()
+            && self.layers.chrome_quads_outside_isolated_layers(plan)
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
             && !self.has_active_surfaces()
@@ -145,7 +150,8 @@ impl Renderer {
     }
 
     /// Preflights whether this renderer has a live armed GPU layout for `(layer_id, content_key, viewport)`
-    /// with zero active layers, effects, backdrop blurs, or native surfaces before stepping runtime pose.
+    /// with pose-disjoint stationary layers (when present) and zero active effects, backdrop blurs,
+    /// or native surfaces before stepping runtime pose.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn can_preflight_pose(
         &self,
@@ -167,7 +173,12 @@ impl Renderer {
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
             && armed.binding_epoch == binding_epoch
-            && self.layers.plan_is_empty()
+            && self.layers.plan_disjoint_from_pose_range(
+                armed.retained_start as usize,
+                armed.retained_end as usize,
+            )
+            && self.layers.has_ready_pose_targets(self.format, self.count)
+            && !self.layers.has_pending_cache_renders()
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
             && !self.has_active_surfaces()
@@ -242,7 +253,11 @@ impl Renderer {
         self.uploads.invalidate_ui_baseline();
         self.uploads.sync_gauge();
 
-        if !self.layers.plan_is_empty()
+        if !self.layers.plan_disjoint_from_pose_range(
+            plan.retained_start as usize,
+            plan.retained_end as usize,
+        ) || !self.layers.has_ready_pose_targets(self.format, self.count)
+            || !self.layers.chrome_quads_outside_isolated_layers(&plan)
             || !self.effects.is_empty()
             || self.has_backdrop_blur()
             || self.has_active_surfaces()
@@ -335,3 +350,7 @@ impl Renderer {
         self.uploads.frame_writes_stats_any()
     }
 }
+
+#[cfg(test)]
+#[path = "pose_tests.rs"]
+mod pose_tests;

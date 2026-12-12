@@ -210,13 +210,53 @@ impl RuntimeCore {
     }
 
     /// Returns `true` when any eligible pass-through scrollport fallback in `bridge.frame_captures`
-    /// was declined only because a Phase-A vertical `.sticky_top` descendant is currently clamped,
-    /// preserving pending `same_gesture_rearm` so a continuous scroll through `Clamped -> Pushed`
-    /// re-arms `PoseOnly` immediately once pushed.
+    /// owns an overlay `scroll_chrome` that is still revealing/fading in during an active scroll
+    /// gesture, preserving pending `lazy_pose_arm` so `PoseOnly` arms on the first settled frame.
+    fn passthrough_scrollport_scroll_chrome_revealing(
+        &self,
+        bridge: &crate::present::PresentBridge,
+    ) -> bool {
+        for cap in &bridge.frame_captures {
+            let CapturedLayer::Fallback { id, traits, .. } = cap else {
+                continue;
+            };
+            if !traits.is_eligible() {
+                continue;
+            }
+            for (idx, node) in self.tree.nodes.iter().enumerate() {
+                let matches_id = node
+                    .cold
+                    .get()
+                    .and_then(|c| c.retained_layer.as_deref())
+                    .is_some_and(|s| s.id == *id);
+                if !matches_id || node.scroll.is_none() {
+                    continue;
+                }
+                let has_chrome = node
+                    .cold
+                    .get()
+                    .and_then(|c| c.rare.get())
+                    .and_then(|r| r.scroll_chrome.as_ref())
+                    .is_some();
+                if has_chrome && self.scroll_chrome_blocks_open(idx) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when any eligible pass-through scrollport fallback in `bridge.frame_captures`
+    /// was declined only because a Phase-A vertical `.sticky_top` descendant is currently clamped
+    /// (or its overlay `scroll_chrome` is transiently revealing), preserving pending
+    /// `same_gesture_rearm` so `PoseOnly` re-arms immediately once settled.
     pub(super) fn passthrough_scrollport_sticky_clamped(
         &self,
         bridge: &crate::present::PresentBridge,
     ) -> bool {
+        if self.passthrough_scrollport_scroll_chrome_revealing(bridge) {
+            return true;
+        }
         if !self.tree.has_sticky {
             return false;
         }
