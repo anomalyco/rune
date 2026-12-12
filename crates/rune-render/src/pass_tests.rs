@@ -121,3 +121,190 @@ fn clamp_scissor_intersects_bounds_and_handles_disjoint_or_saturated_rects() {
         [u32::MAX - 10, 0, 5, 50],
     );
 }
+
+#[test]
+fn split_reopen_scissor_seeds_explicit_or_full_src_size_and_skips_empty() {
+    assert_eq!(
+        super::split::reopen_scissor(Some([10, 20, 30, 40]), [100, 80]),
+        Some([10, 20, 30, 40]),
+    );
+    assert_eq!(
+        super::split::reopen_scissor(None, [100, 80]),
+        Some([0, 0, 100, 80]),
+    );
+    assert_eq!(super::split::reopen_scissor(None, [0, 80]), None);
+    assert_eq!(super::split::reopen_scissor(Some([0, 0, 10, 10]), [100, 0]), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
+    use super::ActivePass;
+    use crate::{OFFSCREEN_FORMAT, Renderer};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    #[cfg(target_os = "windows")]
+    {
+        desc.backends = wgpu::Backends::DX12;
+    }
+    desc.flags &= !wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+    let instance = wgpu::Instance::new(desc);
+    let pick = match rune_gpu::pick::pick(&instance, None, false) {
+        Ok(pick) => pick,
+        Err(err) => {
+            rune_gpu::skip_test_without_gpu(&err);
+            return;
+        }
+    };
+    let limits = wgpu::Limits::downlevel_defaults()
+        .using_resolution(pick.adapter.limits())
+        .using_alignment(pick.adapter.limits());
+    let Ok((device, _queue)) = pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("rune-render-pass-tests"),
+        required_features: rune_gpu::backend::free_features(&pick.adapter),
+        required_limits: limits,
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    })) else {
+        return;
+    };
+
+    let owned_state = |pass: &ActivePass<'_, '_>| -> PassRenderState {
+        match pass {
+            ActivePass::Owned(owned) => owned.render_state,
+            _ => panic!("expected ActivePass::Owned"),
+        }
+    };
+
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.ensure_backdrop(&device, OFFSCREEN_FORMAT, [0, 0], [64, 64]);
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("owned pass render state test target"),
+        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut enc = device.create_command_encoder(&Default::default());
+    let pass = enc
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("owned pass render state test"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+        .forget_lifetime();
+
+    // Fresh owned_timed pass must not pre-assume a scissor (callers like apply_subrect_viewport
+    // may already have narrowed the hardware scissor before wrapping the pass).
+    let mut active = ActivePass::owned_timed(pass, &mut enc, &view, None);
+    assert_eq!(owned_state(&active), PassRenderState::default());
+
+    // set_scissor updates and deduplicates applied_scissor on Owned passes.
+    active.set_scissor(Some([4, 8, 24, 16]), [64, 64]);
+    assert_eq!(active.scissor(), Some([4, 8, 24, 16]));
+    assert_eq!(owned_state(&active).applied_scissor, Some([4, 8, 24, 16]));
+
+    // pass_and_state returns Owned's internal PassRenderState, leaving _fallback untouched.
+    let mut fallback = PassRenderState::default();
+    {
+        let (_raw, state) = active.pass_and_state(&mut fallback);
+        assert!(state.set_pipeline(1, 0x1000));
+        assert!(state.set_group0(1, 0x2000));
+        assert!(state.set_vertex(1, 0x3000));
+        assert!(state.set_style_block(1, 0x4000, 2));
+    }
+    assert_eq!(fallback, PassRenderState::default());
+    {
+        let (_raw, state) = active.pass_and_state(&mut fallback);
+        assert!(!state.set_pipeline(1, 0x1000));
+        assert!(!state.set_group0(1, 0x2000));
+        assert!(!state.set_vertex(1, 0x3000));
+        assert!(!state.set_style_block(1, 0x4000, 2));
+        assert_eq!(state.applied_scissor, Some([4, 8, 24, 16]));
+    }
+
+    // Repeated set_scissor with the same rect keeps all tracked bindings intact.
+    active.set_scissor(Some([4, 8, 24, 16]), [64, 64]);
+    assert_eq!(owned_state(&active).bound_pipeline, Some((1, 0x1000)));
+    assert_eq!(owned_state(&active).applied_scissor, Some([4, 8, 24, 16]));
+
+    // DerefMut automatically clears Owned's tracked render state so direct pass edits never drift.
+    active.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0);
+    assert_eq!(owned_state(&active), PassRenderState::default());
+
+    // Explicit reset_render_state clears Owned's tracked render state as well.
+    active.set_scissor(Some([2, 2, 20, 20]), [64, 64]);
+    {
+        let (_raw, state) = active.pass_and_state(&mut fallback);
+        assert!(state.set_pipeline(1, 0x2000));
+    }
+    active.reset_render_state();
+    assert_eq!(owned_state(&active), PassRenderState::default());
+
+    // ActivePass::split clears bindings on the new pass and seeds applied_scissor with the exact
+    // scissor rect finish_split applied (explicit scope scissor).
+    active.set_scissor(Some([6, 10, 30, 20]), [64, 64]);
+    {
+        let (_raw, state) = active.pass_and_state(&mut fallback);
+        assert!(state.set_pipeline(1, 0x3000));
+        assert!(state.set_group0(1, 0x3100));
+        assert!(state.set_vertex(1, 0x3200));
+    }
+    assert!(
+        active
+            .split(&renderer, OFFSCREEN_FORMAT, [0.0, 0.0], [64, 64], false, None, |_, _| {})
+            .is_some(),
+        "split with pooled backdrop and COPY_SRC|TEXTURE_BINDING must succeed",
+    );
+    assert_eq!(
+        owned_state(&active),
+        PassRenderState {
+            applied_scissor: Some([6, 10, 30, 20]),
+            ..PassRenderState::default()
+        },
+    );
+
+    // When scissor is None, finish_split seeds [0, 0, src_w, src_h] for both full and sub-rect sizes.
+    active.set_scissor(None, [64, 64]);
+    assert!(
+        active
+            .split(&renderer, OFFSCREEN_FORMAT, [0.0, 0.0], [64, 64], false, None, |_, _| {})
+            .is_some(),
+    );
+    assert_eq!(
+        owned_state(&active),
+        PassRenderState {
+            applied_scissor: Some([0, 0, 64, 64]),
+            ..PassRenderState::default()
+        },
+    );
+
+    assert!(
+        active
+            .split(&renderer, OFFSCREEN_FORMAT, [0.0, 0.0], [48, 32], false, None, |_, _| {})
+            .is_some(),
+    );
+    assert_eq!(
+        owned_state(&active),
+        PassRenderState {
+            applied_scissor: Some([0, 0, 48, 32]),
+            ..PassRenderState::default()
+        },
+    );
+    drop(active);
+}

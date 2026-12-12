@@ -451,6 +451,65 @@ impl AtlasPage {
     }
 }
 
+/// Pooled transient planning and GPU-preparation scratch buffers reused across blur-atlas frames
+/// and shrunk back to `0 B` in [`BlurAtlasState::release_targets`].
+#[derive(Default)]
+pub(super) struct BlurAtlasScratch {
+    pub(super) eligible: Vec<bool>,
+    pub(super) rects: Vec<[i32; 4]>,
+    pub(super) by_depth: Vec<Vec<(usize, [i32; 4])>>,
+    pub(super) red_inputs: Vec<PackInput>,
+    pub(super) page_reused: Vec<bool>,
+    pub(super) inner_sigs: Vec<Option<(u64, u64)>>,
+    pub(super) tile_sigs: Vec<((u64, u64), u64, bool)>,
+    pub(super) tile_dirty: Vec<bool>,
+    pub(super) red_rect_by_slot: Vec<Option<[f32; 4]>>,
+    pub(super) capture_inst_scratch: Vec<Instance>,
+    pub(super) nested_quad_scratch: Vec<Instance>,
+    pub(super) capture_cmd_scratch: Vec<CaptureCmd>,
+    pub(super) direct_scratch: Vec<BlurAtlasQuad>,
+    pub(super) red_pre: Vec<BlurAtlasQuad>,
+    pub(super) red_h: Vec<BlurAtlasQuad>,
+    pub(super) red_v: Vec<BlurAtlasQuad>,
+    pub(super) comp_scratch: Vec<Instance>,
+    pub(super) active_tiles: Vec<ActiveAtlasTile>,
+}
+
+impl BlurAtlasScratch {
+    #[inline]
+    pub(super) fn clear_and_shrink(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
+        let by_depth_inner: usize = self
+            .by_depth
+            .iter()
+            .map(|v| v.capacity() * size_of::<(usize, [i32; 4])>())
+            .sum();
+        self.eligible.capacity() * size_of::<bool>()
+            + self.rects.capacity() * size_of::<[i32; 4]>()
+            + self.by_depth.capacity() * size_of::<Vec<(usize, [i32; 4])>>()
+            + by_depth_inner
+            + self.red_inputs.capacity() * size_of::<PackInput>()
+            + self.page_reused.capacity() * size_of::<bool>()
+            + self.inner_sigs.capacity() * size_of::<Option<(u64, u64)>>()
+            + self.tile_sigs.capacity() * size_of::<((u64, u64), u64, bool)>()
+            + self.tile_dirty.capacity() * size_of::<bool>()
+            + self.red_rect_by_slot.capacity() * size_of::<Option<[f32; 4]>>()
+            + self.capture_inst_scratch.capacity() * size_of::<Instance>()
+            + self.nested_quad_scratch.capacity() * size_of::<Instance>()
+            + self.capture_cmd_scratch.capacity() * size_of::<CaptureCmd>()
+            + self.direct_scratch.capacity() * size_of::<BlurAtlasQuad>()
+            + self.red_pre.capacity() * size_of::<BlurAtlasQuad>()
+            + self.red_h.capacity() * size_of::<BlurAtlasQuad>()
+            + self.red_v.capacity() * size_of::<BlurAtlasQuad>()
+            + self.comp_scratch.capacity() * size_of::<Instance>()
+            + self.active_tiles.capacity() * size_of::<ActiveAtlasTile>()
+    }
+}
+
 /// Per-renderer batched blur-atlas state owned by `Layers`.
 #[derive(Default)]
 pub struct BlurAtlasState {
@@ -463,6 +522,7 @@ pub struct BlurAtlasState {
     /// True when the previous frame had a non-atlas `ScratchPool` writer or >1 scratch page.
     pub prev_pool_clobbered: bool,
     pub next_scratch_gen: u64,
+    pub(super) scratch: BlurAtlasScratch,
     #[cfg(any(test, feature = "test-hooks"))]
     pub max_atlas_dim_override: Option<u32>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -617,6 +677,7 @@ impl BlurAtlasState {
         self.active_pages = 0;
         self.layer_map.clear();
         self.prev_pool_clobbered = false;
+        self.scratch.clear_and_shrink();
     }
 
     pub fn clear_all(&mut self) {
@@ -676,3 +737,7 @@ impl BlurAtlasState {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "blur_atlas_tests.rs"]
+mod blur_atlas_tests;
