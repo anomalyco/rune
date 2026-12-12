@@ -420,7 +420,20 @@ function syncEmbeddedMirrorBox(h) {
     }
 }
 
-export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid', automation = false, clickThroughEmpty = false, preserveHostFocus = false) {
+// Direct typed numeric bridge tags matching `platform/web/input/dom.rs` so high-frequency
+// non-text DOM events bypass `JSON.stringify` -> `Zeroizing<String>` -> `serde_json::from_str`.
+const FAST_MODS = 1;
+const FAST_POINTER_CANCEL = 2;
+const FAST_A11Y_SETTLE = 3;
+const FAST_A11Y_IDLE = 4;
+const FAST_A11Y_FLUSH = 5;
+const FAST_POINTER_MOTION = 6;
+const FAST_HOVER = 7;
+const FAST_SCROLL = 8;
+const FAST_TOUCH_HANDLE_DRAG = 9;
+const FAST_TOUCH_HOLD_CONFIRM = 10;
+
+export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid', automation = false, clickThroughEmpty = false, preserveHostFocus = false, fastCallback = null) {
     const instanceId = nextBridgeId++;
     const ctEnabled = !!clickThroughEmpty && !page;
     const phfEnabled = !!preserveHostFocus && !page;
@@ -524,6 +537,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         else go();
     };
     h.send = send;
+    const sendFast = typeof fastCallback === 'function'
+        ? (tag, arg0, x, y) => {
+            const go = () => { if (!h.disposed) fastCallback(tag, arg0, x, y); };
+            if (h.syncing) queueMicrotask(go);
+            else go();
+        }
+        : null;
+    h.sendFast = sendFast;
     const listen = (target, name, handler, options) => {
         target.addEventListener(name, handler, options);
         h.listeners.push(() => target.removeEventListener(name, handler, options));
@@ -547,12 +568,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const bits = basic | lockBits;
         if (bits === h.modBits) return;
         h.modBits = bits;
-        send({
-            kind: 'mods',
-            shift: !!(bits & 1), ctrl: !!(bits & 2), alt: !!(bits & 4), meta: !!(bits & 8),
-            capsLock: !!(bits & 16), numLock: !!(bits & 32), scrollLock: !!(bits & 64), altGraph: !!(bits & 128),
-            hyper: !!(bits & 256),
-        });
+        if (sendFast) {
+            sendFast(FAST_MODS, bits, 0, 0);
+        } else {
+            send({
+                kind: 'mods',
+                shift: !!(bits & 1), ctrl: !!(bits & 2), alt: !!(bits & 4), meta: !!(bits & 8),
+                capsLock: !!(bits & 16), numLock: !!(bits & 32), scrollLock: !!(bits & 64), altGraph: !!(bits & 128),
+                hyper: !!(bits & 256),
+            });
+        }
     };
     // Refresh modifiers from DOM events before winit's canvas listeners run: winit suppresses
     // ModifiersChanged on pointer/wheel when the canvas lacks focus (e.g. while a text field is
@@ -1116,7 +1141,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const dx = typeof event.movementX === 'number' ? event.movementX : 0;
         const dy = typeof event.movementY === 'number' ? event.movementY : 0;
         if (dx === 0 && dy === 0) return;
-        send({ kind: 'pointer_motion', dx, dy });
+        if (sendFast) sendFast(FAST_POINTER_MOTION, 0, dx, dy);
+        else send({ kind: 'pointer_motion', dx, dy });
     }, { capture: true, passive: true });
     function changed(field, preedit = false) {
         const val = field.value;
@@ -1789,10 +1815,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // winit's web backend ignores pointercancel for mouse/pen and does not listen to
     // lostpointercapture; forward non-touch cancellations so held presses and drags never stick.
     listen(canvas, 'pointercancel', event => {
-        if (event.pointerType !== 'touch') send({ kind: 'pointer_cancel', lost_capture: false });
+        if (event.pointerType !== 'touch') {
+            if (sendFast) sendFast(FAST_POINTER_CANCEL, 0, 0, 0);
+            else send({ kind: 'pointer_cancel', lost_capture: false });
+        }
     }, { passive: true });
     listen(canvas, 'lostpointercapture', event => {
-        if (event.pointerType !== 'touch') send({ kind: 'pointer_cancel', lost_capture: true });
+        if (event.pointerType !== 'touch') {
+            if (sendFast) sendFast(FAST_POINTER_CANCEL, 1, 0, 0);
+            else send({ kind: 'pointer_cancel', lost_capture: true });
+        }
     }, { passive: true });
     listen(a11y, 'pointerleave', event => {
         if (event.pointerType !== 'touch' && event.relatedTarget !== canvas) {
@@ -1888,7 +1920,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const scrolled = () => {
             h.lastScrollAt = performance.now();
             if ((h.key || h.appIme) && h.caret && !h.fieldArmed) placeCaretFields(h);
-            send({ kind: 'scroll', y: window.scrollY });
+            if (sendFast) sendFast(FAST_SCROLL, 0, window.scrollY, 0);
+            else send({ kind: 'scroll', y: window.scrollY });
         };
         listen(window, 'scroll', scrolled, { passive: true });
         // A finger down or a page still coasting moves the export's layout under the reader; the
@@ -1899,7 +1932,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(a11y, 'click', event => { consumeSuppressedClick(h, event); }, { capture: true });
         // Mirrored text and links take the pointer from the canvas; hover still reaches Rune.
         listen(a11y, 'pointermove', event => {
-            if (event.pointerType !== 'touch') send({ kind: 'hover', x: event.clientX, y: event.clientY });
+            if (event.pointerType !== 'touch') {
+                if (sendFast) sendFast(FAST_HOVER, 0, event.clientX, event.clientY);
+                else send({ kind: 'hover', x: event.clientX, y: event.clientY });
+            }
         }, { passive: true });
         queueMicrotask(() => { if (!h.disposed) scrolled(); });
     }
@@ -1997,12 +2033,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     if (!page) {
         // Flush any deferred scroll or pending idle mirror update immediately when assistive
         // tech or a browser consumer asks: focus inside the mirror, print, or Find-in-page.
-        listen(a11y, 'focusin', () => send({ kind: 'a11y_flush' }));
-        listen(window, 'beforeprint', () => send({ kind: 'a11y_flush' }));
+        const flushA11y = () => {
+            if (sendFast) sendFast(FAST_A11Y_FLUSH, 0, 0, 0);
+            else send({ kind: 'a11y_flush' });
+        };
+        listen(a11y, 'focusin', flushA11y);
+        listen(window, 'beforeprint', flushA11y);
         listen(window, 'keydown', event => {
             const chord = (event.metaKey || event.ctrlKey) && !event.altKey && !event.getModifierState?.('AltGraph');
             if (chord && event.key?.toLowerCase() === 'f' && (!embedded || ownsTarget(event.target))) {
-                send({ kind: 'a11y_flush' });
+                flushA11y();
             }
         }, { capture: true, passive: true });
         // A web link takes the pointer while it's over it, as a page's would: the status bar
@@ -2022,7 +2062,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.hoverClientX = event.clientX;
                 h.hoverClientY = event.clientY;
                 const r = canvas.getBoundingClientRect();
-                send({ kind: 'hover', x: event.clientX - r.left, y: event.clientY - r.top });
+                const hx = event.clientX - r.left;
+                const hy = event.clientY - r.top;
+                if (sendFast) sendFast(FAST_HOVER, 0, hx, hy);
+                else send({ kind: 'hover', x: hx, y: hy });
             } else if (h.a11yTouchId === event.pointerId) {
                 forwardPointerToCanvas(h, 'pointermove', event);
             }
@@ -2036,7 +2079,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.hoverClientX = event.clientX;
                 h.hoverClientY = event.clientY;
                 const r = canvas.getBoundingClientRect();
-                send({ kind: 'hover', x: event.clientX - r.left, y: event.clientY - r.top });
+                const hx = event.clientX - r.left;
+                const hy = event.clientY - r.top;
+                if (sendFast) sendFast(FAST_HOVER, 0, hx, hy);
+                else send({ kind: 'hover', x: hx, y: hy });
             }
             forwardWheelToCanvas(h, event);
         }, { passive: false });
@@ -2381,7 +2427,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             setClickThroughIntercept(h, true, false, false);
             const box = canvas.getBoundingClientRect();
-            send({ kind: 'hover', x: event.clientX - box.left, y: event.clientY - box.top });
+            const hx = event.clientX - box.left;
+            const hy = event.clientY - box.top;
+            if (sendFast) sendFast(FAST_HOVER, 0, hx, hy);
+            else send({ kind: 'hover', x: hx, y: hy });
             forwardWheelToCanvas(h, event);
             if (event.defaultPrevented) event.stopPropagation?.();
         }, { capture: true, passive: false });
@@ -3852,7 +3901,10 @@ function armMenu(h, x, y, browser) {
         return true;
     }
     // Flush any deferred mirror update synchronously before hit-testing links/text for the menu.
-    if (!h.page) h.send({ kind: 'a11y_flush' });
+    if (!h.page) {
+        if (h.sendFast) h.sendFast(FAST_A11Y_FLUSH, 0, 0, 0);
+        else h.send({ kind: 'a11y_flush' });
+    }
     // A link, the text under the pointer, or the page itself (Back, Reload, Print, Inspect).
     const el = linkAt(h, x, y) ?? textAt(h, x, y) ?? h.a11y;
     h.armed = [el, el.style.pointerEvents];
@@ -5054,7 +5106,10 @@ function ensureTouchHandles(h) {
             event.preventDefault();
             event.stopPropagation();
             const box = h.canvas.getBoundingClientRect();
-            h.send({ kind: 'touch_handle_drag', x: event.clientX - box.left, y: (event.clientY - box.top) + drag.offsetY });
+            const dx = event.clientX - box.left;
+            const dy = (event.clientY - box.top) + drag.offsetY;
+            if (h.sendFast) h.sendFast(FAST_TOUCH_HANDLE_DRAG, 0, dx, dy);
+            else h.send({ kind: 'touch_handle_drag', x: dx, y: dy });
         });
         const finish = (event, cancelled) => {
             const drag = state.drag;
@@ -5168,7 +5223,8 @@ export function scheduleTouchHoldConfirm(h, attempt) {
             return;
         }
         h.touchHoldConfirm = null;
-        h.send({ kind: 'touch_hold_confirm', attempt });
+        if (h.sendFast) h.sendFast(FAST_TOUCH_HOLD_CONFIRM, attempt >>> 0, 0, 0);
+        else h.send({ kind: 'touch_hold_confirm', attempt });
     };
     const scheduleTask = () => {
         if (typeof globalThis.scheduler?.postTask === 'function') {
@@ -5224,7 +5280,10 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLB
         h.a11yIdle = null;
         if (cur.idleId && globalThis.cancelIdleCallback) cancelIdleCallback(cur.idleId);
         if (cur.timerId) clearTimeout(cur.timerId);
-        if (!h.disposed) h.send({ kind: 'a11y_idle', attempt });
+        if (!h.disposed) {
+            if (h.sendFast) h.sendFast(FAST_A11Y_IDLE, attempt >>> 0, 0, 0);
+            else h.send({ kind: 'a11y_idle', attempt });
+        }
     };
     const idleTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
         ? timeoutMs
@@ -5245,7 +5304,10 @@ export function scheduleA11y(h, attempt = 0, delayMs = 150) {
     cancelA11y(h);
     h.a11yTimer = setTimeout(() => {
         h.a11yTimer = 0;
-        if (!h.disposed) h.send({ kind: 'a11y_settle', attempt });
+        if (!h.disposed) {
+            if (h.sendFast) h.sendFast(FAST_A11Y_SETTLE, attempt >>> 0, 0, 0);
+            else h.send({ kind: 'a11y_settle', attempt });
+        }
     }, delayMs);
 }
 

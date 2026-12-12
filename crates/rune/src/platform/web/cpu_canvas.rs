@@ -12,7 +12,7 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 use super::web_math::cpu_canvas::{
     CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingPrep, NeedsGpuLogMask, WebCpuNeedsGpuAction,
-    classify_cpu_needs_gpu, cpu_backing_scale, cpu_strip_height, dirty_rect_strip_slices,
+    classify_cpu_needs_gpu, cpu_backing_scale_for_size, cpu_strip_height, dirty_rect_strip_slices,
     plan_cpu_backing_prep,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
@@ -47,7 +47,8 @@ pub(super) struct CpuCanvas {
     /// Effective device-pixel ratio used for the most recently painted `buffer`.
     scale: f32,
     /// Whether this canvas is a temporary `CpuReason::PendingGpu` boot surface whose backing
-    /// buffer caps high-DPR displays (`> 2.0x`) to `2.0x` while keeping CSS bounds at `100%`.
+    /// buffer caps DPR (`<= 1.25x`) and pixel area (`<= 2.0M` px) while keeping CSS bounds at
+    /// `100%`.
     boot_cap: bool,
     /// Reusable bounded `w x min(h, 256)` `ImageData` strip in the page's own memory: an
     /// `ImageData` backed directly by WASM linear memory takes Chromium tens of milliseconds to
@@ -121,18 +122,18 @@ impl CpuCanvas {
         })
     }
 
-    /// Configures whether this canvas starts with the temporary `PendingGpu` `2.0x` DPR cap.
+    /// Configures whether this canvas starts with the temporary `PendingGpu` backing cap.
     pub(super) fn with_boot_cap(mut self, cap: bool) -> Self {
         self.boot_cap = cap;
         self
     }
 
-    /// Updates whether the temporary `PendingGpu` `2.0x` DPR cap remains active.
+    /// Updates whether the temporary `PendingGpu` backing cap remains active.
     pub(super) fn set_boot_cap(&mut self, cap: bool) {
         self.boot_cap = cap;
     }
 
-    /// Whether the temporary `PendingGpu` `2.0x` DPR cap is enabled on this canvas.
+    /// Whether the temporary `PendingGpu` backing cap is enabled on this canvas.
     pub(super) fn boot_cap(&self) -> bool {
         self.boot_cap
     }
@@ -164,9 +165,9 @@ impl CpuCanvas {
         }
     }
 
-    /// Paints the runtime's last frame at `size` physical pixels (or capped to `2.0x` DPR while
-    /// `cap_boot_dpr` is active on a high-DPR display, keeping CSS dimensions at `100% x 100%`)
-    /// and puts what changed on the canvas. Degradable GPU-only features (`LayerBlur`,
+    /// Paints the runtime's last frame at `size` physical pixels (or capped to `<= 1.25x` DPR and
+    /// `<= 2.0M` physical pixels while `cap_boot_dpr` is active during `PendingGpu`, keeping CSS
+    /// dimensions at `100% x 100%`) and puts what changed on the canvas. Degradable GPU-only features (`LayerBlur`,
     /// `TurnedLayer`, nested `BackdropBlur`, `Effect`, `NativeSurface`, `LinearBlend`) paint live
     /// via `Scene::degraded(true)` instead of freezing frames; non-degradable reasons (`SlugText`,
     /// `OutlineGlyph`, `UnknownKind`, `Target`) log once, leave the last frame up, and return
@@ -181,7 +182,7 @@ impl CpuCanvas {
     ) -> Result<Cost, NeedsGpu> {
         debug_assert_eq!(rt.renderer_kind(), crate::RendererKind::Cpu);
         let native_scale = rt.env.scale;
-        let backing_scale = cpu_backing_scale(native_scale, cap_boot_dpr);
+        let backing_scale = cpu_backing_scale_for_size(size, native_scale, cap_boot_dpr);
         let scaled = if backing_scale < native_scale {
             rt.paint_at_scale(backing_scale).ok()
         } else {
