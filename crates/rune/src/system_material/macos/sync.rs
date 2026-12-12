@@ -3,10 +3,13 @@
 
 use super::views::{make_view, rect};
 use super::{Materials, Slot, host_class};
-use crate::system_material::{CONTENT_LAYER_Z_POSITION, MAX_NATIVE_MATERIALS_CAP, MaterialDraw, assign};
+use crate::system_material::{
+    CONTENT_LAYER_Z_POSITION, MAX_NATIVE_MATERIALS_CAP, MaterialDraw, assign, visual_effect_config,
+};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2_app_kit::NSImage;
 use objc2_core_foundation::CGRect;
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -35,16 +38,57 @@ impl Materials {
                 }
             };
             taken[k] = true;
+            let (is_glass, cur_ve_config, cur_fade) = {
+                let slot = &self.slots[k];
+                (slot.glass, slot.ve_config, slot.fade)
+            };
+            let next_ve = (!is_glass).then(|| visual_effect_config(material, draw.params));
+            let next_fade = (!is_glass).then(|| draw.params.fade_mask_key()).flatten();
+            let ve_changed = !is_glass && cur_ve_config != next_ve;
+            let fade_changed = !is_glass && cur_fade != next_fade;
+            let next_mask = if fade_changed {
+                next_fade.and_then(|key| self.masks.get(key))
+            } else {
+                None
+            };
             let slot = &mut self.slots[k];
             slot.owner = Some(id);
             let (frame, radius) = draw.points(scale);
             let shape = (frame, radius, draw.continuous);
             let alpha = f64::from(draw.opacity.clamp(0.0, 1.0));
+            let shape_changed = slot.shape != Some(shape);
             let view = &*slot.view;
-            // SAFETY: NSView and NSGlassEffectView setters and CALayer properties on the main thread.
+            // SAFETY: NSView, NSVisualEffectView, and NSGlassEffectView setters and CALayer
+            // properties on the main thread; `ve_changed` and `fade_changed` are always false
+            // when `slot.glass` is true so NSGlassEffectView never receives visual-effect setters.
             unsafe {
                 if slot.shown != Some(alpha) { let _: () = msg_send![view, setAlphaValue: alpha]; }
-                if slot.shape != Some(shape) {
+                let mut needs_redraw = false;
+                if ve_changed && let Some((ve_material, blending, state)) = next_ve {
+                    let _: () = msg_send![view, setMaterial: ve_material];
+                    let _: () = msg_send![view, setBlendingMode: blending];
+                    let _: () = msg_send![view, setState: state];
+                    slot.ve_config = Some((ve_material, blending, state));
+                    needs_redraw = true;
+                }
+                if fade_changed {
+                    match next_fade {
+                        Some(key) => {
+                            if let Some(mask) = next_mask.as_deref() {
+                                let mask_ptr: *const AnyObject = (mask as *const NSImage).cast();
+                                let _: () = msg_send![view, setMaskImage: mask_ptr];
+                                slot.fade = Some(key);
+                                needs_redraw = true;
+                            }
+                        }
+                        None => {
+                            let _: () = msg_send![view, setMaskImage: std::ptr::null::<AnyObject>()];
+                            slot.fade = None;
+                            needs_redraw = true;
+                        }
+                    }
+                }
+                if shape_changed {
                     let _: () = msg_send![view, setFrame: rect(frame[0], frame[1], frame[2], frame[3])];
                     if slot.glass {
                         let _: () = msg_send![view, setCornerRadius: radius];
@@ -56,6 +100,9 @@ impl Materials {
                             let _: () = msg_send![layer, setCornerCurve: curve];
                         }
                     }
+                    needs_redraw = true;
+                }
+                if needs_redraw {
                     let _: () = msg_send![view, layoutSubtreeIfNeeded];
                     let _: () = msg_send![view, displayIfNeeded];
                 }
@@ -64,11 +111,18 @@ impl Materials {
             slot.shown = Some(alpha);
         }
         for (slot, _) in self.slots.iter_mut().zip(taken).filter(|(s, taken)| !taken && s.shown.is_some()) {
-            // SAFETY: an NSView setter on the main thread. Zero alpha rather than hidden keeps
-            // the view's backdrop layers, as at creation.
-            unsafe { let _: () = msg_send![&*slot.view, setAlphaValue: 0.0f64]; }
+            // SAFETY: NSView / NSVisualEffectView setters on the main thread. Zero alpha rather
+            // than hidden keeps the view's backdrop layers, as at creation; clearing `maskImage`
+            // releases any mask on an unused visual-effect view before it rests in the spare pool.
+            unsafe {
+                let _: () = msg_send![&*slot.view, setAlphaValue: 0.0f64];
+                if !slot.glass && slot.fade.is_some() {
+                    let _: () = msg_send![&*slot.view, setMaskImage: std::ptr::null::<AnyObject>()];
+                }
+            }
             slot.shown = None;
             slot.owner = None;
+            slot.fade = None;
         }
         // At most one spare view per material: unmounting a few elements needn't keep their views.
         let mut k = self.slots.len();

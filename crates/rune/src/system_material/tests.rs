@@ -359,9 +359,9 @@ fn sidebar_material_resolves_unchanged_and_uses_sidebar_visual_effect_config() {
     assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Glass, true), SystemMaterial::Glass);
     assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Popover, true), SystemMaterial::Popover);
     // AppKit NSVisualEffectMaterialSidebar (7), BehindWindow (0), FollowsWindowActiveState (0).
-    assert_eq!(visual_effect_config(SystemMaterial::Sidebar), (7, 0, 0));
+    assert_eq!(visual_effect_config(SystemMaterial::Sidebar, MaterialParams::new()), (7, 0, 0));
     // AppKit NSVisualEffectMaterialPopover (6), BehindWindow (0), Active (1).
-    assert_eq!(visual_effect_config(SystemMaterial::Popover), (6, 0, 1));
+    assert_eq!(visual_effect_config(SystemMaterial::Popover, MaterialParams::new()), (6, 0, 1));
 }
 
 #[test]
@@ -928,8 +928,17 @@ fn slots_match_draws_and_static_settle_flag_drop_transactions_on_static_material
         owner: Some(NodeId(7)),
         shape: Some(([10.0, 20.0, 100.0, 50.0], 12.0, true)),
         shown: Some(1.0),
+        ve_config: Some((6, 0, 1)),
+        fade: None,
     };
-    let spare = MaterialSlotState { material: SystemMaterial::Sidebar, owner: None, shape: None, shown: None };
+    let spare = MaterialSlotState {
+        material: SystemMaterial::Sidebar,
+        owner: None,
+        shape: None,
+        shown: None,
+        ve_config: Some((7, 0, 0)),
+        fade: None,
+    };
     let resolve = |m| Mode::Legacy.resolve_with(m, true);
     assert!(slots_match_draws(&[slot, spare], &[draw], 2.0, resolve));
     assert!(!slots_match_draws(&[slot], &[draw], 1.0, resolve), "scale change updates points");
