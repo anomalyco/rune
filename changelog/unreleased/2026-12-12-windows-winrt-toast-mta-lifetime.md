@@ -1,0 +1,1 @@
+- Windows: route WinRT toast notification API calls (`post`, `permission`, `delivered`, and toast handle detachment) onto a dedicated persistent MTA worker thread so retained toast objects remain valid across calls without tearing down the WinRT apartment or forcing STA/OLE caller threads into MTA.

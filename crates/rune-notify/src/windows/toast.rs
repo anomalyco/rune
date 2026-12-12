@@ -11,7 +11,10 @@ use windows::UI::Notifications::{
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::core::{HSTRING, IInspectable, Interface, Ref};
 
-use super::{SCHEME, app_id, decode, enter_winrt_apartment, notifier_permission, xml_with_images};
+use super::{
+    SCHEME, app_id, decode, enter_winrt_apartment, notifier_permission, run_in_winrt_mta,
+    try_run_in_winrt_mta_async, try_run_in_winrt_mta_sync, xml_with_images,
+};
 use crate::windows_format::{
     self, EventToken, HISTORY_OPEN_MAX_RETRIES, PostedTracker, PrebootHistoryTracker,
     REMOVAL_QUEUE_CAP, RemovalEffect, RemovalEvent, TrackedToast, WorkerGateDecision,
@@ -54,6 +57,32 @@ impl Drop for ToastHandle {
 fn detach_all(entries: Vec<TrackedToast<ToastHandle>>) {
     for mut entry in entries {
         entry.handle.detach();
+    }
+}
+
+fn detach_sync(entries: Vec<TrackedToast<ToastHandle>>) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Err(failed_task) = try_run_in_winrt_mta_sync(Box::new(move || {
+        detach_all(entries);
+    })) {
+        // The persistent MTA worker is unavailable; avoid invoking `RemoveActivated` / COM
+        // `Release` on the caller thread outside a live MTA apartment.
+        std::mem::forget(failed_task);
+    }
+}
+
+fn detach_async(entries: Vec<TrackedToast<ToastHandle>>) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Err(failed_task) = try_run_in_winrt_mta_async(Box::new(move || {
+        detach_all(entries);
+    })) {
+        // The persistent MTA worker is unavailable; avoid invoking `RemoveActivated` / COM
+        // `Release` on the caller thread outside a live MTA apartment.
+        std::mem::forget(failed_task);
     }
 }
 
@@ -367,20 +396,21 @@ pub(crate) fn set_click_retention(max: usize) -> usize {
         posted.set_limit(max)
     };
     if !evicted.is_empty() {
-        let _apartment = enter_winrt_apartment();
-        detach_all(evicted);
+        detach_sync(evicted);
     }
     applied
 }
 
 pub(crate) fn post(n: &Notification) -> bool {
     let Some(app) = app_id() else { return false };
-    let Some(_apartment) = enter_winrt_apartment() else {
-        return false;
-    };
+    let notification = n.clone();
+    run_in_winrt_mta(move || post_on_mta(&app, &notification)).unwrap_or(false)
+}
+
+fn post_on_mta(app: &str, n: &Notification) -> bool {
     let tag = windows_format::toast_key(&n.id);
     let group = windows_format::toast_group(n.group.as_deref());
-    let Ok(Some((notifier, mut handle))) = prepare_toast(&app, n, &tag, &group) else {
+    let Ok(Some((notifier, mut handle))) = prepare_toast(app, n, &tag, &group) else {
         return false;
     };
     let (shown, displaced) = {
@@ -508,8 +538,7 @@ pub(crate) fn remove(ids: &[&str]) {
         posted.plan_remove(ids)
     };
     if !removed.is_empty() {
-        let _apartment = enter_winrt_apartment();
-        detach_all(removed);
+        detach_async(removed);
     }
     if known_pairs.is_empty() && unresolved_tags.is_empty() {
         return;
@@ -544,8 +573,7 @@ pub(crate) fn remove_group(group: &str) {
         posted.plan_remove_group(&group_key)
     };
     if !removed.is_empty() {
-        let _apartment = enter_winrt_apartment();
-        detach_all(removed);
+        detach_async(removed);
     }
     send_removal(RemovalEvent::RemoveGroup {
         app,
@@ -559,13 +587,14 @@ pub(crate) fn delivered() -> Vec<DeliveredNotification> {
     let Some(app) = app_id() else {
         return Vec::new();
     };
-    let Some(_apartment) = enter_winrt_apartment() else {
-        return Vec::new();
-    };
+    run_in_winrt_mta(move || delivered_on_mta(&app)).unwrap_or_default()
+}
+
+fn delivered_on_mta(app: &str) -> Vec<DeliveredNotification> {
     let Ok(history) = ToastNotificationManager::History() else {
         return Vec::new();
     };
-    let Ok(list) = history.GetHistoryWithId(&HSTRING::from(&app)) else {
+    let Ok(list) = history.GetHistoryWithId(&HSTRING::from(app)) else {
         return Vec::new();
     };
     let count = list.Size().unwrap_or(0);
