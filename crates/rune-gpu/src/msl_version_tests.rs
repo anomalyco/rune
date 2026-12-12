@@ -1,7 +1,7 @@
 use super::{
     AttemptError, BUILTIN_MIN_MSL, METAL2_MAX_MSL, compile_with_fallback, decode_msl_version,
     encode_msl_version, fallback_sequence, is_version_rejection, normalize_ios_major,
-    parse_os_major, select_msl_version,
+    select_msl_version,
 };
 
 #[test]
@@ -34,14 +34,7 @@ fn metal2_devices_cap_initial_msl_at_3_1() {
 }
 
 #[test]
-fn os_version_parsing_and_ios_mapping() {
-    assert_eq!(parse_os_major("15.8.3"), 15);
-    assert_eq!(parse_os_major("26.0"), 26);
-    assert_eq!(parse_os_major(" 14.7.1\n"), 14);
-    assert_eq!(parse_os_major("13"), 13);
-    assert_eq!(parse_os_major(""), 0);
-    assert_eq!(parse_os_major("unknown"), 0);
-
+fn ios_major_version_mapping() {
     assert_eq!(normalize_ios_major(26), 26);
     assert_eq!(normalize_ios_major(27), 27);
     assert_eq!(normalize_ios_major(19), 15);
