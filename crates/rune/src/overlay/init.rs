@@ -17,6 +17,7 @@ impl OverlayCore {
         macos_color_space: crate::MacColorSpace,
         window_backdrop: crate::WindowBackdrop,
         animate_reveal: bool,
+        suspend_during_file_dialog: bool,
         release_after: Option<Duration>,
     ) -> Self {
         {
@@ -30,6 +31,11 @@ impl OverlayCore {
                 shared
                     .inhibit_shortcuts
                     .store(options.inhibit_shortcuts, Ordering::Release);
+            }
+            if q.suspend_during_file_dialog.is_none() {
+                shared
+                    .suspend_during_file_dialog
+                    .store(suspend_during_file_dialog, Ordering::Release);
             }
         }
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
@@ -66,6 +72,10 @@ impl OverlayCore {
             frame_capture: Default::default(),
             subtree_readbacks: Default::default(),
             popup: Default::default(),
+            file_dialog: Default::default(),
+            suspend_during_file_dialog,
+            dialog_suspend: file_dialog::DialogSuspend::Idle,
+            dialogs_active: false,
             surface: Default::default(),
             release: Release::new(release_after),
             cursor: None,
@@ -227,6 +237,7 @@ impl OverlayCore {
         );
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
+        self.open_file_dialog(app);
         app.rt_mut().schedule_pending_wakes();
         self.take_window_requests(app.rt_mut());
         if close {

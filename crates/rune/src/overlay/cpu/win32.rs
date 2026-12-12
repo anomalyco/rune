@@ -424,6 +424,7 @@ impl OverlayCore {
         };
         if !matches!(frame::turn(gate, crate::time::now), frame::Turn::Draw) {
             self.open_popup(app);
+            self.open_file_dialog(app);
             return false;
         }
         self.backoff_step(crate::window::BackoffEvent::Lapsed);
@@ -511,6 +512,7 @@ impl OverlayCore {
         self.runtime_idle = self.idle;
         self.pace_cpu_after_present(submitted);
         self.open_popup(app);
+        self.open_file_dialog(app);
         false
     }
 }

@@ -273,6 +273,7 @@ pub(crate) struct Requests {
     pub xwayland_input: Option<bool>,
     pub inhibit_idle: Option<bool>,
     pub inhibit_shortcuts: Option<bool>,
+    pub suspend_during_file_dialog: Option<bool>,
     pub outside: Option<Option<crate::OutsideArea>>,
     pub wayland_layer: Option<crate::WaylandLayer>,
     pub exclusive_zone: Option<crate::ExclusiveZone>,
@@ -298,6 +299,7 @@ impl Requests {
             || self.macos_level.is_some() || self.window_backdrop.is_some()
             || self.exclude_from_capture.is_some() || self.xwayland_input.is_some()
             || self.inhibit_idle.is_some() || self.inhibit_shortcuts.is_some()
+            || self.suspend_during_file_dialog.is_some()
             || self.outside.is_some() || self.wayland_layer.is_some()
             || self.exclusive_zone.is_some() || self.span_edge.is_some()
             || self.span_insets.is_some() || !self.tokens.is_empty() || self.woken

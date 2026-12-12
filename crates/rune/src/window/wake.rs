@@ -260,6 +260,11 @@ pub(crate) trait AnyHost {
     /// Ends a tracking pop-up menu and answers waiting ones `None`, before the host drops or
     /// the loop exits.
     fn cancel_menus(&mut self) {}
+    /// Whether this host currently owns an active native (or virtual `--inspect-socket`) file dialog.
+    fn has_active_file_dialog(&self) -> bool { false }
+    /// Reconciles opt-in overlay suspension against whether any host in the app currently has an
+    /// active file dialog. Regular windows are no-ops.
+    fn sync_file_dialog_suspension(&mut self, _event_loop: &ActiveEventLoop, _active: bool) {}
     /// Hard-stops an active or coasting macOS display link immediately when a panic is caught so
     /// no further display ticks fire while the loop unwinds.
     #[cfg(target_os = "macos")]

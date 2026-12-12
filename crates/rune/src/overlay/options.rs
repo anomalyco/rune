@@ -370,6 +370,7 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) pointer_dispatch: crate::PointerDispatch,
     pub(crate) on_materials: Option<crate::system_material::OnMaterials>,
     pub(crate) animate_reveal: bool,
+    pub(crate) suspend_during_file_dialog: bool,
     pub(crate) release_after: Option<std::time::Duration>,
     pub(crate) renderer: crate::RendererKind,
     pub(crate) sizing: crate::ContentSizing,

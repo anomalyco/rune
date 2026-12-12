@@ -59,6 +59,7 @@ impl OverlayCore {
         }
         let more = self.draw_frame(app, event_loop, false);
         self.open_popup(app);
+        self.open_file_dialog(app);
         more
     }
 

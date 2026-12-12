@@ -101,6 +101,7 @@ impl OverlayCore {
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
+        self.open_file_dialog(app);
         let live = self.presence.shown() && !self.presence.occluded();
         if self.presence.shown() {
             let _ = self.sync_ime(app);
@@ -132,10 +133,11 @@ impl OverlayCore {
         let asked_hold = app.rt_mut().take_hold_frame();
         if !woken && !updated {
             if !queued { return; }
-            // A pop-up they asked for may be answered at once, running its callback: a change.
+            // A pop-up or file dialog they asked for may be answered at once, running its callback: a change.
             let stale = app.rt().needs_commit();
             self.open_popup(app);
-            if (stale || !app.rt().needs_commit()) && !app.rt().has_pending_input() {
+            let dialog_answered = self.open_file_dialog(app);
+            if !dialog_answered && (stale || !app.rt().needs_commit()) && !app.rt().has_pending_input() {
                 app.rt_mut().schedule_pending_wakes();
                 return;
             }
@@ -207,6 +209,7 @@ impl OverlayCore {
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
+        self.open_file_dialog(app);
         if self.presence.drawing() {
             self.dirty = true;
         } else if app.rt().needs_commit() {
@@ -229,6 +232,7 @@ impl OverlayCore {
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
+        self.open_file_dialog(app);
         let rt = app.rt();
         if !self.presence.drawing() && rt.stats.commits != commits { self.hidden_pace.rendered(now); }
         // Even a transition that finished in this step needs its current pixels submitted.

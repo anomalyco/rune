@@ -354,6 +354,7 @@ impl OverlayCore {
                     if app.run_after_hidden() {
                         self.clipboard.flush_core(app.rt_mut());
                         self.open_popup(app);
+                        self.open_file_dialog(app);
                         app.rt_mut().schedule_pending_wakes();
                         self.take_window_requests(app.rt_mut());
                         self.dirty = true;

@@ -146,10 +146,14 @@ impl Windows {
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);
                 this.session_lock.poll(event_loop);
+                this.reconcile_file_dialog_suspension(event_loop);
             }
             let mut animating = false;
             for host in this.hosts.iter_mut().flatten() {
                 animating |= host.about_to_wait(event_loop);
+            }
+            if !event_loop.exiting() {
+                this.reconcile_file_dialog_suspension(event_loop);
             }
             let wayland = is_wayland(event_loop);
             if wayland && !event_loop.exiting() {
@@ -184,6 +188,7 @@ impl Windows {
                     host.apply_pending(event_loop);
                 }
                 if !event_loop.exiting() {
+                    this.reconcile_file_dialog_suspension(event_loop);
                     inspect.poll_waits(&mut this.hosts, now);
                 }
             }
@@ -248,6 +253,13 @@ impl Windows {
             event_loop.set_control_flow(if animating { ControlFlow::Poll }
                 else { deadline.map_or(ControlFlow::Wait, |at| ControlFlow::WaitUntil(crate::time::for_winit(at))) });
         });
+    }
+
+    fn reconcile_file_dialog_suspension(&mut self, event_loop: &ActiveEventLoop) {
+        let active = self.hosts.iter().flatten().any(|host| host.has_active_file_dialog());
+        for host in self.hosts.iter_mut().flatten() {
+            host.sync_file_dialog_suspension(event_loop, active);
+        }
     }
 
     pub(super) fn exit_hosts(&mut self, event_loop: &ActiveEventLoop) {

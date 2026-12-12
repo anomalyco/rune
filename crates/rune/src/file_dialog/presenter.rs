@@ -16,9 +16,9 @@ use super::FileDialogError;
 ))]
 use super::{native, native_files, native_save};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-use super::portal_show_outcome;
+use super::{portal_show_outcome, portal_show_standalone_outcome};
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-use super::macos_show_outcome;
+use super::{macos_show_outcome, macos_show_standalone_outcome};
 #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
 use super::windows_show_outcome;
 
@@ -43,6 +43,12 @@ impl std::task::Wake for Wake {
     fn wake_by_ref(self: &Arc<Self>) { (self.0)() }
 }
 
+impl Default for Presenter {
+    fn default() -> Self {
+        Self::new(Arc::new(|| {}))
+    }
+}
+
 impl Presenter {
     pub(crate) fn new(wake: Waker) -> Self {
         Self {
@@ -52,6 +58,10 @@ impl Presenter {
             wake: Arc::new(Wake(wake)).into(),
             virtual_dialogs: false,
         }
+    }
+
+    pub(crate) fn connect(&mut self, wake: Waker) {
+        self.wake = Arc::new(Wake(wake)).into();
     }
 
     /// Whether real-window native file dialogs should stay virtual so requests remain pending in
@@ -66,9 +76,20 @@ impl Presenter {
         self
     }
 
+    pub(crate) fn set_virtual_dialogs(&mut self, enabled: bool) {
+        self.virtual_dialogs = enabled;
+    }
+
     #[inline]
     pub(crate) const fn virtual_dialogs(&self) -> bool {
         self.virtual_dialogs
+    }
+
+    /// True while a native dialog future is in flight on this presenter, or while a virtual
+    /// (`--inspect-socket`) dialog is pending on `rt`.
+    #[inline]
+    pub(crate) fn is_active(&self, rt: &crate::runtime::RuntimeCore) -> bool {
+        self.showing.is_some() || (self.virtual_dialogs && rt.file_dialog().is_some())
     }
 
     /// Queues the answer of a dialog that closed. True when one did.
@@ -113,6 +134,16 @@ impl Presenter {
             self.sheet_parent = sheet_parent;
         }
         answered
+    }
+
+    /// Shows the runtime's dialog standalone (unparented) so floating desktop overlays can
+    /// present native file pickers without attaching to or revealing the app's main window.
+    /// True when an answer was queued immediately.
+    pub(crate) fn open_standalone_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+    ) -> bool {
+        self.open_core_with(rt, show_standalone)
     }
 
     pub(crate) fn open_core_with<F>(
@@ -206,6 +237,39 @@ fn show_over(
     #[cfg(not(feature = "native-file-dialog"))]
     {
         let _ = (kind, multiple, options, window);
+        Box::pin(std::future::ready(Err(FileDialogError(
+            "file dialogs need Rune's native-file-dialog feature".into(),
+        ))))
+    }
+}
+
+fn show_standalone(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
+    #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
+    return macos_show_standalone_outcome(kind, multiple, options);
+    #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
+    return Box::pin(windows_show_outcome(kind, multiple, options, None));
+    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+    return Box::pin(portal_show_standalone_outcome(kind, multiple, options));
+    #[cfg(all(
+        feature = "native-file-dialog",
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+    ))]
+    return {
+        if multiple && kind == FileDialogKind::Open {
+            Box::pin(async move { native_files(options).await.map(DialogAnswer::Many) })
+        } else if kind == FileDialogKind::Save {
+            Box::pin(async move { native_save(options).await.map(DialogAnswer::Saved) })
+        } else {
+            Box::pin(async move { native(kind, options).await.map(DialogAnswer::Single) })
+        }
+    };
+    #[cfg(not(feature = "native-file-dialog"))]
+    {
+        let _ = (kind, multiple, options);
         Box::pin(std::future::ready(Err(FileDialogError(
             "file dialogs need Rune's native-file-dialog feature".into(),
         ))))
@@ -532,6 +596,110 @@ mod tests {
         assert!(presenter.open_core_with(rt.core_mut(), |_, _, _| {
             panic!("photo picker must answer Unsupported without calling native file dialog");
         }));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.photos, Some(PhotoPickerError::Unsupported));
+    }
+
+    #[test]
+    fn standalone_presenter_tracks_active_state_connects_waker_and_respects_virtual_mode() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        #[derive(Default)]
+        struct State {
+            single: Option<Result<Option<PathBuf>, String>>,
+            photos: Option<PhotoPickerError>,
+        }
+        fn view(_: &State, _: &mut Cx<State>) -> El {
+            crate::el().key("root").size(120.0, 60.0)
+        }
+
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (120.0, 60.0),
+            Env { scale: 1.0, system_dark: false },
+        );
+        rt.core_mut().host.native_overlay = true;
+        rt.frame(1.0 / 60.0);
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let mut presenter = Presenter::default();
+        presenter.connect(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert!(!presenter.is_active(rt.core()));
+
+        // Virtual mode leaves standalone requests pending and reports `is_active == true`.
+        presenter.set_virtual_dialogs(true);
+        rt.update(|_, tx| {
+            tx.open_file(
+                FileDialogOptions { title: "Overlay Attach".into(), ..Default::default() },
+                |s: &mut State, res, _| {
+                    s.single = Some(res.map_err(|e| e.to_string()));
+                },
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!presenter.open_standalone_core(rt.core_mut()));
+        assert!(presenter.is_active(rt.core()), "virtual pending dialog counts as active");
+        rt.resolve_file_dialog(Some(PathBuf::from("/virtual/overlay.png"))).unwrap();
+        assert!(!presenter.is_active(rt.core()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.single, Some(Ok(Some(PathBuf::from("/virtual/overlay.png")))));
+
+        // Normal mode wakes via connected waker when an async standalone future completes.
+        presenter.set_virtual_dialogs(false);
+        rt.state.single = None;
+        rt.update(|_, tx| {
+            tx.open_file(FileDialogOptions::default(), |s: &mut State, res, _| {
+                s.single = Some(res.map_err(|e| e.to_string()));
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        #[allow(clippy::type_complexity)]
+        let slot: Arc<std::sync::Mutex<(Option<DialogOutcome>, Option<std::task::Waker>)>> =
+            Arc::new(std::sync::Mutex::new((None, None)));
+        let slot_fut = Arc::clone(&slot);
+        #[allow(clippy::type_complexity)]
+        struct ManualFuture(Arc<std::sync::Mutex<(Option<DialogOutcome>, Option<std::task::Waker>)>>);
+        impl Future for ManualFuture {
+            type Output = DialogOutcome;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let mut g = self.0.lock().unwrap();
+                if let Some(out) = g.0.take() {
+                    Poll::Ready(out)
+                } else {
+                    g.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| Box::pin(ManualFuture(slot_fut))));
+        assert!(presenter.is_active(rt.core()));
+        {
+            let mut g = slot.lock().unwrap();
+            g.0 = Some(Ok(DialogAnswer::Single(Some(PathBuf::from("/standalone/ok.txt")))));
+            g.1.take().unwrap().wake();
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(presenter.answer_core(rt.core_mut()));
+        assert!(!presenter.is_active(rt.core()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.single, Some(Ok(Some(PathBuf::from("/standalone/ok.txt")))));
+
+        // Photo picker on a standalone overlay presenter immediately answers Unsupported.
+        rt.update(|_, tx| {
+            tx.pick_photos(PhotoPickerOptions::default(), |s: &mut State, res, _| {
+                s.photos = res.err();
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(presenter.open_standalone_core(rt.core_mut()));
+        assert!(!presenter.is_active(rt.core()));
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.photos, Some(PhotoPickerError::Unsupported));
     }
