@@ -20,6 +20,7 @@ hunspell = [
 ]
 
 [dependencies]
+procwatch = { workspace = true }
 rune-core = { workspace = true }
 rustc-hash = { workspace = true }
 

@@ -32,6 +32,7 @@ use std::{
 
 pub mod disk;
 mod element_shaders;
+mod gauge;
 pub mod types;
 pub use types::*;
 
@@ -213,7 +214,6 @@ impl Store {
     }
 }
 
-#[derive(Default)]
 struct Store {
     shader_purge: ShaderCachePurge,
     ubers: BoundedList<UberKey, CachedUber>,
@@ -249,6 +249,7 @@ struct Store {
     element_shader_watchers: Vec<(ElementShaderPipelineKey, Vec<std::sync::Weak<rune_core::live::Wake>>)>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     disk_cache: Option<super::vulkan_cache::DeviceDiskCache>,
+    gauge: procwatch::Lease,
 }
 
 /// Declares the per-device pipeline cache's typed `get_*`/`put_*` accessors and keeps
@@ -417,7 +418,7 @@ impl DevicePipelineCache {
                 id,
                 owners: AtomicUsize::new(1),
                 evicted: AtomicBool::new(id.is_none()),
-                store: Mutex::new(Store::default()),
+                store: Mutex::new(Self::new_store(id.is_some())),
                 #[cfg(target_os = "windows")]
                 shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator,
@@ -427,7 +428,7 @@ impl DevicePipelineCache {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Self { id, owners: Cell::new(1), evicted: Cell::new(id.is_none()), store: RefCell::new(Store::default()) }
+            Self { id, owners: Cell::new(1), evicted: Cell::new(id.is_none()), store: RefCell::new(Self::new_store(id.is_some())) }
         }
     }
 
@@ -653,32 +654,24 @@ impl DevicePipelineCache {
         if self.is_evicted() {
             return None;
         }
-        Some(f(&mut guard))
+        let out = f(&mut guard);
+        guard.sync_wgpu_cpu_gauge(self.id.is_some());
+        Some(out)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn total_entries(&self) -> usize {
+    fn inspect_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.store.lock().unwrap_or_else(|e| e.into_inner()).total_entries()
-        }
+        { f(&self.store.lock().unwrap_or_else(|e| e.into_inner())) }
         #[cfg(target_arch = "wasm32")]
-        {
-            self.store.borrow().total_entries()
-        }
+        { f(&self.store.borrow()) }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn uber_pipeline_count(&self) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.store.lock().unwrap_or_else(|e| e.into_inner()).uber_pipelines.len()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.store.borrow().uber_pipelines.len()
-        }
-    }
+    pub fn total_entries(&self) -> usize { self.inspect_store(Store::total_entries) }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn uber_pipeline_count(&self) -> usize { self.inspect_store(|s| s.uber_pipelines.len()) }
 }
 
 /// RAII owner held on [`super::super::Gpu`] (declared ahead of `Gpu::device`) so dropping the

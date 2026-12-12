@@ -91,17 +91,68 @@ static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Bumped on each [`set_languages`], so each thread's checkers and checked texts start over.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Rust-heap breakdown gauge tracking thread-local spellcheck caches (`CHECKED`, `WORDS`) and
+/// pending background worker results (`worker::DONE`).
+pub(crate) static SPELL_CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.spell.caches");
+
+/// The most words [`WORDS`] keeps before it starts over.
+const MAX_WORDS: usize = 8192;
+
+/// Bounded capacity floor kept after clearing an overflowing [`WORDS`] table so a large paste does
+/// not pin an 8,192-slot `HashMap` bucket allocation indefinitely.
+const RESET_CAPACITY: usize = 256;
+
+#[inline]
+fn table_bytes<T>(cap: usize) -> usize { cap.saturating_mul(std::mem::size_of::<T>().saturating_add(1)) }
+#[inline]
+fn parts_bytes(parts: &Parts) -> usize { parts.len().saturating_mul(std::mem::size_of::<(u32, u32)>()) }
+
+/// Thread-local cache of checked whole-text misspelled ranges for one dictionary generation.
+struct CheckedCache {
+    generation: u64,
+    entries: FxHashMap<u64, Ranges>,
+    gauge: procwatch::Lease,
+}
+
+impl Default for CheckedCache {
+    fn default() -> Self {
+        Self { generation: 0, entries: FxHashMap::default(), gauge: procwatch::Lease::empty(&SPELL_CACHES_GAUGE) }
+    }
+}
+
+impl CheckedCache {
+    fn backing_bytes(&self) -> usize {
+        let payloads: usize = self.entries.values().map(|r| r.len().saturating_mul(std::mem::size_of::<(usize, usize)>())).sum();
+        table_bytes::<(u64, Ranges)>(self.entries.capacity()).saturating_add(payloads)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() { self.gauge.set(self.backing_bytes()); }
+    }
+
+    fn reset(&mut self, generation: u64) {
+        self.generation = generation;
+        self.entries = FxHashMap::default();
+        self.sync_gauge();
+    }
+
+    fn clear_overflow(&mut self) {
+        if self.entries.len() > 256 {
+            self.entries = FxHashMap::default();
+            self.sync_gauge();
+        }
+    }
+}
+
 thread_local! {
     /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
     /// already `FxHasher` digests, so re-hashing them with SipHash buys nothing.
-    static CHECKED: RefCell<(u64, FxHashMap<u64, Ranges>)> = RefCell::new((0, FxHashMap::default()));
+    static CHECKED: RefCell<CheckedCache> = RefCell::new(CheckedCache::default());
     /// Each checked word's misspelled parts, for one generation (`Words`): a key typed into a
     /// long draft checks the one word it changed, not the draft.
     static WORDS: RefCell<Words> = RefCell::new(Words::default());
 }
-
-/// The most words [`WORDS`] keeps before it starts over.
-const MAX_WORDS: usize = 8192;
 
 /// The dictionaries a field's Spellcheck Languages menu offers, as language tags (`en-US`).
 /// Empty where the platform finds each text's language itself (macOS) or has no checker.
@@ -327,23 +378,28 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
         return Rc::from([]);
     }
     let key = revision::hash_str(text);
-    CHECKED.with_borrow_mut(|(generation, checked)| {
-        if *generation != self::generation() {
-            *generation = self::generation();
-            checked.clear();
+    CHECKED.with_borrow_mut(|checked| {
+        if checked.generation != self::generation() {
+            checked.reset(self::generation());
         }
         #[cfg(any(target_os = "macos", target_os = "android"))]
-        platform::drain_async(*generation, checked);
-        if let Some(found) = checked.get(&key) {
+        {
+            let len_before = checked.entries.len();
+            let cap_before = checked.entries.capacity();
+            platform::drain_async(checked.generation, &mut checked.entries);
+            if checked.entries.len() != len_before || checked.entries.capacity() != cap_before {
+                checked.sync_gauge();
+            }
+        }
+        if let Some(found) = checked.entries.get(&key) {
             return found.clone();
         }
-        // Typing checks a new text per key: keep the cache to the latest few hundred.
-        if checked.len() > 256 {
-            checked.clear();
-        }
+        // Typing checks a new text per key: keep the cache to the latest few hundred, releasing
+        // excess bucket allocations instead of pinning peak capacity.
+        checked.clear_overflow();
         #[cfg(any(target_os = "macos", target_os = "android"))]
         if let Some(wake) = wake {
-            return platform::request_misspelled(key, *generation, text, wake);
+            return platform::request_misspelled(key, checked.generation, text, wake);
         }
         // macOS and Android check full sentences asynchronously; a page fetches its dictionaries
         // the first time it checks: until they're in, nothing is marked and nothing kept, and the
@@ -366,7 +422,8 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
         let found: Ranges = Rc::from(found);
         // A text with words still on the checker thread is put together again when they're back.
         if whole {
-            checked.insert(key, found.clone());
+            checked.entries.insert(key, found.clone());
+            checked.sync_gauge();
         }
         found
     })
@@ -384,7 +441,7 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
             *w = Words { generation: self::generation(), ..Words::default() };
         }
         w.take_done();
-        if w.lines.len() > MAX_WORDS { w.lines.clear(); }
+        w.clear_lines_if_over();
         // The lines without a kept answer, and their words.
         // Each line is hashed once: a key in a 2,000-line draft hashes its lines, not twice.
         let keys: Vec<u64> = text.split('\n').map(revision::hash_str).collect();
@@ -398,12 +455,16 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
         fresh.sort_unstable();
         fresh.dedup();
         if !fresh.is_empty() {
-            if w.known.len() + fresh.len() > MAX_WORDS { w.known.clear(); }
+            w.clear_known_if_over(fresh.len());
             if platform::OFF_THREAD {
-                w.asked.extend(fresh.iter().map(|&s| Box::<str>::from(s)));
+                for &s in &fresh {
+                    w.insert_asked(Box::<str>::from(s));
+                }
                 worker::ask(w.generation, fresh.iter().map(|&s| s.to_owned()).collect(), wake);
             } else {
-                w.known.extend(check_words(&fresh));
+                for (word, parts) in check_words(&fresh) {
+                    w.insert_known(word, parts);
+                }
             }
         }
         let mut whole = true;
@@ -419,11 +480,12 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
                 None => false,
             });
             if complete {
-                w.lines.insert(k, Box::from(parts.as_slice()));
+                w.insert_line(k, Box::from(parts.as_slice()));
             } else {
                 whole = false;
             }
         }
+        w.sync_gauge();
         let mut found = Vec::new();
         let mut at = 0;
         for (line, k) in text.split('\n').zip(&keys) {
@@ -469,29 +531,105 @@ fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Parts)> {
 }
 
 /// A thread's checked words, for one generation of the chosen dictionaries.
-#[derive(Default)]
 struct Words {
     generation: u64,
     /// Each checked word's misspelled parts, as byte ranges in the word. Keyed by text a user
     /// typed or pasted, so it keeps SipHash.
     known: HashMap<Box<str>, Parts>,
+    known_payload_bytes: usize,
     /// Each line's misspelled words once all its words are checked, by the line's `FxHasher`
     /// digest (bounded by `MAX_WORDS`).
     lines: FxHashMap<u64, Parts>,
+    lines_payload_bytes: usize,
     /// Words on the checker thread.
     asked: std::collections::HashSet<Box<str>>,
+    asked_payload_bytes: usize,
+    gauge: procwatch::Lease,
+}
+
+impl Default for Words {
+    fn default() -> Self {
+        Self { generation: 0, known: HashMap::default(), known_payload_bytes: 0, lines: FxHashMap::default(), lines_payload_bytes: 0, asked: std::collections::HashSet::default(), asked_payload_bytes: 0, gauge: procwatch::Lease::empty(&SPELL_CACHES_GAUGE) }
+    }
 }
 
 impl Words {
+    fn backing_bytes(&self) -> usize {
+        table_bytes::<(Box<str>, Parts)>(self.known.capacity())
+            .saturating_add(self.known_payload_bytes)
+            .saturating_add(table_bytes::<(u64, Parts)>(self.lines.capacity()))
+            .saturating_add(self.lines_payload_bytes)
+            .saturating_add(table_bytes::<Box<str>>(self.asked.capacity()))
+            .saturating_add(self.asked_payload_bytes)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() { self.gauge.set(self.backing_bytes()); }
+    }
+
+    fn insert_known(&mut self, word: Box<str>, parts: Parts) {
+        let (wb, pb) = (word.len(), parts_bytes(&parts));
+        if let Some(old) = self.known.insert(word, parts) {
+            self.known_payload_bytes = self.known_payload_bytes.saturating_sub(parts_bytes(&old)).saturating_add(pb);
+        } else {
+            self.known_payload_bytes = self.known_payload_bytes.saturating_add(wb).saturating_add(pb);
+        }
+    }
+
+    fn insert_line(&mut self, key: u64, parts: Parts) {
+        let pb = parts_bytes(&parts);
+        if let Some(old) = self.lines.insert(key, parts) {
+            self.lines_payload_bytes = self.lines_payload_bytes.saturating_sub(parts_bytes(&old)).saturating_add(pb);
+        } else {
+            self.lines_payload_bytes = self.lines_payload_bytes.saturating_add(pb);
+        }
+    }
+
+    fn insert_asked(&mut self, word: Box<str>) {
+        let len = word.len();
+        if self.asked.insert(word) { self.asked_payload_bytes = self.asked_payload_bytes.saturating_add(len); }
+    }
+
+    fn remove_asked(&mut self, word: &str) {
+        if self.asked.remove(word) { self.asked_payload_bytes = self.asked_payload_bytes.saturating_sub(word.len()); }
+    }
+
+    fn clear_lines_if_over(&mut self) {
+        if self.lines.len() > MAX_WORDS {
+            self.lines.clear();
+            self.lines.shrink_to(RESET_CAPACITY);
+            self.lines_payload_bytes = 0;
+        }
+    }
+
+    fn clear_known_if_over(&mut self, incoming: usize) {
+        if self.known.len().saturating_add(incoming) > MAX_WORDS {
+            self.known.clear();
+            self.known.shrink_to(RESET_CAPACITY);
+            self.known_payload_bytes = 0;
+        }
+    }
+
+    fn shrink_asked(&mut self) {
+        if self.asked.is_empty() && self.asked.capacity() > RESET_CAPACITY.saturating_mul(2) {
+            self.asked = std::collections::HashSet::default();
+        } else {
+            let floor = self.asked.len().saturating_mul(2).max(RESET_CAPACITY);
+            if self.asked.capacity() > floor.saturating_mul(2) { self.asked.shrink_to(floor); }
+        }
+    }
+
     /// Takes in what the checker thread brought back for this generation.
     fn take_done(&mut self) {
-        let done = std::mem::take(&mut *worker::DONE.lock().unwrap_or_else(|e| e.into_inner()));
+        let done = worker::DONE.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+        if done.is_empty() { return; }
         for (generation, word, parts) in done {
-            self.asked.remove(&word);
-            if generation == self.generation {
-                self.known.insert(word, parts);
-            }
+            self.remove_asked(&word);
+            if generation == self.generation { self.insert_known(word, parts); }
         }
+        self.shrink_asked();
+        self.sync_gauge();
     }
 }
 
@@ -515,20 +653,54 @@ mod worker {
         wake: Option<Weak<rune_core::live::Wake>>,
     }
 
+    /// Pending worker results paired with their `rune.spell.caches` lease so background arrivals
+    /// and UI-thread drains stay balanced under the same lock.
+    pub(super) struct DoneQueue {
+        items: Vec<(u64, Box<str>, super::Parts)>,
+        payload_bytes: usize,
+        pub(super) gauge: procwatch::Lease,
+    }
+
+    impl DoneQueue {
+        pub(super) const fn new() -> Self {
+            Self { items: Vec::new(), payload_bytes: 0, gauge: procwatch::Lease::empty(&super::SPELL_CACHES_GAUGE) }
+        }
+
+        pub(super) fn backing_bytes(&self) -> usize {
+            self.items.capacity().saturating_mul(std::mem::size_of::<(u64, Box<str>, super::Parts)>()).saturating_add(self.payload_bytes)
+        }
+
+        #[inline]
+        fn sync_gauge(&mut self) {
+            if procwatch::gauges_enabled() { self.gauge.set(self.backing_bytes()); }
+        }
+
+        pub(super) fn push_batch(&mut self, generation: u64, found: Vec<(Box<str>, super::Parts)>) {
+            for (word, parts) in found {
+                self.payload_bytes = self.payload_bytes.saturating_add(word.len()).saturating_add(super::parts_bytes(&parts));
+                self.items.push((generation, word, parts));
+            }
+            self.sync_gauge();
+        }
+
+        pub(super) fn take_all(&mut self) -> Vec<(u64, Box<str>, super::Parts)> {
+            let taken = std::mem::take(&mut self.items);
+            self.payload_bytes = 0;
+            self.sync_gauge();
+            taken
+        }
+    }
+
     /// Words checked and not taken in yet: generation, word, its misspelled parts.
-    pub(super) static DONE: Mutex<Vec<(u64, Box<str>, super::Parts)>> = Mutex::new(Vec::new());
+    pub(super) static DONE: Mutex<DoneQueue> = Mutex::new(DoneQueue::new());
     pub(super) static ARRIVED: AtomicU64 = AtomicU64::new(0);
     static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 
     #[cfg(all(test, target_os = "windows"))]
-    pub(super) fn is_started() -> bool {
-        JOBS.get().is_some()
-    }
+    pub(super) fn is_started() -> bool { JOBS.get().is_some() }
 
     pub(super) fn ask(generation: u64, words: Vec<String>, wake: Option<&Arc<rune_core::live::Wake>>) {
-        if words.is_empty() {
-            return;
-        }
+        if words.is_empty() { return; }
         let jobs = JOBS.get_or_init(|| {
             let (send, take) = mpsc::channel::<Job>();
             std::thread::Builder::new().name("rune-spell".into()).spawn(move || run(take)).ok().map(|_| send)
@@ -553,17 +725,13 @@ mod worker {
             if !words.is_empty() {
                 let found = super::check_words(&words);
                 marks = found.iter().any(|(_, parts)| !parts.is_empty());
-                DONE.lock().unwrap_or_else(|e| e.into_inner()).extend(found.into_iter().map(|(w, p)| (generation, w, p)));
+                DONE.lock().unwrap_or_else(|e| e.into_inner()).push_batch(generation, found);
                 // The count a window's next frame compares to draw again (`pause::tick`): only
                 // what marks a word counts.
-                if marks {
-                    ARRIVED.fetch_add(1, Ordering::AcqRel);
-                }
+                if marks { ARRIVED.fetch_add(1, Ordering::AcqRel); }
             }
             if marks {
-                for wake in jobs.iter().filter_map(|j| j.wake.as_ref()?.upgrade()) {
-                    wake.notify();
-                }
+                for wake in jobs.iter().filter_map(|j| j.wake.as_ref()?.upgrade()) { wake.notify(); }
             }
         }
     }
@@ -608,7 +776,7 @@ pub fn learn(word: &str) {
         return;
     }
     if !revision::has_test_override() { platform::learn(word); }
-    CHECKED.with_borrow_mut(|(_, checked)| checked.clear());
+    CHECKED.with_borrow_mut(|checked| checked.reset(checked.generation));
     WORDS.with_borrow_mut(|w| *w = Words::default());
     revision::note_learned();
 }
