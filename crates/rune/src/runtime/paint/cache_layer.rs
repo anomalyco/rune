@@ -303,7 +303,7 @@ impl RuntimeCore {
                     || (n.material.is_some() && self.paint.tracks_native_materials())
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text().is_some_and(|t| t.redacted)
-                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
+                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure() || self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) < 1.0)
                     || self.edit.text_drag.drop_caret_for(&n.path).is_some()
                     || self.edit.caret_blink.is_target_node(n.id)
                     || n.text().is_some_and(|t| t.cold.advance_in.is_some());

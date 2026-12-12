@@ -402,11 +402,7 @@ impl RuntimeCore {
         }
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
-        self.motion.launches_mut().update_placeholder_clearance(
-            &self.tree.node_index,
-            &self.paint.drawn,
-            self.t,
-        );
+        self.step_placeholder_clearance();
         animating |= build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);

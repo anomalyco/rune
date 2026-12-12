@@ -233,6 +233,7 @@ impl RuntimeCore {
         self.marks = Vec::new();
         self.surfaces = Vec::new();
         self.motion.clear_flights();
+        self.motion.launches_mut().clear_recent_sources();
         self.text.release_hidden();
         paint::shape::clear_stroke_cache();
         self.paint.release_hidden();
