@@ -483,7 +483,7 @@ fn decode_alive(
     Some(mip_chain_with_options(w, h, &rgba, None, gamut, limits.mips()))
 }
 
-type DecodedRgba = (u32, u32, Vec<u8>, ColorGamut);
+pub(crate) type DecodedRgba = (u32, u32, Vec<u8>, ColorGamut);
 
 /// The pixel-budget refusal the still decode paths share, outlined off them.
 #[cold]
@@ -523,7 +523,7 @@ fn decode_still_raster_with_limits(
 }
 
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-fn decode_still_raster_image_crate(
+pub(crate) fn decode_still_raster_image_crate(
     bytes: &[u8],
     budget: ImageLimits,
     max_px: Option<u32>,
@@ -571,7 +571,10 @@ fn decode_still_raster_image_crate(
     }
     limits.reserve(total_bytes).map_err(error)?;
     decoder.set_limits(limits).map_err(error)?;
-    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    if orientation == image::metadata::Orientation::NoTransforms && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        orientation = crate::scaled::png_exif_orientation(bytes);
+    }
     let icc = decoder.icc_profile().ok().flatten();
     let cicp = icc::png_cicp_gamut(bytes);
     let image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
@@ -631,8 +634,11 @@ fn decode_still_raster_image_crate(
                 (raw, gamut)
             }
         };
-        let (w, h, rgba) = mips::downsample_rgba_to(w, h, raw, w, h)?;
-        Ok((w, h, rgba, gamut))
+        let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+        if expected != Some(raw.len()) {
+            return Err(ImageError("RGBA image dimensions or byte length are invalid".into()));
+        }
+        Ok((w, h, raw, gamut))
     }
 }
 
@@ -677,7 +683,7 @@ pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((img.width(), img.height(), img.into_raw()))
 }
 
-fn icns_png_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<&[u8], ImageError> {
+pub(crate) fn icns_png_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<&[u8], ImageError> {
     let invalid = || ImageError("invalid ICNS container or no supported PNG representation".into());
     let len = u32::from_be_bytes(bytes.get(4..8).ok_or_else(invalid)?.try_into().unwrap()) as usize;
     if len != bytes.len() { return Err(invalid()); }

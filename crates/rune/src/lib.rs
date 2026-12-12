@@ -205,7 +205,7 @@ pub use image::{
     ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
     LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterInfo, RgbaError,
     SanitizedSvg, SurfaceFit, SurfacePlace, SvgDiagnostic, SvgDiagnosticKind, SvgLimits,
-    admit_icon_svg, probe_raster, sanitize_svg,
+    admit_icon_svg, probe_raster, raster_rgba_cover, sanitize_svg,
 };
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
