@@ -519,6 +519,65 @@ fn memoized_code_frame_preserves_both_block_and_frame_keys_across_stream_appends
 }
 
 #[test]
+fn memoized_code_frame_invalidates_when_earlier_fence_shifts_ordinal() {
+    struct State {
+        src: String,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w(480.0).child(
+            Markdown::new(s.src.as_str())
+                .streaming(true)
+                .code_frame(|card, c| col().key(format!("code-{}", c.index)).w_full().child(card))
+                .code_frame_key(1u64)
+                .render(&MarkdownStyle::neutral(true))
+                .key("md"),
+        )
+    }
+
+    const INITIAL: &str = "Intro paragraph.\n\nSpacer.\n\n```js\nconst y = 2;\n```\n\nTail ";
+    const REPLACED: &str = "```rust\nlet x = 1;\n```\n\nSpacer.\n\n```js\nconst y = 2;\n```\n\nTail ";
+
+    let mut rt = Runtime::new(
+        State { src: INITIAL.to_owned() },
+        view,
+        (520.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(find_by_suffix(&rt, "md/b2/code-0/card").role, "code");
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Appending to the streaming tail keeps b2's ordinal at 0 and hits the settled-block memo.
+    reset_block_builds();
+    rt.update(|s, _| s.src.push_str("keeps streaming."));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(block_builds(), 0, "tail append with unchanged ordinal must hit memo cache");
+    assert_eq!(find_by_suffix(&rt, "md/b2/code-0/card").role, "code");
+
+    // Replacing b0 (paragraph -> code fence) leaves b2's block key, margins, direction, and
+    // source identical while shifting its CodeFrame::index from 0 to 1.
+    rt.update(|s, _| s.src = REPLACED.to_owned());
+    rt.frame(2.0 / 60.0);
+    assert_eq!(find_by_suffix(&rt, "md/b0/code-0/card").role, "code");
+    assert_eq!(find_by_suffix(&rt, "md/b2/code-1/card").role, "code");
+    assert!(
+        !rt.elements().iter().any(|e| e.path.ends_with("md/b2/code-0")),
+        "stale code-0 key must not survive under b2 after ordinal shifts to 1"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Subsequent streaming tail appends hit cache again for both settled code blocks.
+    reset_block_builds();
+    rt.update(|s, _| s.src.push_str("more."));
+    rt.frame(3.0 / 60.0);
+    assert_eq!(block_builds(), 0, "settled code blocks must hit memo cache again on tail append");
+    assert_eq!(find_by_suffix(&rt, "md/b0/code-0/card").role, "code");
+    assert_eq!(find_by_suffix(&rt, "md/b2/code-1/card").role, "code");
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
 fn cjk_inline_code_chains_wrap_between_spans_and_keep_find_copy_and_streaming_clean() {
     use rune::render::KIND_RECT;
 
