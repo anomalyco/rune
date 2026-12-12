@@ -163,6 +163,8 @@ pub enum FrameStage {
     /// Motion, spring, scroll, text-fill, and post-paint layout-report stepping (`step_motion`)
     /// inside `Runtime`.
     Motion,
+    /// Accessibility tree diffing and platform adapter dispatch (`Host::a11y_turn`).
+    A11y,
 }
 
 /// One stage boundary event delivered to `App::on_frame_stage`

@@ -15,8 +15,8 @@ use std::time::Duration;
 use super::{
     FocusEffect, FocusEvent, HostFocus, IDLE_DEACTIVATE_GRACE, IDLE_RECHECK_INTERVAL, IdleProbe,
     IdleProbeEffect, IdleProbeEvent, NativeFocus, SharedState, flush_pending_focus,
-    focus_event_for_message, handle_focus_message, step, step_idle_probe, try_deactivate_idle_with,
-    update_with,
+    focus_event_for_message, handle_focus_message, notify_events, step, step_idle_probe,
+    try_deactivate_idle_with, update_with,
 };
 use crate::a11y::{Actions, Activation, AccessibilityLink};
 use crate::machine::Effects;
@@ -853,7 +853,12 @@ fn vendored_accesskit_windows_idle_deactivation_and_shrink_are_in_patch() {
     let patch =
         include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
 
-    for needle in ["try_deactivate_idle", "is_placeholder"] {
+    for needle in [
+        "try_deactivate_idle",
+        "is_placeholder",
+        "is_bounds_or_transform_only_update",
+        "cached_platform_node_count",
+    ] {
         assert!(
             adapter_rs.contains(needle),
             "vendor/accesskit_windows/src/adapter.rs must implement `{needle}`",
@@ -874,4 +879,118 @@ fn vendored_accesskit_windows_idle_deactivation_and_shrink_are_in_patch() {
             "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves refcount gating and 2x shrink",
         );
     }
+}
+
+#[test]
+fn notify_events_coalesces_location_change_during_animation_and_flushes_once_on_settle() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
+    };
+
+    let pending_moved = Cell::new(false);
+    let mut fired = Vec::new();
+    let changes = |structure, moved| crate::a11y::tree::Changes { structure, moved };
+
+    // While animating, location changes latch without firing WinEvents, while structure still fires.
+    notify_events(changes(false, true), true, &pending_moved, |e| fired.push(e));
+    notify_events(changes(false, true), true, &pending_moved, |e| fired.push(e));
+    assert!(fired.is_empty(), "moved ticks during animation must coalesce");
+    assert!(pending_moved.get());
+
+    notify_events(changes(true, true), true, &pending_moved, |e| fired.push(e));
+    assert_eq!(fired, vec![EVENT_OBJECT_REORDER]);
+    assert!(pending_moved.get());
+
+    // Settling without another move flushes exactly one EVENT_OBJECT_LOCATIONCHANGE.
+    fired.clear();
+    notify_events(changes(false, false), false, &pending_moved, |e| fired.push(e));
+    assert_eq!(fired, vec![EVENT_OBJECT_LOCATIONCHANGE]);
+    assert!(!pending_moved.get());
+
+    // A follow-up settled turn with no move emits nothing.
+    fired.clear();
+    notify_events(changes(false, false), false, &pending_moved, |e| fired.push(e));
+    assert!(fired.is_empty());
+
+    // Settling on a turn that also carries moved: true still emits only one event.
+    notify_events(changes(false, true), true, &pending_moved, |e| fired.push(e));
+    assert!(fired.is_empty());
+    notify_events(changes(false, true), false, &pending_moved, |e| fired.push(e));
+    assert_eq!(fired, vec![EVENT_OBJECT_LOCATIONCHANGE]);
+    assert!(!pending_moved.get());
+}
+
+#[test]
+fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_notify() {
+    use accesskit::{Affine, Node, NodeId, Rect, Role, TreeInfo, TreeUpdate};
+
+    let hwnd: isize = 0x5061;
+    let sample = |h: isize| NativeFocus::from_handles(h, hwnd, hwnd);
+    let (shared, _link) = make_shared(hwnd, sample(hwnd));
+
+    let make_tree = |rect: Rect, label: &str, transform: Option<Affine>| {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(2)]);
+        let mut btn = Node::new(Role::Button);
+        btn.set_label(label);
+        btn.set_bounds(rect);
+        if let Some(t) = transform {
+            btn.set_transform(t);
+        }
+        (root, btn)
+    };
+
+    // Activate via WM_GETOBJECT -> Placeholder, then deliver full tree.
+    let res = {
+        let mut s = shared.state.borrow_mut();
+        let s = &mut *s;
+        s.adapter
+            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+    };
+    assert!(res.is_some());
+    drop(res);
+
+    let (root, btn) = make_tree(Rect::new(0.0, 0.0, 100.0, 30.0), "Go", None);
+    let full = TreeUpdate {
+        nodes: vec![(NodeId(1), root), (NodeId(2), btn)],
+        tree: Some(TreeInfo::new(NodeId(1))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+    };
+    let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
+    update_with(&shared, hwnd, full, &sample, &mut ignore);
+    let count_after_init = shared.state.borrow().adapter.cached_platform_node_count();
+
+    // Bounds-only and transform-only updates must not allocate a PlatformNode for NodeId(2).
+    let (_, btn_moved) = make_tree(
+        Rect::new(20.0, 40.0, 120.0, 70.0),
+        "Go",
+        Some(Affine::translate((5.0, 10.0))),
+    );
+    let bounds_delta = TreeUpdate {
+        nodes: vec![(NodeId(2), btn_moved)],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+    };
+    update_with(&shared, hwnd, bounds_delta, &sample, &mut ignore);
+    assert_eq!(
+        shared.state.borrow().adapter.cached_platform_node_count(),
+        count_after_init,
+        "bounds/transform-only update must skip COM PlatformNode creation",
+    );
+
+    // Changing a UIA property (label) takes the full path and creates the PlatformNode.
+    let (_, btn_renamed) = make_tree(Rect::new(20.0, 40.0, 120.0, 70.0), "Stop", None);
+    let label_delta = TreeUpdate {
+        nodes: vec![(NodeId(2), btn_renamed)],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+    };
+    update_with(&shared, hwnd, label_delta, &sample, &mut ignore);
+    assert!(
+        shared.state.borrow().adapter.cached_platform_node_count() > count_after_init,
+        "label change must still materialize PlatformNode and enqueue UIA property change",
+    );
 }

@@ -4,8 +4,8 @@
 // the LICENSE-MIT file), at your option.
 
 use accesskit::{
-    ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Role, TreeId, TreeInfo,
-    TreeUpdate,
+    Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Role, TreeId,
+    TreeInfo, TreeUpdate,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
 use hashbrown::{HashMap, HashSet};
@@ -126,6 +126,109 @@ fn raise_notification_with(
         }
     }
     raise_fallback(element, UIA_LiveRegionChangedEventId)
+}
+
+// Rune (vendor/accesskit_windows.patch): returns true when `old_node` and `new_node` agree on
+// every UIA-observable field (everything except `bounds` and `transform`, while still checking
+// viewport dimensions for ScrollPattern nodes whose ViewSize depends on `raw_bounds()`).
+fn is_bounds_or_transform_only_update(old_node: &NodeRef, new_node: &NodeRef) -> bool {
+    if old_node.is_focused() != new_node.is_focused()
+        || old_node.parent_id() != new_node.parent_id()
+    {
+        return false;
+    }
+    let old_data = old_node.data();
+    let new_data = new_node.data();
+    // Relations whose target nodes could have changed in the same TreeUpdate take the full path.
+    if !new_data.controls().is_empty()
+        || !new_data.labelled_by().is_empty()
+        || !new_data.described_by().is_empty()
+    {
+        return false;
+    }
+    if (new_data.scroll_x_max().is_some() || new_data.scroll_y_max().is_some())
+        && old_data.bounds().map(|r| (r.width(), r.height()))
+            != new_data.bounds().map(|r| (r.width(), r.height()))
+    {
+        return false;
+    }
+    old_data.role() == new_data.role()
+        && old_data.children() == new_data.children()
+        && old_data.controls() == new_data.controls()
+        && old_data.labelled_by() == new_data.labelled_by()
+        && old_data.described_by() == new_data.described_by()
+        && old_data.active_descendant() == new_data.active_descendant()
+        && old_data.tree_id() == new_data.tree_id()
+        && old_data.is_hidden() == new_data.is_hidden()
+        && old_data.is_disabled() == new_data.is_disabled()
+        && old_data.is_read_only() == new_data.is_read_only()
+        && old_data.is_required() == new_data.is_required()
+        && old_data.is_busy() == new_data.is_busy()
+        && old_data.is_modal() == new_data.is_modal()
+        && old_data.is_multiselectable() == new_data.is_multiselectable()
+        && old_data.is_live_atomic() == new_data.is_live_atomic()
+        && old_data.is_visited() == new_data.is_visited()
+        && old_data.is_expanded() == new_data.is_expanded()
+        && old_data.is_selected() == new_data.is_selected()
+        && old_node.is_focusable(&filter) == new_node.is_focusable(&filter)
+        && old_node.is_invocable(&filter) == new_node.is_invocable(&filter)
+        && old_node.supports_expand_collapse() == new_node.supports_expand_collapse()
+        && old_node.supports_text_ranges() == new_node.supports_text_ranges()
+        && old_node.supports_action(Action::ScrollIntoView, &filter)
+            == new_node.supports_action(Action::ScrollIntoView, &filter)
+        && old_node.supports_action(Action::ScrollLeft, &filter)
+            == new_node.supports_action(Action::ScrollLeft, &filter)
+        && old_node.supports_action(Action::ScrollRight, &filter)
+            == new_node.supports_action(Action::ScrollRight, &filter)
+        && old_node.supports_action(Action::ScrollUp, &filter)
+            == new_node.supports_action(Action::ScrollUp, &filter)
+        && old_node.supports_action(Action::ScrollDown, &filter)
+            == new_node.supports_action(Action::ScrollDown, &filter)
+        && old_node.supports_action(Action::SetScrollOffset, &filter)
+            == new_node.supports_action(Action::SetScrollOffset, &filter)
+        && old_data.label() == new_data.label()
+        && old_data.description() == new_data.description()
+        && old_data.value() == new_data.value()
+        && old_data.placeholder() == new_data.placeholder()
+        && old_data.role_description() == new_data.role_description()
+        && old_data.braille_label() == new_data.braille_label()
+        && old_data.braille_role_description() == new_data.braille_role_description()
+        && old_data.language() == new_data.language()
+        && old_data.html_id() == new_data.html_id()
+        && old_data.author_id() == new_data.author_id()
+        && old_data.class_name() == new_data.class_name()
+        && old_data.url() == new_data.url()
+        && old_data.row_index_text() == new_data.row_index_text()
+        && old_data.column_index_text() == new_data.column_index_text()
+        && old_data.live() == new_data.live()
+        && old_data.toggled() == new_data.toggled()
+        && old_data.orientation() == new_data.orientation()
+        && old_data.aria_current() == new_data.aria_current()
+        && old_data.has_popup() == new_data.has_popup()
+        && old_data.sort_direction() == new_data.sort_direction()
+        && old_data.auto_complete() == new_data.auto_complete()
+        && old_data.invalid() == new_data.invalid()
+        && old_data.numeric_value() == new_data.numeric_value()
+        && old_data.min_numeric_value() == new_data.min_numeric_value()
+        && old_data.max_numeric_value() == new_data.max_numeric_value()
+        && old_data.numeric_value_step() == new_data.numeric_value_step()
+        && old_data.numeric_value_jump() == new_data.numeric_value_jump()
+        && old_data.scroll_x() == new_data.scroll_x()
+        && old_data.scroll_x_min() == new_data.scroll_x_min()
+        && old_data.scroll_x_max() == new_data.scroll_x_max()
+        && old_data.scroll_y() == new_data.scroll_y()
+        && old_data.scroll_y_min() == new_data.scroll_y_min()
+        && old_data.scroll_y_max() == new_data.scroll_y_max()
+        && old_data.level() == new_data.level()
+        && old_data.position_in_set() == new_data.position_in_set()
+        && old_data.size_of_set() == new_data.size_of_set()
+        && old_data.row_index() == new_data.row_index()
+        && old_data.column_index() == new_data.column_index()
+        && old_data.row_span() == new_data.row_span()
+        && old_data.column_span() == new_data.column_span()
+        && old_data.row_count() == new_data.row_count()
+        && old_data.column_count() == new_data.column_count()
+        && old_data.text_selection() == new_data.text_selection()
 }
 
 fn focus_event(context: &Arc<Context>, node_id: FullNodeId) -> QueuedEvent {
@@ -423,6 +526,13 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
                     self.handle_selection_state_change(old_node, false);
                 }
             }
+            return;
+        }
+        // Rune (vendor/accesskit_windows.patch): UIA has no property-changed event for
+        // BoundingRectangle, so skip creating a COM PlatformNode and diffing every UIA property
+        // when only bounds or transform moved (unless a ScrollPattern viewport changed size,
+        // which can affect HorizontalViewSize / VerticalViewSize).
+        if !old_node_was_filtered_out && is_bounds_or_transform_only_update(old_node, new_node) {
             return;
         }
         let platform_node = self.context.get_or_create_platform_node(new_node.id());
@@ -814,6 +924,17 @@ impl Adapter {
     /// Returns whether this adapter is waiting for a full initial tree (`State::Placeholder`).
     pub fn is_placeholder(&self) -> bool {
         matches!(self.state, State::Placeholder { .. })
+    }
+
+    /// Returns the number of cached COM `PlatformNode`s currently held by this adapter.
+    #[doc(hidden)]
+    pub fn cached_platform_node_count(&self) -> usize {
+        match &self.state {
+            State::Inactive { .. } => 0,
+            State::Placeholder { context, .. } | State::Active { context, .. } => {
+                context.platform_node_count()
+            }
+        }
     }
 
     /// If the adapter is `Placeholder` or `Active` with no live UI Automation clients listening,

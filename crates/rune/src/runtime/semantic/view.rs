@@ -414,5 +414,8 @@ impl<'a> SemanticView<'a> {
             || self.core.pointer_captured()
             || self.core.is_app_dragging()
             || self.core.has_active_drag_out()
+            || self.core.animating
+            || self.core.frame.live_size_springs
+            || self.core.host.window_motion_moving()
     }
 }

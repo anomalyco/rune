@@ -6,13 +6,13 @@ use procwatch::alloc::ThreadTraffic;
 use rune::time::Instant;
 use rune::{FrameStage, FrameStageEvent, StageBoundary};
 
-pub(crate) const KNOWN_STAGES: usize = 19;
+pub(crate) const KNOWN_STAGES: usize = 20;
 /// Total stage slots exported in `dictionaries.stages` and `ExportFrame::stages_us`
-/// (19 known stages plus `"other"` at index `19`).
+/// (20 known stages plus `"other"` at index `20`).
 pub const EXPORT_STAGE_COUNT: usize = KNOWN_STAGES + 1;
 pub(crate) const MAX_STACK_DEPTH: usize = 64;
 
-/// Canonical stable wire names matching [`ALL_STAGES`] at indices `0..19` plus `"other"` at `19`.
+/// Canonical stable wire names matching [`ALL_STAGES`] at indices `0..20` plus `"other"` at `20`.
 pub const STAGE_NAMES: [&str; EXPORT_STAGE_COUNT] = [
     "redraw",
     "display_link",
@@ -33,6 +33,7 @@ pub const STAGE_NAMES: [&str; EXPORT_STAGE_COUNT] = [
     "system_font_fallback",
     "input",
     "motion",
+    "a11y",
     "other",
 ];
 
@@ -57,6 +58,7 @@ pub(crate) const ALL_STAGES: [FrameStage; KNOWN_STAGES] = [
     FrameStage::SystemFontFallback,
     FrameStage::Input,
     FrameStage::Motion,
+    FrameStage::A11y,
 ];
 
 #[inline]
@@ -81,6 +83,7 @@ pub(crate) fn stage_index(stage: FrameStage) -> Option<usize> {
         FrameStage::SystemFontFallback => Some(16),
         FrameStage::Input => Some(17),
         FrameStage::Motion => Some(18),
+        FrameStage::A11y => Some(19),
         _ => None,
     }
 }
@@ -111,9 +114,11 @@ pub enum StageGroup {
 /// Default grouping for a [`FrameStage`]. Unknown future stages map to [`StageGroup::Other`].
 pub fn default_stage_group(stage: FrameStage) -> StageGroup {
     match stage {
-        FrameStage::Redraw | FrameStage::Runtime | FrameStage::Input | FrameStage::Motion => {
-            StageGroup::Host
-        }
+        FrameStage::Redraw
+        | FrameStage::Runtime
+        | FrameStage::Input
+        | FrameStage::Motion
+        | FrameStage::A11y => StageGroup::Host,
         FrameStage::View | FrameStage::Commit => StageGroup::View,
         FrameStage::Layout | FrameStage::Apply => StageGroup::Layout,
         FrameStage::Text
@@ -145,7 +150,7 @@ pub struct StageTimes {
     known_ns: [u32; KNOWN_STAGES],
     other_ns: u32,
 }
-const _: () = assert!(std::mem::size_of::<StageTimes>() == 80);
+const _: () = assert!(std::mem::size_of::<StageTimes>() == 84);
 
 impl StageTimes {
     pub fn get(&self, stage: FrameStage) -> Duration {

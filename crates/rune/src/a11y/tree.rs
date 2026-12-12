@@ -158,7 +158,7 @@ impl A11yTree {
         self.sent.contains_key(&id.0)
     }
 
-    pub(crate) fn rest(&mut self) {
+    fn shrink_buffers(&mut self) {
         let cap = (self.sent.len().saturating_mul(2)).max(64);
         if self.sent.capacity() > cap { self.sent.shrink_to(cap); }
         let sc = (self.scrollers.len().saturating_mul(2)).max(16);
@@ -178,6 +178,20 @@ impl A11yTree {
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > ch { self.changed_scratch.shrink_to(ch); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
+    }
+
+    /// Reclaims oversized `A11yTree` and `WalkCache` buffers with 4x capacity hysteresis
+    /// (shrinking down to 2x live length, never below a 256-slot floor) after returning from a
+    /// large view to a compact one.
+    pub(super) fn shrink_if_oversized(&mut self) {
+        let sent_thresh = self.sent.len().saturating_mul(4).max(256);
+        if self.sent.capacity() > sent_thresh || self.cache.is_oversized() {
+            self.shrink_buffers();
+        }
+    }
+
+    pub(crate) fn rest(&mut self) {
+        self.shrink_buffers();
         self.sync_gauge();
     }
 
@@ -494,6 +508,9 @@ pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
     if urgent_non_commit(view, last) {
         return true;
     }
+    if view.motion_active() {
+        return false;
+    }
     last.commits != view.commits() && !is_streaming_commit(view)
 }
 
@@ -596,6 +613,12 @@ pub(crate) fn walk_builds_key_index(view: SemanticView<'_>) -> bool {
 #[cfg(test)]
 pub(crate) fn last_walk_stats(view: SemanticView<'_>) -> cache::A11yWalkStats {
     view.a11y().map_or_else(Default::default, |t| t.last_stats)
+}
+
+#[cfg(test)]
+pub(crate) fn sent_and_cache_capacity(view: SemanticView<'_>) -> (usize, usize) {
+    view.a11y()
+        .map_or((0, 0), |t| (t.sent.capacity(), t.cache.nodes_capacity()))
 }
 
 #[cfg(test)]

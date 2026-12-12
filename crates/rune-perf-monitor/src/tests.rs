@@ -582,8 +582,8 @@ fn latest_frame_tracks_drawn_samples_wraps_and_clears() {
 }
 
 #[test]
-fn stage_times_80b_saturation_and_roundtrip_parity() {
-    assert_eq!(std::mem::size_of::<StageTimes>(), 80);
+fn stage_times_84b_saturation_and_roundtrip_parity() {
+    assert_eq!(std::mem::size_of::<StageTimes>(), 84);
 
     let mut st = StageTimes::default();
     st.add_stage(FrameStage::View, Duration::from_nanos(123_456));
@@ -632,13 +632,15 @@ fn stage_times_80b_saturation_and_roundtrip_parity() {
 }
 
 #[test]
-fn input_and_motion_stages_group_under_host_and_nest_text_without_double_count() {
-    assert_eq!(EXPORT_STAGE_COUNT, 20);
+fn input_motion_and_a11y_stages_group_under_host_and_nest_text_without_double_count() {
+    assert_eq!(EXPORT_STAGE_COUNT, 21);
     assert_eq!(STAGE_NAMES[17], "input");
     assert_eq!(STAGE_NAMES[18], "motion");
-    assert_eq!(STAGE_NAMES[19], "other");
+    assert_eq!(STAGE_NAMES[19], "a11y");
+    assert_eq!(STAGE_NAMES[20], "other");
     assert_eq!(default_stage_group(FrameStage::Input), StageGroup::Host);
     assert_eq!(default_stage_group(FrameStage::Motion), StageGroup::Host);
+    assert_eq!(default_stage_group(FrameStage::A11y), StageGroup::Host);
 
     let mut reducer = crate::stages::AttemptReducer::default();
     let base = rune::time::now();
@@ -678,4 +680,18 @@ fn input_and_motion_stages_group_under_host_and_nest_text_without_double_count()
     assert_eq!(stages.get(FrameStage::Paint), Duration::from_micros(1_000));
     assert_eq!(stages.group(StageGroup::Host), Duration::from_micros(2_900));
     assert_eq!(stages.total_exclusive_nanos(), 5_000_000);
+
+    // FrameStage::A11y records under StageGroup::Host and reports pretty label "A11y".
+    let mut a11y_reducer = crate::stages::AttemptReducer::default();
+    a11y_reducer.on_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 100), FrameStage::A11y, StageBoundary::Begin, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 850), FrameStage::A11y, StageBoundary::End, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(8));
+    let (a11y_stages, _) = a11y_reducer.take_for_encoded(8);
+    let a11y_stages = a11y_stages.expect("balanced A11y attempt");
+    assert_eq!(a11y_stages.get(FrameStage::A11y), Duration::from_micros(750));
+    assert_eq!(a11y_stages.get(FrameStage::Redraw), Duration::from_micros(250));
+    assert_eq!(a11y_stages.group(StageGroup::Host), Duration::from_micros(1_000));
+    assert_eq!(a11y_stages.largest_non_pacing_stage(), Some(FrameStage::A11y));
+    assert_eq!(crate::ui::format::stage_pretty_label(FrameStage::A11y), "A11y");
 }

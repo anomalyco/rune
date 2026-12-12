@@ -964,4 +964,8 @@ fn waterfall_classifies_input_and_motion_stages_under_host() {
         super::waterfall::stage_name_to_waterfall_idx(Some("motion")),
         Some(0)
     );
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("a11y")),
+        Some(0)
+    );
 }
