@@ -96,3 +96,31 @@ fn pill_with_image_and_link_hit_tests_leading_image_and_recolors_chip_on_hover()
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.state.hovered.last(), Some(&None));
 }
+
+#[test]
+fn trailing_on_last_line_replacement_recomputes_propagated_flags() {
+    use crate::el::ElFlags;
+
+    let reg = crate::RetainedRegion::new();
+    let retained_badge = reg.view("badge", |_: &(), _| crate::text("b"));
+    let el = crate::text("hello").trailing_on_last_line(4.0, retained_badge);
+    assert!(el.flags.has(ElFlags::HAS_RETAINED));
+
+    // Replacing the retained trailing child with a plain child must clear HAS_RETAINED.
+    let el = el.trailing_on_last_line(4.0, crate::text("plain"));
+    assert!(
+        !el.flags.has(ElFlags::HAS_RETAINED),
+        "replacing retained trailing child with plain child must clear HAS_RETAINED"
+    );
+
+    // If another retained child still exists, replacing the trailing child preserves HAS_RETAINED.
+    let other_reg = crate::RetainedRegion::new();
+    let el = crate::text("hello")
+        .child(other_reg.view("other", |_: &(), _| crate::text("o")))
+        .trailing_on_last_line(4.0, reg.view("badge2", |_: &(), _| crate::text("b2")))
+        .trailing_on_last_line(4.0, crate::text("plain"));
+    assert!(
+        el.flags.has(ElFlags::HAS_RETAINED),
+        "remaining retained child must keep HAS_RETAINED set after trailing replacement"
+    );
+}
