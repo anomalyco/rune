@@ -21,8 +21,6 @@ pub(in crate::runtime) enum RemountBlocker {
     DirectInGrowth,
     /// Scroll viewport is missing, sets `.growth(..)`, or does not scroll vertically.
     ScrollViewport,
-    /// `virtual_rows` list contains a nested `virtual_items` container.
-    NestedVirtualItems,
     /// `virtual_items` container itself scrolls horizontally (`scroll_x` / `scroll_xy`), so newly
     /// entering items would need `ScrollXChild` style rewrites during `flatten`.
     VirtualItemsScrollX,
@@ -43,7 +41,6 @@ impl RemountBlocker {
             Self::ListNode => Some("the list element cannot be remounted in place (e.g. it also sets `.scroll(..)`)"),
             Self::DirectInGrowth => Some("it is a direct child of a `.growth(..)` stack; wrap it in a plain container so its rows can remount without rebuilding the view"),
             Self::ScrollViewport => Some("its scroll viewport is missing, sets `.growth(..)`, or does not scroll vertically"),
-            Self::NestedVirtualItems => Some("it contains a nested `.virtual_items(..)` container"),
             Self::VirtualItemsScrollX => Some("the `.virtual_items(..)` container itself scrolls horizontally; put `.virtual_items(..)` on a child inside the scroll viewport so entering items can remount without rebuilding the view"),
             Self::NestedVirtual => Some("the `.virtual_items(..)` container holds a nested virtual list"),
             Self::ContainsRetained => Some("it hosted, mounted, or unmounted a `RetainedRegion` during virtual scroll; falling back to full rebuild so retained regions stay synchronized"),
@@ -106,7 +103,7 @@ pub(super) fn virtual_list_blocker(
     nodes: &[Node],
     path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
-    virtual_items: &virtual_items::VirtualItemsState,
+    _virtual_items: &virtual_items::VirtualItemsState,
     retained: &crate::memo::retained::RetainedRegistry,
     path: &str,
     v: &crate::el::virtual_list::VirtualList,
@@ -145,11 +142,6 @@ pub(super) fn virtual_list_blocker(
             && n.growth.is_none()
     }) {
         return Some(RemountBlocker::ScrollViewport);
-    }
-    // Nested `virtual_rows` inside `virtual_rows` remount recursively; `virtual_items` nested
-    // inside `virtual_rows` still fall back to a full rebuild.
-    if has_nested_items(virtual_items, path) {
-        return Some(RemountBlocker::NestedVirtualItems);
     }
     None
 }

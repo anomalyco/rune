@@ -380,22 +380,45 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
 
 #[test]
 fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
+    #[derive(Clone)]
+    struct MultiTabState {
+        active_tab: usize,
+        blocks_per_tab: usize,
+    }
+    fn multi_tab_view(s: &MultiTabState, _: &mut Cx<MultiTabState>) -> El {
+        let tab = s.active_tab;
+        let blocks = (0..s.blocks_per_tab).map(|b| {
+            memo(format!("cap-t{tab}-b{b}"), (tab, b), || {
+                col()
+                    .w_full()
+                    .children((0..15usize).map(|k| el().size(4.0, 4.0).key(format!("n-{k}"))))
+            })
+        });
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .children(blocks)
+    }
+
+    // Use 32 lightweight 16-node memos per tab so 9+ tab switches exceed `MAX_PARKED_SUBTREES`
+    // (256 desktop / 16 mobile) while staying well under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`,
+    // and `MAX_PARKED_BYTES`.
+    let blocks_per_tab = if MAX_PARKED_SUBTREES > 32 { 32 } else { 4 };
+    let total_tabs = MAX_PARKED_SUBTREES / blocks_per_tab + 2;
     let mut rt = Runtime::new(
-        TabState {
-            use_memo: true,
+        MultiTabState {
             active_tab: 0,
-            tab_outer_ver: 0,
-            tick: 0,
-            inert: false,
+            blocks_per_tab,
         },
-        tab_view,
+        multi_tab_view,
         (480.0, 360.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
 
-    // Cycle across more tabs than `MAX_PARKED_SUBTREES`.
-    for tab in 1..=(MAX_PARKED_SUBTREES + 4) {
+    // Cycle across more subtrees than `MAX_PARKED_SUBTREES`.
+    for tab in 1..=total_tabs {
         rt.update(|s, tx| {
             tx.instant();
             s.active_tab = tab;
@@ -404,6 +427,7 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
         assert_eq!(rt.commit.layout.live_count(), rt.tree.nodes.len());
         assert!(rt.commit.memo.parked.len() <= MAX_PARKED_SUBTREES);
         assert!(rt.commit.memo.parked.total_nodes() <= MAX_PARKED_NODES);
+        assert!(rt.commit.memo.parked.total_bytes() <= super::MAX_PARKED_BYTES);
     }
     assert_eq!(rt.commit.memo.parked.len(), MAX_PARKED_SUBTREES);
     if procwatch::gauges_enabled() {
@@ -424,7 +448,7 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
         s.active_tab = 0;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.commit.memo.parked.len(), 1);
+    assert_eq!(rt.commit.memo.parked.len(), blocks_per_tab);
     rt.commit.clear_memo();
     assert_eq!(rt.commit.memo.parked.len(), 0);
     assert_eq!(rt.commit.memo.parked.total_nodes(), 0);
@@ -443,14 +467,14 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
             s.active_tab = 2;
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.commit.memo.parked.len(), 1);
+        assert_eq!(rt.commit.memo.parked.len(), blocks_per_tab);
         let now_s = rt.core().memo_cold_clock();
         rt.commit
             .memo
             .trim_unused(now_s + crate::memo::MemoCache::COLD_MAX_AGE_SECS - 1.0);
         assert_eq!(
             rt.commit.memo.parked.len(),
-            1,
+            blocks_per_tab,
             "entry younger than COLD_MAX_AGE_SECS stays parked"
         );
         rt.commit
@@ -905,5 +929,53 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
         rt.commit.memo.parked.len(),
         0,
         "stale outgoing text_epoch coinciding with unmount must not park"
+    );
+}
+#[test]
+fn warm_nine_tab_switching_retains_bounded_text_layouts_and_splices_warm() {
+    let init = |use_memo| TabState {
+        use_memo,
+        active_tab: 0,
+        tab_outer_ver: 0,
+        tick: 0,
+        inert: false,
+    };
+    let mut rt_m = Runtime::new(init(true), tab_view, (480.0, 360.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(init(false), tab_view, (480.0, 360.0), Env::new(true, 1.0));
+    step_both(&mut rt_m, &mut rt_f, 0.0, "warm9-init-0", |_| {});
+
+    // Visit tabs 1..9 so all 9 inactive tabs (0..8) stay parked concurrently with retained layouts.
+    for tab in 1..9 {
+        step_both(
+            &mut rt_m,
+            &mut rt_f,
+            1.0 / 60.0,
+            &format!("warm9-visit-{tab}"),
+            |rt| {
+                rt.update(|s, tx| {
+                    tx.instant();
+                    s.active_tab = tab;
+                });
+            },
+        );
+    }
+    assert_eq!(rt_m.commit.memo.parked.len(), 8);
+    assert!(
+        rt_m.commit.memo.parked.retained_text_layout_count() >= 64,
+        "parked tabs must retain bounded TextLayouts at matching text_epoch"
+    );
+    assert!(rt_m.commit.memo.parked.total_bytes() <= super::MAX_PARKED_BYTES);
+
+    // Switch back to the oldest tab (tab 0): must splice warm with exact parity.
+    let splices0 = rt_m.commit.memo.parked.splice_count();
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "warm9-return-0", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 0;
+        });
+    });
+    assert!(
+        rt_m.commit.memo.parked.splice_count() > splices0,
+        "returning to oldest of 9 tabs must hit warm parked splice"
     );
 }

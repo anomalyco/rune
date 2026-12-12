@@ -49,6 +49,82 @@ fn node_is_parkable(old: &Node, taffy: &LayoutEngine, outgoing_epoch: u64) -> bo
         })
 }
 
+/// Per-node heap byte ceiling for retaining a shaped [`crate::text::TextLayout`] inside a parked
+/// subtree; larger single text nodes drop their layout on park so the subtree still parks cleanly.
+const MAX_PARKED_NODE_LAYOUT_BYTES: usize = 64 << 10;
+/// Base and per-byte layout cost constants mirroring `rune-text`'s `LAYOUT_BASE` / `LAYOUT_PER_BYTE`.
+const PARKED_LAYOUT_BASE: usize = 1280;
+const PARKED_LAYOUT_PER_BYTE: usize = 40;
+
+#[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(size_of::<T>())
+}
+
+fn estimate_text_layout_bytes(
+    layout: &crate::text::TextLayout,
+    spec: Option<&crate::el::TextSpec>,
+    seen: &mut HashSet<usize>,
+) -> usize {
+    let rc_hdr = 2 * size_of::<usize>();
+    let text_len = spec.map_or(0, |s| s.content_str().len());
+    match layout {
+        crate::text::TextLayout::Single(l) => {
+            if seen.insert(std::rc::Rc::as_ptr(l).addr()) {
+                rc_hdr
+                    .saturating_add(PARKED_LAYOUT_BASE)
+                    .saturating_add(text_len.saturating_mul(PARKED_LAYOUT_PER_BYTE))
+            } else {
+                0
+            }
+        }
+        crate::text::TextLayout::Columns(c) => {
+            let mut bytes = 0usize;
+            if seen.insert(std::rc::Rc::as_ptr(c).addr()) {
+                bytes = bytes
+                    .saturating_add(rc_hdr)
+                    .saturating_add(size_of_val(c.as_ref()))
+                    .saturating_add(vec_cap_bytes(&c.columns));
+            }
+            if seen.insert(std::rc::Rc::as_ptr(&c.layout).addr()) {
+                bytes = bytes
+                    .saturating_add(rc_hdr)
+                    .saturating_add(PARKED_LAYOUT_BASE)
+                    .saturating_add(text_len.saturating_mul(PARKED_LAYOUT_PER_BYTE));
+            }
+            bytes
+        }
+        crate::text::TextLayout::Paragraphs(p) => {
+            if !seen.insert(std::rc::Rc::as_ptr(p).addr()) {
+                return 0;
+            }
+            let mut bytes = rc_hdr
+                .saturating_add(size_of_val(p.as_ref()))
+                .saturating_add(vec_cap_bytes(&p.paragraphs))
+                .saturating_add(vec_cap_bytes(&p.line_widgets));
+            for q in &p.paragraphs {
+                if q.is_shaped() && seen.insert(std::rc::Rc::as_ptr(&q.layout).addr()) {
+                    let para_len = q.end_byte().saturating_sub(q.start_byte());
+                    bytes = bytes
+                        .saturating_add(rc_hdr)
+                        .saturating_add(PARKED_LAYOUT_BASE)
+                        .saturating_add(para_len.saturating_mul(PARKED_LAYOUT_PER_BYTE));
+                }
+            }
+            bytes
+        }
+        crate::text::TextLayout::Custom(c) => {
+            if seen.insert(std::rc::Rc::as_ptr(c).addr()) {
+                rc_hdr
+                    .saturating_add(size_of_val(c.as_ref()))
+                    .saturating_add(vec_cap_bytes(&c.measured.lines))
+            } else {
+                0
+            }
+        }
+    }
+}
+
 fn estimate_nodes_backing_bytes(nodes: &[Node]) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
     let mut seen: HashSet<usize> = HashSet::default();
@@ -99,6 +175,13 @@ fn estimate_nodes_backing_bytes(nodes: &[Node]) -> usize {
                     bytes = bytes
                         .saturating_add(rc_hdr)
                         .saturating_add(spec.retained_bytes(&mut seen));
+                }
+                if let Some(layout) = n.text_layout() {
+                    bytes = bytes.saturating_add(estimate_text_layout_bytes(
+                        layout,
+                        Some(spec),
+                        &mut seen,
+                    ));
                 }
             }
             if let Some(c) = ex.cold.get()
@@ -236,11 +319,28 @@ fn build_parked_subtree(
         n.set_elided(None);
         n.clear_run_layout();
         n.clear_tabular_layout();
-        // Release all shaped `TextLayout` handles (`Single`, `Paragraphs`, `Columns`, `Custom`)
-        // so parked subtrees never pin unbounded Parley buffers outside `TextSystem`'s cache.
+        // Retain bounded `TextLayout` handles when `text_epoch` and `scale` match and the node is
+        // unelided/non-redacted/non-run-shared; `estimate_nodes_backing_bytes` accounts for every
+        // retained layout against `MAX_PARKED_BYTES` and `rune.runtime.memo.cold`.
         if n.has_text() {
-            n.set_text_layout(None);
-            n.set_text_epoch(0);
+            let keep_layout = old.elided.is_none()
+                && old.text_epoch() == outgoing_epoch
+                && old.text_spec().is_some_and(|spec| {
+                    !spec.redacted
+                        && spec.cold.advance_in.is_none()
+                        && spec
+                            .shape()
+                            .is_some_and(|(sb, _)| sb == flat.inherited.scale_bits)
+                })
+                && old.text_layout().is_some_and(|layout| {
+                    let mut probe = HashSet::default();
+                    estimate_text_layout_bytes(layout, old.text_spec(), &mut probe)
+                        <= MAX_PARKED_NODE_LAYOUT_BYTES
+                });
+            if !keep_layout {
+                n.set_text_layout(None);
+                n.set_text_epoch(0);
+            }
         }
         if n.motion_idx >= 2 && n.motion_idx != types::NodeTables::OVERFLOW {
             motions.push((k as u32, tables.node_motion(&n)));

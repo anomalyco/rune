@@ -19,10 +19,10 @@
 //! are no-ops.
 
 /// Seconds a proven-cold memo entry stays cached before the native `TrimUnused` sweep drops it.
-/// Desktop keeps recently visited tabs warm for 60 s across active 30 s sweeps; mobile (`ios`,
+/// Desktop keeps recently visited tabs warm for 360 s across active 30 s sweeps; mobile (`ios`,
 /// `android`) keeps the tighter 15 s ceiling.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const COLD_MAX_AGE_SECS: f64 = 60.0;
+pub(crate) const COLD_MAX_AGE_SECS: f64 = 360.0;
 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
 pub(crate) const COLD_MAX_AGE_SECS: f64 = 15.0;
 

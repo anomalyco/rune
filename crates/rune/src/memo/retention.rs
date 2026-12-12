@@ -130,9 +130,9 @@ pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const COLD_MAX_BYTES: u64 = 12 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 6 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-pub(crate) const COLD_MAX_BYTES: u64 = 3 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 2 << 20;
 
 /// Marks `e` live (`cold_since = 0`, cold clock stamp cleared), transferring its bytes from
 /// `cold` to `live` when gauges are enabled and it was previously cold.

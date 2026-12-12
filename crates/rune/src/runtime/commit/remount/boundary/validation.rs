@@ -500,24 +500,22 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
     nodes: &[Node],
     new_scroll_idx: usize,
     new_scroll_end: usize,
-    new_list_idx: usize,
+    new_plan_indices: &[usize],
 ) -> Result<(), RemountBoundaryBlocker> {
-    if new_list_idx <= new_scroll_idx || new_list_idx >= new_scroll_end {
-        return Err(RemountBoundaryBlocker::Scrollport);
+    if new_plan_indices.is_empty() {
+        return Err(RemountBoundaryBlocker::MultiOrItems);
     }
-    for (offset, n) in nodes[(new_scroll_idx + 1)..new_scroll_end]
-        .iter()
-        .enumerate()
-    {
-        let i = new_scroll_idx + 1 + offset;
-        if i != new_list_idx && (n.virtual_list() || n.virtual_items()) {
-            return Err(RemountBoundaryBlocker::MultiOrItems);
+    for &idx in new_plan_indices {
+        if idx <= new_scroll_idx || idx >= new_scroll_end {
+            return Err(RemountBoundaryBlocker::Scrollport);
         }
+    }
+    for n in &nodes[(new_scroll_idx + 1)..new_scroll_end] {
         if n.scroll.is_some()
             || n.input.is_some()
             || n.ime_cursor()
             || n.is_secure()
-            || (i != new_list_idx && n.growth.is_some())
+            || (!n.virtual_list() && n.growth.is_some())
         {
             return Err(RemountBoundaryBlocker::CrossBoundary(
                 CrossBoundarySubreason::InteriorHazard,
@@ -553,7 +551,10 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
             Position::Absolute => {
                 let mut cur = n.parent();
                 let mut contained = false;
-                while let Some(p) = cur.filter(|&p| p > new_list_idx) {
+                while let Some(p) = cur {
+                    if p <= new_scroll_idx || nodes[p].virtual_list() || nodes[p].virtual_items() {
+                        break;
+                    }
                     if nodes[p].clips_both_axes()
                         && taffy.style(nodes[p].taffy).position().is_positioned()
                     {

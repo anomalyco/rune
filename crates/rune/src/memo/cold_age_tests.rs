@@ -81,7 +81,7 @@ fn assert_leases(cache: &MemoCache, live_before: usize) {
 #[test]
 fn cold_stamp_is_set_once_at_zero_and_expires_exactly_at_the_threshold() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!(COLD_MAX_AGE_SECS, 60.0);
+    assert_eq!(COLD_MAX_AGE_SECS, 360.0);
     #[cfg(any(target_os = "ios", target_os = "android"))]
     assert_eq!(COLD_MAX_AGE_SECS, 15.0);
 
@@ -376,15 +376,14 @@ fn sustained_trim_sweeps_expire_a_cold_tab_without_rebuilding_the_live_view() {
     // Leave tab A again, then sustain loop-only frames past COLD_MAX_AGE_SECS: no commit advances the epoch.
     switch(&mut rt, 1);
     let commits = rt.stats.commits;
-    for step in 1..=70 {
+    let steps = (COLD_MAX_AGE_SECS / 10.0).ceil() as u32 + 2;
+    for step in 1..=steps {
         rt.frame
             .test_clock_mut()
             .unwrap()
-            .seek(14.0 + f64::from(step));
+            .seek(14.0 + f64::from(step) * 10.0);
         rt.frame(1.0 / 60.0);
-        if step % 10 == 0 {
-            rt.core_mut().trim_unused();
-        }
+        rt.core_mut().trim_unused();
     }
     assert_eq!(
         rt.stats.commits, commits,

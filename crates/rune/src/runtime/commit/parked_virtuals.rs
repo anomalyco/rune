@@ -7,7 +7,7 @@
 //! remembers the exact [`VirtualParkEnv`] under which its `measured` heights were laid out
 //! (stored inside `VirtualList::heights_cache`) rather than the unmount commit's environment.
 //! On native targets, periodic active `CommitState::trim_unused(now_s)` sweeps also expire parked
-//! tables aged `>= MemoCache::COLD_MAX_AGE_SECS` (`15 s`) and shrink slack buffer capacity while
+//! tables aged `>= MemoCache::COLD_MAX_AGE_SECS` and shrink slack buffer capacity while
 //! leaving mounted `CommitState::virtuals` intact. All parked tables are flushed immediately on
 //! `CommitState::rest()` and `CommitState::clear_memo()`.
 
@@ -110,7 +110,7 @@ impl RecentVirtuals {
         }
     }
 
-    /// Evicts parked virtual tables aged `>= MemoCache::COLD_MAX_AGE_SECS` (`15 s`) at `now_s`
+    /// Evicts parked virtual tables aged `>= MemoCache::COLD_MAX_AGE_SECS` at `now_s`
     /// during sustained active drawing (`RestEffect::TrimUnused`) and shrinks `VecDeque` and
     /// `probe_paths` slack capacity (releasing backing storage completely when empty).
     ///

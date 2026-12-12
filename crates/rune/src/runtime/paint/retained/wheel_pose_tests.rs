@@ -414,3 +414,137 @@ fn drawn_rect_into_skips_hidden_matches_fractional_dpi_and_straddling_rounded_op
         );
     }
 }
+#[test]
+fn cx_zoom_125_wheel_ease_and_pose_only_match_device_pixel_grid() {
+    fn zoomed_view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.zoom(1.25);
+        let v_rows = (0..24usize).map(|i| {
+            el().key(format!("zr-{i}"))
+                .size(140.0, 28.0)
+                .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+        });
+        let h_cols = (0..20usize).map(|i| {
+            el().key(format!("zc-{i}"))
+                .size(40.0, 24.0)
+                .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(14)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 720.0),
+            0.0,
+        ));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                col()
+                    .key("zoom-scroll")
+                    .absolute(8.0, 8.0)
+                    .size(160.0, 100.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(v_rows)
+                    .retained_layer(spec),
+            )
+            .child(
+                crate::el::row()
+                    .key("zoom-scroll-x")
+                    .absolute(8.0, 116.0)
+                    .size(160.0, 32.0)
+                    .scroll_x()
+                    .children(h_cols),
+            )
+    }
+
+    let mut rt_pose = Runtime::new((), zoomed_view, (240.0, 200.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), zoomed_view, (240.0, 200.0), Env::new(true, 1.0));
+    rt_pose.set_wheel_glide(true);
+    rt_ref.set_wheel_glide(true);
+    settle(&mut rt_pose);
+    settle(&mut rt_ref);
+
+    assert_eq!(rt_pose.zoom(), 1.25);
+    assert_eq!(rt_pose.env().scale, 1.25);
+    assert_eq!(rt_ref.env().scale, 1.25);
+
+    // Arm PoseOnly at physical surface size `[240, 200]` (`192x160` view pt * `1.25` scale).
+    let _ = rt_pose
+        .present_arm_pose_headless([240, 200])
+        .expect("zoomed 1.25x scrollport must arm PoseOnly");
+
+    // 37.0 view pt snaps to `round(37.0 * 1.25) / 1.25 = 36.8` (vs buggy zoom^2 `1.5625` -> `37.12`).
+    let notch_y = WheelEvent::new(0.0, -37.0)
+        .at(80.0, 50.0)
+        .precise(false)
+        .notch(true);
+    rt_pose.wheel_event(notch_y);
+    rt_ref.wheel_event(notch_y);
+
+    let mut pose_steps = 0usize;
+    let mut settled_pose = false;
+    for _ in 0..64 {
+        let _ = rt_pose
+            .present_step_pose_headless([240, 200])
+            .expect("WheelEase under Cx::zoom(1.25) must stay on PoseOnly");
+        pose_steps += 1;
+        let _ = rt_ref.frame(crate::frame::clock::RESUME_STEP);
+        let pose_y = rt_pose.scroll_offset_f64("zoom-scroll").unwrap().1;
+        let ref_y = rt_ref.scroll_offset_f64("zoom-scroll").unwrap().1;
+        assert!(
+            (pose_y - ref_y).abs() <= 1e-4,
+            "PoseOnly and step_scroll must match at step {pose_steps} under Cx::zoom(1.25): pose={pose_y} ref={ref_y}"
+        );
+        let pres_y = rt_pose
+            .present_latest_frame()
+            .unwrap()
+            .layer(RetainedLayerId(14))
+            .unwrap()
+            .scroll_offset
+            .y;
+        assert!(
+            (f64::from(pres_y) - pose_y).abs() <= 1e-4,
+            "presenter scroll_offset must stay synchronized at 1.25x zoom: pres={pres_y} pose={pose_y}"
+        );
+        if !rt_pose
+            .core()
+            .scroll
+            .scrolls
+            .values()
+            .any(|st| st.mode.wheel().is_some())
+        {
+            settled_pose = true;
+            break;
+        }
+    }
+    assert!(pose_steps > 1 && settled_pose, "WheelEase must glide and settle cleanly on PoseOnly");
+
+    let expected = (37.0_f64 * 1.25).round() / 1.25;
+    let final_pose_y = rt_pose.scroll_offset_f64("zoom-scroll").unwrap().1;
+    let final_ref_y = rt_ref.scroll_offset_f64("zoom-scroll").unwrap().1;
+    assert!(
+        (final_pose_y - expected).abs() <= 1e-5,
+        "vertical WheelEase must snap to 1.25x device-pixel grid ({expected}), got {final_pose_y}"
+    );
+    assert!(
+        (final_ref_y - expected).abs() <= 1e-5,
+        "reference vertical WheelEase must snap to 1.25x grid ({expected}), got {final_ref_y}"
+    );
+
+    // Horizontal WheelEase (`scroll/x.rs` + `scroll/x/overflow.rs`) must also snap to 1.25x, not zoom^2.
+    rt_ref.wheel_event(
+        WheelEvent::new(-37.0, 0.0)
+            .at(80.0, 130.0)
+            .precise(false)
+            .notch(true),
+    );
+    for _ in 0..64 {
+        if !rt_ref.frame(crate::frame::clock::RESUME_STEP) {
+            break;
+        }
+    }
+    let final_x = rt_ref.scroll_offset_f64("zoom-scroll-x").unwrap().0;
+    assert!(
+        (final_x - expected).abs() <= 1e-5,
+        "horizontal WheelEase must snap to 1.25x device-pixel grid ({expected}), got {final_x}"
+    );
+}

@@ -653,8 +653,9 @@ impl RuntimeCore {
         };
         self.cancel_and_halt_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
-        // The ease's time follows the distance in device pixels, as Chromium measures it.
-        let scale = f64::from(self.env.scale * self.zoom());
+        // The ease's time follows the distance in device pixels (`env.scale = window_scale * zoom`),
+        // as Chromium measures it.
+        let scale = f64::from(self.env.scale);
         let curve_cfg = self.scroll.wheel_curve();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             self.wheel_input_begins();

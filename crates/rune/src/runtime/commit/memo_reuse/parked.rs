@@ -19,6 +19,9 @@ pub(in crate::runtime) use snapshot::stage_unmounted_for_park;
 pub(super) use splice::{try_splice_parked_memo, try_splice_parked_sibling_range};
 
 /// Maximum number of parked flattened subtrees retained across inactive tabs.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 256;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 16;
 
 /// Upper bound on total nodes held across all parked flattened subtrees.
@@ -26,7 +29,7 @@ pub(in crate::runtime) const MAX_PARKED_NODES: usize = 16_384;
 
 /// Upper bound on approximate Rust-heap backing bytes held across all parked flattened subtrees.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 8 << 20;
+pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 4 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 2 << 20;
 
@@ -358,6 +361,15 @@ impl ParkedSubtrees {
         self.entries
             .iter()
             .all(|e| e.nodes.iter().all(|n| n.taffy == PARKED_TAFFY_SENTINEL))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_text_layout_count(&self) -> usize {
+        self.entries
+            .iter()
+            .flat_map(|e| e.nodes.iter())
+            .filter(|n| n.text_layout().is_some())
+            .count()
     }
 }
 
