@@ -129,8 +129,8 @@ impl TextSystem {
     }
 
     #[doc(hidden)]
-    pub fn rest(&mut self) {
-        self.trim_caches(TrimMode::IdleRest);
+    pub fn rest(&mut self) -> bool {
+        self.trim_caches(TrimMode::IdleRest)
     }
 
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): on native
@@ -143,7 +143,7 @@ impl TextSystem {
     /// fallback measurer.
     #[doc(hidden)]
     pub fn trim_unused(&mut self) {
-        self.trim_caches(TrimMode::ActiveSoft);
+        let _ = self.trim_caches(TrimMode::ActiveSoft);
     }
 
     /// Explicit post-close cold trim (`Tx::request_cold_trim` / `RuntimeCore::trim_after_view_close`):
@@ -152,17 +152,17 @@ impl TextSystem {
     /// intact, resets oversized `parley::LayoutContext` scratch, and trims sparse tables and glyph
     /// caches without waiting for `REST_AFTER` or hitting `STALE_BYTES`.
     #[doc(hidden)]
-    pub fn trim_after_view_close(&mut self) {
-        self.trim_caches(TrimMode::ColdTrim);
+    pub fn trim_after_view_close(&mut self) -> bool {
+        self.trim_caches(TrimMode::ColdTrim)
     }
 
     /// Like [`Self::trim_unused`], without invoking `crate::measure::rest()` so the thread-local
     /// fallback `Measurer` can trim itself while its `RefCell` is borrowed.
     pub(crate) fn trim_unused_local(&mut self) {
-        self.trim_caches(TrimMode::LocalMeasurer);
+        let _ = self.trim_caches(TrimMode::LocalMeasurer);
     }
 
-    fn trim_caches(&mut self, mode: TrimMode) {
+    fn trim_caches(&mut self, mode: TrimMode) -> bool {
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
             m: &mut std::collections::HashMap<K, V, S>,
             floor: usize,
@@ -333,9 +333,11 @@ impl TextSystem {
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
-        if matches!(mode, TrimMode::IdleRest | TrimMode::ColdTrim) {
-            self.atlas.reclaim_idle_pages();
-        }
+        let reclaimed_atlas_pages = if matches!(mode, TrimMode::IdleRest | TrimMode::ColdTrim) {
+            self.atlas.reclaim_idle_pages()
+        } else {
+            false
+        };
         self.atlas.trim_unused();
         if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
             self.evict_unused_color_glyphs(true);
@@ -383,6 +385,7 @@ impl TextSystem {
         if trim_measurer {
             crate::measure::rest();
         }
+        reclaimed_atlas_pages
     }
 
     /// The keys of the layouts held now, for [`Self::keep_prepared`].

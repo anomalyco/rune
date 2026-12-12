@@ -196,7 +196,8 @@ impl Layers {
             .saturating_add(vec_cap_bytes(&self.hazards.scopes))
             .saturating_add(vec_cap_bytes(&self.tiled.active))
             .saturating_add(vec_cap_bytes(&self.tiled.retained))
-            .saturating_add(vec_cap_bytes(&self.tiled.by_layer));
+            .saturating_add(vec_cap_bytes(&self.tiled.by_layer))
+            .saturating_add(self.blur_atlas.scratch.heap_bytes());
         for al in &self.tiled.active {
             bytes = bytes.saturating_add(vec_cap_bytes(&al.tiles));
             for tile in &al.tiles {

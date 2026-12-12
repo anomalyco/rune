@@ -125,7 +125,9 @@ fn cull_runs_single(
         }
         if !has_layer {
             let inst = &instances[unit.start as usize];
-            if inst.kind() == Some(Kind::Layer) && !is_plain_inline_layer(inst) {
+            if inst.kind() == Some(Kind::Layer)
+                && (unit.end - unit.start > 1 || !is_plain_inline_layer(inst))
+            {
                 has_layer = true;
             }
         }
@@ -227,7 +229,9 @@ fn cull_runs_chunk(
         if any_hit && !has_layer {
             let inst = &instances[unit.start as usize];
             let kind = kind_cached.unwrap_or_else(|| inst.kind());
-            if kind == Some(Kind::Layer) && !is_plain_inline_layer(inst) {
+            if kind == Some(Kind::Layer)
+                && (unit.end - unit.start > 1 || !is_plain_inline_layer(inst))
+            {
                 has_layer = true;
             }
         }

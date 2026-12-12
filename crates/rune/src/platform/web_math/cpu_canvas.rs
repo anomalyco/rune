@@ -13,14 +13,22 @@ use super::draw_mode::{CpuReason, WebDrawMode};
 pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
 
 /// Maximum device-pixel ratio used for a temporary `CpuReason::PendingGpu` boot canvas backing
-/// buffer. High-DPR displays (such as `3x` phones or `5K` Retina screens) keep CSS dimensions at
-/// `100% x 100%` while painting temporary boot frames at `<= 2.0x`, cutting permanent non-shrinking
-/// Wasm linear-memory growth and Frame-0 CPU raster work by ~55% at `3x` DPR.
-pub(crate) const CPU_BOOT_MAX_DPR: f32 = 2.0;
+/// buffer. High-DPR displays (such as `2x`/`3x` phones, tablets, or Retina screens) keep CSS
+/// dimensions at `100% x 100%` while painting temporary ~50 ms boot frames at `<= 1.25x` DPR
+/// (and within [`CPU_BOOT_MAX_PIXELS`]), cutting permanent non-shrinking Wasm linear-memory
+/// growth before WebGPU hands over.
+pub(crate) const CPU_BOOT_MAX_DPR: f32 = 1.25;
 
-/// Whether `reason` permits capping `CpuCanvas`'s physical backing buffer at [`CPU_BOOT_MAX_DPR`].
-/// Only the temporary initial boot state (`CpuReason::PendingGpu`) caps DPR; `CpuOnly` and
-/// permanent fallback or recovery modes render at full native DPR.
+/// Maximum physical pixel area for a temporary `CpuReason::PendingGpu` boot canvas backing
+/// buffer (`2,000,000` px => `<= 7.63 MiB` BGRA framebuffer in Wasm linear memory), preventing
+/// permanent `22–59 MiB` Safari Wasm memory spikes on iPad Pro, 4K, and 5K displays until WebGPU
+/// hands over or permanent CPU fallback upgrades to full native DPR.
+pub(crate) const CPU_BOOT_MAX_PIXELS: u64 = 2_000_000;
+
+/// Whether `reason` permits capping `CpuCanvas`'s physical backing buffer at [`CPU_BOOT_MAX_DPR`]
+/// and [`CPU_BOOT_MAX_PIXELS`]. Only the temporary initial boot state (`CpuReason::PendingGpu`)
+/// caps backing resolution; `CpuOnly` and permanent fallback or recovery modes render at full
+/// native DPR.
 pub(crate) const fn cpu_reason_caps_boot_dpr(reason: CpuReason) -> bool {
     reason.awaits_initial_gpu()
 }
@@ -33,6 +41,70 @@ pub(crate) fn cpu_backing_scale(native_scale: f32, cap_boot_dpr: bool) -> f32 {
     } else {
         native_scale
     }
+}
+
+/// Effective device-pixel ratio for `CpuCanvas` given physical `native_size`, `native_scale`, and
+/// whether the temporary `CpuReason::PendingGpu` boot cap is active.
+///
+/// While `cap_boot_dpr` is true, enforces both [`CPU_BOOT_MAX_DPR`] (`<= 1.25x`) and
+/// [`CPU_BOOT_MAX_PIXELS`] (`<= 2.0M` physical pixels) so Frame 0 never permanently inflates
+/// `WebAssembly.Memory` on iPad Pro, 4K, or 5K screens. When `cap_boot_dpr` is false (permanent
+/// CPU fallback or `CpuOnly`), returns `native_scale` unchanged so the canvas upgrades cleanly
+/// to full target DPR.
+pub(crate) fn cpu_backing_scale_for_size(
+    native_size: (u32, u32),
+    native_scale: f32,
+    cap_boot_dpr: bool,
+) -> f32 {
+    let dpr_scale = cpu_backing_scale(native_scale, cap_boot_dpr);
+    if !cap_boot_dpr || !native_scale.is_finite() || native_scale <= 0.0 {
+        return dpr_scale;
+    }
+    let nw_u32 = native_size.0.max(1);
+    let nh_u32 = native_size.1.max(1);
+    let view_w = nw_u32 as f32 / native_scale;
+    let view_h = nh_u32 as f32 / native_scale;
+    // Check both `cpu_backing_size` and `RuntimeCore::paint_at_scale`'s `(viewport * scale).round()`
+    // so rounding never pushes either computed target above `CPU_BOOT_MAX_PIXELS`.
+    let fits = |s: f32| {
+        let (rw, rh) = cpu_backing_size(native_size, native_scale, s);
+        if u64::from(rw) * u64::from(rh) > CPU_BOOT_MAX_PIXELS {
+            return false;
+        }
+        let pw = (view_w * s).round().max(1.0) as u32;
+        let ph = (view_h * s).round().max(1.0) as u32;
+        u64::from(pw) * u64::from(ph) <= CPU_BOOT_MAX_PIXELS
+    };
+    if fits(dpr_scale) {
+        return dpr_scale;
+    }
+    let est = (f64::from(native_scale)
+        * (CPU_BOOT_MAX_PIXELS as f64 / (f64::from(nw_u32) * f64::from(nh_u32))).sqrt()) as f32;
+    let mut hi = (est * 1.01).min(dpr_scale);
+    if !hi.is_finite() || hi <= 0.0 || fits(hi) {
+        hi = dpr_scale;
+    }
+    let mut lo = (est * 0.99).min(hi);
+    if !lo.is_finite() || lo <= 0.0 {
+        lo = dpr_scale * 0.5;
+    }
+    while lo > f32::MIN_POSITIVE && !fits(lo) {
+        lo *= 0.5;
+    }
+    let mut best = if lo > 0.0 && fits(lo) { lo } else { f32::MIN_POSITIVE };
+    for _ in 0..28 {
+        let mid = lo + (hi - lo) * 0.5;
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if fits(mid) {
+            best = mid;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
 }
 
 /// Physical pixel backing dimensions for `CpuCanvas` when scaling `native_size` from

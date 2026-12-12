@@ -76,6 +76,11 @@ pub struct Layers {
     /// glyph/outline uploads advance `atlas_content_gen` without bumping this counter.
     pub atlas_structural_gen: u64,
     pub image_content_gen: u64,
+    /// Monotonic counter bumped only on structural image atlas changes (page drop, unbind,
+    /// resize/recreate, compaction, relocation, ring rotation, or prune) that invalidate existing
+    /// UVs or bind groups; append-only shelf rect writes and in-place slot pixel updates advance
+    /// `image_content_gen` without bumping this counter.
+    pub image_structural_gen: u64,
     /// Per-encoder layer encode tracker confirming only targets encoded into the
     /// exact `CommandEncoder` passed to `Renderer::before_submit`.
     pub encode_tracker: encode::EncodeTracker,
@@ -316,6 +321,7 @@ impl Default for Layers {
             atlas_content_gen: 1,
             atlas_structural_gen: 1,
             image_content_gen: 1,
+            image_structural_gen: 1,
             encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
@@ -482,7 +488,11 @@ impl Renderer {
             return false;
         }
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        let scopes_blend = self.layers.plan[index + 1..]
+            .iter()
+            .take_while(|c| c.begin < l.end)
+            .any(|c| c.parent == Some(index) && c.planned != Planned::Hidden && !c.blend_mode.is_normal());
+        l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {

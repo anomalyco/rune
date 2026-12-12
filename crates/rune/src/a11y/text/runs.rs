@@ -5,6 +5,7 @@
 mod shaped;
 
 use crate::text::TextFlow;
+pub(super) use shaped::{chunk_lines, push_chunked_line, strip_trailing_break};
 use shaped::{finish_piece_newline, push_piece_runs};
 
 /// One laid-out run or visual line: its bytes in the drawn text and each character's place in points.
@@ -66,28 +67,26 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
 /// The lines of a field the app lays out (`El::text_geometry`), placed from `origin` (points)
 /// at the field's drawn scale `z`.
 pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, origin: [f32; 2], z: f32) -> Vec<Line> {
-    g.iter()
-        .filter_map(|l| {
-            let words = content.get(l.range.clone())?;
-            let x0 = *l.carets.first()?;
-            let lengths = if words.is_ascii() { vec![1u8; words.len()] } else { words.chars().map(|c| c.len_utf8() as u8).collect() };
-            let n = lengths.len();
-            let at = |k: usize| l.carets.get(k).or(l.carets.last()).copied().unwrap_or(x0);
-            Some(Line {
-                range: l.range.clone(),
-                text: None,
-                raw_offsets: None,
-                rect: [origin[0] + l.rect[0] * z, origin[1] + l.rect[1] * z, l.rect[2] * z, l.rect[3] * z],
-                lengths,
-                positions: (0..n).map(|k| (at(k) - l.rect[0]) * z).collect(),
-                widths: (0..n).map(|k| (at(k + 1) - at(k)) * z).collect(),
-                word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
-                rtl: false,
-                continues_line: false,
-                spelling_error: false,
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(g.len());
+    for l in g {
+        let (Some(words), Some(&x0)) = (content.get(l.range.clone()), l.carets.first()) else { continue };
+        let lengths = if words.is_ascii() { vec![1u8; words.len()] } else { words.chars().map(|c| c.len_utf8() as u8).collect() };
+        let n = lengths.len();
+        let at = |k: usize| l.carets.get(k).or(l.carets.last()).copied().unwrap_or(x0);
+        let (vis_words, vis_lengths) = strip_trailing_break(words, &lengths);
+        let mut word_starts = rune_text::segmenter::word_starts_for_lengths(vis_words, vis_lengths);
+        if !out.is_empty() && vis_words.chars().next().is_some_and(|c| !c.is_whitespace()) && word_starts.first() != Some(&0) {
+            word_starts.insert(0, 0);
+        }
+        push_chunked_line(Line {
+            range: l.range.clone(), text: None, raw_offsets: None,
+            rect: [origin[0] + l.rect[0] * z, origin[1] + l.rect[1] * z, l.rect[2] * z, l.rect[3] * z],
+            lengths, positions: (0..n).map(|k| (at(k) - l.rect[0]) * z).collect(),
+            widths: (0..n).map(|k| (at(k + 1) - at(k)) * z).collect(),
+            word_starts, rtl: false, continues_line: false, spelling_error: false,
+        }, content, &mut out);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -108,7 +107,10 @@ fn push_waiting_ascii_line(
         widths.push(vis_w);
         cx += adv;
     }
-    let word_starts = rune_text::segmenter::non_complex_word_starts(words, n);
+    let mut word_starts = rune_text::segmenter::non_complex_word_starts(words, n);
+    if !out.is_empty() && words.bytes().next().is_some_and(|b| !b.is_ascii_whitespace()) && word_starts.first() != Some(&0) {
+        word_starts.insert(0, 0);
+    }
     let br = if content.as_bytes().get(line_end..line_end + 2) == Some(b"\r\n") {
         2
     } else {
@@ -120,9 +122,7 @@ fn push_waiting_ascii_line(
         widths.push(0.0);
     }
     out.push(Line {
-        range: line_start..(line_end + br),
-        text: None,
-        raw_offsets: None,
+        range: line_start..(line_end + br), text: None, raw_offsets: None,
         rect: [origin[0], origin[1] + py / s, max_x, ascii.height / s],
         lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false,
     });

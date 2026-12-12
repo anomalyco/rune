@@ -309,8 +309,7 @@ impl Renderer {
         };
         let renderer_id = self.layers.descriptor_commit.renderer_id();
         let wide_buf_addr = std::ptr::from_ref(self.instances.buffer()).addr();
-        let mut fallback_state = pass::PassRenderState::default();
-        let (raw_pass, state) = pass.pass_and_state(&mut fallback_state);
+        let (raw_pass, state) = pass.pass_and_state();
         let mut local_draws: u32 = 0;
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
@@ -319,26 +318,24 @@ impl Renderer {
                 BatchBind::Image(_) => 0,
                 BatchBind::Glyph(page) => (page + 1) as u32,
             };
-            let mut draw_vis = |vis: std::ops::Range<u32>| {
-                if vis.is_empty() {
-                    return;
+            let bind = match (*bind_kind, target) {
+                (BatchBind::Image(page), Some(index)) => {
+                    let t = self.layers.targets[index].as_ref().unwrap();
+                    t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
                 }
-                let bind = match (*bind_kind, target) {
-                    (BatchBind::Image(page), Some(index)) => {
-                        let t = self.layers.targets[index].as_ref().unwrap();
-                        t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                    }
-                    (BatchBind::Image(page), None) => {
-                        self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, bind)| bind)
-                    }
-                    (BatchBind::Glyph(page), Some(index)) => {
-                        let t = self.layers.targets[index].as_ref().unwrap();
-                        t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                    }
-                    (BatchBind::Glyph(page), None) => {
-                        self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)
-                    }
-                };
+                (BatchBind::Image(page), None) => self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, b)| b),
+                (BatchBind::Glyph(page), Some(index)) => {
+                    let t = self.layers.targets[index].as_ref().unwrap();
+                    let Some(b) = runs::resolve_glyph_bind(t.glyphs.get(page).and_then(Option::as_ref), &t.base, runs::span_has_glyph(&self.kinds, span.clone()), page) else { continue };
+                    b
+                }
+                (BatchBind::Glyph(page), None) => {
+                    let Some(b) = runs::resolve_glyph_bind(self.atlas_pages.get(page).map(|(_, b)| b), &self.bind_group, runs::span_has_glyph(&self.kinds, span.clone()), page) else { continue };
+                    b
+                }
+            };
+            let mut draw_vis = |vis: std::ops::Range<u32>| {
+                if vis.is_empty() { return; }
                 if state.set_group0(renderer_id, std::ptr::from_ref(bind).addr()) {
                     raw_pass.set_bind_group(0, bind, &[]);
                     if let Some(stats) = &mut local_glyph_pack {

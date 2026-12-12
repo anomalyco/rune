@@ -45,6 +45,8 @@ pub(in crate::window) mod settle_pace;
 )]
 pub(in crate::window) use quiet::loop_step;
 #[cfg(test)]
+pub(in crate::window) use frame::macos_live_resize_transaction;
+#[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
 use quiet_app::{
@@ -294,10 +296,11 @@ impl Host {
     }
 
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
+        let Some(mut guard) = frame::DrawGuard::enter(self) else { return };
         #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing, from_display_tick));
+        objc2::rc::autoreleasepool(|_| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
-        self.draw_inner(resizing, from_display_tick);
+        guard.host.draw_inner(resizing, from_display_tick);
     }
 
     fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {

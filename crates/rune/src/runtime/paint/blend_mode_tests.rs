@@ -624,3 +624,103 @@ fn clear_color_for_validates_explicit_target_dimensions_against_ground_rect() {
         }
     }
 }
+
+#[test]
+fn integer_aligned_outer_layer_isolates_porter_duff_masking_on_cpu_and_gpu() {
+    use bytemuck::Zeroable;
+    use crate::render::KIND_RECT;
+    use crate::render::layers::needed_layer_features;
+
+    let rect = |r: [f32; 4], fill: [f32; 4]| Instance {
+        rect: r,
+        clip: NO_CLIP,
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        ..Zeroable::zeroed()
+    };
+
+    // Over an opaque #000000 backdrop at scale = 1.0: integer-aligned outer layer scoping a
+    // semi-transparent fill composited with SrcIn / DstIn / SrcAtop over a solid white mask rect
+    // covering only the left half of the outer bounds.
+    let (w, h) = (64u32, 32u32);
+    let bounds = [8.0, 4.0, 48.0, 24.0];
+    let outer_clip = [8.0, 4.0, 56.0, 28.0];
+    let mask_rect = [8.0, 4.0, 20.0, 24.0];
+    let white = [1.0, 1.0, 1.0, 1.0];
+    // Premultiplied 50%-alpha orange-red stop: (r=1.0, g=0.5, b=0.0, a=0.5) -> [0.5, 0.25, 0.0, 0.5].
+    let semi_fill = [0.5, 0.25, 0.0, 0.5];
+    let black = [0.0, 0.0, 0.0, 1.0];
+
+    let build_scene = |mode: BlendMode| -> Vec<Instance> {
+        let (first, second) = match mode {
+            // DstIn masks the already-painted fill by the mask rect's alpha.
+            BlendMode::DstIn => (rect(bounds, semi_fill), rect(mask_rect, white)),
+            // SrcIn / SrcAtop paint the mask first, then composite the fill onto it.
+            _ => (rect(mask_rect, white), rect(bounds, semi_fill)),
+        };
+        vec![
+            rect([0.0, 0.0, w as f32, h as f32], black),
+            Instance::begin_layer(bounds, outer_clip, LayerSpec::default()),
+            first,
+            Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default()).with_blend_mode(mode),
+            second,
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ]
+    };
+
+    // Explicit `Instance::isolated()` requests `Feature::Isolation` even with Normal children.
+    let explicit_iso = vec![
+        Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default()).isolated(),
+        rect(mask_rect, white),
+        Instance::end_layer(),
+    ];
+    assert_eq!(needed_layer_features(&explicit_iso), (true, false, false));
+
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let images = crate::pixels::ImageAtlas::default();
+    let gpu = Gpu::test_headless();
+    let mut gpu_pair = gpu.as_ref().map(|g| {
+        let mut r = Renderer::new(&g.device, OFFSCREEN_FORMAT);
+        r.set_srgb_blend(true);
+        let t = Offscreen::new(&g.device, w, h);
+        (r, t)
+    });
+
+    for (mode, want_masked) in [
+        // SrcIn over solid white mask: exact semi_fill over black -> zero white leak!
+        (BlendMode::SrcIn, [128u8, 64, 0, 255]),
+        // DstIn of semi_fill by solid white mask: exact semi_fill over black -> zero white leak!
+        (BlendMode::DstIn, [128u8, 64, 0, 255]),
+        // SrcAtop over solid white mask blends semi_fill over white (rgb = [1.0, 0.75, 0.5]).
+        (BlendMode::SrcAtop, [255u8, 191, 128, 255]),
+    ] {
+        let insts = build_scene(mode);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let scene = CpuScene::new(&insts, &atlas, &images, (w, h), black);
+        assert_eq!(scene.needs_gpu(), None, "{mode:?} masking scene must run on cpu_boot");
+        cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot paint");
+
+        // Inside the mask rect: exact masked fill.
+        let cpu_masked = rgba_from_bgra(&bgra, w, 16, 16);
+        assert_rgba_near(cpu_masked, want_masked, 1, &format!("cpu {mode:?} inside mask"));
+        // Inside the outer layer bounds but OUTSIDE the mask rect: must remain pure #000000!
+        let cpu_empty = rgba_from_bgra(&bgra, w, 44, 16);
+        assert_rgba_near(cpu_empty, [0, 0, 0, 255], 1, &format!("cpu {mode:?} empty inside outer"));
+
+        if let (Some(g), Some((renderer, target))) = (gpu.as_ref(), gpu_pair.as_mut()) {
+            renderer.prepare(&g.device, &g.queue, &mut atlas, &insts, (w, h));
+            let mut encoder = g.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut encoder, &target.view, black);
+            renderer.submit(&g.queue, encoder);
+            let gpu_rgba = target.read(&g.device);
+
+            let gpu_masked = rgba_at(&gpu_rgba, w, 16, 16);
+            let gpu_empty = rgba_at(&gpu_rgba, w, 44, 16);
+            assert_rgba_near(gpu_masked, want_masked, 1, &format!("gpu {mode:?} inside mask"));
+            assert_rgba_near(gpu_empty, [0, 0, 0, 255], 1, &format!("gpu {mode:?} empty inside outer"));
+            assert_rgba_near(gpu_masked, cpu_masked, 1, &format!("gpu vs cpu {mode:?} masked"));
+            assert_rgba_near(gpu_empty, cpu_empty, 1, &format!("gpu vs cpu {mode:?} empty"));
+        }
+    }
+}

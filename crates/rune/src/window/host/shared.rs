@@ -276,7 +276,7 @@ impl Host {
                 cpu_first: crate::CpuFirst::Auto,
                 keyboard_dispatch: crate::KeyboardDispatch::Batched,
                 pointer_dispatch: crate::PointerDispatch::Batched,
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 resize_sync: crate::ResizeSync::Auto,
                 gpu_loss_policy: defaults.gpu_loss_policy,
                 gpu_loss_latch: defaults.gpu_loss_latch,

@@ -227,11 +227,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
         && (!has_round
             || (n.text().is_none()
                 && info.r == info.screen_r
-                && {
-                    let h = &rt.paint.inh_scratch[i];
-                    let pc = rt.paint.inh_paint_clip_of(h);
-                    !(pc[2] > pc[0] && pc[3] > pc[1]) && rt.paint.inh_cold_of(h).rounded.is_none()
-                }));
+                && rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]).rounded.is_none()));
 
     if info.visible
         && let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout())
@@ -577,10 +573,11 @@ pub(super) fn plan(
             return None;
         }
         if (sr.flags & INNER_CLIP) != 0 {
-            // `safe` below keeps the entire shifted subtree clear of inherited soft-edge fades
-            // (where `pack_fade` clamps offset to 1.0 identically before and after the shift);
-            // only inherited rounded clip masks couple radii to the inner clip rect.
-            if pcold.rounded.is_some() {
+            // `visible_safe_bounds` keeps the entire shifted subtree clear of inherited soft-edge
+            // fades (where `pack_fade` clamps offset to 1.0 identically before and after the shift)
+            // and of inherited rounded-clip corner arcs; only nested layers or a moving outer clip
+            // still block `INNER_CLIP` under an inherited rounded mask.
+            if pcold.rounded.is_some() && ((sr.flags & HAS_LAYER) != 0 || clip_changed) {
                 return None;
             }
             if (sr.flags & CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px) {
@@ -691,3 +688,6 @@ mod snap_tests;
 #[cfg(test)]
 #[path = "shift/replay_tests.rs"]
 mod replay_tests;
+#[cfg(test)]
+#[path = "shift/rounded_tests.rs"]
+mod rounded_tests;

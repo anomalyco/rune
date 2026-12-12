@@ -275,6 +275,10 @@ impl PageStack {
     pub(crate) fn top_cursor(&self) -> crate::el::Cursor {
         self.top_page().map_or(crate::el::Cursor::Default, AndroidPage::cursor)
     }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_touch_gesture_active(&self) -> bool {
+        self.top_page().is_some_and(AndroidPage::touch_gesture_active)
+    }
 
     #[cfg(target_os = "android")]
     pub(crate) fn take_haptics(&mut self) -> Vec<Haptic> {
@@ -570,6 +574,7 @@ impl PageStack {
         target: Option<crate::time::Instant>,
     ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
         let top_slot = *self.visible_stack.last()?;
+        surface.note_active_page(top_slot);
         let env = self.env.clone();
         let wake = self.waker.clone();
         let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {

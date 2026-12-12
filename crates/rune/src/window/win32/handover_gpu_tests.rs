@@ -120,31 +120,28 @@ fn simulate_prepare_on_idle(
 fn cpu_first_gpu_warp_hwnd_direct_and_dcomp_failure_policy() {
     use Dx12SwapchainKind::{DxgiFromHwnd as Hwnd, DxgiFromVisual as Visual};
 
-    let sw = idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || Some(false));
-    assert_eq!(sw, IdleHandover::Start { defer_software: false, direct_warp_hwnd: true });
-    assert!(matches!(
-        sw,
-        IdleHandover::Start { direct_warp_hwnd, .. }
-            if should_start_warp_hwnd_directly(direct_warp_hwnd, Visual, Policy::Automatic, None)
-    ));
-
-    let hw = idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || Some(true));
-    assert_eq!(hw, IdleHandover::Start { defer_software: false, direct_warp_hwnd: false });
-    assert!(matches!(
-        hw,
-        IdleHandover::Start { direct_warp_hwnd, .. }
-            if !should_start_warp_hwnd_directly(direct_warp_hwnd, Visual, Policy::Automatic, None)
-    ));
-    assert_eq!(idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || None), hw);
-    assert_eq!(idle_handover_action(CpuFirst::Gpu, Policy::Pinned, true, || Some(false)), hw);
+    // CpuFirst::Gpu + Policy::Automatic defers software-only DXGI hosts just like CpuFirst::Auto,
+    // and sets defer_software=true on hardware/unprobed hosts; Policy::Pinned still hands over.
+    assert_eq!(
+        idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || Some(false)),
+        IdleHandover::DeferSoftware
+    );
+    let hw_auto = IdleHandover::Start { defer_software: true, direct_warp_hwnd: false };
+    assert_eq!(idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || Some(true)), hw_auto);
+    assert_eq!(idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || None), hw_auto);
+    let pinned = IdleHandover::Start { defer_software: false, direct_warp_hwnd: false };
+    assert_eq!(idle_handover_action(CpuFirst::Gpu, Policy::Pinned, true, || Some(false)), pinned);
     assert_eq!(
         idle_handover_action(CpuFirst::Auto, Policy::Automatic, true, || Some(false)),
         IdleHandover::DeferSoftware
     );
-    assert_eq!(
-        idle_handover_action(CpuFirst::Auto, Policy::Automatic, true, || Some(true)),
-        IdleHandover::Start { defer_software: true, direct_warp_hwnd: false }
-    );
+    assert_eq!(idle_handover_action(CpuFirst::Auto, Policy::Automatic, true, || Some(true)), hw_auto);
+
+    // Mid-session hard NeedsGpu escalation from SoftwareDeferred passes direct_warp_hwnd=true
+    // to skip DirectComposition under Policy::Automatic without a visual override.
+    assert!(should_start_warp_hwnd_directly(true, Visual, Policy::Automatic, None));
+    assert!(!should_start_warp_hwnd_directly(false, Visual, Policy::Automatic, None));
+    assert!(!should_start_warp_hwnd_directly(true, Visual, Policy::Pinned, None));
 
     assert!(should_fallback_dcomp_failure_to_hwnd(Policy::Automatic, None));
     assert!(should_fallback_dcomp_failure_to_hwnd(Policy::Automatic, Some(Hwnd)));
@@ -156,38 +153,29 @@ fn cpu_first_gpu_warp_hwnd_direct_and_dcomp_failure_policy() {
 
 #[test]
 fn non_d3d12_fallback_dcomp_failure_under_cpu_first_gpu_and_auto() {
-    // Legacy non-D3D12 virtual adapter reports hardware to DXGI, then falls through to WARP.
-    // Under DirectComposition failure, CpuFirst::Gpu hands over to WARP over plain HWND, while
-    // CpuFirst::Auto defers cleanly via `should_defer_prepared_adapter`.
-    assert_eq!(
-        simulate_prepare_on_idle(SimAdapterEnv::NonD3d12Fallback, CpuFirst::Gpu, Policy::Automatic, None, false),
-        SimOutcome::HandedOver { device_type: DeviceType::Cpu, swapchain: SimSwapchain::PlainHwnd }
-    );
-    assert_eq!(
-        simulate_prepare_on_idle(SimAdapterEnv::NonD3d12Fallback, CpuFirst::Auto, Policy::Automatic, None, false),
-        SimOutcome::SoftwareDeferred
-    );
-
-    // Software-only host skips DirectComposition directly under CpuFirst::Gpu and defers under Auto.
-    assert_eq!(
-        simulate_prepare_on_idle(SimAdapterEnv::SoftwareOnly, CpuFirst::Gpu, Policy::Automatic, None, false),
-        SimOutcome::HandedOver { device_type: DeviceType::Cpu, swapchain: SimSwapchain::PlainHwnd }
-    );
-    assert_eq!(
-        simulate_prepare_on_idle(SimAdapterEnv::SoftwareOnly, CpuFirst::Auto, Policy::Automatic, None, false),
-        SimOutcome::SoftwareDeferred
-    );
-
-    // With DirectComposition available, NonD3d12Fallback still retries WARP on plain HWND under
-    // CpuFirst::Gpu and defers under CpuFirst::Auto.
-    assert_eq!(
-        simulate_prepare_on_idle(SimAdapterEnv::NonD3d12Fallback, CpuFirst::Gpu, Policy::Automatic, None, true),
-        SimOutcome::HandedOver { device_type: DeviceType::Cpu, swapchain: SimSwapchain::PlainHwnd }
-    );
-    assert_eq!(
-        simulate_prepare_on_idle(SimAdapterEnv::NonD3d12Fallback, CpuFirst::Auto, Policy::Automatic, None, true),
-        SimOutcome::SoftwareDeferred
-    );
+    // Legacy non-D3D12 virtual adapter reports hardware to DXGI, then falls through to WARP;
+    // software-only hosts report only WARP. Under Policy::Automatic, BOTH CpuFirst::Gpu and
+    // CpuFirst::Auto defer cleanly to SoftwareDeferred instead of escalating onto WARP.
+    for mode in [CpuFirst::Gpu, CpuFirst::Auto] {
+        for dcomp in [false, true] {
+            assert_eq!(
+                simulate_prepare_on_idle(SimAdapterEnv::NonD3d12Fallback, mode, Policy::Automatic, None, dcomp),
+                SimOutcome::SoftwareDeferred,
+                "{mode:?} NonD3d12Fallback dcomp={dcomp} must defer software WARP under Automatic",
+            );
+            assert_eq!(
+                simulate_prepare_on_idle(SimAdapterEnv::SoftwareOnly, mode, Policy::Automatic, None, dcomp),
+                SimOutcome::SoftwareDeferred,
+                "{mode:?} SoftwareOnly dcomp={dcomp} must defer software WARP under Automatic",
+            );
+        }
+        // Policy::Pinned (WGPU_ADAPTER_NAME) still hands over to WARP when DirectComposition works.
+        assert_eq!(
+            simulate_prepare_on_idle(SimAdapterEnv::SoftwareOnly, mode, Policy::Pinned, None, true),
+            SimOutcome::HandedOver { device_type: DeviceType::Cpu, swapchain: SimSwapchain::DcompVisual },
+            "{mode:?} SoftwareOnly pinned must still hand over",
+        );
+    }
 }
 
 #[test]
@@ -216,11 +204,6 @@ fn visual_override_and_pinned_policy_preserve_dcomp_failure() {
         SimAdapterEnv::NonD3d12Fallback,
         SimAdapterEnv::SoftwareOnly,
     ] {
-        assert_eq!(
-            simulate_prepare_on_idle(env, CpuFirst::Gpu, Policy::Automatic, visual, false),
-            SimOutcome::DcompFailed,
-            "WGPU_DX12_PRESENTATION_SYSTEM=visual must preserve DirectComposition failure for {env:?}"
-        );
         for mode in [CpuFirst::Gpu, CpuFirst::Auto] {
             assert_eq!(
                 simulate_prepare_on_idle(env, mode, Policy::Pinned, None, false),
@@ -230,14 +213,18 @@ fn visual_override_and_pinned_policy_preserve_dcomp_failure() {
         }
     }
     for env in [SimAdapterEnv::Hardware(DeviceType::DiscreteGpu), SimAdapterEnv::NonD3d12Fallback] {
+        for mode in [CpuFirst::Gpu, CpuFirst::Auto] {
+            assert_eq!(
+                simulate_prepare_on_idle(env, mode, Policy::Automatic, visual, false),
+                SimOutcome::DcompFailed,
+                "WGPU_DX12_PRESENTATION_SYSTEM=visual must preserve DirectComposition failure for {env:?} under {mode:?}"
+            );
+        }
+    }
+    for mode in [CpuFirst::Gpu, CpuFirst::Auto] {
         assert_eq!(
-            simulate_prepare_on_idle(env, CpuFirst::Auto, Policy::Automatic, visual, false),
-            SimOutcome::DcompFailed,
-            "WGPU_DX12_PRESENTATION_SYSTEM=visual must preserve DirectComposition failure for {env:?} under Auto"
+            simulate_prepare_on_idle(SimAdapterEnv::SoftwareOnly, mode, Policy::Automatic, visual, false),
+            SimOutcome::SoftwareDeferred
         );
     }
-    assert_eq!(
-        simulate_prepare_on_idle(SimAdapterEnv::SoftwareOnly, CpuFirst::Auto, Policy::Automatic, visual, false),
-        SimOutcome::SoftwareDeferred
-    );
 }

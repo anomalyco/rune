@@ -21,7 +21,197 @@ pub(in crate::window) fn clear_surface_cover_on_resize(
     }
 }
 
+/// Action to take at the end of macOS [`Host::on_resized`] once the surface and runtime viewport
+/// have been updated for a non-zero resize.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum MacResizeDraw {
+    /// Interactive edge drag (`-[NSWindow inLiveResize] == YES`): draw synchronously with the
+    /// live-resize transaction owner (`PresentFlag::live`), cleared on
+    /// `NSWindowDidEndLiveResizeNotification`.
+    LiveResize,
+    /// Non-live-resize frame change (such as macOS zoom / un-zoom `-[NSWindow zoom:]` or
+    /// programmatic `setFrame:display:animate:YES`): draw synchronously inside a scoped
+    /// `PresentFlag::sync_resize` Core Animation transaction that restores async presentation
+    /// immediately after the draw.
+    SyncTransaction,
+    /// Defer painting to the normal redraw path (`request_redraw`), used when the window is not
+    /// ready/visible, minimized, zero-sized, re-entering an active draw, running Rune's own
+    /// `FrameMove::Moving` animation, or opted out via `ResizeSync::Off`.
+    RequestRedraw,
+}
+
+/// Pure policy inputs for [`macos_resize_draw_action`].
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) struct MacResizeDrawInputs {
+    /// Physical size reported by `WindowEvent::Resized`.
+    pub size: (u32, u32),
+    /// Whether `-[NSWindow inLiveResize]` is currently `YES`.
+    pub in_live_resize: bool,
+    /// Whether the host is already inside `draw` or a synchronous resize draw (re-entrancy guard).
+    pub reentrant: bool,
+    /// Whether this window has shown and is past its initial launch frame setup.
+    pub shown: bool,
+    /// Whether the window is currently uncovered (`Life::uncovered()`).
+    pub uncovered: bool,
+    /// Whether AppKit reports the window as miniaturized (`NSWindow.isMiniaturized`).
+    pub minimized: bool,
+    /// Whether Rune's own `FrameMove::Moving` spring animation is actively stepping the window frame.
+    pub frame_moving: bool,
+    /// Effective [`crate::ResizeSync`] policy for this window (after `RUNE_RESIZE_SYNC` override).
+    pub resize_sync: crate::ResizeSync,
+}
+
+/// Decides whether macOS `Host::on_resized` should draw synchronously inside the active Core
+/// Animation transaction or defer to `request_redraw`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::window) const fn macos_resize_draw_action(
+    inputs: MacResizeDrawInputs,
+) -> MacResizeDraw {
+    if inputs.reentrant
+        || inputs.size.0 == 0
+        || inputs.size.1 == 0
+        || !inputs.shown
+        || !inputs.uncovered
+        || inputs.minimized
+    {
+        return MacResizeDraw::RequestRedraw;
+    }
+    if inputs.in_live_resize {
+        return MacResizeDraw::LiveResize;
+    }
+    if !inputs.frame_moving && inputs.resize_sync.allows_macos_sync_redraw() {
+        MacResizeDraw::SyncTransaction
+    } else {
+        MacResizeDraw::RequestRedraw
+    }
+}
+
+/// Host seam driven by [`SyncResizeGuard`] so production macOS [`Host`] and unit tests share
+/// identical re-entrancy and transaction-restoration RAII semantics.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::window) trait SyncResizeHost {
+    fn sync_resize_busy(&self) -> bool;
+    fn set_sync_resize_busy(&mut self, busy: bool);
+    fn set_sync_resize_transaction(&mut self, on: bool);
+}
+
+/// Scoped RAII guard for a single synchronous non-live-resize frame inside AppKit's active Core
+/// Animation transaction.
+///
+/// Rejects re-entrant entry, enables `PresentFlag::sync_resize` before drawing, and
+/// unconditionally clears both `PresentFlag::sync_resize` and the re-entrancy flag on drop
+/// (including early return or panic unwind) so steady-state async Metal presentation never leaks.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::window) struct SyncResizeGuard<'a, H: SyncResizeHost> {
+    pub(in crate::window) host: &'a mut H,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl<'a, H: SyncResizeHost> SyncResizeGuard<'a, H> {
+    pub(in crate::window) fn enter(host: &'a mut H) -> Option<Self> {
+        if host.sync_resize_busy() {
+            return None;
+        }
+        host.set_sync_resize_busy(true);
+        host.set_sync_resize_transaction(true);
+        Some(Self { host })
+    }
+}
+
+impl<H: SyncResizeHost> Drop for SyncResizeGuard<'_, H> {
+    fn drop(&mut self) {
+        self.host.set_sync_resize_transaction(false);
+        self.host.set_sync_resize_busy(false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SyncResizeHost for Host {
+    fn sync_resize_busy(&self) -> bool {
+        self.in_draw || self.in_sync_resize_draw
+    }
+
+    fn set_sync_resize_busy(&mut self, busy: bool) {
+        self.in_sync_resize_draw = busy;
+    }
+
+    fn set_sync_resize_transaction(&mut self, on: bool) {
+        if let Some(w) = self.win.as_mut() {
+            w.set_sync_resize_transaction(on);
+        }
+    }
+}
+
 impl Host {
+    /// Draws one synchronous resize/scale frame inside AppKit's active Core Animation transaction
+    /// (`PresentFlag::sync_resize`), guarded against re-entrancy and restoring async Metal
+    /// presentation on drop unless another `PresentFlag` owner still requires transactions.
+    /// Returns `false` if skipped due to re-entrancy.
+    #[cfg(target_os = "macos")]
+    fn draw_in_sync_resize_transaction(&mut self) -> bool {
+        let Some(mut guard) = SyncResizeGuard::enter(self) else {
+            return false;
+        };
+        guard.host.draw(true);
+        true
+    }
+
+    /// Evaluates [`macos_resize_draw_action`] and executes the selected synchronous draw
+    /// (`LiveResize` or `SyncTransaction`) for `on_moved`, `on_resized`, and
+    /// `on_scale_factor_changed`, honoring `ResizeSync::Off`, visibility, launch, minimization,
+    /// zero-size, `FrameMove::Moving`, and re-entrancy guards uniformly. Returns `true` when a
+    /// synchronous draw ran (and `shell` was flushed), or `false` when the caller should defer to
+    /// `request_redraw()`.
+    #[cfg(target_os = "macos")]
+    fn run_macos_resize_draw(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        size: (u32, u32),
+        minimized: bool,
+        cancel_moving_on_live_resize: bool,
+    ) -> bool {
+        let Some(in_live_resize) = self
+            .win
+            .as_ref()
+            .map(|l| crate::platform::macos::in_live_resize(&l.window))
+        else {
+            return false;
+        };
+        match macos_resize_draw_action(MacResizeDrawInputs {
+            size,
+            in_live_resize,
+            reentrant: self.in_draw || self.in_sync_resize_draw,
+            shown: self.shown && self.life.shown() && !self.ime_waits,
+            uncovered: self.life.uncovered(),
+            minimized,
+            frame_moving: FrameMove::moving(&self.frame_move),
+            resize_sync: self.resize_sync.effective(),
+        }) {
+            MacResizeDraw::LiveResize => {
+                if cancel_moving_on_live_resize
+                    && FrameMove::take_moving(&mut self.frame_move).is_some()
+                    && let Some(l) = self.win.as_mut()
+                {
+                    l.present_with_transaction(false);
+                }
+                self.draw(true);
+                self.shell(event_loop);
+                true
+            }
+            MacResizeDraw::SyncTransaction => {
+                if self.draw_in_sync_resize_transaction() {
+                    self.shell(event_loop);
+                    true
+                } else {
+                    false
+                }
+            }
+            MacResizeDraw::RequestRedraw => false,
+        }
+    }
+
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_moved(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
@@ -33,17 +223,20 @@ impl Host {
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         let (chrome, titlebar) = (self.chrome, self.titlebar);
-        let record_reopen = |reopen: &mut crate::window::state::ReopenState, w: &Win, fit_height: bool| {
-            if self.life.shown() {
-                reopen.record_live(
-                    w.live_state(self.wayland),
-                    crate::window::state::reopen::use_physical_size(self.wayland),
-                    self.placement.is_none() && !self.wayland,
-                    !fit_height,
-                );
-            }
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let recorded_minimized = if self.life.shown() {
+            let live = l.live_state(self.wayland);
+            let live_minimized = live.minimized;
+            self.reopen.record_live(
+                live,
+                crate::window::state::reopen::use_physical_size(self.wayland),
+                self.placement.is_none() && !self.wayland,
+                !app.rt().host.fit_height(),
+            );
+            Some(live_minimized)
+        } else {
+            None
         };
-        record_reopen(&mut self.reopen, l, app.rt().host.fit_height());
         let scale_changed = (scale - app.rt().window_scale()).abs() > f32::EPSILON;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if !self.wayland && !scale_changed && chrome::sync_wm_state_core(app.rt_mut(), l) {
@@ -75,12 +268,14 @@ impl Host {
                 rt.set_viewport((target_w as f32 / scale, target_h as f32 / scale), scale);
                 sync_chrome_core(rt, l, chrome, titlebar);
                 #[cfg(target_os = "macos")]
+                if !self.run_macos_resize_draw(
+                    event_loop,
+                    (size.width, size.height),
+                    recorded_minimized.unwrap_or(false),
+                    false,
+                ) && let Some(l) = self.win.as_ref()
                 {
-                    self.draw(true);
-                    if let Some(l) = self.win.as_mut() && !crate::platform::macos::in_live_resize(&l.window) {
-                        l.set_live_resize(false);
-                    }
-                    self.shell(event_loop);
+                    l.request_redraw();
                 }
                 #[cfg(not(target_os = "macos"))]
                 l.request_redraw();
@@ -215,13 +410,18 @@ impl Host {
         }
         let asked = FrameMove::take_jump(&mut self.frame_move, viewport);
         if asked { app.rt_mut().step_viewport(viewport, scale) } else { app.rt_mut().set_viewport(viewport, scale) }
-        // The user is dragging the edge. AppKit commits the new size when this returns,
-        // and a frame drawn later would leave the old one stretched to it until then.
+        // Interactive edge drags (`inLiveResize`) and AppKit frame animations (such as zoom /
+        // un-zoom via `-[NSWindow zoom:]` / `setFrame:display:animate:YES`, where `inLiveResize`
+        // is `NO`) commit the new window frame when this event returns; deferring to
+        // `request_redraw` stalls until the modal animation loop exits, leaving the old drawable
+        // cropped or exposing an unpainted strip.
         #[cfg(target_os = "macos")]
-        if crate::platform::macos::in_live_resize(&l.window) {
-            if FrameMove::take_moving(&mut self.frame_move).is_some() { l.present_with_transaction(false); }
-            self.draw(true);
-            self.shell(event_loop);
+        if self.run_macos_resize_draw(
+            event_loop,
+            (size.width, size.height),
+            recorded_minimized.unwrap_or(false),
+            true,
+        ) {
             return;
         }
         // Windows sizes the window in its own loop and shows the new size at once: the
@@ -233,7 +433,9 @@ impl Host {
             self.shell(event_loop);
             return;
         }
-        l.request_redraw();
+        if let Some(l) = self.win.as_ref() {
+            l.request_redraw();
+        }
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland && self.options.transparent {
@@ -296,11 +498,21 @@ impl Host {
                 sync_chrome_core(rt, l, chrome, titlebar);
                 #[cfg(target_os = "macos")]
                 {
-                    self.draw(true);
-                    if let Some(l) = self.win.as_mut() && !crate::platform::macos::in_live_resize(&l.window) {
-                        l.set_live_resize(false);
+                    let mac_minimized = self.life.shown() && l.is_minimized_native();
+                    if !self.run_macos_resize_draw(
+                        event_loop,
+                        (size.width, size.height),
+                        mac_minimized,
+                        false,
+                    ) {
+                        if let Some(l) = self.win.as_ref() {
+                            l.request_redraw();
+                        }
+                        let _ = crate::window::frame_hold::step(
+                            &mut self.frame_hold,
+                            crate::window::FrameHoldEvent::Reset,
+                        );
                     }
-                    self.shell(event_loop);
                 }
                 #[cfg(not(target_os = "macos"))]
                 {

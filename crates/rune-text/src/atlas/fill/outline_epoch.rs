@@ -123,6 +123,23 @@ impl Atlas {
         self.step_outline_epoch(OutlineEpochEvent::TrimUnused { can_release });
     }
 
+    /// Ensures `OutlineStore` uses [`crate::outline::OutlineBacking::Cpu`] (for software GPU
+    /// adapters such as WARP that fill Windfoil masks on CPU). When switching `Gpu -> Cpu` had to
+    /// clear already-dropped CPU texels, forgets stale GPU-only outline masks so glyphs re-extract
+    /// cleanly on the next frame and returns `true`.
+    #[doc(hidden)]
+    pub fn ensure_cpu_outlines(&mut self) -> bool {
+        if self.outlines.backing() == crate::outline::OutlineBacking::Cpu {
+            return false;
+        }
+        if self.outlines.set_backing(crate::outline::OutlineBacking::Cpu) {
+            self.forget_outline_masks();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Immediately promotes settled GPU-resident masks and releases `OutlineStore` on idle
     /// `rest()` when eligible.
     pub(crate) fn rest_outlines(&mut self) {

@@ -675,20 +675,60 @@ pub fn is_maximized(window: &Window) -> bool {
     win.isZoomed()
 }
 
+/// Whether a deferred `-[NSWindow zoom:]` / `performZoom:` callback may still run on the next
+/// main-runloop turn (guards windows that hid, minimized, or entered full screen in between).
+pub(crate) const fn should_run_deferred_zoom(visible: bool, miniaturized: bool, full_screen: bool) -> bool {
+    visible && !miniaturized && !full_screen
+}
+
+/// Defers `-[NSWindow zoom:]` / `performZoom:` to the next main-runloop turn via `run_later` so
+/// winit's active event handler returns before AppKit's `setFrame:display:animate:YES` loop runs
+/// and every intermediate `WindowEvent::Resized` dispatches immediately into `Host::on_resized`.
+fn defer_ns_window_zoom(win: &Retained<NSWindow>, perform: bool) {
+    let weak = Weak::from_retained(win);
+    crate::platform::macos::run_later("window zoom", move || {
+        let Some(win) = weak.load() else { return };
+        let full_screen = win.styleMask().contains(NSWindowStyleMask::FullScreen);
+        if !should_run_deferred_zoom(win.isVisible(), win.isMiniaturized(), full_screen) { return; }
+        if perform { win.performZoom(None); } else { win.zoom(None); }
+    });
+}
+
+fn defer_zoom_if_resizable(window: &Window) -> bool {
+    let Some(win) = ns_window(window) else { return false };
+    let mask = win.styleMask();
+    if !mask.contains(NSWindowStyleMask::Resizable) { return false; }
+    if !mask.contains(NSWindowStyleMask::FullScreen) && window.fullscreen().is_none() {
+        defer_ns_window_zoom(&win, false);
+    }
+    true
+}
+
 /// System Settings › Desktop & Dock › "Double-click a window's title bar to".
 pub fn titlebar_double_click(window: &Window) {
     let action = NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str("AppleActionOnDoubleClick"));
     match double_click_action(action.map(|s| s.to_string()).as_deref(), is_panel(window)) {
         DoubleClickAction::Minimize => window.set_minimized(true),
-        DoubleClickAction::Zoom => window.set_maximized(!window.is_maximized()),
-        DoubleClickAction::None => {}
+        DoubleClickAction::Zoom if !defer_zoom_if_resizable(window) => window.set_maximized(!window.is_maximized()),
+        DoubleClickAction::Zoom | DoubleClickAction::None => {}
     }
+}
+
+/// Toggles maximized / zoomed state on macOS, deferring `-[NSWindow zoom:]` out of winit's active
+/// event handler for resizable windows so intermediate animation frames render synchronously.
+pub fn toggle_maximized(window: &Window) {
+    if is_panel(window) { return; }
+    let maximized = is_maximized(window);
+    if !(maximized || window.enabled_buttons().contains(winit::window::WindowButtons::MAXIMIZE)) { return; }
+    if !defer_zoom_if_resizable(window) { window.set_maximized(!maximized); }
 }
 
 /// Triggers standard macOS window zoom (`-[NSWindow performZoom:]`), falling back to
 /// `-[NSWindow zoom:]` when standard traffic lights are hidden so custom chrome zooms without
-/// AppKit beeping. Returns `false` for adopted panels, borderless or non-resizable windows,
-/// full-screen windows, windows with a disabled zoom button, or off the main thread.
+/// AppKit beeping. Defers the AppKit zoom call to the next main-runloop turn so intermediate
+/// animation steps dispatch immediately outside winit's active event handler. Returns `false` for
+/// adopted panels, borderless or non-resizable windows, full-screen windows, windows with a
+/// disabled zoom button, or off the main thread.
 pub fn zoom(window: &Window) -> bool {
     let Some(_mtm) = MainThreadMarker::new() else { return false };
     if is_panel(window) {
@@ -712,11 +752,11 @@ pub fn zoom(window: &Window) -> bool {
         zoom_button_enabled,
     ) {
         crate::window::handle::MacZoomAction::PerformZoom => {
-            win.performZoom(None);
+            defer_ns_window_zoom(&win, true);
             true
         }
         crate::window::handle::MacZoomAction::Zoom => {
-            win.zoom(None);
+            defer_ns_window_zoom(&win, false);
             true
         }
         crate::window::handle::MacZoomAction::Ignore => false,

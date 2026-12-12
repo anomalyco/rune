@@ -254,6 +254,7 @@ impl Renderer {
             uploads: Default::default(),
             fills: Default::default(),
             device_key: crate::DeviceKey::next(),
+            is_software_adapter: crate::upload::is_software_device_type(adapter_info.device_type),
             max_texture_dim: {
                 let max = limits.max_texture_dimension_2d;
                 rune_image::pixels::limit_side(max);

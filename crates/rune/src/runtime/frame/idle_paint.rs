@@ -170,7 +170,10 @@ impl RuntimeCore {
             && !self.has_pull_video_surface()
             && !self.paint.fast.had_unkeepable_image
             && !self.paint.fast.image_resume_pending
-            && !self.paint.fast.last_build_interaction
+            && (!self.paint.fast.last_build_interaction
+                || (!self.pointer.hover_dirty
+                    && !self.scene.store().running()
+                    && self.frame.queue.is_empty()))
             && !self.paint.videos_active()
             && !self.paint.shader_clocks_active()
             && !self.paint.scale_settling()
@@ -636,6 +639,11 @@ impl RuntimeCore {
             self.paint.fast.pixels_build_skips,
             self.paint.fast.active_shape_splices,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_idle_stamp_for_test(&mut self) {
+        self.paint.fast.clear_idle_stamp();
     }
 }
 

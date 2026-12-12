@@ -248,7 +248,8 @@ pub(crate) use surface::{
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
-    SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim,
+    PresentedSurface, SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size,
+    max_surface_dim,
 };
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(

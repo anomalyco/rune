@@ -56,7 +56,10 @@
 ///
 /// # Where it does nothing
 ///
-/// Ignored on macOS, Linux, web (`wasm32`), iOS, headless runs, overlays, transparent windows
+/// On macOS, synchronous non-live-resize redraws (such as zoom / un-zoom frame animations) are
+/// enabled by default under [`ResizeSync::Auto`] and [`ResizeSync::On`], and [`ResizeSync::Off`]
+/// (or `RUNE_RESIZE_SYNC=0`) opts out to deferred redraws. On Linux, web (`wasm32`), iOS,
+/// headless runs, overlays, transparent windows
 /// (including `WindowBackdrop` and `El::system_material`), `WGPU_DX12_PRESENTATION_SYSTEM=hwnd`,
 /// software/WARP adapters, non-8-bit (HDR) surface formats, and windows still on CPU-first,
 /// handover, or rebinding modes.
@@ -117,7 +120,7 @@ impl ResizeSync {
     }
 
     /// Effective mode for this window, resolving `RUNE_RESIZE_SYNC` over `self`.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn effective(self) -> Self {
         self.resolve(crate::env::var(Self::ENV_VAR).as_deref())
     }
@@ -129,6 +132,14 @@ impl ResizeSync {
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub(crate) const fn is_enabled(self) -> bool {
         matches!(self, Self::On)
+    }
+
+    /// Whether macOS synchronous non-live-resize redraws (such as zoom / un-zoom frame
+    /// animations) are enabled for this effective mode: on for [`Self::Auto`] and [`Self::On`],
+    /// and opted out only for [`Self::Off`].
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn allows_macos_sync_redraw(self) -> bool {
+        !matches!(self, Self::Off)
     }
 }
 

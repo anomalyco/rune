@@ -42,6 +42,18 @@ pub(super) fn is_scroll_safe_layer(inst: &Instance) -> bool {
         && all_finite(inst.fill)
 }
 
+/// Whether `inst` is a stationary enclosing `Kind::Layer` safe to keep matched across a GPU
+/// scroll blit over scrolling descendants: pointwise `Blend::SourceOver` / `BlendMode::Normal`
+/// without explicit isolation (`params[0] == 0.0`), no `El::cache` (`params[3] == 0.0`), and no
+/// circular cutout hole (`radii == [0.0; 4]`).
+#[inline]
+pub(super) fn is_stationary_enclosing_scroll_layer(inst: &Instance) -> bool {
+    is_scroll_safe_layer(inst)
+        && inst.params[3] == 0.0
+        && inst.radii == [0.0; 4]
+        && inst.params[0] == 0.0
+}
+
 /// Expands an axis-aligned instance's `rect ∩ clip` outward by `pad + 1.0` device pixels, clamped
 /// to `size`. Returns `None` on non-finite geometry or negative padding, `Some(None)` when empty.
 #[inline]
@@ -370,7 +382,7 @@ fn max_corner_reach(w: f32, h: f32, radii: [f32; 4]) -> f32 {
 
 /// Decodes conservative clip-edge fade insets `[left, top, right, bottom]` matching `clip.wgsl`.
 #[inline]
-fn clip_fade_inset(fade: [u32; 4]) -> Option<[f32; 4]> {
+pub(super) fn clip_fade_inset(fade: [u32; 4]) -> Option<[f32; 4]> {
     if fade == [0; 4] {
         return Some([0.5; 4]);
     }

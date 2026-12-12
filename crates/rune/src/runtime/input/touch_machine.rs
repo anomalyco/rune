@@ -261,6 +261,21 @@ impl TouchState {
     #[inline]
     pub(super) fn in_select_drag(&self) -> bool { matches!(self, Self::Single(f) if f.mode == Mode::SelectDrag) }
 
+    /// Whether a touch gesture has crossed `TOUCH_SLOP` into active scrolling pan, drag,
+    /// edge-swipe, text-selection drag, or two-finger pinch/pan (false while pending within slop).
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[inline]
+    pub(super) fn is_active_gesture(&self) -> bool {
+        match self {
+            Self::Single(f) => matches!(
+                f.mode,
+                Mode::Pan { .. } | Mode::Drag | Mode::Edge { .. } | Mode::SelectDrag
+            ),
+            Self::TwoFinger(_) => true,
+            Self::Idle | Self::PostPinch(_) | Self::Draining(_) => false,
+        }
+    }
+
     /// Whether lifting the current touch must suppress web DOM focus activation: a long-press
     /// menu (`Mode::Menu`), a hold-drag text selection (`Mode::SelectDrag`), a touch that caught
     /// a coasting/rebounding viewport without pressing, a pending press cancelled by a second

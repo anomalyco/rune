@@ -606,3 +606,251 @@ fn prestep_frame_scopes_embedded_stages_and_isolates_outer_observer() {
         ]
     );
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn android_preacquire_skips_unchanged_action_down_and_subslop_without_reporting_adpf() {
+    use crate::platform::android::perf_hint::{PerfHintAction, PerfHintTracker};
+    use crate::window::{Presented, PresentedSurface};
+    use crate::{ScrollSpec, TouchPhase, col};
+
+    struct SkipState {
+        highlight: bool,
+    }
+
+    struct MockAndroidSkipSurface {
+        rt: Runtime<SkipState>,
+        clock: FrameClock,
+        health: EmbedSurfaceHealth,
+        surface_presented: bool,
+        presented: Option<Presented>,
+        config: wgpu::SurfaceConfiguration,
+        acquires: u32,
+        renders: u32,
+        presents: u32,
+    }
+
+    impl MockAndroidSkipSurface {
+        fn new(start: Instant) -> Self {
+            fn view(s: &SkipState, _: &mut Cx<SkipState>) -> El {
+                let bg = if s.highlight { oklch(0.65, 0.18, 250.0) } else { oklch(0.25, 0.02, 250.0) };
+                col()
+                    .key("list")
+                    .size(360.0, 640.0)
+                    .fill(bg)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..30).map(|i| {
+                        let item_bg = if i % 2 == 0 {
+                            oklch(0.32, 0.03, 250.0)
+                        } else {
+                            oklch(0.28, 0.02, 250.0)
+                        };
+                        el().key(format!("item-{i}")).w_full().h(48.0).fill(item_bg)
+                    }))
+            }
+            let mut rt = Runtime::new(SkipState { highlight: false }, view, (360.0, 640.0), Env::new(true, 2.0));
+            rt.set_system_reduced_motion(true);
+            rt.set_touch_controls(true);
+            rt.wall_start = Some(start);
+            rt.set_srgb_blend(true);
+            Self {
+                rt,
+                clock: FrameClock::new(start),
+                health: EmbedSurfaceHealth::default(),
+                surface_presented: false,
+                presented: None,
+                config: wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    width: 720,
+                    height: 1280,
+                    present_mode: wgpu::PresentMode::Mailbox,
+                    desired_maximum_frame_latency: 2,
+                    alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                    view_formats: vec![],
+                    color_space: Default::default(),
+                },
+                acquires: 0,
+                renders: 0,
+                presents: 0,
+            }
+        }
+    }
+
+    impl EmbedSurface for MockAndroidSkipSurface {
+        type Drawable = u32;
+        type Prepared = u32;
+
+        fn suspended(&self) -> bool { false }
+        fn steps_before_acquire(&self) -> bool { self.surface_presented }
+        fn skips_unchanged_before_acquire(&self) -> bool { self.surface_presented }
+        fn is_unchanged(&mut self, info: &StepInfo) -> bool {
+            crate::platform::android::surface::android_frame_is_unchanged(
+                self.surface_presented,
+                false,
+                false,
+                info.animating,
+                false,
+                false,
+                self.presented.as_ref(),
+                self.rt.core(),
+                &self.config,
+                PresentedSurface::default(),
+            )
+        }
+        fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.health }
+        fn renderer_srgb_blend(&self) -> bool { true }
+        fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }
+        fn reblend(&mut self) -> bool { true }
+        fn acquire(&mut self) -> Acquire<u32> {
+            self.acquires += 1;
+            Acquire::Ready(self.acquires)
+        }
+        fn prepare(&mut self, drawable: u32) -> u32 { drawable }
+        fn compositor_animating(&self) -> bool { false }
+        fn render(&mut self, _prepared: &mut u32, _dt: f64, _update_ms: f64) -> bool {
+            self.renders += 1;
+            false
+        }
+        fn submit_and_present(&mut self, _prepared: u32) -> Instant {
+            self.presents += 1;
+            self.surface_presented = true;
+            Presented::record_surface(
+                &mut self.presented,
+                self.rt.core(),
+                &self.config,
+                PresentedSurface::default(),
+                false,
+            );
+            crate::time::now()
+        }
+        fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore) {
+            (&mut self.clock, self.rt.core_mut())
+        }
+        fn with_driver<R>(&mut self, f: impl FnOnce(&mut FrameClock, &mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
+            let (rt, mut app) = self.rt.split_mut();
+            f(&mut self.clock, rt, &mut app)
+        }
+    }
+
+    let t0 = crate::time::now();
+    let mut surface = MockAndroidSkipSurface::new(t0);
+    let mut perf = PerfHintTracker::new();
+
+    // 1. First frame (surface_presented == false): acquires, draws, presents, and reports to ADPF.
+    let f1 = run_embed_frame_at(&mut surface, Some(t0));
+    assert!(f1.drew, "first frame before presented must draw");
+    assert_eq!((surface.acquires, surface.renders, surface.presents), (1, 1, 1));
+    let f1_fx: Vec<_> = perf
+        .on_frame_complete(t0, f1.drew, 101, Some(202), 1_000_000, 5_000_000, 0, 1_000_000, None, &[])
+        .into_iter()
+        .collect();
+    assert!(f1_fx.iter().any(|a| matches!(a, PerfHintAction::ReportWorkDuration(_))));
+
+    // 2. Idle > 500 ms, then ACTION_DOWN lands on the scroll list with zero visual change:
+    //    ADPF gets NotifyWorkloadIncrease, pre-acquire stepping skips swapchain acquire + render,
+    //    and on_frame_complete is skipped so no 1-2 ms sample poisons PowerHAL.
+    let t_down = t0 + Duration::from_secs(2);
+    let wake_fx: Vec<_> = perf.on_gesture_wake(t_down, 101, Some(202)).into_iter().collect();
+    assert_eq!(wake_fx, vec![PerfHintAction::NotifyWorkloadIncrease { cpu: true, gpu: true }]);
+    let was_gesture = surface.rt.core().touch_gesture_active();
+    surface.rt.touch(1, TouchPhase::Started, 180.0, 320.0, 2.000);
+    assert!(!was_gesture && !surface.rt.core().touch_gesture_active());
+    let f_down = run_embed_frame_at(&mut surface, Some(t_down + Duration::from_millis(4)));
+    assert!(!f_down.drew, "unchanged ACTION_DOWN must skip swapchain acquire & present");
+    assert_eq!((surface.acquires, surface.renders, surface.presents), (1, 1, 1));
+    assert!(
+        perf.on_frame_complete(t_down + Duration::from_millis(5), f_down.drew, 101, Some(202), 2_000_000, 1_200_000, 0, 0, None, &[])
+            .is_empty(),
+        "skipped unchanged frame must not report a short duration to ADPF"
+    );
+
+    // 3. Sub-slop ACTION_MOVE (3 dp): still unchanged -> still zero acquire/render/ADPF report.
+    let t_sub = t_down + Duration::from_millis(16);
+    surface.rt.touch(1, TouchPhase::Moved, 180.0, 317.0, 2.016);
+    assert!(!surface.rt.core().touch_gesture_active());
+    let f_sub = run_embed_frame_at(&mut surface, Some(t_sub));
+    assert!(!f_sub.drew, "sub-slop unchanged move must skip swapchain acquire & present");
+    assert_eq!((surface.acquires, surface.renders, surface.presents), (1, 1, 1));
+
+    // 4. Crossing touch slop into active pan: triggers on_gesture_start (NOT locked out by ACTION_DOWN),
+    //    visually scrolls the list, acquires, draws, and reports duration to ADPF.
+    let t_pan = t_down + Duration::from_millis(32);
+    let pre_pan = surface.rt.core().touch_gesture_active();
+    surface.rt.touch(1, TouchPhase::Moved, 180.0, 290.0, 2.032);
+    assert!(!pre_pan && surface.rt.core().touch_gesture_active());
+    let pan_fx: Vec<_> = perf.on_gesture_start(t_pan, 101, Some(202)).into_iter().collect();
+    assert_eq!(pan_fx, vec![PerfHintAction::NotifyWorkloadIncrease { cpu: true, gpu: true }]);
+    let f_pan = run_embed_frame_at(&mut surface, Some(t_pan + Duration::from_millis(2)));
+    assert!(f_pan.drew, "real pan frame with visual scroll delta must acquire and draw");
+    assert_eq!((surface.acquires, surface.renders, surface.presents), (2, 2, 2));
+    let pan_done_fx: Vec<_> = perf
+        .on_frame_complete(t_pan + Duration::from_millis(6), f_pan.drew, 101, Some(202), 3_000_000, 4_000_000, 0, 1_000_000, None, &[])
+        .into_iter()
+        .collect();
+    assert!(pan_done_fx.iter().any(|a| matches!(a, PerfHintAction::ReportWorkDuration(_))));
+
+    // 5. Any visual state change (or pending capture) still draws normally after presented == true.
+    surface.rt.update(|s, _| s.highlight = true);
+    let f_vis = run_embed_frame_at(&mut surface, Some(t_pan + Duration::from_millis(16)));
+    assert!(f_vis.drew, "visual state change must acquire and draw");
+    assert_eq!((surface.acquires, surface.renders, surface.presents), (3, 3, 3));
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn android_frame_is_unchanged_rejects_animating_repaints_async_shaders_and_captures() {
+    use crate::platform::android::surface::android_frame_is_unchanged;
+    use crate::window::{Presented, PresentedSurface};
+
+    let t0 = crate::time::now();
+    let mut rt = Runtime::new(
+        false,
+        |alt: &bool, _: &mut Cx<bool>| {
+            let fill = if *alt { oklch(0.7, 0.16, 140.0) } else { oklch(0.3, 0.04, 240.0) };
+            el().key("card").size(120.0, 80.0).fill(fill)
+        },
+        (120.0, 80.0),
+        Env::new(true, 2.0),
+    );
+    rt.wall_start = Some(t0);
+    rt.frame(0.0);
+    let cfg = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        width: 240,
+        height: 160,
+        present_mode: wgpu::PresentMode::Mailbox,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let ps = PresentedSurface::default();
+    let mut presented = None;
+    Presented::record_surface(&mut presented, rt.core(), &cfg, ps, false);
+
+    // Baseline resting identical frame skips cleanly.
+    assert!(android_frame_is_unchanged(true, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+
+    // Must never skip when surface is unpresented, has compositor, GPU is lost, animating, or async shaders pending/settled.
+    assert!(!android_frame_is_unchanged(false, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+    assert!(!android_frame_is_unchanged(true, true, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+    assert!(!android_frame_is_unchanged(true, false, true, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+    assert!(!android_frame_is_unchanged(true, false, false, true, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+    assert!(!android_frame_is_unchanged(true, false, false, false, true, false, presented.as_ref(), rt.core(), &cfg, ps));
+    assert!(!android_frame_is_unchanged(true, false, false, false, false, true, presented.as_ref(), rt.core(), &cfg, ps));
+
+    // Pending frame capture must never skip.
+    rt.update(|_, tx| tx.capture_frame(|_: &mut bool, _, _| {}));
+    assert!(!android_frame_is_unchanged(true, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+    let _ = rt.core_mut().take_frame_captures();
+    rt.frame(0.0);
+    assert!(android_frame_is_unchanged(true, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+
+    // Real visual repaint (paint_count + instance fill change) must never skip.
+    let paints_before = rt.core().paint_count();
+    rt.update(|alt, _| *alt = true);
+    assert!(!android_frame_is_unchanged(true, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+    rt.frame(0.0);
+    assert!(rt.core().paint_count() > paints_before);
+    assert!(!android_frame_is_unchanged(true, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+}

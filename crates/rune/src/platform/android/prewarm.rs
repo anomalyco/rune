@@ -16,6 +16,38 @@ pub(crate) use slot::PrewarmSlot;
 /// `srgb_blend = true` -> `Rgba8Unorm` blend target).
 pub(crate) const DEFAULT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Resolves the effective [`crate::PrewarmEffects`] for an Android renderer attached to an adapter.
+///
+/// - Software CPU adapters (`DeviceType::Cpu`, e.g. SwiftShader) always skip speculative effect
+///   prewarming (`PrewarmEffects::NONE`), matching desktop `host_prewarm_effects`.
+/// - Apps that explicitly configured `App::prewarm_effects` / `WindowSpec::prewarm_effects`
+///   (including explicit opt-out via `false` / `PrewarmEffects::NONE`) keep their explicit choice
+///   on non-CPU adapters.
+/// - On Android hardware Vulkan (`Backend::Vulkan`, non-`Cpu`) when the app did not explicitly
+///   configure `prewarm_effects`, defaults to `PrewarmEffects::ALL` so `Isolation`, `Affine`,
+///   `Mask`, `LayerBlur`, `BlurAtlas`, `ScrollFadeBlur`, and `BackdropBlur` warm off-thread after
+///   Frame 1 before startup `ShaderModule`s drop.
+/// - GLES fallback (`Backend::Gl`) preserves `requested` to avoid single-context EGL contention.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) const fn resolve_android_prewarm_effects(
+    requested: crate::PrewarmEffects,
+    explicit: bool,
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+) -> crate::PrewarmEffects {
+    if matches!(device_type, wgpu::DeviceType::Cpu) {
+        return crate::PrewarmEffects::NONE;
+    }
+    if explicit || !requested.is_empty() {
+        return requested;
+    }
+    if matches!(backend, wgpu::Backend::Vulkan) {
+        crate::PrewarmEffects::ALL
+    } else {
+        requested
+    }
+}
+
 /// Whether Android `App::run` should start `embed::prewarm()` before `surfaceCreated`.
 pub(crate) fn should_auto_prewarm(
     cpu_first: crate::CpuFirst,

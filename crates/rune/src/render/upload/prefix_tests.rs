@@ -692,11 +692,16 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     rig.step_tail(dt, "v3");
     assert_eq!(rig.render_and_check("post-atlas").1.prefix_hits, 1);
 
-    // 2. Image atlas epoch bump (`Pixels::update_rects`).
+    // 2. In-place `Pixels::update_rects` preserves `image_structural_gen` (prefix HITS with exact
+    //    updated pixels), while a structural image epoch bump rejects cleanly.
     let updated_rgba = [240u8, 80, 40, 255].repeat(144);
     badge_fast.update_rects(12, 12, &updated_rgba, &[[0, 0, 12, 12]]);
     badge_ref.update_rects(12, 12, &updated_rgba, &[[0, 0, 12, 12]]);
     rig.step_tail(dt, "v4");
+    let (_, inplace_stats) = rig.render_and_check("image in-place");
+    assert_eq!((inplace_stats.prefix_hits, inplace_stats.prefix_fallbacks), (1, 0));
+    rig.step_tail(dt, "v4b");
+    rig.fast.layers.bump_image_structural_gen();
     let (_, img_stats) = rig.render_and_check("image bump");
     assert_eq!(
         (

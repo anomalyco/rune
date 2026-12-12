@@ -454,9 +454,11 @@ mod tests {
         renderer.submit(&gpu.queue, encoder);
         assert_eq!(rt.core().text.atlas.outlines.support(), Support::Drawn);
         assert_eq!(rt.core().text.atlas.backing(), AtlasBacking::Gpu);
-        if !cfg!(target_vendor = "apple") {
+        if !cfg!(target_vendor = "apple") && !renderer.core.is_software_adapter() {
             assert_eq!(rt.core().text.atlas.outlines.backing(), OutlineBacking::Gpu);
             assert_eq!(rt.core().text.atlas.outlines.cpu_texel_bytes(), 0);
+        } else if renderer.core.is_software_adapter() {
+            assert_eq!(rt.core().text.atlas.outlines.backing(), OutlineBacking::Cpu);
         }
     }
 

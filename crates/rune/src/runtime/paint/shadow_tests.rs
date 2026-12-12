@@ -764,3 +764,178 @@ fn crisp_banded_shadows_match_unbanded_cpu_boot_pixels_byte_for_byte() {
     };
     assert_eq!(paint(&rt.instances), paint(&unbanded), "banded crisp shadows must match unbanded bytes identically");
 }
+
+#[test]
+fn own_round_preserves_opaque_caster_guards_ancestor_tighter_bounds_and_larger_radii() {
+    let box_rect = [40.0, 40.0, 400.0, 300.0];
+    let box_edges = [40.0, 40.0, 440.0, 340.0];
+
+    // No rounded clip at all -> opaque caster preserved.
+    assert!(super::own_round_preserves_opaque_caster(box_rect, [16.0; 4], None, None));
+
+    // Matching own circular, continuous, per-corner, or smaller clip radii -> opaque caster preserved.
+    assert!(super::own_round_preserves_opaque_caster(box_rect, [16.0; 4], None, Some((box_edges, [16.0; 4]))));
+    assert!(super::own_round_preserves_opaque_caster(box_rect, [-16.0; 4], None, Some((box_edges, [-16.0; 4]))));
+    assert!(super::own_round_preserves_opaque_caster(
+        box_rect,
+        [16.0, 16.0, 0.0, 0.0],
+        None,
+        Some((box_edges, [16.0, 16.0, 0.0, 0.0])),
+    ));
+    assert!(super::own_round_preserves_opaque_caster(box_rect, [16.0; 4], None, Some((box_edges, [8.0; 4]))));
+
+    // Larger clip radius, mismatched curve sign, tighter mask rect, or ancestor rounded clip -> fallback.
+    assert!(!super::own_round_preserves_opaque_caster(box_rect, [8.0; 4], None, Some((box_edges, [20.0; 4]))));
+    assert!(!super::own_round_preserves_opaque_caster(box_rect, [16.0; 4], None, Some((box_edges, [-16.0; 4]))));
+    assert!(!super::own_round_preserves_opaque_caster(
+        box_rect,
+        [16.0; 4],
+        None,
+        Some(([44.0, 40.0, 440.0, 340.0], [16.0; 4])),
+    ));
+    assert!(!super::own_round_preserves_opaque_caster(
+        box_rect,
+        [16.0; 4],
+        Some(([0.0, 0.0, 480.0, 380.0], [24.0; 4])),
+        Some((box_edges, [16.0; 4])),
+    ));
+}
+
+#[test]
+fn self_clipped_opaque_rounded_sheet_bands_outer_shadows_and_tighter_ancestor_falls_back() {
+    const BLURRED: Shadow = Shadow {
+        x: 0.0,
+        y: 12.0,
+        blur: 32.0,
+        spread: 0.0,
+        color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.35 },
+        inset: false,
+    };
+    const CRISP_TOP: Shadow = Shadow {
+        x: 0.0,
+        y: -0.5,
+        blur: 0.0,
+        spread: 0.0,
+        color: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 },
+        inset: false,
+    };
+    let fill = Color { r: 0.14, g: 0.16, b: 0.20, a: 1.0 };
+
+    // 1. Self-clipped opaque rounded sheet emits 4 thin exterior shadow bands (both circular and
+    //    per-corner continuous corners).
+    for continuous in [false, true] {
+        let mut rt = Runtime::new(
+            (continuous, fill),
+            |&(continuous, fill), _: &mut Cx<(bool, Color)>| {
+                let mut sheet = el()
+                    .absolute(40.0, 40.0)
+                    .size(400.0, 300.0)
+                    .fill(fill)
+                    .box_shadow(BLURRED);
+                sheet = if continuous {
+                    sheet
+                        .corners([16.0, 16.0, 0.0, 0.0])
+                        .continuous_corners()
+                        .clip_corners([16.0, 16.0, 0.0, 0.0])
+                } else {
+                    sheet.radius(16.0).clip_rounded(16.0)
+                };
+                el().size(480.0, 380.0).child(sheet)
+            },
+            (480.0, 380.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let sh = shadows_of(&rt.instances, KIND_SHADOW);
+        assert_eq!(sh.len(), 4, "continuous={continuous}: self-clipped opaque rounded sheet must emit 4 shadow bands");
+        assert!(sh.iter().all(|q| q.uv[2] < 0.0), "continuous={continuous}: all 4 shadow bands must carry uv.z < 0");
+    }
+
+    // 2. Crisp offset shadow on a self-clipped opaque rounded sheet bands into 4 quads and matches
+    //    unbanded CPU pixels byte-for-byte.
+    let mut rt_crisp = Runtime::new(
+        fill,
+        |&fill, _: &mut Cx<Color>| {
+            el().size(240.0, 200.0)
+                .fill(Color { r: 0.04, g: 0.05, b: 0.07, a: 1.0 })
+                .child(
+                    el().absolute(30.0, 24.0)
+                        .size(180.0, 150.0)
+                        .radius(10.0)
+                        .clip_rounded(10.0)
+                        .fill(fill)
+                        .box_shadow(CRISP_TOP),
+                )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_crisp.frame(0.0);
+    let banded_crisp = rt_crisp.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
+    assert_eq!(banded_crisp, 4, "crisp offset shadow on self-clipped opaque rounded sheet must emit 4 bands");
+    let mut unbanded = Vec::with_capacity(rt_crisp.instances.len());
+    for &inst in &rt_crisp.instances {
+        if inst.params[1] == KIND_RECT && inst.uv[2] < 0.0 {
+            let whole = Instance { uv: [0.0; 4], ..inst };
+            if unbanded.last().is_none_or(|prev| bytemuck::bytes_of(prev) != bytemuck::bytes_of(&whole)) {
+                unbanded.push(whole);
+            }
+        } else {
+            unbanded.push(inst);
+        }
+    }
+    let paint_cpu = |insts: &[Instance]| {
+        let mut bgra = vec![0u8; 240 * 200 * 4];
+        let scene = CpuScene::new(insts, &rt_crisp.text.atlas, &rt_crisp.images, (240, 200), rt_crisp.clear_color());
+        assert_eq!(scene.needs_gpu(), None);
+        cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, 240, 200), 1).expect("cpu_boot paints");
+        bgra
+    };
+    assert_eq!(
+        paint_cpu(&rt_crisp.instances),
+        paint_cpu(&unbanded),
+        "banded self-clipped rounded sheet shadow must match unbanded CPU pixels byte-for-byte",
+    );
+
+    // 3. Larger own clip radius than box radius falls back to 1 unbanded shadow quad.
+    let mut rt_larger = Runtime::new(
+        fill,
+        |&fill, _: &mut Cx<Color>| {
+            el().size(480.0, 380.0).child(
+                el().absolute(40.0, 40.0)
+                    .size(400.0, 300.0)
+                    .radius(4.0)
+                    .clip_corners([24.0; 4])
+                    .fill(fill)
+                    .box_shadow(BLURRED),
+            )
+        },
+        (480.0, 380.0),
+        Env::new(true, 1.0),
+    );
+    rt_larger.frame(0.0);
+    let larger_sh = shadows_of(&rt_larger.instances, KIND_SHADOW);
+    assert_eq!(larger_sh.len(), 1, "larger own clip radius than box radius must stay unbanded");
+    assert_eq!(larger_sh[0].uv, [0.0; 4]);
+
+    // 4. Panel clipped by an enclosing ancestor rounded clip keeps the unbanded fallback.
+    let mut rt_anc = Runtime::new(
+        fill,
+        |&fill, _: &mut Cx<Color>| {
+            col().size(480.0, 380.0).clip_rounded(24.0).child(
+                el().absolute(0.0, 0.0)
+                    .size(400.0, 300.0)
+                    .radius(16.0)
+                    .clip_rounded(16.0)
+                    .fill(fill)
+                    .box_shadow(BLURRED),
+            )
+        },
+        (480.0, 380.0),
+        Env::new(true, 1.0),
+    );
+    rt_anc.frame(0.0);
+    let anc_sh = shadows_of(&rt_anc.instances, KIND_SHADOW);
+    assert_eq!(anc_sh.len(), 1, "panel under enclosing ancestor rounded clip must keep unbanded fallback");
+    assert_eq!(anc_sh[0].uv, [0.0; 4]);
+}

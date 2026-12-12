@@ -712,7 +712,7 @@ fn report_android_backend_fallback_emits_degraded_gpu_adapter_fallback_diagnosti
 
 #[test]
 fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_opt_out() {
-    use super::resolve_android_prewarm_effects;
+    use crate::platform::android::prewarm::resolve_android_prewarm_effects;
     use crate::PrewarmEffects;
     use wgpu::{Backend, DeviceType};
 
@@ -840,4 +840,14 @@ fn android_page_entry_preserves_prewarm_effects_and_prewarm_shaders() {
     );
     assert_eq!(overridden.0.prewarm_effects(), (PrewarmEffects::BACKDROP_BLUR, true));
     assert_eq!(overridden.0.prewarm_shaders(), &[shader_b]);
+}
+
+#[test]
+fn can_skip_unchanged_before_acquire_requires_presented_non_compositor_healthy_surface() {
+    use super::can_skip_unchanged_before_acquire;
+
+    assert!(!can_skip_unchanged_before_acquire(false, false, false), "first frame before presented must draw");
+    assert!(can_skip_unchanged_before_acquire(true, false, false), "steady-state UI surface may skip unchanged frames");
+    assert!(!can_skip_unchanged_before_acquire(true, true, false), "custom compositor always draws");
+    assert!(!can_skip_unchanged_before_acquire(true, false, true), "lost GPU must not skip");
 }

@@ -87,6 +87,12 @@ pub(crate) trait EmbedSurface {
     /// so CPU layout/paint overlaps drawable-pool backpressure and in-frame blend or `COPY_SRC`
     /// switches reconfigure before a single acquisition.
     fn steps_before_acquire(&self) -> bool { false }
+    /// Whether this surface steps the runtime before acquiring a drawable (`Gate::QuietTimer`)
+    /// and skips swapchain acquisition + presentation when [`Self::is_unchanged`] returns `true`.
+    fn skips_unchanged_before_acquire(&self) -> bool { false }
+    /// Whether the just-stepped pre-acquire frame produced zero visual change and can skip
+    /// swapchain acquisition and presentation cleanly.
+    fn is_unchanged(&mut self, _info: &StepInfo) -> bool { false }
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth;
     fn renderer_srgb_blend(&self) -> bool;
     fn rt_srgb_blend(&self) -> bool;
@@ -140,12 +146,45 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         }
         let (_, rt) = self.surface.clock_and_rt_mut();
         let _ = rt.follow_font_families();
-        if self.surface.steps_before_acquire()
-            && *self.surface.surface_health_mut() != EmbedSurfaceHealth::GaveUp
-        {
-            return Gate::PreStepped(self.step_runtime());
+        if *self.surface.surface_health_mut() != EmbedSurfaceHealth::GaveUp {
+            if self.surface.skips_unchanged_before_acquire() && !self.needs_reblend() {
+                return Gate::QuietTimer;
+            }
+            if self.surface.steps_before_acquire() {
+                return Gate::PreStepped(self.step_runtime());
+            }
         }
         Gate::Draw
+    }
+
+    #[inline]
+    fn step_quiet(&mut self) -> StepInfo {
+        self.step_runtime()
+    }
+
+    #[inline]
+    fn is_unchanged(&mut self, info: &StepInfo) -> bool {
+        !self.needs_reblend() && self.surface.is_unchanged(info)
+    }
+
+    #[inline]
+    fn on_unchanged(&mut self, info: &StepInfo) {
+        let t0 = self.t0.unwrap_or_else(crate::time::now);
+        let comp_animating = self.surface.compositor_animating();
+        let (_, rt) = self.surface.clock_and_rt_mut();
+        let keep_ticking = info.animating
+            || comp_animating
+            || rt.stale()
+            || rt.has_pending_input()
+            || rt.has_pending_frame_captures()
+            || rt.live_pending()
+            || rt.text.async_fallbacks_ready();
+        self.summary = FrameSummary {
+            drew: false,
+            animating: keep_ticking,
+            wake_after_secs: wake_after_secs(rt),
+            cpu_us: t0.elapsed().as_micros() as u64,
+        };
     }
 
     #[inline]
@@ -550,6 +589,7 @@ impl EmbedDamage {
         let dirty_images = rt.images.dirty_images();
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
         let prefix_proof = rt.upload_prefix_proof(false);
+        rt.note_upload_prefix_submitted(rt.paint_count(), prefix_proof, rt.instances.len());
         renderer.next_instances_with_prefix(rt.paint_count(), None, prefix_proof, &rt.instances);
         renderer.arm_for_compositor(false);
         let in_place = !target.has_alpha

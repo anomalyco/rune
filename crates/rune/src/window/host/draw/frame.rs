@@ -1,6 +1,42 @@
 use super::*;
 use super::quiet::loop_step;
 
+/// Whether `WindowFrame::before_acquire` should hold `PresentFlag::live` on macOS.
+///
+/// Driven strictly by AppKit's live-resize state (`!hidden && in_live_resize`): an ordinary
+/// redraw (`resizing == false`) firing mid-drag preserves live-resize transaction ownership until
+/// `NSWindowDidEndLiveResizeNotification`, while non-live synchronous redraws (zoom / scale
+/// change, where `in_live_resize == false`) never arm `PresentFlag::live`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::window) const fn macos_live_resize_transaction(
+    hidden: bool,
+    in_live_resize: bool,
+) -> bool {
+    !hidden && in_live_resize
+}
+
+/// RAII re-entrancy guard for [`Host::draw_with`], ensuring nested or unwinding draws never
+/// corrupt frame-stage state or double-acquire a drawable.
+pub(super) struct DrawGuard<'a> {
+    pub(super) host: &'a mut Host,
+}
+
+impl<'a> DrawGuard<'a> {
+    pub(super) fn enter(host: &'a mut Host) -> Option<Self> {
+        if host.in_draw {
+            return None;
+        }
+        host.in_draw = true;
+        Some(Self { host })
+    }
+}
+
+impl Drop for DrawGuard<'_> {
+    fn drop(&mut self) {
+        self.host.in_draw = false;
+    }
+}
+
 impl FrameHost for WindowFrame<'_> {
     type Drawable = wgpu::SurfaceTexture;
     type Prepared = PreparedWindowFrame;
@@ -344,7 +380,10 @@ impl FrameHost for WindowFrame<'_> {
             return;
         };
         #[cfg(target_os = "macos")]
-        l.set_live_resize(self.resizing && self.state.live_resize);
+        {
+            let in_live_resize = crate::platform::macos::in_live_resize(&l.window);
+            l.set_live_resize(macos_live_resize_transaction(self.state.hidden, in_live_resize));
+        }
         // Acquire before latching live values so a drawable wait cannot age the input.
         l.backoff_step(BackoffEvent::Lapsed);
         #[cfg(target_os = "macos")]

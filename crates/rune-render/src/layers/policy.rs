@@ -299,7 +299,8 @@ pub fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool) {
                     let hole = if cache { [0.0; 4] } else { i.radii };
                     plus_lighter |= additive;
                     blur |= sigma > 0.0;
-                    isolation |= !blend_mode.is_normal()
+                    isolation |= i.layer_isolated()
+                        || !blend_mode.is_normal()
                         || spec_isolates(
                             cache,
                             shader,

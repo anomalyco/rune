@@ -1,5 +1,5 @@
 use crate::{Cx, El, Env, HelpLook, Runtime, col, el};
-use super::{Delays, Effect, Event, Over, REST_SLOP, Target, Tip, step};
+use super::{Delays, Effect, Event, Over, OverRef, REST_SLOP, Target, TargetRef, Tip, step};
 
 fn wide_row_view(_: &(), cx: &mut Cx<()>) -> El {
     cx.help_look(HelpLook::system(true).delay(0.5));
@@ -241,4 +241,118 @@ fn a_scroll_hides_the_tooltip_at_once_while_a_press_or_key_fades_it_out() {
     rt.wheel(50.0, 30.0, -40.0);
     rt.frame(1.0 / 120.0);
     assert!(rt.core().pointer.help.leaving.is_none(), "a scroll drops a tooltip still fading out");
+}
+
+#[test]
+fn target_matches_and_over_ref_into_owned_preserve_paths_and_links() {
+    let node_target = Target { path: "root/row".into(), link: None };
+    let link0 = Target { path: "root/row".into(), link: Some(0) };
+    let link1 = Target { path: "root/row".into(), link: Some(1) };
+
+    let node_ref = TargetRef::from_target(&node_target);
+    let link0_ref = TargetRef::from_target(&link0);
+    let link1_ref = TargetRef::from_target(&link1);
+
+    assert!(node_target.matches(node_ref));
+    assert!(!node_target.matches(link0_ref));
+    assert!(link0.matches(link0_ref));
+    assert!(!link0.matches(link1_ref));
+    assert!(!link0.matches(TargetRef { path: "root/other", link: Some(0) }));
+
+    assert_eq!(OverRef::Away.into_owned(), Over::Away);
+    assert_eq!(OverRef::Nothing.into_owned(), Over::Nothing);
+    assert_eq!(OverRef::Help(link0_ref, (12.0, 24.0)).into_owned(), Over::Help(link0.clone(), (12.0, 24.0)));
+    assert_eq!(OverRef::Covered(node_ref).into_owned(), Over::Covered(node_target.clone()));
+    assert_eq!(OverRef::Focused(link1_ref).into_owned(), Over::Focused(link1.clone()));
+    assert_eq!(OverRef::Forced(node_ref).into_owned(), Over::Forced(node_target));
+}
+
+#[test]
+fn help_changes_and_over_ref_match_element_link_forced_and_suppressed_transitions() {
+    #[derive(Default)]
+    struct State {
+        forced: bool,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.5));
+        let links = crate::text("alpha beta plain")
+            .key("links")
+            .font(crate::TextStyle::new(14.0, 400.0).lh(20.0))
+            .link(crate::Link::new(0..5, "a").help("Alpha tip"))
+            .link(crate::Link::new(6..10, "b").help("Beta tip"))
+            .link(crate::Link::new(11..16, "plain"))
+            .on_link(|_: &mut State, _, _| {});
+        col()
+            .size(400.0, 200.0)
+            .child(el().key("row-a").size(160.0, 30.0).help("Row A tip").help_open(s.forced))
+            .child(el().key("row-b").size(160.0, 30.0).help("Row B tip"))
+            .child(links)
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Idle pointer over empty space: OverRef::Nothing and no help change.
+    assert!(!rt.observe_pointer(350.0, 180.0));
+    assert_eq!(rt.core().help_over_ref().0, OverRef::Nothing);
+    assert!(!rt.core().help_changes());
+
+    // Enter row-a: help_changes detects the transition into Waiting; settling opens tooltip.
+    assert!(rt.observe_pointer(40.0, 15.0));
+    assert!(matches!(rt.core().help_over_ref().0, OverRef::Help(t, _) if t.path.ends_with("row-a") && t.link.is_none()));
+    assert!(rt.core().help_changes());
+    rt.frame(0.01);
+    assert!(!rt.core().help_changes());
+    rt.frame(0.50);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Row A tip"));
+    assert!(!rt.observe_pointer(60.0, 15.0), "staying inside open row-a keeps help_changes quiet");
+
+    // Dismissing suppresses row-a; staying on row-a stays quiet, switching to row-b wakes.
+    rt.core_mut().dismiss_help();
+    assert!(!rt.core().help_changes());
+    assert!(rt.observe_pointer(40.0, 45.0), "moving from suppressed row-a to row-b changes help target");
+    assert!(matches!(rt.core().help_over_ref().0, OverRef::Help(t, _) if t.path.ends_with("row-b") && t.link.is_none()));
+    rt.frame(0.01);
+    rt.frame(0.50);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Row B tip"));
+
+    // Link targets on the same text node carry distinct link indices in OverRef / help_changes.
+    let links_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("links")).expect("links node");
+    let boxes = rt.link_boxes(links_i, rt.drawn_box(links_i));
+    let box_for = |idx: usize| boxes.iter().find(|&&(k, _)| k == idx).expect("link box").1;
+    let a = box_for(0);
+    let b = box_for(1);
+    let plain = box_for(2);
+
+    let (ax, ay) = ((a[0] + a[2]) * 0.5, (a[1] + a[3]) * 0.5);
+    assert!(rt.observe_pointer(ax, ay), "entering link 0 wakes help");
+    assert!(matches!(rt.core().help_over_ref().0, OverRef::Help(t, _) if t.link == Some(0)));
+    assert!(rt.core().help_changes());
+    rt.frame(0.01);
+    rt.frame(0.50);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Alpha tip"));
+    assert!(!rt.core().help_changes());
+
+    let (bx, by) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
+    assert!(rt.observe_pointer(bx, by), "switching from link 0 to link 1 on same node wakes help");
+    assert!(matches!(rt.core().help_over_ref().0, OverRef::Help(t, _) if t.link == Some(1)));
+    assert!(rt.core().help_changes());
+    rt.frame(0.01);
+    rt.frame(0.50);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Beta tip"));
+
+    let (px, py) = ((plain[0] + plain[2]) * 0.5, (plain[1] + plain[3]) * 0.5);
+    assert!(rt.observe_pointer(px, py), "moving onto a link without help clears the tooltip target");
+    assert_eq!(rt.core().help_over_ref().0, OverRef::Nothing);
+    assert!(rt.core().help_changes());
+    rt.frame(0.01);
+    assert!(rt.help_tooltip().is_none());
+
+    // Forced help (`help_open(true)`) reports OverRef::Forced and settles quietly once open.
+    rt.update(|s, _| s.forced = true);
+    rt.frame(0.01);
+    assert!(matches!(rt.core().help_over_ref().0, OverRef::Forced(t) if t.path.ends_with("row-a") && t.link.is_none()));
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Row A tip"));
+    assert!(!rt.core().help_changes());
 }

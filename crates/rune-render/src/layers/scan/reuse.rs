@@ -57,6 +57,26 @@ impl Layers {
         self.scroll_fade_blur.invalidate_image_reuse();
     }
 
+    /// Advances only `image_structural_gen` when a structural image-atlas page mutation
+    /// (drop, unbind, resize/recreate, compaction, relocation, or ring rotation) already updates
+    /// per-page `image_content_gen` separately.
+    #[inline]
+    pub fn bump_image_structural_gen_only(&mut self) {
+        self.image_structural_gen = self.image_structural_gen.wrapping_add(1);
+        if self.image_structural_gen == 0 {
+            self.image_structural_gen = 1;
+        }
+    }
+
+    /// Bumps both `image_structural_gen` and `image_content_gen` when the image atlas undergoes a
+    /// structural mutation (page drop, unbind, resize/recreate, compaction, relocation, clear, or
+    /// prune) that invalidates existing UVs or bind groups.
+    #[inline]
+    pub fn bump_image_structural_gen(&mut self) {
+        self.bump_image_structural_gen_only();
+        self.bump_image_content_gen();
+    }
+
     #[inline]
     pub fn invalidate_all_render_reuse(&mut self) {
         for t in self.targets.iter_mut().flatten() {
