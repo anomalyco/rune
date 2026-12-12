@@ -423,6 +423,8 @@ impl Running {
         if web_math::viewport_keyboard::should_follow_caret_on_surface_resize(
             prev_h,
             viewport.1,
+            self.input.embedded_viewport,
+            hover_none(),
             self.app.rt().web_has_text_proxy_focus(),
             self.input.viewport_kb.is_keyboard_resized(),
         ) {

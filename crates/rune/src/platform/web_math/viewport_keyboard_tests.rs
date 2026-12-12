@@ -585,51 +585,132 @@ fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_fiel
 }
 
 #[test]
-fn should_follow_caret_on_surface_resize_tracks_focused_viewport_shrinks() {
-    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, false, true));
-    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, false, false));
-    assert!(should_follow_caret_on_surface_resize(780.0, 460.0, true, true));
-    assert!(should_follow_caret_on_surface_resize(780.0, 460.0, true, false));
-    assert!(!should_follow_caret_on_surface_resize(780.0, 779.5, true, true));
-    assert!(!should_follow_caret_on_surface_resize(460.0, 780.0, true, true));
-    assert!(!should_follow_caret_on_surface_resize(460.0, 460.0, true, true));
-    assert!(should_follow_caret_on_surface_resize(0.0, 460.0, true, true));
-    assert!(!should_follow_caret_on_surface_resize(0.0, 460.0, true, false));
-    assert!(!should_follow_caret_on_surface_resize(780.0, 0.0, true, true));
-    assert!(!should_follow_caret_on_surface_resize(f32::NAN, 460.0, true, true));
+fn should_follow_caret_on_surface_resize_tracks_mobile_keyboard_shrinks_only() {
+    // Ordinary desktop resizes (`hover_none == false`) and embedded canvases never trigger.
+    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, false, false, true, true));
+    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, false, false, true, false));
+    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, true, true, true, true));
+
+    // Mobile (`!embedded && hover_none`) requires both text focus and active keyboard resize.
+    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, false, true, false, true));
+    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, false, true, true, false));
+    assert!(should_follow_caret_on_surface_resize(780.0, 460.0, false, true, true, true));
+    assert!(!should_follow_caret_on_surface_resize(780.0, 779.5, false, true, true, true));
+    assert!(!should_follow_caret_on_surface_resize(460.0, 780.0, false, true, true, true));
+    assert!(!should_follow_caret_on_surface_resize(460.0, 460.0, false, true, true, true));
+    assert!(should_follow_caret_on_surface_resize(0.0, 460.0, false, true, true, true));
+    assert!(!should_follow_caret_on_surface_resize(0.0, 460.0, false, true, true, false));
+    assert!(!should_follow_caret_on_surface_resize(780.0, 0.0, false, true, true, true));
+    assert!(!should_follow_caret_on_surface_resize(f32::NAN, 460.0, false, true, true, true));
 }
 
 #[test]
-fn overlay_keyboard_growth_sets_caret_follow_in_applied_result() {
-    let (mut rt, _, _) = mobile_runtime((390.0, 699.0));
+fn subthreshold_repeat_desktop_resize_and_unfocused_or_retracting_overlay_skip_caret_follow() {
+    let (mut rt, _, _) = mobile_runtime((390.0, 780.0));
     let mut kb = WebViewportKeyboard::default();
     rt.frame(0.0);
 
+    // Subthreshold animated `resizes-content` shrink (780 -> 720) follows once, then repeated
+    // identical 720 samples do NOT re-trigger while baseline stays retained at 780.
     let init = apply_web_viewport(
         rt.core_mut(),
         &mut kb,
-        sample(390.0, 699.0, 844.0, Some([0.0, 699.0, 699.0]), true, true),
+        sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, true),
     );
     assert!(!init.caret_follow);
 
-    let open = apply_web_viewport(
+    let sub1 = apply_web_viewport(
         rt.core_mut(),
         &mut kb,
-        sample(390.0, 699.0, 800.0, Some([0.0, 389.0, 699.0]), true, true),
+        sample(390.0, 720.0, 720.0, Some([0.0, 720.0, 720.0]), true, true),
     );
-    assert!(open.caret_follow, "overlay keyboard growth must flag caret_follow regardless of lvh");
-    assert!(open.has_visual_band);
+    assert!(sub1.caret_follow, "first subthreshold mobile keyboard shrink follows caret");
 
-    let taller = apply_web_viewport(
+    let sub_repeat = apply_web_viewport(
         rt.core_mut(),
         &mut kb,
+        sample(390.0, 720.0, 720.0, Some([0.0, 720.0, 720.0]), true, true),
+    );
+    assert!(
+        !sub_repeat.caret_follow,
+        "repeated identical subthreshold sample must not count as additional shrinkage"
+    );
+
+    let crossed = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 660.0, 660.0, Some([0.0, 660.0, 660.0]), true, true),
+    );
+    assert!(crossed.caret_follow);
+    assert!(kb.is_keyboard_resized());
+
+    // Desktop (`hover_none == false`) window shrink with focus must NOT trigger caret_follow.
+    let mut desktop_kb = WebViewportKeyboard::default();
+    apply_web_viewport(
+        rt.core_mut(),
+        &mut desktop_kb,
+        sample(1280.0, 900.0, 900.0, Some([0.0, 900.0, 900.0]), false, true),
+    );
+    let desktop_shrunk = apply_web_viewport(
+        rt.core_mut(),
+        &mut desktop_kb,
+        sample(1280.0, 480.0, 480.0, Some([0.0, 480.0, 480.0]), false, true),
+    );
+    assert!(
+        !desktop_shrunk.caret_follow,
+        "ordinary desktop window resize must not request mobile keyboard caret_follow"
+    );
+
+    // Overlay keyboard: unfocused growth never triggers; focused growth triggers; visual-band
+    // scrolling and partial retraction do not trigger.
+    let (mut overlay_rt, _, _) = mobile_runtime((390.0, 699.0));
+    let mut overlay_kb = WebViewportKeyboard::default();
+    overlay_rt.frame(0.0);
+
+    let unfocused_open = apply_web_viewport(
+        overlay_rt.core_mut(),
+        &mut overlay_kb,
+        sample(390.0, 699.0, 800.0, Some([0.0, 389.0, 699.0]), true, false),
+    );
+    assert!(
+        !unfocused_open.caret_follow,
+        "unfocused overlay growth must not set caret_follow"
+    );
+
+    let focused_taller = apply_web_viewport(
+        overlay_rt.core_mut(),
+        &mut overlay_kb,
         sample(390.0, 699.0, 800.0, Some([0.0, 362.0, 699.0]), true, true),
     );
-    assert!(taller.caret_follow);
+    assert!(
+        focused_taller.caret_follow,
+        "focused overlay growth must set caret_follow"
+    );
+    assert!(focused_taller.has_visual_band);
+
+    let panned = apply_web_viewport(
+        overlay_rt.core_mut(),
+        &mut overlay_kb,
+        sample(390.0, 699.0, 800.0, Some([24.0, 386.0, 699.0]), true, true),
+    );
+    assert!(
+        !panned.caret_follow,
+        "visual-band pan/retraction must not re-trigger caret_follow"
+    );
+
+    let top_scrolled = apply_web_viewport(
+        overlay_rt.core_mut(),
+        &mut overlay_kb,
+        sample(390.0, 699.0, 800.0, Some([40.0, 386.0, 699.0]), true, true),
+    );
+    assert!(
+        !top_scrolled.caret_follow,
+        "visual-band top scroll must not trigger caret_follow"
+    );
 
     let dismissed = apply_web_viewport(
-        rt.core_mut(),
-        &mut kb,
+        overlay_rt.core_mut(),
+        &mut overlay_kb,
         sample(390.0, 699.0, 844.0, Some([0.0, 699.0, 699.0]), true, false),
     );
     assert!(!dismissed.caret_follow);

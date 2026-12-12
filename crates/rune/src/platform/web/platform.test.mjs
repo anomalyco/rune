@@ -2808,6 +2808,23 @@ test('viewport coalesces visualViewport resize and scroll bursts into one rAF pa
         assert.equal(rootFontReads, 0, 'visualViewport hot path must not re-read documentElement.fontSize');
         assert.equal(probeStyleReads, 0, 'visualViewport hot path must reuse cached safe-area insets');
 
+        // Visual-only closing burst restores the full [0, 844, 844] band in one rAF with zero style reads.
+        events.length = 0;
+        visualViewport.offsetTop = 12;
+        visualViewport.height = 620;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        visualViewport.dispatchEvent({ type: 'scroll' });
+        visualViewport.offsetTop = 0;
+        visualViewport.height = 844;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        visualViewport.dispatchEvent({ type: 'scroll' });
+        assert.equal(rafQueue.size, 1);
+        flushRaf();
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0].visual, [0, 844, 844]);
+        assert.equal(rootFontReads, 0);
+        assert.equal(probeStyleReads, 0);
+
         // Safe-area ResizeObserver refreshes probe insets on demand.
         const probe = body.children.find(el => el.style.cssText.includes('safe-area-inset-top'));
         const insetsObs = observers.find(o => o.targets.has(probe));
@@ -2853,6 +2870,114 @@ test('viewport coalesces visualViewport resize and scroll bursts into one rAF pa
         else delete globalThis.requestAnimationFrame;
         if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
         else delete globalThis.cancelAnimationFrame;
+    }
+});
+
+test('viewport invalidates cached safe-area insets on rotation or width change before ResizeObserver fires', async () => {
+    const { doc, body, visualViewport, documentElement, rootStyle } = installDom({
+        width: 390,
+        height: 844,
+        rootFontSize: '16px',
+    });
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const origScreen = Object.getOwnPropertyDescriptor(globalThis, 'screen');
+    let nextRafId = 1;
+    const rafQueue = new Map();
+    const flushRaf = () => {
+        const entries = [...rafQueue.entries()];
+        rafQueue.clear();
+        for (const [, cb] of entries) cb(16);
+    };
+    const orientation = Object.assign(new FakeEventTarget(), { type: 'portrait-primary', angle: 0 });
+    Object.defineProperty(globalThis, 'screen', { value: { orientation }, configurable: true });
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+        value: (cb) => {
+            const id = nextRafId++;
+            rafQueue.set(id, cb);
+            return id;
+        },
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+        value: (id) => { rafQueue.delete(id); },
+        configurable: true,
+    });
+
+    const insetStyle = { paddingTop: '47', paddingRight: '0', paddingBottom: '34', paddingLeft: '0' };
+    let probeStyleReads = 0;
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: (el) => {
+            if (el === documentElement) return rootStyle;
+            probeStyleReads++;
+            return insetStyle;
+        },
+        configurable: true,
+    });
+
+    try {
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const events = [];
+        const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+        await Promise.resolve();
+        assert.deepEqual(events[0].insets, [47, 0, 34, 0]);
+
+        // Ordinary portrait keyboard resize (same innerWidth 390) reuses cached insets (0 reads).
+        events.length = 0;
+        probeStyleReads = 0;
+        visualViewport.height = 500;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        flushRaf();
+        assert.equal(probeStyleReads, 0);
+        assert.deepEqual(events[0].insets, [47, 0, 34, 0]);
+
+        // Portrait -> landscape rotation where visualViewport fires BEFORE ResizeObserver and
+        // window.resize: width change invalidates cached insets on the very first landscape frame.
+        events.length = 0;
+        Object.defineProperty(globalThis, 'innerWidth', { value: 844, configurable: true });
+        Object.defineProperty(globalThis, 'innerHeight', { value: 390, configurable: true });
+        orientation.type = 'landscape-primary';
+        orientation.angle = 90;
+        insetStyle.paddingTop = '0';
+        insetStyle.paddingRight = '47';
+        insetStyle.paddingBottom = '21';
+        insetStyle.paddingLeft = '47';
+        visualViewport.height = 390;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        flushRaf();
+        assert.equal(probeStyleReads, 1, 'first landscape frame refreshes insets before ResizeObserver');
+        assert.deepEqual(events[0].insets, [0, 47, 21, 47]);
+
+        // Subsequent landscape keyboard animations keep 0 style reads while width stays 844.
+        events.length = 0;
+        visualViewport.height = 200;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        flushRaf();
+        assert.equal(probeStyleReads, 1);
+        assert.deepEqual(events[0].insets, [0, 47, 21, 47]);
+
+        // 180-degree landscape flip (same width 844, notch moves side): screen.orientation change
+        // invalidates cached insets immediately even when ResizeObserver has not fired yet.
+        events.length = 0;
+        orientation.type = 'landscape-secondary';
+        orientation.angle = 270;
+        insetStyle.paddingLeft = '0';
+        insetStyle.paddingRight = '47';
+        orientation.dispatchEvent({ type: 'change' });
+        assert.equal(probeStyleReads, 2);
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0].insets, [0, 47, 21, 0]);
+
+        dispose();
+        assert.equal(orientation.listeners.get('change')?.length ?? 0, 0, 'dispose detaches orientation listener');
+    } finally {
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+        if (origScreen) Object.defineProperty(globalThis, 'screen', origScreen);
+        else delete globalThis.screen;
     }
 });
 

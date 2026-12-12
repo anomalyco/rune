@@ -22,9 +22,6 @@ impl Running {
             layout_w: phys.width as f32 / scale, layout_h: phys.height as f32 / scale, large_h: h,
             visual: parsed.map(|v| v.band), embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
         });
-        if text_focused && visual_moved && applied.has_visual_band {
-            self.app.rt_mut().request_caret_follow();
-        }
         let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
         if !insets_moved && !moved {
             if !visual_moved && !applied.needs_frame { return false; }

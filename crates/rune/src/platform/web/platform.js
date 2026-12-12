@@ -977,14 +977,30 @@ export function viewport(canvas, callback, embedded) {
     // distortion and spurious relayouts; instead report the visual viewport's vertical band
     // (plus `scale` when pinch-zoomed past 1.01) so Rune preserves `keyboard_inset` detection
     // under accessibility pinch-zoom without mistaking pure pinch-zoom for a keyboard.
+    const readOrientation = () => {
+        const type = globalThis.screen?.orientation?.type;
+        if (typeof type === 'string' && type.length > 0) return type;
+        const angle = globalThis.screen?.orientation?.angle;
+        if (typeof angle === 'number' && Number.isFinite(angle)) return angle;
+        return typeof window.orientation === 'number' && Number.isFinite(window.orientation)
+            ? window.orientation
+            : null;
+    };
     const readInsets = () => {
         if (embedded) return [0, 0, 0, 0];
         const s = getComputedStyle(probe);
         return [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat);
     };
     let cachedInsets = null;
+    let cachedInsetWidth = null;
+    let cachedOrientation = readOrientation();
     const readViewport = (freshInsets = false) => {
-        const insets = freshInsets || cachedInsets === null ? (cachedInsets = readInsets()) : cachedInsets;
+        const layoutW = Number.isFinite(innerWidth) && innerWidth > 0 ? innerWidth : 0;
+        const orientation = readOrientation();
+        const rotated = cachedInsetWidth !== layoutW || cachedOrientation !== orientation;
+        const insets = freshInsets || cachedInsets === null || rotated
+            ? (cachedInsetWidth = layoutW, cachedOrientation = orientation, cachedInsets = readInsets())
+            : cachedInsets;
         const layoutH = Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0;
         const v = window.visualViewport;
         const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
@@ -1040,6 +1056,10 @@ export function viewport(canvas, callback, embedded) {
         });
     };
     const onInsetsResize = () => emitViewport(true);
+    const onOrientationChange = () => {
+        cachedInsets = null;
+        emitViewport(true);
+    };
     const onWindowResize = () => {
         if (disposed) return;
         largestHeight = largest.offsetHeight || 0;
@@ -1189,9 +1209,12 @@ export function viewport(canvas, callback, embedded) {
         emitDpr(dpr);
     }
     watchDpr(lastDpr);
+    const screenOrientation = globalThis.screen?.orientation;
     window.visualViewport?.addEventListener('resize', onVisualViewport);
     window.visualViewport?.addEventListener('scroll', onVisualViewport);
     window.addEventListener('resize', onWindowResize);
+    window.addEventListener('orientationchange', onOrientationChange);
+    screenOrientation?.addEventListener?.('change', onOrientationChange);
     // The safe area can change with no resize (Safari settles env() after a rotation's resize;
     // a Home Screen app's status bar): the probe's padding is the insets, so its border box follows
     // them (its content box is always empty, which is what an observer watches by default).
@@ -1274,6 +1297,8 @@ export function viewport(canvas, callback, embedded) {
         window.visualViewport?.removeEventListener('resize', onVisualViewport);
         window.visualViewport?.removeEventListener('scroll', onVisualViewport);
         window.removeEventListener('resize', onWindowResize);
+        window.removeEventListener('orientationchange', onOrientationChange);
+        screenOrientation?.removeEventListener?.('change', onOrientationChange);
         insets.disconnect();
         largestObserver.disconnect();
         textScaleObserver.disconnect();
