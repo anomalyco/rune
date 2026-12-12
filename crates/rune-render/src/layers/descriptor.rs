@@ -127,22 +127,62 @@ impl Drop for PendingBatch {
     }
 }
 
+static NEXT_RENDERER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type TrackedDescriptorTable =
+    Arc<Mutex<TrackedDescriptorRegistry<super::encode::EncoderKey>>>;
+
 /// Per-renderer batch tracker for staged layer descriptor writes.
 ///
 /// Pending entries stay intact across trims and invalidations while `Staging` still retains their
 /// copies, and drain only when flushed onto a `CommandEncoder` (via [`Self::attach_to_encoder`])
 /// or when the owning `Renderer` drops.
-#[derive(Default)]
 pub struct DescriptorCommit {
+    renderer_id: u64,
     has_pending: AtomicBool,
     pending: Mutex<PendingBatch>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tracked: std::sync::OnceLock<TrackedDescriptorTable>,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub writes: u64,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub skips: u64,
 }
 
+impl Default for DescriptorCommit {
+    fn default() -> Self {
+        Self {
+            renderer_id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
+            has_pending: AtomicBool::new(false),
+            pending: Mutex::new(PendingBatch::default()),
+            #[cfg(not(target_arch = "wasm32"))]
+            tracked: std::sync::OnceLock::new(),
+            #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+            writes: 0,
+            #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+            skips: 0,
+        }
+    }
+}
+
 impl DescriptorCommit {
+    /// Process-unique monotonic identity of the `Renderer` owning this descriptor commit tracker.
+    #[inline]
+    pub(crate) fn renderer_id(&self) -> u64 {
+        self.renderer_id
+    }
+
+    /// Returns this renderer's isolated tracked-encoder descriptor table, creating it lazily on
+    /// first use so independent `wgpu::Instance`s / renderers can never collide on `EncoderKey`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn tracked_table(&self) -> TrackedDescriptorTable {
+        Arc::clone(
+            self.tracked
+                .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default()))),
+        )
+    }
     /// Records one staged slot write into the current unflushed batch without locking (`&mut self`).
     #[inline]
     pub fn record_write(&mut self, sync: &Arc<SlotSync>, epoch: u32) {
@@ -220,10 +260,12 @@ impl DescriptorCommit {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(guard) = self.take_pending() {
-            let key = super::encode::EncoderKey::from_encoder(encoder);
-            let parked = {
-                let mut reg = TRACKED_DESCRIPTORS.lock().unwrap_or_else(|e| e.into_inner());
+            let parked = if let Some(table) = self.tracked.get() {
+                let key = super::encode::EncoderKey::from_encoder(encoder);
+                let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
                 reg.try_park(&key, guard)
+            } else {
+                Err(guard)
             };
             if let Err(mut guard) = parked {
                 encoder.on_submitted_work_done(move || {
@@ -429,22 +471,23 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-static TRACKED_DESCRIPTORS: std::sync::LazyLock<
-    Mutex<TrackedDescriptorRegistry<super::encode::EncoderKey>>,
-> = std::sync::LazyLock::new(|| Mutex::new(TrackedDescriptorRegistry::default()));
-
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn register_tracked_encoder(key: super::encode::EncoderKey) {
-    let mut reg = TRACKED_DESCRIPTORS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn register_tracked_encoder(
+    table: &TrackedDescriptorTable,
+    key: super::encode::EncoderKey,
+) {
+    let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
     reg.register(key);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn confirm_tracked_encoder(key: &super::encode::EncoderKey) {
+pub(crate) fn confirm_tracked_encoder(
+    table: &TrackedDescriptorTable,
+    key: &super::encode::EncoderKey,
+) {
     let guards = {
-        let mut reg = TRACKED_DESCRIPTORS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
         reg.take(key)
     };
     for mut guard in guards {
@@ -454,9 +497,12 @@ pub(crate) fn confirm_tracked_encoder(key: &super::encode::EncoderKey) {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn drop_tracked_encoder(key: &super::encode::EncoderKey) {
+pub(crate) fn drop_tracked_encoder(
+    table: &TrackedDescriptorTable,
+    key: &super::encode::EncoderKey,
+) {
     let guards = {
-        let mut reg = TRACKED_DESCRIPTORS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
         reg.take(key)
     };
     drop(guards);

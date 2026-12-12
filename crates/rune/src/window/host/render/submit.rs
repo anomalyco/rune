@@ -254,17 +254,23 @@ pub(in crate::window::host) fn submit_and_present_window(
     ))]
     {
         let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
-        if should_sync_native_views((l.window.id(), l.swap_generation()), nv_draws.is_empty()) {
+        let nv_key = (l.window.id(), l.swap_generation());
+        let nv_empty = nv_draws.is_empty();
+        if native_views_need_sync(nv_key, nv_empty) {
             l.native.native_views.sync(&l.window, nv_draws, nv_scale);
+            record_native_views_synced(nv_key, nv_empty);
         }
     }
     #[cfg(target_os = "windows")]
     {
         let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
-        if should_sync_native_views((l.window.id(), l.swap_generation()), nv_draws.is_empty())
+        let nv_key = (l.window.id(), l.swap_generation());
+        let nv_empty = nv_draws.is_empty();
+        if native_views_need_sync(nv_key, nv_empty)
             && let Some(hwnd) = crate::platform::win32::hwnd(&l.window)
         {
             l.native.native_views.sync(hwnd, nv_draws);
+            record_native_views_synced(nv_key, nv_empty);
         }
     }
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -486,10 +492,78 @@ pub(in crate::window::host) fn submit_and_present_window(
 #[cfg(any(target_os = "windows", test))]
 const PRESENT_UNION_MAX_SMALL_WASTE_PX: u64 = 4096;
 
+/// Computes exact union (covered) pixel area for non-empty `[l, t, r, b]` rectangles.
+///
+/// Pairwise disjoint lists return `sum_area` with zero allocations; overlapping lists fall back
+/// to an exact X-interval sweep so duplicate or overlapping rects never understate union waste.
+#[cfg(any(target_os = "windows", test))]
+fn covered_rect_area(rects: &[[i32; 4]], sum_area: u64) -> u64 {
+    let mut overlaps = false;
+    'outer: for (i, &[al, at, ar, ab]) in rects.iter().enumerate() {
+        if ar <= al || ab <= at {
+            continue;
+        }
+        for &[bl, bt, br, bb] in &rects[i + 1..] {
+            if br <= bl || bb <= bt {
+                continue;
+            }
+            if al < br && bl < ar && at < bb && bt < ab {
+                overlaps = true;
+                break 'outer;
+            }
+        }
+    }
+    if !overlaps {
+        return sum_area;
+    }
+    let mut xs = Vec::with_capacity(rects.len() * 2);
+    for &[l, t, r, b] in rects {
+        if r > l && b > t {
+            xs.push(l);
+            xs.push(r);
+        }
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    let mut ys: Vec<(i32, i32)> = Vec::with_capacity(rects.len());
+    let mut covered = 0u64;
+    for pair in xs.windows(2) {
+        let (x0, x1) = (pair[0], pair[1]);
+        if x1 <= x0 {
+            continue;
+        }
+        ys.clear();
+        for &[l, t, r, b] in rects {
+            if r > l && b > t && l <= x0 && r >= x1 {
+                ys.push((t, b));
+            }
+        }
+        if ys.is_empty() {
+            continue;
+        }
+        ys.sort_unstable();
+        let mut strip_h = 0u64;
+        let (mut cur_t, mut cur_b) = ys[0];
+        for &(t, b) in &ys[1..] {
+            if t <= cur_b {
+                cur_b = cur_b.max(b);
+            } else {
+                strip_h = strip_h.saturating_add(u64::from(cur_b.abs_diff(cur_t)));
+                cur_t = t;
+                cur_b = b;
+            }
+        }
+        strip_h = strip_h.saturating_add(u64::from(cur_b.abs_diff(cur_t)));
+        covered = covered.saturating_add(u64::from(x1.abs_diff(x0)).saturating_mul(strip_h));
+    }
+    covered
+}
+
 /// Returns `Some([left, top, right, bottom])` when `rects.len() > 1` and collapsing all dirty
 /// rectangles into their bounding box adds negligible area (`<= 25%` relative overhead or
-/// `<= PRESENT_UNION_MAX_SMALL_WASTE_PX` absolute waste). Returns `None` for empty/single-rect
-/// lists or widely separated rects where per-rect `Present1` saves compositor bandwidth.
+/// `<= PRESENT_UNION_MAX_SMALL_WASTE_PX` absolute waste over the true covered area). Returns
+/// `None` for empty/single-rect lists or widely separated rects where per-rect `Present1` saves
+/// compositor bandwidth.
 #[cfg(any(target_os = "windows", test))]
 #[inline]
 pub(super) fn coalesce_dx12_present_rects(rects: &[[i32; 4]]) -> Option<[i32; 4]> {
@@ -518,18 +592,20 @@ pub(super) fn coalesce_dx12_present_rects(rects: &[[i32; 4]]) -> Option<[i32; 4]
     if non_empty == 0 {
         return None;
     }
+    let covered = covered_rect_area(rects, sum_area);
     let union_area = u64::from(max_r.abs_diff(min_l)).saturating_mul(u64::from(max_b.abs_diff(min_t)));
-    let waste = union_area.saturating_sub(sum_area);
-    if waste <= PRESENT_UNION_MAX_SMALL_WASTE_PX || waste <= sum_area / 4 {
+    let waste = union_area.saturating_sub(covered);
+    if waste <= PRESENT_UNION_MAX_SMALL_WASTE_PX || waste <= covered / 4 {
         Some([min_l, min_t, max_r, max_b])
     } else {
         None
     }
 }
 
-/// Bounded per-window cache tracking which `(WindowId, swap_generation)` keys have already been
-/// synchronized with an empty native-view list so steady empty frames skip `hwnd()`/`IsWindow()`
-/// and `native_views.sync(...)`.
+/// Bounded per-window cache tracking which `(WindowId, swap_generation)` keys have completed a
+/// clean empty `native_views.sync(...)` so steady empty frames skip `hwnd()`/`IsWindow()` and
+/// `native_views.sync(...)`. Callers must invoke [`Self::record_synced`] strictly after `sync`
+/// succeeds so a missing `HWND` or aborted sync never falsely latches empty state.
 #[cfg(any(
     target_os = "windows",
     all(
@@ -560,26 +636,25 @@ impl<K: Copy + PartialEq> NativeViewEmptyCache<K> {
         Self { empty_synced: std::collections::VecDeque::new(), cap }
     }
 
-    /// Returns `true` when `native_views.sync` must run for `key`, and `false` when both the
-    /// previous and current frames for `key` are known empty.
+    /// Returns `true` when `native_views.sync` must run for `key`, and `false` only when both
+    /// the previously completed sync and current frame for `key` are empty.
     #[inline]
-    pub(super) fn should_sync(&mut self, key: K, current_empty: bool) -> bool {
+    pub(super) fn needs_sync(&self, key: K, current_empty: bool) -> bool {
+        !current_empty || !self.empty_synced.contains(&key)
+    }
+
+    /// Latches or clears `key` strictly after `native_views.sync(...)` completes cleanly.
+    #[inline]
+    pub(super) fn record_synced(&mut self, key: K, current_empty: bool) {
         if current_empty {
-            if self.empty_synced.contains(&key) {
-                return false;
-            }
-            if self.cap > 0 {
+            if !self.empty_synced.contains(&key) && self.cap > 0 {
                 if self.empty_synced.len() >= self.cap {
                     self.empty_synced.pop_front();
                 }
                 self.empty_synced.push_back(key);
             }
-            true
-        } else {
-            if let Some(pos) = self.empty_synced.iter().position(|k| *k == key) {
-                self.empty_synced.swap_remove_back(pos);
-            }
-            true
+        } else if let Some(pos) = self.empty_synced.iter().position(|k| *k == key) {
+            self.empty_synced.swap_remove_back(pos);
         }
     }
 }
@@ -604,13 +679,40 @@ const DEFAULT_NATIVE_VIEW_CACHE_CAP: usize = 64;
         not(target_os = "android")
     )
 ))]
+thread_local! {
+    static NATIVE_VIEW_EMPTY_CACHE: std::cell::RefCell<
+        NativeViewEmptyCache<(winit::window::WindowId, u64)>,
+    > = const {
+        std::cell::RefCell::new(NativeViewEmptyCache::new(DEFAULT_NATIVE_VIEW_CACHE_CAP))
+    };
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
 #[inline]
-fn should_sync_native_views(key: (winit::window::WindowId, u64), current_empty: bool) -> bool {
-    thread_local! {
-        static CACHE: std::cell::RefCell<NativeViewEmptyCache<(winit::window::WindowId, u64)>> =
-            const { std::cell::RefCell::new(NativeViewEmptyCache::new(DEFAULT_NATIVE_VIEW_CACHE_CAP)) };
-    }
-    CACHE.with(|cache| cache.borrow_mut().should_sync(key, current_empty))
+fn native_views_need_sync(key: (winit::window::WindowId, u64), current_empty: bool) -> bool {
+    NATIVE_VIEW_EMPTY_CACHE.with(|cache| cache.borrow().needs_sync(key, current_empty))
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+#[inline]
+fn record_native_views_synced(key: (winit::window::WindowId, u64), current_empty: bool) {
+    NATIVE_VIEW_EMPTY_CACHE.with(|cache| cache.borrow_mut().record_synced(key, current_empty));
 }
 
 #[cfg(test)]

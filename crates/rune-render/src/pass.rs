@@ -50,28 +50,21 @@ impl Backdrop {
 /// moves by a few pixels makes no texture.
 pub const BACKDROP_STEP: u32 = 64;
 
-/// Which vertex buffer is currently bound to slot 0 of an active UI render pass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BoundVertex {
-    #[default]
-    None,
-    Wide,
-    Compact,
-}
-
 /// Pass-wide GPU render-state shadow deduplicating redundant scissor, pipeline, bind-group,
 /// vertex-buffer, and compact-glyph dynamic-offset calls across `draw_instances_inner` entries.
 ///
-/// Automatically cleared whenever `ActivePass` is dereferenced mutably to `&mut wgpu::RenderPass`
-/// (or via [`ActivePass::reset_render_state`]), so external hooks and layer-composite helpers that
-/// touch the raw pass can never cause state drift.
+/// Every binding key pairs the owning renderer's monotonic ID (`u64`) with the bound handle's
+/// pointer address (plus dynamic style-block index for group 1), so alternating renderers on one
+/// `ActivePass` always rebind cleanly. Automatically cleared whenever `ActivePass` is dereferenced
+/// mutably to `&mut wgpu::RenderPass` (or via [`ActivePass::reset_render_state`]), so external
+/// hooks and layer-composite helpers that touch the raw pass can never cause state drift.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PassRenderState {
     pub applied_scissor: Option<[u32; 4]>,
-    pub bound_pipeline: Option<usize>,
-    pub bound_group0: Option<usize>,
-    pub bound_vertex: BoundVertex,
-    pub bound_style_block: Option<u32>,
+    pub bound_pipeline: Option<(u64, usize)>,
+    pub bound_group0: Option<(u64, usize)>,
+    pub bound_vertex: Option<(u64, usize)>,
+    pub bound_style_block: Option<(u64, usize, u32)>,
 }
 
 impl PassRenderState {
@@ -90,39 +83,43 @@ impl PassRenderState {
     }
 
     #[inline]
-    pub fn set_pipeline(&mut self, pipeline_addr: usize) -> bool {
-        if self.bound_pipeline == Some(pipeline_addr) {
+    pub fn set_pipeline(&mut self, renderer_id: u64, pipeline_addr: usize) -> bool {
+        let key = (renderer_id, pipeline_addr);
+        if self.bound_pipeline == Some(key) {
             return false;
         }
-        self.bound_pipeline = Some(pipeline_addr);
+        self.bound_pipeline = Some(key);
         self.bound_style_block = None;
         true
     }
 
     #[inline]
-    pub fn set_group0(&mut self, group0_addr: usize) -> bool {
-        if self.bound_group0 == Some(group0_addr) {
+    pub fn set_group0(&mut self, renderer_id: u64, group0_addr: usize) -> bool {
+        let key = (renderer_id, group0_addr);
+        if self.bound_group0 == Some(key) {
             return false;
         }
-        self.bound_group0 = Some(group0_addr);
+        self.bound_group0 = Some(key);
         true
     }
 
     #[inline]
-    pub fn set_vertex(&mut self, vertex: BoundVertex) -> bool {
-        if self.bound_vertex == vertex {
+    pub fn set_vertex(&mut self, renderer_id: u64, buffer_addr: usize) -> bool {
+        let key = (renderer_id, buffer_addr);
+        if self.bound_vertex == Some(key) {
             return false;
         }
-        self.bound_vertex = vertex;
+        self.bound_vertex = Some(key);
         true
     }
 
     #[inline]
-    pub fn set_style_block(&mut self, block: u32) -> bool {
-        if self.bound_style_block == Some(block) {
+    pub fn set_style_block(&mut self, renderer_id: u64, bind_group_addr: usize, block: u32) -> bool {
+        let key = (renderer_id, bind_group_addr, block);
+        if self.bound_style_block == Some(key) {
             return false;
         }
-        self.bound_style_block = Some(block);
+        self.bound_style_block = Some(key);
         true
     }
 }
@@ -142,28 +139,37 @@ pub(crate) fn clamp_scissor(rect: [u32; 4], bound: Option<[u32; 4]>) -> [u32; 4]
     }
 }
 
+/// Opaque state for a caller-owned render pass ([`ActivePass::Borrowed`]).
+///
+/// All fields stay private to `pass` so callers must mutate the underlying `wgpu::RenderPass`
+/// through `ActivePass`'s `DerefMut` (which clears cached render state automatically) or through
+/// `ActivePass`'s deduplicating helpers.
+pub struct BorrowedPass<'a, 'p> {
+    pass: &'a mut wgpu::RenderPass<'p>,
+    /// The scissor a scope set (`None`: the whole target), restored after a nested scope.
+    scissor: Option<[u32; 4]>,
+    /// What every scissor stays inside: the part of the target a frame redraws
+    /// (`Renderer::draw_damaged`).
+    bound: Option<[u32; 4]>,
+    /// Whether every destination pixel inside `bound` is guaranteed to have `alpha == 1.0`.
+    opaque: bool,
+    /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the
+    /// prepared target size (required for write-only `PINNED_SLOT_RECT_OPAQUE`).
+    unscaled_viewport: bool,
+    /// Non-zero pyramid epoch that `draw_backdrop_blur` may composite directly inside this
+    /// partial-damage pass without splitting (`ActivePass::split`).
+    cached_blur_epoch: Option<u64>,
+    /// Tracked GPU bindings and last applied scissor for pass-wide deduplication.
+    render_state: PassRenderState,
+}
+
 /// The pass a frame records into. Only a pass the renderer opened itself can end mid-frame
 /// (`split`): the caller's own `draw_range` pass has no encoder to copy its target and re-open it.
 #[allow(clippy::large_enum_variant, reason = "one pass per scope, opened and ended in the same frame; boxing would put the pass behind a pointer on the hot path")]
 pub enum ActivePass<'a, 'p> {
     /// A pass the caller opened and will end: it carries no encoder.
     Borrowed {
-        pass: &'a mut wgpu::RenderPass<'p>,
-        /// The scissor a scope set (`None`: the whole target), restored after a nested scope.
-        scissor: Option<[u32; 4]>,
-        /// What every scissor stays inside: the part of the target a frame redraws
-        /// (`Renderer::draw_damaged`).
-        bound: Option<[u32; 4]>,
-        /// Whether every destination pixel inside `bound` is guaranteed to have `alpha == 1.0`.
-        opaque: bool,
-        /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the
-        /// prepared target size (required for write-only `PINNED_SLOT_RECT_OPAQUE`).
-        unscaled_viewport: bool,
-        /// Non-zero pyramid epoch that `draw_backdrop_blur` may composite directly inside this
-        /// partial-damage pass without splitting (`ActivePass::split`).
-        cached_blur_epoch: Option<u64>,
-        /// Tracked GPU bindings and last applied scissor for pass-wide deduplication.
-        render_state: PassRenderState,
+        state: BorrowedPass<'a, 'p>,
     },
     /// A pass this renderer opened along with its encoder and target.
     Owned(OpenPass<'a, 'p>),
@@ -194,26 +200,30 @@ pub struct OpenPass<'a, 'p> {
 impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn borrowed(pass: &'a mut wgpu::RenderPass<'p>) -> Self {
         ActivePass::Borrowed {
-            pass,
-            scissor: None,
-            bound: None,
-            opaque: false,
-            unscaled_viewport: false,
-            cached_blur_epoch: None,
-            render_state: PassRenderState::default(),
+            state: BorrowedPass {
+                pass,
+                scissor: None,
+                bound: None,
+                opaque: false,
+                unscaled_viewport: false,
+                cached_blur_epoch: None,
+                render_state: PassRenderState::default(),
+            },
         }
     }
 
     /// A caller's pass whose scissors all stay inside `bound` (`[x, y, width, height]`).
     pub fn borrowed_within(pass: &'a mut wgpu::RenderPass<'p>, bound: [u32; 4]) -> Self {
         ActivePass::Borrowed {
-            pass,
-            scissor: None,
-            bound: Some(bound),
-            opaque: false,
-            unscaled_viewport: false,
-            cached_blur_epoch: None,
-            render_state: PassRenderState::default(),
+            state: BorrowedPass {
+                pass,
+                scissor: None,
+                bound: Some(bound),
+                opaque: false,
+                unscaled_viewport: false,
+                cached_blur_epoch: None,
+                render_state: PassRenderState::default(),
+            },
         }
     }
 
@@ -260,7 +270,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn with_opaque(mut self, opaque: bool) -> Self {
         match &mut self {
             ActivePass::Owned(owned) => owned.opaque = opaque,
-            ActivePass::Borrowed { opaque: o, .. } => *o = opaque,
+            ActivePass::Borrowed { state } => state.opaque = opaque,
             ActivePass::Parked => {}
         }
         self
@@ -271,7 +281,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn with_unscaled_viewport(mut self, unscaled: bool) -> Self {
         match &mut self {
             ActivePass::Owned(owned) => owned.unscaled_viewport = unscaled,
-            ActivePass::Borrowed { unscaled_viewport, .. } => *unscaled_viewport = unscaled,
+            ActivePass::Borrowed { state } => state.unscaled_viewport = unscaled,
             ActivePass::Parked => {}
         }
         self
@@ -281,7 +291,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn is_unscaled_viewport(&self) -> bool {
         match self {
             ActivePass::Owned(owned) => owned.unscaled_viewport,
-            ActivePass::Borrowed { unscaled_viewport, .. } => *unscaled_viewport,
+            ActivePass::Borrowed { state } => state.unscaled_viewport,
             ActivePass::Parked => false,
         }
     }
@@ -289,14 +299,14 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// Allows a partial-damage `Borrowed` pass to composite cached `BackdropBlur` tiles matching
     /// `epoch` directly without splitting.
     pub fn with_cached_blur_epoch(mut self, epoch: Option<u64>) -> Self {
-        if let ActivePass::Borrowed { cached_blur_epoch, .. } = &mut self { *cached_blur_epoch = epoch; }
+        if let ActivePass::Borrowed { state } = &mut self { state.cached_blur_epoch = epoch; }
         self
     }
 
     /// Cached `BackdropBlur` pyramid epoch reusable inside this `Borrowed` pass, if any.
     pub fn cached_blur_epoch(&self) -> Option<u64> {
         match self {
-            ActivePass::Borrowed { cached_blur_epoch, .. } => *cached_blur_epoch,
+            ActivePass::Borrowed { state } => state.cached_blur_epoch,
             ActivePass::Owned(_) | ActivePass::Parked => None,
         }
     }
@@ -305,7 +315,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn is_opaque(&self) -> bool {
         match self {
             ActivePass::Owned(owned) => owned.opaque,
-            ActivePass::Borrowed { opaque, .. } => *opaque,
+            ActivePass::Borrowed { state } => state.opaque,
             ActivePass::Parked => false,
         }
     }
@@ -314,7 +324,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn mark_translucent(&mut self) {
         match self {
             ActivePass::Owned(owned) => owned.opaque = false,
-            ActivePass::Borrowed { opaque, .. } => *opaque = false,
+            ActivePass::Borrowed { state } => state.opaque = false,
             ActivePass::Parked => {}
         }
     }
@@ -325,8 +335,8 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// `wgpu::RenderPass` directly, and exposed explicitly for external/layer-composite helpers.
     #[inline]
     pub fn reset_render_state(&mut self) {
-        if let ActivePass::Borrowed { render_state, .. } = self {
-            render_state.reset();
+        if let ActivePass::Borrowed { state } = self {
+            state.render_state.reset();
         }
     }
 
@@ -338,7 +348,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         fallback: &'s mut PassRenderState,
     ) -> (&'s mut wgpu::RenderPass<'p>, &'s mut PassRenderState) {
         match self {
-            ActivePass::Borrowed { pass, render_state, .. } => (*pass, render_state),
+            ActivePass::Borrowed { state } => (&mut *state.pass, &mut state.render_state),
             ActivePass::Owned(owned) => (&mut owned.pass, fallback),
             ActivePass::Parked => parked_pass(),
         }
@@ -348,11 +358,11 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn set_scissor(&mut self, rect: Option<[u32; 4]>, size: [u32; 2]) {
         let raw = rect.unwrap_or([0, 0, size[0], size[1]]);
         match self {
-            ActivePass::Borrowed { pass, scissor, bound, render_state, .. } => {
-                *scissor = rect;
-                let applied = clamp_scissor(raw, *bound);
-                if render_state.set_scissor(applied) {
-                    pass.set_scissor_rect(applied[0], applied[1], applied[2], applied[3]);
+            ActivePass::Borrowed { state } => {
+                state.scissor = rect;
+                let applied = clamp_scissor(raw, state.bound);
+                if state.render_state.set_scissor(applied) {
+                    state.pass.set_scissor_rect(applied[0], applied[1], applied[2], applied[3]);
                 }
             }
             ActivePass::Owned(owned) => {
@@ -366,14 +376,14 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// The rectangle every scissor stays inside (`borrowed_within`), if any.
     pub fn bound(&self) -> Option<[u32; 4]> {
         match self {
-            ActivePass::Borrowed { bound, .. } => *bound,
+            ActivePass::Borrowed { state } => state.bound,
             ActivePass::Owned(_) | ActivePass::Parked => None,
         }
     }
 
     pub fn scissor(&self) -> Option<[u32; 4]> {
         match self {
-            ActivePass::Borrowed { scissor, .. } => *scissor,
+            ActivePass::Borrowed { state } => state.scissor,
             ActivePass::Owned(owned) => owned.scissor,
             ActivePass::Parked => None,
         }
@@ -404,7 +414,7 @@ impl<'p> std::ops::Deref for ActivePass<'_, 'p> {
     type Target = wgpu::RenderPass<'p>;
     fn deref(&self) -> &Self::Target {
         match self {
-            ActivePass::Borrowed { pass, .. } => pass,
+            ActivePass::Borrowed { state } => state.pass,
             ActivePass::Owned(owned) => &owned.pass,
             ActivePass::Parked => parked_pass(),
         }
@@ -414,9 +424,9 @@ impl<'p> std::ops::Deref for ActivePass<'_, 'p> {
 impl<'p> std::ops::DerefMut for ActivePass<'_, 'p> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            ActivePass::Borrowed { pass, render_state, .. } => {
-                render_state.reset();
-                pass
+            ActivePass::Borrowed { state } => {
+                state.render_state.reset();
+                state.pass
             }
             ActivePass::Owned(owned) => &mut owned.pass,
             ActivePass::Parked => parked_pass(),

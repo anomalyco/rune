@@ -115,3 +115,45 @@ fn tracked_descriptor_registry_confirms_on_submit_drops_on_abandon_and_detects_l
     assert!(slot.is_confirmed_for(ctx0));
     assert!(!slot.needs_upload(&a, ctx0, &mut commit));
 }
+
+#[test]
+fn independent_renderer_registries_with_identical_encoder_keys_never_collide() {
+    let ctx0 = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: false };
+
+    // Simulate two independent Renderers on separate wgpu::Instances whose encoders hash to the
+    // exact same per-instance hub key (`shared_key = 42`).
+    let mut commit_a = DescriptorCommit::default();
+    let mut commit_b = DescriptorCommit::default();
+    assert_ne!(commit_a.renderer_id(), commit_b.renderer_id());
+
+    let mut reg_a = TrackedDescriptorRegistry::<u64>::default();
+    let mut reg_b = TrackedDescriptorRegistry::<u64>::default();
+    let shared_key = 42u64;
+    reg_a.register(shared_key);
+    reg_b.register(shared_key);
+
+    let mut slot_a = DescriptorSlot::<PROJECTION_BYTES>::new();
+    let mut slot_b = DescriptorSlot::<PROJECTION_BYTES>::new();
+    let bytes_a = [3u8; PROJECTION_BYTES];
+    let bytes_b = [4u8; PROJECTION_BYTES];
+
+    assert!(slot_a.needs_upload(&bytes_a, ctx0, &mut commit_a));
+    assert!(reg_a.try_park(&shared_key, commit_a.take_pending().expect("a batch")).is_ok());
+
+    assert!(slot_b.needs_upload(&bytes_b, ctx0, &mut commit_b));
+    assert!(reg_b.try_park(&shared_key, commit_b.take_pending().expect("b batch")).is_ok());
+
+    // Confirming renderer A's encoder must NOT confirm renderer B's descriptors.
+    for mut g in reg_a.take(&shared_key) {
+        g.complete();
+    }
+    assert!(slot_a.is_confirmed_for(ctx0));
+    assert!(!slot_b.is_confirmed_for(ctx0), "renderer A submit must never confirm renderer B");
+    assert_eq!(reg_a.len(), 0);
+    assert_eq!(reg_b.len(), 1);
+
+    // Dropping renderer B's encoder unsubmitted leaves slot B unconfirmed while slot A stays valid.
+    drop(reg_b.take(&shared_key));
+    assert!(slot_a.is_confirmed_for(ctx0));
+    assert!(!slot_b.is_confirmed_for(ctx0), "abandoned renderer B encoder must stay unconfirmed");
+}

@@ -84,10 +84,15 @@ pub(crate) const fn plan_globals_write(
     }
 }
 
-/// Maximum skipped compact-glyph hole (in instances) bridged between adjacent dirty wide sub-spans
-/// on `wasm32` to cut `GPUQueue.writeBuffer` WebIDL crossings.
+/// Maximum single skipped compact-glyph hole (in instances) bridged between adjacent dirty wide
+/// sub-spans on `wasm32` (`64 * 128 B = 8 KiB`) to cut `GPUQueue.writeBuffer` WebIDL crossings.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const WASM_WIDE_HOLE_COALESCE_MAX: usize = 64;
+
+/// Maximum cumulative skipped compact-glyph slots bridged across one dirty wide span on `wasm32`
+/// (`256 * 128 B = 32 KiB`), further capped to 25% of `span.len()`.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const WASM_WIDE_COALESCE_MAX_SKIPPED: usize = 256;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn for_each_excluding_coalesced(
@@ -96,14 +101,21 @@ pub(crate) fn for_each_excluding_coalesced(
     max_hole: usize,
     mut emit: impl FnMut(std::ops::Range<usize>),
 ) {
+    let max_total_skipped = WASM_WIDE_COALESCE_MAX_SKIPPED.min(span.len() / 4);
+    let mut total_skipped = 0usize;
     let mut open: Option<std::ops::Range<usize>> = None;
     draw::compact_glyph::for_each_excluding(span, excluded, |sub| match &mut open {
-        Some(prev) if sub.start.saturating_sub(prev.end) <= max_hole => prev.end = sub.end,
-        _ => {
-            if let Some(prev) = open.replace(sub) {
-                emit(prev);
+        Some(prev) => {
+            let hole = sub.start.saturating_sub(prev.end);
+            if hole <= max_hole && total_skipped.saturating_add(hole) <= max_total_skipped {
+                total_skipped += hole;
+                prev.end = sub.end;
+            } else {
+                let finished = std::mem::replace(prev, sub);
+                emit(finished);
             }
         }
+        None => open = Some(sub),
     });
     if let Some(prev) = open {
         emit(prev);

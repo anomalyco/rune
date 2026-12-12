@@ -332,7 +332,7 @@ pub(super) fn prepare_window_render(
     if pose_only {
         l.damage.reset();
         profile.mark_uploaded();
-        let encoder = rune_render::draw::TrackedEncoder::from_encoder(create_frame_encoder(gpu));
+        let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
         profile.set_whole_why("retained pose");
         return RenderPrep::Ready(PreparedWindowFrame {
             frame: drawable,
@@ -390,7 +390,7 @@ pub(super) fn prepare_window_render(
             &rt.instances,
         );
     }
-    let encoder = rune_render::draw::TrackedEncoder::from_encoder(create_frame_encoder(gpu));
+    let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
     // Check retained pose arming BEFORE damage planning so an arming frame neither wastes
     // partial-damage work nor leaves stale armed damage rects behind on the renderer.
     let pose_arming = host.maybe_stage_arm_retained_pose(
