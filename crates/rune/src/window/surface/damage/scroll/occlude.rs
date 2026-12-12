@@ -1,14 +1,15 @@
 //! Bounded stationary opaque-occluder tracking for GPU [`super::plan_scroll`].
 //!
-//! Runs one `O(N)` reverse scan over `old` (zero per-frame heap allocations via
-//! [`super::ScrollScratch`]) collecting up to [`MAX_SCROLL_OCCLUDERS`] stationary opaque
-//! `Kind::Rect` boxes at layer depth `0` or inside stationary, opaque (`opacity == 1.0`),
-//! `SourceOver` / `BlendMode::Normal` scroll-safe `Kind::Layer` scopes.
+//! Runs one `O(N)` reverse scan over `old` using fixed-capacity inline arrays (zero heap
+//! allocations, even on the first scroll frame) to collect up to [`MAX_SCROLL_OCCLUDERS`]
+//! stationary opaque `Kind::Rect` boxes at layer depth `0` or inside stationary, opaque
+//! (`opacity == 1.0`), `SourceOver` / `BlendMode::Normal` scroll-safe `Kind::Layer` scopes.
 //!
 //! Subtracting active later occluders (`inst_idx > i`) from earlier non-hazard stationary
 //! instances lets nested opaque sheets and panels scroll-blit cleanly over stationary full-screen
 //! background images without dragging stale texels, while translucent sheets (`fill[3] < 1.0`),
-//! translucent layers, `Kind::Effect`, and `Kind::BackdropBlur` `+3σ` halos fail closed.
+//! translucent layers, non-normal / alpha-erasing `BlendMode` or cutout-hole descendants,
+//! `Kind::Effect`, and `Kind::BackdropBlur` `+3σ` halos fail closed.
 
 #![forbid(unsafe_code)]
 
@@ -26,13 +27,71 @@ use super::geom::{
 pub(super) const MAX_SCROLL_OCCLUDERS: usize = 8;
 /// Hard cap on remainder rectangles produced when subtracting occluders from one box.
 const MAX_REMAINDER_RECTS: usize = 32;
+/// Fixed inline nesting depth for enclosing layer clip tracking; deeper nesting fails closed.
+const MAX_OCCLUDER_LAYER_DEPTH: usize = 32;
 
 /// Stationary opaque `Kind::Rect` at `inst_idx` in `old` whose conservative opaque interior
 /// `rect` unconditionally overwrites pixels drawn by earlier instances (`< inst_idx`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ScrollOccluder {
     pub(super) inst_idx: u32,
     pub(super) rect: [u32; 4],
+}
+
+/// Fixed-capacity inline list of up to [`MAX_SCROLL_OCCLUDERS`] stationary opaque occluders
+/// (zero heap allocations, even on the first call).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ScrollOccluders {
+    items: [ScrollOccluder; MAX_SCROLL_OCCLUDERS],
+    len: usize,
+}
+
+impl ScrollOccluders {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[ScrollOccluder] {
+        &self.items[..self.len]
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn push(&mut self, occ: ScrollOccluder) {
+        if self.items[..self.len].iter().any(|e| contains(e.rect, occ.rect)) {
+            return;
+        }
+        if self.len < MAX_SCROLL_OCCLUDERS {
+            self.items[self.len] = occ;
+            self.len += 1;
+            return;
+        }
+        let area = area_u64(occ.rect);
+        if let Some((idx, smallest)) = self.items[..self.len]
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, e)| area_u64(e.rect))
+            && area > area_u64(smallest.rect)
+        {
+            self.items[idx] = occ;
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&ScrollOccluder) -> bool) {
+        let mut write = 0usize;
+        for read in 0..self.len {
+            if keep(&self.items[read]) {
+                self.items[write] = self.items[read];
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
 }
 
 /// Stack-backed list of exposed remainder rectangles after subtracting later occluders.
@@ -49,28 +108,77 @@ impl RemainderRects {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct LayerClipEntry {
+    begin: u32,
+    end: u32,
+    clip: Option<[u32; 4]>,
+}
+
+/// Fixed-capacity inline stack of open enclosing layers during reverse occluder collection.
+struct LayerClipStack {
+    entries: [LayerClipEntry; MAX_OCCLUDER_LAYER_DEPTH],
+    len: usize,
+    overflow_depth: usize,
+}
+
+impl LayerClipStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            entries: [LayerClipEntry::default(); MAX_OCCLUDER_LAYER_DEPTH],
+            len: 0,
+            overflow_depth: 0,
+        }
+    }
+
+    #[inline]
+    fn active_clip(&self, full: [u32; 4]) -> Option<[u32; 4]> {
+        if self.overflow_depth > 0 {
+            return None;
+        }
+        if self.len == 0 {
+            Some(full)
+        } else {
+            self.entries[self.len - 1].clip
+        }
+    }
+
+    #[inline]
+    fn outermost_range(&self) -> Option<(u32, u32)> {
+        (self.len > 0).then(|| (self.entries[0].begin, self.entries[0].end))
+    }
+
+    #[inline]
+    fn push(&mut self, begin: u32, end: u32, clip: Option<[u32; 4]>) {
+        if self.overflow_depth == 0 && self.len < MAX_OCCLUDER_LAYER_DEPTH {
+            self.entries[self.len] = LayerClipEntry { begin, end, clip };
+            self.len += 1;
+        } else {
+            self.overflow_depth += 1;
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if self.overflow_depth > 0 {
+            self.overflow_depth -= 1;
+        } else if self.len > 0 {
+            self.len -= 1;
+        }
+    }
+
+    #[inline]
+    fn poison_all(&mut self) {
+        for entry in &mut self.entries[..self.len] {
+            entry.clip = None;
+        }
+    }
+}
+
 #[inline]
 fn contains(outer: [u32; 4], inner: [u32; 4]) -> bool {
     outer[0] <= inner[0] && outer[1] <= inner[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
-}
-
-fn push_occluder(out: &mut Vec<ScrollOccluder>, occ: ScrollOccluder) {
-    if out.iter().any(|e| contains(e.rect, occ.rect)) {
-        return;
-    }
-    if out.len() < MAX_SCROLL_OCCLUDERS {
-        out.push(occ);
-        return;
-    }
-    let area = area_u64(occ.rect);
-    if let Some((idx, smallest)) = out
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, e)| area_u64(e.rect))
-        && area > area_u64(smallest.rect)
-    {
-        out[idx] = occ;
-    }
 }
 
 /// Conservative integer clip box where a stationary, opaque (`fill[3] == 1.0`), `SourceOver` /
@@ -132,10 +240,10 @@ fn layer_opaque_clip(inst: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
 }
 
 /// Removes `cut` from every active occluder in `out` in place (stack-backed, zero heap allocs).
-fn carve_blur_guard(out: &mut Vec<ScrollOccluder>, cut: [u32; 4]) {
-    let mut tmp = [ScrollOccluder { inst_idx: 0, rect: [0; 4] }; MAX_SCROLL_OCCLUDERS * 4];
+fn carve_blur_guard(out: &mut ScrollOccluders, cut: [u32; 4]) {
+    let mut tmp = [ScrollOccluder::default(); MAX_SCROLL_OCCLUDERS * 4];
     let mut tmp_len = 0usize;
-    for occ in out.drain(..) {
+    for &occ in out.as_slice() {
         let r = occ.rect;
         if r[2] <= cut[0] || cut[2] <= r[0] || r[3] <= cut[1] || cut[3] <= r[1] {
             tmp[tmp_len] = occ;
@@ -159,43 +267,57 @@ fn carve_blur_guard(out: &mut Vec<ScrollOccluder>, cut: [u32; 4]) {
             tmp_len += 1;
         }
     }
+    out.clear();
     for &occ in &tmp[..tmp_len] {
-        push_occluder(out, occ);
+        out.push(occ);
     }
 }
 
 /// Collects up to [`MAX_SCROLL_OCCLUDERS`] stationary opaque `Kind::Rect` occluders from `old`
-/// via one bounded `O(N)` reverse scan, guarding against `Kind::BackdropBlur` `+3σ` halos and
-/// clearing active occluders across `Kind::Effect`.
+/// via one bounded `O(N)` reverse scan (zero heap allocations), guarding against
+/// `Kind::BackdropBlur` `+3σ` halos, non-normal / cutout-hole layer descendants, and `Kind::Effect`.
 pub(super) fn collect_stationary_occluders(
     old: &[Instance],
     old_tags: &[Tag],
     old_layer_end: &[u32],
     size: (u32, u32),
     has_layers: bool,
-    layer_clips: &mut Vec<Option<[u32; 4]>>,
-    out: &mut Vec<ScrollOccluder>,
-) {
-    out.clear();
-    layer_clips.clear();
+) -> ScrollOccluders {
+    let mut out = ScrollOccluders::default();
     if size.0 == 0 || size.1 == 0 {
-        return;
+        return out;
     }
+    let mut layer_clips = LayerClipStack::new();
     let full = [0, 0, size.0, size.1];
     for (i, inst) in old.iter().enumerate().rev() {
         match inst.kind() {
             Some(Kind::LayerEnd) if has_layers => {
                 let begin = old_layer_end.get(i).copied().unwrap_or(u32::MAX) as usize;
-                let next_clip = if begin < i && matches!(old_tags[begin], Tag::Stationary(_)) {
-                    layer_opaque_clip(&old[begin], size).and_then(|c| match layer_clips.last() {
-                        None => Some(c),
-                        Some(&Some(parent)) => intersect_rect(parent, c),
-                        Some(&None) => None,
-                    })
+                // A non-normal `BlendMode` (e.g. `DstOut`, `DstIn`, `SrcIn`, `Xor`) or circular
+                // cutout hole inside an enclosing layer can punch through earlier opaque rects in
+                // that layer's offscreen target, so poison all open enclosing layers and drop any
+                // occluders already collected from inside the outermost open layer.
+                let taints_enclosing = begin >= i
+                    || !old[begin].layer_blend_mode().is_normal()
+                    || old[begin].radii != [0.0; 4];
+                if taints_enclosing {
+                    layer_clips.poison_all();
+                    if let Some((outer_begin, outer_end)) = layer_clips.outermost_range() {
+                        out.retain(|o| o.inst_idx < outer_begin || o.inst_idx > outer_end);
+                    }
+                    layer_clips.push(u32::try_from(begin).unwrap_or(u32::MAX), i as u32, None);
                 } else {
-                    None
-                };
-                layer_clips.push(next_clip);
+                    let next_clip = if matches!(old_tags[begin], Tag::Stationary(_)) {
+                        layer_opaque_clip(&old[begin], size).and_then(|c| {
+                            layer_clips
+                                .active_clip(full)
+                                .and_then(|parent| intersect_rect(parent, c))
+                        })
+                    } else {
+                        None
+                    };
+                    layer_clips.push(begin as u32, i as u32, next_clip);
+                }
             }
             Some(Kind::Layer) if has_layers => {
                 layer_clips.pop();
@@ -203,7 +325,7 @@ pub(super) fn collect_stationary_occluders(
             Some(Kind::BackdropBlur) => {
                 if !out.is_empty() {
                     match backdrop_blur_expanded_bounds(inst, size) {
-                        Some(Some(blur_exp)) => carve_blur_guard(out, blur_exp),
+                        Some(Some(blur_exp)) => carve_blur_guard(&mut out, blur_exp),
                         Some(None) => {}
                         None => out.clear(),
                     }
@@ -211,13 +333,10 @@ pub(super) fn collect_stationary_occluders(
             }
             Some(Kind::Effect) | None => {
                 out.clear();
+                layer_clips.poison_all();
             }
             Some(Kind::Rect) if matches!(old_tags[i], Tag::Stationary(_)) => {
-                let active_clip = match layer_clips.last() {
-                    None => Some(full),
-                    Some(&c) => c,
-                };
-                if let Some(clip) = active_clip
+                if let Some(clip) = layer_clips.active_clip(full)
                     && let Some(opaque) = occluder_opaque_box_max_area(inst)
                 {
                     let x0 = opaque[0].ceil().max(0.0).min(size.0 as f32) as u32;
@@ -228,13 +347,14 @@ pub(super) fn collect_stationary_occluders(
                         && y1 > y0
                         && let Some(rect) = intersect_rect([x0, y0, x1, y1], clip)
                     {
-                        push_occluder(out, ScrollOccluder { inst_idx: i as u32, rect });
+                        out.push(ScrollOccluder { inst_idx: i as u32, rect });
                     }
                 }
             }
             Some(_) => {}
         }
     }
+    out
 }
 
 /// Subtracts every active occluder in `occluders` with `inst_idx > before_idx` from `rect`,

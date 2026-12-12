@@ -31,7 +31,7 @@ use geom::{
     is_stationary_enclosing_scroll_layer, moved_by, safe_clip_rect, shift_rect_clamped,
     stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
 };
-use occlude::{ScrollOccluder, collect_stationary_occluders, subtract_later_occluders};
+use occlude::{collect_stationary_occluders, subtract_later_occluders};
 use match_order::{
     carve_stationary_borders, map_all_layer_ends, match_middle_instances, verify_layer_matches,
     verify_stationary_hazards,
@@ -150,8 +150,6 @@ pub(super) struct ScrollScratch {
     old_lstack: Vec<u32>,
     new_lstack: Vec<u32>,
     clip_stack: Vec<[u32; 4]>,
-    occluders: Vec<ScrollOccluder>,
-    occ_layer_clips: Vec<Option<[u32; 4]>>,
     dirty: Vec<[u32; 4]>,
     holes: Vec<[u32; 4]>,
     idle_frames: u8,
@@ -161,10 +159,7 @@ impl ScrollScratch {
     /// Notes a frame that did not invoke [`plan_scroll`]; releases scratch capacities after
     /// [`SCRATCH_SHRINK_FRAMES`] consecutive idle frames so non-scrolling windows hold zero bytes.
     pub(super) fn note_unused(&mut self) {
-        if self.by_key.capacity() == 0
-            && self.old_tags.capacity() == 0
-            && self.occluders.capacity() == 0
-        {
+        if self.by_key.capacity() == 0 && self.old_tags.capacity() == 0 {
             self.idle_frames = 0;
             return;
         }
@@ -306,21 +301,14 @@ pub(super) fn plan_scroll(
     if has_layers {
         map_all_layer_ends(old, new, s);
     }
-    collect_stationary_occluders(
-        old,
-        &s.old_tags,
-        &s.old_layer_end,
-        size,
-        has_layers,
-        &mut s.occ_layer_clips,
-        &mut s.occluders,
-    );
+    let mut occluders =
+        collect_stationary_occluders(old, &s.old_tags, &s.old_layer_end, size, has_layers);
 
     let dst_rect = carve_stationary_borders(
         old,
         &s.old_tags,
         &s.old_layer_end,
-        &s.occluders,
+        occluders.as_slice(),
         init_dst,
         dx,
         dy,
@@ -355,16 +343,9 @@ pub(super) fn plan_scroll(
         if !verify_layer_matches(old, new, dst_rect, src_rect, size, &mut layer_budget, s) {
             return None;
         }
-        if !s.occluders.is_empty() {
-            collect_stationary_occluders(
-                old,
-                &s.old_tags,
-                &s.old_layer_end,
-                size,
-                true,
-                &mut s.occ_layer_clips,
-                &mut s.occluders,
-            );
+        if !occluders.is_empty() {
+            occluders =
+                collect_stationary_occluders(old, &s.old_tags, &s.old_layer_end, size, true);
         }
     }
     if has_hazards && !verify_stationary_hazards(old, new, s) {
@@ -486,7 +467,7 @@ pub(super) fn plan_scroll(
                             || intersect_rect(ob, src_rect).is_some())
                         && !stationary_invariant(inst, both, dx, dy)
                     {
-                        if s.occluders.is_empty() {
+                        if occluders.is_empty() {
                             if let Some(in_d) = intersect_rect(ob, dst_rect) {
                                 s.dirty.push(in_d);
                             }
@@ -496,7 +477,7 @@ pub(super) fn plan_scroll(
                                 s.dirty.push(shifted);
                             }
                         } else if let Some(ob_near) = intersect_rect(ob, both) {
-                            let rem = subtract_later_occluders(ob_near, i, &s.occluders);
+                            let rem = subtract_later_occluders(ob_near, i, occluders.as_slice());
                             for &piece in rem.as_slice() {
                                 if let Some(in_d) = intersect_rect(piece, dst_rect) {
                                     s.dirty.push(in_d);
@@ -706,14 +687,9 @@ pub(super) fn stationary_occluder_rects(old: &[Instance], size: (u32, u32)) -> V
     if has_layers {
         map_all_layer_ends(old, old, &mut s);
     }
-    collect_stationary_occluders(
-        old,
-        &tags,
-        &s.old_layer_end,
-        size,
-        has_layers,
-        &mut s.occ_layer_clips,
-        &mut s.occluders,
-    );
-    s.occluders.iter().map(|o| o.rect).collect()
+    collect_stationary_occluders(old, &tags, &s.old_layer_end, size, has_layers)
+        .as_slice()
+        .iter()
+        .map(|o| o.rect)
+        .collect()
 }

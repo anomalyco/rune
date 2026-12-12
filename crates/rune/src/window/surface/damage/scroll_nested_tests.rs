@@ -341,3 +341,69 @@ fn backdrop_blur_behind_or_over_stationary_occluder_never_spuriously_occluded() 
     );
     assert!(cleared.is_empty(), "Kind::Effect must clear later stationary occluders: {cleared:?}");
 }
+
+#[test]
+fn opaque_enclosing_layer_with_non_normal_blend_or_cutout_descendant_declines_scroll_blit() {
+    let sharp_layer = Instance::begin_layer(
+        [0.0, 1356.0, 1220.0, 1356.0],
+        SHEET_CLIP,
+        LayerSpec::default(),
+    );
+    let build_with_dst_out = |scroll_y: f32| {
+        let mut out = build_modal_sheet_scene(scroll_y, 1.0, Some(sharp_layer), 24.0, 1172.0);
+        // Scrolling `BlendMode::DstOut` descendant inside the opaque enclosing sheet layer punches
+        // a moving hole through `sheet_bg` onto the stationary behind-sheet `Kind::Image`.
+        let end_pos = out.len() - 1;
+        let hole_y = 1800.0 - scroll_y;
+        let dst_out_layer = Instance::begin_layer(
+            [120.0, hole_y, 240.0, 120.0],
+            SHEET_VP_CLIP,
+            LayerSpec::default(),
+        )
+        .with_blend_mode(BlendMode::DstOut);
+        let hole_rect = rect(120.0, hole_y, 240.0, 120.0, [0.0; 4], [1.0; 4], SHEET_VP_CLIP);
+        out.splice(end_pos..end_pos, [dst_out_layer, hole_rect, Instance::end_layer()]);
+        out
+    };
+    let f0 = build_with_dst_out(0.0);
+    let f1 = build_with_dst_out(24.0);
+
+    // Enclosing layer must NOT export interior opaque rects when any descendant carries a
+    // non-normal / alpha-erasing `BlendMode`.
+    assert!(
+        scroll::stationary_occluder_rects(&f0, MOBILE_SIZE).is_empty(),
+        "opaque enclosing layer with BlendMode::DstOut descendant must export zero occluders",
+    );
+
+    // Behind-sheet `Kind::Image` stays unoccluded so `plan_scroll` safely declines instead of
+    // copying stale background pixels through the moving hole.
+    let plan = plan_pair(&f0, &f1);
+    assert!(
+        !matches!(plan, Plan::ScrollBlit { .. }),
+        "opaque enclosing layer with scrolling BlendMode::DstOut child must decline Plan::ScrollBlit, got {plan:?}",
+    );
+
+    // A nested circular cutout-hole child inside an opaque enclosing layer also suppresses
+    // exporting occluders from that scope (including an opaque rect placed after the cutout).
+    let mut cutout_child = Instance::begin_layer(
+        [120.0, 1800.0, 240.0, 120.0],
+        SHEET_VP_CLIP,
+        LayerSpec::default(),
+    );
+    cutout_child.radii = [240.0, 1860.0, 40.0, 2.0];
+    let opaque_rect = rect(0.0, 1356.0, 1220.0, 1356.0, [0.0; 4], [0.12, 0.13, 0.16, 1.0], NO_CLIP);
+    let cutout_stream = [
+        fullscreen_image(),
+        sharp_layer,
+        opaque_rect,
+        cutout_child,
+        rect(120.0, 1800.0, 240.0, 120.0, [0.0; 4], [0.5, 0.5, 0.5, 1.0], SHEET_VP_CLIP),
+        Instance::end_layer(),
+        opaque_rect,
+        Instance::end_layer(),
+    ];
+    assert!(
+        scroll::stationary_occluder_rects(&cutout_stream, MOBILE_SIZE).is_empty(),
+        "enclosing layer containing a circular cutout-hole descendant must export zero occluders",
+    );
+}
