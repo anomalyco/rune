@@ -62,6 +62,61 @@ pub(in crate::runtime::paint::keep) fn copy_kept_visible(rt: &mut RuntimeCore, r
     *glyph_count += r.glyphs as usize;
 }
 
+/// Computes `(inh_full, inh_base)` for a shifted descendant `idx` (`d > 0`) from its
+/// already-shifted parent state `cpinh` and `cp_cold`.
+///
+/// Reuses `recorded_base` without copying `InhCold`, comparing against `InhCold::DEFAULT`, or
+/// rehashing its ~60 fields whenever nothing hashed into `inh_base` changed across the shift
+/// (no sticky band, `snap_layer == 0`, no moved inner rounded mask, and no non-uniform
+/// compensated scroll residual update).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn shifted_child_inh_keys(
+    nodes: &[Node],
+    has_sticky: bool,
+    sticky_frame: &inh::StickyFrameTable,
+    pixel_snap: &pixel_snap::Glides,
+    inh_clips: &[([f32; 4], [f32; 4])],
+    inh_cold: &[InhCold],
+    idx: usize,
+    cpinh: &Inh,
+    cp_cold: &InhCold,
+    recorded_base: u64,
+    base_kept: bool,
+) -> (u64, u64) {
+    let cp_clips = inh::resolve_inh_clips(cpinh, inh_clips, inh_cold);
+    if base_kept {
+        let full = inh_key_from_base(
+            recorded_base,
+            [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]],
+            [cp_cold.scroll_dy_err, cp_cold.scroll_rigid_err],
+            [cp_cold.snap_steady[0], cp_cold.snap_contain[0], 0.0, 0.0],
+            cp_cold.group_rect,
+            cp_clips.0,
+            cp_clips.1,
+            cp_cold.fade_origin,
+            cp_cold.paint_fade_origin,
+        );
+        #[cfg(debug_assertions)]
+        {
+            let mut cold = *cp_cold;
+            cold.first_fade = 1.0;
+            let is_default_cold = cold == InhCold::DEFAULT;
+            debug_assert_eq!(
+                (full, recorded_base),
+                inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, idx, cpinh, cp_clips, &cold, is_default_cold),
+                "paint shift: node {idx} kept inh_base diverged from inh_keys_for",
+            );
+        }
+        (full, recorded_base)
+    } else {
+        let mut cold = *cp_cold;
+        cold.first_fade = 1.0;
+        let is_default_cold = cold == InhCold::DEFAULT;
+        inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, idx, cpinh, cp_clips, &cold, is_default_cold)
+    }
+}
+
 /// Executes a scroll-translated subtree copy from `o..o+len` into `i..end`.
 pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize, plan: ShiftPlan, glyph_count: &mut usize) {
     let s = rt.env.scale;
@@ -255,15 +310,17 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
             } else {
                 let parent_idx = rt.tree.nodes[idx].parent().unwrap();
                 let mut cpinh = rt.paint.inh_scratch[parent_idx];
-                let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
-                cp_cold.first_fade = 1.0;
-                let is_default_cold = cp_cold == InhCold::DEFAULT;
+                let cp_cold = if cpinh.cold == 0 { &InhCold::DEFAULT } else { &rt.paint.inh_cold[cpinh.cold as usize - 1] };
                 let origin = crate::runtime::motion::growth_rows::virtual_growth_origin_in(&rt.tree.nodes, &rt.motion, &rt.commit.virtuals, idx);
                 let row_dy = (f64::from(rt.paint.row_dy.get(idx).copied().unwrap_or(0.0)) + origin) as f32;
                 cpinh.dy += row_dy;
                 cpinh.grow_rigid(row_dy);
-                let cp_clips = inh::resolve_inh_clips(&cpinh, &rt.paint.inh_clips, &rt.paint.inh_cold);
-                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold);
+                let round_moved = shift_round && cp_cold.rounded.is_some() && (plan.shift_x != 0.0 || plan.shift_y != 0.0);
+                let base_kept = !has_sticky && cp_cold.snap_layer == 0 && !round_moved;
+                let (full, base) = shifted_child_inh_keys(
+                    &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap,
+                    &rt.paint.inh_clips, &rt.paint.inh_cold, idx, &cpinh, cp_cold, ps.inh_base, base_kept,
+                );
                 ps.inh_base = base;
                 full
             }
@@ -293,21 +350,37 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
                 inh_key_from_base(ps.inh_base, ps.origin, cp_err, [plan.outer_snap_steady_x, plan.outer_snap_contain_x, 0.0, 0.0], plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
             } else {
-                let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
-                cp_cold.first_fade = 1.0;
-                if rdy != 0.0 {
-                    if cp_cold.in_scroll && (cp_cold.scroll_dy_err != 0.0 || cp_cold.scroll_rigid_err != 0.0 || grid(rdy, s) != rdy) {
-                        inh::add_f32_err(&mut cpinh.dy, &mut cp_cold.scroll_dy_err, rdy);
-                        inh::add_f32_err(&mut cpinh.rigid[1], &mut cp_cold.scroll_rigid_err, rdy);
-                    } else {
-                        cpinh.dy += rdy;
-                        cpinh.grow_rigid(rdy);
+                let cp_cold_ref = if cpinh.cold == 0 { &InhCold::DEFAULT } else { &rt.paint.inh_cold[cpinh.cold as usize - 1] };
+                let round_moved = shift_round && cp_cold_ref.rounded.is_some() && (plan.shift_x != 0.0 || plan.shift_y != 0.0);
+                let scroll_err_kept = rdy == 0.0
+                    && f32_same(cpinh.dy, plan.new_dy)
+                    && f32_same(cpinh.rigid[1], plan.new_rigid_y)
+                    && f64_same(cp_cold_ref.scroll_dy_err, plan.new_scroll_dy_err)
+                    && f64_same(cp_cold_ref.scroll_rigid_err, plan.new_scroll_rigid_err);
+                let base_kept = !has_sticky && cp_cold_ref.snap_layer == 0 && !round_moved && scroll_err_kept;
+                let (full, base) = if base_kept {
+                    ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
+                    shifted_child_inh_keys(
+                        &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap,
+                        &rt.paint.inh_clips, &rt.paint.inh_cold, idx, &cpinh, cp_cold_ref, ps.inh_base, true,
+                    )
+                } else {
+                    let mut cp_cold = *cp_cold_ref;
+                    if rdy != 0.0 {
+                        if cp_cold.in_scroll && (cp_cold.scroll_dy_err != 0.0 || cp_cold.scroll_rigid_err != 0.0 || grid(rdy, s) != rdy) {
+                            inh::add_f32_err(&mut cpinh.dy, &mut cp_cold.scroll_dy_err, rdy);
+                            inh::add_f32_err(&mut cpinh.rigid[1], &mut cp_cold.scroll_rigid_err, rdy);
+                        } else {
+                            cpinh.dy += rdy;
+                            cpinh.grow_rigid(rdy);
+                        }
                     }
-                }
-                ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
-                let is_default_cold = cp_cold == InhCold::DEFAULT;
-                let cp_clips = inh::resolve_inh_clips(&cpinh, &rt.paint.inh_clips, &rt.paint.inh_cold);
-                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold);
+                    ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
+                    shifted_child_inh_keys(
+                        &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap,
+                        &rt.paint.inh_clips, &rt.paint.inh_cold, idx, &cpinh, &cp_cold, ps.inh_base, false,
+                    )
+                };
                 ps.inh_base = base;
                 full
             }

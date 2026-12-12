@@ -675,3 +675,6 @@ mod contain_tests;
 #[cfg(test)]
 #[path = "shift_snap_tests.rs"]
 mod snap_tests;
+#[cfg(test)]
+#[path = "shift/replay_tests.rs"]
+mod replay_tests;
