@@ -45,7 +45,7 @@ impl ImageAtlas {
             }
             return;
         }
-        if crate::residency::gpu_budget_active() && !p.is_tail_page() {
+        if self.gpu_budget_active() && !p.is_tail_page() {
             for &key @ (id, _level) in &self.unmanaged_slots {
                 if let Some(slot) = self.slots.get(&key)
                     && slot.page == page
@@ -229,7 +229,7 @@ impl ImageAtlas {
             let sr = [slot.x, slot.y, slot.w, slot.h];
             rects.iter().any(|&r| crate::pixels::rect_contains(r, sr))
         };
-        if crate::residency::gpu_budget_active() && !p.is_tail_page() && !p.is_standalone_image() {
+        if self.gpu_budget_active() && !p.is_tail_page() && !p.is_standalone_image() {
             self.unmanaged_slots
                 .iter()
                 .all(|k| self.slots.get(k).is_none_or(check))

@@ -285,7 +285,7 @@ impl Image {
     /// when a GPU budget is active and tail publication + `ready` flip must run off-thread.
     pub(crate) fn finish_sync_for_cache(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) -> bool {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let defer = crate::residency::gpu_budget_active();
+        let defer = self.0.gpu_budget_active();
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let defer = false;
         !self.finish_inner(decoded, false, defer)
@@ -347,7 +347,7 @@ impl Image {
             return false;
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if on_worker && still_non_empty && budget_plan.is_none() && crate::residency::gpu_budget_active() {
+        if on_worker && still_non_empty && budget_plan.is_none() && self.0.gpu_budget_active() {
             self.notify_followers_decoded();
             crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
             return false;
@@ -439,7 +439,7 @@ impl Image {
         };
         if self.0.decoded.set(slot).is_ok()
             && has_mips
-            && !crate::gpu_upload::has_any_live_uploader()
+            && !self.0.has_any_live_uploader()
         {
             self.0.pixels.notify_all();
         }

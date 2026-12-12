@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use crate::gpu_upload::test_gate;
+use crate::gpu_upload::test_scope;
 use crate::{
     BlockFormat, Blocks, ColorGamut, GpuBudget, GpuImageUploader, GpuUploadPayload, ImageCache,
     PublishedTail, TailPageMeta, register_gpu_uploader, reset_residency_for_test,
@@ -16,12 +16,12 @@ use crate::{
 
 struct ReadyBudgetGuard {
     devices: Vec<u64>,
-    _lock: test_gate::WriteGuard,
+    _lock: test_scope::ScopeGuard,
 }
 
 impl ReadyBudgetGuard {
     fn lock() -> Self {
-        let lock = test_gate::write();
+        let lock = test_scope::enter();
         reset_residency_for_test();
         Self { devices: Vec::new(), _lock: lock }
     }

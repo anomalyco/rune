@@ -186,9 +186,23 @@ pub struct ImageAtlas {
     /// Number of times `place_at_inner` acquired `pixels.inner.frame`.
     #[cfg(test)]
     pub(crate) frame_locks: u64,
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(super) test_gpu_epoch: u64,
 }
 
 impl ImageAtlas {
+    #[inline]
+    pub(crate) fn gpu_budget_active(&self) -> bool {
+        #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        {
+            crate::residency::gpu_budget_active()
+                && crate::gpu_upload::test_scope::is_epoch_active(self.test_gpu_epoch)
+        }
+        #[cfg(not(all(test, not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        {
+            crate::residency::gpu_budget_active()
+        }
+    }
     /// Pauses (`true`) or resumes (`false`) every animated image evaluated through this atlas.
     ///
     /// Returns `true` when the paused state changed, or `false` when it was already `paused`.
@@ -218,7 +232,7 @@ impl ImageAtlas {
         let old_scope = self.budget_scope();
         self.gpu_device_key = key;
         let new_scope = self.budget_scope();
-        if old_scope != new_scope && crate::residency::gpu_budget_active() {
+        if old_scope != new_scope && self.gpu_budget_active() {
             crate::residency::migrate_scope(old_scope, new_scope);
         }
     }
@@ -377,10 +391,10 @@ impl ImageAtlas {
                 None => {
                     if let Some((dev_key, _)) = g.get_any_live_handle(generation) {
                         pre_uploaded = true;
-                        if crate::residency::gpu_budget_active() {
+                        if self.gpu_budget_active() {
                             self.set_gpu_device_key(Some(dev_key));
                         }
-                    } else if crate::residency::gpu_budget_active()
+                    } else if self.gpu_budget_active()
                         && let Some(tail) = g.get_any_live_tail(generation)
                     {
                         self.set_gpu_device_key(Some(tail.device_key));
@@ -388,7 +402,7 @@ impl ImageAtlas {
                 }
             }
         }
-        if crate::residency::gpu_budget_active()
+        if self.gpu_budget_active()
             && pixels.gpu_slot().is_some()
             && let Some(placed) =
                 self.try_place_budgeted(pixels, drawn, filter, limit, generation, &data, pre_uploaded)

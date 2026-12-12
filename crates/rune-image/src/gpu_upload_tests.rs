@@ -17,7 +17,7 @@ use crate::{ImageCache, ImageLimits, take_sub_mip_builds_on_current_thread};
 
 struct MockUploaderGuard {
     uploader: Arc<MockUploader>,
-    _lock: crate::gpu_upload::test_gate::WriteGuard,
+    _lock: crate::gpu_upload::test_scope::ScopeGuard,
 }
 
 impl Deref for MockUploaderGuard {
@@ -44,7 +44,7 @@ struct MockUploader {
 
 impl MockUploader {
     fn new(device_key: u64) -> (MockUploaderGuard, mpsc::Receiver<()>) {
-        let lock = crate::gpu_upload::test_gate::write();
+        let lock = crate::gpu_upload::test_scope::enter();
         let (tx, rx) = mpsc::channel();
         let u = Arc::new(Self {
             device_key,

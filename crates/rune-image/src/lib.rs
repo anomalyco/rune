@@ -241,7 +241,7 @@ pub(crate) struct State {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     following: std::sync::Mutex<Option<Arc<State>>>,
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-    _test_gpu_guard: Option<Arc<gpu_upload::test_gate::ReadGuard>>,
+    test_gpu_epoch: u64,
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
@@ -273,19 +273,43 @@ impl State {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             following: std::sync::Mutex::new(None),
             #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-            _test_gpu_guard: None,
+            test_gpu_epoch: 0,
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-    pub(crate) fn with_test_gpu_guard(
-        mut self,
-        guard: Arc<gpu_upload::test_gate::ReadGuard>,
-    ) -> Self {
-        self._test_gpu_guard = Some(guard);
+    pub(crate) fn with_test_gpu_epoch(mut self, epoch: u64) -> Self {
+        self.test_gpu_epoch = epoch;
         self
+    }
+
+    #[inline]
+    pub(crate) fn gpu_budget_active(&self) -> bool {
+        #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        {
+            crate::residency::gpu_budget_active()
+                && gpu_upload::test_scope::is_epoch_active(self.test_gpu_epoch)
+        }
+        #[cfg(not(all(test, not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        {
+            crate::residency::gpu_budget_active()
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
+    pub(crate) fn has_any_live_uploader(&self) -> bool {
+        #[cfg(test)]
+        {
+            gpu_upload::test_scope::is_epoch_active(self.test_gpu_epoch)
+                && gpu_upload::has_any_live_uploader()
+        }
+        #[cfg(not(test))]
+        {
+            gpu_upload::has_any_live_uploader()
+        }
     }
 
     #[inline]
@@ -308,11 +332,11 @@ impl State {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn wait_ready(&self) {
-        if self.is_ready() || !gpu_upload::has_any_live_uploader() {
+        if self.is_ready() || !self.has_any_live_uploader() {
             return;
         }
         let mut guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.is_ready() && gpu_upload::has_any_live_uploader() {
+        while !self.is_ready() && self.has_any_live_uploader() {
             let (next, _) = self
                 .ready_wait
                 .1

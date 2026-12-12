@@ -101,6 +101,8 @@ impl Default for ImageAtlas {
             last_lock_hold: std::time::Duration::ZERO,
             #[cfg(test)]
             frame_locks: 0,
+            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+            test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
         }
     }
 }
@@ -297,6 +299,7 @@ impl ImageAtlas {
         force_full: bool,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
     ) {
+        let budget_active = self.gpu_budget_active();
         let Some(page) = self.pages.get_mut(index) else { return };
         if !page.is_active() {
             self.clear_page_uploads(index);
@@ -329,7 +332,7 @@ impl ImageAtlas {
             self.sync_gauge();
             return;
         }
-        let use_unmanaged = crate::residency::gpu_budget_active() && !page.is_tail_page() && !page.is_standalone_image();
+        let use_unmanaged = budget_active && !page.is_tail_page() && !page.is_standalone_image();
         let need_full = force_full || page.full_upload || (page.dirty.is_some() && page.pending.is_empty());
         let pending = std::mem::take(&mut page.pending);
         page.full_upload = false;
@@ -429,7 +432,7 @@ impl ImageAtlas {
                 self.with_live_slot_bytes(slot, level, |b| blit(&mut out, slot.x, slot.y, slot.w, slot.h, b));
             }
         };
-        if crate::residency::gpu_budget_active() && !page.is_tail_page() && !page.is_standalone_image() {
+        if self.gpu_budget_active() && !page.is_tail_page() && !page.is_standalone_image() {
             for &key @ (_, level) in &self.unmanaged_slots {
                 if let Some(slot) = self.slots.get(&key) { copy_slot(slot, level); }
             }

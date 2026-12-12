@@ -14,12 +14,12 @@ use crate::{
 };
 
 struct BudgetGuard {
-    _lock: crate::gpu_upload::test_gate::WriteGuard,
+    _lock: crate::gpu_upload::test_scope::ScopeGuard,
 }
 
 impl BudgetGuard {
     fn lock() -> Self {
-        let lock = crate::gpu_upload::test_gate::write();
+        let lock = crate::gpu_upload::test_scope::enter();
         reset_residency_for_test();
         Self { _lock: lock }
     }

@@ -26,83 +26,55 @@ pub use payload::GpuUploadPayload;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
-/// Reader/writer isolation gate for `rune-image` unit tests so tests that mutate process-global
-/// GPU residency budgets or mock GPU uploaders (`write()`) never overlap with non-budget
-/// `ImageCache` instances or in-flight decode workers (`read_if_not_writer()`).
+/// Lock-free test-scope isolation for `rune-image` unit tests that mutate the process-global
+/// GPU residency budget or register mock GPU uploaders.
+///
+/// Only budget/uploader tests acquire `GLOBAL_GPU_TEST_LOCK` via `enter()`, which publishes a
+/// unique non-zero epoch. Non-budget tests never acquire any lock: their `ImageCache` / `State` /
+/// `ImageAtlas` instances stamp `epoch = 0`, so they never observe another parallel test's global
+/// GPU budget or mock uploader and cannot deadlock even if a test leaks an `ImageCache`.
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-pub(crate) mod test_gate {
-    use std::sync::{Condvar, Mutex};
-    use std::thread::ThreadId;
+pub(crate) mod test_scope {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, MutexGuard};
 
-    struct GateState {
-        readers: usize,
-        writer: Option<ThreadId>,
-        writers_waiting: usize,
+    static GLOBAL_GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
+    static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+    thread_local! {
+        static OWNED_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 
-    static GATE: (Mutex<GateState>, Condvar) = (
-        Mutex::new(GateState {
-            readers: 0,
-            writer: None,
-            writers_waiting: 0,
-        }),
-        Condvar::new(),
-    );
-
-    pub(crate) struct WriteGuard;
-    pub(crate) struct ReadGuard {
-        active: bool,
+    pub(crate) struct ScopeGuard {
+        prev_thread_epoch: u64,
+        _lock: MutexGuard<'static, ()>,
     }
 
-    pub(crate) fn write() -> WriteGuard {
-        let me = std::thread::current().id();
-        let (lock, cv) = &GATE;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        assert_ne!(st.writer, Some(me), "re-entrant test_gate::write on same thread");
-        st.writers_waiting += 1;
-        while st.writer.is_some() || st.readers > 0 {
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        st.writers_waiting -= 1;
-        st.writer = Some(me);
-        WriteGuard
+    pub(crate) fn enter() -> ScopeGuard {
+        let lock = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        ACTIVE_EPOCH.store(epoch, Ordering::Release);
+        let prev_thread_epoch = OWNED_EPOCH.with(|c| c.replace(epoch));
+        ScopeGuard { prev_thread_epoch, _lock: lock }
     }
 
-    impl Drop for WriteGuard {
+    impl Drop for ScopeGuard {
         fn drop(&mut self) {
-            let (lock, cv) = &GATE;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.writer = None;
-            cv.notify_all();
+            OWNED_EPOCH.with(|c| c.set(self.prev_thread_epoch));
+            ACTIVE_EPOCH.store(0, Ordering::Release);
         }
     }
 
-    pub(crate) fn read_if_not_writer() -> ReadGuard {
-        let me = std::thread::current().id();
-        let (lock, cv) = &GATE;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if st.writer == Some(me) {
-            return ReadGuard { active: false };
-        }
-        while st.writer.is_some() || (st.writers_waiting > 0 && st.readers == 0) {
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        st.readers += 1;
-        ReadGuard { active: true }
+    #[inline]
+    pub(crate) fn current_thread_epoch() -> u64 {
+        OWNED_EPOCH.with(Cell::get)
     }
 
-    impl Drop for ReadGuard {
-        fn drop(&mut self) {
-            if !self.active {
-                return;
-            }
-            let (lock, cv) = &GATE;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.readers -= 1;
-            if st.readers == 0 {
-                cv.notify_all();
-            }
-        }
+    #[inline]
+    pub(crate) fn is_epoch_active(epoch: u64) -> bool {
+        epoch != 0 && ACTIVE_EPOCH.load(Ordering::Acquire) == epoch
     }
 }
 

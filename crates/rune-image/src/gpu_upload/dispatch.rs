@@ -127,16 +127,15 @@ pub(crate) fn on_budget_cleared() {
 pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        if !crate::residency::gpu_budget_active() {
-            if let Some(st) = state.upgrade() {
-                finalize_ready_without_tail(&st);
-            }
+        let Some(st) = state.upgrade() else {
+            return;
+        };
+        if !st.gpu_budget_active() {
+            finalize_ready_without_tail(&st);
             return;
         }
-        if has_any_live_uploader() {
-            if !crate::decode::publish_tail_later(state.clone())
-                && let Some(st) = state.upgrade()
-            {
+        if st.has_any_live_uploader() {
+            if !crate::decode::publish_tail_later(state) {
                 finalize_ready_without_tail(&st);
             }
         } else {
@@ -212,7 +211,7 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
     if state.is_ready() {
         return;
     }
-    if !crate::residency::gpu_budget_active() {
+    if !state.gpu_budget_active() {
         finalize_ready_without_tail(&state);
         return;
     }
@@ -235,7 +234,7 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
         }
     };
     let Some(plan) = publish_budget_tails_on_decode(&state, &decoded, gpu_only.as_ref()) else {
-        if crate::residency::gpu_budget_active() {
+        if state.gpu_budget_active() {
             // Either no uploader is registered yet OR every live uploader rejected tail
             // publication: never lie with `is_ready() == true`; park until a live uploader
             // registers or the budget is cleared.
@@ -291,7 +290,7 @@ pub(crate) fn publish_budget_tails_on_decode(
     decoded: &Arc<Decoded>,
     gpu_only: Option<&Arc<GpuOnlyImage>>,
 ) -> Option<BudgetDecodeUploadPlan> {
-    if !crate::residency::gpu_budget_active() {
+    if !state.gpu_budget_active() {
         return None;
     }
     let uploaders = live_uploaders(None);
