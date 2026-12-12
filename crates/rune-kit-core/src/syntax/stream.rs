@@ -492,6 +492,12 @@ impl CachedStream {
         ok
     }
 
+    /// Freezes this settled streaming session into compact storage, immediately dropping its live
+    /// `WebAssembly.Instance` while keeping future edits transparently re-hydratable.
+    pub(super) fn freeze_if_ready(&mut self) -> bool {
+        self.session.freeze_if_ready()
+    }
+
     /// Soft-trims temporary scratch and oversized slack while preserving settled streaming state
     /// and the certified span frontier.
     fn trim_scratch(&mut self) {

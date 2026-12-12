@@ -7,7 +7,7 @@ use crate::Wasm;
 
 use super::super::query::live_line_str;
 use super::super::types::{EditRange, line_ending_from_flags};
-use super::super::{EditError, LineChange, SessionEdit, mem_slice};
+use super::super::{EditError, LineChange, SessionEdit};
 use super::{
     ResolvedEdit, append_merged, checked_byte_to_utf16, checked_utf16_to_byte,
     sort_and_check_overlaps,
@@ -15,17 +15,20 @@ use super::{
 
 pub(super) fn read_changes(wasm: &mut Wasm) -> Vec<LineChange> {
     let base = wasm.live_changes_ptr() as u32 as usize;
-    let Some(header) = mem_slice(&wasm.mem, base, 4) else {
+    let Some(header) = wasm.read_guest_fixed::<4>(base) else {
         return Vec::new();
     };
-    let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let count = u32::from_le_bytes(header) as usize;
+    if count == 0 {
+        return Vec::new();
+    }
     let Some(body_len) = count.checked_mul(16) else {
         return Vec::new();
     };
     let Some(body_start) = base.checked_add(4) else {
         return Vec::new();
     };
-    let Some(body) = mem_slice(&wasm.mem, body_start, body_len) else {
+    let Some(body) = wasm.read_guest(body_start, body_len) else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(count);

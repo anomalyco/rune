@@ -53,6 +53,10 @@ pub(in crate::syntax) struct Lexers {
     /// Last observed [`rune_highlights::web_ready_generation`]; a bump drops stale fallback
     /// `Lang::AUTO` streams and single-line caches so dedicated lexers take over immediately.
     web_gen: u64,
+    /// Whether the most recent `highlights_rc` call returned temporary browser `Lang::AUTO`
+    /// fallback tokens while `highlights.wasm` or its off-thread Web Worker job is in flight.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    last_provisional: bool,
 }
 
 impl Default for Lexers {
@@ -64,11 +68,19 @@ impl Default for Lexers {
             single_line: None,
             gauge: procwatch::Lease::empty(&SYNTAX_GAUGE),
             web_gen: rune_highlights::web_ready_generation(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            last_provisional: false,
         }
     }
 }
 
 impl Lexers {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[inline]
+    pub(in crate::syntax) fn last_provisional(&self) -> bool {
+        self.last_provisional
+    }
+
     #[inline]
     fn sync_web_generation(&mut self) {
         let ready_gen = rune_highlights::web_ready_generation();
@@ -156,6 +168,15 @@ impl Lexers {
     }
 
     fn evict_streams(&mut self) {
+        // On browser `wasm32`, freeze settled non-MRU streams immediately so concurrent streams
+        // drop inactive `WebAssembly.Instance`s instead of holding multiple live instances.
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if self.streams.len() > 1 {
+            let last = self.streams.len() - 1;
+            for s in &mut self.streams[..last] {
+                let _ = s.freeze_if_ready();
+            }
+        }
         let now = rune::commit_generation();
         if now > 0 && self.stream_bytes() > STREAM_CACHE_BYTES / 2 {
             self.streams.retain(|s| {
@@ -180,6 +201,10 @@ impl Lexers {
 
     pub(in crate::syntax) fn highlights_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
         self.sync_web_generation();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.last_provisional = false;
+        }
         // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
         if let Some(i) = self.find_stream(lang, code) {
             self.streams[i].update_continuing(code);
@@ -204,9 +229,16 @@ impl Lexers {
             self.evict_streams();
             return out;
         }
-        // 3. One-shot snippet: reuse single Wasm buffer and remember to spot growth next call.
-        let tokens = self.whole.highlight(lang, code);
-        self.remember_last(lang, code);
+        // 3. One-shot snippet: use off-thread Web Worker (or single pooled Wasm buffer) and
+        // remember settled sources to spot growth next call.
+        let (tokens, provisional) = self.whole.highlight_checked(lang, code);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.last_provisional = provisional;
+        }
+        if !provisional {
+            self.remember_last(lang, code);
+        }
         let mut out = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
         let mut capped = false;
         push_highlights(&mut out, &mut capped, &tokens);
@@ -253,23 +285,25 @@ impl Lexers {
         {
             return out.clone();
         }
-        let tokens = self.whole.highlight(lang, code);
+        let (tokens, provisional) = self.whole.highlight_checked(lang, code);
         let mut out_vec = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
         let mut capped = false;
         push_highlights(&mut out_vec, &mut capped, &tokens);
         let out: Rc<[Highlight]> = out_vec.into();
-        match &mut self.single_line {
-            Some((slot_lang, slot_code, slot_out)) => {
-                *slot_lang = lang;
-                slot_code.clear();
-                slot_code.push_str(code);
-                if slot_code.capacity() > 4096 && slot_code.capacity() > code.len().saturating_mul(4) {
-                    slot_code.shrink_to_fit();
+        if !provisional {
+            match &mut self.single_line {
+                Some((slot_lang, slot_code, slot_out)) => {
+                    *slot_lang = lang;
+                    slot_code.clear();
+                    slot_code.push_str(code);
+                    if slot_code.capacity() > 4096 && slot_code.capacity() > code.len().saturating_mul(4) {
+                        slot_code.shrink_to_fit();
+                    }
+                    *slot_out = out.clone();
                 }
-                *slot_out = out.clone();
-            }
-            None => {
-                self.single_line = Some((lang, code.to_owned(), out.clone()));
+                None => {
+                    self.single_line = Some((lang, code.to_owned(), out.clone()));
+                }
             }
         }
         self.sync_gauge();
@@ -364,7 +398,12 @@ impl Lexers {
         if self.streams.is_empty() && self.streams.capacity() > 0 {
             self.streams.shrink_to_fit();
         }
-        for s in &mut self.streams {
+        let last = self.streams.len().saturating_sub(1);
+        for (idx, s) in self.streams.iter_mut().enumerate() {
+            // Freeze settled non-MRU or idle streams while keeping an active live MRU stream warm.
+            if idx < last || s.idle_trims > 0 {
+                let _ = s.freeze_if_ready();
+            }
             s.trim_scratch();
         }
         for (_, code) in &mut self.last {
@@ -397,7 +436,13 @@ impl Lexers {
 pub(crate) fn lex_uncached(lang: Lang, code: &str) -> Vec<(Range<usize>, Token)> {
     LEXERS.with_borrow_mut(|l| {
         l.sync_web_generation();
-        let tokens = l.whole.highlight(lang, code);
+        let (tokens, provisional) = l.whole.highlight_checked(lang, code);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            l.last_provisional = provisional;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let _ = provisional;
         l.sync_gauge();
         tokens
     })

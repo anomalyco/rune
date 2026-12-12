@@ -36,6 +36,8 @@
 #![forbid(unsafe_code)]
 
 mod auto;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod bridge;
 mod env;
 mod langs;
 mod rt;
@@ -177,15 +179,16 @@ pub struct Highlighter {
 
 /// Maximum linear memory (32 × 64 KiB = 2 MiB) a highlighter retains after a large source;
 /// past this it releases the buffer so one large snippet does not stay resident across small calls.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const KEEP_PAGES: usize = 32;
 
 /// Where the source starts in the module's memory, and the room it needs after its end.
 pub(crate) const INPUT: usize = PAGE;
-const SLACK: usize = 96;
+pub(crate) const SLACK: usize = 96;
 
 /// Output mode 3: (UTF-16 end, token type) records per run, `u32::MAX` types marking where
 /// each next line starts.
-const RECORDS: u8 = 3;
+pub(crate) const RECORDS: u8 = 3;
 
 impl Highlighter {
     /// Creates a highlighter whose WebAssembly linear memory is allocated lazily on the first
@@ -197,11 +200,11 @@ impl Highlighter {
     /// Heap bytes currently owned by the backing WebAssembly linear memory (`0` before first use
     /// or after [`shrink_idle`](Self::shrink_idle)).
     pub fn heap_bytes(&self) -> usize {
-        self.wasm.as_ref().map_or(0, |w| w.mem.capacity())
+        self.wasm.as_ref().map_or(0, Wasm::memory_bytes)
     }
 
     /// Releases the backing WebAssembly linear memory while idle. The next non-empty
-    /// [`highlight`](Self::highlight) call re-initializes it lazily.
+    /// [`highlight`](Self::highlight) call re-initializes lazily.
     pub fn shrink_idle(&mut self) {
         self.wasm = None;
     }
@@ -210,39 +213,66 @@ impl Highlighter {
     /// runs no rule matched ([`Token::NONE`]) and without line ends. Empty for
     /// [`Lang::PLAIN`].
     pub fn highlight(&mut self, lang: Lang, src: &str) -> Vec<(Range<usize>, Token)> {
+        self.highlight_checked(lang, src).0
+    }
+
+    /// Like [`Self::highlight`], also returning `true` when the tokens are a temporary
+    /// [`Lang::AUTO`] fallback on browser `wasm32` while `highlights.wasm` is downloading or an
+    /// off-thread Web Worker job is still in flight (so host caches can avoid pinning provisional
+    /// tokens as settled). Always returns `false` on native targets.
+    pub fn highlight_checked(&mut self, lang: Lang, src: &str) -> (Vec<(Range<usize>, Token)>, bool) {
         if lang == Lang::PLAIN || src.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if lang == Lang::AUTO {
-            return auto::highlight(src);
+            return (auto::highlight(src), false);
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        if self.wasm.is_none() {
-            let Some(fresh) = Wasm::try_new() else {
-                return auto::highlight(src);
+        {
+            match wasm_host::request_module_status() {
+                wasm_host::ModuleStatus::Pending => return (auto::highlight(src), true),
+                wasm_host::ModuleStatus::Failed => return (auto::highlight(src), false),
+                wasm_host::ModuleStatus::Ready => {}
+            }
+            match bridge::try_highlight_off_thread(lang, src) {
+                bridge::WorkerHighlightOutcome::Hit(runs) => return (runs, false),
+                bridge::WorkerHighlightOutcome::Pending => return (auto::highlight(src), true),
+                bridge::WorkerHighlightOutcome::UseMainThread => {}
+            }
+            // Instantiate a fresh isolated `WebAssembly.Instance` for this synchronous fallback
+            // call and drop it immediately on return (`0` resident main-thread Wasm instances).
+            let Some(mut wasm) = self.wasm.take().or_else(Wasm::try_new) else {
+                return (auto::highlight(src), false);
             };
-            self.wasm = Some(fresh);
+            let mut out = Vec::new();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let records = wasm.highlight_records(lang, src);
+                push_runs_bytes(&mut out, src, records);
+            }));
+            drop(wasm);
+            return match result {
+                Ok(()) => (out, false),
+                Err(_) => (Vec::new(), false),
+            };
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let Some(wasm) = self.wasm.as_mut() else {
-            return auto::highlight(src);
-        };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let wasm = self.wasm.get_or_insert_with(Wasm::new);
-        let mut out = Vec::new();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let (at, n) = run_records(wasm, lang, src);
-            push_runs_bytes(&mut out, src, &wasm.mem[at..at + n]);
-        }));
-        if self.wasm.as_ref().is_some_and(|w| w.mem.capacity() > KEEP_PAGES * PAGE) {
-            self.wasm = None;
-        }
-        match result {
-            Ok(()) => out,
-            // A trap is a bug in the lexers; the code draws plain rather than taking the app down.
-            Err(_) => {
+        {
+            let wasm = self.wasm.get_or_insert_with(Wasm::new);
+            let mut out = Vec::new();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let records = wasm.highlight_records(lang, src);
+                push_runs_bytes(&mut out, src, records);
+            }));
+            if self.wasm.as_ref().is_some_and(|w| w.memory_bytes() > KEEP_PAGES * PAGE) {
                 self.wasm = None;
-                Vec::new()
+            }
+            match result {
+                Ok(()) => (out, false),
+                // A trap is a bug in the lexers; the code draws plain rather than taking the app down.
+                Err(_) => {
+                    self.wasm = None;
+                    (Vec::new(), false)
+                }
             }
         }
     }
@@ -254,29 +284,9 @@ impl Default for Highlighter {
     }
 }
 
-/// Runs `src` through the module in one-shot output mode [`RECORDS`] and returns the
-/// `(offset, byte_len)` slice of the raw record pairs inside `w.mem`.
-fn run_records(w: &mut Wasm, lang: Lang, src: &str) -> (usize, usize) {
-    let len = src.len();
-    let need = (1 + (len + SLACK).div_ceil(PAGE)) * PAGE;
-    if w.mem.len() < need {
-        w.mem.resize(need, 0);
-    }
-    w.mem[INPUT..INPUT + len].copy_from_slice(src.as_bytes());
-    w.mem[INPUT + len] = 0;
-    w.mem[0] = lang.0;
-    w.mem[1] = RECORDS;
-    w.mem[2..6].copy_from_slice(&(len as u32).to_le_bytes());
-    w.highlight();
-    let word = |at: usize| {
-        u32::from_le_bytes([w.mem[at], w.mem[at + 1], w.mem[at + 2], w.mem[at + 3]]) as usize
-    };
-    (word(6), word(10))
-}
-
 /// Appends the raw little-endian `(utf16_end, token_type)` record pairs to `out`, typed runs
 /// only, as UTF-8 byte ranges of `src`.
-fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, record_bytes: &[u8]) {
+pub(crate) fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, record_bytes: &[u8]) {
     out.reserve(record_bytes.len() / 8);
     let mut start = 0usize;
     if src.is_ascii() {

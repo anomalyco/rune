@@ -18,8 +18,7 @@ use super::edit::{
 use super::query::decode_line_tokens;
 use super::types::{EditRange, FLAG_WIDE32, line_ending_from_flags};
 use super::{
-    EditError, Engine, LineEnding, SessionEdit, init_engine, mem_slice, read_pending,
-    record_settled_floor,
+    EditError, Engine, LineEnding, SessionEdit, init_engine, read_pending, record_settled_floor,
 };
 
 /// Maximum line-relative UTF-8 byte offset representable in a packed 24-bit token record
@@ -106,26 +105,22 @@ impl CompactDoc {
                 0
             };
 
-            let line_text = if line_byte_len == 0 {
-                ""
-            } else {
-                let text_bytes = mem_slice(&wasm.mem, text_ptr, line_byte_len)?;
-                std::str::from_utf8(text_bytes).ok()?
-            };
-
             line_starts.push(u32::try_from(text.len()).ok()?);
             line_tok_starts.push(u32::try_from(tokens.len()).ok()?);
             let flags = compact_ending_bits(ending)
                 | if line_byte_len == utf16_len { FLAG_ASCII } else { 0 };
             line_flags.push(flags);
 
-            text.push_str(line_text);
-            text.push_str(ending.as_str());
-
-            if tok_count > 0 && line_byte_len > 0 {
+            if line_byte_len == 0 {
+                text.push_str(ending.as_str());
+            } else if tok_count > 0 {
                 let wide = (raw_flags & FLAG_WIDE32) != 0;
                 let tok_bytes_len = tok_count.checked_mul(if wide { 8 } else { 4 })?;
-                let tok_bytes = mem_slice(&wasm.mem, tok_ptr, tok_bytes_len)?;
+                let (text_bytes, tok_bytes) =
+                    wasm.read_line_and_tokens(text_ptr, line_byte_len, tok_ptr, tok_bytes_len)?;
+                let line_text = std::str::from_utf8(text_bytes).ok()?;
+                text.push_str(line_text);
+                text.push_str(ending.as_str());
                 line_scratch.clear();
                 decode_line_tokens(&mut line_scratch, line_text, utf16_len, tok_bytes, wide);
                 let mut cursor = 0usize;
@@ -146,6 +141,11 @@ impl CompactDoc {
                     tokens.push(((ty as u32) << 24) | (range.end as u32));
                     cursor = range.end;
                 }
+            } else {
+                let text_bytes = wasm.read_line_bytes(text_ptr, line_byte_len)?;
+                let line_text = std::str::from_utf8(text_bytes).ok()?;
+                text.push_str(line_text);
+                text.push_str(ending.as_str());
             }
         }
 
@@ -385,7 +385,7 @@ pub(super) fn rehydrate_compact_settled(lang: Lang, doc: &CompactDoc) -> Engine 
             Ok(next_pending) => {
                 *pending = next_pending;
                 if next_pending.is_none() {
-                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                    record_settled_floor(compact_floor, wasm.memory_bytes(), *byte_len);
                 }
             }
             Err(_) => return Engine::Faulted,
