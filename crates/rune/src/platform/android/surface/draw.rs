@@ -136,7 +136,7 @@ impl AndroidSurface {
                 mode,
             );
             if let Some(sample) = completed.iter().last() {
-                self.last_gpu_nanos = Some(sample.gpu_us.saturating_mul(1_000));
+                self.last_gpu_nanos = Some(u64::from(sample.gpu_us).saturating_mul(1_000));
             }
             let seq = self.gpu_timer_seq;
             self.gpu_timer_seq = seq.wrapping_add(1);
