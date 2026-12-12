@@ -13,8 +13,8 @@ use super::evict::{
 };
 use super::{
     Cache, CachedElision, Entry, LayoutCxScratchEffect, LayoutCxScratchEvent, PREPARED_MASK,
-    STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES, evict_to,
-    retain_shapes,
+    SHAPES_RETAIN_DEBT, STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES,
+    evict_to, evict_to_recycling, retain_shapes,
 };
 use crate::layout::shaper_gauge;
 use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
@@ -65,26 +65,32 @@ impl TextSystem {
     /// (`STALE_BYTES`, `STALE_PARAGRAPH_BYTES`, `STALE_ELISION_BYTES`, `STALE_RUN_BYTES`).
     pub fn end_commit(&mut self) {
         let g = self.generation;
-        let layouts_before = self.layouts.len();
         if !self.superseded.is_empty() {
             let gone = &self.superseded;
             self.layouts
-                .retain(|_, e| e.used == g || !gone.contains(&e.shape));
+                .retain_recycling(&mut self.shapes, &mut self.layout_ids, |_, e| {
+                    e.used == g || !gone.contains(&e.shape)
+                });
             self.elisions
                 .retain(|_, e| e.used == g || !gone.contains(&e.shape));
             self.paragraphs
                 .retain(|_, e| e.used == g || !gone.contains(&e.shape));
             self.superseded.clear();
         }
-        evict_to(&mut self.layouts, g, STALE_BYTES);
+        evict_to_recycling(
+            &mut self.layouts,
+            &mut self.shapes,
+            &mut self.layout_ids,
+            g,
+            STALE_BYTES,
+        );
         evict_to(&mut self.paragraphs, g, STALE_PARAGRAPH_BYTES);
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;
-        // `superseded` and `evict_to` only remove entries; every mid-commit removal keeps `shapes`
-        // consistent (`layout_live` checks `prev` still exists, and in-place re-break updates
-        // `shape_key` to its new `key`), so skip scanning `shapes` when no layout left.
-        if self.layouts.len() < layouts_before {
+        // Individual streaming evictions remove their own `shapes` entry in O(1); amortise the
+        // full `retain_shapes` repointing sweep behind `SHAPES_RETAIN_DEBT`.
+        if self.shapes.evict_debt() >= SHAPES_RETAIN_DEBT {
             retain_shapes(&mut self.shapes, &self.layouts);
         }
         evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
@@ -175,9 +181,11 @@ impl TextSystem {
         let idle_rest = mode == TrimMode::IdleRest;
         let keep_held = !idle_rest;
         let trim_measurer = mode != TrimMode::LocalMeasurer;
-        // Probe buffers live outside the display map. Release them on every trim (including
-        // desktop `ActiveSoft`) even before the first commit and when displayed layouts survive.
+        // Probe and recycled layout buffers live outside the display map. Release them on every
+        // trim (including desktop `ActiveSoft`) even before the first commit and when displayed
+        // layouts survive.
         self.layouts.clear_hints();
+        self.layouts.clear_recycled();
         let layouts_before = self.layouts.len();
         if self.generation > 0 {
             // `end_commit` moved the generation on after the last commit.
@@ -269,7 +277,7 @@ impl TextSystem {
                 c.shrink_to(cap);
             }
         }
-        if self.layouts.len() < layouts_before {
+        if self.layouts.len() < layouts_before || self.shapes.evict_debt() > 0 {
             retain_shapes(&mut self.shapes, &self.layouts);
         }
         self.superseded.clear();
@@ -421,15 +429,15 @@ impl TextSystem {
         let mut total: usize = loose.iter().map(|l| l.2).sum();
         // Oldest pass first: the largest age.
         loose.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
-        let layouts_before = self.layouts.len();
         for (_, k, cost) in loose {
             if total <= budget {
                 break;
             }
-            self.layouts.remove(&k);
+            self.layouts
+                .remove_recycling(&k, &mut self.shapes, &mut self.layout_ids);
             total -= cost;
         }
-        if self.layouts.len() < layouts_before {
+        if self.shapes.evict_debt() >= SHAPES_RETAIN_DEBT {
             retain_shapes(&mut self.shapes, &self.layouts);
         }
         added

@@ -29,6 +29,8 @@ pub use labels::DiffLabel;
 pub use line_info::FoldRow;
 pub use look::DiffLook;
 pub use marks::Mark;
+pub(crate) use rows::{MAX_SHAPED_LINE_BYTES, shaped_unwrapped_line};
+#[cfg(test)]
 pub(crate) use spans::expand_tabs;
 
 use actions::*;

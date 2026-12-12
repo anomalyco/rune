@@ -164,6 +164,8 @@ impl Measurement<'_> {
         { v.append_source = el.cold.virtual_append_source; }
         let version = el.cold.virtual_rows_version.filter(|_| source.is_some());
         let prev_version = v.keys_version;
+        let prefix_version = el.cold.virtual_rows_prefix_version.filter(|_| source.is_some());
+        let prev_prefix_version = v.keys_prefix_version;
         let same = match source {
             Some(rows) => rows.count == v.keys.len()
                 && ((!restored && self.state_unchanged)
@@ -172,10 +174,13 @@ impl Measurement<'_> {
             None => v.same_keys(el.children.iter().map(|c| c.key.as_deref())),
         };
         v.keys_version = version;
+        v.keys_prefix_version = prefix_version;
         let mut renamed_children = Vec::new();
         let prev_len = v.keys.len();
+        let prefix_invariant = version == prev_version
+            || (prefix_version.is_some() && prefix_version == prev_prefix_version);
         let appended = source
-            .filter(|_| el.cold.virtual_rows_append_only && version == prev_version)
+            .filter(|_| el.cold.virtual_rows_append_only && prefix_invariant)
             .and_then(|rows| v.try_append_rows(path, rows, state, self.commits, (!pinned && !v.passed()).then_some(offset)));
         let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor = if same {

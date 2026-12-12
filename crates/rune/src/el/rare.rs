@@ -190,6 +190,8 @@ pub(crate) struct ElRare {
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
     pub(crate) virtual_rows_version: Option<u64>,
+    /// [`El::virtual_rows_prefix_version`](crate::El::virtual_rows_prefix_version), hashed.
+    pub(crate) virtual_rows_prefix_version: Option<u64>,
     /// [`El::virtual_rows_append_only`](crate::El::virtual_rows_append_only).
     pub(crate) virtual_rows_append_only: bool,
     /// [`El::virtual_selection_skip_eager`](crate::El::virtual_selection_skip_eager).
@@ -298,7 +300,7 @@ impl Empty for ElRare {
         },
         growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
         virtual_grid_full_rows: None,
-        virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,
+        virtual_rows: None, virtual_rows_version: None, virtual_rows_prefix_version: None, virtual_rows_append_only: false,
         virtual_selection_skip_eager: false, virtual_overscan: None, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,
         virtual_row_estimates_version: None, virtual_row_set_pos: None, virtual_row_labels: None,

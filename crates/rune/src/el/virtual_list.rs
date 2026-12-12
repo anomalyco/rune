@@ -166,6 +166,8 @@ pub(crate) struct VirtualList {
     pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
+    /// The `El::virtual_rows_prefix_version` that `keys` came with.
+    pub keys_prefix_version: Option<u64>,
     /// Explicit `(start, end)` occlusion inset in points (`El::visible_rows_inset`).
     pub(crate) visible_inset: (f32, f32),
     /// The visible row range last sent to `El::on_visible_rows`.
