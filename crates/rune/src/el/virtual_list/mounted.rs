@@ -245,13 +245,10 @@ impl VirtualList {
         self.anchor = if disable { None } else { self.anchor_at(offset) };
         end = end.max(start);
         if committing {
-            let continuing_unpinned_fill = matches!(
-                self.overscan_fill,
-                OverscanFill::Deferred { pinned: false } | OverscanFill::Verifying { pinned: false, .. }
-            );
+            let continuing_fill = self.overscan_fill != OverscanFill::Settled;
             let in_fill = pinned
                 || matches!(budget, SelectBudget::UnpinnedFirst(_))
-                || (matches!(budget, SelectBudget::Scroll(_)) && continuing_unpinned_fill);
+                || (matches!(budget, SelectBudget::Scroll(_)) && continuing_fill);
             let has_more = start > full_start || end < full_end;
             let can_expand = start > 0 || (!pinned && end < self.row_count());
             self.overscan_fill = if in_fill && has_more {
@@ -262,7 +259,7 @@ impl VirtualList {
                     SelectBudget::PinnedFirst(_)
                         | SelectBudget::PinnedFill(_)
                         | SelectBudget::UnpinnedFirst(_)
-                ) || (matches!(budget, SelectBudget::Scroll(_)) && continuing_unpinned_fill))
+                ) || (matches!(budget, SelectBudget::Scroll(_)) && continuing_fill))
             {
                 OverscanFill::Verifying {
                     offset_bits: offset.to_bits(),

@@ -223,13 +223,15 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected);
 
-    // `evict` overflowing `STALE_BYTES` on age == 1 removes old layouts and runs `shapes.retain`.
+    // `evict` overflowing `STALE_BYTES` on age == 1 removes >= `SHAPES_RETAIN_DEBT` layouts and runs `shapes.retain`.
     let pad = "x".repeat(4000);
-    for i in 0..80 {
+    let entry_cost = (9 + pad.len()) * super::LAYOUT_PER_BYTE + super::LAYOUT_BASE;
+    let bulk_count = super::STALE_BYTES / entry_cost + super::SHAPES_RETAIN_DEBT + 16;
+    for i in 0..bulk_count {
         text.layout_rich(&format!("bulk {i:03} {pad}"), &[], style, 1.0, None);
     }
     text.end_commit();
-    // Next commit puts the 80 bulk layouts at age == 1 (> 12 MiB > STALE_BYTES), evicting immediately.
+    // Next commit puts the bulk layouts at age == 1 (> STALE_BYTES + SHAPES_RETAIN_DEBT), evicting immediately.
     take_shapes_retains();
     text.layout_rich("tiny", &[], style, 1.0, None);
     text.end_commit();
@@ -273,33 +275,47 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     );
 
     let mut text = TextSystem::default();
+    let mut scratch = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let base = text.layout_rich("base", &[], style, 1.0, None);
-    let mut para_spec = crate::TextInput::plain("a\nb", &[], style);
-    para_spec.by_paragraph = true;
-    let crate::TextLayout::Paragraphs(para) =
-        text.layout_text(&para_spec, true, 1.0, Some(200.0), parley::Alignment::Start, None)
-    else {
-        unreachable!("by_paragraph yields TextLayout::Paragraphs");
-    };
-    let run = text.run_layout(&crate::Run::new("base"), style, 1.0);
     let g = text.generation;
 
-    // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry):
+    // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry) with independently
+    // owned `Rc`s (`strong_count == 1` after `scratch` drops) so none are excluded as pinned:
     // 280 layouts (~5.68 MiB > 5 MiB) and 30 entries each (~623 KiB > 512 KiB / 256 KiB).
     for i in 0..280u64 {
-        text.layouts.insert(i + 1, Entry::new(base.clone(), g, 500, 0));
+        text.layouts.insert(
+            i + 1,
+            Entry::new(std::rc::Rc::new(crate::Layout::default()), g, 500, 0),
+        );
     }
     for i in 0..30u64 {
-        text.paragraphs.insert(i + 1, Entry::new(para.clone(), g, 500, 0));
+        let s = format!("a{i}\nb");
+        let mut para_spec = crate::TextInput::plain(&s, &[], style);
+        para_spec.by_paragraph = true;
+        let crate::TextLayout::Paragraphs(para) =
+            scratch.layout_text(&para_spec, true, 1.0, Some(200.0), parley::Alignment::Start, None)
+        else {
+            unreachable!("by_paragraph yields TextLayout::Paragraphs");
+        };
+        text.paragraphs.insert(i + 1, Entry::new(para, g, 500, 0));
         text.insert_elision(
             i + 1,
             0,
             500,
-            super::CachedElision { layout: base.clone(), head: 4, tail: 0 },
+            super::CachedElision {
+                layout: std::rc::Rc::new(crate::Layout::default()),
+                head: 4,
+                tail: 0,
+            },
         );
-        text.runs.insert(i + 1, Entry::new(run.clone(), g, 500, 0));
+        let run = scratch.run_layout(&crate::Run::new(format!("r{i}")), style, 1.0);
+        text.runs.insert(i + 1, Entry::new(run, g, 500, 0));
     }
+    drop(scratch);
+    assert!(text.layouts.values().all(|e| std::rc::Rc::strong_count(&e.value) == 1));
+    assert!(text.paragraphs.values().all(|e| std::rc::Rc::strong_count(&e.value) == 1));
+    assert!(text.elisions.values().all(|e| std::rc::Rc::strong_count(&e.value.layout) == 1));
+    assert!(text.runs.values().all(|e| std::rc::Rc::strong_count(&e.value) == 1));
     text.end_commit();
     text.end_commit();
     text.end_commit();

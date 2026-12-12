@@ -175,8 +175,9 @@ fn restored_tab_seeds_last_measured_viewport_and_budgets_instant_pinned_switch()
     while rt.frame(1.0 / 120.0) {}
     assert!(!rt.commit.virtuals()[path0].has_deferred_overscan_fill());
 
-    // Resize window while Tab 0 is parked: `park_env` mismatch ignores stale `700.0` seed and
-    // records the new 500 pt scrollport extent cleanly.
+    // Resize window while Tab 0 is parked: `park_env` mismatch ignores stale `700.0` seed,
+    // falls back to the 800 pt window bound on Pass 1 (16 visible + 1 guard = 17 rows instead of
+    // the stale 15-row seed), and records the new 500 pt scrollport extent cleanly.
     rt.update(|s, tx| {
         s.tab = 1;
         tx.instant();
@@ -184,14 +185,131 @@ fn restored_tab_seeds_last_measured_viewport_and_budgets_instant_pinned_switch()
     while rt.frame(1.0 / 120.0) {}
     rt.set_viewport((400.0, 800.0), 1.0);
     while rt.frame(1.0 / 120.0) {}
+    built.borrow_mut().clear();
     rt.update(|s, tx| {
         s.tab = 0;
         tx.instant();
     });
     rt.frame(1.0 / 120.0);
+    let t0_resized_built: Vec<usize> = built
+        .borrow()
+        .iter()
+        .filter(|&&(t, _)| t == 0)
+        .map(|&(_, i)| i)
+        .collect();
+    assert_eq!(
+        rt.commit.virtuals()[path0].range,
+        83..100,
+        "resized restore must ignore stale 700 pt seed and budget against 800 pt window: {t0_resized_built:?}",
+    );
+    assert_eq!(t0_resized_built.len(), 17, "Pass 1 builds 16 + 1 guard rows for 800 pt window");
     assert_eq!(rt.commit.virtuals()[path0].viewport, 500.0);
     assert_eq!(rt.commit.virtuals()[path0].last_measured_viewport, 500.0);
     assert_eq!(rt.scroll_pinned("scroll-0"), Some(true));
     let v0 = &rt.commit.virtuals()[path0];
     assert!(!v0.viewport_uncovered(v0.max_offset(), true));
+    while rt.frame(1.0 / 120.0) {}
+
+    // A subsequent switch away and back at 800 pt now seeds the updated 500 pt extent (10 + 1 = 11 rows).
+    rt.update(|s, tx| {
+        s.tab = 1;
+        tx.instant();
+    });
+    while rt.frame(1.0 / 120.0) {}
+    built.borrow_mut().clear();
+    rt.update(|s, tx| {
+        s.tab = 0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    let t0_500_built: Vec<usize> = built
+        .borrow()
+        .iter()
+        .filter(|&&(t, _)| t == 0)
+        .map(|&(_, i)| i)
+        .collect();
+    assert_eq!(rt.commit.virtuals()[path0].range, 89..100);
+    assert_eq!(t0_500_built.len(), 11, "re-parked tab seeds updated 500 pt scrollport extent");
+}
+
+#[test]
+fn unpinning_repinning_and_shrinking_mid_fill_preserves_overscan_fill_state() {
+    let empty = HashSet::default();
+
+    // 1) Unpinning mid-PinnedFirst with edge == 0.0 preserves Deferred { pinned: false } until
+    //    the unpinned target overscan fills completely.
+    let mut v = VirtualList { viewport: 300.0, indexed: true, ..Default::default() };
+    v.set_estimate(30.0);
+    v.set_overscan(Some((1.0, 0.0)));
+    v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
+
+    v.select_with(0.0, true, SelectBudget::PinnedFirst(&empty), true);
+    v.commit_mounted();
+    assert_eq!(v.range, 89..100);
+    assert_eq!(v.overscan_fill(), OverscanFill::Deferred { pinned: true });
+
+    let offset = v.max_offset();
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(offset, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    v.commit_mounted();
+    assert_eq!(v.range, 84..100, "unpinning mid-fill advances upward overscan");
+    assert_eq!(
+        v.overscan_fill(),
+        OverscanFill::Deferred { pinned: false },
+        "incomplete unpinned overscan must stay Deferred instead of dropping to Settled",
+    );
+    assert!(v.has_deferred_overscan_fill());
+    assert!(v.needs_window(offset, false), "zero-edge list must keep waking until overscan fills");
+
+    for _ in 0..8 {
+        if !v.has_deferred_overscan_fill() {
+            break;
+        }
+        let shown = std::mem::take(&mut v.shown);
+        v.select_with(offset, false, SelectBudget::Scroll(&shown), true);
+        v.shown = shown;
+        v.commit_mounted();
+    }
+    assert_eq!(v.range, 80..100, "unpinned fill reaches full 1.0 vp overscan");
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+    assert!(!v.has_deferred_overscan_fill());
+    assert!(!v.needs_window(offset, false));
+
+    // 2) Unpinning mid-fill, repinning mid-fill, and then shrinking the list below viewport height
+    //    transitions Deferred { pinned: true } -> Deferred { pinned: false } -> Deferred { pinned: true } -> Settled.
+    let mut v2 = VirtualList { viewport: 300.0, indexed: true, ..Default::default() };
+    v2.set_estimate(30.0);
+    v2.set_overscan(Some((2.0, 0.0)));
+    v2.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
+
+    v2.select_with(0.0, true, SelectBudget::PinnedFirst(&empty), true);
+    v2.commit_mounted();
+    assert_eq!(v2.overscan_fill(), OverscanFill::Deferred { pinned: true });
+
+    let off2 = v2.max_offset();
+    let shown = std::mem::take(&mut v2.shown);
+    v2.select_with(off2, false, SelectBudget::Scroll(&shown), true);
+    v2.shown = shown;
+    v2.commit_mounted();
+    assert_eq!(v2.overscan_fill(), OverscanFill::Deferred { pinned: false });
+
+    // Repin mid-fill: switches back to Deferred { pinned: true } while rows remain above.
+    let shown = std::mem::take(&mut v2.shown);
+    v2.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
+    v2.shown = shown;
+    v2.commit_mounted();
+    assert_eq!(v2.range, 79..100);
+    assert_eq!(v2.overscan_fill(), OverscanFill::Deferred { pinned: true });
+
+    // Shrink the list so all rows fit in the viewport: settles immediately with no deferred fill.
+    v2.set_keys((0..8).map(|i| format!("r{i}")).collect(), 1, None);
+    let shown = std::mem::take(&mut v2.shown);
+    v2.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
+    v2.shown = shown;
+    v2.commit_mounted();
+    assert_eq!(v2.range, 0..8);
+    assert_eq!(v2.overscan_fill(), OverscanFill::Settled);
+    assert!(!v2.has_deferred_overscan_fill());
+    assert!(!v2.needs_window(0.0, true));
 }
