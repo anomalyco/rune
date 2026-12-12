@@ -336,6 +336,28 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
+    /// Releases retained damage and parked offscreen spare targets when the Android activity moves
+    /// to the background (`Event::Stopped` -> `Effect::SetVisible(false)`) so mobile `16 MiB`
+    /// spare layer pools never linger while backgrounded.
+    #[cfg(target_os = "android")]
+    fn release_background_resources(&mut self) {
+        self.damage.reset();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_damage_retained();
+            if let Some(rt) = &mut self.rt {
+                let core = rt.core_mut();
+                renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
+                let _ = renderer.give_back(
+                    false,
+                    &mut core.text.atlas.resident_caches,
+                    &core.images,
+                );
+            } else {
+                renderer.trim_spare_to_warm();
+            }
+        }
+    }
+
     pub(in super::super) fn set_active_inner(
         &mut self,
         active: bool,
@@ -391,7 +413,7 @@ impl<S: 'static> TypedPage<S> {
     pub(in super::super) fn set_host_visible_inner(&mut self, visible: bool) {
         #[cfg(target_os = "android")]
         if !visible {
-            self.release_hidden_damage();
+            self.release_background_resources();
         }
         self.shared.set_visible(visible);
         if let Some(rt) = &mut self.rt {
@@ -598,6 +620,7 @@ impl<S: 'static> TypedPage<S> {
             let core = rt.core_mut();
             core.invalidate_text_atlas();
             core.images.invalidate();
+            let _ = core.reset_shader_statuses();
         }
     }
 
@@ -630,6 +653,7 @@ impl<S: 'static> TypedPage<S> {
                 let core = rt.core_mut();
                 core.invalidate_text_atlas();
                 core.images.invalidate();
+                let _ = core.reset_shader_statuses();
             }
             let renderer = surface.new_renderer(
                 rt.core_mut(),

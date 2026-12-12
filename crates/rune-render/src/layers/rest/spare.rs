@@ -837,11 +837,40 @@ mod tests {
             "reopening sheet must recycle spare without allocating a new texture",
         );
 
+        // Offscreen -> Inline -> Offscreen (e.g. sheet settles to opacity 1.0 then animates
+        // again) must also park and recycle through Planner::decide_with_target_cap without
+        // hitting desktop's 8 MiB SDR cap or allocating a new texture.
+        let inline_sheet = [
+            Instance::begin_layer(
+                [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+                NO_CLIP,
+                LayerSpec {
+                    opacity: 1.0,
+                    ..Default::default()
+                },
+            ),
+            sheet[1],
+            Instance::end_layer(),
+        ];
+        mobile.prepare_layers(&device, &queue, &inline_sheet, viewport);
+        assert_eq!(
+            mobile.spare_layers(),
+            1,
+            "MOBILE_TBDR must park 1220x2712 target when sheet settles inline",
+        );
+        mobile.prepare_layers(&device, &queue, &sheet, viewport);
+        assert_eq!(mobile.spare_layers(), 0);
+        assert_eq!(
+            mobile.layers.allocations,
+            allocs_after_first_open,
+            "Offscreen -> Inline -> Offscreen must recycle parked sheet target with zero alloc",
+        );
+
         // Closing and calling give_back() (rest / onTrimMemory / backgrounding) releases it.
         mobile.prepare_layers(&device, &queue, &[], viewport);
         assert_eq!(mobile.spare_layers(), 1);
         let mut resident = std::collections::HashMap::new();
-        let images = rune_image::ImageAtlas::default();
+        let images = rune_image::pixels::ImageAtlas::default();
         mobile.give_back(false, &mut resident, &images);
         assert_eq!(mobile.spare_layers(), 0, "give_back() must release parked mobile spares");
 

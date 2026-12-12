@@ -100,6 +100,7 @@ impl Renderer {
                 &pools,
                 mono_budget,
                 mono_targets,
+                layers.spare_policy,
                 isolate,
                 max_dim,
                 self.max_texture_dim,
