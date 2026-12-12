@@ -536,6 +536,15 @@ impl RuntimeCore {
                 };
                 self.paint.pixel_snap.snapped(n.id, motion, (r_paint_exact, raw), snap_ctx, (snap_layer, sc), pcold.snap_parent.filter(|_| !marquee_snap))
             };
+            if snaps && unscaled && !snap_disabled && snap_layer == 0 && !is_flight && n.above.is_none()
+                && size_frac[1].is_none() && !press_gliding && frac_rest_edges.is_none()
+                && let Some(b) = scroll_pose::growth_row_snapped_bottom(
+                    &self.scene, n.id, masked_pose.map(|mp| mp.exact), rest, presented_y, r_paint_exact[3],
+                    row_h, if self.is_exiting(n.id) { 0.0 } else { n.local.h }, off_d_rest[1], &pinh, &pcold, rigid[1], s,
+                )
+            {
+                r[3] = b;
+            }
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
                 let (hr, a) = pixel_snap::hairline(r, r_paint_exact);
                 r = hr;
