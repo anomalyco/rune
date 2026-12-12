@@ -342,6 +342,9 @@ pub enum RetainedEvent {
         spec: RetainedSpec,
         armed_pixels: u64,
     },
+    /// A validated GPU scroll-blit frame is being armed for `spec`, preserving 2-frame priming
+    /// on TBDR policies instead of waiting on `TbdrDamageGate`.
+    ArmScroll { spec: RetainedSpec },
     /// An armed draw is beginning GPU encoding (demotes `Current` to `Behind` until completion so
     /// a mid-draw panic leaves the next frame to catch up whole).
     BeginDraw,
@@ -402,7 +405,7 @@ impl RetainedState {
     }
 
     /// Transitions `self` on `event` under an explicit [`RetainedDamagePolicy`] (`Standard`,
-    /// `AppleTbdr`, or `LowFillRateUma`).
+    /// `AppleTbdr`, `MobileTbdr`, or `LowFillRateUma`).
     pub fn step_with_policy(
         &mut self,
         event: RetainedEvent,
@@ -416,9 +419,10 @@ impl RetainedState {
         &mut self,
         spec: RetainedSpec,
         armed_pixels: u64,
+        scroll_blit: bool,
         policy: RetainedDamagePolicy,
     ) -> (RetainedEffect, Option<Retained>) {
-        let gated = policy.gates_small_area_for(spec.size, spec.format);
+        let gated = !scroll_blit && policy.gates_small_area_for(spec.size, spec.format);
         let eligible = !gated || spec.is_small_area(armed_pixels);
         if policy.exceeds_cap_for(spec.size, spec.format) {
             return (RetainedEffect::None, self.release());
@@ -556,7 +560,11 @@ impl RetainedState {
         now: impl FnOnce() -> Instant,
     ) -> (RetainedEffect, Option<Retained>) {
         match event {
-            RetainedEvent::Arm { spec, armed_pixels } => {
+            RetainedEvent::Arm { spec, .. } | RetainedEvent::ArmScroll { spec } => {
+                let (armed_pixels, scroll_blit) = match event {
+                    RetainedEvent::Arm { armed_pixels, .. } => (armed_pixels, false),
+                    _ => (0, true),
+                };
                 if matches!(self, Self::ColdUnfocused { .. }) {
                     return (RetainedEffect::None, None);
                 }
@@ -566,7 +574,7 @@ impl RetainedState {
                 {
                     return (RetainedEffect::None, self.release_preserving_focus());
                 }
-                return self.arm(spec, armed_pixels, policy);
+                return self.arm(spec, armed_pixels, scroll_blit, policy);
             }
             RetainedEvent::WindowFocus { focused: true } => match self {
                 Self::ColdUnfocused { .. } => *self = Self::Cold,
