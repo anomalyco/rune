@@ -139,7 +139,7 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
     let error = |e: image::ImageError| ImageError(e.to_string());
     let img_limits = decoder_limits(limits, true);
     let cursor = Cursor::new(bytes);
-    let (size, icc_profile, mut frames) = match kind {
+    let (size, icc_profile, orientation, mut frames) = match kind {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Kind::Gif => {
             let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(cursor) else {
@@ -150,7 +150,7 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
             }
             let size = decoder.dimensions();
             let icc_profile = decoder.icc_profile().ok().flatten();
-            (size, icc_profile, decoder.into_frames())
+            (size, icc_profile, image::metadata::Orientation::NoTransforms, decoder.into_frames())
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Kind::WebP => {
@@ -165,10 +165,16 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
             }
             let size = decoder.dimensions();
             let icc_profile = decoder.icc_profile().ok().flatten();
+            let mut orientation = decoder
+                .orientation()
+                .unwrap_or(image::metadata::Orientation::NoTransforms);
+            if orientation == image::metadata::Orientation::NoTransforms {
+                orientation = crate::scaled::webp_exif_orientation(bytes);
+            }
             if let Err(e) = decoder.set_background_color(image::Rgba([0, 0, 0, 0])) {
                 return AnimatedFirstFrame::Done(Err(error(e)));
             }
-            (size, icc_profile, decoder.into_frames())
+            (size, icc_profile, orientation, decoder.into_frames())
         }
         Kind::Png => {
             let Ok(mut decoder) = image::codecs::png::PngDecoder::with_limits(cursor, img_limits) else {
@@ -179,10 +185,16 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
             }
             let size = decoder.dimensions();
             let icc_profile = decoder.icc_profile().ok().flatten();
+            let mut orientation = decoder
+                .orientation()
+                .unwrap_or(image::metadata::Orientation::NoTransforms);
+            if orientation == image::metadata::Orientation::NoTransforms {
+                orientation = crate::scaled::png_exif_orientation(bytes);
+            }
             let Ok(decoder) = decoder.apng() else {
                 return AnimatedFirstFrame::NotAnimated;
             };
-            (size, icc_profile, decoder.into_frames())
+            (size, icc_profile, orientation, decoder.into_frames())
         }
     };
     let (w, h) = size;
@@ -201,6 +213,13 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
     let mut raw = first.into_raw();
     let cicp = if kind == Kind::Png { icc::png_cicp_gamut(bytes) } else { None };
     let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut raw);
+    let (fw, fh, raw) = match crate::scaled::apply_orientation_rgba(fw, fh, raw, orientation) {
+        Ok(v) => v,
+        Err(e) => return AnimatedFirstFrame::Done(Err(e)),
+    };
+    if !limits.source_fits_alloc(fw, fh, 4) {
+        return AnimatedFirstFrame::Done(Err(too_large()));
+    }
     AnimatedFirstFrame::Done(Ok((fw, fh, raw, gamut)))
 }
 

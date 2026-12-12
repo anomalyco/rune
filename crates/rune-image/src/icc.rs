@@ -99,11 +99,12 @@ fn is_display_p3_profile(profile: &ColorProfile) -> bool {
 /// Maps PNG3 `cICP` code points (`colour_primaries`, `transfer_function`, `matrix_coefficients`,
 /// `full_range`) to a preserved [`ColorGamut`] when recognised.
 pub(crate) fn cicp_gamut(primaries: u8, transfer: u8, matrix: u8, full_range: bool) -> Option<ColorGamut> {
-    if matrix != 0 || !full_range || transfer != 13 {
+    if matrix != 0 || !full_range || !matches!(transfer, 1 | 13) {
         return None;
     }
     match primaries {
         12 => Some(ColorGamut::DisplayP3),
+        9 => Some(ColorGamut::Bt2020),
         1 => Some(ColorGamut::Srgb),
         _ => None,
     }

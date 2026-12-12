@@ -471,11 +471,151 @@ fn wide_gamut_display_p3_and_adobe_rgb_convert_to_clamped_srgb() {
     let p3_anim_webp = build_animated_webp(2, 2, &raw, &[0; 16], Some(&p3_icc));
     assert_eq!(raster_rgba_cover(&p3_anim_webp, 2, ImageLimits::new()).unwrap(), expected_p3_srgb);
 
-    // Adobe RGB ICC PNG -> converted to sRGB (vivid green/orange shifts from raw bytes).
+    // BT.2020 cICP PNG ([9, 13, 0, 1]) -> converts via linear BT.2020 -> clamped sRGB.
+    let bt2020_png = inject_png_chunk_after_ihdr(
+        &encode_png_rgba(2, 2, &raw, None),
+        b"cICP",
+        &[9, 13, 0, 1],
+    );
+    let mut expected_bt2020 = raw.clone();
+    crate::mips::convert_straight_bt2020_to_srgb(&mut expected_bt2020);
+    assert_ne!(expected_bt2020, raw);
+    assert_ne!(expected_bt2020, expected_p3_srgb);
+    assert_eq!(raster_rgba_cover(&bt2020_png, 2, ImageLimits::new()).unwrap(), expected_bt2020);
+
+    // Adobe RGB ICC PNG -> converted to sRGB (gamma 2.2 neutral 128 maps to ~129 in sRGB).
     let adobe_png = encode_png_rgba(2, 2, &raw, Some(adobe_icc));
     let adobe_out = raster_rgba_cover(&adobe_png, 2, ImageLimits::new()).unwrap();
     assert_ne!(adobe_out, raw);
-    assert_eq!(&adobe_out[8..12], &[128, 128, 128, 255]); // neutral grey preserved
+    assert_eq!(&adobe_out[0..4], &[224, 121, 53, 255]);
+    let neutral = &adobe_out[8..12];
+    assert_eq!(neutral[0], neutral[1]);
+    assert_eq!(neutral[1], neutral[2]);
+    assert_eq!(neutral[3], 255);
+    assert!((128..=130).contains(&neutral[0]), "unexpected Adobe RGB neutral: {neutral:?}");
+}
+
+#[test]
+fn six_by_four_png_center_crop_preserves_exact_centered_columns() {
+    // 6x4 PNG: col 0 black, cols 1..3 red, cols 3..5 green, col 5 white.
+    // Exact center crop is cols 1..5 (4x4); downsampled to 2x2, left col must be pure red and
+    // right col must be pure green with zero contamination from outer black/white cols 0 and 5.
+    let mut pixels = Vec::with_capacity(6 * 4 * 4);
+    for _y in 0..4 {
+        for x in 0..6 {
+            let p = match x {
+                0 => [0, 0, 0, 255],
+                1 | 2 => [255, 0, 0, 255],
+                3 | 4 => [0, 255, 0, 255],
+                _ => [255, 255, 255, 255],
+            };
+            pixels.extend_from_slice(&p);
+        }
+    }
+    let png = encode_png_rgba(6, 4, &pixels, None);
+    let out = raster_rgba_cover(&png, 2, ImageLimits::new()).unwrap();
+    assert_eq!(pixel_at(&out, 2, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&out, 2, 1, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel_at(&out, 2, 0, 1), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&out, 2, 1, 1), [0, 255, 0, 255]);
+
+    // Same 3:2 geometry at 600x400 forced onto the row-streamed PNG path (full 960 KiB > 256 KiB
+    // max_alloc) must also sample the exact centered columns 100..500 with zero outer bleed.
+    let streamed_png = encode_fast_rgb_png(600, 400, |_y| {
+        let mut row = Vec::with_capacity(600 * 3);
+        for x in 0..600 {
+            let p = if x < 100 {
+                [0, 0, 0]
+            } else if x < 300 {
+                [255, 0, 0]
+            } else if x < 500 {
+                [0, 255, 0]
+            } else {
+                [255, 255, 255]
+            };
+            row.extend_from_slice(&p);
+        }
+        row
+    });
+    let streamed_limits = ImageLimits::new()
+        .with_max_source_side(600)
+        .with_max_source_pixels(600 * 400)
+        .with_max_alloc(256 * 1024);
+    let streamed_out = raster_rgba_cover(&streamed_png, 2, streamed_limits).unwrap();
+    assert_eq!(pixel_at(&streamed_out, 2, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&streamed_out, 2, 1, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel_at(&streamed_out, 2, 0, 1), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&streamed_out, 2, 1, 1), [0, 255, 0, 255]);
+}
+
+#[test]
+fn ordinary_post_idat_png_and_animated_webp_and_apng_apply_exif_orientation_before_crop() {
+    // 12x4 sensor: x in 4..8 is center square; top half red, bottom half blue.
+    // Under Rotate90 (EXIF 6), upright center crop has BLUE on left and RED on right.
+    let mut f0 = Vec::with_capacity(12 * 4 * 4);
+    for y in 0..4 {
+        for x in 0..12 {
+            let p = if x < 4 {
+                [0, 0, 0, 255]
+            } else if x >= 8 {
+                [255, 255, 255, 255]
+            } else if y < 2 {
+                [240, 20, 20, 255]
+            } else {
+                [20, 40, 240, 255]
+            };
+            f0.extend_from_slice(&p);
+        }
+    }
+    let f1: Vec<u8> = [0u8, 220, 0, 255].repeat(12 * 4);
+
+    // 1. Ordinary (non-streamed) PNG with post-IDAT eXIf chunk.
+    let post_idat_png = inject_png_chunk_before_iend(
+        &encode_png_rgba(12, 4, &f0, None),
+        b"eXIf",
+        &tiff_exif_orientation(6),
+    );
+    let out_png = raster_rgba_cover(&post_idat_png, 4, ImageLimits::new()).unwrap();
+    assert_eq!(pixel_at(&out_png, 4, 0, 0), [20, 40, 240, 255]);
+    assert_eq!(pixel_at(&out_png, 4, 3, 0), [240, 20, 20, 255]);
+
+    // 2. Animated APNG with post-IDAT eXIf chunk (frame 0 rotated, frame 1 ignored).
+    let apng_exif = inject_png_chunk_before_iend(
+        &encode_two_frame_apng(12, 4, &f0, &f1),
+        b"eXIf",
+        &tiff_exif_orientation(6),
+    );
+    let out_apng = raster_rgba_cover(&apng_exif, 4, ImageLimits::new()).unwrap();
+    assert_eq!(pixel_at(&out_apng, 4, 0, 0), [20, 40, 240, 255]);
+    assert_eq!(pixel_at(&out_apng, 4, 3, 0), [240, 20, 20, 255]);
+
+    // 3. Animated WebP with EXIF chunk (frame 0 rotated, frame 1 ignored).
+    let mut body = b"WEBP".to_vec();
+    let mut vp8x = [0u8; 10];
+    vp8x[0] = (1 << 4) | (1 << 3) | (1 << 1); // alpha + EXIF + anim
+    let wm1 = 11u32.to_le_bytes();
+    let hm1 = 3u32.to_le_bytes();
+    vp8x[4..7].copy_from_slice(&wm1[..3]);
+    vp8x[7..10].copy_from_slice(&hm1[..3]);
+    push_riff_chunk(&mut body, b"VP8X", &vp8x);
+    push_riff_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+    for frame in [&f0, &f1] {
+        let mut anmf = Vec::new();
+        anmf.extend_from_slice(&[0; 6]);
+        anmf.extend_from_slice(&wm1[..3]);
+        anmf.extend_from_slice(&hm1[..3]);
+        anmf.extend_from_slice(&100u32.to_le_bytes()[..3]);
+        anmf.push(0x02);
+        anmf.extend_from_slice(&encode_webp_vp8l_chunk(12, 4, frame));
+        push_riff_chunk(&mut body, b"ANMF", &anmf);
+    }
+    push_riff_chunk(&mut body, b"EXIF", &tiff_exif_orientation(6));
+    let mut anim_webp_exif = b"RIFF".to_vec();
+    anim_webp_exif.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    anim_webp_exif.extend_from_slice(&body);
+    let out_webp = raster_rgba_cover(&anim_webp_exif, 4, ImageLimits::new()).unwrap();
+    assert_eq!(pixel_at(&out_webp, 4, 0, 0), [20, 40, 240, 255]);
+    assert_eq!(pixel_at(&out_webp, 4, 3, 0), [240, 20, 20, 255]);
 }
 
 #[test]

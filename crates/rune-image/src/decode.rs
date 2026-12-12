@@ -571,7 +571,10 @@ pub(crate) fn decode_still_raster_image_crate(
     }
     limits.reserve(total_bytes).map_err(error)?;
     decoder.set_limits(limits).map_err(error)?;
-    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    if orientation == image::metadata::Orientation::NoTransforms && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        orientation = crate::scaled::png_exif_orientation(bytes);
+    }
     let icc = decoder.icc_profile().ok().flatten();
     let cicp = icc::png_cicp_gamut(bytes);
     let image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
