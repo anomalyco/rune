@@ -379,6 +379,15 @@ pub use rune_motion::{
     ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom, StepPosition, TrackId,
     Transition, Travel, Vec2, Velocity,
 };
+#[cfg(feature = "speech")]
+pub mod speech {
+    pub use rune_speech::*;
+}
+#[cfg(feature = "speech")]
+pub use rune_speech::{
+    FakeSpeech, FakeUtterance, MAX_UTTERANCE_BYTES, Speech, SpeechError, SpeechEvent,
+    SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
+};
 pub use rune_spell as spell;
 pub use runtime::elements::inspect::{
     FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage,
