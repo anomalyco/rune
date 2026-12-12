@@ -281,3 +281,150 @@ fn patch_cached_unit_blocks_preserves_parity_for_plain_inline_layers() {
     assert_eq!((&*r2, l2), (&*exp_r2, exp_l2));
     assert!(l2);
 }
+
+#[test]
+fn inline_layer_transitions_invalidate_cull_scratch_and_loop_units() {
+    let size = (800u32, 600u32);
+    let outer_clip = [0.0, 0.0, 600.0, 400.0];
+    let hit_child_rect = [[18i32, 18, 62, 42]];
+    let hit_nested_offscreen_rect = [[418i32, 218, 482, 262]];
+
+    // Outer plain inline layer (index 1..=7) containing a plain child (index 2) and a disjoint
+    // nested offscreen blurred layer (indices 3..=5).
+    let mut insts = vec![
+        rect_inst([700.0, 500.0, 40.0, 40.0], NO_CLIP),
+        plain_inline_layer([0.0, 0.0, 600.0, 400.0], outer_clip),
+        rect_inst([20.0, 20.0, 40.0, 20.0], outer_clip),
+        Instance::begin_layer(
+            [420.0, 220.0, 60.0, 40.0],
+            outer_clip,
+            LayerSpec { blur: 4.0, ..Default::default() },
+        ),
+        rect_inst([420.0, 220.0, 60.0, 40.0], outer_clip),
+        Instance::end_layer(),
+        rect_inst([200.0, 200.0, 30.0, 20.0], outer_clip),
+        Instance::end_layer(),
+    ];
+
+    // 1. Seed CullScratch and LoopUnitsState with outer layer plain inline (opacity == 1.0).
+    let mut scratch = CullScratch::default();
+    let mut active = None;
+    let mut loop_state = LoopUnitsState::default();
+    let key = (11u64, size);
+
+    let (r_plain, l_plain) = scratch
+        .cull_instances(&mut active, &insts, size, &hit_child_rect)
+        .expect("seed plain");
+    assert_eq!(scratch.full_rebuilds, 1);
+    assert!(!l_plain, "plain inline outer with disjoint blurred child must not set layers_reached");
+    assert_eq!(r_plain[0], vec![2..3]);
+
+    {
+        let u = loop_state
+            .sync_for_loop(key, &insts, &[1], false, false)
+            .expect("seed loop_units");
+        assert_eq!(**u, units(&insts, size).unwrap());
+    }
+    loop_state.on_prepare(true);
+
+    // 2. Opacity 1.0 -> 0.5 transition: must mark loop_instance_geom_changed, rebuild LoopUnitsState,
+    //    invalidate CullScratch, collapse the outer scope (including its nested blurred child), and
+    //    set layers_reached = true.
+    let prev_outer = insts[1];
+    insts[1].fill[3] = 0.5;
+    assert!(
+        loop_instance_geom_changed(&prev_outer, &insts[1]),
+        "1.0 -> 0.5 opacity transition on Kind::Layer must mark geom_changed",
+    );
+    {
+        let u = loop_state
+            .sync_for_loop(key, &insts, &[1], true, true)
+            .expect("rebuild collapsed");
+        let fresh = units(&insts, size).unwrap();
+        assert_eq!(**u, fresh);
+        let (_, runs, has_layer) = cull_runs(&insts, u, &hit_child_rect, &[]);
+        assert!(has_layer);
+        assert_eq!(runs[0], vec![1..8]);
+    }
+    loop_state.on_prepare(true);
+
+    let (r_faded, l_faded) = scratch
+        .cull_instances(&mut active, &insts, size, &hit_child_rect)
+        .expect("cull faded");
+    assert_eq!(scratch.full_rebuilds, 2, "1.0 -> 0.5 must rebuild CullScratch units");
+    assert!(l_faded);
+    assert_eq!(r_faded[0], vec![1..8]);
+
+    // Strictly non-inline opacity-only tick (0.5 -> 0.25) keeps loop_instance_geom_changed == false.
+    let mid_outer = insts[1];
+    insts[1].fill[3] = 0.25;
+    assert!(
+        !loop_instance_geom_changed(&mid_outer, &insts[1]),
+        "strictly non-inline 0.5 -> 0.25 opacity tick stays on fast path",
+    );
+
+    // 3. Opacity 0.25 -> 1.0 transition back to plain inline: must rebuild both caches back to
+    //    fine-grained interior units while keeping nested blurred child (3..6) collapsed.
+    let faded_outer = insts[1];
+    insts[1].fill[3] = 1.0;
+    assert!(
+        loop_instance_geom_changed(&faded_outer, &insts[1]),
+        "0.25 -> 1.0 opacity transition on Kind::Layer must mark geom_changed",
+    );
+    {
+        let u = loop_state
+            .sync_for_loop(key, &insts, &[1], true, true)
+            .expect("rebuild expanded");
+        assert_eq!(**u, units(&insts, size).unwrap());
+        let (_, runs_child, has_layer_child) = cull_runs(&insts, u, &hit_child_rect, &[]);
+        assert!(!has_layer_child);
+        assert_eq!(runs_child[0], vec![2..3]);
+        let (_, runs_blur, has_layer_blur) = cull_runs(&insts, u, &hit_nested_offscreen_rect, &[]);
+        assert!(has_layer_blur, "nested blurred child must still trigger layers_reached");
+        assert_eq!(runs_blur[0], vec![3..6]);
+    }
+    loop_state.on_prepare(true);
+
+    let (r_back, l_back) = scratch
+        .cull_instances(&mut active, &insts, size, &hit_child_rect)
+        .expect("cull back to plain");
+    assert_eq!(scratch.full_rebuilds, 3, "0.25 -> 1.0 must rebuild CullScratch units");
+    assert!(!l_back);
+    assert_eq!(r_back[0], vec![2..3]);
+
+    // 4. Plain -> rounded clip (`fade[3]` only, same rect/params/uv/clip/fill/border): must mark
+    //    loop_instance_geom_changed AND invalidate hash_block_geom / hash_block_layers in CullScratch!
+    let plain_before_round = insts[1];
+    insts[1].round_clip(8.0, ClipCurve::Circular);
+    assert!(
+        loop_instance_geom_changed(&plain_before_round, &insts[1]),
+        "plain -> rounded clip on Kind::Layer must mark geom_changed",
+    );
+    let (r_round, l_round) = scratch
+        .cull_instances(&mut active, &insts, size, &hit_child_rect)
+        .expect("cull rounded");
+    assert_eq!(scratch.full_rebuilds, 4, "plain -> rounded clip must rebuild CullScratch units");
+    assert_eq!(scratch.units, units(&insts, size).unwrap());
+    assert!(l_round);
+    assert_eq!(r_round[0], vec![1..8]);
+
+    // 5. Rounded clip -> plain -> cutout hole (`radii[3]` only): must also rebuild cleanly.
+    insts[1].fade = [0; 4];
+    let _ = scratch
+        .cull_instances(&mut active, &insts, size, &hit_child_rect)
+        .expect("cull plain again");
+    assert_eq!(scratch.full_rebuilds, 5);
+    let plain_before_cutout = insts[1];
+    insts[1].radii = [100.0, 100.0, 10.0, 12.0];
+    assert!(
+        loop_instance_geom_changed(&plain_before_cutout, &insts[1]),
+        "plain -> cutout hole on Kind::Layer must mark geom_changed",
+    );
+    let (r_cutout, l_cutout) = scratch
+        .cull_instances(&mut active, &insts, size, &hit_child_rect)
+        .expect("cull cutout");
+    assert_eq!(scratch.full_rebuilds, 6, "plain -> cutout hole must rebuild CullScratch units");
+    assert_eq!(scratch.units, units(&insts, size).unwrap());
+    assert!(l_cutout);
+    assert_eq!(r_cutout[0], vec![1..8]);
+}

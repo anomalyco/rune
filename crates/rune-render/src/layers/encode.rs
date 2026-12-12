@@ -592,9 +592,9 @@ impl Renderer {
         }
         let ((origin, size), bound) = (self.target_frame(None), pass.bound());
         open.clear();
-        let mut plan_idx = 0usize;
+        let (mut plan_idx, mut skip_until) = (0usize, 0u32);
         for run in runs {
-            if run.is_empty() { continue; }
+            if run.is_empty() || run.end <= skip_until { continue; }
             while open.last().is_some_and(|&top| plan[top].end < run.start) { open.pop(); }
             while plan_idx < plan.len() && plan[plan_idx].begin < run.start {
                 let l = plan[plan_idx];
@@ -603,11 +603,20 @@ impl Renderer {
                 else { plan_idx += 1; }
             }
             if open.is_empty() { self.draw_layer_range(pass, format, run.clone(), None, hook); continue; }
-            let (mut clipped_out, mut scissor) = (false, None);
+            let (mut clipped_out, mut scissor, mut fallback_scope) = (false, None, None);
             for &idx in &*open {
                 let l = plan[idx];
                 let disp = self.layers.planner.dispositions.get(idx).copied().unwrap_or(Disposition::Skip);
-                if disp == Disposition::Skip && l.planned != Planned::Inline { clipped_out = true; break; }
+                match disp {
+                    Disposition::Inline => {}
+                    Disposition::Skip if l.planned == Planned::Inline => {}
+                    Disposition::Skip => { clipped_out = true; break; }
+                    other => {
+                        debug_assert!(false, "culled run {run:?} split non-inline layer {idx} ({other:?})");
+                        fallback_scope = Some(l.begin..l.end + 1);
+                        break;
+                    }
+                }
                 if l.clip != NO_CLIP {
                     match inline_clip_scissor(l.clip, origin, size, scissor, bound) {
                         Some(sc) => scissor = Some(sc),
@@ -616,21 +625,26 @@ impl Renderer {
                 }
             }
             if clipped_out { continue; }
+            let draw_range = match fallback_scope {
+                Some(scope) => { skip_until = scope.end; scope }
+                None => run.clone(),
+            };
             if scissor.is_some() {
                 let outer = pass.scissor();
                 pass.set_scissor(scissor, size);
-                self.draw_layer_range(pass, format, run.clone(), None, hook);
+                self.draw_layer_range(pass, format, draw_range, None, hook);
                 pass.set_scissor(outer, size);
             } else {
-                self.draw_layer_range(pass, format, run.clone(), None, hook);
+                self.draw_layer_range(pass, format, draw_range, None, hook);
             }
         }
     }
 }
 
 /// Computes the effective scissor `[x, y, w, h]` for a `Disposition::Inline` clip inside
-/// `(origin, size)` intersected with `outer` and `bound`, returning `None` when empty.
+/// `(origin, size)` intersected with `outer` and `bound`, returning `None` when empty or non-finite.
 fn inline_clip_scissor(clip: [f32; 4], origin: [f32; 2], size: [u32; 2], outer: Option<[u32; 4]>, bound: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    if !clip.iter().all(|v| v.is_finite()) || !origin.iter().all(|v| v.is_finite()) { return None; }
     let (cx0, cy0) = (clip[0].max(origin[0]), clip[1].max(origin[1]));
     let (cx1, cy1) = (clip[2].min(origin[0] + size[0] as f32), clip[3].min(origin[1] + size[1] as f32));
     if !(cx1 > cx0 && cy1 > cy0) { return None; }
@@ -639,7 +653,8 @@ fn inline_clip_scissor(clip: [f32; 4], origin: [f32; 2], size: [u32; 2], outer: 
     for [ox, oy, ow, oh] in [outer, bound].into_iter().flatten() {
         (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox.saturating_add(ow)), y1.min(oy.saturating_add(oh)));
     }
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    if x1 <= x0 || y1 <= y0 { return None; }
+    Some([x0, y0, x1 - x0, y1 - y0])
 }
 
 #[inline]

@@ -48,8 +48,17 @@ fn inline_clip_scissor_prunes_disjoint_cards_and_never_returns_zero_extent() {
     let size = [1280, 720];
     let damage_bound = Some([40, 40, 80, 60]);
 
-    // Disjoint sibling cards (right of, below, or touching only at edge) must return None so
-    // `draw_layer_range` skips recursion and never issues a 0x0 scissor or zero-pixel draws.
+    // Disjoint sibling cards (left of, above, right of, below, or touching only at edge) must
+    // return None without u32 underflow so `draw_layer_range` skips recursion and never issues a
+    // 0x0 scissor or zero-pixel draws.
+    assert_eq!(
+        inline_clip_scissor([0.0, 40.0, 30.0, 100.0], origin, size, None, damage_bound),
+        None,
+    );
+    assert_eq!(
+        inline_clip_scissor([40.0, 0.0, 120.0, 30.0], origin, size, None, damage_bound),
+        None,
+    );
     assert_eq!(
         inline_clip_scissor([300.0, 40.0, 600.0, 200.0], origin, size, None, damage_bound),
         None,
@@ -89,13 +98,22 @@ fn inline_clip_scissor_prunes_disjoint_cards_and_never_returns_zero_extent() {
     assert_eq!(sub, [60, 25, 60, 65]);
     assert!(sub[2] > 0 && sub[3] > 0);
 
-    // Empty or NaN clips return None.
+    // Empty, non-finite, or single-lane NaN clips/origins must always return None.
     assert_eq!(
         inline_clip_scissor([100.0, 100.0, 100.0, 200.0], origin, size, None, damage_bound),
         None,
     );
+    for bad in [
+        [f32::NAN, 0.0, 100.0, 100.0],
+        [0.0, f32::NAN, 100.0, 100.0],
+        [0.0, 0.0, f32::NAN, 100.0],
+        [0.0, 0.0, 100.0, f32::NAN],
+        [0.0, 0.0, f32::INFINITY, 100.0],
+    ] {
+        assert_eq!(inline_clip_scissor(bad, origin, size, None, damage_bound), None);
+    }
     assert_eq!(
-        inline_clip_scissor([f32::NAN, 0.0, 100.0, 100.0], origin, size, None, damage_bound),
+        inline_clip_scissor([40.0, 40.0, 120.0, 100.0], [f32::NAN, 0.0], size, None, damage_bound),
         None,
     );
 }

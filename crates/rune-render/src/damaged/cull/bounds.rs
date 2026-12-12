@@ -91,6 +91,11 @@ pub fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)) -> Re
 /// Whether a `Kind::Layer` marker is guaranteed to flatten as an in-place rectangular hardware
 /// scissor (`Disposition::Inline`) with no offscreen target, blur, transform, shader, mask, cache,
 /// drop shadow, scroll-fade blur, fade stops, edge fade, rounded clip, or circular cutout hole.
+///
+/// Ancestor-additive soundness invariant: any `Blend::PlusLighter` ancestor fails this predicate,
+/// so `units_into` collapses that ancestor and all of its descendants into one indivisible unit
+/// without ever descending into children (whose `Planner::decide` disposition becomes isolated
+/// under `additive_parent`).
 #[inline]
 pub fn is_plain_inline_layer(inst: &Instance) -> bool {
     if inst.kind() != Some(Kind::Layer) {
