@@ -318,8 +318,8 @@ impl ByteRingPool {
         } else if ring.slots.len() < MAX_BYTE_RING_SLOTS {
             (None, false)
         } else if let Some(i) = ring.slots.iter().position(|s| s.in_use.strong_count() == 0) {
-            let removed = ring.slots.remove(i);
-            retired_texture = Some(removed.textures[0]);
+            let [t0, _] = ring.slots.remove(i).textures;
+            retired_texture = Some(t0);
             (None, false)
         } else {
             // All MAX_BYTE_RING_SLOTS are actively held: allocate a one-shot unpooled texture.

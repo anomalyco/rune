@@ -88,16 +88,13 @@ impl ByteFrameDelta {
     }
 
     #[inline]
-    pub const fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
+    pub fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
         self.predecessor_frame_id = Some(predecessor_frame_id);
         self
     }
 
     #[inline]
-    pub const fn with_optional_predecessor_frame_id(
-        mut self,
-        predecessor_frame_id: Option<u64>,
-    ) -> Self {
+    pub fn with_optional_predecessor_frame_id(mut self, predecessor_frame_id: Option<u64>) -> Self {
         self.predecessor_frame_id = predecessor_frame_id;
         self
     }
@@ -134,19 +131,14 @@ impl DirtyByteFrame {
     }
 
     #[inline]
-    pub const fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
-        self.delta = self.delta.with_predecessor_frame_id(predecessor_frame_id);
+    pub fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
+        self.delta.predecessor_frame_id = Some(predecessor_frame_id);
         self
     }
 
     #[inline]
-    pub const fn with_optional_predecessor_frame_id(
-        mut self,
-        predecessor_frame_id: Option<u64>,
-    ) -> Self {
-        self.delta = self
-            .delta
-            .with_optional_predecessor_frame_id(predecessor_frame_id);
+    pub fn with_optional_predecessor_frame_id(mut self, predecessor_frame_id: Option<u64>) -> Self {
+        self.delta.predecessor_frame_id = predecessor_frame_id;
         self
     }
 
@@ -230,13 +222,13 @@ impl ByteFrame {
 
     /// Pairs this frame with the `predecessor_frame_id` its dirty rectangles update.
     #[inline]
-    pub const fn with_predecessor_frame_id(self, predecessor_frame_id: u64) -> DirtyByteFrame {
+    pub fn with_predecessor_frame_id(self, predecessor_frame_id: u64) -> DirtyByteFrame {
         self.with_optional_predecessor_frame_id(Some(predecessor_frame_id))
     }
 
     /// Pairs this frame with an optional `predecessor_frame_id` for incremental sub-uploads.
     #[inline]
-    pub const fn with_optional_predecessor_frame_id(
+    pub fn with_optional_predecessor_frame_id(
         self,
         predecessor_frame_id: Option<u64>,
     ) -> DirtyByteFrame {
