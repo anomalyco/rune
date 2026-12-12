@@ -320,22 +320,39 @@ fn pending_gpu_boot_dpr_and_pixel_cap_bounds_backing_buffer_and_upgrades_on_perm
     assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, true), 1.0);
     assert_eq!(cpu_backing_size((1280, 800), 1.0, 1.0), (1280, 800));
 
-    // 2x iPad Pro 13", 2x/1x 4K, and 2x/3x 5K screens all stay within the <= 2.0M physical pixel
-    // budget while PendingGpu is active, then upgrade to full native DPR on permanent CPU fallback.
+    // High-resolution and wide displays (WUXGA, MacBook 14" 2x, ultrawide, iPad Pro, 4K, 5K, 8K,
+    // and extreme aspect ratios) stay strictly within <= 2.0M physical pixels (for both
+    // `cpu_backing_size` and `paint_at_scale` rounding) while PendingGpu is active, then upgrade
+    // to full native DPR on permanent CPU fallback.
     for (label, native_size, native_dpr) in [
+        ("1920x1200 1x", (1920, 1200), 1.0f32),
+        ("3024x1964 2x", (3024, 1964), 2.0f32),
+        ("3440x1440 1x", (3440, 1440), 1.0f32),
         ("iPad Pro 13 2x", (2048, 2732), 2.0f32),
         ("4K Retina 2x", (3840, 2160), 2.0f32),
         ("4K 1x", (3840, 2160), 1.0f32),
         ("5K Retina 2x", (5120, 2880), 2.0f32),
         ("5K Retina 3x", (5120, 2880), 3.0f32),
+        ("8K 1x", (7680, 4320), 1.0f32),
+        ("8K 2x", (7680, 4320), 2.0f32),
+        ("8K 3x", (7680, 4320), 3.0f32),
+        ("Ultra-wide strip 1x", (10_000_000, 1), 1.0f32),
     ] {
         let boot_scale = cpu_backing_scale_for_size(native_size, native_dpr, true);
         assert!(boot_scale.is_finite() && boot_scale > 0.0 && boot_scale <= CPU_BOOT_MAX_DPR, "{label}: {boot_scale}");
         let capped = cpu_backing_size(native_size, native_dpr, boot_scale);
+        assert!(capped.0 >= 1 && capped.1 >= 1, "{label}: {capped:?}");
         let px = u64::from(capped.0) * u64::from(capped.1);
         assert!(
             px <= CPU_BOOT_MAX_PIXELS,
             "{label}: PendingGpu backing {capped:?} ({px} px) exceeded {CPU_BOOT_MAX_PIXELS}",
+        );
+        let paint_w = ((native_size.0 as f32 / native_dpr) * boot_scale).round().max(1.0) as u32;
+        let paint_h = ((native_size.1 as f32 / native_dpr) * boot_scale).round().max(1.0) as u32;
+        let paint_px = u64::from(paint_w) * u64::from(paint_h);
+        assert!(
+            paint_px <= CPU_BOOT_MAX_PIXELS,
+            "{label}: paint_at_scale target ({paint_w}, {paint_h}) ({paint_px} px) exceeded {CPU_BOOT_MAX_PIXELS}",
         );
         assert!(cpu_needs_dpr_upgrade_redraw(capped, native_size), "{label}: must upgrade on permanent fallback");
         // Permanent CPU fallback restores full native DPR and native pixel dimensions.

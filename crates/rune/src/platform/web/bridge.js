@@ -539,7 +539,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     h.send = send;
     const sendFast = typeof fastCallback === 'function'
         ? (tag, arg0, x, y) => {
-            const go = () => { if (!h.disposed) fastCallback(tag, arg0, x, y); };
+            const u0 = arg0 >>> 0;
+            const nx = Number.isFinite(x) ? x : 0;
+            const ny = Number.isFinite(y) ? y : 0;
+            const go = () => { if (!h.disposed) fastCallback(tag, u0, nx, ny); };
             if (h.syncing) queueMicrotask(go);
             else go();
         }

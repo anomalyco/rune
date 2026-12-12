@@ -25,10 +25,6 @@ pub(crate) const CPU_BOOT_MAX_DPR: f32 = 1.25;
 /// hands over or permanent CPU fallback upgrades to full native DPR.
 pub(crate) const CPU_BOOT_MAX_PIXELS: u64 = 2_000_000;
 
-/// Minimum scale floor for temporary `PendingGpu` pixel-budget downscaling so huge viewports
-/// always pass a valid positive scale to `RuntimeCore::paint_at_scale`.
-const CPU_BOOT_MIN_SCALE: f32 = 0.25;
-
 /// Whether `reason` permits capping `CpuCanvas`'s physical backing buffer at [`CPU_BOOT_MAX_DPR`]
 /// and [`CPU_BOOT_MAX_PIXELS`]. Only the temporary initial boot state (`CpuReason::PendingGpu`)
 /// caps backing resolution; `CpuOnly` and permanent fallback or recovery modes render at full
@@ -64,24 +60,51 @@ pub(crate) fn cpu_backing_scale_for_size(
     if !cap_boot_dpr || !native_scale.is_finite() || native_scale <= 0.0 {
         return dpr_scale;
     }
-    let (w, h) = cpu_backing_size(native_size, native_scale, dpr_scale);
-    if u64::from(w) * u64::from(h) <= CPU_BOOT_MAX_PIXELS {
+    let nw_u32 = native_size.0.max(1);
+    let nh_u32 = native_size.1.max(1);
+    let view_w = nw_u32 as f32 / native_scale;
+    let view_h = nh_u32 as f32 / native_scale;
+    // Check both `cpu_backing_size` and `RuntimeCore::paint_at_scale`'s `(viewport * scale).round()`
+    // so rounding never pushes either computed target above `CPU_BOOT_MAX_PIXELS`.
+    let fits = |s: f32| {
+        let (rw, rh) = cpu_backing_size(native_size, native_scale, s);
+        if u64::from(rw) * u64::from(rh) > CPU_BOOT_MAX_PIXELS {
+            return false;
+        }
+        let pw = (view_w * s).round().max(1.0) as u32;
+        let ph = (view_h * s).round().max(1.0) as u32;
+        u64::from(pw) * u64::from(ph) <= CPU_BOOT_MAX_PIXELS
+    };
+    if fits(dpr_scale) {
         return dpr_scale;
     }
-    let nw = f64::from(native_size.0.max(1));
-    let nh = f64::from(native_size.1.max(1));
-    let min_scale = CPU_BOOT_MIN_SCALE.min(dpr_scale);
-    let mut scale =
-        (f64::from(native_scale) * (CPU_BOOT_MAX_PIXELS as f64 / (nw * nh)).sqrt()) as f32;
-    scale = scale.clamp(min_scale, dpr_scale);
-    let (rw, rh) = cpu_backing_size(native_size, native_scale, scale);
-    let area = u64::from(rw) * u64::from(rh);
-    if area > CPU_BOOT_MAX_PIXELS {
-        let adjusted =
-            (f64::from(scale) * (CPU_BOOT_MAX_PIXELS as f64 / (area as f64 + 1.0)).sqrt()) as f32;
-        scale = adjusted.clamp(min_scale, scale);
+    let est = (f64::from(native_scale)
+        * (CPU_BOOT_MAX_PIXELS as f64 / (f64::from(nw_u32) * f64::from(nh_u32))).sqrt()) as f32;
+    let mut hi = (est * 1.01).min(dpr_scale);
+    if !hi.is_finite() || hi <= 0.0 || fits(hi) {
+        hi = dpr_scale;
     }
-    scale
+    let mut lo = (est * 0.99).min(hi);
+    if !lo.is_finite() || lo <= 0.0 {
+        lo = dpr_scale * 0.5;
+    }
+    while lo > f32::MIN_POSITIVE && !fits(lo) {
+        lo *= 0.5;
+    }
+    let mut best = if lo > 0.0 && fits(lo) { lo } else { f32::MIN_POSITIVE };
+    for _ in 0..28 {
+        let mid = lo + (hi - lo) * 0.5;
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if fits(mid) {
+            best = mid;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
 }
 
 /// Physical pixel backing dimensions for `CpuCanvas` when scaling `native_size` from

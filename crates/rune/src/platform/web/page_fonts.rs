@@ -9,6 +9,10 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use wasm_bindgen::{JsCast, prelude::*};
 
@@ -23,57 +27,67 @@ const EAGER_DECODE_YIELD_BUDGET_MS: f64 = 8.0;
 /// the main thread between turns so the decode budget resets cleanly.
 const EAGER_AWAIT_RESET_MS: f64 = 1.0;
 
+/// Per-startup set of eager SFNT payloads whose compact wire bytes were already registered with
+/// `document.fonts` via `share_with_meta`. Keyed by exact full-buffer `blake3` digest + length
+/// and scoped to a monotonic startup `generation` so abandoned or torn-down launches never leak
+/// state across startups, and any face whose wire registration failed still falls back to
+/// `share_later`.
+struct EagerSharedState {
+    next_generation: u64,
+    active: Option<(u64, Vec<(usize, [u8; 32])>)>,
+}
+
 thread_local! {
-    /// Fingerprints `(sfnt.len(), hash64)` of eager-fetched SFNT payloads already shared with
-    /// `document.fonts` via compact wire bytes (`share_with_meta`), so post-Frame-1
-    /// `share_later(self.r.fonts)` skips them instead of copying uncompressed SFNT back into JS.
-    static SHARED_EAGER_SFNTS: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
+    static EAGER_SHARED: RefCell<EagerSharedState> =
+        const { RefCell::new(EagerSharedState { next_generation: 0, active: None }) };
 }
 
-fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+fn sfnt_digest(sfnt: &[u8]) -> (usize, [u8; 32]) {
+    (sfnt.len(), *blake3::hash(sfnt).as_bytes())
 }
 
-fn sfnt_fingerprint(bytes: &[u8]) -> (usize, u64) {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    hash = fnv1a_extend(hash, &(bytes.len() as u64).to_le_bytes());
-    let head_len = bytes.len().min(512);
-    hash = fnv1a_extend(hash, &bytes[..head_len]);
-    if bytes.len() > 512 {
-        let mid_start = (bytes.len() / 2).saturating_sub(128).max(head_len);
-        let mid_end = (mid_start + 256).min(bytes.len());
-        hash = fnv1a_extend(hash, &bytes[mid_start..mid_end]);
-    }
-    if bytes.len() > 768 {
-        let tail_start = bytes.len() - 256;
-        hash = fnv1a_extend(hash, &bytes[tail_start..]);
-    }
-    (bytes.len(), hash)
+/// Starts a fresh per-startup eager-font registration batch, discarding any leftover entries from
+/// a previous launch or teardown.
+pub(super) fn begin_eager_batch() -> u64 {
+    EAGER_SHARED.with(|state| {
+        let mut state = state.borrow_mut();
+        state.next_generation = state.next_generation.wrapping_add(1);
+        let generation = state.next_generation;
+        state.active = Some((generation, Vec::new()));
+        generation
+    })
 }
 
-fn mark_sfnt_shared(sfnt: &[u8]) {
-    let fp = sfnt_fingerprint(sfnt);
-    SHARED_EAGER_SFNTS.with(|shared| {
-        let mut shared = shared.borrow_mut();
-        if !shared.contains(&fp) {
-            shared.push(fp);
+/// Clears the active eager-font registration batch if it still belongs to `generation`.
+pub(super) fn clear_eager_batch(generation: u64) {
+    EAGER_SHARED.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active.as_ref().is_some_and(|(active_gen, _)| *active_gen == generation) {
+            state.active = None;
         }
     });
 }
 
-fn is_sfnt_shared(sfnt: &[u8]) -> bool {
-    let fp = sfnt_fingerprint(sfnt);
-    SHARED_EAGER_SFNTS.with(|shared| shared.borrow().contains(&fp))
+fn record_eager_shared(generation: u64, sfnt: &[u8]) {
+    let digest = sfnt_digest(sfnt);
+    EAGER_SHARED.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Some((active_gen, entries)) = state.active.as_mut()
+            && *active_gen == generation
+        {
+            entries.push(digest);
+        }
+    });
+}
+
+fn take_eager_shared() -> Vec<(usize, [u8; 32])> {
+    EAGER_SHARED.with(|state| state.borrow_mut().active.take().map_or_else(Vec::new, |(_, entries)| entries))
 }
 
 #[wasm_bindgen(module = "/src/platform/web/platform.js")]
 extern "C" {
-    #[wasm_bindgen(js_name = addFontFace)]
-    fn add_font_face(family: &str, bytes: &[u8], weight: &str, style: &str);
+    #[wasm_bindgen(catch, js_name = addFontFace)]
+    fn add_font_face(family: &str, bytes: &[u8], weight: &str, style: &str) -> Result<(), JsValue>;
 }
 
 /// A validated fetched font keeping its compact wire bytes (original WOFF2 when fetched as
@@ -187,16 +201,27 @@ impl Drop for FontWatch {
 /// before the next font decodes. Yields one macrotask between decodes whenever cumulative
 /// synchronous decode work in the current turn exceeds [`EAGER_DECODE_YIELD_BUDGET_MS`] so
 /// concurrent WebGPU `requestAdapter` / `requestDevice` continuations advance in parallel.
+/// Aborts and clears its per-startup batch without touching DOM fonts if `quitting` becomes set.
 pub(super) async fn load_eager_fonts(
     fonts: Vec<(String, js_sys::Promise)>,
     share: bool,
-) -> Vec<Vec<u8>> {
+    generation: u64,
+    quitting: &AtomicBool,
+) -> Option<Vec<Vec<u8>>> {
     let total = fonts.len();
     let mut loaded = Vec::with_capacity(total);
     let mut turn_work_ms = 0.0f64;
     for (idx, (url, font)) in fonts.into_iter().enumerate() {
+        if quitting.load(Ordering::Acquire) {
+            clear_eager_batch(generation);
+            return None;
+        }
         let await_start = super::input::performance_now();
         let fetched = wasm_bindgen_futures::JsFuture::from(font).await;
+        if quitting.load(Ordering::Acquire) {
+            clear_eager_batch(generation);
+            return None;
+        }
         let decode_start = super::input::performance_now();
         if decode_start - await_start > EAGER_AWAIT_RESET_MS {
             turn_work_ms = 0.0;
@@ -205,15 +230,22 @@ pub(super) async fn load_eager_fonts(
             Ok(bytes) => {
                 let raw = js_sys::Uint8Array::new(&bytes).to_vec();
                 if let Some(decoded) = decode_fetched_font_keep_wire(&url, raw, None) {
-                    if share {
-                        share_with_meta(decoded.wire_bytes(), &decoded.sfnt);
-                        mark_sfnt_shared(&decoded.sfnt);
+                    if quitting.load(Ordering::Acquire) {
+                        clear_eager_batch(generation);
+                        return None;
+                    }
+                    if share && share_with_meta(decoded.wire_bytes(), &decoded.sfnt) {
+                        record_eager_shared(generation, &decoded.sfnt);
                     }
                     loaded.push(decoded.into_sfnt());
                 }
                 turn_work_ms += (super::input::performance_now() - decode_start).max(0.0);
                 if idx + 1 < total && turn_work_ms > EAGER_DECODE_YIELD_BUDGET_MS {
                     super::yield_turn().await;
+                    if quitting.load(Ordering::Acquire) {
+                        clear_eager_batch(generation);
+                        return None;
+                    }
                     turn_work_ms = 0.0;
                 }
             }
@@ -229,37 +261,53 @@ pub(super) async fn load_eager_fonts(
             }
         }
     }
-    loaded
+    if quitting.load(Ordering::Acquire) {
+        clear_eager_batch(generation);
+        return None;
+    }
+    Some(loaded)
 }
 
 /// [`share`] one font file at a time in the page's idle time (1 s at the latest each), so the
 /// frames and reads that follow the first one aren't held behind it: shared at once, a page's
 /// fonts held its first reads' answers back 34 ms.
-pub(super) fn share_later(fonts: &'static [&'static [u8]]) {
+pub(super) fn share_later(fonts: &'static [&'static [u8]], shared: Arc<crate::app::SharedCore>) {
+    let mut shared_eager = take_eager_shared();
     if fonts.is_empty() {
         return;
     }
     wasm_bindgen_futures::spawn_local(async move {
         for &font in fonts {
-            if is_sfnt_shared(font) {
-                continue;
+            if shared.quitting.load(Ordering::Acquire) {
+                return;
+            }
+            if !shared_eager.is_empty() {
+                let digest = sfnt_digest(font);
+                if let Some(pos) = shared_eager.iter().position(|entry| *entry == digest) {
+                    shared_eager.swap_remove(pos);
+                    continue;
+                }
             }
             wasm_bindgen_futures::JsFuture::from(super::platform::next_idle(1000)).await.ok();
+            if shared.quitting.load(Ordering::Acquire) {
+                return;
+            }
             share([font]);
         }
     });
 }
 
 /// Registers face 0 of a font with `document.fonts` using pre-decoded `sfnt` for metadata while
-/// passing compact `wire_bytes` (original WOFF2 when available) to `FontFace`.
-pub(super) fn share_with_meta(wire_bytes: &[u8], sfnt: &[u8]) {
+/// passing compact `wire_bytes` (original WOFF2 when available) to `FontFace`. Returns `true`
+/// when metadata extraction and `addFontFace` both succeeded.
+pub(super) fn share_with_meta(wire_bytes: &[u8], sfnt: &[u8]) -> bool {
     let Some(meta) = extract_face0_meta(sfnt) else {
-        return;
+        return false;
     };
     let declared = crate::text::face_weights::declared(&meta.family, meta.weight);
     let mut weight_buf = String::with_capacity(16);
     write_weight_descriptor(&mut weight_buf, meta.weight, meta.wght_axis, declared);
-    add_font_face(&meta.family, wire_bytes, &weight_buf, meta.style.as_css());
+    add_font_face(&meta.family, wire_bytes, &weight_buf, meta.style.as_css()).is_ok()
 }
 
 /// Adds each font file's face 0 to the page under the family name Rune knows it by, dropping any
@@ -283,6 +331,6 @@ pub(super) fn share<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) {
         write_weight_descriptor(&mut weight_buf, meta.weight, meta.wght_axis, declared);
         // Drop the temporary uncompressed SFNT buffer before JS copies `bytes` for `FontFace`.
         drop(sfnt);
-        add_font_face(&meta.family, bytes, &weight_buf, meta.style.as_css());
+        add_font_face(&meta.family, bytes, &weight_buf, meta.style.as_css()).ok();
     }
 }

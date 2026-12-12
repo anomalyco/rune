@@ -11452,3 +11452,160 @@ test('Safari GestureEvent forwards incremental scale/rotation phases, suppresses
         bridge.destroy(h);
     }
 });
+
+test('typed fastCallback routes all 10 non-text tags without JSON, preserves 9-bit mods and signed/fractional coords, and normalizes non-finite values to 0', async () => {
+    const { doc, win, body } = installDom();
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 10, top: 20, right: 210, bottom: 120, width: 200, height: 100 });
+    body.append(canvas);
+
+    const jsonEvents = [];
+    const fastEvents = [];
+    const h = bridge.mount(
+        canvas,
+        msg => jsonEvents.push(JSON.parse(msg)),
+        false, false, false, 'data-testid', false, false, false,
+        (tag, arg0, x, y) => fastEvents.push([tag, arg0, x, y]),
+    );
+
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origIdle = globalThis.requestIdleCallback;
+    const origCancelIdle = globalThis.cancelIdleCallback;
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+    let nextId = 1;
+    const active = new Map();
+    const timers = [];
+    globalThis.setTimeout = (fn, ms) => { const id = nextId++; active.set(id, { fn, ms }); timers.push({ kind: 'timeout', id, ms }); return id; };
+    globalThis.clearTimeout = id => { active.delete(id); };
+    globalThis.requestIdleCallback = (fn, opts) => { const id = nextId++; active.set(id, { fn, opts }); timers.push({ kind: 'idle', id, opts }); return id; };
+    globalThis.cancelIdleCallback = id => { active.delete(id); };
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { value: undefined, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', { value: undefined, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true, writable: true });
+
+    try {
+        // Tag 1 (FAST_MODS): all 9 modifier bits including Hyper (1 << 8 = 256).
+        const allLocks = new Set(['CapsLock', 'NumLock', 'ScrollLock', 'AltGraph', 'Hyper']);
+        win.dispatchEvent({
+            type: 'keydown',
+            target: canvas,
+            shiftKey: true, ctrlKey: true, altKey: true, metaKey: true,
+            getModifierState: name => allLocks.has(name),
+        });
+        assert.deepEqual(fastEvents.pop(), [1, 511, 0, 0]);
+        // Only Hyper + Shift (1 | 256 = 257).
+        win.dispatchEvent({
+            type: 'keydown',
+            target: canvas,
+            shiftKey: true, ctrlKey: false, altKey: false, metaKey: false,
+            getModifierState: name => name === 'Hyper',
+        });
+        assert.deepEqual(fastEvents.pop(), [1, 257, 0, 0]);
+
+        // Tag 2 (FAST_POINTER_CANCEL): pointercancel (0) and lostpointercapture (1).
+        canvas.dispatchEvent({ type: 'pointercancel', pointerType: 'mouse' });
+        assert.deepEqual(fastEvents.pop(), [2, 0, 0, 0]);
+        canvas.dispatchEvent({ type: 'lostpointercapture', pointerType: 'mouse' });
+        assert.deepEqual(fastEvents.pop(), [2, 1, 0, 0]);
+
+        // Tag 3 (FAST_A11Y_SETTLE) & Tag 4 (FAST_A11Y_IDLE).
+        bridge.scheduleA11y(h, 42, 150);
+        active.get(timers.at(-1).id).fn();
+        assert.deepEqual(fastEvents.pop(), [3, 42, 0, 0]);
+
+        bridge.scheduleA11yIdle(h, 77, 100);
+        const idleEntry = timers.findLast(t => t.kind === 'idle');
+        active.get(idleEntry.id).fn();
+        assert.deepEqual(fastEvents.pop(), [4, 77, 0, 0]);
+
+        // Tag 5 (FAST_A11Y_FLUSH).
+        h.a11y.dispatchEvent({ type: 'focusin' });
+        assert.deepEqual(fastEvents.pop(), [5, 0, 0, 0]);
+
+        // Tag 6 (FAST_POINTER_MOTION): preserves negative/fractional and normalizes NaN/Infinity to 0.
+        h.pointerLocked = true;
+        doc.pointerLockElement = canvas;
+        doc.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', movementX: -12.5, movementY: 7.25 });
+        assert.deepEqual(fastEvents.pop(), [6, 0, -12.5, 7.25]);
+        doc.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', movementX: Number.NaN, movementY: Number.POSITIVE_INFINITY });
+        assert.deepEqual(fastEvents.pop(), [6, 0, 0, 0]);
+        doc.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', movementX: Number.NEGATIVE_INFINITY, movementY: -3.5 });
+        assert.deepEqual(fastEvents.pop(), [6, 0, 0, -3.5]);
+        h.pointerLocked = false;
+        doc.pointerLockElement = null;
+
+        // Tag 7 (FAST_HOVER): preserves negative/fractional and normalizes non-finite coords to 0.
+        h.a11y.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', clientX: 5.5, clientY: 32.75 });
+        assert.deepEqual(fastEvents.pop(), [7, 0, -4.5, 12.75]);
+        h.a11y.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', clientX: Number.NaN, clientY: Number.POSITIVE_INFINITY });
+        assert.deepEqual(fastEvents.pop(), [7, 0, 0, 0]);
+
+        // Tag 9 (FAST_TOUCH_HANDLE_DRAG): touch handle grab stays JSON, high-frequency drag uses fastCallback.
+        bridge.syncTouchHandles(h, true, 40, 30, 50, true, 100, 30, 50, true);
+        const startHandle = h.touchHandles.start.el;
+        startHandle.dispatchEvent({ type: 'pointerdown', pointerType: 'touch', pointerId: 9, clientX: 50, clientY: 60, preventDefault() {}, stopPropagation() {} });
+        assert.equal(jsonEvents.length, 1);
+        assert.equal(jsonEvents[0].kind, 'touch_handle_grab');
+        jsonEvents.length = 0;
+        startHandle.dispatchEvent({ type: 'pointermove', pointerType: 'touch', pointerId: 9, clientX: 55.5, clientY: 62.25, preventDefault() {}, stopPropagation() {} });
+        assert.deepEqual(fastEvents.pop(), [9, 0, 45.5, 42.25]);
+        startHandle.dispatchEvent({ type: 'pointermove', pointerType: 'touch', pointerId: 9, clientX: Number.NaN, clientY: Number.NEGATIVE_INFINITY, preventDefault() {}, stopPropagation() {} });
+        assert.deepEqual(fastEvents.pop(), [9, 0, 0, 0]);
+
+        // Tag 10 (FAST_TOUCH_HOLD_CONFIRM).
+        timers.length = 0;
+        bridge.scheduleTouchHoldConfirm(h, 99);
+        const holdTimer = timers.at(-1);
+        active.get(holdTimer.id).fn();
+        assert.deepEqual(fastEvents.pop(), [10, 99, 0, 0]);
+
+        // Syncing deferral queues fastCallback on microtask; disposed handle drops queued fast events.
+        h.syncing = true;
+        h.a11y.dispatchEvent({ type: 'focusin' });
+        assert.equal(fastEvents.length, 0);
+        h.syncing = false;
+        await Promise.resolve();
+        assert.deepEqual(fastEvents.pop(), [5, 0, 0, 0]);
+
+        // Zero JSON callbacks were emitted for any of the fast events above.
+        assert.equal(jsonEvents.length, 0);
+
+        // Tag 8 (FAST_SCROLL) in page mode, including non-finite scrollY normalization.
+        const pageCanvas = doc.createElement('canvas');
+        body.append(pageCanvas);
+        const pageJson = [];
+        const pageFast = [];
+        const hp = bridge.mount(
+            pageCanvas,
+            msg => pageJson.push(JSON.parse(msg)),
+            false, false, true, 'data-testid', false, false, false,
+            (tag, arg0, x, y) => pageFast.push([tag, arg0, x, y]),
+        );
+        try {
+            win.scrollY = 240.5;
+            await Promise.resolve();
+            assert.deepEqual(pageFast.pop(), [8, 0, 240.5, 0]);
+            win.scrollY = Number.NaN;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.deepEqual(pageFast.pop(), [8, 0, 0, 0]);
+            assert.equal(pageJson.length, 0);
+        } finally {
+            bridge.destroy(hp);
+        }
+    } finally {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        globalThis.requestIdleCallback = origIdle;
+        globalThis.cancelIdleCallback = origCancelIdle;
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+        if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+        else delete globalThis.scheduler;
+        bridge.destroy(h);
+    }
+});
