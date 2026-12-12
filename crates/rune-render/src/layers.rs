@@ -77,6 +77,7 @@ pub struct Layers {
     pub encode_tracker: encode::EncodeTracker,
     pub cache_budget: u64,
     pub budget_sync: BudgetSync,
+    pub spare_policy: SparePolicy,
     pub frame_stamp: u64,
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
@@ -115,6 +116,13 @@ pub struct Layers {
 }
 
 impl Layers {
+    pub fn with_spare_policy(spare_policy: SparePolicy) -> Self {
+        Self {
+            spare_policy,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub fn has_targets(&self) -> bool {
         !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets() || self.drop_shadow.has_targets() || self.blur_atlas.has_targets()
@@ -306,6 +314,7 @@ impl Default for Layers {
             encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
+            spare_policy: SparePolicy::STANDARD,
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             explicit_formats: Vec::new(),

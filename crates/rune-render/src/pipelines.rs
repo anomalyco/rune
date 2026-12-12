@@ -236,7 +236,9 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled: true,
             count: 0,
-            layers: Default::default(),
+            layers: super::layers::Layers::with_spare_policy(
+                super::layers::SparePolicy::for_device_type(device.adapter_info().device_type),
+            ),
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),
             backdrops: Vec::new(),

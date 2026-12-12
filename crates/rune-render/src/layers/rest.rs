@@ -38,8 +38,15 @@ impl Layers {
     pub fn trim_spare(&mut self, limit: u64) {
         self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
         let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
-        while bytes > limit || self.spare.len() > MAX_SPARE_TARGETS {
-            let oldest = self.spare.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
+        let max_targets = self.spare_policy.max_targets;
+        while bytes > limit || self.spare.len() > max_targets {
+            let oldest = self
+                .spare
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, t)| (t.last_used, std::cmp::Reverse(t.slab_slot.index())))
+                .unwrap()
+                .0;
             bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
         }
     }
@@ -135,7 +142,8 @@ impl Renderer {
         }
         self.layers.forget_descriptors();
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
-        self.layers.clear_tiled_cache_tags(spare_bytes_for_bpp(bpp));
+        self.layers
+            .clear_tiled_cache_tags(self.layers.spare_policy.max_bytes_for_bpp(bpp));
     }
 
     /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).

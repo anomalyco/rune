@@ -87,6 +87,7 @@ pub(super) fn middle_union_with_occlude(
     size: (u32, u32), s: &mut Scratch, fallback: Area, allow_suffix_occlude: bool,
 ) -> Area {
     let Some(prefix_clip) = prefix_layer_clip(&old_full[..start], size, &mut s.clip_stack) else { return Area::All; };
+    let prefix_depth = s.clip_stack.len();
     if allow_suffix_occlude && end > 0 {
         occlude::collect_suffix_occluders(old_full, new_full, start, end, size, &mut s.suffix_occluders);
     } else {
@@ -98,9 +99,11 @@ pub(super) fn middle_union_with_occlude(
         max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32,
         check_max: s.suffix_occluders.is_empty(),
     };
-    if fallback == Area::Many && prefix_clip.is_none() {
-        let (old_mid, new_mid) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
-        match primitive_clusters::try_cluster_middle(old_mid, new_mid, size, ctx.max_area, &s.suffix_occluders, &mut s.sub_scratch) {
+    if fallback == Area::Many {
+        let (old_end, new_end) = (old_full.len() - end, new_full.len() - end);
+        let (old_mid, new_mid, suffix) = (&old_full[start..old_end], &new_full[start..new_end], &old_full[old_end..]);
+        let cluster_ctx = primitive_clusters::ClusterCtx { size, prefix_clip, prefix_depth, max_area: ctx.max_area };
+        match primitive_clusters::try_cluster_middle(old_mid, new_mid, suffix, cluster_ctx, &s.suffix_occluders, &mut s.sub_scratch) {
             primitive_clusters::ClusterOutcome::Clustered(rects) => return Area::Rects(rects),
             primitive_clusters::ClusterOutcome::Many => return fallback,
             primitive_clusters::ClusterOutcome::Unsafe => return Area::All,

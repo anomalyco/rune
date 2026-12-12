@@ -297,21 +297,31 @@ fn dense_disjoint_sparklines_cluster_and_adversarial_hazards_fail_closed() {
         assert_eq!(changed(&bad_new, &[], size, &mut s), Area::All, "hazard in old must fail closed");
     }
 
-    // Open enclosing prefix layer wrapping disjoint >MANY clusters fails closed (>MOST union -> Area::All).
+    // Open enclosing in-place prefix layer wrapping disjoint >MANY clusters stays partial!
     let open_layer = Instance::begin_layer([0.0, 0.0, 1600.0, 1000.0], NO_CLIP, LayerSpec { opacity: 0.9, ..Default::default() });
     let enc_old = vec![open_layer, Instance::end_layer()];
     let mut enc_new = vec![open_layer];
     enc_new.extend_from_slice(&added_only);
     enc_new.push(Instance::end_layer());
-    assert_eq!(classify_changed(&enc_old, &enc_new, size, GlyphAtlas::default(), 0, &mut s).0, Area::All);
+    let Area::Rects(enc_rects) = classify_changed(&enc_old, &enc_new, size, GlyphAtlas::default(), 0, &mut s).0 else {
+        panic!("in-place open enclosing prefix layer wrapping disjoint >MANY clusters must stay partial");
+    };
+    assert_eq!(enc_rects.len(), 2, "expected 2 disjoint clusters under prefix_clip: {enc_rects:?}");
+    assert_disjoint_valid_rects(&enc_rects, size, "in-place enclosing prefix layer");
+    assert!(rects_cover(&enc_rects, [40, 32, 1239, 86]) && rects_cover(&enc_rects, [40, 860, 1239, 914]));
 
-    // Nested layer inside the changed interval delegates to middle_union -> Area::All (>MOST or blurred).
+    // Balanced in-place nested layer inside the changed interval stays partial!
     let mut nested = build_sparkline_band(32.0, 600, 1.0, NO_CLIP);
     nested.push(Instance::begin_layer([40.0, 400.0, 100.0, 60.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }));
     nested.push(mk_rect(50.0, 410.0, 40.0, 20.0, 1.0));
     nested.push(Instance::end_layer());
     nested.extend(build_sparkline_band(860.0, 600, 700.0, NO_CLIP));
-    assert_eq!(classify_changed(&[], &nested, size, GlyphAtlas::default(), 0, &mut s).0, Area::All);
+    let Area::Rects(nested_rects) = classify_changed(&[], &nested, size, GlyphAtlas::default(), 0, &mut s).0 else {
+        panic!("balanced in-place nested layer inside disjoint >MANY clusters must stay partial");
+    };
+    assert_eq!(nested_rects.len(), 3, "expected 3 disjoint rects (top, nested card, bottom): {nested_rects:?}");
+    assert_disjoint_valid_rects(&nested_rects, size, "balanced in-place nested layer");
+    assert!(rects_cover(&nested_rects, [40, 400, 140, 460]));
 
     let mut nested_blur = build_sparkline_band(32.0, 600, 1.0, NO_CLIP);
     nested_blur.push(Instance::begin_layer([40.0, 32.0, 100.0, 60.0], NO_CLIP, LayerSpec { blur: 4.0, ..Default::default() }));
@@ -753,4 +763,220 @@ fn loop_patch_rejects_dirty_atlas_rows_with_changed_spinner_and_unpatched_glyph(
         lone_dmg.plan_with(Some(&lone_a), &lone_b, size, clear, 1, inplace_dirty, fade, true, false),
         Plan::Part { .. },
     ));
+}
+
+#[test]
+fn layer_aware_clusters_perf_panel_and_timeline_under_prefix_clip_and_mixed_glyphs() {
+    let size = (1600u32, 1000u32);
+    let prefix_clip = [16.0, 16.0, 1584.0, 984.0];
+    let outer_layer = Instance::begin_layer(
+        [16.0, 16.0, 1568.0, 968.0],
+        prefix_clip,
+        LayerSpec { opacity: 0.96, clip_radius: 10.0, ..Default::default() },
+    );
+    let mut static_workspace = vec![Instance::begin_layer(
+        [40.0, 140.0, 1520.0, 600.0], [40.0, 140.0, 1560.0, 740.0],
+        LayerSpec { clip_radius: 8.0, ..Default::default() },
+    )];
+    static_workspace.extend((0..64usize).map(|i| {
+        mk_rect(60.0 + (i % 16) as f32 * 90.0, 160.0 + (i / 16) as f32 * 140.0, 70.0, 100.0, 30.0 + i as f32)
+    }));
+    static_workspace.push(Instance::end_layer());
+    let panel_clip = [80.0, 820.0, 1520.0, 976.0];
+    let build_frame = |phase: f32, extra_tris: usize, panel_opacity: f32| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(1400);
+        out.push(outer_layer);
+        // Top-left timeline indicator (far from bottom PerfPanel).
+        out.push(mk_rect(24.0 + phase * 4.0, 24.0, 96.0, 18.0, 0.3 + phase * 0.1));
+        out.push(mk_glyph(32.0, 26.0, [phase, 0.0, 16.0, 16.0]));
+        // Unchanged static workspace wrapped in a balanced in-place Kind::Layer.
+        out.extend_from_slice(&static_workspace);
+        // Bottom PerfPanel card wrapped in a balanced in-place rounded-clip Kind::Layer with
+        // mixed Rect/Triangle/Segment (~420 geom) + ~720 Glyph readouts (glyphs > geom_count, total > MANY).
+        out.push(Instance::begin_layer(
+            [80.0, 820.0, 1440.0, 156.0],
+            panel_clip,
+            LayerSpec { opacity: panel_opacity, clip_radius: 8.0, ..Default::default() },
+        ));
+        for i in 0..(400 + extra_tris) {
+            let x = 92.0 + (i % 100) as f32 * 14.0;
+            let y = 832.0 + (i / 100) as f32 * 12.0;
+            out.push(mk_triangle(x, y, 10.0, 10.0, panel_clip, 100.0 + phase * 500.0 + i as f32));
+        }
+        for k in 0..20usize {
+            let y = 890.0 + (k % 5) as f32 * 10.0;
+            out.push(mk_segment(92.0, y, 520.0 + k as f32 * 8.0, y + 2.0, 50.0 + phase + k as f32));
+        }
+        for i in 0..720usize {
+            let x = 92.0 + (i % 90) as f32 * 15.0;
+            let y = 892.0 + (i / 90) as f32 * 10.0;
+            out.push(mk_glyph(x, y, [phase + i as f32, 0.0, 14.0, 14.0]));
+        }
+        out.push(Instance::end_layer());
+        out.push(Instance::end_layer());
+        out
+    };
+
+    let mut s = Scratch::default();
+    let frame_a = build_frame(0.0, 0, 1.0);
+    let frame_b = build_frame(1.0, 0, 1.0);
+    let (area, why, _) = classify_changed(&frame_a, &frame_b, size, GlyphAtlas::default(), 0, &mut s);
+    let Area::Rects(rects) = area else {
+        panic!("4 Hz PerfPanel + timeline under prefix_clip must stay partial, got ({area:?}, {why:?})");
+    };
+    assert_eq!(rects.len(), 2, "expected 2 tight disjoint rects (timeline + PerfPanel), got {rects:?}");
+    assert_disjoint_valid_rects(&rects, size, "PerfPanel + timeline same-len");
+    assert!(rects_cover(&rects, [24, 24, 124, 42]), "timeline indicator missed: {rects:?}");
+    assert!(rects_cover(&rects, [92, 832, 1488, 976]), "PerfPanel card missed: {rects:?}");
+    assert!(rects.iter().all(|&r| r[3] < 120 || r[1] > 760), "static middle must stay clean: {rects:?}");
+    let total_area: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+    assert!(total_area * 3 < u64::from(size.0) * u64::from(size.1), "clustered area too large: {total_area}");
+
+    // Unequal-length PerfPanel update (sparkline count changed) inside prefix_clip + balanced layer
+    // also clusters tightly without escalating to Area::Many.
+    let mut panel_only_a = vec![outer_layer];
+    panel_only_a.extend_from_slice(&static_workspace);
+    let panel_start = panel_only_a.len();
+    panel_only_a.extend_from_slice(&frame_a[panel_start + 2..]);
+    let frame_c = build_frame(2.0, 12, 1.0);
+    let mut panel_only_c = vec![outer_layer];
+    panel_only_c.extend_from_slice(&static_workspace);
+    panel_only_c.extend_from_slice(&frame_c[panel_start + 2..]);
+    let (area_var, why_var, _) = classify_changed(&panel_only_a, &panel_only_c, size, GlyphAtlas::default(), 0, &mut s);
+    let Area::Rects(var_rects) = area_var else {
+        panic!("unequal-len PerfPanel update under prefix_clip must stay partial, got ({area_var:?}, {why_var:?})");
+    };
+    assert_disjoint_valid_rects(&var_rects, size, "PerfPanel unequal-len");
+    assert!(var_rects.iter().all(|&r| r[1] >= 818), "dirty rects must stay inside PerfPanel: {var_rects:?}");
+
+    // Changing a nested layer's own opacity in an equal-length middle slice MUST still cover
+    // byte-identical children inside that layer (even outside the layer's nominal rect).
+    let (mut op_a, mut op_b) = (build_frame(0.0, 0, 1.0), build_frame(1.0, 0, 1.0));
+    let steady_child = mk_rect(1460.0, 400.0, 40.0, 20.0, 0.42);
+    let at = op_a.len() - 1;
+    let mk_op = |op| Instance::begin_layer([80.0, 820.0, 100.0, 40.0], NO_CLIP, LayerSpec { opacity: op, ..Default::default() });
+    op_a.splice(at..at, [mk_op(0.8), steady_child, Instance::end_layer()]);
+    op_b.splice(at..at, [mk_op(0.9), steady_child, Instance::end_layer()]);
+    let Area::Rects(op_rects) = changed(&op_a, &op_b, size, &mut s) else {
+        panic!("opacity-changing nested layer must remain partial while covering its children");
+    };
+    assert_disjoint_valid_rects(&op_rects, size, "opacity-changing nested layer");
+    assert!(rects_cover(&op_rects, [1460, 400, 1500, 420]), "unchanged child inside changed layer missed: {op_rects:?}");
+
+    // Tight prefix_clip clips overflowing > MANY changed primitives so dirty rects never leak past prefix_clip.
+    let tight_clip = [100.0, 100.0, 360.0, 240.0];
+    let tight_layer = Instance::begin_layer([100.0, 100.0, 260.0, 140.0], tight_clip, LayerSpec { opacity: 0.9, ..Default::default() });
+    let mut clipped_old = vec![tight_layer];
+    let mut clipped_new = vec![tight_layer];
+    for i in 0..1_100usize {
+        let x = 20.0 + (i % 150) as f32 * 10.0;
+        let y = 20.0 + (i / 150) as f32 * 120.0;
+        clipped_old.push(mk_triangle(x, y, 8.0, 8.0, NO_CLIP, i as f32));
+        clipped_new.push(mk_triangle(x, y, 8.0, 8.0, NO_CLIP, 10_000.0 + i as f32));
+    }
+    clipped_old.push(Instance::end_layer());
+    clipped_new.push(Instance::end_layer());
+    let Area::Rects(clipped_rects) = changed(&clipped_old, &clipped_new, size, &mut s) else {
+        panic!("prefix_clip-constrained dense change must stay partial");
+    };
+    assert_disjoint_valid_rects(&clipped_rects, size, "prefix_clip bounds");
+    assert!(
+        clipped_rects.iter().all(|&r| r[0] >= 99 && r[1] >= 99 && r[2] <= 361 && r[3] <= 241),
+        "prefix_clip leaked outside [99..361, 99..241]: {clipped_rects:?}",
+    );
+}
+
+#[test]
+fn layer_aware_clusters_fail_closed_on_non_pointwise_and_unbalanced_layers() {
+    let size = (1600u32, 1000u32);
+    let band = |y_base: f32, tag_base: f32| -> Vec<Instance> {
+        (0..600usize)
+            .map(|i| mk_triangle(40.0 + (i % 150) as f32 * 8.0, y_base + (i / 150) as f32 * 14.0, 7.0, 12.0, NO_CLIP, tag_base + i as f32))
+            .collect()
+    };
+    let mut disjoint_a = band(32.0, 1.0);
+    disjoint_a.extend(band(860.0, 700.0));
+    let mut disjoint_b = band(32.0, 5001.0);
+    disjoint_b.extend(band(860.0, 5700.0));
+
+    let blurred = Instance::begin_layer([0.0, 0.0, 1600.0, 1000.0], NO_CLIP, LayerSpec { blur: 4.0, ..Default::default() });
+    let rotated = Instance::begin_layer([0.0, 0.0, 1600.0, 1000.0], NO_CLIP, LayerSpec::default()).turned(0.4, [800.0, 500.0]);
+    let mut shaded = Instance::begin_layer([0.0, 0.0, 1600.0, 1000.0], NO_CLIP, LayerSpec::default());
+    shaded.params[3] = crate::render::LAYER_SHADER_PARAM;
+
+    let mut s = Scratch::default();
+    for (label, bad_layer) in [("blur", blurred), ("rotate", rotated), ("shader", shaded)] {
+        // 1. Open enclosing non-pointwise prefix layer -> Area::All.
+        let mut p_old = vec![bad_layer];
+        p_old.extend_from_slice(&disjoint_a);
+        p_old.push(Instance::end_layer());
+        let mut p_new = vec![bad_layer];
+        p_new.extend_from_slice(&disjoint_b);
+        p_new.push(Instance::end_layer());
+        assert_eq!(changed(&p_old, &p_new, size, &mut s), Area::All, "prefix {label} layer must fail closed");
+
+        // 2. Nested non-pointwise layer inside middle slice (equal-len AND unequal-len) -> Area::All.
+        let mut m_old = band(32.0, 1.0);
+        m_old.push(bad_layer);
+        m_old.push(mk_rect(80.0, 420.0, 40.0, 20.0, 1.0));
+        m_old.push(Instance::end_layer());
+        m_old.extend(band(860.0, 700.0));
+        let mut m_new = band(32.0, 5001.0);
+        m_new.push(bad_layer);
+        m_new.push(mk_rect(80.0, 420.0, 40.0, 20.0, 1.0));
+        m_new.push(Instance::end_layer());
+        m_new.extend(band(860.0, 5700.0));
+        assert_eq!(changed(&m_old, &m_new, size, &mut s), Area::All, "nested equal-len {label} must fail closed");
+        assert_eq!(changed(&[], &m_new, size, &mut s), Area::All, "nested unequal-len {label} must fail closed");
+    }
+
+    // 3. BackdropBlur inside a balanced in-place nested layer -> Area::All.
+    let ok_layer = Instance::begin_layer([40.0, 400.0, 120.0, 80.0], NO_CLIP, LayerSpec { opacity: 0.9, ..Default::default() });
+    let backdrop = Instance { rect: [50.0, 410.0, 80.0, 40.0], params: [12.0, KIND_BACKDROP_BLUR, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() };
+    let mut bd_old = band(32.0, 1.0);
+    bd_old.extend([ok_layer, backdrop, Instance::end_layer()]);
+    bd_old.extend(band(860.0, 700.0));
+    let mut bd_new = band(32.0, 5001.0);
+    bd_new.extend([ok_layer, backdrop, Instance::end_layer()]);
+    bd_new.extend(band(860.0, 5700.0));
+    assert_eq!(changed(&bd_old, &bd_new, size, &mut s), Area::All, "BackdropBlur inside nested layer must fail closed");
+
+    // 4. Unbalanced LayerEnd closing prefix inside middle AND unclosed opening prefix layer -> Area::All.
+    let prefix_ok = Instance::begin_layer([0.0, 0.0, 1600.0, 1000.0], NO_CLIP, LayerSpec { opacity: 0.9, ..Default::default() });
+    let mut unbal_old = vec![prefix_ok];
+    unbal_old.extend(band(32.0, 1.0));
+    unbal_old.push(Instance::end_layer());
+    unbal_old.extend(band(860.0, 700.0));
+    let mut unbal_new = vec![prefix_ok];
+    unbal_new.extend(band(32.0, 5001.0));
+    unbal_new.push(Instance::end_layer());
+    unbal_new.extend(band(860.0, 5700.0));
+    assert_eq!(changed(&unbal_old, &unbal_new, size, &mut s), Area::All, "unbalanced LayerEnd closing prefix must fail closed");
+
+    let mut unclosed_pre_old = vec![prefix_ok];
+    unclosed_pre_old.extend_from_slice(&disjoint_a);
+    let mut unclosed_pre_new = vec![prefix_ok];
+    unclosed_pre_new.extend_from_slice(&disjoint_b);
+    assert_eq!(changed(&unclosed_pre_old, &unclosed_pre_new, size, &mut s), Area::All, "unclosed prefix layer must fail closed");
+
+    // 5. Mismatched middle open depth entering suffix & overflowing balanced depth (> 8) -> Area::All.
+    let mut mis_old = vec![prefix_ok, ok_layer];
+    mis_old.extend_from_slice(&disjoint_a);
+    mis_old.extend([Instance::end_layer(), Instance::end_layer()]);
+    let mut mis_new = vec![prefix_ok];
+    mis_new.extend_from_slice(&disjoint_b);
+    mis_new.extend([Instance::end_layer(), Instance::end_layer()]);
+    assert_eq!(changed(&mis_old, &mis_new, size, &mut s), Area::All, "mismatched suffix layer depth must fail closed");
+
+    let mut deep_old = band(32.0, 1.0);
+    let mut deep_new = band(32.0, 5001.0);
+    deep_old.extend(std::iter::repeat_n(ok_layer, 9));
+    deep_new.extend(std::iter::repeat_n(ok_layer, 9));
+    deep_old.push(mk_rect(50.0, 410.0, 30.0, 20.0, 1.0));
+    deep_new.push(mk_rect(50.0, 410.0, 30.0, 20.0, 2.0));
+    deep_old.extend(std::iter::repeat_n(Instance::end_layer(), 9));
+    deep_new.extend(std::iter::repeat_n(Instance::end_layer(), 9));
+    deep_old.extend(band(860.0, 700.0));
+    deep_new.extend(band(860.0, 5700.0));
+    assert_eq!(classify_changed(&deep_old, &deep_new, size, GlyphAtlas::default(), 0, &mut s).0, Area::All);
 }
