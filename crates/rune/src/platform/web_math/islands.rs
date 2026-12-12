@@ -491,7 +491,7 @@ pub(crate) fn check_pending_web_app<S: 'static>(app: &mut App<S>) -> Result<(), 
     let shared_islands_unsupported =
         (!app.web_islands.is_empty() || app.shared.has_web_islands())
             && !app_uses_shared_islands(app);
-    let res = if unsupported_window_mode {
+    let res: Result<(), String> = if unsupported_window_mode {
         Err("web does not support windowless apps or native window hooks".into())
     } else if shared_islands_unsupported {
         Err(SHARED_ISLANDS_UNSUPPORTED_ERR.into())
