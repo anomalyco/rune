@@ -171,7 +171,10 @@ fn cpu_painter_punches_transparent_glass_interior_and_restores_fallback_when_ina
 
     // Step 5: unmounting the glass element while active deactivates cleanly without rebuild.
     rt.paint.set_native_materials(true);
-    rt.update(|s, _| s.show_glass = false);
+    rt.update(|s, tx| {
+        s.show_glass = false;
+        tx.instant();
+    });
     rt.frame(0.016);
     assert!(rt.system_materials().is_empty());
     let u_unmount = cpu_material_update(true, rt.transparent(), !rt.system_materials().is_empty(), Mode::Synced);
@@ -333,6 +336,12 @@ mod macos_live {
 
     #[test]
     fn macos_cpu_materials_attach_update_hide_and_handover_to_metal_without_duplicates() {
+        crate::testing::on_main();
+    }
+
+    fn macos_cpu_materials_attach_update_hide_and_handover_to_metal_without_duplicates_body(
+        _mtm: objc2::MainThreadMarker,
+    ) {
         let (view, cpu_layer) = make_offwindow_view_and_cpu_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
 
@@ -357,13 +366,14 @@ mod macos_live {
         assert_eq!(subviews_count(&view), 1, "one RuneMaterialHost subview attached");
         assert_eq!(materials.slot_count(), 1);
         assert_eq!(materials.shown_slot_count(), 1);
-        let host_ptr = materials.host_view().expect("host view") as *const AnyObject;
+        let host_ptr = materials.host_view().expect("host view") as *const AnyObject as usize;
+        let host_live = materials.host_view().expect("host view");
 
         // Verify z-ordering (CPU CALayer above RuneMaterialHost) and slot geometry/radius/alpha.
-        // SAFETY: reads properties from live AppKit views and CALayers owned by this test.
+        // SAFETY: reads properties from live AppKit views and CALayers on the main thread.
         unsafe {
             let cpu_z: f64 = msg_send![&*cpu_layer, zPosition];
-            let host_layer: *mut AnyObject = msg_send![host_ptr, layer];
+            let host_layer: *mut AnyObject = msg_send![host_live, layer];
             let host_z: f64 = msg_send![host_layer.as_ref().expect("host layer"), zPosition];
             assert_eq!(cpu_z, CONTENT_LAYER_Z_POSITION);
             assert!(cpu_z > host_z, "CPU CALayer ({cpu_z}) must composite above material host ({host_z})");
@@ -443,7 +453,7 @@ mod macos_live {
             &*metal_layer
         ));
         assert_eq!(
-            materials.host_view().expect("host view") as *const AnyObject,
+            materials.host_view().expect("host view") as *const AnyObject as usize,
             host_ptr,
             "handover must reuse existing RuneMaterialHost without duplicating it"
         );
@@ -465,11 +475,22 @@ mod macos_live {
 
     #[test]
     fn macos_cpu_materials_respects_mode_off() {
+        crate::testing::on_main();
+    }
+
+    fn macos_cpu_materials_respects_mode_off_body(_mtm: objc2::MainThreadMarker) {
         let (view, cpu_layer) = make_offwindow_view_and_cpu_layer();
         let mut materials = Materials::new_with_mode(Mode::Off);
         assert!(!materials.update_cpu_for_view(true, true, &view, &cpu_layer));
         assert!(!materials.native());
         assert!(materials.host_view().is_none());
         assert_eq!(subviews_count(&view), 0);
+    }
+
+    crate::testing::register_main_thread_tests! {
+        macos_cpu_materials_attach_update_hide_and_handover_to_metal_without_duplicates
+            => macos_cpu_materials_attach_update_hide_and_handover_to_metal_without_duplicates_body,
+        macos_cpu_materials_respects_mode_off
+            => macos_cpu_materials_respects_mode_off_body,
     }
 }
