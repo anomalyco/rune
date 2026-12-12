@@ -120,6 +120,10 @@ impl RuntimeCore {
             .is_some_and(|d| d <= self.clock)
             || self
                 .pointer
+                .touch_press_delay_deadline()
+                .is_some_and(|d| d <= self.clock)
+            || self
+                .pointer
                 .mouse_long_press_deadline()
                 .is_some_and(|d| d <= self.clock);
         let due_arena = self
@@ -164,6 +168,7 @@ impl RuntimeCore {
         // so a declined second finger cancels finger 1's pending hold instead of racing past it.
         let deferred_touch_hold = self.has_queued_raw_touch();
         if !deferred_touch_hold {
+            self.fire_touch_press_delay();
             self.fire_touch_hold(app);
         }
         self.fire_mouse_long_press();
@@ -277,6 +282,7 @@ impl RuntimeCore {
             &mut ran_other,
         );
         if deferred_touch_hold {
+            self.fire_touch_press_delay();
             self.fire_touch_hold(app);
             if !self.frame.queue.is_empty() {
                 let hold_queue = std::mem::take(&mut self.frame.queue);

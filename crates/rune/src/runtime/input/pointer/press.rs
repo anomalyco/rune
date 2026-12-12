@@ -745,9 +745,12 @@ impl RuntimeCore {
     }
 
     /// Cancels any non-drag held press inside scrolling viewport `id` and notifies its
-    /// `El::on_pressing_change` observer if ownership ended.
+    /// `El::on_pressing_change` observer if ownership ended. Touch presses snap back to rest
+    /// immediately so even a same-frame pan-and-lift never plays a release spring while scrolling.
     pub(in crate::runtime) fn scroll_cancels_press(&mut self, id: rune_motion::NodeId) {
-        self.pointer.scroll_cancels_press(&self.tree, id);
+        if let Some(node_id) = self.pointer.scroll_cancels_press(&self.tree, id) {
+            self.snap_touch_press_tracks_to_rest(node_id);
+        }
         self.sync_pressing_observer(false);
     }
 }

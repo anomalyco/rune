@@ -397,6 +397,7 @@ impl RuntimeCore {
     fn poll_wake_deadline_with(&self, next_frame_wake: Option<f64>) -> Option<f64> {
         next_frame_wake.into_iter()
             .chain(self.pointer.touch_hold_deadline())
+            .chain(self.pointer.touch_press_delay_deadline())
             .chain(self.pointer.mouse_long_press_deadline())
             .chain(self.pointer.gesture_arena_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))

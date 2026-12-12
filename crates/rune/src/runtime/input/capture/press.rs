@@ -90,6 +90,9 @@ pub(crate) struct Held {
     pub(crate) activation: Option<crate::PressActivation>,
     /// Rolling 2D pointer velocity history in logical window points per second.
     pub(crate) vel: super::super::pointer::velocity::DragVelocity,
+    /// Runtime-clock deadline until which a touch press inside a scrollable viewport defers its
+    /// visual pressed state (`TOUCH_PRESS_DELAY`) while waiting to see whether the finger pans.
+    pub(crate) press_visual_due: Option<f64>,
 }
 
 impl std::fmt::Debug for Held {
@@ -113,6 +116,7 @@ impl std::fmt::Debug for Held {
             .field("claim", &self.claim)
             .field("activation", &self.activation)
             .field("vel", &self.vel)
+            .field("press_visual_due", &self.press_visual_due)
             .finish()
     }
 }
@@ -120,9 +124,12 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false) }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false), press_visual_due: None }
     }
     pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }
+    /// Held inside its element and ready to show visual pressed feedback (not waiting out a
+    /// touch-in-scroll disambiguation delay).
+    pub(crate) fn visual_pressed(&self) -> bool { self.inside() && self.press_visual_due.is_none() }
     /// `point` is within this press's movement drift slop (`TOUCH_SLOP` for touch, else `click_slop` or `CLICK_SLOP`).
     pub(crate) fn within_slop(&self, point: (f32, f32)) -> bool { super::super::press_run::within_drag_slop_of(self.at, point, self.touch, self.click_slop) }
     /// Began on link `link` of its text.

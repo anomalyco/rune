@@ -357,6 +357,7 @@ impl RuntimeCore {
             held.pressed_on_down = false;
             held.drag_handler = Some(handler);
             held.claim = DragClaim::Settled;
+            held.press_visual_due = None;
             self.pointer.hover_dirty = true;
             self.pointer.end_press_repeat();
             self.begin_pressing_observer();
