@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rune_motion::NodeId;
 
 use crate::rewind::clip::Clip;
-use crate::rewind::tape::{Tape, quantize};
+use crate::rewind::tape::{StableKey, Tape, quantize};
 use crate::runtime::{HashMap, HashSet, Runtime, RuntimeCore};
 
 use super::encode::encode_runecap;
@@ -37,12 +37,12 @@ pub(crate) fn snapshot_semantic_core(
 
     for e in &elements {
         let local_id = if let Some(&(_node_idx, node_id)) = path_to_node.get(e.path.as_str()) {
-            let lid = ids.intern(node_id.0);
+            let lid = ids.intern_key(StableKey::for_path(e.path.as_str(), node_id.0));
             local_to_node.push((lid, node_id));
             lid
         } else {
             synth_counter = synth_counter.saturating_add(1);
-            ids.intern((1u64 << 63) | synth_counter)
+            ids.intern_key(StableKey::synthetic(synth_counter))
         };
         index_to_local.push(local_id);
     }
@@ -119,7 +119,7 @@ fn collect_unsupported_features<'a>(
     };
 
     for n in &rt.tree.nodes {
-        let cid = ids.get(n.id.0);
+        let cid = ids.get_key(StableKey::for_path(n.path.as_str(), n.id.0));
         if n.vis.backdrop_blur > 0.0 {
             bump("backdrop_blur", cid);
         }
@@ -265,10 +265,10 @@ pub(crate) fn prepare_runecap_core(
                 secure_local_ids.insert(n.id);
             }
         }
-        let mut secure_node_ids: HashSet<u64> = HashSet::default();
+        let mut secure_keys: HashSet<StableKey> = HashSet::default();
         for (ni, n) in rt.tree.nodes.iter().enumerate() {
             if rt.tree.node_is_secure(ni) {
-                secure_node_ids.insert(n.id.0);
+                secure_keys.insert(StableKey::for_path(n.path.as_str(), n.id.0));
             }
         }
         let el_total = clip.names.len();
@@ -284,13 +284,13 @@ pub(crate) fn prepare_runecap_core(
         let mut clip_id_to_local: Vec<u32> = Vec::with_capacity(el_cap);
         for (raw_id, initial_q) in initial_by_id.into_iter().enumerate() {
             let cid = raw_id as u32;
-            let node_id = clip.node_id(cid);
-            let local_id = match node_id {
-                Some(nid) => ids.intern(nid),
-                None => ids.intern((1u64 << 62) | u64::from(cid)),
+            let stable_key = clip.stable_key(cid);
+            let local_id = match stable_key {
+                Some(key) => ids.intern_key(key),
+                None => ids.intern_key(StableKey::synthetic((1u64 << 61) | u64::from(cid))),
             };
             let is_secure = secure_local_ids.contains(&local_id)
-                || node_id.is_some_and(|nid| secure_node_ids.contains(&nid));
+                || stable_key.is_some_and(|key| secure_keys.contains(&key));
             let raw_name = clip.name(cid);
             let is_static = clip.is_static_name(cid);
             let (static_name, suppressed) = if raw_name.is_empty() {

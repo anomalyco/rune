@@ -152,7 +152,7 @@ fn the_ring_stays_within_its_byte_budget() {
     let budget = 20 * 1024;
     let mut rt = app(Rewind::new().max_bytes(budget));
     record(&mut rt);
-    for k in 0..400 {
+    for k in 0..1000 {
         jump(&mut rt, (k % 50) as f32);
         rt.frame(1.0 / 60.0);
     }
@@ -167,7 +167,7 @@ fn the_ring_stays_within_its_byte_budget() {
         rt.state.rewind.bytes()
     );
     assert!(rt.state.rewind.frames() > 10);
-    assert!(rt.state.rewind.frames() < 400);
+    assert!(rt.state.rewind.lock().evicted_frames > 0);
 }
 
 #[test]
@@ -768,14 +768,28 @@ fn tape_name_from_str_and_sample_tagged_str_intern_single_alloc_and_scrub() {
     let q = tape::quantize([4.0, 8.0, 64.0, 20.0], 1.0);
     let mut t = tape::Tape::new(60.0, 1 << 20);
     t.begin(0.0, (320.0, 200.0));
-    t.sample_tagged_str(1, 1, q, false, Some("static_badge"), || {
-        panic!("static_name must not evaluate dynamic_name")
-    });
-    t.sample_tagged_str(2, 2, q, false, None, || "borrowed-dyn-key");
-    t.sample_tagged_str(3, 3, q, false, None, || "");
-    t.sample_tagged_str(4, 4, q, true, Some("secret_static"), || {
-        panic!("secure must not evaluate dynamic_name")
-    });
+    t.sample_tagged_str(
+        tape::StableKey::from_raw_node(1),
+        q,
+        false,
+        Some("static_badge"),
+        || panic!("static_name must not evaluate dynamic_name"),
+    );
+    t.sample_tagged_str(
+        tape::StableKey::from_raw_node(2),
+        q,
+        false,
+        None,
+        || "borrowed-dyn-key",
+    );
+    t.sample_tagged_str(tape::StableKey::from_raw_node(3), q, false, None, || "");
+    t.sample_tagged_str(
+        tape::StableKey::from_raw_node(4),
+        q,
+        true,
+        Some("secret_static"),
+        || panic!("secure must not evaluate dynamic_name"),
+    );
     t.end_for(1);
 
     assert_eq!(t.names[0], "static_badge");
@@ -791,10 +805,10 @@ fn tape_name_from_str_and_sample_tagged_str_intern_single_alloc_and_scrub() {
 
     // Already-interned nodes skip `dynamic_name` on subsequent frames and scrub on `secure = true`.
     t.begin(1.0 / 60.0, (320.0, 200.0));
-    t.sample_tagged_str(2, 2, q, false, None, || {
+    t.sample_tagged_str(tape::StableKey::from_raw_node(2), q, false, None, || {
         panic!("already-interned node must not re-evaluate dynamic_name")
     });
-    t.sample_tagged_str(2, 2, q, true, None, || {
+    t.sample_tagged_str(tape::StableKey::from_raw_node(2), q, true, None, || {
         panic!("secure transition must not evaluate dynamic_name")
     });
     t.end_for(1);

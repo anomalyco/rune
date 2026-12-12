@@ -5,18 +5,17 @@ use std::mem::size_of;
 
 use zeroize::Zeroize;
 
-/// Domain-separator high bit: clear (`0`) for path-hashed stable keys and set (`1`) for
-/// empty-path `NodeId` fallback keys so a raw `NodeId` can never collide with a path hash.
-const NODE_ID_KEY_BIT: u64 = 1u64 << 63;
+/// High-two-bit domain tags on [`StableKey::primary`]:
+/// - `00`: path-hashed stable element key (62-bit primary + 64-bit independent secondary = 126 bits)
+/// - `10`: empty-path `NodeId` fallback or raw test `NodeId` key (`secondary` holds full `node_id`)
+/// - `11`: synthetic `.runecap`-only capture ID (disjoint from every `Tape` element key)
+const KEY_TAG_MASK: u64 = 0b11u64 << 62;
+const NODE_ID_KEY_TAG: u64 = 0b10u64 << 62;
+const SYNTHETIC_KEY_TAG: u64 = 0b11u64 << 62;
 
-/// Deterministic 64-bit FNV-1a + SplitMix64 finalizer over `bytes`.
+/// SplitMix64 finalizer for full 64-bit avalanche across similar prefixes/suffixes.
 #[inline]
-fn hash_path_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+fn splitmix64(mut h: u64) -> u64 {
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 27;
@@ -24,16 +23,78 @@ fn hash_path_64(bytes: &[u8]) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Deterministic 64-bit stable element key for [`Tape`](super::Tape): hashes `path` when
-/// non-empty (bit 63 = `0`) so remounted/unparked subtrees that receive a fresh transient
-/// `NodeId` reuse their existing tape slot and interned name; falls back to `node_id` tagged
-/// with `1 << 63` (bit 63 = `1`) only when `path` is empty.
+/// Primary deterministic 64-bit FNV-1a + SplitMix64 digest over `bytes`.
 #[inline]
-pub(crate) fn stable_element_key(path: &str, node_id: u64) -> u64 {
-    if path.is_empty() {
-        NODE_ID_KEY_BIT | node_id
-    } else {
-        hash_path_64(path.as_bytes()) & !NODE_ID_KEY_BIT
+fn hash_path_primary(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    splitmix64(h)
+}
+
+/// Independent length-salted reverse/rotate 64-bit digest over `bytes` so two distinct paths
+/// colliding on the primary hash still map to distinct [`StableKey`] values without storing raw
+/// path text (preserving `privacy_safe` and `secure` redaction).
+#[inline]
+fn hash_path_secondary(bytes: &[u8]) -> u64 {
+    let mut h: u64 =
+        0x9e37_79b9_7f4a_7c15 ^ (bytes.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    for &b in bytes.iter().rev() {
+        h = h.rotate_left(13) ^ u64::from(b);
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    }
+    splitmix64(h)
+}
+
+/// Collision-resistant 128-bit stable element identity shared by [`Tape`](super::Tape) and
+/// [`CaptureIdTable`](crate::rewind::capture::CaptureIdTable).
+///
+/// Non-empty paths hash into `(primary, secondary)` (126 independent bits) with zero raw path
+/// retention; empty paths fall back to `node_id` tagged with `NODE_ID_KEY_TAG` while preserving
+/// the full 64-bit `node_id` in `secondary`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct StableKey {
+    pub(crate) primary: u64,
+    pub(crate) secondary: u64,
+}
+
+impl StableKey {
+    #[inline]
+    pub(crate) fn for_path(path: &str, node_id: u64) -> Self {
+        if path.is_empty() {
+            Self::from_raw_node(node_id)
+        } else {
+            let bytes = path.as_bytes();
+            Self {
+                primary: hash_path_primary(bytes) & !KEY_TAG_MASK,
+                secondary: hash_path_secondary(bytes),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_raw_node(node_id: u64) -> Self {
+        Self {
+            primary: NODE_ID_KEY_TAG | (node_id & !KEY_TAG_MASK),
+            secondary: node_id,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn synthetic(id: u64) -> Self {
+        Self {
+            primary: SYNTHETIC_KEY_TAG | (id & !KEY_TAG_MASK),
+            secondary: id,
+        }
+    }
+
+    /// Immutable 64-bit identifier exposed via `Clip::node_id` (`node_id` for empty-path/test
+    /// keys and `secondary` for path-hashed keys).
+    #[inline]
+    pub(crate) const fn legacy_id(self) -> u64 {
+        self.secondary
     }
 }
 
@@ -66,6 +127,25 @@ pub(super) fn shrink_deque_slack<T>(deque: &mut VecDeque<T>, floor: usize) {
     if deque.capacity() > trigger {
         let target = len.saturating_add(len / 4).max(floor);
         deque.shrink_to(target);
+    }
+}
+
+/// Budget-pressure `Vec` shrink with `2x` hysteresis: only shrinks when capacity strictly
+/// exceeds `2 * max(len, floor)`, leaving `1.25x` growth headroom and never collapsing active
+/// scratch buffers to zero.
+pub(super) fn shrink_vec_hysteresis<T>(vec: &mut Vec<T>, floor: usize) {
+    let base = vec.len().max(floor);
+    if vec.capacity() > base.saturating_mul(2) {
+        vec.shrink_to(base.saturating_add(base / 4).max(floor));
+    }
+}
+
+/// Budget-pressure `VecDeque` shrink with `2x` hysteresis: only shrinks when capacity strictly
+/// exceeds `2 * max(len, floor)`, preserving at least `floor` slots.
+pub(super) fn shrink_deque_hysteresis<T>(deque: &mut VecDeque<T>, floor: usize) {
+    let base = deque.len().max(floor);
+    if deque.capacity() > base.saturating_mul(2) {
+        deque.shrink_to(base);
     }
 }
 
