@@ -439,6 +439,9 @@ name = "pixel_stability"
 name = "nested_fold_stability"
 
 [[test]]
+name = "motion_gate_ci"
+
+[[test]]
 name = "public_api"
 
 [[test]]

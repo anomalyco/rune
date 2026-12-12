@@ -149,5 +149,4 @@ jobs:
       - name: Motion stability and gate tests
         if: steps.paths.outputs.run == 'true'
         run: |
-          cargo test --profile test-quick --config 'profile.test-quick.debug=0' -p rune --test nested_fold_stability --no-fail-fast
-          cargo test --profile test-quick --config 'profile.test-quick.debug=0' -p rune --lib --no-fail-fast -- runtime::tests::thought_sticky runtime::tests::fold_glide runtime::paint::pixel_snap::rigid_glide_tests motion_gate
+          cargo test --profile test-quick --config 'profile.test-quick.debug=0' -p rune --test nested_fold_stability --test pixel_stability --test motion_gate_ci --no-fail-fast
