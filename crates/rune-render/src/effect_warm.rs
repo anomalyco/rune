@@ -31,9 +31,9 @@ use rune_core::machine::Effects;
 
 pub use set::PrewarmEffects;
 
-use super::{Renderer, backdrop_blur, breaker};
+use super::{Blend, Renderer, backdrop_blur, breaker, layer_blur, layers};
 #[cfg(not(target_arch = "wasm32"))]
-use super::{Blend, BlendMode, dxbc, layer_blur, layers};
+use super::{BlendMode, dxbc};
 
 /// Warmed pipelines for isolated layers (`breaker::Feature::Isolation`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -555,6 +555,13 @@ impl EffectWarm {
     }
 }
 
+/// Default optional effect pipelines warmed asynchronously on browser WebGPU (`Isolation`,
+/// `BackdropBlur`, and `LayerBlur` + `BlurAtlas`) so Frame-1 fades, blurs, and popovers hit
+/// `DevicePipelineCache` instead of stalling the browser main thread synchronously.
+pub const WEB_ASYNC_DEFAULT: PrewarmEffects = PrewarmEffects::ISOLATION
+    .with(PrewarmEffects::BACKDROP_BLUR)
+    .with(PrewarmEffects::LAYER_BLUR);
+
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 pub struct EffectWarm {
@@ -568,6 +575,120 @@ impl EffectWarm {
     }
 
     pub fn shader_changed(&mut self) {}
+}
+
+impl Renderer {
+    /// Returns the optional effect pipelines to warm asynchronously on browser WebGPU.
+    #[doc(hidden)]
+    pub fn web_async_prewarm_effects(&self) -> PrewarmEffects {
+        self.effect_warm.wanted.with(WEB_ASYNC_DEFAULT)
+    }
+
+    /// Builds (and caches in `DevicePipelineCache` unless bypassed via `without_pipeline_cache`)
+    /// the named optional effect pipelines (`ISOLATION`, `PLUS_LIGHTER`, `BACKDROP_BLUR`,
+    /// `LAYER_BLUR`) so browser WebGPU async warming can pre-compile them off the main thread.
+    #[doc(hidden)]
+    pub fn prewarm_effect_pipelines_for_cache(
+        &mut self,
+        device: &wgpu::Device,
+        effects: PrewarmEffects,
+    ) {
+        use crate::pipelines::cache;
+        let layer_fmt = self.layer_format();
+        let device_cache = cache::for_device(device);
+        if effects.contains(PrewarmEffects::ISOLATION)
+            || effects.contains(PrewarmEffects::PLUS_LIGHTER)
+        {
+            let mut shader = self.shader.clone();
+            let mut ensure_uber = |fmt: wgpu::TextureFormat, entry: &'static str, blend: Blend| {
+                let key = cache::UberPipelineKey {
+                    uber: self.uber_key,
+                    format: fmt,
+                    vertex_entry: entry,
+                    blend,
+                };
+                if device_cache
+                    .as_ref()
+                    .and_then(|c| c.get_uber_pipeline(key))
+                    .is_some()
+                {
+                    return;
+                }
+                let (pipe, rebuilt) = Self::build_uber_pipeline_lazy(
+                    device,
+                    self.uber_key,
+                    &self.layout,
+                    &mut shader,
+                    fmt,
+                    entry,
+                    blend,
+                );
+                if rebuilt
+                    && let Some(s) = &shader
+                    && let Some(c) = &device_cache
+                {
+                    c.set_uber_shader(self.uber_key, s.clone());
+                }
+                if let Some(c) = &device_cache {
+                    c.put_uber_pipeline(key, pipe);
+                }
+            };
+            if effects.contains(PrewarmEffects::ISOLATION) {
+                if layer_fmt != self.format {
+                    ensure_uber(layer_fmt, self.vertex_entry, Blend::SourceOver);
+                }
+                if self.vertex_entry != "vs" {
+                    ensure_uber(self.format, "vs", Blend::SourceOver);
+                    if layer_fmt != self.format {
+                        ensure_uber(layer_fmt, "vs", Blend::SourceOver);
+                    }
+                }
+            }
+            if effects.contains(PrewarmEffects::PLUS_LIGHTER) {
+                ensure_uber(layer_fmt, self.vertex_entry, Blend::PlusLighter);
+                if self.vertex_entry != "vs" {
+                    ensure_uber(layer_fmt, "vs", Blend::PlusLighter);
+                }
+            }
+            if self.shader.is_none() && shader.is_some() {
+                self.shader = shader;
+            }
+        }
+        if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
+            let mut blur = backdrop_blur::WarmedBackdropBlur::new(
+                device,
+                &self.bind_layout,
+                self.uber_key,
+                layer_fmt,
+            );
+            blur.ensure_composite(device, self.format);
+            if layer_fmt != self.format {
+                blur.ensure_composite(device, layer_fmt);
+            }
+            blur.drop_shader_module();
+        }
+        if effects.contains(PrewarmEffects::LAYER_BLUR) {
+            let _ = layer_blur::Pipeline::new(device, layer_fmt);
+        }
+    }
+
+    /// Builds `BlurAtlasPipelines` for this renderer's layer and surface formats; when `install`
+    /// is true (Pass-2 replay), attaches them directly onto `self.layers.blur_atlas.pipelines`
+    /// so the first blurred frame skips synchronous compilation.
+    #[doc(hidden)]
+    pub fn prewarm_blur_atlas_for_cache(&mut self, device: &wgpu::Device, install: bool) {
+        let layer_fmt = self.layer_format();
+        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new(device, &self.bind_layout);
+        ba.ensure_blur(device, layer_fmt);
+        ba.ensure_for_format(device, self.format);
+        if layer_fmt != self.format {
+            ba.ensure_for_format(device, layer_fmt);
+        }
+        ba.drop_shader_modules();
+        if install && self.layers.blur_atlas.pipelines.is_none() {
+            self.layers.blur_atlas.pipelines = Some(ba);
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

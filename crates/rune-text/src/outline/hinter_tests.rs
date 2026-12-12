@@ -121,3 +121,70 @@ fn release_hidden_clears_thread_scratch_and_feature_cache() {
     assert_eq!(hinters_len_for_test(), 0, "release_hidden must clear HINTERS");
     assert_eq!(crate::measure::ink::cache_len_for_test(), 0, "release_hidden must clear ink cache");
 }
+
+#[test]
+fn web_hinting_options_uses_interpreter_only_for_hinted_truetype_and_never_autohints() {
+    use skrifa::outline::{Engine, OutlineGlyphFormat, SmoothMode, Target};
+
+    let tt = web_hinting_options(HintKind::TrueType, Some(OutlineGlyphFormat::Glyf), true)
+        .expect("hinted TrueType uses Interpreter on browser wasm32");
+    assert!(matches!(tt.engine, Engine::Interpreter));
+    assert_eq!(
+        tt.target,
+        Target::Smooth {
+            mode: SmoothMode::Lcd,
+            symmetric_rendering: true,
+            preserve_linear_metrics: true,
+        }
+    );
+
+    let vert = web_hinting_options(HintKind::Vertical, Some(OutlineGlyphFormat::Glyf), true)
+        .expect("vertical TrueType uses Interpreter on browser wasm32");
+    assert!(matches!(vert.engine, Engine::Interpreter));
+    assert_eq!(
+        vert.target,
+        Target::Smooth {
+            mode: SmoothMode::Normal,
+            symmetric_rendering: true,
+            preserve_linear_metrics: true,
+        }
+    );
+
+    assert!(
+        web_hinting_options(HintKind::Auto, Some(OutlineGlyphFormat::Glyf), true).is_none(),
+        "HintKind::Auto falls back to unhinted outlines on browser wasm32"
+    );
+    assert!(
+        web_hinting_options(HintKind::TrueType, Some(OutlineGlyphFormat::Glyf), false).is_none(),
+        "unhinted TrueType (no fpgm/prep) falls back to unhinted outlines on browser wasm32"
+    );
+    for fmt in [Some(OutlineGlyphFormat::Cff), Some(OutlineGlyphFormat::Cff2), None] {
+        for kind in [HintKind::TrueType, HintKind::Vertical, HintKind::Auto] {
+            assert!(
+                web_hinting_options(kind, fmt, true).is_none(),
+                "CFF/CFF2/missing outlines fall back to unhinted outlines on browser wasm32"
+            );
+        }
+    }
+}
+
+#[test]
+fn manifest_disables_skrifa_autohint_shaping_on_browser_wasm32() {
+    let root_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
+        .expect("read workspace Cargo.toml");
+    assert!(
+        root_manifest.contains(r#"skrifa = { version = "0.44", default-features = false, features = ["std"] }"#),
+        "workspace skrifa must disable default features so browser wasm32 drops autohint_shaping"
+    );
+    let text_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune-text/Cargo.toml");
+    let non_web_section = text_manifest
+        .split(r#"[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]"#)
+        .nth(1)
+        .and_then(|s| s.split("\n[").next())
+        .expect("non-browser wasm32 dependency table");
+    assert!(
+        non_web_section.contains(r#"skrifa = { workspace = true, features = ["autohint_shaping"] }"#),
+        "rune-text must enable skrifa/autohint_shaping strictly on non-browser targets"
+    );
+}
