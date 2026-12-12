@@ -283,9 +283,10 @@ fn handle_panic(
                     .collect();
             }
             PanicTeardownEffect::RunCleanupHooks => {
-                // Detach live JS bridge and font listeners before any chained hook or
+                // Detach live JS bridge, viewport, and font listeners before any chained hook or
                 // `App::on_panic` runs, so even a nested abort cannot leave DOM listeners
                 // calling back into poisoned Wasm.
+                super::platform::dispose_all_viewports();
                 run_registered_cleanups();
             }
             PanicTeardownEffect::InvokeChainedHook => {

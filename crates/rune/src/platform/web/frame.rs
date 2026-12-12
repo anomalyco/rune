@@ -28,7 +28,7 @@ impl<'a> WebFrameHost<'a> {
         let frame_scope = r.observability.enter_frame(&mut r.frame_reports);
         Self {
             r, window, proxy, frame_scope, first_presented_at: None, non_ambient_drawn_at: None,
-            now: None, commits: 0, had_input: false, ran_loop_step: false, looped: None, reblend_tried: None,
+            now: None, commits: 0, had_input: false, ran_loop_step: false, loop_needs_input_sync: false, urgent_frame: false, looped: None, reblend_tried: None,
             touch: web_math::present::WebFrameTouch::Untouched,
             frame_decision: web_math::present::WebFrameDecision::Full,
             pose_plan: None, encoded_present_frame_id: None, pose_only_drawn: false,
@@ -51,6 +51,8 @@ struct WebFrameHost<'a> {
     commits: u64,
     had_input: bool,
     ran_loop_step: bool,
+    loop_needs_input_sync: bool,
+    urgent_frame: bool,
     looped: Option<Vec<u32>>,
     reblend_tried: Option<bool>,
     touch: web_math::present::WebFrameTouch,
@@ -211,23 +213,28 @@ impl FrameHost for WebFrameHost<'_> {
                 }
             });
         }
+        let scroll_before = self.r.app.rt().a11y_scroll_active();
         let stepped = if self.frame_decision == web_math::present::WebFrameDecision::LoopOnly {
             loops::loop_step(&mut self.r.clock, self.r.app.rt_mut(), now)
         } else {
             Err("")
         };
         let (animating, dt) = if let Ok((patched, dt)) = stepped {
+            let rt = self.r.app.rt();
             self.ran_loop_step = true;
+            self.loop_needs_input_sync =
+                scroll_before || rt.a11y_scroll_active() || rt.cycle_shape_spliced();
             self.looped = (!patched.is_empty()).then_some(patched);
-            (self.r.app.rt().animating, dt)
+            (rt.animating, dt)
         } else {
             self.ran_loop_step = false;
+            self.loop_needs_input_sync = false;
             self.looped = None;
             self.frame_decision = web_math::present::WebFrameDecision::Full;
             let compositing = self.r.app.compositor_animating();
             self.r.app.clock_advance(&mut self.r.clock, now, compositing)
         };
-        let _ = self.r.app.rt_mut().take_urgent_frame();
+        self.urgent_frame = self.r.app.rt_mut().take_urgent_frame();
         let in_canvas_animating = self.r.in_canvas.step(dt);
         let animating = animating || in_canvas_animating;
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
@@ -301,7 +308,7 @@ impl FrameHost for WebFrameHost<'_> {
                 None => {}
             }
         }
-        if !self.ran_loop_step && self.pose_plan.is_none() { self.r.sync_input(false); }
+        if (!self.ran_loop_step || self.loop_needs_input_sync) && self.pose_plan.is_none() { self.r.sync_input(false); }
         let rt = self.r.app.rt();
         let skip_cursor = self.pose_plan.is_some() && (rt.pointer().is_none() || rt.is_touch_input());
         if !skip_cursor && !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }
@@ -650,18 +657,19 @@ impl FrameHost for WebFrameHost<'_> {
                 comp_animating,
             )
         };
+        let mut rest_redraw = false;
         if self.drawn {
             self.r.frame_cap.note_presented(now, submitted);
-            self.r.step_rest(crate::window::RestEvent::Woke { now });
-            self.r.step_rest(crate::window::RestEvent::Drew { now, low: false });
+            rest_redraw |= self.r.step_rest(crate::window::RestEvent::Woke { now });
+            rest_redraw |= self.r.step_rest(crate::window::RestEvent::Drew { now, low: false });
             self.r.finish_in_canvas_present();
             let rt = self.r.app.rt_mut();
             for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
         }
-        let urgent_redraw = self.retry_handover || self.handover_completed || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented();
+        let urgent_redraw = self.urgent_frame || self.r.app.rt_mut().take_urgent_frame() || self.retry_handover || self.handover_completed || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented();
         if urgent_redraw {
             self.r.request_redraw_uncapped(self.window);
-        } else if wants_frame || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_input() || !self.r.frame_touch.is_untouched() {
+        } else if wants_frame || rest_redraw || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_input() || !self.r.frame_touch.is_untouched() {
             self.r.request_redraw_capped(self.window, submitted);
         } else {
             self.r.frame_cap.clear_deferred();

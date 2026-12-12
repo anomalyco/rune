@@ -317,23 +317,28 @@ fn frame_cap_defers_unsteered_web_redraws_and_lifts_on_input_or_focus() {
 
 #[test]
 fn resting_timer_and_quiet_app_wake_plans_skip_noop_raf_and_invalidation() {
-    // Rest-only timer wake (neither cap_due nor runtime_due) never requests a redraw.
-    assert_eq!(decide_web_timer_wake(false, false, None), WebTimerWakeAction::NoRedraw);
+    // Rest-only timer wake (no cap_due, no rest_needs_redraw, no runtime_due) never requests a redraw.
+    assert_eq!(decide_web_timer_wake(false, false, false, None), WebTimerWakeAction::NoRedraw);
     // Deferred FrameCap due always requests uncapped redraw.
     assert_eq!(
-        decide_web_timer_wake(true, false, None),
+        decide_web_timer_wake(true, false, false, None),
         WebTimerWakeAction::RequestRedrawUncapped,
     );
+    // Rest hook mutation (`on_rest` / cache eviction) requests a redraw even when no runtime timer is due.
+    assert_eq!(
+        decide_web_timer_wake(false, true, false, None),
+        WebTimerWakeAction::RequestRedrawCapped,
+    );
     // Pre-rAF resting poll that reported no UI change skips rAF completely.
-    assert_eq!(decide_web_timer_wake(false, true, Some(false)), WebTimerWakeAction::NoRedraw);
+    assert_eq!(decide_web_timer_wake(false, false, true, Some(false)), WebTimerWakeAction::NoRedraw);
     // Pre-rAF resting poll that changed state requests a capped redraw.
     assert_eq!(
-        decide_web_timer_wake(false, true, Some(true)),
+        decide_web_timer_wake(false, false, true, Some(true)),
         WebTimerWakeAction::RequestRedrawCapped,
     );
     // Non-resting runtime timer wake (motion/loop) requests a capped redraw.
     assert_eq!(
-        decide_web_timer_wake(false, true, None),
+        decide_web_timer_wake(false, false, true, None),
         WebTimerWakeAction::RequestRedrawCapped,
     );
 
@@ -346,12 +351,13 @@ fn resting_timer_and_quiet_app_wake_plans_skip_noop_raf_and_invalidation() {
             host_changed: false,
             had_updates: false,
             updates_changed: false,
+            explicit_wake: true,
             compositor_animating: false,
         }),
         WebAppWakePlan::TryQuietAppPoll,
     );
 
-    // No-op update_if batch stays completely quiet.
+    // No-op update_if batch WITHOUT an explicit wake stays completely quiet.
     assert_eq!(
         plan_web_app_wake(WebAppWakeInput {
             is_app_wake: true,
@@ -359,9 +365,38 @@ fn resting_timer_and_quiet_app_wake_plans_skip_noop_raf_and_invalidation() {
             host_changed: false,
             had_updates: true,
             updates_changed: false,
+            explicit_wake: false,
             compositor_animating: false,
         }),
         WebAppWakePlan::QuietNoOp,
+    );
+
+    // Coalesced no-op update_if + explicit AppHandle::wake() MUST still reach poll() (TryQuietAppPoll).
+    assert_eq!(
+        plan_web_app_wake(WebAppWakeInput {
+            is_app_wake: true,
+            covered: false,
+            host_changed: false,
+            had_updates: true,
+            updates_changed: false,
+            explicit_wake: true,
+            compositor_animating: false,
+        }),
+        WebAppWakePlan::TryQuietAppPoll,
+    );
+
+    // Coalesced no-op update_if + explicit wake while covered runs covered_wake() without invalidate().
+    assert_eq!(
+        plan_web_app_wake(WebAppWakeInput {
+            is_app_wake: true,
+            covered: true,
+            host_changed: false,
+            had_updates: true,
+            updates_changed: false,
+            explicit_wake: true,
+            compositor_animating: false,
+        }),
+        WebAppWakePlan::Redraw { invalidate: false },
     );
 
     // Real update_if change redraws without extra invalidate().
@@ -372,6 +407,7 @@ fn resting_timer_and_quiet_app_wake_plans_skip_noop_raf_and_invalidation() {
             host_changed: false,
             had_updates: true,
             updates_changed: true,
+            explicit_wake: false,
             compositor_animating: false,
         }),
         WebAppWakePlan::Redraw { invalidate: false },
@@ -385,6 +421,7 @@ fn resting_timer_and_quiet_app_wake_plans_skip_noop_raf_and_invalidation() {
             host_changed: true,
             had_updates: false,
             updates_changed: false,
+            explicit_wake: false,
             compositor_animating: false,
         }),
         WebAppWakePlan::Redraw { invalidate: true },
@@ -398,8 +435,44 @@ fn resting_timer_and_quiet_app_wake_plans_skip_noop_raf_and_invalidation() {
             host_changed: false,
             had_updates: false,
             updates_changed: false,
+            explicit_wake: true,
             compositor_animating: false,
         }),
         WebAppWakePlan::Redraw { invalidate: false },
     );
+}
+
+#[test]
+fn occlusion_preserves_deferred_frame_cap_obligation_for_reveal() {
+    use std::time::Duration;
+    use crate::app::ambient_period_from_fps;
+
+    let t0 = crate::time::now();
+    let mut cap = FrameCap::new(ambient_period_from_fps(30.0), None, true);
+    let mut raf = WebRafState::Idle;
+
+    assert_eq!(request_web_redraw_capped(&mut raf, &mut cap, t0), Effects::one(WebRafEffect::RequestRedraw));
+    let _ = step_web_raf(&mut raf, WebRafEvent::RedrawDelivered);
+    cap.note_presented(t0, t0 + Duration::from_millis(2));
+
+    // Defer an animation frame under 30 Hz cap.
+    assert!(request_web_redraw_capped(&mut raf, &mut cap, t0 + Duration::from_millis(8)).is_empty());
+    assert!(cap.deferred());
+
+    // Canvas becomes occluded: capture had_deferred, clear cap deferral, and mark Occluded { dirty: true }.
+    let had_deferred = cap.deferred();
+    cap.clear_deferred();
+    assert!(step_web_raf(&mut raf, WebRafEvent::Occluded(true)).is_empty());
+    if had_deferred {
+        assert!(step_web_raf(&mut raf, WebRafEvent::CoveredDirty).is_empty());
+    }
+    assert_eq!(raf, WebRafState::Occluded { dirty: true });
+
+    // Reveal emits NeedsRedraw so the deferred animation is never stranded.
+    cap.reset_timing();
+    assert_eq!(
+        step_web_raf(&mut raf, WebRafEvent::Occluded(false)),
+        Effects::one(WebRafEffect::NeedsRedraw),
+    );
+    assert_eq!(raf, WebRafState::Idle);
 }

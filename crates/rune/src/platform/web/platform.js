@@ -948,6 +948,16 @@ export function systemHourCycle() {
     return '';
 }
 
+const activeViewportDisposers = new Set();
+
+export function disposeAllViewports() {
+    for (const dispose of Array.from(activeViewportDisposers)) {
+        try {
+            dispose();
+        } catch {}
+    }
+}
+
 export function viewport(canvas, callback, embedded) {
     const probe = document.createElement('div');
     probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
@@ -1216,8 +1226,10 @@ export function viewport(canvas, callback, embedded) {
         }));
         checkDpr();
     });
-    return () => {
+    const dispose = () => {
+        if (disposed) return;
         disposed = true;
+        activeViewportDisposers.delete(dispose);
         dprMedia?.removeEventListener('change', onDpr);
         dprMedia = null;
         dprObserver?.disconnect();
@@ -1246,6 +1258,8 @@ export function viewport(canvas, callback, embedded) {
         largest.remove();
         textScaleProbe.remove();
     };
+    activeViewportDisposers.add(dispose);
+    return dispose;
 }
 
 const AUTO_HEIGHT = new Set(['auto', 'initial', 'unset', 'revert', 'revert-layer']);

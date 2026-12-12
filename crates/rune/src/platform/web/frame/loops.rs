@@ -148,21 +148,25 @@ impl Running {
     }
 
     /// Advances [`Self::rest`] and executes any resulting trim or visible idle give-back.
-    pub(in crate::platform::web) fn step_rest(&mut self, event: RestEvent) {
+    /// Returns `true` when a visible `on_rest` / `on_active_trim` callback or cache eviction
+    /// dirtied the view and requires a redraw.
+    pub(in crate::platform::web) fn step_rest(&mut self, event: RestEvent) -> bool {
+        let mut needs_redraw = false;
         for effect in crate::window::rest::step(&mut self.rest, event) {
-            match effect {
+            needs_redraw |= match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back_visible(false),
                 RestEffect::GiveBackAll => self.give_back_visible(true),
-            }
+            };
         }
+        needs_redraw
     }
 
     /// Periodic soft trim during sustained continuous drawing (`30 s`, `RestEffect::TrimUnused`).
-    fn trim_unused(&mut self) {
+    fn trim_unused(&mut self) -> bool {
         self.app.rt_mut().trim_unused();
-        let stale = self.app.run_on_active_trim();
-        if !stale {
+        let mut needs_redraw = self.app.run_on_active_trim();
+        if !needs_redraw {
             self.app.rt_mut().schedule_pending_wakes();
         } else {
             self.frame_touch.mark_full();
@@ -186,19 +190,22 @@ impl Running {
             {
                 rt.invalidate();
                 self.last_presented = None;
+                needs_redraw = true;
             }
         }
+        needs_redraw
     }
 
     /// Visible idle rest (`10 s`, `all == false`) or unseen give-back (`all == true`).
-    fn give_back_visible(&mut self, all: bool) {
+    fn give_back_visible(&mut self, all: bool) -> bool {
         if all {
             self.last_presented = None;
             self.app.rt_mut().drop_images();
         }
         self.app.rt_mut().rest();
         let stale = self.app.run_on_rest();
-        if !all && stale {
+        let mut needs_redraw = !all && stale;
+        if needs_redraw {
             self.frame_touch.mark_full();
             self.last_presented = None;
         }
@@ -207,6 +214,7 @@ impl Running {
         {
             self.app.rt_mut().invalidate();
             self.last_presented = None;
+            needs_redraw |= !all;
         }
         if let Some(side) = self.draw.gpu_mut() {
             if all {
@@ -233,8 +241,10 @@ impl Running {
             {
                 rt.invalidate();
                 self.last_presented = None;
+                needs_redraw |= !all;
             }
         }
+        needs_redraw
     }
 
     /// Handles a `ResumeTimeReached` wake on a visible, unoccluded canvas: steps `Rest`, drains
@@ -246,7 +256,7 @@ impl Running {
         window: &Window,
         now: Instant,
     ) -> bool {
-        self.step_rest(RestEvent::Woke { now });
+        let rest_needs_redraw = self.step_rest(RestEvent::Woke { now });
         let cap_due = self.frame_cap.take_due(now);
         let runtime_due = self.app.rt().wall_start.is_some_and(|start| {
             let elapsed = now.saturating_duration_since(start).as_secs_f64();
@@ -254,7 +264,9 @@ impl Running {
                 .is_some_and(|d| d <= elapsed + 1e-4)
         });
         let mut should_end = false;
+        let mut urgent = false;
         let resting_poll = if !cap_due
+            && !rest_needs_redraw
             && runtime_due
             && self.raf_wake == web_math::raf_wake::WebRafState::Idle
             && !self.app.compositor_animating()
@@ -265,7 +277,8 @@ impl Running {
                 Some(stale) => {
                     self.commit_requests(window);
                     should_end = self.app.rt_mut().shell_request.take().is_some();
-                    let wants_frame = !should_end && (stale || self.app.rt().stale());
+                    urgent = self.app.rt_mut().take_urgent_frame();
+                    let wants_frame = !should_end && (stale || urgent || self.app.rt().stale());
                     self.app.rt_mut().resting_wake_frame(wants_frame);
                     Some(wants_frame)
                 }
@@ -277,7 +290,15 @@ impl Running {
         if should_end {
             return true;
         }
-        match web_math::raf_wake::decide_web_timer_wake(cap_due, runtime_due, resting_poll) {
+        if urgent || self.app.rt_mut().take_urgent_frame() {
+            self.frame_cap.arm_urgent();
+        }
+        match web_math::raf_wake::decide_web_timer_wake(
+            cap_due,
+            rest_needs_redraw,
+            runtime_due,
+            resting_poll,
+        ) {
             web_math::raf_wake::WebTimerWakeAction::NoRedraw => {}
             web_math::raf_wake::WebTimerWakeAction::RequestRedrawUncapped => {
                 self.request_redraw_uncapped(window);

@@ -109,7 +109,8 @@ pub(super) trait WebApp {
     fn rt_mut(&mut self) -> &mut RuntimeCore;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
 
-    fn drain_updates(&mut self) -> bool;
+    fn drain_updates(&mut self) -> bool { self.drain_updates_checked().0 }
+    fn drain_updates_checked(&mut self) -> (bool, bool);
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
@@ -408,7 +409,9 @@ impl<S: 'static> TypedWebApp<S> {
                     #[cfg(debug_assertions)]
                     dev_state,
                 )
-                .with_on_quit(on_quit);
+                .with_on_quit(on_quit)
+                .with_on_rest(on_rest)
+                .with_on_active_trim(on_active_trim);
                 Box::new(SharedWebApp {
                     rt: shared_rt,
                     shared_core,
@@ -555,8 +558,8 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         self.rt.with_scoped_driver(|core, driver| f(core, driver));
     }
 
-    fn drain_updates(&mut self) -> bool {
-        super::super::web_math::drain_runtime_updates(&mut self.rt, &self.shared)
+    fn drain_updates_checked(&mut self) -> (bool, bool) {
+        super::super::web_math::drain_runtime_updates_checked(&mut self.rt, &self.shared)
     }
 
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
@@ -658,7 +661,7 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         self.rt.with_driver(f);
     }
-    fn drain_updates(&mut self) -> bool { self.rt.drain_updates() }
+    fn drain_updates_checked(&mut self) -> (bool, bool) { self.rt.drain_updates_checked() }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool { self.rt.try_invoke_on_panic(report) }
     fn has_compositor(&self) -> bool { false }
     fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
@@ -675,6 +678,8 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
         clipboard.paste_event_core(self.rt.rt_mut(), content, image.map(pasted_image_fn));
     }
     fn run_on_quit(&mut self) { self.rt.run_on_quit(); }
+    fn run_on_rest(&mut self) -> bool { self.rt.run_on_rest() }
+    fn run_on_active_trim(&mut self) -> bool { self.rt.run_on_active_trim() }
     fn state_group(&self) -> Option<u64> { Some(self.rt.state_group()) }
     fn sync_shared_state(&mut self) -> bool { self.rt.sync_from_shared() }
     fn install_state_notify(&mut self, notify: Box<dyn Fn(u64)>) { self.rt.set_on_mutate(notify); }

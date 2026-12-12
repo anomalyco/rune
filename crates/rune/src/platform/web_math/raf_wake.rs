@@ -267,11 +267,15 @@ pub(crate) enum WebTimerWakeAction {
 #[inline]
 pub(crate) const fn decide_web_timer_wake(
     cap_due: bool,
+    rest_needs_redraw: bool,
     runtime_due: bool,
     resting_poll: Option<bool>,
 ) -> WebTimerWakeAction {
     if cap_due {
         return WebTimerWakeAction::RequestRedrawUncapped;
+    }
+    if rest_needs_redraw {
+        return WebTimerWakeAction::RequestRedrawCapped;
     }
     if !runtime_due {
         return WebTimerWakeAction::NoRedraw;
@@ -297,6 +301,9 @@ pub(crate) struct WebAppWakeInput {
     pub(crate) had_updates: bool,
     /// Drained updates dirtied view/patch/commit state (or runtime was already stale).
     pub(crate) updates_changed: bool,
+    /// An explicit `AppHandle::wake()` (`requests.woken`) arrived and may have coalesced with a
+    /// no-op `update_if` in `WakeGate`; must still reach `poll()`.
+    pub(crate) explicit_wake: bool,
     /// A custom compositor is actively animating.
     pub(crate) compositor_animating: bool,
 }
@@ -304,17 +311,20 @@ pub(crate) struct WebAppWakeInput {
 /// Execution plan for a `Wake::App` turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebAppWakePlan {
-    /// Only no-op `update_if` closures ran: no invalidation, no `frame_touch`, no redraw.
+    /// Only no-op `update_if` closures ran with no explicit `AppHandle::wake()`: flush host
+    /// requests and pending wakes without invalidating, touching `frame_touch`, or requesting rAF.
     QuietNoOp,
-    /// Plain visible `Wake::App` with no host change or updates: run `RuntimeCore::app_wake`
-    /// (`poll_alone`) first and skip invalidation, `frame_touch`, and rAF when it returns `Some(false)`.
+    /// Visible `Wake::App` (or coalesced `explicit_wake`) with no host change or dirty update:
+    /// run `RuntimeCore::app_wake` (`poll_alone`) first and skip invalidation, `frame_touch`, and
+    /// rAF when it returns `Some(false)`.
     TryQuietAppPoll,
     /// Real work arrived: mark `frame_touch` full, invalidate only when `invalidate` is true, and
     /// schedule a redraw (or run `covered_wake` when covered).
     Redraw { invalidate: bool },
 }
 
-/// Classifies a `Wake::App` turn without unconditionally setting `commit.dirty = true`.
+/// Classifies a `Wake::App` turn without unconditionally setting `commit.dirty = true` and while
+/// preserving explicit producer wakes (`requests.woken`) coalesced with no-op `update_if` calls.
 #[inline]
 pub(crate) const fn plan_web_app_wake(input: WebAppWakeInput) -> WebAppWakePlan {
     if input.host_changed || input.compositor_animating || !input.is_app_wake {
@@ -322,10 +332,10 @@ pub(crate) const fn plan_web_app_wake(input: WebAppWakeInput) -> WebAppWakePlan 
             invalidate: input.host_changed && !input.had_updates,
         };
     }
-    if input.had_updates {
-        if input.updates_changed {
-            return WebAppWakePlan::Redraw { invalidate: false };
-        }
+    if input.updates_changed {
+        return WebAppWakePlan::Redraw { invalidate: false };
+    }
+    if input.had_updates && !input.explicit_wake {
         return WebAppWakePlan::QuietNoOp;
     }
     if input.covered {

@@ -247,10 +247,20 @@ impl IslandManager {
         }
         if let WindowEvent::Occluded(occluded) = event {
             self.slots[idx].occluded = occluded;
-            if let Some(r) = &mut *self.slots[idx].running.borrow_mut()
-                && r.note_occluded(occluded)
-            {
-                r.request_redraw(&self.slots[idx].window);
+            if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
+                let had_deferred = r.frame_cap.deferred();
+                if occluded {
+                    r.frame_cap.clear_deferred();
+                } else {
+                    r.frame_cap.reset_timing();
+                }
+                let reveal_redraw = r.note_occluded(occluded);
+                if occluded && had_deferred {
+                    r.note_covered_dirty();
+                }
+                if reveal_redraw {
+                    r.request_redraw_uncapped(&self.slots[idx].window);
+                }
             }
             return true;
         }
@@ -329,10 +339,11 @@ impl IslandManager {
     }
 
     pub(super) fn wake_live(&mut self) {
+        let now = Instant::now();
         for slot in &self.slots {
             if let Some(r) = &mut *slot.running.borrow_mut() && r.app.rt().live_pending() {
                 r.frame_touch.mark_full();
-                r.request_redraw(&slot.window);
+                r.request_redraw_capped(&slot.window, now);
             }
         }
     }
@@ -379,8 +390,11 @@ impl IslandManager {
                 let Some(r) = &mut *running else { continue };
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
-                if !web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
-                    r.step_rest(crate::window::RestEvent::Woke { now });
+                if !web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended)
+                    && r.step_rest(crate::window::RestEvent::Woke { now })
+                {
+                    r.note_redraw_requested();
+                    needs_redraw = true;
                 }
                 let rt = r.app.rt();
                 let Some(wall_start) = rt.wall_start else { continue };

@@ -414,15 +414,20 @@ impl ApplicationHandler<Wake> for Browser {
                     warn_native_window(&requests);
                     let (in_canvas_changed, in_canvas_quit) = r.drain_in_canvas();
                     let stale_before = r.app.rt().stale();
-                    let had_updates = {
+                    let (had_updates, any_updated) = {
                         let _phase = panic_hook::enter_phase(crate::PanicPhase::Update);
                         let _receiving = r.shortcuts.receiving();
-                        r.app.drain_updates()
+                        r.app.drain_updates_checked()
                     };
+                    if r.app.rt_mut().take_urgent_frame() {
+                        r.frame_cap.arm_urgent();
+                        urgent_redraw = true;
+                    }
                     if in_canvas_quit {
                         should_end = true;
                     }
-                    let updates_changed = stale_before
+                    let updates_changed = any_updated
+                        || stale_before
                         || r.app.rt().stale()
                         || r.app.rt().needs_commit()
                         || r.app.rt().patch_pending()
@@ -435,7 +440,7 @@ impl ApplicationHandler<Wake> for Browser {
                         || share_answered
                         || in_canvas_changed
                         || color_changed
-                        || requests.urgent
+                        || urgent_redraw
                         || r.app.rt().text.full_faces_behind()
                         || r.app.rt().text.families_behind()
                         || r.native_views.has_pending_focus_events()
@@ -451,10 +456,13 @@ impl ApplicationHandler<Wake> for Browser {
                         host_changed,
                         had_updates,
                         updates_changed,
+                        explicit_wake: requests.woken,
                         compositor_animating: r.app.compositor_animating(),
                     });
                     match plan {
                         web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
+                            r.commit_requests(window);
+                            should_end |= r.app.rt_mut().shell_request.take().is_some();
                             r.app.rt_mut().schedule_pending_wakes();
                         }
                         web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
@@ -465,6 +473,10 @@ impl ApplicationHandler<Wake> for Browser {
                                     should_end |= r.app.rt_mut().shell_request.take().is_some();
                                 }
                                 Some(true) | None => {
+                                    if r.app.rt_mut().take_urgent_frame() {
+                                        r.frame_cap.arm_urgent();
+                                        urgent_redraw = true;
+                                    }
                                     r.frame_touch.mark_full();
                                     needs_redraw = true;
                                 }
@@ -517,12 +529,17 @@ impl ApplicationHandler<Wake> for Browser {
         if let WindowEvent::Occluded(occluded) = event {
             self.occluded = occluded;
             let needs_redraw = if let Some(r) = &mut *self.running.borrow_mut() {
+                let had_deferred = r.frame_cap.deferred();
                 if occluded {
                     r.frame_cap.clear_deferred();
                 } else {
                     r.frame_cap.reset_timing();
                 }
-                r.note_occluded(occluded)
+                let reveal_redraw = r.note_occluded(occluded);
+                if occluded && had_deferred {
+                    r.note_covered_dirty();
+                }
+                reveal_redraw
             } else {
                 false
             };
@@ -613,8 +630,14 @@ impl ApplicationHandler<Wake> for Browser {
             {
                 let now = Instant::now();
                 let hidden = !self.shared.is_visible();
-                if !web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
-                    r.step_rest(crate::window::RestEvent::Woke { now });
+                let rest_redraw = if !web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
+                    r.step_rest(crate::window::RestEvent::Woke { now })
+                } else {
+                    false
+                };
+                if rest_redraw && self.window.is_some() {
+                    r.note_redraw_requested();
+                    needs_redraw = true;
                 }
                 let rt = r.app.rt();
                 let wall_start = rt.wall_start.unwrap();

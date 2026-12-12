@@ -2716,3 +2716,19 @@ test('writeStaticSnapshot, readStaticSnapshot, and clearStaticSnapshot round-tri
         else delete globalThis.localStorage;
     }
 });
+test('disposeAllViewports detaches active viewport listeners idempotently', () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    const events = [];
+    const dispose = platform.viewport(
+        doc.createElement('canvas'),
+        (raw) => events.push(JSON.parse(raw)),
+        false,
+    );
+    platform.disposeAllViewports();
+    // Second call and calling the returned disposer must be safe no-ops.
+    platform.disposeAllViewports();
+    dispose();
+    win.dispatchEvent({ type: 'focus' });
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.equal(events.length, 0);
+});

@@ -594,12 +594,22 @@ pub(crate) fn drain_runtime_updates<S: 'static>(
     rt: &mut crate::Runtime<S>,
     shared: &crate::app::Shared<S>,
 ) -> bool {
+    drain_runtime_updates_checked(rt, shared).0
+}
+
+/// Drains queued `AppHandle::update` / `update_if` closures and returns `(had_updates, any_changed)`
+/// so quiet no-op `update_if` batches never discard real `update_if` stale results.
+pub(crate) fn drain_runtime_updates_checked<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> (bool, bool) {
     let updates = shared.take_updates();
     let had_updates = !updates.is_empty();
+    let mut any_changed = false;
     for update in updates {
-        rt.update_if(update);
+        any_changed |= rt.update_if(update);
     }
-    had_updates
+    (had_updates, any_changed)
 }
 
 /// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on

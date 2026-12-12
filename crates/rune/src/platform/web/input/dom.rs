@@ -222,7 +222,7 @@ impl Running {
                     if !self.app.host_touch_hold(id) { return false; }
                     crate::input::time::record_last(now);
                     self.frame_reports.note_input_dispatch(now);
-                    let _ = self.frame_cap.note_input(now);
+                    self.note_frame_cap_input(window, now);
                 }
                 self.frame_touch.mark_full();
                 self.commit_dom_frame(window, false);
@@ -240,7 +240,7 @@ impl Running {
         if _input.is_some() {
             self.frame_reports.note_input_now();
             if let Some(at) = crate::input::time::current() {
-                let _ = self.frame_cap.note_input(at);
+                self.note_frame_cap_input(window, at);
             }
         }
         match event["kind"].as_str() {
