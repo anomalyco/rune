@@ -23,7 +23,7 @@ const MAX_WRITE_LOG: usize = 64;
 const MAX_SPLIT_RECTS: usize = 64;
 
 struct RingSpare {
-    texture: wgpu::Texture,
+    texture: super::ImageSlotTexture,
     bind: wgpu::BindGroup,
     bind_gen: u64,
     synced_seq: u64,
@@ -62,7 +62,7 @@ impl PageTextureRing {
     }
 
     pub(crate) fn spares(&self) -> impl Iterator<Item = &wgpu::Texture> {
-        self.spares.iter().map(|s| &s.texture)
+        self.spares.iter().map(|s| &*s.texture)
     }
 
     /// Drops spares that are no longer referenced by any in-flight GPU frame.
@@ -387,7 +387,12 @@ impl Renderer {
                     &self.image_sampler,
                     None,
                 );
-                RingSpare { texture, bind, bind_gen: current_bind_gen, synced_seq: 0 }
+                RingSpare {
+                    texture: super::ImageSlotTexture::Owned(texture.into()),
+                    bind,
+                    bind_gen: current_bind_gen,
+                    synced_seq: 0,
+                }
             }
         };
 
