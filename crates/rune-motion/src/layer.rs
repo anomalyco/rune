@@ -148,11 +148,17 @@ impl Layer {
             let b = (v0 + sigma * a) / wd;
             (Kind::Under, [a, b, b * wd - sigma * a, -a * wd - sigma * b, sigma, wd])
         } else {
-            let root = (zeta * zeta - 1.0).sqrt();
-            let r1 = -omega * (zeta - root);
-            let r2 = -omega * (zeta + root);
-            let c1 = (v0 - r2 * a) / (r1 - r2);
-            (Kind::Over, [c1, a - c1, r1, r2, 0.0, 0.0])
+            // Rationalized roots in f64 avoid catastrophic cancellation in `zeta - sqrt(zeta^2 - 1)`
+            // when `zeta` is large (e.g., `bounce = -0.9999`), keeping `r2 < r1 < 0`.
+            let w = f64::from(omega);
+            let z = f64::from(zeta);
+            let sum = z + (z * z - 1.0).sqrt();
+            let r1 = -w / sum;
+            let r2 = -w * sum;
+            let inv_diff = 1.0 / (r1 - r2);
+            let c1 = (f64::from(v0) - r2 * f64::from(a)) * inv_diff;
+            let c2 = (r1 * f64::from(a) - f64::from(v0)) * inv_diff;
+            (Kind::Over, [c1 as f32, c2 as f32, r1 as f32, r2 as f32, 0.0, 0.0])
         };
         Layer { t0, end: f64::INFINITY, c, kind, easing: Easing::Linear }
     }
@@ -220,20 +226,34 @@ impl Layer {
         match self.kind {
             Kind::Under => {
                 let e = exp(-c[4] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
                 let (s, co) = sin_cos(c[5] * tau);
                 (e * (c[0] * co + c[1] * s), e * (c[2] * co + c[3] * s))
             }
             Kind::Critical => {
                 let e = exp(-c[4] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
+                if tau == 0.0 {
+                    return (c[0], c[2]);
+                }
                 ((c[0] + c[1] * tau) * e, (c[2] + c[3] * tau) * e)
             }
             Kind::Over => {
                 let e1 = exp(c[2] * tau);
                 let e2 = exp(c[3] * tau);
-                (c[0] * e1 + c[1] * e2, c[0] * c[2] * e1 + c[1] * c[3] * e2)
+                let (p1, v1) = if e1 == 0.0 { (0.0, 0.0) } else { (c[0] * e1, c[0] * c[2] * e1) };
+                let (p2, v2) = if e2 == 0.0 { (0.0, 0.0) } else { (c[1] * e2, c[1] * c[3] * e2) };
+                (p1 + p2, v1 + v2)
             }
             Kind::Decay => {
                 let e = exp(-c[1] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
                 (c[0] * e, -c[1] * c[0] * e)
             }
             Kind::Tween => {
