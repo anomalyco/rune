@@ -709,7 +709,6 @@ fn measurement_retry_preserves_parking_and_pass2_parked_splice() {
 
 #[test]
 fn retained_sibling_range_parks_and_splices_across_tab_restore() {
-    #[derive(Clone)]
     struct SibTabState {
         use_memo: bool,
         active_tab: usize,
