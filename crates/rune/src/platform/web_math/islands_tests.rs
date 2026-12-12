@@ -753,3 +753,47 @@ fn web_island_cpu_first_inherits_parent_default_and_supports_per_island_override
         WebStart::CpuOnly,
     );
 }
+
+#[test]
+fn sibling_island_unmount_keeps_shared_core_visible_until_last_owner_closes() {
+    use super::should_mark_shared_invisible_on_close;
+
+    // Shared-state sibling unmounting while primary or another sibling remains stays visible.
+    assert!(!should_mark_shared_invisible_on_close(true, true, true));
+    assert!(!should_mark_shared_invisible_on_close(false, true, true));
+    assert!(!should_mark_shared_invisible_on_close(true, false, false));
+    assert!(!should_mark_shared_invisible_on_close(true, false, true));
+
+    // Only the last mounted owner of a SharedCore marks it invisible.
+    assert!(should_mark_shared_invisible_on_close(false, false, true));
+    assert!(should_mark_shared_invisible_on_close(false, false, false));
+    assert!(should_mark_shared_invisible_on_close(false, true, false));
+
+    // Verify against a real SharedCore shared by a primary canvas and two sibling islands.
+    let shared = Arc::new(crate::app::SharedCore::default());
+    shared.set_visible(true);
+    let mut reg = IslandRegistry::new(Some("main".into()), true, true);
+    reg.register(1, "island-a").unwrap();
+    reg.register(2, "island-b").unwrap();
+
+    // Unmount island-a while primary and island-b remain mounted: SharedCore stays visible.
+    assert!(reg.unregister(1));
+    if should_mark_shared_invisible_on_close(true, true, reg.primary_alive()) {
+        shared.set_visible(false);
+    }
+    assert!(shared.is_visible(), "remaining sibling island and primary must stay visible");
+
+    // Unmount island-b while primary remains mounted: SharedCore still stays visible.
+    assert!(reg.unregister(2));
+    if should_mark_shared_invisible_on_close(false, true, reg.primary_alive()) {
+        shared.set_visible(false);
+    }
+    assert!(shared.is_visible(), "primary sharing SharedCore must stay visible");
+
+    // Retire primary (last owner): SharedCore transitions to invisible.
+    reg.retire_primary();
+    if should_mark_shared_invisible_on_close(false, true, reg.primary_alive()) {
+        shared.set_visible(false);
+    }
+    assert!(!shared.is_visible());
+}

@@ -771,6 +771,19 @@ impl IslandRegistry {
     }
 }
 
+/// Whether closing a web island should mark its `SharedCore` invisible (`set_visible(false)`).
+///
+/// A shared-state `WebIsland<S>` (or a sub-island spawned by an independent island) shares its
+/// owner's `Arc<SharedCore>`, so unmounting one sibling must leave `SharedCore` visible while the
+/// owning primary canvas or any other mounted slot sharing that `SharedCore` remains alive.
+pub(crate) const fn should_mark_shared_invisible_on_close(
+    other_slots_sharing_core: bool,
+    shares_primary_core: bool,
+    primary_alive: bool,
+) -> bool {
+    !other_slots_sharing_core && !(shares_primary_core && primary_alive)
+}
+
 /// The duplicate-canvas rejection, outlined so `register` and `can_attach_inline_app` keep
 /// their formatting machinery off the success path.
 #[cold]

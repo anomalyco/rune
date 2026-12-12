@@ -381,16 +381,15 @@ impl Browser {
                     cpu_canvas::CpuCanvas::on(&canvas, self.transparent)
                 } else {
                     cpu_canvas::CpuCanvas::under(&canvas, self.transparent)
+                        .ok_or("This page couldn't make a canvas to draw in.")
                 };
-                let Some(cpu) = cpu else {
-                    error(
-                        "This page couldn't make a canvas to draw in.",
-                        Some(&canvas),
-                        self.embedded,
-                        self.document,
-                    );
-                    self.end(event_loop);
-                    return;
+                let cpu = match cpu {
+                    Ok(cpu) => cpu,
+                    Err(msg) => {
+                        error(msg, Some(&canvas), self.embedded, self.document);
+                        self.end(event_loop);
+                        return;
+                    }
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);

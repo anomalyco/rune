@@ -111,6 +111,7 @@ impl IslandManager {
                     font_proxy.send_event(Wake::Islands).ok();
                 });
             }
+            let adopted_gpu = pending.gpu.is_some();
             let asked = super::super::cpu_first_asked();
             let start = web_math::cpu_canvas::resolve_web_start(
                 pending.cpu_first,
@@ -118,10 +119,12 @@ impl IslandManager {
                 false,
                 true,
                 pending.gpu_loss_policy,
-                false,
+                adopted_gpu,
             );
             let pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>> = Rc::default();
-            if start != super::super::Start::CpuOnly {
+            if let Some(adopted) = pending.gpu.take() {
+                *pending_gpu.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
+            } else if start != super::super::Start::CpuOnly {
                 if let Some(shared_gpu) = shared_webgpu.as_ref()
                     && crate::gpu::experimental::filter(pending.compositor_features).is_empty()
                 {
@@ -193,6 +196,7 @@ impl IslandManager {
                 running,
                 resize_redraw,
                 start,
+                adopted_gpu,
                 fonts,
                 pending_gpu,
                 pending: Some(pending),
@@ -249,10 +253,10 @@ impl IslandManager {
             };
             let owns_gpu_device = if let Some(ready) = ready.as_ref() {
                 let is_webgpu = ready.gpu.adapter.get_info().backend == wgpu::Backend::BrowserWebGpu;
-                if is_webgpu && shared_webgpu.is_none() {
+                if !slot.adopted_gpu && is_webgpu && shared_webgpu.is_none() {
                     *shared_webgpu = clone_shared_webgpu(&ready.gpu);
                 }
-                !is_webgpu
+                !slot.adopted_gpu && !is_webgpu
             } else {
                 false
             };
@@ -377,16 +381,18 @@ impl IslandManager {
                     Draw::Gpu(side)
                 }
                 None => {
-                    let Some(cpu) = super::super::cpu_canvas::CpuCanvas::on(&canvas, transparent) else {
-                        let msg = "This island couldn't make a 2D canvas to draw in.";
-                        slot.control.fail(msg);
-                        slot.borrowed.give_back_styles();
-                        if slot.independent_shared {
-                            slot.shared.set_window_error(Some(msg.to_owned()));
+                    let cpu = match super::super::cpu_canvas::CpuCanvas::on(&canvas, transparent) {
+                        Ok(cpu) => cpu,
+                        Err(msg) => {
+                            slot.control.fail(msg);
+                            slot.borrowed.give_back_styles();
+                            if slot.independent_shared {
+                                slot.shared.set_window_error(Some(msg.to_owned()));
+                            }
+                            error(msg, Some(&canvas), true, false);
+                            failed_ids.push(slot.id);
+                            continue;
                         }
-                        error(msg, Some(&canvas), true, false);
-                        failed_ids.push(slot.id);
-                        continue;
                     };
                     crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
                     app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);

@@ -11,9 +11,10 @@ use std::cell::Cell;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 use super::web_math::cpu_canvas::{
-    CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingPrep, NeedsGpuLogMask, WebCpuNeedsGpuAction,
-    classify_cpu_needs_gpu, cpu_backing_scale_for_size, cpu_strip_height, dirty_rect_strip_slices,
-    plan_cpu_backing_prep_with_dom,
+    CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingPrep, CpuGiveBackOutcome, NeedsGpuLogMask,
+    WebCpuNeedsGpuAction, check_in_place_2d_context, classify_cpu_needs_gpu,
+    cpu_backing_scale_for_size, cpu_strip_height, dirty_rect_strip_slices,
+    plan_cpu_backing_prep_with_dom, plan_cpu_give_back,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
@@ -106,6 +107,17 @@ fn create_2d_context(
     Some(ctx)
 }
 
+/// Reads `ctx.getContextAttributes()?.alpha` via JS reflection when exposed by the browser.
+fn context_2d_alpha(ctx: &web_sys::CanvasRenderingContext2d) -> Option<bool> {
+    let target: &JsValue = ctx.as_ref();
+    let func = js_sys::Reflect::get(target, &"getContextAttributes".into())
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    let attrs = func.call0(target).ok()?;
+    js_sys::Reflect::get(&attrs, &"alpha".into()).ok()?.as_bool()
+}
+
 impl CpuCanvas {
     fn from_parts(
         over: Option<web_sys::HtmlCanvasElement>,
@@ -148,13 +160,24 @@ impl CpuCanvas {
         Some(Self::from_parts(Some(over.clone()), canvas, ctx, transparent))
     }
 
-    /// Paints directly into `canvas` via its 2D context without inserting an underlay sibling.
-    /// Used for inline embedded canvases and islands configured with `CpuFirst::Only`, which sit
-    /// in the host document's flow and never request WebGPU or WebGL2.
-    pub(super) fn on(canvas: &web_sys::HtmlCanvasElement, transparent: bool) -> Option<CpuCanvas> {
-        let ctx = create_2d_context(canvas, transparent)?;
+    /// Paints directly into `canvas` via its 2D context without inserting an underlay sibling,
+    /// matching how WebGPU/WebGL2 inline islands own the host's `<canvas>` directly in flow.
+    ///
+    /// Per the HTML Canvas specification, the first successful `getContext` call permanently locks
+    /// a `<canvas>` element to that context type (`2d` vs `webgpu`/`webgl2`) and its `alpha`
+    /// mode. Returns a descriptive error if `canvas` cannot acquire a compatible 2D context so
+    /// callers know to remount with a fresh `<canvas>` element when switching renderer or
+    /// transparency mode.
+    pub(super) fn on(
+        canvas: &web_sys::HtmlCanvasElement,
+        transparent: bool,
+    ) -> Result<CpuCanvas, &'static str> {
+        let ctx = create_2d_context(canvas, transparent);
+        let actual_alpha = ctx.as_ref().and_then(context_2d_alpha);
+        check_in_place_2d_context(ctx.is_some(), actual_alpha, transparent)?;
+        let ctx = ctx.expect("checked above");
         canvas.set_attribute("data-rune-cpu", "").ok();
-        Some(Self::from_parts(None, canvas.clone(), ctx, transparent))
+        Ok(Self::from_parts(None, canvas.clone(), ctx, transparent))
     }
 
     /// Configures whether this canvas starts with the temporary `PendingGpu` backing cap.
@@ -562,14 +585,15 @@ impl CpuCanvas {
     }
 
     /// Releases retained CPU painter caches, scratch buffers, and — when `all == true` (tab
-    /// hide) — the BGRA framebuffer, reusable JS `ImageData` strip, and DOM `<canvas>` backing
-    /// store; returns `true` if an active cached layer entry was evicted so the caller invalidates
-    /// `RuntimeCore`.
+    /// hide or occlusion) — the BGRA framebuffer, reusable JS `ImageData` strip, and DOM
+    /// `<canvas>` backing store. Reports both cache eviction (requiring `RuntimeCore::invalidate`)
+    /// and backing-store release (requiring a full repaint on reveal even when no cached layer
+    /// was evicted).
     pub(super) fn give_back(
         &mut self,
         all: bool,
         resident: &mut std::collections::HashMap<u64, u64>,
-    ) -> bool {
+    ) -> CpuGiveBackOutcome {
         let evicted = self.painter.give_back(all, resident);
         if all {
             self.buffer = Vec::new();
@@ -582,7 +606,7 @@ impl CpuCanvas {
             self.canvas.set_width(0);
             self.canvas.set_height(0);
         }
-        evicted
+        plan_cpu_give_back(all, evicted)
     }
 
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.

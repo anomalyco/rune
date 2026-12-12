@@ -228,7 +228,10 @@ impl<S: 'static> WebIsland<S> {
     /// instead of starting on WebGPU/WebGL2.
     ///
     /// When unset, inherits the owning [`crate::App`]'s [`crate::App::cpu_first`] setting;
-    /// `globalThis.RUNE_CPU_FIRST` overrides both without a rebuild.
+    /// `globalThis.RUNE_CPU_FIRST` overrides both without a rebuild. Because HTML permanently locks
+    /// a `<canvas>` to its first context type (`2d` vs `webgpu`/`webgl2`) and `2d` `alpha` mode,
+    /// remounting an island with a different renderer or transparency mode requires a fresh
+    /// `<canvas>` element.
     pub fn cpu_first(mut self, mode: crate::CpuFirst) -> Self {
         self.cpu_first = Some(mode);
         self

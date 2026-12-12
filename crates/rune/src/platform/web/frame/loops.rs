@@ -276,6 +276,11 @@ impl Running {
                 self.last_presented = None;
                 dirty_from_rest = true;
             }
+            if self.draw.cpu_mut().is_some_and(|cpu| cpu.size() == (0, 0)) {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
+                dirty_from_rest = true;
+            }
             if dirty_from_rest {
                 self.note_covered_dirty();
             }
@@ -283,7 +288,19 @@ impl Running {
             should_end |= self.app.rt_mut().shell_request.take().is_some();
             (false, should_end)
         } else {
-            (outcome.reveal_redraw, false)
+            let reveal_redraw = self.draw.cpu_mut().map_or(outcome.reveal_redraw, |cpu| {
+                web_math::cpu_canvas::cpu_reveal_needs_redraw(
+                    outcome.reveal_redraw,
+                    cpu.size(),
+                    hidden,
+                    self.suspended,
+                )
+            });
+            if reveal_redraw && !outcome.reveal_redraw {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
+            }
+            (reveal_redraw, false)
         }
     }
 
@@ -426,13 +443,19 @@ impl Running {
         if stale {
             invalidated = true;
         }
-        if let Some(cpu) = self.draw.cpu_mut()
-            && cpu.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches)
-        {
-            self.app.rt_mut().invalidate();
-            self.last_presented = None;
-            needs_redraw |= !all;
-            invalidated = true;
+        if let Some(cpu) = self.draw.cpu_mut() {
+            let outcome = cpu.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches);
+            if outcome.evicted_caches {
+                self.app.rt_mut().invalidate();
+                self.last_presented = None;
+                needs_redraw |= !all;
+                invalidated = true;
+            }
+            if outcome.cleared_backing {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
+                invalidated = true;
+            }
         }
         if let Some(side) = self.draw.gpu_mut() {
             if all {

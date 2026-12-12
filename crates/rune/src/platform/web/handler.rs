@@ -755,7 +755,7 @@ impl ApplicationHandler<Wake> for Browser {
         self.webgl_watch = None;
         self.islands.close_all();
         let running = self.running.borrow_mut().take();
-        if let Some(r) = running { r.close(); }
+        if let Some(r) = running { r.close(true); }
         let pending = self.pending.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
             drop(ready.renderer);

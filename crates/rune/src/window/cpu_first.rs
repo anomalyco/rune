@@ -68,8 +68,10 @@
 ///   software/fallback adapters—and stays on the 2D CPU canvas if no GPU backend is available.
 ///   Under [`CpuFirst::Only`], full-window pages, inline canvases, and web islands stay on the 2D
 ///   CPU canvas (inline canvases and islands paint directly onto their own `<canvas>` in document
-///   flow) and never request WebGPU or WebGL2. `App::web_document` pages and inline canvases under
-///   `Auto`/`Gpu`/`Off` start on the GPU.
+///   flow) and never request WebGPU or WebGL2. Because HTML permanently locks a `<canvas>` to its
+///   first context type (`2d` vs `webgpu`/`webgl2`) and `2d` `alpha` mode, remounting an inline
+///   canvas with a different renderer or transparency setting requires a fresh `<canvas>` element.
+///   `App::web_document` pages and inline canvases under `Auto`/`Gpu`/`Off` start on the GPU.
 /// - **macOS**: Macs with a Metal device keep their current GPU path under [`CpuFirst::Auto`] and
 ///   [`CpuFirst::Gpu`]. When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
 ///   and `WGPU_ADAPTER_NAME` is unset, or whenever [`CpuFirst::Only`] / `RUNE_CPU_FIRST=only` is
