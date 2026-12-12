@@ -29,6 +29,7 @@ impl Renderer {
                 copy_dst,
             },
             None,
+            false,
         );
     }
 
@@ -39,6 +40,7 @@ impl Renderer {
         rects: &[[u32; 4]],
         target: DamageTarget,
         precomputed_pixels: Option<u64>,
+        scroll_blit: bool,
     ) {
         let DamageTarget {
             clear,
@@ -68,15 +70,19 @@ impl Renderer {
             needs_blit,
         };
         let policy = d.policy;
-        let armed_pixels =
-            if !policy.exceeds_cap_for(size, format) && policy.gates_small_area_for(size, format) {
+        let event = if scroll_blit {
+            RetainedEvent::ArmScroll { spec }
+        } else {
+            let armed_pixels = if !policy.exceeds_cap_for(size, format)
+                && policy.gates_small_area_for(size, format)
+            {
                 precomputed_pixels.unwrap_or_else(|| armed_rect_pixels(rects, size))
             } else {
                 0
             };
-        let (effect, retired) = d
-            .retained
-            .step_with_policy(RetainedEvent::Arm { spec, armed_pixels }, policy);
+            RetainedEvent::Arm { spec, armed_pixels }
+        };
+        let (effect, retired) = d.retained.step_with_policy(event, policy);
         if effect == RetainedEffect::None {
             d.armed.clear();
             d.loop_armed = false;
@@ -249,6 +255,24 @@ impl Renderer {
         format: wgpu::TextureFormat,
         copy_dst: bool,
     ) {
+        self.arm_damage_culled_inner(
+            device, queue, instances, rects, clear, size, format, copy_dst, false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arm_damage_culled_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        rects: &[[u32; 4]],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        copy_dst: bool,
+        scroll_blit: bool,
+    ) {
         let target = DamageTarget {
             clear,
             size,
@@ -261,12 +285,12 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         let gate_cap = policy.exceeds_cap_for(size, format);
-        let gate_pixels = (!gate_cap && policy.gates_small_area_for(size, format))
+        let gate_pixels = (!scroll_blit && !gate_cap && policy.gates_small_area_for(size, format))
             .then(|| armed_rect_pixels(rects, size));
         let gate_skip =
             gate_cap || gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
         if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || gate_skip {
-            self.arm_damage_target(device, queue, rects, target, gate_pixels);
+            self.arm_damage_target(device, queue, rects, target, gate_pixels, scroll_blit);
             return;
         }
         let rect_count = rects.len().min(MAX_RECTS);
@@ -286,7 +310,7 @@ impl Renderer {
         } else {
             rects
         };
-        self.arm_damage_target(device, queue, armed_rects, target, gate_pixels);
+        self.arm_damage_target(device, queue, armed_rects, target, gate_pixels, scroll_blit);
         let mut d = lock(&self.damage);
         if d.armed.is_empty() {
             if let Some((runs, _)) = culled {
@@ -333,8 +357,8 @@ impl Renderer {
         if lock(&self.damage).slots != Slots::Off {
             return false;
         }
-        self.arm_damage_culled(
-            device, queue, instances, rects, clear, size, format, copy_dst,
+        self.arm_damage_culled_inner(
+            device, queue, instances, rects, clear, size, format, copy_dst, true,
         );
         let mut retired_scroll = None;
         let armed = {
@@ -399,12 +423,12 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         if policy.exceeds_cap_for(target.size, target.format) {
-            self.arm_damage_target(device, queue, &[], target, None);
+            self.arm_damage_target(device, queue, &[], target, None, false);
             return Err(policy.reject_reason(true));
         }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
-        self.arm_damage_target(device, queue, draw, target, None);
+        self.arm_damage_target(device, queue, draw, target, None, false);
         let mut d = lock(&self.damage);
         if d.armed.is_empty() {
             return Err(d
@@ -514,7 +538,7 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         if policy.exceeds_cap_for(size, format) {
-            self.arm_damage_target(device, queue, &[], target, None);
+            self.arm_damage_target(device, queue, &[], target, None, false);
             return Err(policy.reject_reason(true));
         }
         let compositor = self.armed_for_compositor();
@@ -640,7 +664,7 @@ impl Renderer {
             if geom_changed {
                 lock(&self.damage).loop_units.recycle();
             }
-            self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels);
+            self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels, false);
             return Err(policy.reject_reason(false));
         }
         if let Err(e) = self.check_i32_rects_in_place(
@@ -686,7 +710,7 @@ impl Renderer {
                 )?
             }
         };
-        self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels);
+        self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels, false);
         {
             let mut d = lock(&self.damage);
             if d.armed.is_empty() {

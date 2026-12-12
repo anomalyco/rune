@@ -59,7 +59,9 @@ fn tbdr_retained_gate_flag_enables_apple_silicon_and_wasm32() {
     let mut st = RetainedState::Cold;
     let (effect, retired) = st.step(arm_px(iphone_rgba, over_20_pct));
     assert!(retired.is_none());
-    if USE_TBDR_RETAINED_GATE {
+    if RetainedDamagePolicy::platform_default()
+        .gates_small_area_for(iphone_rgba.size, iphone_rgba.format)
+    {
         assert_eq!(effect, RetainedEffect::None);
         assert!(matches!(st, RetainedState::Cold));
     } else {
@@ -784,6 +786,7 @@ fn low_fill_rate_uma_and_standard_release_behind_after_16_frames_across_target_s
         (RetainedDamagePolicy::LowFillRateUma, hd_size, "uma-720p-behind-16"),
         (RetainedDamagePolicy::Standard, fhd_size, "std-1080p-behind-16"),
         (RetainedDamagePolicy::AppleTbdr, fhd_size, "tbdr-1080p-behind-16"),
+        (RetainedDamagePolicy::MobileTbdr, (1220, 2712), "mobile-tbdr-behind-16"),
     ] {
         let mut st = RetainedState::Cold;
         st.install(make_retained(size, label));
@@ -894,5 +897,87 @@ fn standard_behind_cap_releases_all_target_sizes_at_16_frames() {
             assert_eq!(retired.is_some(), frame == BEHIND_RELEASE_FRAMES);
         }
         assert!(matches!(st, RetainedState::Cold));
+    }
+}
+
+#[test]
+fn mobile_tbdr_policy_selects_mobile_gpus_and_preserves_apple_and_desktop() {
+    use rune_gpu::present_policy::{ARM_VENDOR_ID, IMAGINATION_VENDOR_ID, QUALCOMM_VENDOR_ID};
+    use wgpu::{Backend, DeviceType};
+
+    let mobile = [
+        make_adapter_info(Backend::Vulkan, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "Adreno (TM) 750"),
+        make_adapter_info(Backend::Vulkan, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0, "Mali-G715"),
+        make_adapter_info(Backend::Vulkan, DeviceType::IntegratedGpu, 0, 0, "Immortalis-G720"),
+        make_adapter_info(Backend::Vulkan, DeviceType::IntegratedGpu, IMAGINATION_VENDOR_ID, 0, "PowerVR Rogue GE8320"),
+        make_adapter_info(Backend::Vulkan, DeviceType::IntegratedGpu, 0x144D, 0, "Samsung Xclipse 940"),
+    ];
+    for info in &mobile {
+        assert_eq!(RetainedDamagePolicy::for_adapter_info_with(info, false), RetainedDamagePolicy::MobileTbdr, "{}", info.name);
+        assert_eq!(RetainedDamagePolicy::for_adapter_info_with(info, true), RetainedDamagePolicy::AppleTbdr, "{}", info.name);
+    }
+    let gles_mali = make_adapter_info(Backend::Gl, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0, "Mali-G78");
+    let dx12_adreno = make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "Qualcomm(R) Adreno(TM) X1-85 GPU");
+    let unknown_android = make_adapter_info(Backend::Vulkan, DeviceType::IntegratedGpu, 0, 0, "Unknown Mobile GPU");
+    let apple = make_adapter_info(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, 0, "Apple M4");
+    let desktop = make_adapter_info(Backend::Vulkan, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090");
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&gles_mali, false), RetainedDamagePolicy::MobileTbdr);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&dx12_adreno, false), RetainedDamagePolicy::Standard);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_for_target(&unknown_android, false, true), RetainedDamagePolicy::MobileTbdr);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_for_target(&unknown_android, true, true), RetainedDamagePolicy::AppleTbdr);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_for_target(&unknown_android, false, false), RetainedDamagePolicy::Standard);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&apple, true), RetainedDamagePolicy::AppleTbdr);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&apple, false), RetainedDamagePolicy::Standard);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&desktop, false), RetainedDamagePolicy::Standard);
+    let expected_default = if USE_TBDR_RETAINED_GATE {
+        RetainedDamagePolicy::AppleTbdr
+    } else if cfg!(target_os = "android") {
+        RetainedDamagePolicy::MobileTbdr
+    } else {
+        RetainedDamagePolicy::Standard
+    };
+    assert_eq!(RetainedDamagePolicy::platform_default(), expected_default);
+}
+
+#[test]
+fn mobile_tbdr_rejects_large_sheet_damage_and_primes_scroll_blit_in_two_frames() {
+    let phone = spec((1220, 2712), wgpu::TextureFormat::Rgba8Unorm, false);
+    let small = spec((1280, 720), wgpu::TextureFormat::Rgba8Unorm, false);
+    let huge = spec((5120, 2696), wgpu::TextureFormat::Rgba8Unorm, false);
+    let mobile = RetainedDamagePolicy::MobileTbdr;
+
+    assert_eq!(phone.logical_bytes(), 1220 * 2712 * 4);
+    assert!(!mobile.exceeds_cap_for(phone.size, phone.format));
+    assert!(mobile.exceeds_cap_for(huge.size, huge.format));
+    assert!(mobile.gates_small_area_for(phone.size, phone.format));
+    assert!(!mobile.gates_small_area_for(small.size, small.format));
+    assert!(mobile.shortens_behind_release_for(phone.size, phone.format));
+    assert!(!mobile.shortens_behind_release_for(small.size, small.format));
+    assert_eq!(mobile.reject_reason(true), "mobile tbdr size");
+    assert_eq!(mobile.reject_reason(false), "mobile tbdr area");
+
+    // 35% bottom-sheet Plan::Part damage on 1220×2712 (12.62 MiB) is rejected immediately.
+    let sheet_px = armed_rect_pixels(&[[0, 1762, 1220, 950]], phone.size);
+    assert!(!phone.is_small_area(sheet_px));
+    let mut st = RetainedState::Cold;
+    assert_eq!(st.step_with_policy(arm_px(phone, sheet_px), mobile).0, RetainedEffect::None);
+    assert!(matches!(st, RetainedState::Cold));
+
+    // Validated ScrollBlit flings prime cleanly in 2 frames on both MobileTbdr and AppleTbdr.
+    for policy in [mobile, RetainedDamagePolicy::AppleTbdr] {
+        let mut s = RetainedState::Cold;
+        assert_eq!(s.step_with_policy(RetainedEvent::ArmScroll { spec: huge }, policy).0, RetainedEffect::None);
+        assert_eq!(s.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, policy).0, RetainedEffect::PrimeDirect);
+        assert!(matches!(s, RetainedState::Priming(sp) if sp == phone));
+        assert_eq!(s.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy).0, RetainedEffect::None);
+        assert!(matches!(s, RetainedState::Primed(sp) if sp == phone));
+        assert_eq!(s.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, policy).0, RetainedEffect::Allocate);
+
+        // A non-scroll 35% sheet arriving after scroll priming resets to Cold without allocating.
+        let mut mixed = RetainedState::Cold;
+        assert_eq!(mixed.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, policy).0, RetainedEffect::PrimeDirect);
+        mixed.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+        assert_eq!(mixed.step_with_policy(arm_px(phone, sheet_px), policy).0, RetainedEffect::None);
+        assert!(matches!(mixed, RetainedState::Cold));
     }
 }
