@@ -453,7 +453,7 @@ fn plain_outer_layer_scoping_blend_mode_child_collapses_into_one_cull_unit() {
     assert_eq!(got[1].0, 1..7);
 
     let mut scratch = CullScratch::default();
-    let mut active = Vec::new();
+    let mut active = None;
     let (runs, has_layer) = scratch
         .cull_instances(&mut active, &insts, size, &[[50, 50, 90, 90]])
         .expect("cull");

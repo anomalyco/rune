@@ -135,6 +135,11 @@ impl Planner {
                 flags[p] = true;
             }
         }
+        // Tracks isolation layers that scoped a non-normal `BlendMode` child but still exceeded
+        // `max_target` even after clamping to `vis` and had to fall back to `Disposition::Inline`.
+        // Their direct non-normal blend children are skipped rather than leaking onto the opaque
+        // backdrop. Allocated only on that rare overflow path.
+        let mut overflowed_blend_parent: Option<Vec<bool>> = None;
         // Settle every remaining layer's disposition and retained cache claims before assigning
         // targets, so an outgrown slot knows which later layers render offscreen and can take it.
         for (index, layer) in plan.iter().enumerate() {
@@ -143,11 +148,16 @@ impl Planner {
             }
             let rect = rect_of(layer.edges);
             let parent = layer.parent.map(|p| self.dispositions[p]);
+            let parent_overflowed_blend = !layer.blend_mode.is_normal()
+                && layer
+                    .parent
+                    .is_some_and(|p| overflowed_blend_parent.as_ref().is_some_and(|f| f[p]));
             // A layer inside a cache that composites from its texture, or inside a transparent one,
             // draws nothing: what a cache kept comes from its texture.
             if layer.planned == Planned::Hidden
                 || rect[2] == 0.0
                 || rect[3] == 0.0
+                || parent_overflowed_blend
                 || matches!(
                     parent,
                     Some(
@@ -275,7 +285,19 @@ impl Planner {
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            let (_, width, height) = clamped_bucket_of(bounds, max_target);
+            let (_, mut width, mut height) = clamped_bucket_of(bounds, max_target);
+            // If an uncached layer's full bounds exceed `max_target` while its visible/clipped
+            // rect fits, clamp to `vis` so isolation (especially for Porter-Duff children) stays
+            // intact instead of falling back to `Disposition::Inline`.
+            if cache.is_none() && (width > max_target || height > max_target) {
+                let vis_bounds = rect_of(layer.vis);
+                let (_, vw, vh) = clamped_bucket_of(vis_bounds, max_target);
+                if vw > 0 && vh > 0 && vw <= max_target && vh <= max_target {
+                    bounds = vis_bounds;
+                    width = vw;
+                    height = vh;
+                }
+            }
             self.dispositions[index] = if width == 0 || height == 0 {
                 Disposition::Skip
             } else if width > max_target || height > max_target {
@@ -313,6 +335,10 @@ impl Planner {
                             &msg,
                         );
                     }
+                }
+                if has_blend_child {
+                    let flags = overflowed_blend_parent.get_or_insert_with(|| vec![false; plan.len()]);
+                    flags[index] = true;
                 }
                 Disposition::Inline
             } else {
@@ -1152,5 +1178,72 @@ mod tests {
         let pools1 = Pools { slots: &slots1, retained: &[], spare: &[], bpp: 4 };
         planner.decide(&explicit_plan, &pools1, 64 << 20, true, 4096, 8192);
         assert!(matches!(planner.dispositions[0], Disposition::Render { cache: None, .. }));
+    }
+
+    #[test]
+    fn oversized_isolation_layer_clamps_to_vis_or_skips_porter_duff_children() {
+        use rune_core::BlendMode;
+
+        let mut planner = Planner::default();
+        let child_bounds = [100.0, 100.0, 400.0, 180.0];
+
+        // 1. Oversized container edges (10000x400 > max_target=4096) whose visible rect (400x200)
+        //    fits within max_target: clamps to `vis` and stays isolated so SrcIn/SrcAtop still work.
+        for mode in [BlendMode::SrcIn, BlendMode::SrcAtop] {
+            let mut parent = plain_scissor_layer(
+                0,
+                5,
+                None,
+                [0.0, 0.0, 10_000.0, 400.0],
+                NO_CLIP,
+                BlendMode::Normal,
+                false,
+            );
+            parent.vis = [0.0, 0.0, 400.0, 200.0];
+            let child = plain_scissor_layer(2, 4, Some(0), child_bounds, NO_CLIP, mode, false);
+            let plan = [parent, child];
+            let slots2: [Option<TestTarget>; 2] = [None, None];
+            let pools2 = Pools { slots: &slots2, retained: &[], spare: &[], bpp: 4 };
+            planner.decide(&plan, &pools2, 64 << 20, true, 4096, 4096);
+            assert_eq!(
+                planner.dispositions[0],
+                Disposition::Render { rect: [0.0, 0.0, 400.0, 200.0], cache: None },
+                "oversized parent with fitting vis must clamp to vis and stay isolated for {mode:?}",
+            );
+            assert!(
+                matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }),
+                "{mode:?} child inside clamped isolated parent must still render",
+            );
+        }
+
+        // 2. Truly oversized container (both edges and vis = 10000x400 > max_target=4096):
+        //    parent falls back to Inline, normal child still inlines, and SrcIn/SrcAtop child is
+        //    skipped rather than compositing against an unisolated opaque backdrop.
+        for mode in [BlendMode::SrcIn, BlendMode::SrcAtop] {
+            let parent = plain_scissor_layer(
+                0,
+                7,
+                None,
+                [0.0, 0.0, 10_000.0, 400.0],
+                NO_CLIP,
+                BlendMode::Normal,
+                false,
+            );
+            let normal_child =
+                plain_scissor_layer(1, 3, Some(0), child_bounds, NO_CLIP, BlendMode::Normal, false);
+            let blend_child =
+                plain_scissor_layer(4, 6, Some(0), child_bounds, NO_CLIP, mode, false);
+            let plan = [parent, normal_child, blend_child];
+            let slots3: [Option<TestTarget>; 3] = [None, None, None];
+            let pools3 = Pools { slots: &slots3, retained: &[], spare: &[], bpp: 4 };
+            planner.decide(&plan, &pools3, 64 << 20, true, 4096, 4096);
+            assert_eq!(planner.dispositions[0], Disposition::Inline);
+            assert_eq!(planner.dispositions[1], Disposition::Inline);
+            assert_eq!(
+                planner.dispositions[2],
+                Disposition::Skip,
+                "{mode:?} child must be skipped when parent overflows max_target to Inline",
+            );
+        }
     }
 }
