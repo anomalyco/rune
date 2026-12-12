@@ -1,55 +1,134 @@
 //! Build directional runs for a shaped text piece and attach its paragraph break.
 
-use super::{A11Y_MAX_CHARS, Line, push_chunked_line, push_span_chunks, strip_trailing_break};
+use super::{Line, push_span_chunks};
 
-/// Local `word_starts` for a continuation chunk starting at byte `t_start` inside `full`.
-pub(super) fn continuation_word_starts(
-    full: &str,
-    full_vis_end: usize,
-    t_start: usize,
-    chunk_str: &str,
-    chunk_lengths: &[u8],
-) -> Vec<u8> {
-    let (vis, vis_lens) = strip_trailing_break(chunk_str, chunk_lengths);
-    let mut ws = rune_text::segmenter::word_starts_for_lengths(vis, vis_lens);
-    if !vis_lens.is_empty()
-        && is_split_word_start(full, t_start, full_vis_end)
-        && ws.first() != Some(&0)
-    {
-        ws.insert(0, 0);
+/// Maximum characters per `Role::TextRun`: `accesskit_consumer` truncates `character_index` to
+/// `u8` before binary-searching `Node::word_starts(&[u8])`.
+const A11Y_MAX_CHARS: usize = 255;
+
+pub(super) fn strip_trailing_break<'a>(text: &'a str, lengths: &'a [u8]) -> (&'a str, &'a [u8]) {
+    if let Some(p) = text.strip_suffix("\r\n") && lengths.last() == Some(&2) {
+        return (p, &lengths[..lengths.len() - 1]);
     }
-    ws.retain(|&w| usize::from(w) < chunk_lengths.len());
-    ws
+    if let Some(p) = text.strip_suffix('\n') && lengths.last() == Some(&1) {
+        return (p, &lengths[..lengths.len() - 1]);
+    }
+    (text, lengths)
 }
 
-fn is_split_word_start(text: &str, split_byte: usize, vis_end: usize) -> bool {
-    if split_byte == 0
-        || split_byte >= vis_end
-        || !text.is_char_boundary(split_byte)
-        || !text.is_char_boundary(vis_end)
-    {
-        return false;
-    }
-    let left = text[..split_byte]
-        .char_indices()
-        .rev()
-        .nth(1)
-        .map_or(0, |(i, _)| i);
-    let right = text[split_byte..vis_end]
-        .char_indices()
-        .nth(2)
-        .map_or(vis_end, |(i, _)| split_byte + i);
-    let window = &text[left..right];
-    let mut lengths = Vec::with_capacity(4);
-    let mut split_char = 0usize;
-    for (off, ch) in window.char_indices() {
-        if left + off < split_byte {
-            split_char += 1;
+/// Full-run Unicode (UAX #29) word-start character indices (`1..lengths.len()`) computed once
+/// over the complete logical run so `> 255`-char chunk splits never sever contractions or words.
+fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut out = Vec::new();
+    let mut byte_pos = 0usize;
+    let mut char_idx = 0usize;
+    for (w, _) in text.split_word_bound_indices() {
+        if w == 0 || w >= text.len() {
+            continue;
         }
-        lengths.push(ch.len_utf8() as u8);
+        while char_idx < lengths.len() && byte_pos < w {
+            byte_pos += usize::from(lengths[char_idx]);
+            char_idx += 1;
+        }
+        if byte_pos == w && char_idx < lengths.len() {
+            out.push(char_idx);
+        }
     }
-    rune_text::segmenter::word_starts_for_lengths(window, &lengths)
-        .contains(&(split_char as u8))
+    out
+}
+
+/// Splits any `Line` in `lines` exceeding [`A11Y_MAX_CHARS`] characters into linked chunks.
+pub(super) fn chunk_lines(content: &str, lines: Vec<Line>) -> Vec<Line> {
+    if lines.iter().all(|l| l.lengths.len() <= A11Y_MAX_CHARS) {
+        return lines;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        push_chunked_line(line, content, &mut out);
+    }
+    out
+}
+
+/// Pushes `line` into `out`, splitting runs exceeding [`A11Y_MAX_CHARS`] into linked chunks after
+/// computing full-run Unicode word starts once and rebasing them into each chunk.
+pub(super) fn push_chunked_line(line: Line, content: &str, out: &mut Vec<Line>) {
+    if line.lengths.len() <= A11Y_MAX_CHARS {
+        out.push(line);
+        return;
+    }
+    let full = line
+        .text
+        .as_deref()
+        .unwrap_or_else(|| content.get(line.range.clone()).unwrap_or_default());
+    let (vis_full, vis_lens) = strip_trailing_break(full, &line.lengths);
+    let mut all_ws = full_word_starts(vis_full, vis_lens);
+    if line.word_starts.first() == Some(&0) && !vis_lens.is_empty() {
+        all_ws.insert(0, 0);
+    }
+    let (mut c_start, mut t_start, mut ws_idx) = (0usize, 0usize, 0usize);
+    while c_start < line.lengths.len() {
+        let mut c_end = (c_start + A11Y_MAX_CHARS).min(line.lengths.len());
+        if c_end < line.lengths.len() && let Some(raw) = &line.raw_offsets {
+            let mut b = c_end;
+            while b > c_start && raw[b] == raw[b - 1] {
+                b -= 1;
+            }
+            if b > c_start {
+                c_end = b;
+            }
+        }
+        let chunk_lengths = line.lengths[c_start..c_end].to_vec();
+        let chunk_bytes: usize = chunk_lengths.iter().map(|&n| usize::from(n)).sum();
+        let t_end = (t_start + chunk_bytes).min(full.len());
+        let (min_p, max_p) = line.positions[c_start..c_end]
+            .iter()
+            .zip(&line.widths[c_start..c_end])
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (&p, &w)| {
+                (lo.min(p), hi.max(p + w.max(0.0)))
+            });
+        let (min_p, max_p) = if min_p.is_finite() { (min_p, max_p) } else { (0.0, 0.0) };
+        let chunk_x0 = if line.rtl {
+            line.rect[0] + line.rect[2] - max_p
+        } else {
+            line.rect[0] + min_p
+        };
+        let (range, text, raw_offsets) = match (&line.text, &line.raw_offsets) {
+            (Some(s), Some(raw)) => (
+                raw[c_start]..raw[c_end],
+                Some(s.get(t_start..t_end).unwrap_or_default().to_owned()),
+                Some(raw[c_start..=c_end].to_vec()),
+            ),
+            (Some(s), None) => (
+                t_start..t_end,
+                Some(s.get(t_start..t_end).unwrap_or_default().to_owned()),
+                None,
+            ),
+            (None, _) => ((line.range.start + t_start)..(line.range.start + t_end), None, None),
+        };
+        let mut word_starts = Vec::new();
+        while ws_idx < all_ws.len() && all_ws[ws_idx] < c_end {
+            word_starts.push((all_ws[ws_idx] - c_start) as u8);
+            ws_idx += 1;
+        }
+        out.push(Line {
+            range,
+            text,
+            raw_offsets,
+            rect: [chunk_x0, line.rect[1], (max_p - min_p).max(0.0), line.rect[3]],
+            lengths: chunk_lengths,
+            positions: line.positions[c_start..c_end]
+                .iter()
+                .map(|&p| (p - min_p).max(0.0))
+                .collect(),
+            widths: line.widths[c_start..c_end].to_vec(),
+            word_starts,
+            rtl: line.rtl,
+            continues_line: c_start > 0 || line.continues_line,
+            spelling_error: line.spelling_error,
+        });
+        (c_start, t_start) = (c_end, t_end);
+    }
 }
 
 pub(super) fn push_piece_runs(
@@ -114,27 +193,6 @@ pub(super) fn finish_piece_newline(
         && out.last().is_some_and(|l| l.range == (p.end..p.end))
     {
         out.pop();
-    }
-    if right_edge_rtl && let Some(l) = out.last() && l.lengths.len() >= A11Y_MAX_CHARS {
-        let end_byte = l.range.end;
-        let end_x = if l.rtl { l.rect[0] } else { l.rect[0] + l.rect[2] };
-        let text = l.text.is_some().then(|| if br == 2 { "\r\n".to_owned() } else { "\n".to_owned() });
-        let raw_offsets = l.raw_offsets.is_some().then(|| vec![end_byte, end_byte + br]);
-        let cont = Line {
-            range: end_byte..(end_byte + br),
-            text,
-            raw_offsets,
-            rect: [end_x, l.rect[1], 0.0, l.rect[3]],
-            lengths: vec![br as u8],
-            positions: vec![0.0],
-            widths: vec![0.0],
-            word_starts: Vec::new(),
-            rtl: l.rtl,
-            continues_line: true,
-            spelling_error: l.spelling_error,
-        };
-        out.push(cont);
-        return;
     }
     if let Some(l) = out.last_mut() {
         l.range.end += br;
@@ -228,23 +286,19 @@ fn push_bidi_line_runs(
         if !range.is_empty() {
             push_span_chunks(content, range.clone(), 0.0, 0.0, &mut lengths, &mut positions, &mut widths);
         }
-        push_chunked_line(
-            Line {
-                range,
-                text: None,
-                raw_offsets: None,
-                rect: [line_x0, line_y0, (max_right - line_start).max(0.0) / s, height],
-                lengths,
-                positions,
-                widths,
-                word_starts: Vec::new(),
-                rtl: line_rtl,
-                continues_line: false,
-                spelling_error: false,
-            },
-            content,
-            out,
-        );
+        out.push(Line {
+            range,
+            text: None,
+            raw_offsets: None,
+            rect: [line_x0, line_y0, (max_right - line_start).max(0.0) / s, height],
+            lengths,
+            positions,
+            widths,
+            word_starts: Vec::new(),
+            rtl: line_rtl,
+            continues_line: false,
+            spelling_error: false,
+        });
         return true;
     }
 
@@ -341,23 +395,19 @@ fn push_bidi_line_runs(
                 word_starts.insert(0, 0);
             }
             word_starts.retain(|&w| (w as usize) < lengths.len());
-            push_chunked_line(
-                Line {
-                    range: run_start..cur_byte,
-                    text: Some(spoken),
-                    raw_offsets: Some(raw_offsets),
-                    rect: [line_x0 + min_x, line_y0, run_w, height],
-                    lengths,
-                    positions,
-                    widths,
-                    word_starts,
-                    rtl: run_rtl,
-                    continues_line: si > 0,
-                    spelling_error: false,
-                },
-                content,
-                out,
-            );
+            out.push(Line {
+                range: run_start..cur_byte,
+                text: Some(spoken),
+                raw_offsets: Some(raw_offsets),
+                rect: [line_x0 + min_x, line_y0, run_w, height],
+                lengths,
+                positions,
+                widths,
+                word_starts,
+                rtl: run_rtl,
+                continues_line: si > 0,
+                spelling_error: false,
+            });
         } else {
             for (r, vis_left, vis_w, wb, _, _) in slice {
                 if r.end <= cur_byte { continue; }
@@ -394,23 +444,19 @@ fn push_bidi_line_runs(
                 cur_byte = range.end;
             }
             word_starts.retain(|&w| (w as usize) < lengths.len());
-            push_chunked_line(
-                Line {
-                    range: run_start..cur_byte,
-                    text: None,
-                    raw_offsets: None,
-                    rect: [line_x0 + min_x, line_y0, run_w, height],
-                    lengths,
-                    positions,
-                    widths,
-                    word_starts,
-                    rtl: run_rtl,
-                    continues_line: si > 0,
-                    spelling_error: false,
-                },
-                content,
-                out,
-            );
+            out.push(Line {
+                range: run_start..cur_byte,
+                text: None,
+                raw_offsets: None,
+                rect: [line_x0 + min_x, line_y0, run_w, height],
+                lengths,
+                positions,
+                widths,
+                word_starts,
+                rtl: run_rtl,
+                continues_line: si > 0,
+                spelling_error: false,
+            });
         }
         si += 1;
         idx = end_idx;

@@ -712,6 +712,42 @@ fn long_text_run_over_255_chars_chunks_with_links_and_local_word_starts() {
     assert_eq!(runs[3].1.previous_on_line(), Some(runs[2].0));
     assert_eq!(runs[3].1.next_on_line(), None);
     assert_eq!(runs[3].1.word_starts(), &[0, 5, 6]);
+
+    // Contraction spanning the 255-char split ("...acan" | "'t") must not get a bogus break at 't'.
+    let contraction = format!("{}can't", "a".repeat(252));
+    let mut rt_c = Runtime::new(State(contraction.clone()), view, (8000.0, 400.0), Env::new(true, 1.0));
+    rt_c.a11y_activate("Test");
+    rt_c.frame(0.0);
+    let _ = rt_c.a11y_update();
+    assert_run_invariants(&rt_c, "long", &contraction);
+    let tree_c = rt_c.accessibility_tree();
+    let (_, c_runs) = text_runs_for(&tree_c, "long");
+    assert_eq!(c_runs.len(), 2);
+    assert_eq!(c_runs[0].1.value(), Some(format!("{}can", "a".repeat(252)).as_str()));
+    assert_eq!(c_runs[1].1.value(), Some("'t"));
+    assert!(c_runs[0].1.word_starts().is_empty(), "single word chunk 0: {:?}", c_runs[0].1.word_starts());
+    assert!(c_runs[1].1.word_starts().is_empty(), "contraction tail must not break at apostrophe/t: {:?}", c_runs[1].1.word_starts());
+
+    // Spoken-text a11y_replace spanning the 255-char boundary runs before chunking without leaking or splitting.
+    fn rep_view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(8000.0, 400.0).child(
+            text(s.0.as_str()).key("rep").selectable(true).a11y_replace(250..261, "Hidden"),
+        )
+    }
+    let raw_rep = format!("{}secret_word tail", "a".repeat(250));
+    let expected_rep = format!("{}Hidden tail", "a".repeat(250));
+    let mut rt_r = Runtime::new(State(raw_rep), rep_view, (8000.0, 400.0), Env::new(true, 1.0));
+    rt_r.a11y_activate("Test");
+    rt_r.frame(0.0);
+    let _ = rt_r.a11y_update();
+    assert_run_invariants(&rt_r, "rep", &expected_rep);
+    assert_tree_free_of(&rt_r.accessibility_tree(), "secret_word");
+    let tree_r = rt_r.accessibility_tree();
+    let (_, r_runs) = text_runs_for(&tree_r, "rep");
+    assert_eq!(r_runs.len(), 2);
+    for (_, r) in &r_runs {
+        assert!(r.character_lengths().len() <= 255);
+    }
 }
 
 #[test]
@@ -783,6 +819,7 @@ fn grid_rows_300_col_chunks_at_255_without_duplicate_word_starts_and_maps_caret(
     let (node, runs) = text_runs_for(&tree, "term");
     assert_eq!(runs.len(), 3, "300-col row splits into 2 chunks plus 1 chunk for row 1");
     for (idx, (_, run)) in runs.iter().enumerate() {
+        assert_eq!(run.text_direction(), Some(accesskit::TextDirection::LeftToRight));
         let lengths = run.character_lengths();
         assert!(lengths.len() <= 255, "run {idx} exceeded 255 chars: {}", lengths.len());
         assert_eq!(run.character_positions().unwrap().len(), lengths.len());

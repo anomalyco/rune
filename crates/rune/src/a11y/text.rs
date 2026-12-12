@@ -368,6 +368,7 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
         for (ci, l) in row_lines.drain(..emit_len).enumerate() {
             let id = line_id(n.id, first_run + ci);
             let mut run = AkNode::new(Role::TextRun);
+            run.set_text_direction(TextDirection::LeftToRight);
             let bounds = AkRect {
                 x0: round(f64::from(l.rect[0]) + w.shift[0]),
                 y0: round(f64::from(l.rect[1]) + w.shift[1]),
@@ -476,6 +477,10 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
         if n.input.is_none() && (!spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty()) {
             uncopied::strip_lines(pt.text(), spec, &mut lines);
         }
+        lines = runs::chunk_lines(pt.text(), lines);
+        if lines.len() > LINK_BASE as usize - 2 {
+            return None;
+        }
         return Some((Cow::Borrowed(pt.text()), lines));
     }
     let tl = n.text_layout()?;
@@ -523,6 +528,10 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
         if !misspelled.is_empty() {
             lines = spelling::split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
         }
+    }
+    lines = runs::chunk_lines(&content, lines);
+    if lines.len() > (LINK_BASE as usize - 2) {
+        return None;
     }
     Some((content, lines))
 }
