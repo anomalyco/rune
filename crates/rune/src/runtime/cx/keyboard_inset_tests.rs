@@ -460,3 +460,46 @@ fn interactive_mode_fast_downward_flick_dismisses_and_cancelled_touch_restores()
     assert_eq!(rt.keyboard_inset(), 0.0);
     assert!(!rt.state.focused);
 }
+
+#[test]
+fn web_on_drag_dismiss_blurs_without_synthetic_inset_animation_fighting_visual_viewport() {
+    let mut rt = Runtime::new(
+        ChatState {
+            mode: KeyboardDismissMode::OnDrag,
+            draft: TextEdit::new("hello web"),
+            focused: false,
+            rows: 30,
+        },
+        chat_view,
+        (393.0, 852.0),
+        Env::default(),
+    );
+    rt.window_focus(true);
+    _ = rt.frame(0.0);
+    focus_key(&mut rt, "composer");
+    assert!(rt.state.focused);
+    assert!(rt.core_mut().sync_keyboard_inset(312.0));
+    _ = rt.frame(0.0);
+
+    // Web `OnDrag` dismissal (`animate_inset = false`) latches the host dismiss request and blurs
+    // the focused field without starting a synthetic 250 ms animation that would fight live
+    // `visualViewport` samples.
+    rt.core_mut().trigger_keyboard_dismiss_on_drag_with_anim(false);
+    assert!(rt.keyboard_dismiss_requested());
+    assert!(rt.take_keyboard_dismiss_request());
+    assert!(!rt.take_keyboard_dismiss_request());
+    assert!(!rt.core().host.keyboard_inset_animating());
+    assert_eq!(rt.keyboard_inset(), 312.0);
+    assert_eq!(rt.keyboard_inset_target(), 312.0);
+
+    assert!(rt.frame(0.05), "web OnDrag dismiss still commits a frame to blur and sync DOM input");
+    assert!(!rt.state.focused, "web OnDrag dismiss blurs the focused field");
+    assert_eq!(rt.keyboard_inset(), 312.0, "inset stays on live visualViewport value until DOM blur retracts it");
+
+    // Subsequent live `visualViewport` samples drive the inset down smoothly without snapping back.
+    assert!(!rt.core_mut().sync_keyboard_inset(312.0));
+    assert!(rt.core_mut().sync_keyboard_inset(180.0));
+    assert_eq!(rt.keyboard_inset(), 180.0);
+    assert!(rt.core_mut().sync_keyboard_inset(0.0));
+    assert_eq!(rt.keyboard_inset(), 0.0);
+}

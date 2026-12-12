@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::{Cx, El, Env, Runtime, col, el};
+use crate::{Cx, El, Env, Runtime, ScrollSpec, TextEdit, TextStyle, col, el, text_input};
 
 use super::*;
 
@@ -490,4 +490,147 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
         parse_web_visual_viewport(&serde_json::json!([0.0, 100.0, 699.0, -2.0])),
         None
     );
+}
+
+#[test]
+fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_field() {
+    let mut rt = Runtime::new(
+        TextEdit::new("hello"),
+        |e: &TextEdit, _: &mut Cx<TextEdit>| {
+            col()
+                .key("vp")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec::default())
+                .child(el().w_full().h(500.0))
+                .child(
+                    text_input(e, TextStyle::new(14.0, 400.0).lh(20.0))
+                        .key("lower")
+                        .label("Lower")
+                        .w_full()
+                        .h(48.0)
+                        .on_edit(|s: &mut TextEdit| s),
+                )
+                .child(el().w_full().h(400.0))
+        },
+        (390.0, 780.0),
+        Env::default(),
+    );
+    rt.window_focus(true);
+    rt.frame(0.0);
+    let (fx, fy) = rt.find("lower").expect("lower field visible before keyboard opens");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.focused);
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0);
+
+    let mut kb = WebViewportKeyboard::default();
+    let init = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, true),
+    );
+    assert!(!init.caret_follow);
+
+    // Android `resizes-content` keyboard opens (780 -> 460) while `100lvh` also shrinks (844 -> 460):
+    // `apply_web_viewport` must request `caret_follow` even though `keyboard_inset == 0` and
+    // `has_visual_band == false`.
+    rt.set_viewport((390.0, 460.0), 1.0);
+    let opened = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, true),
+    );
+    assert!(opened.caret_follow, "resizes-content activation must request caret_follow");
+    assert!(opened.needs_frame);
+    assert!(!opened.has_visual_band);
+    rt.frame(1.0 / 60.0);
+    let y_after_open = rt.scroll_offset_f64("vp").unwrap().1;
+    assert!(
+        y_after_open > 80.0,
+        "focused lower field must scroll into view above 460 pt viewport, got y={y_after_open}"
+    );
+
+    // Emoji panel grows the `resizes-content` keyboard further (460 -> 410): must follow caret again.
+    rt.set_viewport((390.0, 410.0), 1.0);
+    let emoji = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 410.0, 410.0, Some([0.0, 410.0, 410.0]), true, true),
+    );
+    assert!(emoji.caret_follow, "further resizes-content shrink must request caret_follow");
+    rt.frame(1.0 / 60.0);
+    let y_after_emoji = rt.scroll_offset_f64("vp").unwrap().1;
+    assert!(
+        y_after_emoji > y_after_open + 30.0,
+        "emoji panel shrink must scroll caret further into view: {y_after_open} -> {y_after_emoji}"
+    );
+
+    // Steady tick at 410 and keyboard close (410 -> 780) must NOT spuriously request caret_follow.
+    let steady = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 410.0, 410.0, Some([0.0, 410.0, 410.0]), true, true),
+    );
+    assert!(!steady.caret_follow);
+
+    rt.set_viewport((390.0, 780.0), 1.0);
+    let closed = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, true),
+    );
+    assert!(!closed.caret_follow);
+}
+
+#[test]
+fn should_follow_caret_on_surface_resize_tracks_focused_viewport_shrinks() {
+    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, false, true));
+    assert!(!should_follow_caret_on_surface_resize(780.0, 460.0, false, false));
+    assert!(should_follow_caret_on_surface_resize(780.0, 460.0, true, true));
+    assert!(should_follow_caret_on_surface_resize(780.0, 460.0, true, false));
+    assert!(!should_follow_caret_on_surface_resize(780.0, 779.5, true, true));
+    assert!(!should_follow_caret_on_surface_resize(460.0, 780.0, true, true));
+    assert!(!should_follow_caret_on_surface_resize(460.0, 460.0, true, true));
+    assert!(should_follow_caret_on_surface_resize(0.0, 460.0, true, true));
+    assert!(!should_follow_caret_on_surface_resize(0.0, 460.0, true, false));
+    assert!(!should_follow_caret_on_surface_resize(780.0, 0.0, true, true));
+    assert!(!should_follow_caret_on_surface_resize(f32::NAN, 460.0, true, true));
+}
+
+#[test]
+fn overlay_keyboard_growth_sets_caret_follow_in_applied_result() {
+    let (mut rt, _, _) = mobile_runtime((390.0, 699.0));
+    let mut kb = WebViewportKeyboard::default();
+    rt.frame(0.0);
+
+    let init = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([0.0, 699.0, 699.0]), true, true),
+    );
+    assert!(!init.caret_follow);
+
+    let open = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 800.0, Some([0.0, 389.0, 699.0]), true, true),
+    );
+    assert!(open.caret_follow, "overlay keyboard growth must flag caret_follow regardless of lvh");
+    assert!(open.has_visual_band);
+
+    let taller = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 800.0, Some([0.0, 362.0, 699.0]), true, true),
+    );
+    assert!(taller.caret_follow);
+
+    let dismissed = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([0.0, 699.0, 699.0]), true, false),
+    );
+    assert!(!dismissed.caret_follow);
 }

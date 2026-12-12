@@ -68,6 +68,9 @@ pub(crate) struct WebViewportApplied {
     pub(crate) needs_frame: bool,
     /// True when an overlay visual band is active (used to follow caret while focused).
     pub(crate) has_visual_band: bool,
+    /// True when keyboard occlusion grew or the viewport shrank while focused so `caret_follow`
+    /// was requested for the next frame.
+    pub(crate) caret_follow: bool,
 }
 
 /// State machine tracking a full-window web canvas's pre-keyboard reference height.
@@ -83,10 +86,10 @@ pub(crate) enum WebViewportKeyboard {
     /// shrinks below `baseline_h - EPS` while still unfocused (e.g. split-screen or DevTools
     /// height shrink whose `100lvh` update trailed `innerHeight`), returns immediately to
     /// [`Self::Baseline`]. Promotes to [`Self::KeyboardResized`] once a text field gains focus.
-    KeyboardResizedUnfocused { width: f32, baseline_h: f32 },
+    KeyboardResizedUnfocused { width: f32, baseline_h: f32, last_h: f32 },
     /// Browser shrank `window.innerHeight` (`resizes-content`) for the software keyboard while
     /// preserving `width`.
-    KeyboardResized { width: f32, baseline_h: f32 },
+    KeyboardResized { width: f32, baseline_h: f32, last_h: f32 },
 }
 
 impl WebViewportKeyboard {
@@ -145,10 +148,10 @@ impl WebViewportKeyboard {
                     let shrink = height - layout_h;
                     let lvh_stable = sample.large_h.is_finite() && sample.large_h >= height - EPS;
                     if sample.text_focused && shrink >= MIN_RESIZE_KB_FOCUSED {
-                        *self = Self::KeyboardResized { width, baseline_h: height };
+                        *self = Self::KeyboardResized { width, baseline_h: height, last_h: layout_h };
                         (Some((layout_w, height)), true)
                     } else if !sample.text_focused && lvh_stable && shrink >= MIN_RESIZE_KB_UNFOCUSED_LVH {
-                        *self = Self::KeyboardResizedUnfocused { width, baseline_h: height };
+                        *self = Self::KeyboardResizedUnfocused { width, baseline_h: height, last_h: layout_h };
                         (Some((layout_w, height)), true)
                     } else if sample.text_focused {
                         // Hold the pre-keyboard baseline while an animated `resizes-content`
@@ -160,7 +163,7 @@ impl WebViewportKeyboard {
                     }
                 }
             }
-            Self::KeyboardResizedUnfocused { width, baseline_h } => {
+            Self::KeyboardResizedUnfocused { width, baseline_h, .. } => {
                 let lvh_shrunk = sample.large_h.is_finite()
                     && sample.large_h > 0.0
                     && sample.large_h < baseline_h - EPS;
@@ -172,16 +175,19 @@ impl WebViewportKeyboard {
                     (None, false)
                 } else {
                     if sample.text_focused {
-                        *self = Self::KeyboardResized { width, baseline_h };
+                        *self = Self::KeyboardResized { width, baseline_h, last_h: layout_h };
+                    } else {
+                        *self = Self::KeyboardResizedUnfocused { width, baseline_h, last_h: layout_h };
                     }
                     (Some((layout_w, baseline_h)), true)
                 }
             }
-            Self::KeyboardResized { width, baseline_h } => {
+            Self::KeyboardResized { width, baseline_h, .. } => {
                 if (layout_w - width).abs() > EPS || layout_h >= baseline_h - RESIZE_KB_CLOSE_THRESHOLD {
                     *self = Self::Baseline { width: layout_w, height: layout_h };
                     (None, false)
                 } else {
+                    *self = Self::KeyboardResized { width, baseline_h, last_h: layout_h };
                     (Some((layout_w, baseline_h)), true)
                 }
             }
@@ -195,12 +201,28 @@ impl WebViewportKeyboard {
         }
     }
 
+    /// Whether the state machine currently classifies the host viewport as shrunk for a
+    /// `resizes-content` software keyboard.
+    pub(crate) fn is_keyboard_resized(&self) -> bool {
+        matches!(*self, Self::KeyboardResized { .. } | Self::KeyboardResizedUnfocused { .. })
+    }
+
+    /// Last observed layout viewport height in CSS points, if initialized.
+    pub(crate) fn last_layout_height(&self) -> Option<f32> {
+        match *self {
+            Self::Unset => None,
+            Self::Baseline { height, .. } => Some(height),
+            Self::KeyboardResizedUnfocused { last_h, .. }
+            | Self::KeyboardResized { last_h, .. } => Some(last_h),
+        }
+    }
+
     /// Invalidates an active [`Self::KeyboardResized`] baseline immediately when the canvas
     /// surface rotates (width changes) or expands back before the DOM `resize` event arrives.
     /// Returns `true` when the runtime's resized-viewport override should be cleared.
     pub(crate) fn on_surface_resize(&mut self, width: f32, height: f32) -> bool {
-        let (Self::KeyboardResized { width: base_w, baseline_h }
-        | Self::KeyboardResizedUnfocused { width: base_w, baseline_h }) = *self
+        let (Self::KeyboardResized { width: base_w, baseline_h, .. }
+        | Self::KeyboardResizedUnfocused { width: base_w, baseline_h, .. }) = *self
         else {
             return false;
         };
@@ -291,6 +313,21 @@ pub(crate) fn parse_web_visual_viewport(value: &serde_json::Value) -> Option<Web
     resolve_scaled_visual_viewport(top, bottom, layout_h, scale)
 }
 
+/// Whether a host surface resize from `prev_h` to `next_h` (logical window points) should request
+/// `caret_follow` so a focused text field scrolls above a `resizes-content` virtual keyboard or
+/// shrunken viewport.
+pub(crate) fn should_follow_caret_on_surface_resize(
+    prev_h: f32,
+    next_h: f32,
+    text_focused: bool,
+    keyboard_resizes_viewport: bool,
+) -> bool {
+    if !text_focused || !prev_h.is_finite() || !next_h.is_finite() || next_h <= 0.0 {
+        return false;
+    }
+    next_h < prev_h - EPS || (keyboard_resizes_viewport && prev_h <= EPS)
+}
+
 /// Steps `kb` and pushes the resulting viewport geometry into `rt`.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn apply_web_viewport(
@@ -298,16 +335,33 @@ pub(crate) fn apply_web_viewport(
     kb: &mut WebViewportKeyboard,
     sample: WebViewportSample,
 ) -> WebViewportApplied {
+    let prev_inset = rt.keyboard_inset();
+    let prev_resizes = kb.is_keyboard_resized();
+    let prev_h = kb.last_layout_height();
+    let sample_h = sample.visual.map_or(sample.layout_h, |[_, _, lh]| lh);
     let res = kb.step(sample);
+    let next_h = kb.last_layout_height();
     let kb_changed = rt.sync_keyboard_inset(res.keyboard_inset);
     let metrics_dirtied = rt.sync_web_viewport_metrics(
         res.visual_viewport_y,
         res.unoccluded_size,
         res.keyboard_resizes_viewport,
     );
+    let inset_grew = res.keyboard_inset > prev_inset + EPS;
+    let viewport_shrank = !sample.embedded
+        && next_h.is_some()
+        && prev_h.is_some_and(|p| sample_h.is_finite() && sample_h > 0.0 && sample_h < p - EPS);
+    let resizes_activated_or_shrank =
+        res.keyboard_resizes_viewport && (!prev_resizes || viewport_shrank);
+    let caret_follow = inset_grew
+        || (sample.text_focused && (resizes_activated_or_shrank || viewport_shrank));
+    if caret_follow {
+        rt.request_caret_follow();
+    }
     WebViewportApplied {
-        needs_frame: kb_changed || metrics_dirtied,
+        needs_frame: kb_changed || metrics_dirtied || caret_follow,
         has_visual_band: res.visual_viewport_y.is_some(),
+        caret_follow,
     }
 }
 

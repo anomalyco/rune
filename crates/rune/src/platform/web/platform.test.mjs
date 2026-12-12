@@ -2077,8 +2077,8 @@ test('watchDocumentFonts notifies on external CSS font loads, ignores Rune addFo
     }
 });
 
-test('viewport propagates 200% root font-size changes on resize, visualViewport, and visibility return at 320px narrow width', async () => {
-    const { doc, win, body, visualViewport, rootStyle } = installDom({ width: 320, height: 568, rootFontSize: '16px' });
+test('viewport propagates 200% root font-size changes on resize, ResizeObserver, and visibility return at 320px narrow width', async () => {
+    const { doc, win, body, visualViewport, observers, rootStyle } = installDom({ width: 320, height: 568, rootFontSize: '16px' });
     const canvas = doc.createElement('canvas');
     body.append(canvas);
     const events = [];
@@ -2093,13 +2093,20 @@ test('viewport propagates 200% root font-size changes on resize, visualViewport,
     win.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 2 }]);
 
-    // Pinch-zoom to 2x at 320px reports scale alongside visual band (Rust filters pure pinch-zoom) and catches font-size changes.
+    // Pinch-zoom to 2x at 320px reports scale alongside visual band without redundant documentElement
+    // font-size reads on the visualViewport hot path; textScaleObserver observes the 10rem probe.
     events.length = 0;
     rootStyle.fontSize = '24px';
     visualViewport.scale = 2;
     visualViewport.dispatchEvent({ type: 'resize' });
-    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), []);
     assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [[0, 568, 568, 2]]);
+
+    const textScaleProbe = body.children.find(el => el.style.cssText.includes('width:10rem'));
+    const textScaleObs = observers.find(o => o.targets.has(textScaleProbe));
+    assert.ok(textScaleObs, 'viewport must observe the 10rem text-scale probe');
+    textScaleObs.trigger();
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
 
     // Returning from background tab catches root font-size changes made in browser settings.
     events.length = 0;
@@ -2611,7 +2618,7 @@ test('viewport emits clock_change on visibilitychange resume after timezone chan
 
     try {
         const events = [];
-        const dispose = viewport(doc.createElement('canvas'), (raw) => events.push(JSON.parse(raw)), false);
+        const dispose = platform.viewport(doc.createElement('canvas'), (raw) => events.push(JSON.parse(raw)), false);
         await Promise.resolve();
         events.length = 0;
 
@@ -2716,6 +2723,139 @@ test('writeStaticSnapshot, readStaticSnapshot, and clearStaticSnapshot round-tri
         else delete globalThis.localStorage;
     }
 });
+test('viewport coalesces visualViewport resize and scroll bursts into one rAF pass without redundant style reads and cancels on dispose', async () => {
+    const { doc, win, body, documentElement, visualViewport, observers, rootStyle } = installDom({
+        width: 390,
+        height: 844,
+        rootFontSize: '16px',
+    });
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    let nextRafId = 1;
+    const rafQueue = new Map();
+    const cancelledRafIds = [];
+    const flushRaf = () => {
+        const entries = [...rafQueue.entries()];
+        rafQueue.clear();
+        for (const [, cb] of entries) cb(16);
+    };
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+        value: (cb) => {
+            const id = nextRafId++;
+            rafQueue.set(id, cb);
+            return id;
+        },
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+        value: (id) => {
+            cancelledRafIds.push(id);
+            rafQueue.delete(id);
+        },
+        configurable: true,
+    });
+
+    const insetStyle = { paddingTop: '47', paddingRight: '0', paddingBottom: '34', paddingLeft: '0' };
+    let rootFontReads = 0;
+    let probeStyleReads = 0;
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: (el) => {
+            if (el === documentElement) {
+                rootFontReads++;
+                return rootStyle;
+            }
+            probeStyleReads++;
+            return insetStyle;
+        },
+        configurable: true,
+    });
+
+    try {
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const events = [];
+        const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+        await Promise.resolve();
+        assert.equal(events.length, 1);
+        assert.equal(events[0].kind, 'init');
+        assert.deepEqual(events[0].insets, [47, 0, 34, 0]);
+
+        // Reset counters after startup snapshot: a burst of visualViewport resize + scroll events
+        // within one frame coalesces into a single rAF with zero getComputedStyle calls.
+        events.length = 0;
+        rootFontReads = 0;
+        probeStyleReads = 0;
+        visualViewport.height = 500;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        visualViewport.offsetTop = 10;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+        visualViewport.height = 389;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        visualViewport.offsetTop = 24;
+        visualViewport.height = 362;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+
+        assert.equal(events.length, 0, 'visualViewport burst must wait for the coalesced rAF');
+        assert.equal(rafQueue.size, 1, 'multiple resize+scroll events share one pending rAF');
+        assert.equal(rootFontReads, 0);
+        assert.equal(probeStyleReads, 0);
+
+        flushRaf();
+        assert.equal(events.length, 1, 'coalesced rAF emits one viewport snapshot');
+        assert.equal(events[0].kind, 'viewport');
+        assert.deepEqual(events[0].visual, [24, 386, 844]);
+        assert.deepEqual(events[0].insets, [47, 0, 34, 0]);
+        assert.equal(rootFontReads, 0, 'visualViewport hot path must not re-read documentElement.fontSize');
+        assert.equal(probeStyleReads, 0, 'visualViewport hot path must reuse cached safe-area insets');
+
+        // Safe-area ResizeObserver refreshes probe insets on demand.
+        const probe = body.children.find(el => el.style.cssText.includes('safe-area-inset-top'));
+        const insetsObs = observers.find(o => o.targets.has(probe));
+        assert.ok(insetsObs, 'viewport must observe the safe-area probe');
+        events.length = 0;
+        insetStyle.paddingBottom = '0';
+        insetsObs.trigger();
+        assert.equal(probeStyleReads, 1);
+        assert.equal(rootFontReads, 0);
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0].insets, [47, 0, 0, 0]);
+
+        // window.resize cancels any queued visualViewport rAF and flushes immediately with fresh
+        // insets and root font-size check (no duplicate event when rAF runs).
+        events.length = 0;
+        visualViewport.offsetTop = 0;
+        visualViewport.height = 844;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+        assert.equal(rafQueue.size, 1);
+        const cancelledBeforeResize = cancelledRafIds.length;
+        insetStyle.paddingTop = '20';
+        win.dispatchEvent({ type: 'resize' });
+        assert.equal(rafQueue.size, 0, 'window.resize cancels pending visualViewport rAF');
+        assert.equal(cancelledRafIds.length, cancelledBeforeResize + 1);
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0].insets, [20, 0, 0, 0]);
+        flushRaf();
+        assert.equal(events.length, 1);
+
+        // dispose() cancels any pending visualViewport rAF and suppresses further callbacks.
+        events.length = 0;
+        visualViewport.height = 400;
+        visualViewport.dispatchEvent({ type: 'resize' });
+        assert.equal(rafQueue.size, 1);
+        const cancelledBeforeDispose = cancelledRafIds.length;
+        dispose();
+        assert.equal(rafQueue.size, 0, 'dispose cancels pending visualViewport rAF');
+        assert.equal(cancelledRafIds.length, cancelledBeforeDispose + 1);
+        flushRaf();
+        assert.equal(events.length, 0);
+    } finally {
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+    }
+});
+
 test('disposeAllViewports detaches active viewport listeners idempotently', () => {
     const { doc, win } = installDom({ width: 800, height: 600 });
     const events = [];

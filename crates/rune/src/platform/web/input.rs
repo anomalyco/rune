@@ -283,8 +283,9 @@ impl Running {
         if self.sync_focused_in_canvas_input(focus) { return; }
         self.input.sync_rune_focus_state(web_math::focus_policy::has_rune_focus(self.app.rt()));
         self.sync_touch_hold();
+        let dismiss_keyboard = self.app.rt_mut().take_keyboard_dismiss_request();
         let (reset, caret) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
-        if reset {
+        if reset || dismiss_keyboard {
             cancel_ime(&self.input.handle);
         }
         // The page's text field sits at the caret in window points, so an input method's
@@ -296,9 +297,16 @@ impl Running {
         // While a finger is still down, wait for the touch release (`TouchPhase::Ended`, which
         // calls `sync_input(true)` inside the `touchend` gesture) instead of focusing the hidden
         // input prematurely from a mid-tap `requestAnimationFrame` outside any user gesture.
-        let defer_touch_sync = !focus && self.app.rt().touching();
-        if !defer_touch_sync && (self.app.rt().web_context(&mut self.input.mirror) || reset) {
+        // An explicit scroll-drag keyboard dismissal (`KeyboardDismissMode`) bypasses deferral and
+        // clears the mirror immediately so `bridge.js` blurs the active hidden input proxy.
+        if dismiss_keyboard {
+            self.input.mirror = Default::default();
             self.input.sync_mirror();
+        } else {
+            let defer_touch_sync = !focus && self.app.rt().touching();
+            if !defer_touch_sync && (self.app.rt().web_context(&mut self.input.mirror) || reset) {
+                self.input.sync_mirror();
+            }
         }
         let next_stamp = match self.app.rt().web_copy_stamp() {
             Some(rev) => CopyStamp::Active { owner: CopyOwner::Main, rev },
@@ -372,7 +380,7 @@ impl Running {
             }
             self.input.scroll_x = next;
         }
-        if focus && !matches!(self.app.rt().native_view_focus_owner(), crate::native_view::focus::KeyboardOwner::Hosted { .. }) {
+        if focus && !dismiss_keyboard && !matches!(self.app.rt().native_view_focus_owner(), crate::native_view::focus::KeyboardOwner::Hosted { .. }) {
             activate(&self.input.handle);
         }
         self.sync_pointer_lock();
@@ -409,7 +417,16 @@ impl Running {
     }
 
     pub(super) fn set_surface_viewport(&mut self, viewport: (f32, f32), scale: f32) {
+        let prev_h = self.app.rt().window_viewport().1;
         self.app.rt_mut().set_viewport(viewport, scale); self.in_canvas.manager.set_canvas_size(viewport, scale);
         if self.input.viewport_kb.on_surface_resize(viewport.0, viewport.1) { self.app.rt_mut().clear_web_resized_viewport(); }
+        if web_math::viewport_keyboard::should_follow_caret_on_surface_resize(
+            prev_h,
+            viewport.1,
+            self.app.rt().web_has_text_proxy_focus(),
+            self.input.viewport_kb.is_keyboard_resized(),
+        ) {
+            self.app.rt_mut().request_caret_follow();
+        }
     }
 }
