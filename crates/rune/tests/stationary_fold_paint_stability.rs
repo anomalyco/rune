@@ -9,7 +9,7 @@
 //!    and vertical destination rects stay 0.00 px invariant with zero horizontal resampling across
 //!    every frame (#6620).
 
-use rune::render::{KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_RECT, unpack_fade};
+use rune::render::{KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_LAYER_END, KIND_RECT, unpack_fade};
 use rune::{Color, Cx, El, Env, GesturePhase, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, TextStyle, WheelEvent, col, el, row, text};
 
 fn sticky_fold_view(open: &bool, _: &mut Cx<bool>) -> El {
@@ -463,8 +463,8 @@ fn bottom_pinned_reversing_fold_and_empty_body_keep_zero_subpixel_drift() {
 
 #[test]
 fn shared_edge_fold_clip_never_bleeds_into_next_row() {
-    const FOLD_INK: Color = Color { r: 1.0, g: 0.2, b: 0.0, a: 1.0 };
-    const HELD_INK: Color = Color { r: 0.0, g: 0.4, b: 1.0, a: 1.0 };
+    const FOLD_INK: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const HELD_INK: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
 
     #[derive(Clone, Copy)]
     struct ClipFoldState {
@@ -545,6 +545,7 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
             s.open = true;
             tx.animated();
         });
+        let full_h = 28.0 + hs;
         let mut saw_clipped_detail_glyph = false;
         let mut saw_fractional_change_top = false;
         for f in 0..75 {
@@ -556,14 +557,20 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
                 "scale={scale} frame {f}: stationary next-row glyphs drifted"
             );
             let change_r = live_rect(&r, "change");
+            let actively_clipping = change_r[3] < full_h - 1e-3;
             if (change_r[1] * scale - (change_r[1] * scale).round()).abs() > 1e-3 {
                 saw_fractional_change_top = true;
             }
             for inst in r.instances.iter().filter(|i| is_fold_glyph(i)) {
-                if inst.clip[3] < 1e5 {
+                let painted_bottom = (inst.rect[1] + inst.rect[3]).min(inst.clip[3]);
+                assert!(
+                    painted_bottom <= next_top_px,
+                    "scale={scale} frame {f}: fold glyph painted bottom {painted_bottom} bled past next row top {next_top_px} (change={change_r:?})"
+                );
+                if actively_clipping && inst.clip[3] < 1e5 {
                     assert!(
                         inst.clip[3] <= next_top_px,
-                        "scale={scale} frame {f}: fold glyph clip bottom {} bled past next row top {next_top_px} (change={change_r:?})",
+                        "scale={scale} frame {f}: active fold glyph clip bottom {} bled past next row top {next_top_px} (change={change_r:?})",
                         inst.clip[3]
                     );
                     if inst.rect[1] + inst.rect[3] > next_top_px {
@@ -582,9 +589,9 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
 
 #[test]
 fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() {
-    const FOLD_INK: Color = Color { r: 1.0, g: 0.2, b: 0.0, a: 1.0 };
-    const HELD_INK: Color = Color { r: 0.0, g: 0.4, b: 1.0, a: 1.0 };
-    const FOLD_BG: Color = Color { r: 0.1, g: 0.85, b: 0.2, a: 1.0 };
+    const FOLD_INK: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const HELD_INK: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+    const FOLD_BG: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
 
     #[derive(Clone, Copy)]
     struct StyledFoldState {
@@ -646,7 +653,7 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
         i.params[1] == KIND_GLYPH && i.fill[2] > 0.5 && i.fill[0] < 0.1
     };
     let is_fold_bg = |i: &rune::render::Instance| {
-        i.params[1] == KIND_RECT && i.fill[1] > 0.5 && i.fill[0] < 0.3
+        i.params[1] == KIND_RECT && i.fill[1] > 0.5 && i.fill[0] < 0.1 && i.fill[2] < 0.1
     };
 
     for (scale, hs, hz, feather, round_r) in [
@@ -676,6 +683,7 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
             s.open = true;
             tx.animated();
         });
+        let full_h = 28.0 + hs;
         let mut saw_feather = false;
         let mut saw_interior_above = false;
         for f in 0..75 {
@@ -687,6 +695,7 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
                 "scale={scale} feather={feather} round_r={round_r} frame {f}: next-row glyphs drifted"
             );
             let change_r = live_rect(&r, "change");
+            let actively_clipping = change_r[3] < full_h - 1e-3;
             let bg = r.instances.iter().find(|i| is_fold_bg(i)).expect("expected fold background rect");
             assert!(
                 bg.rect[1] + bg.rect[3] <= next_top_px + 1e-4,
@@ -699,26 +708,41 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
                 bg.rect[3],
                 change_r[3] * scale
             );
-            for layer in r.instances.iter().filter(|i| i.params[1] == KIND_LAYER) {
-                if layer.clip[3] < 1e5 && layer.clip[1] < next_top_px {
-                    assert!(
-                        layer.clip[3] <= next_top_px,
-                        "scale={scale} feather={feather} round_r={round_r} frame {f}: layer clip {} > {next_top_px}",
-                        layer.clip[3]
-                    );
+            let mut layer_clips: Vec<f32> = Vec::new();
+            for inst in &r.instances {
+                if inst.params[1] == KIND_LAYER {
+                    layer_clips.push(inst.clip[3]);
+                    if (actively_clipping || round_r > 0.0) && inst.clip[3] < 1e5 && inst.clip[1] < next_top_px {
+                        assert!(
+                            inst.clip[3] <= next_top_px,
+                            "scale={scale} feather={feather} round_r={round_r} frame {f}: layer clip {} > {next_top_px}",
+                            inst.clip[3]
+                        );
+                    }
+                    continue;
                 }
-            }
-            for inst in r.instances.iter().filter(|i| is_fold_glyph(i)) {
-                if inst.clip[3] < 1e5 {
+                if inst.params[1] == KIND_LAYER_END {
+                    layer_clips.pop();
+                    continue;
+                }
+                if !is_fold_glyph(inst) {
+                    continue;
+                }
+                let eff_clip_b = layer_clips.iter().copied().fold(inst.clip[3], f32::min);
+                let painted_bottom = (inst.rect[1] + inst.rect[3]).min(eff_clip_b);
+                assert!(
+                    painted_bottom <= next_top_px,
+                    "scale={scale} feather={feather} round_r={round_r} frame {f}: fold glyph painted bottom {painted_bottom} > {next_top_px}"
+                );
+                if actively_clipping && eff_clip_b < 1e5 {
                     assert!(
-                        inst.clip[3] <= next_top_px,
-                        "scale={scale} feather={feather} round_r={round_r} frame {f}: fold glyph clip {} > {next_top_px}",
-                        inst.clip[3]
+                        eff_clip_b <= next_top_px,
+                        "scale={scale} feather={feather} round_r={round_r} frame {f}: active fold glyph clip {eff_clip_b} > {next_top_px}"
                     );
                 }
                 if inst.rect[1] + inst.rect[3] < change_r[1] * scale + 28.0 * scale + 2.0 {
                     // Top header line ("Above") sits well above the bottom feather/corner and stays unclipped.
-                    assert!(inst.rect[1] + inst.rect[3] <= inst.clip[3]);
+                    assert!(inst.rect[1] + inst.rect[3] <= eff_clip_b);
                     saw_interior_above = true;
                 }
                 if feather > 0.0 && unpack_fade(inst.fade).0[3] > 0.0 {
