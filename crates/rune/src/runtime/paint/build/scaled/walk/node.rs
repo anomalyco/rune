@@ -318,7 +318,7 @@ impl RuntimeCore {
                 o: o * hairline_alpha,
                 base_own: 1.0, hairline_alpha, effective_opacity, base_opacity,
                 draw: p.draw,
-                m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                m, clip, hit_clip, fade, fade_origin, rounded, vp, pressed, press_to, loop_value, blur_hole,
                 effect_emitted, cover, scale_motion, scale_lands_at_one: false,
                 snap_rest: None,
                 next, default_ring: pass.default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: true,
@@ -438,6 +438,7 @@ impl RuntimeCore {
             }
             inherit_fade(&mut fade, &mut fade_origin, clip, r, fea);
         }
+        paint_content::clip::trim_round_mask(&mut clip, &mut rounded, false);
 
         let n = &self.tree.nodes[i];
         let mut dy = pinh.dy;
