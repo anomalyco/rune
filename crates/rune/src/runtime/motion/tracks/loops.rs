@@ -214,6 +214,7 @@ impl MotionState {
             }
             let now = scene.store().node_time(*id);
             if let Some([x, y]) = track.offset(now, reduced_motion) {
+                let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
                 let offset = rune_motion::Vec2::new(x * n.local.w, y * n.local.h);
                 if scene.get(*id, prop::OFFSET) != Some(offset) {
                     scene.set(*id, prop::OFFSET, offset);

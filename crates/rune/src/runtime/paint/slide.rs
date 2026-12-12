@@ -606,6 +606,7 @@ impl paint_state::PaintState {
                 return Err("a slide dwelling");
             }
             let [x, y] = motion.loop_offset(n.id, time, reduced_motion).ok_or("a slide stopped")?;
+            let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
             Ok([x * n.local.w, y * n.local.h])
         };
         let count = self.keep.cycles.slides.len();
