@@ -33,7 +33,11 @@ pub(crate) fn unit(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
 
 /// A rectangle with corners of radius `r`, as a polygon.
 pub(crate) fn rounded_rect(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Vec<[f32; 2]> {
-    let r = r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+    let r = if r.is_finite() {
+        r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
     if r < 0.5 {
         return vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     }

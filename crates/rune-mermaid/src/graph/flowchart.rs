@@ -6,7 +6,7 @@ use rune::Color;
 
 use crate::canvas::parts::Names;
 use crate::canvas::{Canvas, Scene, measure_balanced};
-use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, layered_canvas, node_size};
+use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, layered_canvas_with_rect_radius, node_size};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::layout::layered::Spacing;
 use crate::{
@@ -342,7 +342,7 @@ impl Parser {
     }
 }
 
-const SPACING: Spacing = Spacing { node: 36.0, rank: 44.0, cluster: 14.0 };
+const CLUSTER_SPACING: f32 = 14.0;
 
 pub(crate) fn draw(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
     draw_canvas(f, paint, hover)?.finish_fit(paint)
@@ -350,17 +350,37 @@ pub(crate) fn draw(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Hover, Co
 
 /// `f` drawn at full size, before [`Canvas::finish`].
 pub(crate) fn draw_canvas(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Canvas> {
+    let geom = paint.flowchart;
     let nodes: Vec<DrawNode> = f
         .nodes
         .iter()
         .map(|n| {
             let label = measure_balanced(&n.label, paint.font);
-            DrawNode::Shape { shape: n.shape, size: node_size(n.shape, label.size), label, cluster: n.cluster, style: n.style }
+            let size = if n.shape == NodeShape::Rect {
+                [
+                    (label.size[0] + 2.0 * geom.rect_padding[0]).max(geom.rect_min_size[0]),
+                    (label.size[1] + 2.0 * geom.rect_padding[1]).max(geom.rect_min_size[1]),
+                ]
+            } else {
+                node_size(n.shape, label.size)
+            };
+            DrawNode::Shape { shape: n.shape, size, label, cluster: n.cluster, style: n.style }
         })
         .collect();
     let clusters: Vec<ClusterSpec> = f.subgraphs.iter().map(|s| ClusterSpec { title: s.title.clone(), parent: s.parent }).collect();
     let names = names(f);
-    let mut c = layered_canvas(f.dir, &nodes, &names.nodes, &f.edges, &clusters, &SPACING, paint, hover)?;
+    let spacing = Spacing { node: geom.node_spacing, rank: geom.rank_spacing, cluster: CLUSTER_SPACING };
+    let mut c = layered_canvas_with_rect_radius(
+        f.dir,
+        &nodes,
+        &names.nodes,
+        &f.edges,
+        &clusters,
+        &spacing,
+        paint,
+        hover,
+        geom.rect_radius,
+    )?;
     c.names = names;
     Some(c)
 }

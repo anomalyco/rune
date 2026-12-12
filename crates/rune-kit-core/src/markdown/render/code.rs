@@ -360,7 +360,7 @@ impl Renderer<'_> {
                     true,
                     crate::mermaid::diagram(
                         lines,
-                        &self.s.diagram,
+                        self.s,
                         crate::mermaid::FenceState { streaming: self.streaming, open },
                         fence,
                     ),

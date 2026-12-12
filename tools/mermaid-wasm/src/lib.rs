@@ -62,7 +62,7 @@ pub(crate) use sheet::{
     EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec,
     parse_edge_style_props, parse_px, parse_style_props,
 };
-pub use style::DiagramStyle;
+pub use style::{DiagramStyle, FlowchartGeometry};
 pub(crate) use style::{MAX_DEPTH, MAX_ITEMS, MAX_ITEMS_CEILING};
 pub(crate) use syntax::{Cur, clean, clean_quoted, keyword, parse_title_rest, statements, word};
 

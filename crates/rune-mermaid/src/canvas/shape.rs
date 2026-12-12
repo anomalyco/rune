@@ -153,6 +153,7 @@ impl NodeShape {
 }
 
 const PAD: [f32; 2] = [28.0, 16.0];
+pub(crate) const RECT_RADIUS: f32 = crate::style::FLOWCHART_RECT_RADIUS;
 pub(super) const GLYPH: f32 = 32.0;
 /// How far a stacked shape's back copies sit up and to the right.
 pub(super) const STACK: f32 = 5.0;
@@ -330,10 +331,15 @@ fn glyph_box(c: [f32; 2], s: [f32; 2]) -> (f32, f32, f32, f32) {
 }
 
 pub(crate) fn outline(shape: NodeShape, c: [f32; 2], s: [f32; 2]) -> Vec<[f32; 2]> {
+    outline_with_radius(shape, c, s, RECT_RADIUS)
+}
+
+pub(crate) fn outline_with_radius(shape: NodeShape, c: [f32; 2], s: [f32; 2], rect_radius: f32) -> Vec<[f32; 2]> {
     let (x0, y0, x1, y1) = bounds(c, s);
     let (h, cy) = (s[1], c[1]);
     match shape {
-        S::Rect | S::Subroutine | S::DividedRect | S::LinedRect | S::WindowPane | S::TaggedRect => rounded_rect(x0, y0, x1, y1, 3.0),
+        S::Rect => rounded_rect(x0, y0, x1, y1, rect_radius),
+        S::Subroutine | S::DividedRect | S::LinedRect | S::WindowPane | S::TaggedRect => rounded_rect(x0, y0, x1, y1, RECT_RADIUS),
         S::Round => rounded_rect(x0, y0, x1, y1, 10.0),
         S::Stadium => rounded_rect(x0, y0, x1, y1, h / 2.0),
         S::Circle | S::DoubleCircle | S::SmallCircle | S::FilledCircle | S::FramedCircle | S::CrossedCircle => {
@@ -423,7 +429,21 @@ fn lid(fill: Color, paint: &DiagramStyle) -> Color {
     super::over_color(paint.text.alpha(0.06), fill)
 }
 
+#[allow(clippy::too_many_arguments, reason = "one node's whole drawing")]
 pub(crate) fn draw(
+    c: &mut Canvas,
+    shape: NodeShape,
+    label: &Measured,
+    ctr: [f32; 2],
+    size: [f32; 2],
+    colors: [Color; 3],
+    paint: &DiagramStyle,
+) {
+    draw_with_radius(c, shape, label, ctr, size, colors, paint, RECT_RADIUS);
+}
+
+#[allow(clippy::too_many_arguments, reason = "one node's whole drawing")]
+pub(crate) fn draw_with_radius(
     c: &mut Canvas,
     shape: NodeShape,
     label: &Measured,
@@ -431,11 +451,17 @@ pub(crate) fn draw(
     size: [f32; 2],
     [fill, border, text]: [Color; 3],
     paint: &DiagramStyle,
+    rect_radius: f32,
 ) {
     let (x0, y0, x1, y1) = bounds(ctr, size);
     let h = size[1];
     let line = |c: &mut Canvas, pts: Vec<[f32; 2]>| c.stroke(pts, false, 1.0, border);
-    let curve = || paint.analytic_fills.then(|| super::curves::node_fill(shape, ctr, size)).flatten();
+    let curve = || {
+        paint
+            .analytic_fills
+            .then(|| super::curves::node_fill_with_radius(shape, ctr, size, rect_radius))
+            .flatten()
+    };
     let mut at = ctr;
     match shape {
         S::Text => {}
@@ -492,7 +518,7 @@ pub(crate) fn draw(
             c.stroke(vec![[x1 - 10.0, y0], [x1 - 10.0, y0 + 10.0], [x1, y0 + 10.0]], false, 1.0, paint.note_border);
         }
         _ => {
-            c.shape_with_path(outline(shape, ctr, size), curve(), fill, border, 1.0);
+            c.shape_with_path(outline_with_radius(shape, ctr, size, rect_radius), curve(), fill, border, 1.0);
             match shape {
                 S::Subroutine => {
                     line(c, vec![[x0 + 8.0, y0], [x0 + 8.0, y1]]);

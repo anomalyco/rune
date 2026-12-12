@@ -120,6 +120,8 @@ pub struct MarkdownStyle {
     pub(super) highlight_current_ring: Option<(Color, f32)>,
     pub(super) task: TaskPaint,
     pub(crate) diagram: DiagramPaint,
+    #[cfg(feature = "mermaid")]
+    pub(crate) diagram_flowchart: rune_mermaid::FlowchartGeometry,
 }
 
 /// A block quote's rule and text (see [`MarkdownStyle::quote`]).
@@ -308,6 +310,8 @@ impl MarkdownStyle {
                 hover: k.alpha(c.text_base, 0.9),
                 hover_neighbours: false,
             },
+            #[cfg(feature = "mermaid")]
+            diagram_flowchart: rune_mermaid::FlowchartGeometry::default(),
         }
     }
     /// Rune's neutral light or dark look ([`Kit::neutral`]'s tokens), for apps without a kit.
@@ -361,6 +365,13 @@ impl MarkdownStyle {
     #[inline]
     pub fn diagram_paint(&self) -> &DiagramPaint {
         &self.diagram
+    }
+
+    /// Resolved flowchart plain-rectangle and spacing geometry (for runtime diagram renderers).
+    #[cfg(feature = "mermaid")]
+    #[inline]
+    pub fn diagram_flowchart(&self) -> rune_mermaid::FlowchartGeometry {
+        self.diagram_flowchart
     }
 
     /// Rasterisation pixel scale for math rendering (default `2.0`).

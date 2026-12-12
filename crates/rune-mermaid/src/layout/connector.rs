@@ -90,7 +90,13 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
         match &routes[i] {
             None => {
                 let s = labels[i].as_ref().map_or(0.0, |m| label_box(m)[0]);
-                let at = self_loop(c, e, ctx.screen(ctx.placed.centers[e.from]), ctx.sizes[e.from], paint);
+                let ctr = ctx.screen(ctx.placed.centers[e.from]);
+                let size = ctx.sizes[e.from];
+                let anchor_x = [
+                    ctx.right_outline_x(e.from, ctr[1] - size[1] / 4.0),
+                    ctx.right_outline_x(e.from, ctr[1] + size[1] / 4.0),
+                ];
+                let at = self_loop(c, e, ctr, size, anchor_x, paint);
                 if let Some(m) = &labels[i] {
                     let b = label_box(m);
                     lit_label = Some((c.labels.len(), [at[0], at[1] - b[1] / 2.0, at[0] + b[0], at[1] + b[1] / 2.0], back));
@@ -242,9 +248,16 @@ fn crow(c: &mut Canvas, h: Head, tip: [f32; 2], d: [f32; 2], width: f32, color: 
 }
 
 /// A loop off the node's right side; returns the left middle of where its label goes.
-fn self_loop(c: &mut Canvas, e: &Edge, ctr: [f32; 2], size: [f32; 2], paint: &DiagramStyle) -> [f32; 2] {
+fn self_loop(
+    c: &mut Canvas,
+    e: &Edge,
+    ctr: [f32; 2],
+    size: [f32; 2],
+    anchor_x: [f32; 2],
+    paint: &DiagramStyle,
+) -> [f32; 2] {
     let x = ctr[0] + size[0] / 2.0;
-    let (a, b) = ([x, ctr[1] - size[1] / 4.0], [x, ctr[1] + size[1] / 4.0]);
+    let (a, b) = ([anchor_x[0], ctr[1] - size[1] / 4.0], [anchor_x[1], ctr[1] + size[1] / 4.0]);
     let mut path = [a, [x + 18.0, a[1] - 4.0], [x + 26.0, ctr[1]], [x + 18.0, b[1] + 4.0], b];
     let n = path.len();
     let (dir_end, dir_start) = (unit(path[n - 2], path[n - 1]), unit(path[1], path[0]));

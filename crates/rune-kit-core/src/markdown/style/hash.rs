@@ -94,6 +94,8 @@ impl std::hash::Hash for MarkdownStyle {
             highlight_current_ring,
             task,
             diagram,
+            #[cfg(feature = "mermaid")]
+            diagram_flowchart,
         } = *self;
         (text, muted, accent, link_underline, code_bg, code_block_fill, code_block_border, quote_rule, rule).hash(state);
         (body, headings, heading_color, code_block, (code_text, plain_code_text, inline_code_text, strong_color), (shortcut_keycaps, shortcut_border), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
@@ -151,5 +153,7 @@ impl std::hash::Hash for MarkdownStyle {
         } = diagram;
         (text, muted, surface, surface_border, node_fill, node_border, line, cluster_fill, note_fill, note_border).hash(state);
         (font, f32_bits(max_width), f32_bits(min_scale), max_items, hover, hover_neighbours).hash(state);
+        #[cfg(feature = "mermaid")]
+        diagram_flowchart.hash(state);
     }
 }
