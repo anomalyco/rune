@@ -55,6 +55,7 @@ fn flat_entry(start: usize, len: usize, nodes: &[Node]) -> FlattenedMemo {
         last_id: nodes[start + len - 1].id,
         inherited: test_inherited(),
         hover_within: None,
+        flags: FlattenedMemo::slice_flags(&nodes[start..start + len]),
     }
 }
 
@@ -653,4 +654,167 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     assert!(old_nodes[span_start..span_start + span_len].iter().all(|n| !n.is_moved_stub()));
     assert_eq!(old_nodes[span_start + 1].path.as_ptr() as usize, old_sib_ptr);
     assert_eq!(old_nodes[span_start + input_rel].epoch, old_input_epoch, "cloned input kept intact in old_nodes");
+}
+
+#[test]
+fn flattened_memo_capability_flags_match_slice_contents_and_pixel_aspect_invalidation() {
+    use crate::{Pixels, TextEdit, TextStyle, text_input};
+
+    // 1. Unit-level check on synthetic slices for all four flag bits.
+    let plain = stub_node(1);
+    assert_eq!(FlattenedMemo::slice_flags(std::slice::from_ref(&plain)), 0);
+
+    let mut overflow = stub_node(2);
+    overflow.inset_idx = types::NodeTables::OVERFLOW;
+    assert_eq!(
+        FlattenedMemo::slice_flags(std::slice::from_ref(&overflow)),
+        FlattenedMemo::HAS_OVERFLOW
+    );
+
+    let mut sec = stub_node(3);
+    sec.cold_mut().a11y.secure = true;
+    assert_eq!(
+        FlattenedMemo::slice_flags(std::slice::from_ref(&sec)),
+        FlattenedMemo::HAS_SECURE
+    );
+
+    let mut pa = stub_node(4);
+    pa.cold_mut().rare_mut().pixel_aspect = Some(16.0 / 9.0);
+    assert_eq!(
+        FlattenedMemo::slice_flags(std::slice::from_ref(&pa)),
+        FlattenedMemo::HAS_PIXEL_ASPECT
+    );
+
+    // 2. Live Runtime memos: plain (0), input (HAS_INPUT), and pixel-aspect (HAS_PIXEL_ASPECT).
+    struct State {
+        draft: TextEdit,
+        px: Pixels,
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        // Mutating `Pixels` inside `view` simulates a background decode landing after
+        // `frame.rs::pixel_aspect_changed()` ran, so `old.cold.pixel_aspect` still holds the
+        // previous ratio and `reuse_flattened_slice` must reject via `HAS_PIXEL_ASPECT`.
+        if s.tick == 1 {
+            s.px.set(4, 4, vec![255u8; 64]);
+        }
+        col()
+            .w_full()
+            .child(memo("plain-m", 0u32, || col().child(text("static"))))
+            .child(memo("input-m", 0u32, || {
+                col().child(text_input(&s.draft, TextStyle::new(13.0, 400.0)).key("fld").w(120.0).h(24.0))
+            }))
+            .child(memo("pic-m", 0u32, || {
+                col().child(el().key("pic").w(80.0).pixels(&s.px))
+            }))
+            .child(text(format!("t{}", s.tick)))
+    }
+    let px = Pixels::new();
+    px.set(4, 2, vec![255u8; 32]);
+    let mut rt = Runtime::new(
+        State { draft: TextEdit::new("hi"), px: px.clone(), tick: 0 },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.memo.flattened.len(), 3);
+    let mut saw_plain = false;
+    let mut saw_input = false;
+    let mut saw_pic = false;
+    for flat in rt.core().commit.memo.flattened.values() {
+        let slice = &rt.tree.nodes[flat.start..flat.start + flat.len];
+        assert_eq!(flat.flags, FlattenedMemo::slice_flags(slice));
+        if flat.flags == 0 {
+            saw_plain = true;
+        }
+        if flat.has_input() {
+            saw_input = true;
+        }
+        if flat.has_pixel_aspect() {
+            saw_pic = true;
+        }
+    }
+    assert!(saw_plain && saw_input && saw_pic, "expected plain, input, and pixel_aspect flags");
+
+    // Triggering `s.tick == 1` changes `px` from 4x2 to 4x4 during commit, rejecting `pic-m` reuse.
+    let pic_h_before = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pic")).unwrap().local.h;
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    let pic_h_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pic")).unwrap().local.h;
+    assert!(
+        (pic_h_after - pic_h_before * 2.0).abs() < 1.0,
+        "pixel aspect change must invalidate reused memo: {pic_h_before} -> {pic_h_after}"
+    );
+
+    // Steady commit reuses all three memos (`plain-m`, `input-m`, `pic-m`).
+    rt.update(|s, _| s.tick = 2);
+    rt.frame(1.0 / 60.0);
+    let reused_all = rt.core().commit.memo.last_reused_nodes;
+    assert!(reused_all >= 6, "expected all three memos reused, got {reused_all}");
+
+    // Dynamically promoting an already-mounted input inside `input-m` to secure (as `sync_focus`
+    // does in `input/focus/set.rs`) must reject reuse even though `FlattenedMemo::HAS_SECURE` was 0.
+    let fld_node = rt
+        .core_mut()
+        .tree
+        .nodes
+        .iter_mut()
+        .find(|n| n.key.as_deref() == Some("fld"))
+        .unwrap();
+    fld_node.cold_mut().a11y.secure = true;
+    rt.update(|s, _| s.tick = 3);
+    rt.frame(1.0 / 60.0);
+    let reused_after_secure = rt.core().commit.memo.last_reused_nodes;
+    assert!(
+        reused_after_secure < reused_all,
+        "dynamically promoted secure input must reject memo reuse ({reused_all} -> {reused_after_secure})"
+    );
+}
+
+#[test]
+fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo() {
+    use crate::InlineBox;
+
+    struct State {
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .w_full()
+            .child(memo("inline-card", 0u32, || {
+                col()
+                    .key("card")
+                    .w(260.0)
+                    .padding(6.0)
+                    .gap(4.0)
+                    .child(text("Header").key("hdr"))
+                    .child(
+                        text("Status  ready with badge")
+                            .key("inline-txt")
+                            .w_full()
+                            .wrap()
+                            .inline(7, InlineBox::new(28.0, 14.0), el().key("badge").size(28.0, 14.0)),
+                    )
+                    .child(text("Footer").key("ftr"))
+            }))
+            .child(text(format!("tick {}", s.tick)).key("tick"))
+    }
+
+    let mut rt = Runtime::new(State { tick: 0 }, view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let badge0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap();
+    let (local0, target0) = (badge0.local, badge0.target);
+    assert!(local0.x > 0.0 && local0.w == 28.0 && local0.h == 14.0, "inline badge placed: {local0:?}");
+
+    // Mutate only the sibling below `inline-card`: the memo root keeps bit-identical geometry so
+    // `place_with_reused` enters its fast-copy path and must stop cleanly before `inline-txt` /
+    // `badge` (whose detached geometry is produced by `place_inline_children`, not Taffy).
+    let builds0 = rt.commit.memo_builds();
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo_builds(), builds0, "inline-card memo must be reused");
+    let badge1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap();
+    assert_eq!(badge1.local, local0);
+    assert_eq!(badge1.target, target0);
 }

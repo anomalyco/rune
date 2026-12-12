@@ -234,7 +234,10 @@ impl RuntimeCore {
             let id = nodes[i].id;
             let mut scene_rect = nodes[i].local;
             let parent_virtual = if has_virtuals {
-                nodes[i].parent().and_then(|p| self.commit.virtuals.get(nodes[p].path.as_str()))
+                nodes[i]
+                    .parent()
+                    .filter(|&p| nodes[p].virtual_list())
+                    .and_then(|p| self.commit.virtuals.get(nodes[p].path.as_str()))
             } else {
                 None
             };
@@ -254,7 +257,9 @@ impl RuntimeCore {
             {
                 continue;
             }
-            let is_virtual = has_virtuals && self.commit.virtuals.contains_key(nodes[i].path.as_str());
+            let is_virtual = has_virtuals
+                && nodes[i].virtual_list()
+                && self.commit.virtuals.contains_key(nodes[i].path.as_str());
             let parent_id = nodes[i].parent().map(|p| nodes[p].id);
             let node_motion = self.tree.tables.node_motion(&nodes[i]);
             let (spring_l, anim_l) = tx.motion.map_or_else(
@@ -694,6 +699,10 @@ impl RuntimeCore {
         (scratch.concealed, scratch.arrivals, scratch.mounted) = (concealed, arrivals, mounted);
         (scratch.slid, scratch.top_moved, scratch.rides_y, scratch.parent_dh) = (slid, top_moved, rides_y, parent_dh);
         (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.unseen.unseen, scratch.live_by_id) = (held, unkeyed_snap, next_has_revealed, unseen, live_by_id);
+        #[cfg(not(feature = "baseline-taffy"))]
+        let mut taffy = taffy;
+        #[cfg(not(feature = "baseline-taffy"))]
+        taffy.clear_box_written();
         self.finalize_apply(
             app,
             tx,

@@ -81,13 +81,15 @@ impl crate::memo::MemoCache {
             if p.len == 0 || p.start + p.len > present_len {
                 continue;
             }
+            let slice = &nodes[p.start..p.start + p.len];
             let flat = FlattenedMemo {
                 start: p.start,
                 len: p.len,
-                root_id: nodes[p.start].id,
-                last_id: nodes[p.start + p.len - 1].id,
+                root_id: slice[0].id,
+                last_id: slice[p.len - 1].id,
                 inherited: p.inherited,
                 hover_within: p.hover_within,
+                flags: FlattenedMemo::slice_flags(slice),
             };
             match p.target {
                 FlatTarget::Memo(id) => {

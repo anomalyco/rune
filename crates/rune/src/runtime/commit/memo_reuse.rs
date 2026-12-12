@@ -46,6 +46,56 @@ pub(crate) struct FlattenedMemo {
     pub(in crate::runtime) last_id: NodeId,
     pub(in crate::runtime) inherited: InheritedFlatten,
     pub(in crate::runtime) hover_within: Option<(Anim, Anim)>,
+    /// Cached slice capability flags (`HAS_INPUT | HAS_OVERFLOW | HAS_PIXEL_ASPECT | HAS_SECURE`)
+    /// computed once when committed so `reuse_flattened_slice` avoids 4 separate pre-scans.
+    pub(in crate::runtime) flags: u8,
+}
+
+impl FlattenedMemo {
+    pub(in crate::runtime) const HAS_INPUT: u8 = 1 << 0;
+    pub(in crate::runtime) const HAS_OVERFLOW: u8 = 1 << 1;
+    pub(in crate::runtime) const HAS_PIXEL_ASPECT: u8 = 1 << 2;
+    pub(in crate::runtime) const HAS_SECURE: u8 = 1 << 3;
+
+    #[inline]
+    pub(in crate::runtime) fn slice_flags(slice: &[Node]) -> u8 {
+        let mut flags = 0u8;
+        for n in slice {
+            if n.input.is_some() {
+                flags |= Self::HAS_INPUT;
+            }
+            if n.has_table_overflow() {
+                flags |= Self::HAS_OVERFLOW;
+            }
+            if n.cold.get().and_then(|c| c.pixel_aspect).is_some() {
+                flags |= Self::HAS_PIXEL_ASPECT;
+            }
+            if n.is_secure() {
+                flags |= Self::HAS_SECURE;
+            }
+        }
+        flags
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn has_input(&self) -> bool {
+        (self.flags & Self::HAS_INPUT) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn has_overflow(&self) -> bool {
+        (self.flags & Self::HAS_OVERFLOW) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn has_pixel_aspect(&self) -> bool {
+        (self.flags & Self::HAS_PIXEL_ASPECT) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn has_secure(&self) -> bool {
+        (self.flags & Self::HAS_SECURE) != 0
+    }
 }
 
 pub(crate) struct PendingFlat {
@@ -198,24 +248,55 @@ fn reuse_flattened_slice(
     if el.key.as_deref() != old_slice[0].key.as_deref() {
         return None;
     }
-    if !old_slice.iter().all(|old| !old.is_moved_stub() && !old.path.is_empty() && taffy.can_reuse(old.id.0, old.taffy)) {
-        return None;
-    }
-    // A picture that takes a side from its image's ratio keeps its layout only while the image
-    // keeps that ratio: one still loading when it was flattened gets its size later.
-    if !old_slice.iter().all(|old| old.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| old.vis.pixels.as_ref().is_some_and(|p| super::flatten::pixel_ratio(p) == r))) {
-        return None;
-    }
-
     let old_root_path = old_slice[0].path.as_str();
     let same_path = path_matches(old_root_path, parent_path, el.key.as_deref(), index);
-    let has_input = old_slice.iter().any(|old| old.input.is_some());
-    let has_overflow = old_slice.iter().any(Node::has_table_overflow);
+    let has_input = flat.has_input();
     if !same_path && (!allow_rebase || has_input) {
         return None;
     }
-    if has_input && old_slice.iter().any(Node::is_secure) {
+    if has_input && flat.has_secure() {
         return None;
+    }
+    let check_pixel_aspect = flat.has_pixel_aspect();
+    let mut has_overflow = flat.has_overflow();
+    #[cfg(debug_assertions)]
+    let (mut dbg_input, mut dbg_pixel_aspect) = (false, false);
+    for old in old_slice {
+        if old.is_moved_stub() || old.path.is_empty() || !taffy.can_reuse(old.id.0, old.taffy) {
+            return None;
+        }
+        // `sync_focus` (`input/focus/set.rs`) can promote an already-mounted input to secure in
+        // place without updating `FlattenedMemo::flags`; re-check inline whenever the slice holds
+        // any input so dynamically promoted secure inputs never pass reuse.
+        if has_input && old.is_secure() {
+            return None;
+        }
+        // `live_size` or `relayout` can push an inset into table overflow after `commit_flattened`;
+        // checking the inline `u8` indices here keeps `has_overflow` exact without an extra scan.
+        if !has_overflow && old.has_table_overflow() {
+            has_overflow = true;
+        }
+        // A picture that takes a side from its image's ratio keeps its layout only while the image
+        // keeps that ratio: one still loading when it was flattened gets its size later.
+        if check_pixel_aspect
+            && !old
+                .cold
+                .get()
+                .and_then(|c| c.pixel_aspect)
+                .is_none_or(|r| old.vis.pixels.as_ref().is_some_and(|p| super::flatten::pixel_ratio(p) == r))
+        {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        {
+            dbg_input |= old.input.is_some();
+            dbg_pixel_aspect |= old.cold.get().and_then(|c| c.pixel_aspect).is_some();
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        debug_assert_eq!(has_input, dbg_input, "FlattenedMemo::HAS_INPUT out of sync");
+        debug_assert_eq!(check_pixel_aspect, dbg_pixel_aspect, "FlattenedMemo::HAS_PIXEL_ASPECT out of sync");
     }
     let new_start = nodes.len();
     let can_move = same_path && ctx.committing;
