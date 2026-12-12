@@ -454,7 +454,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
         |e: &mut PrefixEnv| e.atlas_structural_gen_before += 1,
         |e: &mut PrefixEnv| e.atlas_resets += 1,
         |e: &mut PrefixEnv| e.atlas_binding_gen += 1,
-        |e: &mut PrefixEnv| e.atlas_page_count += 1,
+        |e: &mut PrefixEnv| e.atlas_page_count -= 1,
         |e: &mut PrefixEnv| e.lcd_frame = true,
     ] {
         let mut e = env;

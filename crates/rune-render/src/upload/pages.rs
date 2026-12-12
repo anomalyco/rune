@@ -14,6 +14,7 @@ pub(super) struct GlyphPageSync {
     pub(super) atlas_overwrote: bool,
     pub(super) glyph_dropped_or_replaced: bool,
     pub(super) atlas_changed: bool,
+    pub(super) existing_atlas_changed: bool,
     pub(super) pre_pages: [(u64, u64, bool); 8],
 }
 
@@ -126,6 +127,7 @@ impl Renderer {
         mut atlas_changed: bool,
     ) -> GlyphPageSync {
         let mut pre_pages = Self::snapshot_atlas_page_states(atlas);
+        let mut existing_atlas_changed = atlas_changed;
         let rows = atlas.page_rows(0);
         let filled = self.uber.outlines().is_some();
         if rows > self.atlas.height() {
@@ -180,6 +182,7 @@ impl Renderer {
             self.layers.truncate_glyph_versions(atlas.pages.len());
             glyph_dropped_or_replaced = true;
             atlas_changed = true;
+            existing_atlas_changed = true;
         }
         for index in 0..atlas.pages.len() {
             let page_rows = atlas.page_rows(index + 1);
@@ -231,6 +234,7 @@ impl Renderer {
                 }
                 self.layers.bump_glyph_version(index);
                 atlas_changed = true;
+                existing_atlas_changed = true;
                 glyph_dropped_or_replaced = true;
             } else if page_rows == 0
                 && self.uploads.external_atlas_rows(index + 1) == 0
@@ -252,6 +256,7 @@ impl Renderer {
                 self.uploads.set_atlas_page_state(index + 1, (0, 0));
                 self.layers.bump_glyph_version(index);
                 atlas_changed = true;
+                existing_atlas_changed = true;
                 glyph_dropped_or_replaced = true;
             }
             let (wrote, overwrote) = Self::upload_atlas_page(
@@ -266,13 +271,17 @@ impl Renderer {
                 self.uploads.note_external_atlas_rows(index + 1, page_rows);
             }
             atlas_mutated |= wrote;
-            atlas_overwrote |= overwrote;
+            // Populating a newly appended overflow page leaves all existing pages untouched.
+            if !created {
+                atlas_overwrote |= overwrote;
+            }
         }
         GlyphPageSync {
             atlas_mutated,
             atlas_overwrote,
             glyph_dropped_or_replaced,
             atlas_changed,
+            existing_atlas_changed,
             pre_pages,
         }
     }

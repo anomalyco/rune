@@ -9,6 +9,7 @@ use rune_staging::Staging;
 use super::image_fast::SpanImageScan;
 use super::*;
 
+mod env;
 pub(super) mod spans;
 
 use spans::{push_dirty_bytes, slot_in_ranges};
@@ -411,23 +412,13 @@ impl Renderer {
             } => Some((held.as_slice(), *held_paint)),
             _ => None,
         };
-        let decision = match prefix_env {
-            Some(env) => {
-                let baseline_top_scopes =
-                    shadow_view.and_then(|(held, _)| self.layers.top_scopes_for(held.len()));
-                prefix::validate_prefix_proof(
-                    next_prefix.as_ref(),
-                    is_ui,
-                    shadow_view,
-                    self.uploads.shadow_stamp.as_ref(),
-                    env,
-                    baseline_top_scopes,
-                    instances,
-                    self.uploads.strict_prefix_check,
-                )
-            }
-            None => prefix::PrefixDecision::NoCandidate,
-        };
+        let decision = self.validate_upload_prefix(
+            next_prefix.as_ref(),
+            is_ui,
+            shadow_view,
+            prefix_env,
+            instances,
+        );
         let (skip_prefix, skip_suffix, skip_spans, skip_span_count) = match decision {
             prefix::PrefixDecision::Admitted {
                 prefix_len,
