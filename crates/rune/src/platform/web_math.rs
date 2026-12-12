@@ -513,7 +513,22 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     let spec_fonts = app.spec.fonts;
     let (spec, mut state, shared, runtime) = app.into_parts(None);
     if let (Some(ds), Some(bytes)) = (&dev_state, restored_dev_state) {
-        ds.restore(&mut state, bytes);
+        if let Some(scope) = runtime.turn_scope {
+            struct ScopeGuard<'a, S: 'static> {
+                state: &'a mut S,
+                scope: crate::app::TurnScope<S>,
+            }
+            impl<S: 'static> Drop for ScopeGuard<'_, S> {
+                fn drop(&mut self) {
+                    self.scope.leave(self.state, None);
+                }
+            }
+            scope.enter(&mut state, None);
+            let guard = ScopeGuard { state: &mut state, scope };
+            ds.restore(guard.state, bytes);
+        } else {
+            ds.restore(&mut state, bytes);
+        }
     }
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;

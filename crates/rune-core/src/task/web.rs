@@ -255,11 +255,13 @@ fn step(kind: FiberKind) -> bool {
             IN_WORK.set(true);
             let served = drain();
             IN_WORK.set(false);
-            let requeue = QUEUE.with(|q| {
+            let (requeue, retired) = QUEUE.with(|q| {
                 q.borrow_mut()
                     .lanes
                     .finish_drain(idx, drain, matches!(served, Served::Done))
             });
+            // Drop any retired handler outside QUEUE's borrow: its destructor may send to a queue.
+            drop(retired);
             if requeue {
                 schedule_n(Lane::Foreground, 1);
             }
@@ -356,12 +358,12 @@ fn drain_claimable(start: crate::time::Instant) {
             break;
         };
         let served = drain();
-        QUEUE.with(|q| {
-            let _ = q
-                .borrow_mut()
+        let (_requeue, retired) = QUEUE.with(|q| {
+            q.borrow_mut()
                 .lanes
-                .finish_drain(idx, drain, matches!(served, Served::Done));
+                .finish_drain(idx, drain, matches!(served, Served::Done))
         });
+        drop(retired);
         if start.elapsed() >= SLICE {
             break;
         }

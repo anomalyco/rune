@@ -769,11 +769,15 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
 
     let wake: crate::Waker = Arc::new(|| {});
 
-    // 1. TypedWebApp path: with_scoped_driver -> drain_runtime_updates -> with_scoped_driver.
+    // 1. TypedWebApp path: setup -> with_scoped_driver -> drain_runtime_updates -> with_scoped_driver.
     {
         let vault = Vault::new();
         TEST_VAULT.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&vault)));
         let mut spec = crate::AppSpec::new("Typed", (320.0, 200.0), init_vault_state, view_vault);
+        spec.setup = Some(|s, _| {
+            assert_eq!(s.vault.borrow().at, At::Out, "AppSpec::setup must run inside turn_scope");
+            s.projects.push(0);
+        });
         spec.poll = Some(poll_load);
         let app = crate::App::new(spec).turn_scope(enter_vault, leave_vault);
         let handle = app.handle();
@@ -784,36 +788,38 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
             wake.clone(),
             wake.clone(),
         );
+        assert_eq!(vault.borrow().at, At::Home);
+        assert_eq!(vault.borrow().projects, [0], "setup() writes must land in Vault for Frame 0");
 
-        // Frame 0 via with_scoped_driver loads [1, 2, 3] and swaps back into Vault on leave.
+        // Frame 0 via with_scoped_driver sees [0] from setup() and swaps back into Vault on leave.
         rt.with_scoped_driver(|core, driver| {
             core.frame(driver, 0.0);
         });
         assert_eq!(vault.borrow().at, At::Home);
-        assert_eq!(vault.borrow().projects, [1, 2, 3]);
+        assert_eq!(vault.borrow().projects, [0]);
         assert!(rt.state.projects.is_empty(), "state swapped back to Vault between turns");
 
-        // update_if runs inside turn_scope, sees [1, 2, 3], pushes 4, swaps [1, 2, 3, 4] home.
+        // update_if runs inside turn_scope, sees [0], pushes 4, swaps [0, 4] home.
         handle.update_if(|s, _| {
-            assert_eq!(s.projects, [1, 2, 3]);
+            assert_eq!(s.projects, [0]);
             s.projects.push(4);
             true
         });
         assert!(drain_runtime_updates(&mut rt, &shared));
         assert_eq!(vault.borrow().at, At::Home);
-        assert_eq!(vault.borrow().projects, [1, 2, 3, 4]);
+        assert_eq!(vault.borrow().projects, [0, 4]);
 
-        // Subsequent with_scoped_driver (Frame 1) sees [1, 2, 3, 4], never wiped empty!
+        // Subsequent with_scoped_driver (Frame 1) sees [0, 4], never wiped empty!
         rt.with_scoped_driver(|core, driver| {
             core.frame(driver, 1.0 / 60.0);
         });
         let v = vault.borrow();
         assert_eq!(v.at, At::Home);
         assert_eq!(v.enters, v.leaves);
-        assert_eq!(v.enters, 3);
-        assert_eq!(v.projects, [1, 2, 3, 4]);
-        assert_eq!(v.seen_in_poll, [3, 4]);
-        assert_eq!(v.seen_in_view, [3, 4]);
+        assert_eq!(v.enters, 4);
+        assert_eq!(v.projects, [0, 4]);
+        assert_eq!(v.seen_in_poll, [1, 2]);
+        assert_eq!(v.seen_in_view, [1, 2]);
     }
 
     // 2. SharedIslandRuntime path (default web host + sibling island):

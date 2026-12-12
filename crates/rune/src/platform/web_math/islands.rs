@@ -555,7 +555,13 @@ impl<S: 'static> SharedIslandRuntime<S> {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn save_dev_state(&mut self) -> Option<Vec<u8>> {
         self.dev_state.as_ref()?;
-        self.in_turn_scope(|rt| rt.dev_state.as_ref().map(|ds| ds.save(&rt.state.borrow())))
+        if self.state.try_borrow_mut().is_none() {
+            return None;
+        }
+        self.in_turn_scope(|rt| {
+            let state = rt.state.try_borrow_mut()?;
+            rt.dev_state.as_ref().map(|ds| ds.save(&*state))
+        })
     }
 }
 

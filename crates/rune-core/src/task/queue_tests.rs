@@ -77,7 +77,7 @@ fn twelve_blocked_background_tasks_never_starve_four_foreground_reserve_slots() 
         lanes.pop_for_fiber(FiberKind::Foreground),
         StepItem::Drain(0, "ch-fg")
     );
-    assert!(!lanes.finish_drain(0, "ch-fg", false));
+    assert_eq!(lanes.finish_drain(0, "ch-fg", false), (false, None));
     assert_eq!(
         lanes.pop_for_fiber(FiberKind::Foreground),
         StepItem::Work("fg-1")
@@ -136,7 +136,7 @@ fn suspended_channel_never_strands_sibling_channels_and_requeues_if_pumped_in_fl
     assert_eq!(ch_b, "ch-b");
 
     // While Channel A is still suspended, Channel B completes cleanly.
-    assert!(!lanes.finish_drain(idx_b, ch_b, false));
+    assert_eq!(lanes.finish_drain(idx_b, ch_b, false), (false, None));
 
     // A new message/pump arrives while Channel A is still in flight: Channel B becomes
     // immediately claimable (count == 1), and Channel A latches pending = true for when it returns.
@@ -145,12 +145,13 @@ fn suspended_channel_never_strands_sibling_channels_and_requeues_if_pumped_in_fl
         panic!("expected ch-b to be claimable again while ch-a is still suspended");
     };
     assert_eq!((idx_b2, ch_b2), (idx_b, "ch-b"));
-    assert!(!lanes.finish_drain(idx_b2, ch_b2, false));
+    assert_eq!(lanes.finish_drain(idx_b2, ch_b2, false), (false, None));
 
     // Channel A now resumes and finishes: finish_drain reports requeue = true because a pump
     // arrived while it was suspended, and it becomes immediately claimable again.
-    assert!(
+    assert_eq!(
         lanes.finish_drain(idx_a, ch_a, false),
+        (true, None),
         "channel pumped while in flight must report requeue = true on finish"
     );
     assert!(lanes.has_claimable_drain());
@@ -158,8 +159,11 @@ fn suspended_channel_never_strands_sibling_channels_and_requeues_if_pumped_in_fl
         lanes.pop_for_fiber(FiberKind::Shared),
         StepItem::Drain(idx_a, "ch-a")
     );
-    // Marking Channel A done removes it cleanly once no slot is in flight.
-    assert!(!lanes.finish_drain(idx_a, "ch-a", true));
+    // Marking Channel A done returns the retired handler so the caller drops it outside QUEUE.
+    assert_eq!(
+        lanes.finish_drain(idx_a, "ch-a", true),
+        (false, Some("ch-a"))
+    );
     assert!(!lanes.has_claimable_drain());
 }
 
@@ -251,7 +255,7 @@ fn shared_fiber_and_non_jspi_timer_slice_prioritize_drains_then_foreground_then_
         lanes.pop_for_fiber(FiberKind::Shared),
         StepItem::Drain(0, "ch-1")
     );
-    assert!(!lanes.finish_drain(0, "ch-1", false));
+    assert_eq!(lanes.finish_drain(0, "ch-1", false), (false, None));
     assert_eq!(
         lanes.pop_for_fiber(FiberKind::Shared),
         StepItem::Work("fg-1")

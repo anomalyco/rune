@@ -294,22 +294,34 @@ pub(super) mod web_lanes {
             None
         }
 
-        /// Returns a claimed channel handler after one drain pass. Returns `true` if another
-        /// `pump` / `Queue::send` marked this channel pending while it was in flight and it is
-        /// still live, so the caller wakes a fiber for a follow-up pass.
-        pub(crate) fn finish_drain(&mut self, idx: usize, handler: D, done: bool) -> bool {
+        /// Returns a claimed channel handler after one drain pass as `(requeue, retired)`.
+        ///
+        /// `requeue` is `true` when another `pump` / `Queue::send` marked this channel pending
+        /// while it was in flight and it is still live. `retired` carries `Some(handler)` when
+        /// `done` is `true` (or `idx` is out of range) so the caller drops it outside `QUEUE`'s
+        /// borrow in case its destructor sends to another queue.
+        pub(crate) fn finish_drain(
+            &mut self,
+            idx: usize,
+            handler: D,
+            done: bool,
+        ) -> (bool, Option<D>) {
             let mut requeue = false;
+            let mut retired = None;
             if let Some(slot) = self.drains.get_mut(idx) {
                 let was_pending = matches!(slot, DrainSlot::InFlight { pending: true });
-                *slot = if done {
-                    DrainSlot::Gone
+                if done {
+                    *slot = DrainSlot::Gone;
+                    retired = Some(handler);
                 } else {
                     requeue = was_pending;
-                    DrainSlot::Idle {
+                    *slot = DrainSlot::Idle {
                         handler,
                         pending: was_pending,
-                    }
-                };
+                    };
+                }
+            } else {
+                retired = Some(handler);
             }
             // Compact removed slots only while none is in flight: a fiber returns its handler by
             // `idx`.
@@ -325,7 +337,7 @@ pub(super) mod web_lanes {
                     self.drain_cursor %= self.drains.len();
                 }
             }
-            requeue
+            (requeue, retired)
         }
 
         /// Whether any channel is currently `Idle { pending: true }` and ready to be claimed.
