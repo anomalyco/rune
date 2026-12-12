@@ -1,0 +1,1 @@
+- Add opt-in `Markdown::autolink_code` / `Dialect::autolink_code` to make `http://` and `https://` URLs inside Markdown inline code spans (whole-span or embedded in commands/snippets) clickable with calm inline-code pill styling at rest, hover underline, no leading link icon injection, strict placeholder rejection, and coexistence with `Markdown::code_link`.

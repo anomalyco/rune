@@ -36,11 +36,11 @@ fn shape_inline(
     inl: &Inline,
     font: TextStyle,
 ) -> (String, Rc<rune::text::parley::Layout<Ink>>) {
-    let resolved = renderer.resolve_links(inl);
+    let (resolved, code_ranges) = renderer.resolve_links_with_code(inl);
     let shortcuts = renderer.shortcut_hits(&resolved);
     let link_pills = renderer.resolve_link_pills(&resolved);
     let (spans, span_styles) =
-        renderer.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
+        renderer.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
     let layout = ts.layout_rich_styled(
         &resolved.text,
         &spans,

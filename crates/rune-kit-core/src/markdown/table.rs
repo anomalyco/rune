@@ -521,7 +521,7 @@ impl Renderer<'_> {
         };
         for (j, (natural, min)) in cols.natural.iter().zip(&cols.min).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
-            let resolved = self.resolve_links(inl);
+            let (resolved, code_ranges) = self.resolve_links_with_code(inl);
             let col_align = if self.s.table_align { t.align.get(j).copied().unwrap_or_default() } else { Align::Start };
             // A cell's words read their own way, and its column keeps the table's alignment: a
             // path in an Arabic table still starts at the column's right.
@@ -534,7 +534,7 @@ impl Renderer<'_> {
             let shortcuts = self.shortcut_hits(&resolved);
             let link_pills = self.resolve_link_pills(&resolved);
             let mut highlights = self.text_highlights_ranked(&inl.text, maps.get(j));
-            let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
+            let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
             let kind =
                 if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
             let images = maps.get(j).map_or(&[][..], |m| &*m.1);
@@ -612,6 +612,7 @@ impl Renderer<'_> {
                 .child(self.select_inline_resolved(
                     content,
                     &resolved,
+                    &code_ranges,
                     &link_pills,
                     highlights.into_iter().map(|(th, _)| th).collect(),
                 ));
