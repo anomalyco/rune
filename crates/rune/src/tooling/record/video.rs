@@ -272,6 +272,16 @@ fn color_flags(
     (scale_matrix, colorspace, primaries, trc, range)
 }
 
+/// Builds the `setparams` video filter that stamps per-frame color properties onto converted YUV
+/// frames.
+///
+/// In `ffmpeg` 9+, frame-level color properties emitted by `-vf` override output-side
+/// `-color_primaries` / `-color_trc` flags; `rawvideo` stdin leaves them unspecified, so stamping
+/// them explicitly keeps SDR and HDR tags intact across both current and older `ffmpeg` releases.
+fn setparams_filter(colorspace: &str, primaries: &str, trc: &str) -> String {
+    format!("setparams=range=tv:color_primaries={primaries}:color_trc={trc}:colorspace={colorspace}")
+}
+
 fn push_color_tags(
     args: &mut Vec<String>,
     colorspace: &str,
@@ -315,7 +325,8 @@ pub(crate) fn ffmpeg_args(
 /// The `ffmpeg` arguments for raw RGBA (`rgba` or `rgba64le`) frames on stdin using `config`.
 ///
 /// Arguments are returned as an argv vector for direct `Command::args` invocation (never a shell
-/// command string). Default 8-bit SDR options produce the exact historical argument sequence.
+/// command string). Frame-level `setparams` color tags are paired with output-side color flags so
+/// both `ffmpeg` 9+ and older releases preserve primaries, transfer, matrix, and range metadata.
 pub(crate) fn ffmpeg_args_with(
     path: &Path,
     size: (u32, u32),
@@ -403,9 +414,10 @@ pub(crate) fn ffmpeg_args_with(
                         args.extend(["-profile:v", "5"].map(String::from));
                     }
                 }
+                let setparams = setparams_filter(colorspace, primaries, trc);
                 args.extend([
                     "-vf".to_owned(),
-                    format!("scale=out_color_matrix={scale_matrix}:out_range=tv"),
+                    format!("scale=out_color_matrix={scale_matrix}:out_range=tv,{setparams}"),
                 ]);
                 args.extend(["-vendor", "apl0"].map(String::from));
                 push_color_tags(&mut args, colorspace, primaries, trc, color_range);
@@ -423,6 +435,7 @@ pub(crate) fn ffmpeg_args_with(
                 args.extend(["-crf".to_owned(), crf.to_string(), "-b:v".to_owned(), "0".to_owned()]);
             }
             let out_pix = if high_depth { "yuv420p10le" } else { "yuv420p" };
+            let setparams = setparams_filter(colorspace, primaries, trc);
             args.extend([
                 "-row-mt".to_owned(),
                 "1".to_owned(),
@@ -432,7 +445,7 @@ pub(crate) fn ffmpeg_args_with(
                 "4".to_owned(),
                 "-vf".to_owned(),
                 format!(
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format={out_pix}"
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format={out_pix},{setparams}"
                 ),
             ]);
             push_color_tags(&mut args, colorspace, primaries, trc, color_range);
@@ -461,6 +474,7 @@ fn push_h264_or_hevc(
     color_range: Option<&str>,
 ) {
     let preset = if seekable { "slow" } else { "medium" };
+    let setparams = setparams_filter(colorspace, primaries, trc);
     match codec {
         VideoCodec::H264 => {
             args.extend(["-c:v", "libx264", "-preset", preset].map(String::from));
@@ -478,7 +492,7 @@ fn push_h264_or_hevc(
             args.extend([
                 "-vf".to_owned(),
                 format!(
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format=yuv420p"
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format=yuv420p,{setparams}"
                 ),
             ]);
             push_color_tags(args, colorspace, primaries, trc, color_range);
@@ -502,7 +516,7 @@ fn push_h264_or_hevc(
             args.extend([
                 "-vf".to_owned(),
                 format!(
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format={out_pix}"
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format={out_pix},{setparams}"
                 ),
                 "-tag:v".to_owned(),
                 "hvc1".to_owned(),
