@@ -243,10 +243,24 @@ impl CacheEntries {
 pub struct ImageCache {
     pub(crate) entries: Arc<Mutex<CacheEntries>>,
     waker: rune_core::Waker,
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    _test_gpu_guard: Arc<crate::gpu_upload::test_gate::ReadGuard>,
 }
 impl ImageCache {
     pub fn new(waker: rune_core::Waker) -> Self {
-        Self { entries: Arc::new(Mutex::new(CacheEntries::new())), waker }
+        Self {
+            entries: Arc::new(Mutex::new(CacheEntries::new())),
+            waker,
+            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+            _test_gpu_guard: Arc::new(crate::gpu_upload::test_gate::read_if_not_writer()),
+        }
+    }
+
+    fn new_state(&self, id: ImageId, pixels: Pixels, reload: Option<ReloadSpec>) -> Arc<State> {
+        let state = State::new_with_reload_and_waker(id, pixels, reload, Some(self.waker.clone()));
+        #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        let state = state.with_test_gpu_guard(Arc::clone(&self._test_gpu_guard));
+        Arc::new(state)
     }
 
     /// Sets or clears the process-wide GPU texture residency budget for all images loaded through
@@ -526,7 +540,7 @@ impl ImageCache {
         // so the cache lock is never held during mip generation, `Image::finish`, or waking.
         if let Input::Blocks(_) = &input {
             drop(entries);
-            let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(None, srcset), None, Some(self.waker.clone()))));
+            let image = Image::new(self.new_state(id, Pixels::from_url(None, srcset), None));
             let defer_tail = input.decode(&|| true).is_some_and(|d| image.finish_sync_for_cache(d));
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
@@ -546,7 +560,7 @@ impl ImageCache {
             && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS
         {
             drop(entries);
-            let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(None, srcset), None, Some(self.waker.clone()))));
+            let image = Image::new(self.new_state(id, Pixels::from_url(None, srcset), None));
             let defer_tail = input.decode_caught(&|| true).is_some_and(|d| image.finish_sync_for_cache(d));
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
@@ -577,7 +591,7 @@ impl ImageCache {
         };
         let reload = crate::gpu_only::ReloadInput::from_input(&input)
             .map(|input| ReloadSpec { input, waker: self.waker.clone() });
-        let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(url, srcset), reload, Some(self.waker.clone()))));
+        let image = Image::new(self.new_state(id, Pixels::from_url(url, srcset), reload));
         entries.insert(id, Arc::downgrade(image.state()));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if let Some((path, hdr)) = ktx2_header {

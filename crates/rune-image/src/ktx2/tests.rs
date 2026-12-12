@@ -618,7 +618,7 @@ fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
     // between perform ZERO UI-thread filesystem I/O (#6559) and coalesce pre-body on workers so
     // the KTX2 body decodes ONCE!
     let _ = crate::take_fs_ops_on_current_thread();
-    let body_before = crate::ktx2_body_decodes();
+    let body_before = super::ktx2_body_decodes_for_path(&path);
     let mut held = Vec::with_capacity(20);
     for step in 0..20u32 {
         let px = 400.0 + (step as f32) * (112.0 / 19.0);
@@ -633,7 +633,7 @@ fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
         assert_eq!(img.wait(), Ok([512, 341]));
     }
     assert_eq!(
-        crate::ktx2_body_decodes() - body_before,
+        super::ktx2_body_decodes_for_path(&path) - body_before,
         1,
         "20 concurrent cold widths sharing start_level 0 must decode the KTX2 body ONCE"
     );
@@ -660,11 +660,11 @@ fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
     drop(lv1_a);
     let last_follower = held.pop().unwrap();
     drop(held);
-    let body_mid = crate::ktx2_body_decodes();
+    let body_mid = super::ktx2_body_decodes_for_path(&path);
     let still_lv0 = cache.file_scaled_with_limits(&path, 230.0, 2.0, limits);
     assert_eq!(still_lv0.wait(), Ok([512, 341]));
     assert_eq!(
-        crate::ktx2_body_decodes(),
+        super::ktx2_body_decodes_for_path(&path),
         body_mid,
         "warm level-0 width while a follower stays alive must not re-decode the KTX2 body"
     );

@@ -240,6 +240,8 @@ pub(crate) struct State {
     followers: std::sync::Mutex<Followers>,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     following: std::sync::Mutex<Option<Arc<State>>>,
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    _test_gpu_guard: Option<Arc<gpu_upload::test_gate::ReadGuard>>,
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
@@ -270,9 +272,20 @@ impl State {
             followers: std::sync::Mutex::new(Followers::Decoding(Vec::new())),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             following: std::sync::Mutex::new(None),
+            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+            _test_gpu_guard: None,
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(crate) fn with_test_gpu_guard(
+        mut self,
+        guard: Arc<gpu_upload::test_gate::ReadGuard>,
+    ) -> Self {
+        self._test_gpu_guard = Some(guard);
+        self
     }
 
     #[inline]

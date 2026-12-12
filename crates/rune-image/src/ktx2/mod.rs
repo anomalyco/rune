@@ -521,6 +521,16 @@ pub fn ktx2_body_decodes() -> u64 {
     KTX2_BODY_DECODES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static KTX2_BODY_DECODES_BY_PATH: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, u64>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn ktx2_body_decodes_for_path(path: &std::path::Path) -> u64 {
+    let map = KTX2_BODY_DECODES_BY_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|m| m.get(path)).copied().unwrap_or(0)
+}
+
 /// Minimal KTX2 mip-chain dimensions cached by [`crate::ImageCache`] after reading the 80-byte
 /// header so subsequent `file_scaled*` widths picking the same start level share one `Image` (#6505).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -673,6 +683,11 @@ pub(crate) fn read_file_or_ktx2_with_hook(
     }
     #[cfg(any(test, feature = "test-hooks"))]
     KTX2_BODY_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        let mut map = KTX2_BODY_DECODES_BY_PATH.lock().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(std::collections::HashMap::new).entry(path.to_path_buf()).or_insert(0) += 1;
+    }
     let mut idx_buf = vec![0u8; hdr.level_count * LEVEL_INDEX_ENTRY_BYTES];
     if let Err(e) = file.read_exact(&mut idx_buf) {
         return Some(Err(io_err(e)));

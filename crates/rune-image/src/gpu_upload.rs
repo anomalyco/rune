@@ -26,11 +26,85 @@ pub use payload::GpuUploadPayload;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
-/// Shared serialization lock for `rune-image` unit tests that mutate process-global GPU uploader
-/// registrations or the process-global GPU residency budget, preventing parallel tests from
-/// cross-contaminating each other's mock uploaders or budget state.
-#[cfg(test)]
-pub(crate) static GLOBAL_GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+/// Reader/writer isolation gate for `rune-image` unit tests so tests that mutate process-global
+/// GPU residency budgets or mock GPU uploaders (`write()`) never overlap with non-budget
+/// `ImageCache` instances or in-flight decode workers (`read_if_not_writer()`).
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) mod test_gate {
+    use std::sync::{Condvar, Mutex};
+    use std::thread::ThreadId;
+
+    struct GateState {
+        readers: usize,
+        writer: Option<ThreadId>,
+        writers_waiting: usize,
+    }
+
+    static GATE: (Mutex<GateState>, Condvar) = (
+        Mutex::new(GateState {
+            readers: 0,
+            writer: None,
+            writers_waiting: 0,
+        }),
+        Condvar::new(),
+    );
+
+    pub(crate) struct WriteGuard;
+    pub(crate) struct ReadGuard {
+        active: bool,
+    }
+
+    pub(crate) fn write() -> WriteGuard {
+        let me = std::thread::current().id();
+        let (lock, cv) = &GATE;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert_ne!(st.writer, Some(me), "re-entrant test_gate::write on same thread");
+        st.writers_waiting += 1;
+        while st.writer.is_some() || st.readers > 0 {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.writers_waiting -= 1;
+        st.writer = Some(me);
+        WriteGuard
+    }
+
+    impl Drop for WriteGuard {
+        fn drop(&mut self) {
+            let (lock, cv) = &GATE;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.writer = None;
+            cv.notify_all();
+        }
+    }
+
+    pub(crate) fn read_if_not_writer() -> ReadGuard {
+        let me = std::thread::current().id();
+        let (lock, cv) = &GATE;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.writer == Some(me) {
+            return ReadGuard { active: false };
+        }
+        while st.writer.is_some() || (st.writers_waiting > 0 && st.readers == 0) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.readers += 1;
+        ReadGuard { active: true }
+    }
+
+    impl Drop for ReadGuard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            let (lock, cv) = &GATE;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.readers -= 1;
+            if st.readers == 0 {
+                cv.notify_all();
+            }
+        }
+    }
+}
 
 /// Side-length ceiling for shared shelf-atlas placement of decoded still images.
 ///

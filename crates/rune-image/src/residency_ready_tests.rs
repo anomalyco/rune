@@ -7,12 +7,39 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use crate::gpu_upload::GLOBAL_GPU_TEST_LOCK;
+use crate::gpu_upload::test_gate;
 use crate::{
     BlockFormat, Blocks, ColorGamut, GpuBudget, GpuImageUploader, GpuUploadPayload, ImageCache,
-    PublishedTail, TailPageMeta, ktx2_body_decodes, register_gpu_uploader,
-    reset_residency_for_test, take_fs_ops_on_current_thread, unregister_gpu_uploader,
+    PublishedTail, TailPageMeta, register_gpu_uploader, reset_residency_for_test,
+    take_fs_ops_on_current_thread, unregister_gpu_uploader,
 };
+
+struct ReadyBudgetGuard {
+    devices: Vec<u64>,
+    _lock: test_gate::WriteGuard,
+}
+
+impl ReadyBudgetGuard {
+    fn lock() -> Self {
+        let lock = test_gate::write();
+        reset_residency_for_test();
+        Self { devices: Vec::new(), _lock: lock }
+    }
+
+    fn register<U: GpuImageUploader + 'static>(&mut self, device_key: u64, uploader: &Arc<U>) {
+        self.devices.push(device_key);
+        register_gpu_uploader(Arc::downgrade(uploader) as std::sync::Weak<dyn GpuImageUploader>);
+    }
+}
+
+impl Drop for ReadyBudgetGuard {
+    fn drop(&mut self) {
+        for key in self.devices.drain(..) {
+            unregister_gpu_uploader(key);
+        }
+        reset_residency_for_test();
+    }
+}
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let start = rune_core::time::now();
@@ -220,8 +247,9 @@ impl GpuImageUploader for MockTailUploader {
 #[test]
 fn cold_file_scaled_executes_zero_ui_thread_fs_ops_across_1000_calls() {
     let dir = std::env::temp_dir().join(format!(
-        "rune-file-scaled-zero-io-{}",
-        std::process::id()
+        "rune-file-scaled-zero-io-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
     ));
     std::fs::create_dir_all(&dir).ok();
     let ktx_path = dir.join("sample.ktx2");
@@ -252,19 +280,19 @@ fn cold_file_scaled_executes_zero_ui_thread_fs_ops_across_1000_calls() {
 
 #[test]
 fn concurrent_cold_ktx2_widths_decode_body_once_and_share_one_tail_slot() {
-    let _guard = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_residency_for_test();
+    let mut guard = ReadyBudgetGuard::lock();
     const DEV_KEY: u64 = 0x6559_0001;
     let uploader = MockTailUploader::new(DEV_KEY);
-    register_gpu_uploader(Arc::downgrade(&uploader) as std::sync::Weak<dyn GpuImageUploader>);
+    guard.register(DEV_KEY, &uploader);
     ImageCache::set_gpu_budget(Some(GpuBudget {
         resident: 16 * 1024 * 1024,
         volatile: 0,
     }));
 
     let dir = std::env::temp_dir().join(format!(
-        "rune-ktx2-prebody-dedup-{}",
-        std::process::id()
+        "rune-ktx2-prebody-dedup-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
     ));
     std::fs::create_dir_all(&dir).ok();
     let ktx_path = dir.join("dedup.ktx2");
@@ -277,7 +305,7 @@ fn concurrent_cold_ktx2_widths_decode_body_once_and_share_one_tail_slot() {
         w.fetch_add(1, Ordering::Relaxed);
     }));
 
-    let body_before = ktx2_body_decodes();
+    let body_before = crate::ktx2::ktx2_body_decodes_for_path(&ktx_path);
     let _ = take_fs_ops_on_current_thread();
 
     let mut imgs: Vec<_> = (33..=52u32)
@@ -295,7 +323,7 @@ fn concurrent_cold_ktx2_widths_decode_body_once_and_share_one_tail_slot() {
     }
 
     assert_eq!(
-        ktx2_body_decodes() - body_before,
+        crate::ktx2::ktx2_body_decodes_for_path(&ktx_path) - body_before,
         1,
         "20 concurrent cold widths resolving to the same KTX2 start_level must decode the body ONCE"
     );
@@ -323,7 +351,7 @@ fn concurrent_cold_ktx2_widths_decode_body_once_and_share_one_tail_slot() {
     let extra = cache.file_scaled(&ktx_path, 48.0, 1.0);
     assert_eq!(extra.wait(), Ok([64, 64]));
     assert!(extra.is_ready());
-    assert_eq!(ktx2_body_decodes() - body_before, 1);
+    assert_eq!(crate::ktx2::ktx2_body_decodes_for_path(&ktx_path) - body_before, 1);
     assert_eq!(uploader.tail_publishes.load(Ordering::Relaxed), 1);
     assert_eq!(uploader.live_leases.load(Ordering::Acquire), 1);
     drop(extra);
@@ -334,15 +362,12 @@ fn concurrent_cold_ktx2_widths_decode_body_once_and_share_one_tail_slot() {
         "dropping the final handle must release the shared tail lease"
     );
 
-    unregister_gpu_uploader(DEV_KEY);
-    reset_residency_for_test();
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn pre_device_decoded_images_defer_ready_until_uploader_registers_and_wake_once() {
-    let _guard = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_residency_for_test();
+    let mut guard = ReadyBudgetGuard::lock();
     ImageCache::set_gpu_budget(Some(GpuBudget {
         resident: 16 * 1024 * 1024,
         volatile: 0,
@@ -372,7 +397,7 @@ fn pre_device_decoded_images_defer_ready_until_uploader_registers_and_wake_once(
     const DEV_KEY: u64 = 0x6559_0002;
     let ui_thread = std::thread::current().id();
     let uploader = MockTailUploader::new(DEV_KEY);
-    register_gpu_uploader(Arc::downgrade(&uploader) as std::sync::Weak<dyn GpuImageUploader>);
+    guard.register(DEV_KEY, &uploader);
 
     assert!(
         wait_until(Duration::from_secs(5), || img.is_ready()),
@@ -389,15 +414,11 @@ fn pre_device_decoded_images_defer_ready_until_uploader_registers_and_wake_once(
         threads.iter().all(|&t| t != ui_thread),
         "pre-device tail publication must run off the UI thread"
     );
-
-    unregister_gpu_uploader(DEV_KEY);
-    reset_residency_for_test();
 }
 
 #[test]
 fn pre_device_decoded_images_become_ready_when_budget_cleared() {
-    let _guard = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_residency_for_test();
+    let _guard = ReadyBudgetGuard::lock();
     ImageCache::set_gpu_budget(Some(GpuBudget {
         resident: 16 * 1024 * 1024,
         volatile: 0,
@@ -417,18 +438,15 @@ fn pre_device_decoded_images_become_ready_when_budget_cleared() {
     ImageCache::set_gpu_budget(None);
     assert!(img.is_ready(), "clearing GPU budget must mark pending pre-device images ready");
     assert_eq!(wakes.load(Ordering::Acquire), 1);
-
-    reset_residency_for_test();
 }
 
 #[test]
 fn sync_blocks_and_inline_rgba_publish_tails_off_thread_under_budget_and_stay_sync_without() {
-    let _guard = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_residency_for_test();
+    let mut guard = ReadyBudgetGuard::lock();
     const DEV_KEY: u64 = 0x6559_0003;
     let ui_thread = std::thread::current().id();
     let uploader = MockTailUploader::new(DEV_KEY);
-    register_gpu_uploader(Arc::downgrade(&uploader) as std::sync::Weak<dyn GpuImageUploader>);
+    guard.register(DEV_KEY, &uploader);
 
     // 1. Without a GPU budget: both blocks() and inline rgba(32x32) stay immediately synchronous.
     let wakes_sync = Arc::new(AtomicUsize::new(0));
@@ -468,23 +486,20 @@ fn sync_blocks_and_inline_rgba_publish_tails_off_thread_under_budget_and_stay_sy
         threads.iter().all(|&t| t != ui_thread),
         "budgeted sync blocks() and inline rgba() must publish tails off the UI thread"
     );
-
-    unregister_gpu_uploader(DEV_KEY);
-    reset_residency_for_test();
 }
 
 #[test]
 fn pre_device_ktx2_followers_wait_without_deadlock_and_wake_once_on_uploader_register() {
-    let _guard = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_residency_for_test();
+    let mut guard = ReadyBudgetGuard::lock();
     ImageCache::set_gpu_budget(Some(GpuBudget {
         resident: 16 * 1024 * 1024,
         volatile: 0,
     }));
 
     let dir = std::env::temp_dir().join(format!(
-        "rune-ktx2-predevice-followers-{}",
-        std::process::id()
+        "rune-ktx2-predevice-followers-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
     ));
     std::fs::create_dir_all(&dir).ok();
     let ktx_path = dir.join("predevice.ktx2");
@@ -509,7 +524,7 @@ fn pre_device_ktx2_followers_wait_without_deadlock_and_wake_once_on_uploader_reg
 
     const DEV_KEY: u64 = 0x6559_0004;
     let uploader = MockTailUploader::new(DEV_KEY);
-    register_gpu_uploader(Arc::downgrade(&uploader) as std::sync::Weak<dyn GpuImageUploader>);
+    guard.register(DEV_KEY, &uploader);
 
     assert!(
         wait_until(Duration::from_secs(5), || imgs.iter().all(|i| i.is_ready())),
@@ -519,8 +534,6 @@ fn pre_device_ktx2_followers_wait_without_deadlock_and_wake_once_on_uploader_reg
     assert_eq!(uploader.live_leases.load(Ordering::Acquire), 1);
 
     drop(imgs);
-    unregister_gpu_uploader(DEV_KEY);
-    reset_residency_for_test();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -535,8 +548,7 @@ fn rejecting_uploader_keeps_is_ready_false_until_accepting_uploader_publishes_ta
         fn publish_tail_sync(&self, _: &GpuUploadPayload) -> bool { false }
     }
 
-    let _guard = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_residency_for_test();
+    let mut guard = ReadyBudgetGuard::lock();
     ImageCache::set_gpu_budget(Some(GpuBudget {
         resident: 16 * 1024 * 1024,
         volatile: 0,
@@ -545,7 +557,7 @@ fn rejecting_uploader_keeps_is_ready_false_until_accepting_uploader_publishes_ta
     const REJECT_KEY: u64 = 0x6559_0005;
     let reject_alive = Arc::new(AtomicBool::new(true));
     let rejector = Arc::new(RejectingUploader(REJECT_KEY, Arc::clone(&reject_alive)));
-    register_gpu_uploader(Arc::downgrade(&rejector) as std::sync::Weak<dyn GpuImageUploader>);
+    guard.register(REJECT_KEY, &rejector);
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let w = Arc::clone(&wakes);
@@ -567,7 +579,7 @@ fn rejecting_uploader_keeps_is_ready_false_until_accepting_uploader_publishes_ta
     // Registering a healthy accepting uploader publishes the parked tail and flips ready = true!
     const ACCEPT_KEY: u64 = 0x6559_0006;
     let acceptor = MockTailUploader::new(ACCEPT_KEY);
-    register_gpu_uploader(Arc::downgrade(&acceptor) as std::sync::Weak<dyn GpuImageUploader>);
+    guard.register(ACCEPT_KEY, &acceptor);
 
     assert!(
         wait_until(Duration::from_secs(5), || img.is_ready()),
@@ -575,8 +587,4 @@ fn rejecting_uploader_keeps_is_ready_false_until_accepting_uploader_publishes_ta
     );
     assert!(wait_until(Duration::from_secs(2), || wakes.load(Ordering::Acquire) == 1));
     assert_eq!(acceptor.tail_publishes.load(Ordering::Relaxed), 1);
-
-    unregister_gpu_uploader(REJECT_KEY);
-    unregister_gpu_uploader(ACCEPT_KEY);
-    reset_residency_for_test();
 }
