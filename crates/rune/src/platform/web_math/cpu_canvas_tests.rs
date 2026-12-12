@@ -273,10 +273,11 @@ fn degraded_fallback_paints_live_blurred_scene_without_freezing() {
 }
 
 #[test]
-fn pending_gpu_boot_dpr_cap_limits_backing_buffer_to_2x_and_upgrades_on_permanent_cpu() {
+fn pending_gpu_boot_dpr_and_pixel_cap_bounds_backing_buffer_and_upgrades_on_permanent_cpu() {
     use super::super::draw_mode::CpuReason;
 
-    assert_eq!(CPU_BOOT_MAX_DPR, 2.0);
+    assert_eq!(CPU_BOOT_MAX_DPR, 1.25);
+    assert_eq!(CPU_BOOT_MAX_PIXELS, 2_000_000);
     assert!(cpu_reason_caps_boot_dpr(CpuReason::PendingGpu));
     for permanent in [
         CpuReason::CpuOnly,
@@ -290,29 +291,80 @@ fn pending_gpu_boot_dpr_cap_limits_backing_buffer_to_2x_and_upgrades_on_permanen
         assert!(!cpu_reason_caps_boot_dpr(permanent), "{permanent:?} must render at full native DPR");
     }
 
-    // High-DPR displays cap at 2.0x only while temporary boot cap is active.
-    assert_eq!(cpu_backing_scale(3.0, true), 2.0);
-    assert_eq!(cpu_backing_scale(2.5, true), 2.0);
-    assert_eq!(cpu_backing_scale(3.0, false), 3.0);
-    assert_eq!(cpu_backing_scale(2.0, true), 2.0);
-    assert_eq!(cpu_backing_scale(1.5, true), 1.5);
+    // High-DPR displays cap at 1.25x only while temporary boot cap is active.
+    assert_eq!(cpu_backing_scale(3.0, true), 1.25);
+    assert_eq!(cpu_backing_scale(2.5, true), 1.25);
+    assert_eq!(cpu_backing_scale(2.0, true), 1.25);
+    assert_eq!(cpu_backing_scale(1.5, true), 1.25);
+    assert_eq!(cpu_backing_scale(1.25, true), 1.25);
     assert_eq!(cpu_backing_scale(1.0, true), 1.0);
+    assert_eq!(cpu_backing_scale(3.0, false), 3.0);
+    assert_eq!(cpu_backing_scale(2.0, false), 2.0);
     assert!(cpu_backing_scale(f32::NAN, true).is_nan());
     assert_eq!(cpu_backing_scale(f32::INFINITY, true), f32::INFINITY);
 
-    // 3x iPhone Pro Max (440 x 956 CSS pt -> 1320 x 2868 native px): capped at 2.0x -> 880 x 1912,
-    // saving 8,412,800 bytes (~8.4 MB, 55.6%) of permanent Wasm linear memory.
+    // 3x iPhone Pro Max (440 x 956 CSS pt -> 1320 x 2868 native px): capped at 1.25x -> 550 x 1195
+    // (657,250 px, ~2.5 MiB vs 14.4 MiB native).
     let native_phone = (1320, 2868);
-    let capped_phone = cpu_backing_size(native_phone, 3.0, cpu_backing_scale(3.0, true));
-    assert_eq!(capped_phone, (880, 1912));
-    let native_bytes = native_phone.0 as usize * native_phone.1 as usize * 4;
-    let capped_bytes = capped_phone.0 as usize * capped_phone.1 as usize * 4;
-    assert_eq!(native_bytes - capped_bytes, 8_412_800);
-    assert_eq!(cpu_backing_size(native_phone, 3.0, cpu_backing_scale(3.0, false)), native_phone);
+    let phone_boot_scale = cpu_backing_scale_for_size(native_phone, 3.0, true);
+    assert_eq!(phone_boot_scale, 1.25);
+    let capped_phone = cpu_backing_size(native_phone, 3.0, phone_boot_scale);
+    assert_eq!(capped_phone, (550, 1195));
+    assert!(u64::from(capped_phone.0) * u64::from(capped_phone.1) <= CPU_BOOT_MAX_PIXELS);
+    assert_eq!(
+        cpu_backing_size(native_phone, 3.0, cpu_backing_scale_for_size(native_phone, 3.0, false)),
+        native_phone,
+    );
 
-    // 3x 5K Retina (5120 x 2880 native px): capped at 2.0x -> 3413 x 1920 (~32.8 MB saved).
-    let capped_5k = cpu_backing_size((5120, 2880), 3.0, 2.0);
-    assert_eq!(capped_5k, (3413, 1920));
+    // Standard 1x desktop (1280 x 800 = 1.02M px): stays uncapped at 1.0x (no scaled repaint).
+    assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, true), 1.0);
+    assert_eq!(cpu_backing_size((1280, 800), 1.0, 1.0), (1280, 800));
+
+    // High-resolution and wide displays (WUXGA, MacBook 14" 2x, ultrawide, iPad Pro, 4K, 5K, 8K,
+    // and extreme aspect ratios) stay strictly within <= 2.0M physical pixels (for both
+    // `cpu_backing_size` and `paint_at_scale` rounding) while PendingGpu is active, then upgrade
+    // to full native DPR on permanent CPU fallback.
+    for (label, native_size, native_dpr) in [
+        ("1920x1200 1x", (1920, 1200), 1.0f32),
+        ("3024x1964 2x", (3024, 1964), 2.0f32),
+        ("3440x1440 1x", (3440, 1440), 1.0f32),
+        ("iPad Pro 13 2x", (2048, 2732), 2.0f32),
+        ("4K Retina 2x", (3840, 2160), 2.0f32),
+        ("4K 1x", (3840, 2160), 1.0f32),
+        ("5K Retina 2x", (5120, 2880), 2.0f32),
+        ("5K Retina 3x", (5120, 2880), 3.0f32),
+        ("8K 1x", (7680, 4320), 1.0f32),
+        ("8K 2x", (7680, 4320), 2.0f32),
+        ("8K 3x", (7680, 4320), 3.0f32),
+        ("Ultra-wide strip 1x", (10_000_000, 1), 1.0f32),
+    ] {
+        let boot_scale = cpu_backing_scale_for_size(native_size, native_dpr, true);
+        assert!(boot_scale.is_finite() && boot_scale > 0.0 && boot_scale <= CPU_BOOT_MAX_DPR, "{label}: {boot_scale}");
+        let capped = cpu_backing_size(native_size, native_dpr, boot_scale);
+        assert!(capped.0 >= 1 && capped.1 >= 1, "{label}: {capped:?}");
+        let px = u64::from(capped.0) * u64::from(capped.1);
+        assert!(
+            px <= CPU_BOOT_MAX_PIXELS,
+            "{label}: PendingGpu backing {capped:?} ({px} px) exceeded {CPU_BOOT_MAX_PIXELS}",
+        );
+        let paint_w = ((native_size.0 as f32 / native_dpr) * boot_scale).round().max(1.0) as u32;
+        let paint_h = ((native_size.1 as f32 / native_dpr) * boot_scale).round().max(1.0) as u32;
+        let paint_px = u64::from(paint_w) * u64::from(paint_h);
+        assert!(
+            paint_px <= CPU_BOOT_MAX_PIXELS,
+            "{label}: paint_at_scale target ({paint_w}, {paint_h}) ({paint_px} px) exceeded {CPU_BOOT_MAX_PIXELS}",
+        );
+        assert!(cpu_needs_dpr_upgrade_redraw(capped, native_size), "{label}: must upgrade on permanent fallback");
+        // Permanent CPU fallback restores full native DPR and native pixel dimensions.
+        let full_scale = cpu_backing_scale_for_size(native_size, native_dpr, false);
+        assert_eq!(full_scale, native_dpr, "{label}: permanent CPU fallback must restore full DPR");
+        assert_eq!(cpu_backing_size(native_size, native_dpr, full_scale), native_size);
+    }
+
+    // Invalid scales pass through safely without panicking.
+    assert!(cpu_backing_scale_for_size((3840, 2160), f32::NAN, true).is_nan());
+    assert_eq!(cpu_backing_scale_for_size((3840, 2160), f32::INFINITY, true), f32::INFINITY);
+    assert_eq!(cpu_backing_scale_for_size((3840, 2160), 0.0, true), 0.0);
 
     // Upgrade redraw triggers when permanent fallback leaves a boot-capped size behind.
     assert!(cpu_needs_dpr_upgrade_redraw(capped_phone, native_phone));
@@ -327,7 +379,7 @@ fn pending_gpu_boot_dpr_cap_limits_backing_buffer_to_2x_and_upgrades_on_permanen
 }
 
 #[test]
-fn paint_at_scale_renders_2x_boot_cpu_frame_while_preserving_3x_runtime_scale() {
+fn paint_at_scale_renders_capped_boot_cpu_frame_while_preserving_3x_runtime_scale() {
     let mut rt = Runtime::new(
         (),
         |_, _| el().size(40.0, 20.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }),
@@ -337,18 +389,19 @@ fn paint_at_scale_renders_2x_boot_cpu_frame_while_preserving_3x_runtime_scale() 
     rt.frame(0.0);
     assert_eq!(rt.core().env.scale, 3.0);
 
-    let boot_scale = cpu_backing_scale(
+    let boot_scale = cpu_backing_scale_for_size(
+        (120, 60),
         rt.core().env.scale,
         cpu_reason_caps_boot_dpr(super::super::draw_mode::CpuReason::PendingGpu),
     );
-    assert_eq!(boot_scale, 2.0);
-    let scaled = rt.core_mut().paint_at_scale(boot_scale).expect("2x boot paint");
-    assert_eq!(scaled.size, (80, 40));
-    assert_eq!(scaled.scale, 2.0);
+    assert_eq!(boot_scale, 1.25);
+    let scaled = rt.core_mut().paint_at_scale(boot_scale).expect("1.25x boot paint");
+    assert_eq!(scaled.size, (50, 25));
+    assert_eq!(scaled.scale, 1.25);
     assert_eq!(rt.core().env.scale, 3.0, "boot cap must keep runtime CSS/input scale at native 3.0x");
 
     let mut painter = CpuPainter::new(1);
-    let mut boot_buf = vec![0u8; 80 * 40 * 4];
+    let mut boot_buf = vec![0u8; 50 * 25 * 4];
     let scene = Scene::new(
         &scaled.instances,
         &rt.core().text.atlas,
@@ -360,21 +413,21 @@ fn paint_at_scale_renders_2x_boot_cpu_frame_while_preserving_3x_runtime_scale() 
     .fade_stops(scaled.fade_stops)
     .backdrop_filters(&scaled.backdrop_filters)
     .lcd(false);
-    let painted = painter.paint(&scene, &mut Target::new(&mut boot_buf, 80, 40)).expect("2x CPU paint");
+    let painted = painter.paint(&scene, &mut Target::new(&mut boot_buf, 50, 25)).expect("1.25x CPU paint");
     assert!(!painted.rects.is_empty());
     assert_eq!(boot_buf[3], 255);
 
-    // Recording presented damage at effective_scale (2.0x) reports exact logical CSS points
+    // Recording presented damage at effective_scale (1.25x) reports exact logical CSS points
     // ([0, 0, 40, 20]) instead of shrinking by native 3.0x scale.
     rt.core_mut().record_presented_damage_u32_at_scale(&painted.rects, scaled.scale);
     assert_eq!(
         rt.frame_damage().presented,
         Some(crate::runtime::PresentedDamage::Rects(vec![[0.0, 0.0, 40.0, 20.0]])),
     );
-    rt.core_mut().record_presented_damage_u32_at_scale(&[[20, 10, 60, 30]], scaled.scale);
+    rt.core_mut().record_presented_damage_u32_at_scale(&[[10, 5, 35, 20]], scaled.scale);
     assert_eq!(
         rt.frame_damage().presented,
-        Some(crate::runtime::PresentedDamage::Rects(vec![[10.0, 5.0, 20.0, 10.0]])),
+        Some(crate::runtime::PresentedDamage::Rects(vec![[8.0, 4.0, 20.0, 12.0]])),
     );
 }
 

@@ -9,7 +9,7 @@ mod window;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
-    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool) -> JsValue;
+    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool, fast_callback: &js_sys::Function) -> JsValue;
     #[wasm_bindgen(js_name = syncClickThrough)]
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
     #[wasm_bindgen(js_name = syncRuneFocus)]
@@ -68,7 +68,7 @@ extern "C" {
     #[wasm_bindgen(js_name = hideMenu)]
     pub(super) fn hide_menu(handle: &JsValue);
     #[wasm_bindgen(js_name = performanceNow)]
-    fn performance_now() -> f64;
+    pub(super) fn performance_now() -> f64;
     #[wasm_bindgen(js_name = scheduleTouchHoldConfirm)]
     fn schedule_touch_hold_confirm(handle: &JsValue, attempt: u32);
     #[wasm_bindgen(js_name = cancelTouchHoldConfirm)]
@@ -129,6 +129,7 @@ pub(super) enum CopyStamp {
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _callback: Closure<dyn FnMut(String)>,
+    _fast_callback: Closure<dyn FnMut(u8, u32, f32, f32)>,
     dispose_viewport: js_sys::Function,
     pub(super) mods: ModifiersState, pub(super) is_mac: bool,
     pub(super) control_click: bool,
@@ -180,10 +181,31 @@ impl Bridge {
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
         mode: Mode<'_>) -> Self {
         let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus } = mode;
+        let fast_running = running.clone();
+        let fast_window = window.clone();
+        let fast_callback = Closure::new(move |tag: u8, arg0: u32, x: f32, y: f32| {
+            if super::panic_hook::is_panicked() { return; }
+            let Some(running) = fast_running.upgrade() else { return };
+            // A DOM event fired synchronously by page JavaScript Rune called mid-frame is dropped
+            // rather than re-entering.
+            let Ok(mut running) = running.try_borrow_mut() else { return };
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
+            if let Some(r) = &mut *running && r.input_fast_event(tag, arg0, x, y, &fast_window) {
+                fast_window.request_redraw();
+            }
+        });
         let callback = Closure::new(move |event: String| {
             if super::panic_hook::is_panicked() { return; }
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
+            if let Some(vp) = dom::parse_fast_viewport(&event) {
+                let Ok(mut running) = running.try_borrow_mut() else { return };
+                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
+                if let Some(r) = &mut *running && r.apply_fast_viewport(vp, &window) {
+                    window.request_redraw();
+                }
+                return;
+            }
             if let Ok(mut event) = serde_json::from_str(&event) {
                 // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
                 // same-tab router tearing the route down) is dropped rather than re-entering.
@@ -197,8 +219,8 @@ impl Bridge {
         let dispose_viewport = platform::viewport(canvas, callback.as_ref().unchecked_ref(), embedded || document);
         let click_through_empty = web_math::click_through::resolve_click_through_empty(click_through_empty, document);
         let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
-        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus);
-        Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
+        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus, fast_callback.as_ref().unchecked_ref());
+        Self { handle, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,

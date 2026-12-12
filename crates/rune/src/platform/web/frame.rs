@@ -382,7 +382,7 @@ impl FrameHost for WebFrameHost<'_> {
                     if flipping { side.damage.reset(); }
                     match gpu::acquire_texture(side) {
                         Ok(frame) => {
-                            let backing_scale = web_math::cpu_canvas::cpu_backing_scale(rt.env.scale, cpu.boot_cap() && !has_in_canvas);
+                            let backing_scale = web_math::cpu_canvas::cpu_backing_scale_for_size(self.r.size, rt.env.scale, cpu.boot_cap() && !has_in_canvas);
                             let cpu_size = web_math::cpu_canvas::cpu_backing_size(self.r.size, rt.env.scale, backing_scale);
                             let readback = !flipping && gpu::drift_wanted()
                                 && web_math::cpu_canvas::should_count_handover_drift_for_size(true, false, cpu_size, (side.config.width, side.config.height));
@@ -616,7 +616,7 @@ impl FrameHost for WebFrameHost<'_> {
                 let key = self.r.window_key.clone();
                 after(Duration::ZERO, move || ready(&crate::WindowHandle::new(&key)));
             }
-            page_fonts::share_later(self.r.fonts);
+            page_fonts::share_later(self.r.fonts, self.r.shared.clone());
             let proxy = self.proxy.clone();
             full_faces::fetch(std::mem::take(&mut self.r.late_fonts), !self.r.document, move || {
                 proxy.send_event(Wake::App).ok();
