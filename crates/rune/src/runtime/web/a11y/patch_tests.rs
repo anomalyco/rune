@@ -605,3 +605,20 @@ fn web_mirror_and_focus_expose_virtual_row_set_pos_dividers_unknown_size_and_eag
     assert_eq!(eitems.iter().find(|it| it.id.as_deref() == Some("a3")).unwrap().set, Some((2, Some(2))));
     assert_eq!(eitems.iter().find(|it| it.path.ends_with("/h0")).unwrap().set, None);
 }
+
+#[test]
+fn duplicate_key_matching_previous_final_value_emits_no_spurious_upsert() {
+    let mut state = PatchState::default();
+    let mut final_item = make_item("text", "#0/dup", [10.0, 20.0, 100.0, 20.0]);
+    final_item.text = "Final".into();
+    assert!(state.diff(&[final_item.clone()]).is_some());
+
+    // Next frame emits a stale earlier duplicate followed by the exact same final item:
+    // PatchState deduplicates keys before diffing against `self.sent`, so zero patch is emitted.
+    let mut stale_dup = make_item("text", "#0/dup", [10.0, 20.0, 100.0, 20.0]);
+    stale_dup.text = "Intermediate".into();
+    assert!(
+        state.diff(&[stale_dup, final_item]).is_none(),
+        "unchanged final duplicate key must not emit a spurious upsert",
+    );
+}

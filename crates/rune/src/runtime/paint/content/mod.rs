@@ -35,8 +35,9 @@ pub(in crate::runtime) struct LeafBox {
     pub rigid: [f32; 2],
     /// Effective rigid shift (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
     pub rigid_shift: [f32; 2],
-    /// True while an enclosing scroll viewport or growth stack is actively rigid-gliding.
-    pub rigid_gliding: bool,
+    /// Per-axis flag: true while an enclosing scroll viewport or growth stack is actively
+    /// rigid-gliding along that axis.
+    pub rigid_gliding: [bool; 2],
     /// Whether pixel snapping is active for this node.
     pub snaps: bool,
     pub radii: [f32; 4],

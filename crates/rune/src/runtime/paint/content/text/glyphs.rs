@@ -137,6 +137,7 @@ impl RuntimeCore {
                 // Relies on every `set_glide` caller resetting glide to `[0.0; 2]` on exit;
                 // quantized atlas glides key by `glide_key.phase` and track `glide_key.carry`.
                 let emit_key = self.text.emit_key();
+                let page_gens_before = self.text.atlas.page_gens();
                 let missed_before = self.text.atlas.missed();
                 let band_key = (emit_lines.start, emit_lines.end);
                 let mut h = rune_motion::Fx::default();
@@ -191,7 +192,7 @@ impl RuntimeCore {
                         let quarter_pens = quads::quarter_pens_mode(text_sys);
                         let (lead, min_half_dist, dyadic_pens) =
                             quads::band_pen_metrics(layout, band_key, origin, tk, raster, quarter_pens);
-                        quads = Some(((n.id, piece.index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, missed_before), instances.len()));
+                        quads = Some(((n.id, piece.index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, page_gens_before, missed_before), instances.len()));
                         pages_scratch.clear();
                     }
                 }
@@ -456,12 +457,19 @@ impl RuntimeCore {
                     .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
                 *glyph_count += 1;
             }
-            if let Some(((node, piece_index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, missed_before), start)) = quads {
+            if let Some(((node, piece_index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, page_gens_before, missed_before), start)) = quads {
                 if cacheable {
-                    let complete = self.text.atlas.page_count() < 8
+                    let pages_intact = self.paint.pages_scratch.iter().all(|&(p, _)| {
+                        let idx = usize::from(p);
+                        idx < crate::text::MAX_OVERFLOW_PAGES
+                            && (page_gens_before[idx] == 0
+                                || self.text.atlas.page_epoch(idx) == page_gens_before[idx])
+                    });
+                    let complete = self.text.atlas.page_count() < crate::text::MAX_OVERFLOW_PAGES
                         && self.text.atlas.missed() == missed_before
                         && em * s * raster <= max_em_px
-                        && self.text.emit_key() == emit_key;
+                        && self.text.emit_key() == emit_key
+                        && pages_intact;
                     if whole_piece && !complete {
                         self.paint.text_quads.mark_whole_uncacheable(layout_id);
                     }

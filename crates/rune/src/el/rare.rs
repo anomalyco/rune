@@ -148,6 +148,10 @@ pub(crate) struct ElRare {
     pub(crate) lead: Option<(Spring, Spring)>,
     /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
     pub(crate) animated_changes: bool,
+    /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
+    pub(crate) unmirrored: bool,
+    /// `El::width_leads`: the X axis springs faster when resizing or traveling.
+    pub(crate) width_leads: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.
     pub(crate) instant_entrances: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
@@ -279,7 +283,7 @@ impl Empty for ElRare {
         looping: None, loop_times: None, trace_name: None, trace_namespace: None,
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
-        animated_changes: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
+        animated_changes: false, unmirrored: false, width_leads: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
         ime_purpose: ImePurpose::Normal, window_resize: None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,
@@ -339,8 +343,26 @@ fn make_cold_mut(rc: &mut Rc<ElColdSlotInner>) -> &mut ElCold {
 }
 
 /// 8-byte cold + memo slot on [`El`](crate::El).
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct ElColdSlot(pub(crate) Option<Rc<ElColdSlotInner>>);
+
+impl Clone for ElColdSlot {
+    #[inline]
+    fn clone(&self) -> Self {
+        let Some(rc) = &self.0 else { return Self(None) };
+        let has_target = match rc.as_ref() {
+            ElColdSlotInner::Cold(c) => {
+                c.rare.get().is_some_and(|r| r.portal.as_deref().is_some_and(|p| p.overlay_target.is_some()))
+                    || c.memo.as_deref().is_some_and(|b| b.has_overlay_target)
+            }
+            ElColdSlotInner::Memo(b) => b.has_overlay_target,
+        };
+        if has_target {
+            crate::el::portal::note_overlay_target_seen();
+        }
+        Self(Some(Rc::clone(rc)))
+    }
+}
 
 impl ElColdSlot {
     pub(crate) const NONE: Self = Self(None);
@@ -615,7 +637,8 @@ pub(crate) struct ElFlags(u16);
 impl ElFlags {
     /// This element or anything under it uses `virtualize` or `virtual_rows`.
     pub(crate) const HAS_VIRTUAL: u16 = 1;
-    pub(crate) const WIDTH_LEADS: u16 = 1 << 1;
+    /// This element or a descendant carries an inline [`El::portal`](crate::El::portal) attachment.
+    pub(crate) const HAS_PORTAL: u16 = 1 << 1;
     pub(crate) const ANIMATE_LAYOUT: u16 = 1 << 2;
     pub(crate) const INSTANT_CHANGES: u16 = 1 << 3;
     pub(crate) const VIRTUAL_MOUNT: u16 = 1 << 4;
@@ -633,8 +656,10 @@ impl ElFlags {
     /// `El::dir`: none (its parent's), `Ltr`, `Rtl` or `Auto`.
     const DIR_SHIFT: u16 = 13;
     const DIR_MASK: u16 = 0b11 << Self::DIR_SHIFT;
-    /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
-    pub(crate) const UNMIRRORED: u16 = 1 << 15;
+    /// This element or an unexpanded descendant mounts a [`RetainedRegion`](crate::RetainedRegion)
+    /// (excluding inline [`El::portal`](crate::El::portal) attachments, which expand when portals relocate).
+    pub(crate) const HAS_RETAINED: u16 = 1 << 15;
+    const PROPAGATED: u16 = Self::HAS_VIRTUAL | Self::HAS_PORTAL | Self::HAS_RETAINED;
 
     #[inline(always)]
     pub(crate) fn dir(self) -> Option<crate::Direction> {
@@ -664,6 +689,12 @@ impl ElFlags {
     #[inline(always)]
     pub(crate) fn set(&mut self, bit: u16, on: bool) {
         if on { self.0 |= bit } else { self.0 &= !bit }
+    }
+
+    /// Copies bottom-up subtree markers (`HAS_VIRTUAL`, `HAS_PORTAL`, `HAS_RETAINED`) from a child.
+    #[inline(always)]
+    pub(crate) fn propagate_from(&mut self, child: ElFlags) {
+        self.0 |= child.0 & Self::PROPAGATED;
     }
 
     #[inline(always)]

@@ -155,6 +155,21 @@ impl TextSystem {
                 let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
                 let baseline = (origin[1] + face.baseline * k).round();
                 let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                if self.glyph_effect.is_none() && crate::fonts::platform_face::is(&face.font) {
+                    let mut pre_rel = glyph_run.offset();
+                    let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
+                    for g in glyph_run.glyphs() {
+                        let x = if k == 1.0 {
+                            origin[0] + pre_rel + (g.x + shift_x)
+                        } else {
+                            origin[0] + (pre_rel + (g.x + shift_x)) * k
+                        };
+                        pre_reqs.push((g.id, x));
+                        pre_rel += g.advance;
+                    }
+                    self.prewarm_platform_glyphs(&face, k, &pre_reqs);
+                }
                 let mut rel = glyph_run.offset();
                 for (run_gi, g) in glyph_run.glyphs().enumerate() {
                     let cluster_byte = if need_bytes {
@@ -496,6 +511,89 @@ impl TextSystem {
         c
     }
 
+    /// Pre-warms uncached browser fallback glyphs in a single batched canvas-strip readback
+    /// (`platform_face::rasterize_batch`) so multi-glyph runs pay one `getImageData` instead of N.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(super) fn prewarm_platform_glyphs(&mut self, face: &Face, k: f32, reqs: &[(u32, f32)]) {
+        const MAX_BATCH_GLYPHS: usize = 128;
+        const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+        if reqs.len() < 2 {
+            return;
+        }
+        let size = face.size * k;
+        let est_glyph_bytes = ((size.ceil().max(1.0) as usize + 4).saturating_pow(2)).saturating_mul(4);
+        let max_per_chunk = (MAX_BATCH_BYTES / est_glyph_bytes.max(1)).clamp(1, MAX_BATCH_GLYPHS);
+        let size_bits = size.to_bits();
+        let font_id = face.font.data.id();
+        let font_index = face.font.index;
+        let mut seen: FxHashSet<GlyphKey> = FxHashSet::default();
+        let mut keys: Vec<GlyphKey> = Vec::new();
+        let mut batch: Vec<(u32, f32, f32)> = Vec::new();
+        for &(glyph, x) in reqs {
+            let quarters = (x * 4.0).round();
+            let fx = (quarters / 4.0).floor();
+            let phase = ((quarters - fx * 4.0) as u8).min(3);
+            let key = GlyphKey::new(font_id, font_index, glyph & GlyphKey::MAX_GLYPH, size_bits, u64::from(glyph >> 24), phase, 0, 0, 0, 0, false);
+            if self.color_glyphs.contains_key(&key) || self.atlas.map.contains_key(&key) || !seen.insert(key) {
+                continue;
+            }
+            keys.push(key);
+            batch.push((glyph, size, f32::from(phase) / 4.0));
+            if batch.len() >= max_per_chunk {
+                for (k, img) in keys.drain(..).zip(crate::fonts::platform_face::rasterize_batch(&batch)) {
+                    let _ = self.store_platform_image(k, img);
+                }
+                batch.clear();
+            }
+        }
+        if batch.len() >= 2 {
+            for (k, img) in keys.into_iter().zip(crate::fonts::platform_face::rasterize_batch(&batch)) {
+                let _ = self.store_platform_image(k, img);
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    fn store_platform_image(
+        &mut self,
+        key: GlyphKey,
+        img: Option<crate::fonts::platform_face::Image>,
+    ) -> Option<Result<AtlasGlyph, ColorGlyph>> {
+        let Some(image) = img else {
+            self.atlas.map.insert(key, Residency::Blank);
+            return None;
+        };
+        if image.color {
+            self.color_bytes = self.color_bytes.saturating_add(image.data.len());
+            self.sync_color_gauge();
+            let pixels = rune_image::pixels::Pixels::new();
+            pixels.set(image.w, image.h, image.data);
+            self.color_pixels.push(pixels);
+            self.color_used.push(true);
+            self.color_placed += 1;
+            let c = ColorGlyph {
+                index: self.color_pixels.len() as u32,
+                used: true,
+                left: image.left,
+                top: image.top,
+                w: image.w,
+                h: image.h,
+            };
+            self.color_glyphs.insert(key, c);
+            return Some(Err(c));
+        }
+        match self.atlas.put(image.w, image.h, &image.data, image.left, image.top) {
+            Some(a) => {
+                self.atlas.map.insert(key, Residency::Uploaded(a));
+                Some(Ok(a))
+            }
+            None => {
+                rune_core::marks::text_missed();
+                None
+            }
+        }
+    }
+
     /// A glyph of the browser's face (`platform_face`): the unit it carries drawn on the page's
     /// canvas once per size and quarter-pixel phase, into the atlas (text) or as a colour image
     /// (emoji). Asked for again each frame, as the glyph cache's phases are CoreGraphics'.
@@ -542,36 +640,11 @@ impl TextSystem {
             }
             return Placed::Other;
         }
-        let Some(image) = crate::fonts::platform_face::image(glyph, size, f32::from(phase) / 4.0) else {
-            self.atlas.map.insert(key, Residency::Blank);
-            return Placed::Other;
-        };
-        if image.color {
-            self.color_bytes = self.color_bytes.saturating_add(image.data.len());
-            self.sync_color_gauge();
-            let pixels = rune_image::pixels::Pixels::new();
-            pixels.set(image.w, image.h, image.data);
-            self.color_pixels.push(pixels);
-            self.color_used.push(true);
-            self.color_placed += 1;
-            let c = ColorGlyph {
-                index: self.color_pixels.len() as u32,
-                used: true,
-                left: image.left,
-                top: image.top,
-                w: image.w,
-                h: image.h,
-            };
-            self.color_glyphs.insert(key, c);
-            out.push(c.quad(fx, fy, self.glide, ink, byte));
-            return Placed::Other;
-        }
-        match self.atlas.put(image.w, image.h, &image.data, image.left, image.top) {
-            Some(a) => {
-                self.atlas.map.insert(key, Residency::Uploaded(a));
-                out.push(atlas_quad(a, fx, fy, ink, byte));
-            }
-            None => rune_core::marks::text_missed(),
+        let img = crate::fonts::platform_face::image(glyph, size, f32::from(phase) / 4.0);
+        match self.store_platform_image(key, img) {
+            Some(Ok(a)) => out.push(atlas_quad(a, fx, fy, ink, byte)),
+            Some(Err(c)) => out.push(c.quad(fx, fy, self.glide, ink, byte)),
+            None => {}
         }
         Placed::Other
     }

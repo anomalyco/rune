@@ -5,6 +5,9 @@ static FAST_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// How a quitting app ends: fast, unless it asked for an orderly exit (`orderly_exit`).
 static ORDERLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether a fast exit keeps windows on screen until `last` finishes (for update handoff) instead
+/// of hiding them before `on_quit` and `last`.
+static HIDE_AFTER_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What a fast exit runs last: once the app has quit, every window has hidden (as the quit
 /// started) and run its `App::on_quit`, the clipboard has handed over what it holds, tray icons
@@ -37,33 +40,84 @@ pub fn orderly_exit() {
     ORDERLY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Controls whether a fast exit hides this process's windows after the [`fast_exit`] callback
+/// finishes instead of before quit hooks and `last` run.
+///
+/// Defaults to `false` so normal quits vanish off screen immediately before durable storage
+/// flushes. Call `fast_exit_hide_after_last(true)` right before quitting for an in-place update
+/// handoff so the outgoing window stays calmly on screen during the final storage/handoff flush
+/// (avoiding a blank desktop gap), then orders out and flushes Core Animation immediately before
+/// process exit.
+pub fn fast_exit_hide_after_last(hide_after_last: bool) {
+    HIDE_AFTER_LAST.store(hide_after_last, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether fast exit defers window hiding until after `last()` finishes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fast_exit_hides_after_last() -> bool {
+    HIDE_AFTER_LAST.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The app's last step before a fast exit: its `fast_exit`, or nothing; none for an orderly exit.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fast_exit_hook() -> Option<fn()> {
     if ORDERLY.load(std::sync::atomic::Ordering::Relaxed) { return None; }
     Some(FAST_EXIT.get().copied().unwrap_or(|| {}))
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hide_own_windows_for_fast_exit() {
+    // The windows go now, not when the process's threads are torn down (Wayland surfaces were
+    // already released and synced in `Windows::exiting` while winit's display handle is in scope).
+    #[cfg(target_os = "windows")]
+    crate::platform::win32::destroy_own_windows();
+    #[cfg(target_os = "macos")]
+    super::mac::order_out_own_windows();
+}
+
+/// Runs fast-exit window hiding, system teardown, and `last` in the requested order so tests can
+/// verify both normal immediate-hide quits and update-handoff hide-after-flush quits without
+/// terminating the process.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn run_fast_exit_sequence(
+    hide_after_last: bool,
+    mut hide: impl FnMut(),
+    teardown: impl FnOnce(),
+    last: impl FnOnce(),
+) {
+    if !hide_after_last {
+        hide();
+    }
+    teardown();
+    crate::marks::mark("quit.last");
+    last();
+    if hide_after_last {
+        hide();
+    }
+}
+
 /// A fast exit, once the windows' hooks ran and the loop is ending: what must leave the system
 /// tidy goes in order (the clipboard's hand-over, tray icons, a relaunch), then the app's
 /// `last`, then the process ends without dropping a window, a device or an allocation.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn end_fast(last: fn()) -> ! {
-    // The windows go now, not when the process's threads are torn down (Wayland surfaces were
-    // already released and synced in `Windows::exiting` while winit's display handle is in scope).
-    #[cfg(target_os = "windows")]
-    crate::platform::win32::destroy_own_windows();
-    // What the loop's end does for an orderly exit (`event_loop::run_configured`).
-    crate::tooling::interaction::flush();
-    crate::platform::ready_signal::clear();
-    crate::clipboard::shutdown();
-    crate::tray::remove_all();
-    if send(Event::Exited).contains(&Effect::Relaunch) {
-        relaunch::spawn();
-    }
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    crate::open_url::instance::exited();
-    crate::marks::mark("quit.last");
-    last();
+    run_fast_exit_sequence(
+        fast_exit_hides_after_last(),
+        hide_own_windows_for_fast_exit,
+        || {
+            // What the loop's end does for an orderly exit (`event_loop::run_configured`).
+            crate::tooling::interaction::flush();
+            crate::platform::ready_signal::clear();
+            crate::clipboard::shutdown();
+            crate::tray::remove_all();
+            if send(Event::Exited).contains(&Effect::Relaunch) {
+                relaunch::spawn();
+            }
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            crate::open_url::instance::exited();
+        },
+        last,
+    );
     end_process()
 }
 

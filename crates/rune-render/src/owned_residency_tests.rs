@@ -11,7 +11,7 @@ use bytemuck::Zeroable;
 
 use crate::upload::ImageSlotTexture;
 use crate::{
-    ATLAS_START_ROWS, Atlas, ImageAtlas, Instance, KIND_BACKDROP_BLUR, KIND_LAYER_END, KIND_RECT,
+    ATLAS_PAGE0_START_ROWS, Atlas, ImageAtlas, Instance, KIND_BACKDROP_BLUR, KIND_LAYER_END, KIND_RECT,
     LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
 };
 
@@ -131,12 +131,12 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
     renderer.draw(&mut enc, &target2.view, [0.0, 0.0, 0.0, 1.0]);
     renderer.submit(&queue, enc);
 
-    // 2. Grow glyph atlas page 0 past `ATLAS_START_ROWS` and verify replacement + idle give_back.
-    assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
-    let target_rows = ATLAS_START_ROWS * 2;
+    // 2. Grow glyph atlas page 0 past `ATLAS_PAGE0_START_ROWS` and verify replacement + idle give_back.
+    assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS);
+    let target_rows = ATLAS_PAGE0_START_ROWS * 2;
     atlas.ensure_page_rows(0, target_rows);
     let mask = vec![255u8; 8 * 8];
-    atlas.write_cpu_fill(0, [1, ATLAS_START_ROWS, 8, 8], &mask);
+    atlas.write_cpu_fill(0, [1, ATLAS_PAGE0_START_ROWS, 8, 8], &mask);
     renderer.prepare(&device, &queue, &mut atlas, &frame2[..1], (256, 256));
     assert!(renderer.atlas.height() >= target_rows, "glyph atlas should grow");
 

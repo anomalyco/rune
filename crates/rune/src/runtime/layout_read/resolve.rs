@@ -415,31 +415,25 @@ impl LayoutSeen {
     /// Stamps newly-cold entries once at commit end with `now_s`, matching `MemoCache` and
     /// `RecentVirtuals` so subsequent commits never extend expiry.
     pub(in crate::runtime) fn stamp_pending_cold(&mut self, now_s: f64) {
-        #[cfg(target_arch = "wasm32")]
-        let _ = now_s;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let stamp = ColdStamp::from_clock(now_s);
-            for r in self.rect_retention.values_mut() {
-                if let RetentionPhase::Cold { stamp: s } = &mut r.phase
-                    && *s == ColdStamp::Pending
-                {
-                    *s = stamp;
-                }
+        let stamp = ColdStamp::from_clock(now_s);
+        for r in self.rect_retention.values_mut() {
+            if let RetentionPhase::Cold { stamp: s } = &mut r.phase
+                && *s == ColdStamp::Pending
+            {
+                *s = stamp;
             }
-            for r in self.placement_retention.values_mut() {
-                if let RetentionPhase::Cold { stamp: s } = &mut r.phase
-                    && *s == ColdStamp::Pending
-                {
-                    *s = stamp;
-                }
+        }
+        for r in self.placement_retention.values_mut() {
+            if let RetentionPhase::Cold { stamp: s } = &mut r.phase
+                && *s == ColdStamp::Pending
+            {
+                *s = stamp;
             }
         }
     }
 
     /// Expires cold layout entries aged `>= MemoCache::COLD_MAX_AGE_SECS` at `now_s` while keeping
     /// live entries intact.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
         trim_cold_entries(&mut self.rects.rects, &mut self.rect_retention, now_s);
         trim_cold_entries(
@@ -603,7 +597,6 @@ fn flush_cold_entries<V: Clone>(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn trim_cold_entries<V: Clone>(
     map: &mut Rc<HashMap<String, V>>,
     retention: &mut HashMap<String, LayoutKeyRetention>,

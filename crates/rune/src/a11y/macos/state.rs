@@ -415,7 +415,7 @@ impl AppAxRegistry {
     }
 
     /// Whether app-level accessibility is currently active.
-    #[cfg(test)]
+    #[cfg_attr(not(any(test, all(feature = "accessibility", target_os = "macos"))), allow(dead_code))]
     pub(crate) fn is_active(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.mode.is_active()

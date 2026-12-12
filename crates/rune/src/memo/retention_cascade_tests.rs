@@ -305,3 +305,147 @@ fn memo_gauges_track_tables_cached_closures_and_keep_eviction_telemetry_independ
         assert_eq!(cache.gauges.cold_bytes(), cache.cold_bytes() as usize);
     }
 }
+
+fn gradient_stroke_pan_shape(paths: usize, pan_x: f32) -> crate::Shape {
+    let style = crate::StrokeStyle::new()
+        .with_cap(crate::LineCap::Butt)
+        .with_join(crate::LineJoin::Miter);
+    let base_stroke = crate::Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 };
+    let stop0 = crate::Color { r: 0.05, g: 0.6, b: 1.0, a: 1.0 };
+    let stop1 = crate::Color { r: 0.8, g: 0.15, b: 0.7, a: 0.4 };
+    let mut shape = crate::Shape::with_capacity(paths * 2);
+    for idx in 0..paths {
+        let col_i = (idx % 20) as f32;
+        let row_i = (idx / 20) as f32;
+        let ox = pan_x + col_i * 36.0;
+        let oy = 10.0 + row_i * 34.0;
+        let skew = ((idx as f32) * 0.37).sin() * 4.0;
+        let stroke_pts: Vec<[f32; 2]> = (0..=24)
+            .map(|k| {
+                let t = k as f32 / 24.0;
+                let u = 1.0 - t;
+                let u2 = u * u;
+                let t2 = t * t;
+                let p0 = [ox, oy + 14.0];
+                let c1 = [ox + 10.0, oy + skew];
+                let c2 = [ox + 20.0, oy + 28.0 - skew];
+                let p3 = [ox + 30.0, oy + 14.0];
+                [
+                    u2 * u * p0[0] + 3.0 * u2 * t * c1[0] + 3.0 * u * t2 * c2[0] + t2 * t * p3[0],
+                    u2 * u * p0[1] + 3.0 * u2 * t * c1[1] + 3.0 * u * t2 * c2[1] + t2 * t * p3[1],
+                ]
+            })
+            .collect();
+        let mut ribbon = Vec::with_capacity(stroke_pts.len() * 2);
+        for &[x, y] in &stroke_pts {
+            ribbon.push([x, y - 2.0]);
+        }
+        for &[x, y] in stroke_pts.iter().rev() {
+            ribbon.push([x, y + 2.0]);
+        }
+        let grad = crate::ShapeGradient::linear([ox, oy + 14.0], [ox + 30.0, oy + 14.0], [(0.0, stop0), (1.0, stop1)]);
+        shape = shape
+            .stroke_styled(stroke_pts, false, 4.0, style.clone(), base_stroke)
+            .fill_gradient(ribbon, grad);
+    }
+    shape
+}
+
+#[test]
+fn visual_rare_retained_bytes_accounts_for_shape_builder_grid_and_radial_stops() {
+    let bare = el().shadow(2.0, 4.0, crate::Color::BLACK);
+    let bare_bytes = bare.vis.cold.get().unwrap().rare.get().unwrap().retained_bytes();
+
+    // 1. El::shape bytes must be non-zero and scale proportionally with path count.
+    let small_shape = gradient_stroke_pan_shape(10, 0.0);
+    let large_shape = gradient_stroke_pan_shape(200, 0.0);
+    assert!(large_shape.retained_bytes() > small_shape.retained_bytes() * 10);
+    let el_small = el().shape(small_shape);
+    let el_large = el().shape(large_shape);
+    let small_bytes = el_small.vis.cold.get().unwrap().rare.get().unwrap().retained_bytes();
+    let large_bytes = el_large.vis.cold.get().unwrap().rare.get().unwrap().retained_bytes();
+    assert!(small_bytes > bare_bytes, "10-path El::shape must exceed bare VisualRare");
+    assert!(
+        large_bytes > small_bytes * 10,
+        "200-path El::shape ({large_bytes} B) must scale past 10x 10-path El::shape ({small_bytes} B)"
+    );
+
+    // 2. El::live_shape (`shape_builder`) must account for its underlying LiveShape buffers.
+    let live = crate::LiveShape::new(gradient_stroke_pan_shape(100, 0.0));
+    let el_live = el().live_shape(&live);
+    let live_bytes = el_live.vis.cold.get().unwrap().rare.get().unwrap().retained_bytes();
+    assert!(
+        live_bytes > bare_bytes + 32 * 1024,
+        "100-path live_shape must account for LiveShape buffers (got {live_bytes} B)"
+    );
+
+    // 3. grid(...) (`VisualRare::grid`) must account for GridRow text and vector overlays.
+    let row = Rc::new(
+        crate::el::GridRow::new("hello grid row", Vec::new(), crate::TextStyle::new(13.0, 400.0))
+            .shape(gradient_stroke_pan_shape(40, 0.0)),
+    );
+    let el_grid = crate::el::grid(80, 8.0, 16.0, vec![row]);
+    let grid_bytes = el_grid.vis.cold.get().unwrap().rare.get().unwrap().retained_bytes();
+    assert!(
+        grid_bytes > bare_bytes + 16 * 1024,
+        "grid with 40-path overlay must account for GridRow shape bytes (got {grid_bytes} B)"
+    );
+
+    // 4. El::radial_gradient (`VisualRare::radial`) must account for its stop slice length.
+    let el_r2 = el().radial_gradient(
+        [0.5, 0.5],
+        1.0f32,
+        [(0.0, crate::Color::BLACK), (1.0, crate::Color::WHITE)],
+    );
+    let stops16: Vec<(f32, crate::Color)> = (0..16)
+        .map(|i| (i as f32 / 15.0, crate::Color::WHITE))
+        .collect();
+    let el_r16 = el().radial_gradient([0.5, 0.5], 1.0f32, stops16);
+    let r2_bytes = el_r2.vis.cold.get().unwrap().rare.get().unwrap().retained_bytes();
+    let r16_bytes = el_r16.vis.cold.get().unwrap().rare.get().unwrap().retained_bytes();
+    assert!(
+        r16_bytes >= r2_bytes + 14 * std::mem::size_of::<(f32, crate::Color)>(),
+        "radial_gradient must account for stop slice bytes (r2={r2_bytes}, r16={r16_bytes})"
+    );
+}
+
+#[test]
+fn unmounted_shape_memos_evict_under_cold_max_bytes_across_120_frame_pan() {
+    use super::COLD_MAX_BYTES;
+
+    // 120 continuous pan frames (< COLD_GRACE_COMMITS = 128), each unmounting the prior frame's
+    // 200-path gradient-stroke El::shape memo. Without VisualRare shape byte accounting, all 120
+    // unmounted memos would stay resident past COLD_MAX_BYTES for 128 commits.
+    let mut cache = MemoCache::default();
+    for frame in 0..120usize {
+        let pan_x = 10.0 + (frame as f32 * 0.2).sin() * 40.0;
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(format!("pan-frame-{frame}"), 0u32, move || {
+            el().shape(gradient_stroke_pan_shape(200, pan_x))
+        }));
+        cache = g.finish().0;
+        cache.keep_since(since, f64::NAN);
+
+        assert!(
+            cache.cold_bytes() <= COLD_MAX_BYTES,
+            "frame {frame}: cold bytes ({}) exceeded COLD_MAX_BYTES ({COLD_MAX_BYTES})",
+            cache.cold_bytes(),
+        );
+        assert_cold_gauge_exact(&cache);
+    }
+
+    assert!(
+        !cache.entries.contains_key("pan-frame-0"),
+        "oldest unmounted 200-path shape memo must evict under COLD_MAX_BYTES before 128 commits",
+    );
+    assert!(
+        cache.entries.contains_key("pan-frame-119"),
+        "active pan frame's shape memo must remain resident",
+    );
+    assert!(
+        cache.entries.len() < 120,
+        "unmounted shape memos must evict under COLD_MAX_BYTES (retained {} of 120)",
+        cache.entries.len(),
+    );
+}

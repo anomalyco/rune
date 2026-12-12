@@ -49,6 +49,9 @@ pub struct Uploads {
     pub baseline: Baseline,
     /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
     pub buffer_gen: u64,
+    /// Monotonic sequence bumped on every `prepare*`, `forget_instances`, and
+    /// `invalidate_ui_baseline` call so pre-encode UI latches fail closed on any intervening upload.
+    pub prepare_seq: u64,
     /// Set when `flush_uploads` records copies into an encoder; cleared when `submit_uploads` runs.
     pub unsubmitted_flush: AtomicBool,
     /// Whether `image_batches`, `effects` and `has_layers` were made from the current instances:
@@ -67,6 +70,9 @@ pub struct Uploads {
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
     /// even when zero new glyphs upload on the same frame.
     pub atlas_resets: u64,
+    /// `Atlas::clock` as last seen by `prepare`, so per-page evictions or overflow additions
+    /// advance `atlas_structural_gen` and fail closed on prefix proofs.
+    pub atlas_clock: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
     /// Certified unchanged same-offset prefix/span proof paired with `(ptr, len)` for the next UI frame.
@@ -137,6 +143,7 @@ impl Default for Uploads {
             frame_writes: None,
             baseline: Baseline::Empty,
             buffer_gen: 1,
+            prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
             batched: false,
             has_layers: false,
@@ -145,6 +152,7 @@ impl Default for Uploads {
             srgb: None,
             lost: (0, 0),
             atlas_resets: 0,
+            atlas_clock: 0,
             next: None,
             next_prefix: None,
             shadow_stamp: None,
@@ -179,11 +187,18 @@ impl Default for Uploads {
 }
 
 impl Uploads {
+    /// Advances the monotonic prepare sequence (wrapping past zero so armed latches stay non-zero).
+    #[inline]
+    pub fn bump_prepare_seq(&mut self) {
+        self.prepare_seq = self.prepare_seq.wrapping_add(1).max(1);
+    }
+
     /// Forgets what the instance buffer holds, so the next frame writes and batches it all.
     pub fn forget_instances(&mut self) {
         let had = self.baseline.heap_bytes() > 0;
         self.baseline = Baseline::Empty;
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.bump_prepare_seq();
         self.shadow_stamp = None;
         self.batched = false;
         self.first_layer = None;
@@ -197,6 +212,7 @@ impl Uploads {
         self.next_prefix = None;
         self.shadow_stamp = None;
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.bump_prepare_seq();
         let prev = self.baseline.heap_bytes();
         self.baseline.demote_to_hashes();
         if self.baseline.heap_bytes() != prev {

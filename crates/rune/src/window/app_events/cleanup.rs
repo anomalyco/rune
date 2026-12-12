@@ -59,13 +59,25 @@ fn finish_cleanup_effects(
     step
 }
 
+/// Whether interactive quit cleanup should vanish windows up front (for hosts not opted into
+/// `keep_visible_during_quit_cleanup`): always on OS `SessionEnd` and normal exits, and deferred
+/// when `fast_exit_hide_after_last(true)` keeps pixels on screen through `fast_exit`'s `last`.
+pub(super) const fn hide_early_for_quit_cleanup(
+    session_end: bool,
+    fast_exit: bool,
+    hide_after_last: bool,
+) -> bool {
+    session_end || exit::hide_before_quit_hooks(fast_exit, hide_after_last)
+}
+
 /// Starts or joins an interactive quit cleanup phase across `hosts`.
 ///
 /// Guarantees `on_quit` runs once before any `on_quit_cleanup` hook, hides every window unless it
-/// opted into `keep_visible_during_quit_cleanup`, hands each registered hook a `QuitCleanup`
-/// token backed by one shared barrier and one bounded deadline (`max` of registered timeouts),
-/// skips cleanup on `QuitReason::SessionEnd` or when zero hooks exist, and coalesces repeated
-/// quit requests without re-running hooks or extending the deadline.
+/// opted into `keep_visible_during_quit_cleanup` (or `fast_exit_hide_after_last(true)` is armed),
+/// hands each registered hook a `QuitCleanup` token backed by one shared barrier and one bounded
+/// deadline (`max` of registered timeouts), skips cleanup on `QuitReason::SessionEnd` or when
+/// zero hooks exist, and coalesces repeated quit requests without re-running hooks or extending
+/// the deadline.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn begin_quit_cleanup_hosts(
     hosts: &mut [Option<Box<dyn AnyHost>>],
@@ -73,6 +85,38 @@ pub(super) fn begin_quit_cleanup_hosts(
     after: crate::quit::After,
     reason: crate::QuitReason,
     terminate_open: bool,
+    now: crate::time::Instant,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    send: impl FnMut(crate::quit::Event) -> Vec<crate::quit::Effect>,
+    run_cleanup: impl FnMut(&mut dyn AnyHost, crate::QuitCleanup),
+) -> CleanupStep {
+    let hide_early = hide_early_for_quit_cleanup(
+        reason.is_session_end(),
+        crate::quit::fast_exit_hook().is_some(),
+        crate::quit::fast_exit_hides_after_last(),
+    );
+    begin_quit_cleanup_hosts_with_hide(
+        hosts,
+        driver,
+        after,
+        reason,
+        terminate_open,
+        hide_early,
+        now,
+        wake,
+        send,
+        run_cleanup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin_quit_cleanup_hosts_with_hide(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    driver: &mut crate::quit::cleanup::CleanupDriver,
+    after: crate::quit::After,
+    reason: crate::QuitReason,
+    terminate_open: bool,
+    hide_early: bool,
     now: crate::time::Instant,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     mut send: impl FnMut(crate::quit::Event) -> Vec<crate::quit::Effect>,
@@ -105,7 +149,7 @@ pub(super) fn begin_quit_cleanup_hosts(
     let Some(attempt) = dispatch_attempt else {
         // Either skipped (0 hooks / SessionEnd), coalesced into an active quit, or cut short by
         // a mid-cleanup SessionEnd.
-        if immediate_exit.is_some() {
+        if immediate_exit.is_some() && hide_early {
             for host in hosts.iter_mut().flatten() {
                 host.vanish();
             }
@@ -128,11 +172,13 @@ pub(super) fn begin_quit_cleanup_hosts(
 
     for host in hosts.iter_mut().flatten() {
         host.cancel_menus();
-        if !host.keep_visible_during_quit_cleanup() {
+        if hide_early && !host.keep_visible_during_quit_cleanup() {
             host.vanish();
         }
     }
-    crate::marks::mark("quit.hidden");
+    if hide_early {
+        crate::marks::mark("quit.hidden");
+    }
     for effect in send(Event::Start { ending: false, after, reason }) {
         if effect == Effect::RunHooks {
             for host in hosts.iter_mut().flatten() {

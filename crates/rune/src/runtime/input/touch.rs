@@ -51,6 +51,9 @@ pub(in crate::runtime) struct Touch {
     /// Host-supplied long-press delay in seconds (`None` uses [`LONG_PRESS`]).
     long_press: Option<f64>,
     hold_command: Option<TouchHoldCommand>,
+    /// True when the active touch hold selected selectable text via `selection_menu`, allowing
+    /// the still-held finger to widen the selection by dragging past `TOUCH_SLOP`.
+    pub(in crate::runtime) hold_selected_text: bool,
     /// [`Drag::data`] kept across an `El::on_edge_drag` gesture's phases.
     pub(in crate::runtime) edge_data: f32,
     /// [`Drag::data_xy`] kept across an `El::on_edge_drag` gesture's phases.
@@ -135,6 +138,12 @@ impl capture::PointerState {
     /// triggers long-press, cancels, or lifts.
     #[inline]
     pub(in crate::runtime) fn touch_pending_pos(&self) -> Option<(f32, f32)> { self.touch.pending_pos() }
+
+    #[inline]
+    pub(in crate::runtime) fn set_touch_hold_selected_text(&mut self, on: bool) { self.touch.hold_selected_text = on; }
+
+    #[inline]
+    pub(in crate::runtime) fn touch_in_select_drag(&self) -> bool { self.touch.state.in_select_drag() }
 }
 
 impl RuntimeCore {
@@ -239,6 +248,11 @@ impl RuntimeCore {
     #[inline]
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn touch_in_menu(&self) -> bool { self.pointer.touch.state.in_menu() }
+
+    /// Whether the active touch is widening a long-press text selection (`Mode::SelectDrag`).
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn touch_in_select_drag(&self) -> bool { self.pointer.touch.state.in_select_drag() }
 
     /// Whether lifting the active touch must suppress web DOM focus activation (a long-press menu,
     /// a touch that caught a coasting/rebounding viewport without pressing content, or a pending
@@ -379,8 +393,14 @@ impl RuntimeCore {
                 }
                 TouchEffect::CommitHold { origin: (x, y) } => {
                     if !self.cancel_drag() { self.drop_press(); }
+                    self.pointer.touch.hold_selected_text = false;
                     self.secondary_down_touch(x, y);
                     self.secondary_up(app, x, y);
+                }
+                TouchEffect::BeginHoldSelectionDrag => self.begin_hold_selection_drag(),
+                TouchEffect::MoveHoldSelectionDrag((x, y)) => self.move_hold_selection_drag(x, y),
+                TouchEffect::EndHoldSelectionDrag { pos: (x, y), cancelled } => {
+                    self.end_hold_selection_drag(app, x, y, cancelled);
                 }
                 TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase, cancelled } => {
                     self.touch_wheel_event_at(
@@ -481,6 +501,7 @@ impl RuntimeCore {
         if !holds_scroll { self.touch_scroll_end(scroll, 0.0); }
         let hold_event = self.prepare_touch_hold(start_hold, pending, (x, y), now, time, policy);
         let _ = self.step_touch_hold(hold_event);
+        self.pointer.touch.hold_selected_text = false;
         self.pointer.touch.down_mods = self.kbd.held_mods;
         self.pointer.touch.down_time = time;
         self.pointer.touch.down_telemetry = self.scoped_pointer_telemetry();
@@ -505,21 +526,27 @@ impl RuntimeCore {
                 Some(Mode::Caught { caught_horizontal, .. }) => Some(caught_horizontal),
                 _ => None,
             };
-            let slop = rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
-                let (press_drags, drag_axis) = (rt.press_drags(), rt.press_drag_axis());
-                let across = horizontal_bias.then(|| rt.scroll_at_axis(origin.0, origin.1, true)).flatten();
-                let same_axis_scroll = if horizontal_bias { across } else { scroll };
-                let claim = match caught_axis {
-                    Some(caught_h) => (horizontal_bias != caught_h)
-                        .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll))
-                        .flatten(),
-                    None => {
-                        let can_claim = !press_drags || drag_axis == Some(!horizontal_bias);
-                        can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten()
-                    }
-                };
-                SlopResolution { press_drags, drag_axis, across, claim }
-            });
+            let slop = if rt.pointer.touch.state.single_menu_select_query(id, (x, y)) {
+                let select_drag = rt.pointer.touch.hold_selected_text
+                    && rt.edit.selectable.phase.selection().is_some();
+                Some(SlopResolution { select_drag, ..SlopResolution::default() })
+            } else {
+                rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
+                    let (press_drags, drag_axis) = (rt.press_drags(), rt.press_drag_axis());
+                    let across = horizontal_bias.then(|| rt.scroll_at_axis(origin.0, origin.1, true)).flatten();
+                    let same_axis_scroll = if horizontal_bias { across } else { scroll };
+                    let claim = match caught_axis {
+                        Some(caught_h) => (horizontal_bias != caught_h)
+                            .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll))
+                            .flatten(),
+                        None => {
+                            let can_claim = !press_drags || drag_axis == Some(!horizontal_bias);
+                            can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten()
+                        }
+                    };
+                    SlopResolution { press_drags, drag_axis, across, claim, select_drag: false }
+                })
+            };
             let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
             if rt.pointer.touch.active_edge.is_none()
                 && rt.pointer.touch.state.single().is_some_and(|f| matches!(f.mode, Mode::Edge { .. }))
@@ -546,7 +573,10 @@ impl RuntimeCore {
                 rt.finish_touch_keyboard_dismiss(cancelled);
             }
             rt.dispatch_touch(app, TouchInput::End { id, pos: (x, y), time, cancelled });
-            if !rt.pointer.touch.state.is_active() { rt.pointer.touch.down_telemetry = None; }
+            if !rt.pointer.touch.state.is_active() {
+                rt.pointer.touch.down_telemetry = None;
+                rt.pointer.touch.hold_selected_text = false;
+            }
         });
     }
 
@@ -600,7 +630,7 @@ impl RuntimeCore {
             // or image menu, no selectable text), the finger stays pending: lifted it still taps,
             // moved it still pans or drags. The hold sub-machine is already Fired, so it will not
             // fire again for this finger.
-            if secondary && let Some((origin, _)) = pending && rt.secondary_target(origin.0, origin.1).is_none() {
+            if secondary && let Some((origin, _)) = pending && rt.secondary_target_for(origin.0, origin.1, true).is_none() {
                 return false;
             }
             rt.dispatch_touch(app, TouchInput::HoldFired { lift_drag, secondary });

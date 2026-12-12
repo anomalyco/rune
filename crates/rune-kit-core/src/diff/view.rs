@@ -484,7 +484,11 @@ impl View {
             if !wrap {
                 list = list.min_w(self.content_width(st).max(st.view_width()));
             }
-            let list = self.bind.bind_list(list, count, self.clone()).virtual_rows_version(st.keys_rev);
+            let list = self
+                .bind
+                .bind_list(list, count, self.clone())
+                .virtual_rows_version(st.keys_rev)
+                .virtual_overscan(0.6, 0.3);
             let mut scroll =
                 col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
             if !wrap {

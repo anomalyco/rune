@@ -237,6 +237,8 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         opacity_motion,
         lead,
         animated_changes,
+        unmirrored,
+        width_leads,
         instant_entrances,
         option_as_alt,
         ime_purpose,
@@ -305,6 +307,8 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && opt_box_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
         && a.animated_changes == *animated_changes
+        && a.unmirrored == *unmirrored
+        && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose

@@ -1926,14 +1926,15 @@ test('consumer demand triggers flush the mirror and timer helpers pass attempt a
         assert.deepEqual(events.pop(), { kind: 'a11y_idle', attempt: 6 });
         assert.equal(active.has(backstop6.id), false, 'firing requestIdleCallback clears its setTimeout backstop');
 
-        // Stalled requestIdleCallback (e.g. idle WebGL2 frame with no next rAF): the bounded
-        // setTimeout backstop fires a11y_idle once and cancels the stalled idle callback.
+        // Stalled requestIdleCallback (e.g. idle WebGL2 frame with no next rAF): the backstop
+        // timer waits >= timeoutMs (250-300 ms) so it never defeats requestIdleCallback at 60 Hz,
+        // fires a11y_idle once on stall, and cancels the stalled idle callback.
         timers.length = 0;
-        bridge.scheduleA11yIdle(h, 7, 100);
+        bridge.scheduleA11yIdle(h, 7, 250);
         const backstop = timers.find(t => t.kind === 'timeout');
         const stalledIdle = timers.find(t => t.kind === 'idle');
         assert.ok(backstop && stalledIdle, 'scheduleA11yIdle arms both requestIdleCallback and setTimeout backstop');
-        assert.ok(backstop.ms <= 16, `backstop fires within one 60 Hz frame, got ${backstop.ms}ms`);
+        assert.ok(backstop.ms >= 250 && backstop.ms <= 300, `backstop waits 250-300 ms, got ${backstop.ms}ms`);
         active.get(backstop.id).fn();
         assert.deepEqual(events.pop(), { kind: 'a11y_idle', attempt: 7 });
         assert.equal(active.has(stalledIdle.id), false, 'backstop cancels stalled requestIdleCallback');
@@ -1943,9 +1944,20 @@ test('consumer demand triggers flush the mirror and timer helpers pass attempt a
         bridge.scheduleA11yIdle(h, 8, 100);
         const b8 = timers.find(t => t.kind === 'timeout');
         const i8 = timers.find(t => t.kind === 'idle');
+        assert.ok(b8.ms >= 250, `backstop never clamps below 250 ms, got ${b8.ms}ms`);
         bridge.cancelA11y(h);
         assert.equal(active.has(b8.id), false, 'cancelA11y clears backstop timer');
         assert.equal(active.has(i8.id), false, 'cancelA11y clears requestIdleCallback');
+
+        // Without requestIdleCallback, fallback timer waits >= timeoutMs (>= 250 ms) instead of 0 ms.
+        globalThis.requestIdleCallback = undefined;
+        timers.length = 0;
+        bridge.scheduleA11yIdle(h, 9, 250);
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].kind, 'timeout');
+        assert.ok(timers[0].ms >= 250, `fallback timer waits >= 250 ms, got ${timers[0].ms}ms`);
+        active.get(timers[0].id).fn();
+        assert.deepEqual(events.pop(), { kind: 'a11y_idle', attempt: 9 });
     } finally {
         globalThis.setTimeout = origSetTimeout;
         globalThis.clearTimeout = origClearTimeout;

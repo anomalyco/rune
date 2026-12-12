@@ -19,23 +19,36 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 /// `task_role_t` of `<mach/task_policy.h>`.
 pub(super) const TASK_FOREGROUND_APPLICATION: i32 = 1;
 pub(super) const TASK_DEFAULT_APPLICATION: i32 = 7;
+/// `QOS_CLASS_DEFAULT` of `<sys/qos.h>`.
+pub(super) const QOS_CLASS_DEFAULT: u32 = 0x15;
+/// `QOS_CLASS_USER_INTERACTIVE` of `<sys/qos.h>`.
+pub(super) const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 const TASK_CATEGORY_POLICY: u32 = 1;
 /// `AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS` of `<bsm/audit_session.h>`.
 const HAS_GRAPHIC_ACCESS: u64 = 0x0010;
 const NO_SESSION: &str = "event loop: no window server session (no one is logged in to this Mac)";
 
 const UNRAISED: i32 = i32::MIN;
+const UNRAISED_QOS: u32 = 0;
 /// The role the task had before `begin` raised it; `UNRAISED` when it didn't, or gave it back.
 static RAISED_FROM: AtomicI32 = AtomicI32::new(UNRAISED);
+/// The main thread's QoS class before `promote_foreground` raised it to
+/// `QOS_CLASS_USER_INTERACTIVE`; `UNRAISED_QOS` when it wasn't raised, or was given back.
+static RAISED_QOS_FROM: AtomicU32 = AtomicU32::new(UNRAISED_QOS);
+/// Relative priority paired with `RAISED_QOS_FROM`.
+static RAISED_QOS_REL: AtomicI32 = AtomicI32::new(0);
 /// Whether the event loop has read what the session thread found.
 static TAKEN: AtomicBool = AtomicBool::new(false);
+/// Ensures foreground task-role and main-thread QoS promotion runs at most once per process,
+/// whether triggered early from `crate::promote_launch_qos()` or from `launch::begin()`.
+static PROMOTE_ONCE: std::sync::Once = std::sync::Once::new();
 
 /// `struct auditinfo_addr` of `<bsm/audit.h>`.
 #[repr(C)]
@@ -46,7 +59,9 @@ unsafe extern "C" {
     fn task_policy_set(task: u32, flavor: u32, info: *const i32, count: u32) -> i32;
     fn task_policy_get(task: u32, flavor: u32, info: *mut i32, count: *mut u32, get_default: *mut i32) -> i32;
     fn getaudit_addr(info: *mut AuditInfo, length: i32) -> i32;
+    fn pthread_main_np() -> i32;
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    fn pthread_get_qos_class_np(pthread: libc::pthread_t, qos_class: *mut u32, relative_priority: *mut i32) -> i32;
 }
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -77,6 +92,53 @@ impl Beside {
     }
 }
 
+/// Promotes a launching bundled `.app` process and its main thread onto Apple Silicon
+/// performance cores (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) once per
+/// process, without touching AppKit or SkyLight.
+///
+/// Apps can call `crate::promote_launch_qos()` at line 1 of `main()` so early startup work runs
+/// on P-cores before `EventLoop::build()`. Shares its `Once` latch with [`begin`] so calling both
+/// is a no-op after the first promotion; [`settle`] restores both task role and main-thread QoS
+/// 1 s after launch if the app stayed inactive.
+pub(crate) fn promote_launch_qos() {
+    promote_launch_qos_with(
+        crate::relaunch::bundled(),
+        graphic_session(),
+        std::env::var_os("RUNE_OPEN_INACTIVE").is_some(),
+        &PROMOTE_ONCE,
+    );
+}
+
+pub(super) fn promote_launch_qos_with(
+    is_bundled: bool,
+    graphic: bool,
+    inactive_env: bool,
+    once: &std::sync::Once,
+) {
+    if graphic
+        && !inactive_env
+        && super::launch_policy::should_promote_foreground(is_bundled, true)
+    {
+        promote_foreground_once_with(once);
+    }
+}
+
+pub(super) fn promote_foreground_once() {
+    promote_foreground_once_with(&PROMOTE_ONCE);
+}
+
+pub(super) fn promote_foreground_once_with(once: &std::sync::Once) {
+    if !is_main_thread() {
+        return;
+    }
+    once.call_once(promote_foreground);
+}
+
+fn is_main_thread() -> bool {
+    // SAFETY: Darwin libc query with no preconditions or side effects.
+    unsafe { pthread_main_np() != 0 }
+}
+
 /// As the event loop starts, before `NSApplication.shared`. `Err` when there is no window
 /// server session to launch in. `takes_activation`: the app comes to the front as it launches
 /// (not an accessory app, not a tool's inactive launch). Plain main-thread launch is the default
@@ -84,25 +146,60 @@ impl Beside {
 /// `RUNE_LAUNCH_PARALLEL` opts bundled `.app` launches back into the parallel path unless
 /// `RUNE_LAUNCH_PLAIN` is set.
 pub(crate) fn begin(takes_activation: bool, warm_launch: bool) -> Result<Beside, String> {
-    // Stay on the main thread by default (and always for bare executables, windowless/accessory
-    // launches, `RUNE_LAUNCH_PLAIN`, or non-graphic sessions like ssh/daemons): racing
-    // `NSApplication.shared` with background CoreGraphics/AppKit calls and `task_policy_set`
-    // can permanently break Dock communication on macOS 27 (generic icons on bare executables and
-    // "Application Not Responding" with missing `applicationDockMenu:` items on bundled `.app`
-    // apps), and eager SF Symbols / CoreText warm-up threads waste memory on windowless launches.
     let plain_env = std::env::var_os("RUNE_LAUNCH_PLAIN").is_some();
     let parallel_env = std::env::var_os("RUNE_LAUNCH_PARALLEL").is_some();
-    if !super::launch_policy::should_parallel_launch_for(
+    begin_with(
         crate::relaunch::bundled(),
+        takes_activation,
+        warm_launch,
+        plain_env,
+        parallel_env,
+        graphic_session(),
+        window_server_session,
+        promote_foreground_once,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin_with(
+    is_bundled: bool,
+    takes_activation: bool,
+    warm_launch: bool,
+    plain_env: bool,
+    parallel_env: bool,
+    graphic: bool,
+    check_session: impl FnOnce() -> bool,
+    promote: impl FnOnce(),
+) -> Result<Beside, String> {
+    let should_promote =
+        graphic && super::launch_policy::should_promote_foreground(is_bundled, takes_activation);
+    // Stay on the main thread by default (and always for bare executables, windowless/accessory
+    // launches, `RUNE_LAUNCH_PLAIN`, or non-graphic sessions like ssh/daemons): racing
+    // `NSApplication.shared` with background CoreGraphics/AppKit calls can permanently break
+    // Dock communication on macOS 27 (generic icons on bare executables and "Application Not
+    // Responding" with missing `applicationDockMenu:` items on bundled `.app` apps), and eager
+    // SF Symbols / CoreText warm-up threads waste memory on windowless launches.
+    if !super::launch_policy::should_parallel_launch_for(
+        is_bundled,
         plain_env,
         parallel_env,
         warm_launch,
-    ) || !graphic_session()
+    ) || !graphic
     {
-        return if window_server_session() { Ok(Beside { session: None }) } else { Err(NO_SESSION.into()) };
-    }
-    if raises(role(), takes_activation) && set_role(TASK_FOREGROUND_APPLICATION) {
-        RAISED_FROM.store(TASK_DEFAULT_APPLICATION, Ordering::Release);
+        // When `getaudit_addr` already confirmed `AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS` (~2 us),
+        // skip the synchronous `CGSessionCopyCurrentDictionary()` SkyLight RPC (~5 ms).
+        // Non-graphic sessions (headless SSH / LaunchDaemon) still probe WindowServer before
+        // `NSApplication.shared` can hang.
+        if !graphic && !check_session() {
+            return Err(NO_SESSION.into());
+        }
+        // Session validated: promote bundled activating launches onto Apple Silicon P-cores
+        // synchronously on the main thread before `NSApplication.shared` (zero AppKit/SkyLight
+        // calls; `settle()` restores both task role and main-thread QoS 1 s later if inactive).
+        if should_promote {
+            promote();
+        }
+        return Ok(Beside { session: None });
     }
     let (found, session) = mpsc::channel();
     let asked = std::thread::Builder::new().name("rune-launch-session".into()).spawn(move || {
@@ -118,7 +215,16 @@ pub(crate) fn begin(takes_activation: bool, warm_launch: bool) -> Result<Beside,
         }
     });
     if asked.is_err() {
-        return if window_server_session() { Ok(Beside { session: None }) } else { Err(NO_SESSION.into()) };
+        if !graphic && !check_session() {
+            return Err(NO_SESSION.into());
+        }
+        if should_promote {
+            promote();
+        }
+        return Ok(Beside { session: None });
+    }
+    if should_promote {
+        promote();
     }
     // The connection AppKit asks for once it has registered with Launch Services, 15,000 us in.
     std::thread::Builder::new().name("rune-launch-display".into()).spawn(|| {
@@ -177,16 +283,53 @@ pub(crate) fn ignores_saved_windows() -> bool {
 /// The default AppKit reads before it looks for saved window state.
 pub(super) const IGNORE_SAVED_WINDOWS: &str = "ApplePersistenceIgnoreState";
 
-/// Each turn of the event loop. Once AppKit has launched the app, a role `begin` raised is
-/// looked at again a second later, when AppKit knows whether the app is the active one.
+/// Each turn of the event loop. Once AppKit has launched the app, a role or main-thread QoS
+/// `begin` raised is looked at again a second later, when AppKit knows whether the app is the
+/// active one.
 pub(crate) fn settle() {
-    if RAISED_FROM.load(Ordering::Relaxed) == UNRAISED || super::launching() { return; }
-    let from = RAISED_FROM.swap(UNRAISED, Ordering::AcqRel);
-    if from == UNRAISED { return; }
+    let has_role = RAISED_FROM.load(Ordering::Relaxed) != UNRAISED;
+    let has_qos = RAISED_QOS_FROM.load(Ordering::Relaxed) != UNRAISED_QOS;
+    if (!has_role && !has_qos) || super::launching() { return; }
+    let from_role = RAISED_FROM.swap(UNRAISED, Ordering::AcqRel);
+    let from_qos = RAISED_QOS_FROM.swap(UNRAISED_QOS, Ordering::AcqRel);
+    let from_rel = RAISED_QOS_REL.load(Ordering::Relaxed);
+    if from_role == UNRAISED && from_qos == UNRAISED_QOS { return; }
     std::thread::Builder::new().name("rune-launch-role".into()).spawn(move || {
         std::thread::sleep(Duration::from_secs(1));
-        if let Some(role) = gives_back(from, active(), role()) { set_role(role); }
+        demote_after_launch(from_role, from_qos, from_rel, active(), |qos, rel| {
+            super::run_later("launch qos demote", move || {
+                restore_thread_qos_if_raised(qos, rel);
+            });
+        });
     }).ok();
+}
+
+/// Restores the Mach task role and dispatches main-thread QoS restoration when the app stayed
+/// inactive after launch.
+pub(super) fn demote_after_launch(
+    from_role: i32,
+    from_qos: u32,
+    from_rel: i32,
+    is_active: bool,
+    on_main_qos: impl FnOnce(u32, i32),
+) {
+    if from_role != UNRAISED {
+        if let Some(target_role) = gives_back(from_role, is_active, role()) {
+            set_role(target_role);
+        }
+    }
+    if from_qos != UNRAISED_QOS && !is_active {
+        on_main_qos(from_qos, from_rel);
+    }
+}
+
+/// Restores the calling (main) thread's QoS class if it is still at `QOS_CLASS_USER_INTERACTIVE`.
+pub(super) fn restore_thread_qos_if_raised(prior_qos: u32, prior_rel: i32) -> bool {
+    if current_thread_qos().is_some_and(|(now, _)| now == QOS_CLASS_USER_INTERACTIVE) {
+        set_thread_qos(prior_qos, prior_rel)
+    } else {
+        false
+    }
 }
 
 /// Whether a launching task in `role` asks for the foreground role: only an app Launch
@@ -255,11 +398,38 @@ fn symbol_image() {
     });
 }
 
-/// The threads' waits are the main thread's: they run at its priority.
-fn interactive() {
-    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+/// Promotes the launching task and current (main) thread onto Apple Silicon performance cores
+/// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) synchronously on the main
+/// thread, without touching AppKit or SkyLight. Records the prior task role and main-thread QoS
+/// class so [`settle`] restores both 1 s later if the app stayed inactive.
+pub(super) fn promote_foreground() {
+    let (prior_qos, prior_rel) = current_thread_qos().unwrap_or((QOS_CLASS_DEFAULT, 0));
+    let saved_qos = if prior_qos == 0 { QOS_CLASS_DEFAULT } else { prior_qos };
+    let saved_rel = if prior_qos == 0 { 0 } else { prior_rel.clamp(-15, 0) };
+    if saved_qos != QOS_CLASS_USER_INTERACTIVE && set_thread_qos(QOS_CLASS_USER_INTERACTIVE, 0) {
+        RAISED_QOS_REL.store(saved_rel, Ordering::Relaxed);
+        RAISED_QOS_FROM.store(saved_qos, Ordering::Release);
+    }
+    if raises(role(), true) && set_role(TASK_FOREGROUND_APPLICATION) {
+        RAISED_FROM.store(TASK_DEFAULT_APPLICATION, Ordering::Release);
+    }
+}
+
+pub(super) fn current_thread_qos() -> Option<(u32, i32)> {
+    let (mut class, mut rel) = (0u32, 0i32);
+    // SAFETY: queries the calling thread's own QoS class with valid out pointers.
+    let rc = unsafe { pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut rel) };
+    (rc == 0).then_some((class, rel))
+}
+
+pub(super) fn set_thread_qos(class: u32, relative_priority: i32) -> bool {
     // SAFETY: sets the calling thread's own QoS class.
-    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    unsafe { pthread_set_qos_class_self_np(class, relative_priority) == 0 }
+}
+
+/// Runs the calling thread at user-interactive QoS.
+fn interactive() {
+    set_thread_qos(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
 #[cfg(test)]

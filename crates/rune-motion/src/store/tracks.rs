@@ -130,6 +130,6 @@ impl AnimationStore {
                 p = self.pending[p as usize].next;
             }
         }
-        self.set_touched.push(TrackId { index: t as u32, generation: self.t_meta[t].generation });
+        self.mark_set_touched(t);
     }
 }

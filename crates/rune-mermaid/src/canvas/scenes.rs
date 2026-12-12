@@ -102,7 +102,7 @@ impl<'a> Lookup<'a> {
 
 /// Equal exactly where [`DiagramStyle`]'s hash is: a NaN width matches itself, and the minimum
 /// scale compares by bits.
-fn same_style(a: &DiagramStyle, b: &DiagramStyle) -> bool {
+pub(super) fn same_style(a: &DiagramStyle, b: &DiagramStyle) -> bool {
     let width = |w: f32| {
         if w == 0.0 {
             0
@@ -313,6 +313,14 @@ fn points(op: &Op) -> &[[f32; 2]] {
 
 /// About how many bytes a kept scene holds.
 fn built_bytes(src: &str, built: &Built) -> usize {
+    std::mem::size_of::<Entry>()
+        + src.len()
+        + built.0.as_ref().map_or(0, |s| scene_bytes(s))
+        + built.1.as_ref().map_or(0, |m| m.heap_bytes())
+}
+
+/// About how many bytes `s` holds.
+pub(super) fn scene_bytes(s: &Scene) -> usize {
     let shape = |s: &rune::Shape| {
         std::mem::size_of_val(s.ops.as_slice())
             + s.ops
@@ -328,39 +336,33 @@ fn built_bytes(src: &str, built: &Built) -> usize {
                 })
                 .sum::<usize>()
     };
-    let scene = built.0.as_ref().map_or(0, |s| {
-        std::mem::size_of::<Scene>()
-            + s.title.as_ref().map_or(0, String::len)
-            + s.pieces
-                .iter()
-                .map(|p| std::mem::size_of_val(p) + p.key.len() + shape(&p.shape))
-                .sum::<usize>()
-            + s.labels
-                .iter()
-                .map(|l| std::mem::size_of_val(l) + l.text.len())
-                .sum::<usize>()
-            + s.label_keys
-                .iter()
-                .map(|k| std::mem::size_of_val(k) + k.0.len())
-                .sum::<usize>()
-            + s.hovers
-                .iter()
-                .map(|h| {
-                    std::mem::size_of_val(h)
-                        + h.key.len()
-                        + shape(&h.lit)
-                        + std::mem::size_of_val(h.labels.as_slice())
-                })
-                .sum::<usize>()
-            + s.ops
-                .iter()
-                .map(|op| std::mem::size_of_val(op) + std::mem::size_of_val(points(op)))
-                .sum::<usize>()
-    });
-    std::mem::size_of::<Entry>()
-        + src.len()
-        + scene
-        + built.1.as_ref().map_or(0, |m| m.heap_bytes())
+    std::mem::size_of::<Scene>()
+        + s.title.as_ref().map_or(0, String::len)
+        + s.pieces
+            .iter()
+            .map(|p| std::mem::size_of_val(p) + p.key.len() + shape(&p.shape))
+            .sum::<usize>()
+        + s.labels
+            .iter()
+            .map(|l| std::mem::size_of_val(l) + l.text.len())
+            .sum::<usize>()
+        + s.label_keys
+            .iter()
+            .map(|k| std::mem::size_of_val(k) + k.0.len())
+            .sum::<usize>()
+        + s.hovers
+            .iter()
+            .map(|h| {
+                std::mem::size_of_val(h)
+                    + h.key.len()
+                    + shape(&h.lit)
+                    + std::mem::size_of_val(h.labels.as_slice())
+            })
+            .sum::<usize>()
+        + s.ops
+            .iter()
+            .map(|op| std::mem::size_of_val(op) + std::mem::size_of_val(points(op)))
+            .sum::<usize>()
 }
 
 pub(crate) fn scenes_slot() -> Rc<RefCell<Cache>> {
@@ -381,14 +383,14 @@ thread_local! {
 /// for the next build to hold to.
 pub(crate) type Built = (Result<Rc<Scene>, MermaidError>, Option<Rc<SteadyMemory>>);
 
-fn cached(k: &Lookup<'_>) -> Option<Built> {
+pub(super) fn cached(k: &Lookup<'_>) -> Option<Built> {
     scenes_slot().borrow_mut().get(k)
 }
 
 /// Returns the epoch to tag a freshly built scene with, or `None` if `font_epoch()` changed
 /// mid-build (outside cold global font initialization `0 -> 1`, which runs in `ensure_fonts`
 /// before the first text measurement) so a potentially stale or torn build is not cached.
-fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
+pub(super) fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
     if post == pre || (pre == 0 && post == 1) {
         Some(post)
     } else {
@@ -400,7 +402,7 @@ fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
 /// (or completed cold global font initialization `0 -> 1`). Never caches transient browser
 /// [`MermaidError::ModuleUnavailable`] responses so diagrams upgrade immediately once
 /// `mermaid.wasm` finishes loading.
-fn cache_built(pre: &Lookup<'_>, b: &Built) {
+pub(super) fn cache_built(pre: &Lookup<'_>, b: &Built) {
     if matches!(b.0, Err(MermaidError::ModuleUnavailable)) {
         return;
     }
@@ -433,7 +435,7 @@ pub(crate) fn built(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn build(
+pub(super) fn build(
     src: &str,
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
@@ -465,7 +467,7 @@ fn build(
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn build(
+pub(super) fn build(
     src: &str,
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
@@ -519,14 +521,23 @@ pub(crate) fn growing(
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
 ) -> Result<Rc<Scene>, MermaidError> {
+    growing_built(src, style, hover).0
+}
+
+/// [`growing`], keeping the layouts of the last line built for the next build to hold to.
+pub(super) fn growing_built(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+) -> Built {
     let mut chain = vec![src.trim_end()];
     let mut prev = None;
     if let Some(b) = cached(&Lookup::new(chain[0], style, hover, true)) {
-        return b.0;
+        return b;
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     if !crate::wasm_host::is_ready() {
-        return build(chain[0], style, hover, Some(None)).0;
+        return build(chain[0], style, hover, Some(None));
     }
     let mut truncated = false;
     while let Some(shorter) = chain
@@ -561,7 +572,36 @@ pub(crate) fn growing(
         }
         prev = b.1;
     }
-    built(last, style, hover, Some(prev)).0
+    built(last, style, hover, Some(prev))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A failure the next fence build should return instead of drawing, for tests that exercise
+    /// the held-drawing path (a real mid-stream failure needs a size bound, not a bad line: the
+    /// parsers skip what they don't read).
+    static INJECTED_FAILURE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes the next fence build fail with a recoverable error ([`MermaidError::NoItems`]).
+#[cfg(test)]
+pub(crate) fn inject_failure() {
+    INJECTED_FAILURE.with(|n| n.set(n.get() + 1));
+}
+
+/// Takes the failure [`inject_failure`] asked for, if any.
+#[cfg(test)]
+pub(super) fn take_injected_failure() -> Option<MermaidError> {
+    INJECTED_FAILURE.with(|n| {
+        (n.get() > 0).then(|| {
+            n.set(n.get() - 1);
+            MermaidError::NoItems {
+                diagram: "flowchart".into(),
+                line: None,
+                statement: None,
+            }
+        })
+    })
 }
 
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]

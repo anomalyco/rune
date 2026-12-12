@@ -2469,6 +2469,7 @@ export function syncAutoscroll(h, active) {
 function ownsBridgeTarget(h, target) {
     return target === h.canvas || target === h.textarea || target === h.input || target === h.password || target === h.form
         || (typeof Node === 'function' && target instanceof Node && !!h.a11y?.contains?.(target))
+        || (typeof Node === 'function' && target instanceof Node && !!h.touchHandles?.root?.contains?.(target))
         || isNativeViewTarget(h, target);
 }
 
@@ -4687,6 +4688,129 @@ export function performanceNow() {
 }
 
 // Cancels any pending touch-hold confirmation frames or trailing macrotask.
+function ensureTouchHandles(h) {
+    if (h.touchHandles) return h.touchHandles;
+    const root = document.createElement('div');
+    root.setAttribute('data-rune-touch-handles', '');
+    root.setAttribute('aria-hidden', 'true');
+    root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;user-select:none;-webkit-user-select:none;display:none';
+    const state = { root, drag: null, start: null, end: null };
+    const makeHandle = which => {
+        const el = document.createElement('div');
+        el.setAttribute('data-rune-touch-handle', which);
+        el.style.cssText = 'position:fixed;left:0;top:0;width:44px;height:44px;pointer-events:auto;touch-action:none;cursor:grab;box-sizing:border-box;display:none';
+        const stem = document.createElement('div');
+        stem.style.cssText = 'position:absolute;left:21px;width:2px;background:var(--rune-selection-handle,#2563eb);border-radius:1px;pointer-events:none';
+        const dot = document.createElement('div');
+        dot.style.cssText = 'position:absolute;left:16px;top:16px;width:12px;height:12px;border-radius:50%;background:var(--rune-selection-handle,#2563eb);box-shadow:0 1px 3px rgba(0,0,0,0.28);pointer-events:none';
+        el.append(stem, dot);
+        const anchor = { x: 0, top: 0, bottom: 0 };
+        el.addEventListener('pointerdown', event => {
+            if (h.disposed) return;
+            if (event.pointerType !== 'touch') {
+                cancelTouchHandleDrag(h, false);
+                syncTouchHandles(h, false, 0, 0, 0, false, 0, 0, 0, false);
+                forwardPointerToCanvas(h, 'pointerdown', event);
+                return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            try { el.setPointerCapture(event.pointerId); } catch {}
+            const box = h.canvas.getBoundingClientRect();
+            const wx = event.clientX - box.left;
+            const wy = event.clientY - box.top;
+            const midY = (anchor.top + anchor.bottom) * 0.5;
+            const offsetY = Number.isFinite(midY) ? midY - wy : 0;
+            state.drag = { pointerId: event.pointerId, which, offsetY };
+            h.send({ kind: 'touch_handle_grab', handle: which, x: wx, y: wy + offsetY });
+        });
+        el.addEventListener('pointermove', event => {
+            const drag = state.drag;
+            if (!drag || drag.pointerId !== event.pointerId || drag.which !== which || h.disposed) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const box = h.canvas.getBoundingClientRect();
+            h.send({ kind: 'touch_handle_drag', x: event.clientX - box.left, y: (event.clientY - box.top) + drag.offsetY });
+        });
+        const finish = (event, cancelled) => {
+            const drag = state.drag;
+            if (!drag || drag.pointerId !== event.pointerId || drag.which !== which) return;
+            state.drag = null;
+            event.preventDefault();
+            event.stopPropagation();
+            try { if (el.hasPointerCapture?.(event.pointerId)) el.releasePointerCapture(event.pointerId); } catch {}
+            if (!h.disposed) h.send({ kind: 'touch_handle_release', cancelled });
+        };
+        el.addEventListener('pointerup', event => finish(event, false));
+        el.addEventListener('pointercancel', event => finish(event, true));
+        el.addEventListener('lostpointercapture', event => finish(event, true));
+        root.append(el);
+        return { el, stem, anchor };
+    };
+    state.start = makeHandle('start');
+    state.end = makeHandle('end');
+    document.body.append(root);
+    h.touchHandles = state;
+    return state;
+}
+
+function cancelTouchHandleDrag(h, deferSend) {
+    const ui = h.touchHandles;
+    const drag = ui?.drag;
+    if (!drag) return;
+    ui.drag = null;
+    const handleEl = drag.which === 'start' ? ui.start?.el : ui.end?.el;
+    try { if (handleEl?.hasPointerCapture?.(drag.pointerId)) handleEl.releasePointerCapture(drag.pointerId); } catch {}
+    if (h.disposed) return;
+    if (deferSend) {
+        queueMicrotask(() => {
+            if (!h.disposed) h.send({ kind: 'touch_handle_release', cancelled: true });
+        });
+    } else {
+        h.send({ kind: 'touch_handle_release', cancelled: true });
+    }
+}
+
+export function syncTouchHandles(h, visible, sx, sy0, sy1, sVis, ex, ey0, ey1, eVis) {
+    if (!visible || (!sVis && !eVis)) {
+        if (h.touchHandles) {
+            cancelTouchHandleDrag(h, true);
+            h.touchHandles.root.style.display = 'none';
+            h.touchHandles.start.el.style.display = 'none';
+            h.touchHandles.end.el.style.display = 'none';
+        }
+        return;
+    }
+    const ui = ensureTouchHandles(h);
+    if (ui.drag && ((ui.drag.which === 'start' && !sVis) || (ui.drag.which === 'end' && !eVis))) {
+        cancelTouchHandleDrag(h, true);
+    }
+    const box = h.canvas.getBoundingClientRect();
+    ui.root.style.display = '';
+    if (sVis) {
+        const hPx = Math.max(4, sy1 - sy0);
+        ui.start.anchor.x = sx; ui.start.anchor.top = sy0; ui.start.anchor.bottom = sy1;
+        ui.start.el.style.left = `${box.left + sx - 22}px`;
+        ui.start.el.style.top = `${box.top + sy0 - 28}px`;
+        ui.start.stem.style.top = '28px';
+        ui.start.stem.style.height = `${hPx}px`;
+        ui.start.el.style.display = '';
+    } else {
+        ui.start.el.style.display = 'none';
+    }
+    if (eVis) {
+        const hPx = Math.max(4, ey1 - ey0);
+        ui.end.anchor.x = ex; ui.end.anchor.top = ey0; ui.end.anchor.bottom = ey1;
+        ui.end.el.style.left = `${box.left + ex - 22}px`;
+        ui.end.el.style.top = `${box.top + ey1 - 16}px`;
+        ui.end.stem.style.top = `${16 - hPx}px`;
+        ui.end.stem.style.height = `${hPx}px`;
+        ui.end.el.style.display = '';
+    } else {
+        ui.end.el.style.display = 'none';
+    }
+}
+
 export function cancelTouchHoldConfirm(h) {
     const pending = h.touchHoldConfirm;
     if (!pending) return;
@@ -4760,11 +4884,15 @@ export function cancelA11y(h) {
     }
 }
 
-// Schedules a post-frame idle mirror flush off `rAF` (`requestIdleCallback` with bounded timeout,
-// paired with a one-frame `setTimeout` backstop because Blink can stall `requestIdleCallback`
-// past `{ timeout }` after an idle WebGL2 frame with no next `rAF`; falls back to
-// `setTimeout(..., 0)` where `requestIdleCallback` is absent).
-export function scheduleA11yIdle(h, attempt = 0, timeoutMs = 100) {
+const A11Y_IDLE_MIN_FALLBACK_MS = 250;
+const A11Y_IDLE_BACKSTOP_GRACE_MS = 50;
+
+// Schedules a post-frame idle mirror flush off `rAF` (`requestIdleCallback` with bounded timeout).
+// When `requestIdleCallback` is available, only arm a backstop timer at `>= timeoutMs` (at least
+// 250-300 ms) in case Blink stalls `requestIdleCallback` past `{ timeout }` after an idle WebGL2
+// frame — never clamping to 16 ms while busy. Where `requestIdleCallback` is absent, fall back
+// to a bounded `setTimeout` at `>= timeoutMs` (at least 250 ms).
+export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLBACK_MS) {
     cancelA11y(h);
     const due = () => {
         const cur = h.a11yIdle;
@@ -4774,12 +4902,17 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = 100) {
         if (cur.timerId) clearTimeout(cur.timerId);
         if (!h.disposed) h.send({ kind: 'a11y_idle', attempt });
     };
+    const idleTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : A11Y_IDLE_MIN_FALLBACK_MS;
     if (globalThis.requestIdleCallback) {
-        const timerId = setTimeout(due, Math.max(0, Math.min(timeoutMs, 16)));
-        const idleId = requestIdleCallback(due, { timeout: timeoutMs });
+        const backstopMs = Math.max(idleTimeoutMs + A11Y_IDLE_BACKSTOP_GRACE_MS, A11Y_IDLE_MIN_FALLBACK_MS);
+        const timerId = setTimeout(due, backstopMs);
+        const idleId = requestIdleCallback(due, { timeout: idleTimeoutMs });
         h.a11yIdle = { idleId, timerId };
     } else {
-        h.a11yIdle = { idleId: 0, timerId: setTimeout(due, 0) };
+        const fallbackMs = Math.max(idleTimeoutMs, A11Y_IDLE_MIN_FALLBACK_MS);
+        h.a11yIdle = { idleId: 0, timerId: setTimeout(due, fallbackMs) };
     }
 }
 
@@ -6024,6 +6157,11 @@ export function destroy(h) {
     h.suppressTabEnter = false;
     h.cancelReconcile?.();
     cancelTouchHoldConfirm(h);
+    if (h.touchHandles) {
+        h.touchHandles.drag = null;
+        h.touchHandles.root?.remove?.();
+        h.touchHandles = null;
+    }
     disarmLink(h);
     disarmMenu(h);
     h.pendingLinkDrag = null;

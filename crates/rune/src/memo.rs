@@ -125,7 +125,7 @@ pub(crate) fn is_verifying() -> bool {
 pub(crate) use region::{Verification, print_el};
 
 #[doc(hidden)]
-pub use cached::{PairHasher, build_scope, cached, digest};
+pub use cached::{PairHasher, build_scope, build_scope_pass, cached, digest};
 pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -163,7 +163,6 @@ struct Entry {
     cold_since: u64,
     /// `NaN` while live; otherwise the clock seconds (`RuntimeCore::now_clock`) when this entry
     /// first went unmounted, for native age expiry on `TrimUnused` (see `cold_age`).
-    #[cfg(not(target_arch = "wasm32"))]
     cold_at_s: f64,
     /// `0` when built in `view`, else [`virtual_row_tag`] of the `virtual_rows` row that built it.
     virtual_row: u64,
@@ -472,15 +471,6 @@ pub(crate) fn note_retained_seen() {
             s.replayed.retained_seen = true;
         }
     });
-}
-
-#[inline]
-pub(crate) fn take_retained_seen() -> bool {
-    SCOPES.with_borrow_mut(|scopes| {
-        scopes
-            .last_mut()
-            .is_some_and(|s| std::mem::take(&mut s.replayed.retained_seen))
-    })
 }
 
 struct ScopeFieldGuard {

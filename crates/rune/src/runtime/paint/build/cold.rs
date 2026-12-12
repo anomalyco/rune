@@ -383,16 +383,20 @@ impl RuntimeCore {
             // Keeping the document-to-edge offset `-(H - edge)` inside `pinh.rigid[1]` while
             // dropping `snap_phase` would evaluate `round(H) + round(edge - H)` instead of
             // `round(edge)`, causing a 1 px backward jump or gap on non-flush sticky headers.
+            // Include a flush header whose enclosing section has collapsed to the header's own
+            // height (`frame[3] == rect[1]` for Top, `frame[2] == rect[0]` for Bottom) so settling
+            // a detached `keep_on_screen` fold at the viewport edge keeps the rebased viewport snap
+            // frame instead of shifting stationary header glyphs by 1 device pixel.
             let pinned_to_edge = match edge {
                 crate::el::StickyEdge::Top => {
                     frame[0].is_finite()
                         && ((top + dy) - (frame[0] + eff_inset)).abs() <= 1e-3
-                        && (dy > 0.0 || frame[3] > rect[1])
+                        && (dy > 0.0 || frame[3] >= rect[1] - 1e-3)
                 }
                 crate::el::StickyEdge::Bottom => {
                     frame[1].is_finite()
                         && ((rect[1] + dy) - (frame[1] - eff_inset)).abs() <= 1e-3
-                        && (dy < 0.0 || frame[2] < rect[0])
+                        && (dy < 0.0 || frame[2] <= rect[0] + 1e-3)
                 }
                 crate::el::StickyEdge::Left | crate::el::StickyEdge::Right => false,
             };

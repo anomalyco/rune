@@ -8,7 +8,7 @@ mod link;
 mod proof;
 mod style;
 
-pub use boxes::{INLINE_BOX, InlineAlign, InlineBox, InlineBoxRun, LineWidgetRun, SpanBox, SpanBoxRun};
+pub use boxes::{INLINE_BOX, InlineAlign, InlineBox, InlineBoxRun, LineWidgetHeight, LineWidgetRun, SpanBox, SpanBoxRun};
 pub(crate) use boxes::SPAN_BOX;
 pub use decoration::{DecorationLine, DecorationStyle, TextDecoration};
 pub use link::{Link, LinkPaint};

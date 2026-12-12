@@ -3,7 +3,7 @@
 use super::*;
 use crate::color::Color;
 use crate::el::{col, el, row, text, text_input};
-use crate::{Cursor, Env, Ime, Key, KeyEvent, Mods, ScrollSpec, TextEdit, TextStyle};
+use crate::{Cursor, Env, Ime, Key, KeyEvent, LineWidgetHeight, Live, Mods, ScrollSpec, TextEdit, TextStyle};
 
 const WIDGET_BG: Color = Color { r: 0.2, g: 0.4, b: 0.7, a: 1.0 };
 const BTN_BG: Color = Color { r: 0.8, g: 0.3, b: 0.2, a: 1.0 };
@@ -408,4 +408,472 @@ fn line_widget_ime_preedit_concealed_stacking_scroll_and_noop_guards() {
     assert!(text_input(&e_plain, body_style()).line_widget(0, 40.0, el()).single_line().children.is_empty());
     assert!(text_input(&e_plain, body_style()).secure().line_widget(0, 40.0, el()).children.is_empty());
     assert!(text_input(&e_plain, body_style()).line_widget(0, 40.0, el()).secure().children.is_empty());
+}
+
+fn sample_table_widget(rows: usize) -> El {
+    let mut table = col()
+        .key("tbl")
+        .fill(WIDGET_BG)
+        .padding(8.0)
+        .gap(4.0);
+    for r in 0..rows {
+        let cell_a = text(format!("Row {r} alpha beta gamma delta"))
+            .font(body_style())
+            .wrap()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0);
+        let cell_b = text(format!("Column B description for item {r} with extra wrapping words"))
+            .font(body_style())
+            .wrap()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0);
+        table = table.child(
+            row()
+                .key(format!("trow-{r}"))
+                .w_full()
+                .gap(8.0)
+                .child(cell_a)
+                .child(cell_b),
+        );
+    }
+    table
+}
+
+#[test]
+fn line_widget_auto_measures_wrapped_table_shifts_lines_and_reflows_on_width_change() {
+    struct S {
+        edit: TextEdit,
+        with_widget: bool,
+        use_viewport_width: bool,
+        width: f32,
+    }
+    const DOC: &str = "Header line\n| A | B |\nAfter table";
+    const LINE1_BYTE: usize = 12;
+    const LINE2_BYTE: usize = 22;
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut field = text_input(&s.edit, body_style())
+            .key("field")
+            .padding(10.0);
+        field = if s.use_viewport_width {
+            field.w_full()
+        } else {
+            field.w(s.width)
+        };
+        if s.with_widget {
+            field = field.line_widget_auto(LINE1_BYTE, sample_table_widget(3));
+        }
+        col().key("root").w_full().padding(12.0).child(field)
+    }
+
+    for scale in [1.0f32, 2.0f32] {
+        let mut rt_plain = Runtime::new(
+            S { edit: TextEdit::new(DOC), with_widget: false, use_viewport_width: false, width: 320.0 },
+            view,
+            (400.0, 600.0),
+            Env::new(true, scale),
+        );
+        rt_plain.frame(0.0);
+        let plain_field = find_rect(&rt_plain, "field").unwrap();
+        let plain_l1 = rt_plain.text_line("field", LINE1_BYTE).unwrap();
+        let plain_l2 = rt_plain.text_line("field", LINE2_BYTE).unwrap();
+
+        let mut rt = Runtime::new(
+            S { edit: TextEdit::new(DOC), with_widget: true, use_viewport_width: false, width: 320.0 },
+            view,
+            (400.0, 600.0),
+            Env::new(true, scale),
+        );
+        // Frame 1 must already reserve the exact measured table height with zero overlap flicker.
+        rt.frame(0.0);
+        let field = find_rect(&rt, "field").unwrap();
+        let l1 = rt.text_line("field", LINE1_BYTE).unwrap();
+        let l2 = rt.text_line("field", LINE2_BYTE).unwrap();
+        let tbl = find_rect(&rt, "tbl").expect("auto-height table mounted");
+
+        let content_x = field[0] + 10.0;
+        let content_w = field[2] - 20.0;
+        assert!(tbl[3] > 60.0, "scale {scale}: measured table height should exceed single line: {tbl:?}");
+        assert!((tbl[0] - content_x).abs() < 0.5 && (tbl[2] - content_w).abs() < 0.5, "scale {scale}: tbl width: {tbl:?}");
+        assert!((l1.rect[1] - plain_l1.rect[1]).abs() < 0.5, "scale {scale}: line 1 unaffected");
+        assert!((tbl[1] - (l1.rect[1] + l1.rect[3])).abs() < 0.5, "scale {scale}: tbl sits directly below line 1");
+        assert!(
+            (l2.rect[1] - (tbl[1] + tbl[3])).abs() < 0.5,
+            "scale {scale}: line 2 starts immediately after measured table: l2={:?} tbl={tbl:?}",
+            l2.rect,
+        );
+        assert!(
+            (l2.rect[1] - (plain_l2.rect[1] + tbl[3])).abs() < 0.5,
+            "scale {scale}: line 2 shifted by exact measured height",
+        );
+        assert!(
+            (field[3] - (plain_field[3] + tbl[3])).abs() < 0.5,
+            "scale {scale}: field height grew by exact measured table height",
+        );
+
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().paint.keep_check_mismatches(), 0, "scale {scale}: PaintKeep zero mismatches");
+
+        // Narrow the field: wrapped table cells take more lines, increasing measured height on the same frame.
+        let h_wide = tbl[3];
+        rt.update(|s, tx| {
+            s.width = 160.0;
+            tx.instant();
+        });
+        rt.frame(2.0 / 60.0);
+        let field_narrow = find_rect(&rt, "field").unwrap();
+        let l1_narrow = rt.text_line("field", LINE1_BYTE).unwrap();
+        let l2_narrow = rt.text_line("field", LINE2_BYTE).unwrap();
+        let tbl_narrow = find_rect(&rt, "tbl").unwrap();
+        assert!(
+            tbl_narrow[3] > h_wide + 20.0,
+            "scale {scale}: narrower field wraps cells taller: wide={h_wide} narrow={}",
+            tbl_narrow[3],
+        );
+        assert!((tbl_narrow[2] - (field_narrow[2] - 20.0)).abs() < 0.5);
+        assert!((tbl_narrow[1] - (l1_narrow.rect[1] + l1_narrow.rect[3])).abs() < 0.5);
+        assert!(
+            (l2_narrow.rect[1] - (tbl_narrow[1] + tbl_narrow[3])).abs() < 0.5,
+            "scale {scale}: line 2 tracks taller narrow table with zero overlap",
+        );
+        assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+
+        // Widen back to 320pt: table shrinks back to original height cleanly.
+        rt.update(|s, tx| {
+            s.width = 320.0;
+            tx.instant();
+        });
+        rt.frame(3.0 / 60.0);
+        let tbl_restored = find_rect(&rt, "tbl").unwrap();
+        let l2_restored = rt.text_line("field", LINE2_BYTE).unwrap();
+        assert!((tbl_restored[3] - h_wide).abs() < 0.5, "scale {scale}: restored height matches wide");
+        assert!((l2_restored.rect[1] - (tbl_restored[1] + tbl_restored[3])).abs() < 0.5);
+        assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+    }
+
+    // Viewport resize (`CommitKind::Relayout` with `.w_full()`) re-measures auto-height widgets without view rebuild.
+    let mut rt_vp = Runtime::new(
+        S { edit: TextEdit::new(DOC), with_widget: true, use_viewport_width: true, width: 320.0 },
+        view,
+        (360.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt_vp.frame(0.0);
+    let tbl_vp_wide = find_rect(&rt_vp, "tbl").unwrap();
+    rt_vp.set_viewport((180.0, 600.0), 1.0);
+    rt_vp.frame(1.0 / 60.0);
+    let tbl_vp_narrow = find_rect(&rt_vp, "tbl").unwrap();
+    let l2_vp_narrow = rt_vp.text_line("field", LINE2_BYTE).unwrap();
+    assert!(tbl_vp_narrow[3] > tbl_vp_wide[3] + 20.0, "viewport relayout re-measured taller table");
+    assert!((l2_vp_narrow.rect[1] - (tbl_vp_narrow[1] + tbl_vp_narrow[3])).abs() < 0.5);
+    assert_eq!(rt_vp.core().paint.keep_check_mismatches(), 0);
+}
+
+#[test]
+fn line_widget_auto_caret_selection_hit_test_scroll_dynamic_content_and_guards() {
+    struct S {
+        edit: TextEdit,
+        rows: usize,
+        clicks: usize,
+        with_fixed_above: bool,
+    }
+    const DOC: &str = "abcdef\nghijkl\nmnopqr";
+    const L1_START: usize = 7;
+    const L2_START: usize = 14;
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let widget = if s.rows == 0 {
+            el().key("auto-w")
+        } else {
+            let mut body = col().key("auto-w").fill(WIDGET_BG).padding(6.0).gap(4.0);
+            body = body.child(
+                el().key("wbtn")
+                    .w(72.0)
+                    .h(26.0)
+                    .fill(BTN_BG)
+                    .on_press(|st: &mut S| st.clicks += 1)
+                    .child(text("Run").font(body_style())),
+            );
+            for r in 0..s.rows {
+                body = body.child(
+                    text(format!("Dynamic auto-measured row {r} with wrapping copy"))
+                        .font(body_style())
+                        .wrap(),
+                );
+            }
+            body
+        };
+
+        let mut field = text_input(&s.edit, body_style())
+            .key("field")
+            .w(240.0)
+            .padding(6.0)
+            .on_edit(|st: &mut S| &mut st.edit);
+        if s.with_fixed_above {
+            field = field.line_widget(0, 30.0, el().key("fixed-w").fill(BTN_BG));
+        }
+        field = field.line_widget_with_height(0, LineWidgetHeight::Auto, widget);
+
+        col()
+            .key("scroller")
+            .w(240.0)
+            .h(220.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(field)
+    }
+
+    let mut edit = TextEdit::new(DOC);
+    edit.focused = true;
+    edit.set_caret(3);
+    let mut rt = Runtime::new(
+        S { edit, rows: 2, clicks: 0, with_fixed_above: false },
+        view,
+        (280.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let l0 = rt.text_line("field", 0).unwrap().rect;
+    let l1 = rt.text_line("field", L1_START).unwrap().rect;
+    let auto_r = find_rect(&rt, "auto-w").unwrap();
+    let btn_r = find_rect(&rt, "wbtn").unwrap();
+    assert!(auto_r[3] > 50.0, "auto widget measured positive height: {auto_r:?}");
+    assert!((auto_r[1] - (l0[1] + l0[3])).abs() < 0.5, "auto widget starts directly below line 0");
+    assert!((l1[1] - (auto_r[1] + auto_r[3])).abs() < 0.5, "line 1 starts below auto widget");
+
+    // 1. Click button inside auto-height widget fires handler without moving caret.
+    rt.pointer_down(btn_r[0] + btn_r[2] * 0.5, btn_r[1] + btn_r[3] * 0.5);
+    rt.pointer_up(btn_r[0] + btn_r[2] * 0.5, btn_r[1] + btn_r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
+    assert_eq!(rt.state.edit.focus, 3);
+
+    // 2. Up/Down arrow navigation & Shift+Down selection cross the measured gap cleanly.
+    send_key(&mut rt, Key::Down, Mods::default());
+    assert!(rt.state.edit.focus > L1_START && rt.state.edit.focus < L2_START - 1);
+    let on_l1 = rt.state.edit.focus;
+    send_key(&mut rt, Key::Up, Mods::default());
+    assert_eq!(rt.state.edit.focus, 3);
+
+    send_key(&mut rt, Key::Down, Mods { shift: true, ..Mods::default() });
+    assert_eq!(rt.state.edit.anchor, 3);
+    assert_eq!(rt.state.edit.focus, on_l1);
+    let field_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let flow = field_node.text_layout().unwrap().view();
+    let sel_boxes = flow.range_boxes(3, on_l1, false);
+    assert_eq!(sel_boxes.len(), 2);
+    assert!(
+        sel_boxes[1].0.y0 - sel_boxes[0].0.y1 >= f64::from(auto_r[3]) - 1.0,
+        "selection skips measured gap cleanly: sel={sel_boxes:?} gap_h={}",
+        auto_r[3],
+    );
+
+    // 3. Clicking shifted line 1 hits inside line 1.
+    let l1_now = rt.text_line("field", L1_START).unwrap().rect;
+    rt.pointer_down(l1_now[0] + 16.0, l1_now[1] + l1_now[3] * 0.5);
+    rt.pointer_up(l1_now[0] + 16.0, l1_now[1] + l1_now[3] * 0.5);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.state.edit.focus >= L1_START && rt.state.edit.focus < L2_START);
+
+    // 4. Growing child content (with field text & width unchanged) re-measures on same frame & scrolls.
+    let h_2rows = auto_r[3];
+    rt.update(|s, tx| {
+        s.rows = 6;
+        tx.instant();
+    });
+    rt.frame(3.0 / 60.0);
+    let auto_tall = find_rect(&rt, "auto-w").unwrap();
+    let l1_tall = rt.text_line("field", L1_START).unwrap().rect;
+    assert!(auto_tall[3] > h_2rows + 60.0, "growing content re-measured taller: {h_2rows} -> {}", auto_tall[3]);
+    assert!((l1_tall[1] - (auto_tall[1] + auto_tall[3])).abs() < 0.5);
+
+    // Wheel scroll moves the tall auto-height widget cleanly inside the scrollport.
+    let y_before_scroll = auto_tall[1];
+    rt.wheel(120.0, 70.0, -40.0);
+    rt.frame(4.0 / 60.0);
+    let y_after_scroll = find_rect(&rt, "auto-w").unwrap()[1];
+    assert!(y_after_scroll < y_before_scroll - 5.0, "auto widget scrolls with field");
+
+    // 5. Shrinking child to empty zero-height collapses the gap cleanly back to 0 without stale cache.
+    rt.update(|s, tx| {
+        s.rows = 0;
+        tx.instant();
+    });
+    rt.frame(5.0 / 60.0);
+    let auto_zero = find_rect(&rt, "auto-w").unwrap();
+    let l0_zero = rt.text_line("field", 0).unwrap().rect;
+    let l1_zero = rt.text_line("field", L1_START).unwrap().rect;
+    assert!(auto_zero[3].abs() < 0.5, "empty auto widget collapses to 0 height: {auto_zero:?}");
+    assert!((l1_zero[1] - (l0_zero[1] + l0_zero[3])).abs() < 0.5, "line 1 returns directly below line 0");
+    assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+
+    // 6. Mixing fixed-height and auto-height widgets on the same line stacks them accurately.
+    rt.update(|s, tx| {
+        s.rows = 2;
+        s.with_fixed_above = true;
+        tx.instant();
+    });
+    rt.frame(6.0 / 60.0);
+    let fixed_r = find_rect(&rt, "fixed-w").unwrap();
+    let stacked_auto = find_rect(&rt, "auto-w").unwrap();
+    let l1_stacked = rt.text_line("field", L1_START).unwrap().rect;
+    assert!((fixed_r[3] - 30.0).abs() < 0.5);
+    assert!((stacked_auto[1] - (fixed_r[1] + 30.0)).abs() < 0.5, "auto widget stacks below fixed widget");
+    assert!((l1_stacked[1] - (stacked_auto[1] + stacked_auto[3])).abs() < 0.5);
+    assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+
+    // 7. No-op guards for auto-height and explicit `LineWidgetHeight::Fixed`.
+    let e_plain = TextEdit::new("café");
+    assert!(el().line_widget_auto(0, el()).children.is_empty());
+    assert!(text("hi").line_widget_auto(0, el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_auto(4, el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_auto(99, el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).single_line().line_widget_auto(0, el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_auto(0, el()).single_line().children.is_empty());
+    assert!(text_input(&e_plain, body_style()).secure().line_widget_auto(0, el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_auto(0, el()).secure().children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_with_height(0, LineWidgetHeight::Fixed(0.0), el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_with_height(0, LineWidgetHeight::Fixed(-5.0), el()).children.is_empty());
+    assert!(text_input(&e_plain, body_style()).line_widget_with_height(0, LineWidgetHeight::Fixed(f32::INFINITY), el()).children.is_empty());
+}
+
+#[test]
+fn line_widget_auto_remeasures_during_live_width_resize() {
+    struct S {
+        edit: TextEdit,
+        pane_w: Live<f32>,
+    }
+    const DOC: &str = "Top\nBottom";
+    const BOTTOM_BYTE: usize = 4;
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let field = text_input(&s.edit, body_style())
+            .key("field")
+            .w_full()
+            .padding(8.0)
+            .line_widget_auto(0, sample_table_widget(3));
+        col()
+            .key("pane")
+            .w(320.0)
+            .live_width(&s.pane_w)
+            .child(field)
+    }
+
+    let mut rt = Runtime::new(
+        S { edit: TextEdit::new(DOC), pane_w: Live::new(320.0) },
+        view,
+        (400.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.check_live_only(false);
+    rt.frame(0.0);
+
+    let tbl_wide = find_rect(&rt, "tbl").unwrap();
+    let bot_wide = rt.text_line("field", BOTTOM_BYTE).unwrap().rect;
+    assert!((bot_wide[1] - (tbl_wide[1] + tbl_wide[3])).abs() < 0.5);
+
+    // Narrow via `Live<f32>` in-place `live_size` pass (no view rebuild).
+    rt.state.pane_w.set(160.0);
+    rt.frame(1.0 / 60.0);
+    let tbl_narrow = find_rect(&rt, "tbl").unwrap();
+    let bot_narrow = rt.text_line("field", BOTTOM_BYTE).unwrap().rect;
+    assert!(
+        tbl_narrow[3] > tbl_wide[3] + 20.0,
+        "live_width narrow re-measured taller table: {} -> {}",
+        tbl_wide[3],
+        tbl_narrow[3],
+    );
+    assert!((bot_narrow[1] - (tbl_narrow[1] + tbl_narrow[3])).abs() < 0.5);
+    assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+}
+
+#[test]
+fn line_widget_auto_nested_inside_fixed_height_outer_widget() {
+    struct S {
+        outer_edit: TextEdit,
+        inner_edit: TextEdit,
+        width: f32,
+    }
+    const OUTER_DOC: &str = "Outer top\nOuter bottom";
+    const INNER_DOC: &str = "Inner line 0\nInner line 1";
+    const INNER_L1: usize = 13;
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let inner_field = text_input(&s.inner_edit, body_style())
+            .key("inner-field")
+            .w_full()
+            .padding(6.0)
+            .line_widget_auto(0, sample_table_widget(2));
+        let outer_widget = col()
+            .key("outer-w")
+            .fill(BTN_BG)
+            .padding(8.0)
+            .gap(6.0)
+            .child(inner_field)
+            .child(el().key("inner-sib").w_full().h(20.0).fill(WIDGET_BG));
+        let outer_field = text_input(&s.outer_edit, body_style())
+            .key("outer-field")
+            .w(s.width)
+            .padding(8.0)
+            .line_widget(0, 480.0, outer_widget);
+        col().key("root").padding(10.0).child(outer_field)
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            outer_edit: TextEdit::new(OUTER_DOC),
+            inner_edit: TextEdit::new(INNER_DOC),
+            width: 340.0,
+        },
+        view,
+        (420.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let outer_w = find_rect(&rt, "outer-w").expect("outer fixed widget mounted");
+    let inner_field = find_rect(&rt, "inner-field").expect("nested text_input mounted");
+    let inner_sib = find_rect(&rt, "inner-sib").expect("sibling below nested field mounted");
+    let inner_tbl = find_rect(&rt, "tbl").expect("nested auto table mounted");
+    let inner_l0 = rt.text_line("inner-field", 0).unwrap().rect;
+    let inner_l1 = rt.text_line("inner-field", INNER_L1).unwrap().rect;
+
+    let expected_inner_content_w = outer_w[2] - 16.0 - 12.0;
+    assert!(
+        (inner_tbl[2] - expected_inner_content_w).abs() < 0.5,
+        "nested auto table measured at inner field width: tbl={inner_tbl:?} expected_w={expected_inner_content_w}",
+    );
+    assert!(inner_tbl[3] > 40.0, "nested auto table measured positive height: {inner_tbl:?}");
+    assert!((inner_tbl[1] - (inner_l0[1] + inner_l0[3])).abs() < 0.5);
+    assert!(
+        (inner_l1[1] - (inner_tbl[1] + inner_tbl[3])).abs() < 0.5,
+        "inner line 1 sits below nested auto table with zero overlap: l1={inner_l1:?} tbl={inner_tbl:?}",
+    );
+    assert!(
+        (inner_sib[1] - (inner_field[1] + inner_field[3] + 6.0)).abs() < 0.5,
+        "sibling inside fixed outer widget sits below expanded inner field: sib={inner_sib:?} field={inner_field:?}",
+    );
+    assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+
+    // Narrow the outer field: inner auto table wraps taller and pushes both inner line 1 and sibling down.
+    let h_wide = inner_tbl[3];
+    rt.update(|s, tx| {
+        s.width = 180.0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let inner_field_n = find_rect(&rt, "inner-field").unwrap();
+    let inner_sib_n = find_rect(&rt, "inner-sib").unwrap();
+    let inner_tbl_n = find_rect(&rt, "tbl").unwrap();
+    let inner_l1_n = rt.text_line("inner-field", INNER_L1).unwrap().rect;
+    assert!(
+        inner_tbl_n[3] > h_wide + 20.0,
+        "narrowing outer field re-measured nested auto table taller: {h_wide} -> {}",
+        inner_tbl_n[3],
+    );
+    assert!((inner_l1_n[1] - (inner_tbl_n[1] + inner_tbl_n[3])).abs() < 0.5);
+    assert!((inner_sib_n[1] - (inner_field_n[1] + inner_field_n[3] + 6.0)).abs() < 0.5);
+    assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
 }

@@ -175,6 +175,9 @@ impl Measurement<'_> {
                 self.key_diagnostics,
                 self.virtual_culled,
             );
+            for c in &el.children {
+                el.flags.propagate_from(c.flags);
+            }
         }
         let scrolls_y = el.cold.scroll.is_some() && el.cold.scroll_axes.y();
         let scrolls_x = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
@@ -185,6 +188,7 @@ impl Measurement<'_> {
         let (scroll, sole_in_flow_idx) = ScrollCtx::step_for_children(scroll, path.as_str(), el, &el.children, scrolls_y, is_virtual, bound_w, bound, flow);
         let child_sx = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
         let child_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path.as_str()) } else { group };
+        let mut child_flags = ElFlags::default();
         for (i, child) in el.children.iter_mut().enumerate() {
             if !child.flags.has(ElFlags::HAS_VIRTUAL) { continue; }
             let child_scroll = scroll.map(|sc| ScrollCtx {
@@ -193,7 +197,9 @@ impl Measurement<'_> {
             });
             let cb = (bounds_x.of(child), bounds.of(child));
             self.window_tree_inner(child, &path, i, child_scroll, tx, force_all, cb, inert, disabled, selection_off, freeze_while_selected, in_secure, child_group, child_sx, keep_windows, in_region, flow);
+            child_flags.propagate_from(child.flags);
         }
+        el.flags.propagate_from(child_flags);
     }
 
     #[inline]
@@ -360,13 +366,16 @@ impl Measurement<'_> {
                     let row = build(i);
                     collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts);
                 }
+                let mut row_flags = ElFlags::default();
                 el.children = v.mounted_indices().zip(quiet).map(|(i, quiet)| {
                     let mut row = build(i);
+                    row_flags.propagate_from(row.flags);
                     let is_sticky = sticky_headers.as_deref().is_some_and(|hs| hs.binary_search(&i).is_ok());
                     let is_full_row = full_rows.as_deref().is_some_and(|fr| fr.binary_search_by_key(&i, |e| e.item).is_ok());
                     finish_mounted_row(&mut row, i, pinned_geom, is_sticky, is_full_row.then_some(full_row_w), quiet);
                     row
                 }).collect();
+                el.flags.propagate_from(row_flags);
             });
             for (i, row) in v.mounted_indices().zip(&el.children) {
                 v.set_row_no_anchor(i, row.cold.scroll_edges.no_anchor);
@@ -396,6 +405,7 @@ impl Measurement<'_> {
             // Dev installs the stored source before the children loop, releasing the old indexed
             // builder before the kept rows and copied texts it would overlap with.
             v.selection.pins.set_source(selectable::virtual_selection::Source::Stored);
+            let mut row_flags = ElFlags::default();
             el.children = std::mem::take(&mut el.children).into_iter().enumerate().filter_map(|(i, mut child)| {
                 if !v.is_mounted(i) {
                     collect_virtual_inputs(&child, path, i, inert || disabled, self.virtual_inputs);
@@ -405,12 +415,14 @@ impl Measurement<'_> {
                     v.selection.stored.insert(i, child);
                     return None;
                 }
+                row_flags.propagate_from(child.flags);
                 let is_sticky = v.is_sticky_header(i);
                 let full_row = v.is_grid_full_row(i).then_some(full_row_w);
                 let quiet = v.mounts_quietly(i, self.commits);
                 finish_mounted_row(&mut child, i, pinned_geom, is_sticky, full_row, quiet);
                 Some(child)
             }).collect();
+            el.flags.propagate_from(row_flags);
         }
     }
 }

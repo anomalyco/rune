@@ -75,7 +75,7 @@ fn load_on_demand(url: String, share: bool, wake: Arc<dyn Fn() + Send + Sync>) {
     let bytes = super::platform::fetch_bytes(&url);
     wasm_bindgen_futures::spawn_local(async move {
         let decoded = match wasm_bindgen_futures::JsFuture::from(bytes).await {
-            Ok(bytes) => super::page_fonts::decode_fetched_font(
+            Ok(bytes) => super::page_fonts::decode_fetched_font_keep_wire(
                 &url,
                 js_sys::Uint8Array::new(&bytes).to_vec(),
                 None,
@@ -92,14 +92,14 @@ fn load_on_demand(url: String, share: bool, wake: Arc<dyn Fn() + Send + Sync>) {
                 None
             }
         };
-        let Some(face) = decoded else {
+        let Some(decoded) = decoded else {
             crate::text::on_demand::fail_load(&url);
             return;
         };
         if share {
-            super::page_fonts::share([face.as_slice()]);
+            super::page_fonts::share_with_meta(decoded.wire_bytes(), &decoded.sfnt);
         }
-        if crate::text::on_demand::complete_load(&url, face) {
+        if crate::text::on_demand::complete_load(&url, decoded.into_sfnt()) {
             wake();
         }
     });
@@ -167,37 +167,68 @@ pub(super) fn now(url: &str) {
         load(vec![url.to_owned()], false, share, move || wake());
     }
 }
-fn load(urls: Vec<String>, all_or_none: bool, share: bool, wake: impl FnOnce() + 'static) {
+fn load(urls: Vec<String>, all_or_none: bool, share: bool, wake: impl Fn() + 'static) {
     let files: Vec<_> = urls.into_iter().map(|url| {
         let bytes = super::platform::fetch_bytes(&url);
         (url, bytes)
     }).collect();
     wasm_bindgen_futures::spawn_local(async move {
-        let mut faces = Vec::with_capacity(files.len());
+        if all_or_none {
+            // Await all compressed responses first so a missing face aborts before any register.
+            let mut raw_files = Vec::with_capacity(files.len());
+            for (url, bytes) in files {
+                match wasm_bindgen_futures::JsFuture::from(bytes).await {
+                    Ok(bytes) => raw_files.push((url, js_sys::Uint8Array::new(&bytes).to_vec())),
+                    Err(e) => {
+                        let note = format!("rune: {url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts:");
+                        web_sys::console::warn_2(&note.into(), &e);
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Image,
+                            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                            rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+                            None,
+                            format!("{url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts: {e:?}"),
+                        );
+                        return;
+                    }
+                }
+            }
+            let mut faces = Vec::with_capacity(raw_files.len());
+            for (url, raw) in raw_files {
+                let Some(decoded) = super::page_fonts::decode_fetched_font_keep_wire(&url, raw, None) else {
+                    return;
+                };
+                if share {
+                    super::page_fonts::share_with_meta(decoded.wire_bytes(), &decoded.sfnt);
+                }
+                faces.push(decoded.into_sfnt());
+            }
+            if faces.is_empty() {
+                return;
+            }
+            crate::text::full_faces::arrive(faces);
+            wake();
+            return;
+        }
+        // Late / on-demand batch: decode, share compact WOFF2, and register each font one at a
+        // time so every temporary uncompressed buffer drops before the next WOFF2 decodes.
         for (url, bytes) in files {
             match wasm_bindgen_futures::JsFuture::from(bytes).await {
                 Ok(bytes) => {
-                    match super::page_fonts::decode_fetched_font(
+                    let Some(decoded) = super::page_fonts::decode_fetched_font_keep_wire(
                         &url,
                         js_sys::Uint8Array::new(&bytes).to_vec(),
                         None,
-                    ) {
-                        Some(decoded) => faces.push(decoded),
-                        None if all_or_none => return,
-                        None => {}
+                    ) else {
+                        continue;
+                    };
+                    if share {
+                        super::page_fonts::share_with_meta(decoded.wire_bytes(), &decoded.sfnt);
                     }
-                }
-                Err(e) if all_or_none => {
-                    let note = format!("rune: {url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts:");
-                    web_sys::console::warn_2(&note.into(), &e);
-                    rune_core::diagnostic::emit(
-                        rune_core::diagnostic::DiagnosticSubsystem::Image,
-                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                        rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
-                        None,
-                        format!("{url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts: {e:?}"),
-                    );
-                    return;
+                    let (_, added) = crate::text::full_faces::arrive_one(decoded.into_sfnt());
+                    if added {
+                        wake();
+                    }
                 }
                 Err(e) => {
                     web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
@@ -211,11 +242,5 @@ fn load(urls: Vec<String>, all_or_none: bool, share: bool, wake: impl FnOnce() +
                 }
             }
         }
-        if faces.is_empty() {
-            return;
-        }
-        if share { super::page_fonts::share(faces.iter().map(Vec::as_slice)); }
-        crate::text::full_faces::arrive(faces);
-        wake();
     });
 }

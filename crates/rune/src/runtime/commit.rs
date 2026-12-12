@@ -327,12 +327,25 @@ impl CommitState {
         self.apply_scratch.prev_summary.invalidate();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
         self.memo.trim_unused(now_s);
         self.retained.trim_unused();
         self.recent_virtuals.trim_unused(now_s);
         self.layout_seen.trim_unused(now_s);
+        self.layout.trim_in_place(false);
+        self.shrink_tables();
+        self.sync_layout_gauge();
+    }
+
+    /// Immediately flushes cold memos, parked subtrees, and parked `recent_virtuals` tables
+    /// after closing a heavy view (`Tx::request_cold_trim`), keeping all currently mounted memos,
+    /// virtual lists, and layout state intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) fn trim_after_view_close(&mut self) {
+        self.memo.flush_cold_after_view_close();
+        self.retained.trim_unused();
+        self.recent_virtuals.clear();
+        self.layout_seen.flush_cold();
         self.layout.trim_in_place(false);
         self.shrink_tables();
         self.sync_layout_gauge();

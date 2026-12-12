@@ -56,6 +56,7 @@ pub struct WarmRenderer {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) compact_glyphs_enabled: bool,
     pub(crate) count: u32,
+    pub(crate) span_run_policy: crate::draw::SpanRunPolicy,
     pub(crate) layers: layers::Layers,
     pub(crate) srgb_blend: bool,
     pub(crate) effects: Vec<(u32, Instance)>,
@@ -127,6 +128,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
+            span_run_policy,
             layers,
             srgb_blend,
             effects,
@@ -191,6 +193,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
+            span_run_policy,
             ground: None,
             layers,
             srgb_blend,
@@ -305,6 +308,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
+            span_run_policy,
             ground: _,
             layers,
             srgb_blend,
@@ -371,6 +375,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
+            span_run_policy,
             layers,
             srgb_blend,
             effects,

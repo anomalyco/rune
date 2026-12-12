@@ -285,14 +285,14 @@ impl Measurement<'_> {
         self.key_diagnostics.begin_commit();
         let duplicates = crate::input::key_diagnostics::repair(&mut root);
         self.key_diagnostics.record_duplicates(duplicates);
-        self.expand_retained(&mut root, cx);
+        self.expand_retained(&mut root, cx, true);
         // Index-built rows build here, so memos inside them share the view's cache. A window that
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
         self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, false, false, None, false, keep_windows, false);
-        // Expand any retained regions constructed lazily inside virtual rows (`O(1)` no-op otherwise).
-        self.expand_retained(&mut root, cx);
+        // Expand any retained regions mounted inside virtual rows or eager virtualized lists (`O(1)` no-op otherwise).
+        self.expand_retained(&mut root, cx, false);
         portal::relocate_portals(self, &mut root, cx, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
         root
     }

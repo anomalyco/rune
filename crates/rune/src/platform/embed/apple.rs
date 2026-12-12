@@ -299,6 +299,7 @@ impl<S: 'static> LayerHost<S> {
         let wide_color_depth = app.wide_color_depth;
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
+        let observability = app.observability.take();
         // Create the native surface before running `App::init` so invalid pointers or unsupported
         // surface options fail fast without constructing app state.
         // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
@@ -322,6 +323,7 @@ impl<S: 'static> LayerHost<S> {
             now,
         );
         host.rt.core_mut().host.set_color_scheme(color_scheme);
+        host = host.with_observability(observability, None);
         if let Some(compositor) = compositor {
             host = host.with_boxed_compositor(compositor);
         }
@@ -400,7 +402,7 @@ impl<S: 'static> LayerHost<S> {
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
-        Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt }
+        Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), stage_seq: 0, wake: host_wake, rt }
     }
 
     /// Reattaches a fresh `CAMetalLayer *` after [`Self::detach_surface`], keeping the existing

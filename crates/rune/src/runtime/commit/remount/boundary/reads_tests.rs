@@ -81,7 +81,7 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
     layout_read::note_read(&mut reads, "rows", Some(layout_read::Same::new(|r| r[2])));
     seen.insert("rows".into(), None);
     assert_eq!(
-        validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), list).unwrap_err(),
+        validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap_err(),
         LAYOUT_READ
     );
 
@@ -96,7 +96,7 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
         layout_read::note_read(&mut guarded, &key, Some(layout_read::Same::new(|r| r[2])));
         seen.insert(key, Some([0.0; 4]));
         assert_eq!(
-            validate_layout_reads(&nodes, &guarded, &seen, vp, nodes.len(), list).unwrap_err(),
+            validate_layout_reads(&nodes, &guarded, &seen, vp, nodes.len(), &[list]).unwrap_err(),
             LAYOUT_READ
         );
     }
@@ -104,9 +104,9 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
     let width = nodes[list].local.w;
     // The view observes width alone. Its previously seen height need not match.
     seen.insert("rows".into(), Some([0.0, 0.0, width, 1.0]));
-    let proof = validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), list).unwrap();
+    let proof = validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap();
     assert_eq!(
-        proof.check_list_projections(&nodes, list, &reads, &seen),
+        proof.check_list_projections(&nodes, &[list], &reads, &seen),
         Ok(())
     );
     // A second projection shares the selector but still observes a changed height.
@@ -116,20 +116,20 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
         "rows",
         Some(layout_read::Same::new(|r| r[3])),
     );
-    let both = validate_layout_reads(&nodes, &both_reads, &seen, vp, nodes.len(), list).unwrap();
+    let both = validate_layout_reads(&nodes, &both_reads, &seen, vp, nodes.len(), &[list]).unwrap();
     assert_eq!(
-        both.check_list_projections(&nodes, list, &both_reads, &seen),
+        both.check_list_projections(&nodes, &[list], &both_reads, &seen),
         Err(LAYOUT_READ)
     );
     nodes[list].local.w += 1.0;
     assert_eq!(
-        proof.check_list_projections(&nodes, list, &reads, &seen),
+        proof.check_list_projections(&nodes, &[list], &reads, &seen),
         Err(LAYOUT_READ)
     );
     nodes[list].local.w = width;
     nodes[vp].key = nodes[list].key.clone();
     assert_eq!(
-        proof.check_list_projections(&nodes, list, &reads, &seen),
+        proof.check_list_projections(&nodes, &[list], &reads, &seen),
         Err(SHADOW_CHECK)
     );
 }

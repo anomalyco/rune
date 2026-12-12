@@ -14,6 +14,7 @@ mod blocks;
 mod cache;
 #[doc(hidden)]
 pub mod color_info;
+mod cover;
 mod decode;
 mod decoded;
 #[cfg(test)]
@@ -77,6 +78,7 @@ pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
     pq_eotf, pq_inv_eotf,
 };
+pub use cover::raster_rgba_cover;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;

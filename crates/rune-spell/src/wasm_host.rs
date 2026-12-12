@@ -28,6 +28,9 @@ use web_sys::{
     Response, Window,
 };
 
+#[path = "bridge.rs"]
+pub(crate) mod bridge;
+
 use crate::wasm_state::{
     ALL_EXPORTS_MASK, MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect, ModuleEvent, ModuleMachine,
     is_supported_import, is_valid_wasm_header, required_export_bit,
@@ -82,6 +85,15 @@ struct JsInstance {
 }
 
 static NEXT_INSTANCE_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_instance_gen() -> u64 {
+    let gen_id = NEXT_INSTANCE_GEN.fetch_add(1, Ordering::Relaxed);
+    if gen_id == 0 {
+        NEXT_INSTANCE_GEN.fetch_add(1, Ordering::Relaxed)
+    } else {
+        gen_id
+    }
+}
 
 thread_local! {
     static LOADER: RefCell<ModuleMachine<WebAssembly::Module>> = RefCell::new(ModuleMachine::new());
@@ -222,13 +234,18 @@ fn run_effect(effect: Option<ModuleEffect>) {
             });
         }
         Some(ModuleEffect::ModuleReady) => {
+            if let Some(module) = LOADER.with(|cell| cell.borrow().ready_module().cloned()) {
+                bridge::start_with_module(module);
+            }
             crate::web::on_module_ready();
         }
         Some(ModuleEffect::ModuleFailed) => {
+            bridge::dispose();
             clear_cached_instance();
             crate::web::on_module_failed();
         }
         Some(ModuleEffect::ResetForNewUrl) => {
+            bridge::reset();
             clear_cached_instance();
             crate::web::on_module_reset();
         }
@@ -523,10 +540,7 @@ fn instantiate_module(module: &WebAssembly::Module) -> Option<JsInstance> {
         .ok()?
         .dyn_into()
         .ok()?;
-    let mut gen_id = NEXT_INSTANCE_GEN.fetch_add(1, Ordering::Relaxed);
-    if gen_id == 0 {
-        gen_id = NEXT_INSTANCE_GEN.fetch_add(1, Ordering::Relaxed);
-    }
+    let gen_id = next_instance_gen();
     Some(JsInstance {
         gen_id,
         poisoned: Cell::new(false),

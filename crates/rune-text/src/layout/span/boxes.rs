@@ -123,14 +123,37 @@ pub struct InlineBoxRun {
     pub child: u32,
 }
 
+/// Height mode for a full-width block widget attached to a multi-line text field via
+/// `El::line_widget_with_height` (or `El::line_widget` / `El::line_widget_auto`).
+///
+/// [`LineWidgetHeight::Fixed`] reserves an explicit height in logical points, while
+/// [`LineWidgetHeight::Auto`] measures `child` at the field's content width and reserves its
+/// exact laid-out height automatically.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineWidgetHeight {
+    /// Reserves an explicit fixed height in logical points and sizes the child to that height.
+    Fixed(f32),
+    /// Measures the child at the text field's available content width with unconstrained vertical
+    /// room and reserves its exact laid-out height automatically.
+    Auto,
+}
+
+impl From<f32> for LineWidgetHeight {
+    #[inline]
+    fn from(height: f32) -> Self {
+        Self::Fixed(height)
+    }
+}
+
 /// A full-width block widget reserved below the visual line holding UTF-8 byte offset `at` of a
-/// text field, bound to direct child ordinal `child` (`El::line_widget`).
+/// text field, bound to direct child ordinal `child` (`El::line_widget` / `El::line_widget_auto`).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineWidgetRun {
     pub at: u32,
     pub height: f32,
     pub child: u32,
+    pub auto: bool,
 }
 
 /// Default vertical padding in points above ascent and below descent for a [`SpanBox`].

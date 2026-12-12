@@ -209,12 +209,13 @@ fn fast_paths_damage_summary_serializes_deltas_rates_and_whole_reasons() {
         None,
     );
 
-    // Advance by 5 frames: 2 partial (10%, 30%) + 3 whole ("most of it changed", "many changed", "surface forces whole").
+    // Advance by 6 frames: 2 partial (10%, 30%) + 4 whole ("most of it changed", "many changed", "surface forces whole", "layer").
     dmg.record_frame(10, None);
     dmg.record_frame(30, None);
     dmg.record_frame(100, Some("most of it changed"));
     dmg.record_frame(100, Some("many changed"));
     dmg.record_frame(100, Some("surface forces whole"));
+    dmg.record_frame(100, Some("layer"));
 
     let fp2 = FrameFastPaths::new(1, 2, rem, None).with_damage(Some(dmg));
     mon.observe(FrameObservation::FastPaths(&fp2));
@@ -243,17 +244,18 @@ fn fast_paths_damage_summary_serializes_deltas_rates_and_whole_reasons() {
     assert_eq!(dmg_j.get("observedSamples").as_f64(), 2.0);
     assert_eq!(dmg_j.get("intervalResets").as_f64(), 0.0);
     assert_eq!(dmg_j.get("partialFrames").as_f64(), 2.0);
-    assert_eq!(dmg_j.get("wholeFrames").as_f64(), 3.0);
-    assert_eq!(dmg_j.get("totalFrames").as_f64(), 5.0);
-    assert!((dmg_j.get("partialRate").as_f64() - 0.4).abs() < 1e-9);
-    // (10 + 30 + 100 + 100 + 100) / 5 = 68.0
-    assert!((dmg_j.get("meanDamagePct").as_f64() - 68.0).abs() < 1e-9);
+    assert_eq!(dmg_j.get("wholeFrames").as_f64(), 4.0);
+    assert_eq!(dmg_j.get("totalFrames").as_f64(), 6.0);
+    assert!((dmg_j.get("partialRate").as_f64() - (2.0 / 6.0)).abs() < 1e-9);
+    // (10 + 30 + 100 + 100 + 100 + 100) / 6 = 440 / 6
+    assert!((dmg_j.get("meanDamagePct").as_f64() - (440.0 / 6.0)).abs() < 1e-9);
 
     let reasons = dmg_j.get("wholeReasons");
     assert_eq!(reasons.get("mostChanged").as_f64(), 1.0);
     assert_eq!(reasons.get("manyChanged").as_f64(), 1.0);
     assert_eq!(reasons.get("surfaceForcesWhole").as_f64(), 1.0);
     assert_eq!(reasons.get("reordered").as_f64(), 0.0);
+    assert_eq!(reasons.get("layerOrEffect").as_f64(), 1.0);
     assert_eq!(reasons.get("keptBehindOrInit").as_f64(), 0.0);
     assert_eq!(reasons.get("glyphAtlas").as_f64(), 0.0);
     assert_eq!(reasons.get("image").as_f64(), 0.0);

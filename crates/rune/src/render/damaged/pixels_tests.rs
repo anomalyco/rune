@@ -235,3 +235,29 @@ fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_dis
     let near_c = pixel_at(&f3, size.0, 36, 36);
     assert!(near_c[1] > 200 && near_c[2] > 200 && near_c[0] < 20, "near image must update to cyan, got {near_c:?}");
 }
+
+#[test]
+fn empty_atlas_after_invalidate_and_clear_stays_none_after_upload_images() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut images = ImageAtlas::default();
+
+    // 1. Empty atlas invalidated during recovery must stay `DirtyImages::None` before and after upload.
+    images.invalidate();
+    assert_eq!(images.dirty_images(), crate::pixels::DirtyImages::None);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(images.dirty_images(), crate::pixels::DirtyImages::None);
+
+    // 2. Clearing a populated atlas before the renderer has any pages must report `Whole` once,
+    //    then drain cleanly back to `None` inside `upload_images`'s empty-atlas fast path.
+    let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 64, 32, 255]));
+    let _ = images.place(&px, [16.0, 16.0]).expect("place pixels");
+    assert!(images.clear());
+    assert_eq!(images.dirty_images(), crate::pixels::DirtyImages::Whole);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(
+        images.dirty_images(),
+        crate::pixels::DirtyImages::None,
+        "empty-atlas upload_images fast path must clear dirty_whole so views are never trapped on Plan::All",
+    );
+}

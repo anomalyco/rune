@@ -209,9 +209,21 @@ pub fn backdrop_blur_visible(instance: &Instance, viewport: (u32, u32)) -> bool 
     backdrop_blur::plan_region(instance, viewport).is_some()
 }
 
-/// Rows the first glyph atlas page's texture starts with: a window that shows a few labels holds
-/// 512 KiB of it, not 4 MiB. It doubles as its shelves fill, up to `ATLAS_SIZE` (`prepare`).
+/// Minimum rows a glyph atlas page texture starts or shrinks to (512 KiB): secondary pages
+/// start here, `FillPass` pre-builds projections from here up to `ATLAS_SIZE`, and hidden empty
+/// atlas shrinks reclaim page 0 down to this floor.
 pub const ATLAS_START_ROWS: u32 = 256;
+
+/// Initial rows for glyph atlas page 0 on the GPU.
+///
+/// Desktop GPU targets pre-size page 0 to `1024` rows (`2048 × 1024` `R8Unorm` = `2.0 MiB`) so
+/// opening dense code/diff views with monospace, bold, and italic glyphs avoids `256 -> 512 -> 1024`
+/// page-0 reallocations and `rebind_all` storms. Mobile (`ios`, `android`) and `wasm32` keep
+/// `ATLAS_START_ROWS` (`256` rows = `512 KiB`) for tighter memory headroom.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub const ATLAS_PAGE0_START_ROWS: u32 = 1024;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+pub const ATLAS_PAGE0_START_ROWS: u32 = ATLAS_START_ROWS;
 
 /// `RUNE_LOOP_CHECK=2` found a picture that differed from the whole frame's (`pixel_check`), so
 /// the process's exit code is 3.
@@ -339,6 +351,7 @@ macro_rules! def_renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             $vis compact_glyphs_enabled: bool,
             $vis count: u32,
+            $vis span_run_policy: draw::SpanRunPolicy,
             $vis ground: Option<draw::ground::GroundFill>,
             $vis layers: layers::Layers,
             $vis srgb_blend: bool,

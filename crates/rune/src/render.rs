@@ -151,7 +151,7 @@ pub(crate) use warmup::{warm_gpu_made, warm_gpu_then};
 
 pub use rune_core::{Blend, BlendMode};
 #[cfg(test)]
-pub(crate) use rune_render::ATLAS_START_ROWS;
+pub(crate) use rune_render::{ATLAS_PAGE0_START_ROWS, ATLAS_START_ROWS};
 pub use rune_render::CLIP_WGSL;
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]

@@ -230,6 +230,9 @@ pub(in crate::runtime) enum Event<'a> {
     /// A Shift-press keeps the anchor and moves the focus to `focus`, in `far` or the anchor's
     /// text; the drag that follows extends by character.
     Extend { focus: usize, far: Option<Far> },
+    /// Resumes extending a placed selection by `unit` (used when a touch long-press on selectable
+    /// text keeps the finger down and drags past touch slop).
+    ResumeDrag { unit: Unit },
     /// The held press moved the selection's ends to `anchor` and `focus`, the focus in `reach`.
     Drag { anchor: usize, focus: usize, reach: Reach<'a> },
     /// The press ended: released, cancelled, lost, or taken by a draggable row.
@@ -281,6 +284,13 @@ pub(in crate::runtime) fn step(phase: &mut Phase, event: Event<'_>) -> Effects<E
             selection.far = far;
             *phase = Phase::Dragging { selection, unit: Unit::Char };
             Effects::one(Effect::Seal)
+        }
+        Event::ResumeDrag { unit } => {
+            let (Phase::Placed(selection) | Phase::Keyboard(selection) | Phase::Dragging { selection, .. }) = std::mem::take(phase) else {
+                return Effects::none();
+            };
+            *phase = Phase::Dragging { selection, unit };
+            Effects::none()
         }
         Event::Drag { anchor, focus, reach } => {
             if let Phase::Armed { .. } = phase {

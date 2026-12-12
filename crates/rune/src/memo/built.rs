@@ -42,6 +42,12 @@ impl BuiltRc {
         if self.children.has_virtual {
             el.flags.set(ElFlags::HAS_VIRTUAL, true);
         }
+        if self.has_portal {
+            el.flags.set(ElFlags::HAS_PORTAL, true);
+        }
+        if self.has_retained {
+            el.flags.set(ElFlags::HAS_RETAINED, true);
+        }
         el.cold.set_memo(self.clone());
         el
     }
@@ -133,6 +139,12 @@ impl El {
                 if whole && built.reusable {
                     self.cold_mut().expanded_memo = Some(built.clone());
                 }
+            }
+            if built.has_portal {
+                self.flags.set(ElFlags::HAS_PORTAL, true);
+            }
+            if built.has_retained {
+                self.flags.set(ElFlags::HAS_RETAINED, true);
             }
             let shared = Vec::from(Rc::unwrap_or_clone(built.children.clone()).children);
             let own = std::mem::replace(&mut self.children, shared);
@@ -452,6 +464,11 @@ impl Built {
             )
         };
         el.flags.set(ElFlags::HAS_VIRTUAL, el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some());
+        el.flags.set(
+            ElFlags::HAS_PORTAL,
+            el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty())),
+        );
+        el.flags.set(ElFlags::HAS_RETAINED, own_has_retained(&el));
         let root_seal = seal_memo_el(&mut el, scale, wrapped_built.as_deref().map(|b| &b.root), &mut hashes);
         let reusable = shared.reusable && !shared.duplicate_keys && !root_seal.flags.has(SealFlags::NOT_REUSABLE);
         let has_path_bind = shared.has_path_bind || root_seal.flags.has(SealFlags::HAS_PATH_BIND);

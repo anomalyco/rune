@@ -58,6 +58,25 @@ impl OutlineStore {
         self.texels.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>())
     }
 
+    /// Retained CPU heap capacity for the `glyphs` and `hints` lookup tables in bytes.
+    #[inline]
+    pub(crate) fn cpu_table_bytes(&self) -> usize {
+        self.glyphs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(super::Key, Option<super::Glyph>)>() + 1)
+            .saturating_add(
+                self.hints
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<([u32; 11], u32)>() + 1),
+            )
+    }
+
+    /// Total retained CPU heap capacity accounted in `OUTLINE_GAUGE` (texels + lookup tables).
+    #[inline]
+    pub(crate) fn cpu_heap_bytes(&self) -> usize {
+        self.cpu_texel_bytes().saturating_add(self.cpu_table_bytes())
+    }
+
     /// Whether `record` (and optional 3-texel `hint`) are currently readable within live CPU
     /// `texels` (`texel_base..used`, excluding zero-filled row padding).
     #[doc(hidden)]
@@ -238,7 +257,6 @@ pub(super) fn push_texels(
     texel_base: &mut usize,
     used: &mut usize,
     dirty: &mut Option<(usize, usize)>,
-    gauge: &mut procwatch::Lease,
     max_rows: u32,
     texels: &[[u32; 4]],
     relative: bool,
@@ -268,7 +286,6 @@ pub(super) fn push_texels(
                     buf.reserve_exact(target_cap.saturating_sub(buf.len()));
                 }
                 buf.resize(new_len, [0; 4]);
-                gauge.set(buf.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
             }
             buf[at..end].copy_from_slice(texels);
             if relative {
@@ -294,7 +311,6 @@ pub(super) fn push_texels(
                     t[0] += at as u32;
                 }
             }
-            gauge.set(buf.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
         }
     }
     *used = end;

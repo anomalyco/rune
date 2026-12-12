@@ -19,6 +19,7 @@ pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
 pub(crate) mod startup;
+pub(crate) mod touch_selection;
 pub(crate) mod viewport_keyboard;
 pub(crate) mod wasm_worker;
 
@@ -513,7 +514,22 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     let spec_fonts = app.spec.fonts;
     let (spec, mut state, shared, runtime) = app.into_parts(None);
     if let (Some(ds), Some(bytes)) = (&dev_state, restored_dev_state) {
-        ds.restore(&mut state, bytes);
+        if let Some(scope) = runtime.turn_scope {
+            struct ScopeGuard<'a, S: 'static> {
+                state: &'a mut S,
+                scope: crate::app::TurnScope<S>,
+            }
+            impl<S: 'static> Drop for ScopeGuard<'_, S> {
+                fn drop(&mut self) {
+                    self.scope.leave(self.state, None);
+                }
+            }
+            scope.enter(&mut *state, None);
+            let guard = ScopeGuard { state: &mut *state, scope };
+            ds.restore(guard.state, bytes);
+        } else {
+            ds.restore(&mut state, bytes);
+        }
     }
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;
@@ -571,6 +587,51 @@ pub(crate) fn start_web_runtime<S: 'static>(
         rt.track_marks = compositor.is_some();
         (*rt, shared, compositor, on_frame_drawn, spec_fonts)
     }
+}
+
+/// Drains all queued `AppHandle::update` / `update_if` closures from `shared` into `rt`,
+/// returning whether any updates were present.
+pub(crate) fn drain_runtime_updates<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> bool {
+    drain_runtime_updates_checked(rt, shared).0
+}
+
+/// Drains queued `AppHandle::update` / `update_if` closures and returns `(had_updates, any_changed)`
+/// so quiet no-op `update_if` batches never discard real `update_if` stale results.
+pub(crate) fn drain_runtime_updates_checked<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> (bool, bool) {
+    let updates = shared.take_updates();
+    let had_updates = !updates.is_empty();
+    let mut any_changed = false;
+    for update in updates {
+        any_changed |= rt.update_if(update);
+    }
+    (had_updates, any_changed)
+}
+
+/// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on
+/// `target` under `shortcuts.receiving()`, then latches any pending `Tx::wake_after` /
+/// `Tx::wake_at` deadlines onto the runtime clock so they arm `ControlFlow::WaitUntil` before
+/// Frame 0 commits (matching native `Host::resume`'s `drain_startup`).
+pub(crate) fn drain_web_startup_updates<T: ?Sized>(
+    shortcuts: &crate::shortcuts::Guard,
+    target: &mut T,
+    drain_updates: impl FnOnce(&mut T) -> bool,
+    schedule_pending_wakes: impl FnOnce(&mut T),
+) -> bool {
+    shortcuts.drain();
+    let had_updates = {
+        let _receiving = shortcuts.receiving();
+        drain_updates(target)
+    };
+    if had_updates {
+        schedule_pending_wakes(target);
+    }
+    had_updates
 }
 
 /// Chooses the web touch hold policy from whether the browser dispatches live touch
@@ -721,6 +782,9 @@ pub(crate) fn step_resize_redraw(state: &mut ResizeRedraw, event: ResizeRedrawEv
 #[cfg(test)]
 #[path = "web_math_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "web_math_dpr_tests.rs"]
+mod dpr_tests;
 
 #[cfg(test)]
 #[path = "web_startup_tests.rs"]

@@ -1,0 +1,320 @@
+//! Stationary paint stability across fold disclosures:
+//! 1. Detached `keep_on_screen` sticky-header fold collapse and reopen across fractional scales
+//!    and refresh rates: glyph positions stay 0.00 px invariant through settle and trailing frames
+//!    when the header rect never moves (#6619).
+//! 2. Bottom-pinned fractional fold (`56 pt * 1.8125 = 101.5 px`) above a stationary following row
+//!    inside a nested `growth + fold` subtree: glyph positions stay 0.00 px invariant on the commit
+//!    frame (`dt = 0`) and every frame through open and close (#6620).
+//! 3. Bottom-pinned vertical fold above a stationary `InlineImage` (flat and nested): horizontal
+//!    and vertical destination rects stay 0.00 px invariant with zero horizontal resampling across
+//!    every frame (#6620).
+
+use rune::render::{KIND_GLYPH, KIND_IMAGE};
+use rune::{Cx, El, Env, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, col, el, row, text};
+
+fn sticky_fold_view(open: &bool, _: &mut Cx<bool>) -> El {
+    let header = row()
+        .key("hdr")
+        .w_full()
+        .h(28.0)
+        .center_y()
+        .sticky_top(0.0)
+        .child(text("Held"));
+    let fold = col()
+        .key("fold")
+        .w_full()
+        .fold_glide(Spring::new(0.20, 0.0))
+        .child(header)
+        .child(el().h(if *open { 1600.0 } else { 0.0 }));
+    let rows = col()
+        .w_full()
+        .growth(GrowthSpec::default())
+        .child(el().key("before").h(65.0))
+        .child(fold)
+        .child(el().key("after").h(1300.0));
+    col().size(400.0, 820.0).pt(54.0).child(
+        col()
+            .key("v")
+            .size(400.0, 658.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(rows),
+    )
+}
+
+fn live_rect<S: 'static>(r: &Runtime<S>, key: &str) -> [f32; 4] {
+    r.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing live element {key:?}"))
+        .rect
+}
+
+fn glyph_tops<S: 'static>(r: &Runtime<S>) -> Vec<f32> {
+    r.instances
+        .iter()
+        .filter(|i| i.params[1] == KIND_GLYPH)
+        .map(|i| i.rect[1])
+        .collect()
+}
+
+fn kind_rects<S: 'static>(r: &Runtime<S>, kind: f32) -> Vec<[f32; 4]> {
+    r.instances
+        .iter()
+        .filter(|i| i.params[1] == kind)
+        .map(|i| i.rect)
+        .collect()
+}
+
+#[test]
+fn detached_keep_on_screen_sticky_header_glyphs_stay_invariant_through_settle_and_reopen() {
+    let cases = [
+        (1.0_f32, 300.37_f32, 60.0_f64),
+        (1.25, 500.5, 60.0),
+        (1.5, 300.37, 60.0),
+        (1.5, 300.37, 120.0),
+        (1.75, 300.37, 60.0),
+        (1.8125, 300.0, 60.0),
+        (2.0, 300.37, 60.0),
+    ];
+    for (scale, depth, hz) in cases {
+        let dt = 1.0 / hz;
+        let frames = if hz > 90.0 { 120 } else { 70 };
+        let mut r = Runtime::new(true, sticky_fold_view, (400.0, 820.0), Env::new(true, scale));
+        r.frame(0.0);
+        for _ in 0..60 {
+            r.frame(1.0 / 60.0);
+        }
+        r.update(move |_, tx| tx.scroll_to_instant("v", 0.0, depth));
+        for _ in 0..20 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.scroll_at_bottom("v"), Some(false));
+        let y0 = live_rect(&r, "hdr")[1];
+        assert_eq!(y0, 54.0, "scale={scale} depth={depth} hz={hz}: header not stuck at 54 pt");
+        let before = glyph_tops(&r);
+        assert!(!before.is_empty());
+
+        for action in ["close", "reopen"] {
+            r.update(|open, tx| {
+                *open = !*open;
+                tx.keep_on_screen("hdr");
+                tx.animated();
+            });
+            for f in 0..frames {
+                r.frame(if f == 0 { 0.0 } else { dt });
+                assert_eq!(
+                    r.scroll_at_bottom("v"),
+                    Some(false),
+                    "scale={scale} depth={depth} hz={hz} {action} frame {f}: unexpectedly pinned to bottom"
+                );
+                assert_eq!(
+                    live_rect(&r, "hdr")[1],
+                    y0,
+                    "scale={scale} depth={depth} hz={hz} {action} frame {f}: header y moved"
+                );
+                assert_eq!(
+                    glyph_tops(&r),
+                    before,
+                    "scale={scale} depth={depth} hz={hz} {action} frame {f}: stationary sticky header glyphs shifted"
+                );
+            }
+        }
+    }
+}
+
+struct SuffixPage {
+    open: bool,
+    nested: bool,
+    image: Option<Pixels>,
+}
+
+fn fold_col() -> El {
+    col().w_full().fold_glide(Spring::new(0.2, 0.0))
+}
+
+fn suffix_view(s: &SuffixPage, _: &mut Cx<SuffixPage>) -> El {
+    let changing = fold_col()
+        .key("fold")
+        .child(el().h(if s.open { 88.0 } else { 32.0 }));
+    let label = match &s.image {
+        Some(px) => {
+            text("Prefix = img").inline_image(9..12, InlineImage::new(px.clone(), 24.0, 13.25, 2.75))
+        }
+        None => row().w_full().h(28.0).center_y().child(text("Held")),
+    };
+    let suffix = col().w_full().key("suffix").h(96.0).child(label);
+    let stack = || col().w_full().growth(GrowthSpec::default());
+    let rows = stack().child(el().key("history").h(1600.0));
+    let rows = if s.nested {
+        rows.child(
+            fold_col()
+                .key("group")
+                .child(stack().child(changing).child(suffix)),
+        )
+    } else {
+        rows.child(changing).child(suffix)
+    };
+    col()
+        .key("v")
+        .size(400.0, 600.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .child(rows)
+}
+
+fn make_checker_pixels() -> Pixels {
+    let px = Pixels::new();
+    let rgba: Vec<u8> = (0..384)
+        .flat_map(|i| {
+            if i % 2 == 0 {
+                [255u8, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            }
+        })
+        .collect();
+    px.set(24, 16, rgba);
+    px
+}
+
+fn run_pinned_suffix_cycle(scale: f32, image: bool, nested: bool) {
+    let px = image.then(make_checker_pixels);
+    let mut r = Runtime::new(
+        SuffixPage { open: false, nested, image: px },
+        suffix_view,
+        (400.0, 600.0),
+        Env::new(true, scale),
+    );
+    r.frame(0.0);
+    for _ in 0..60 {
+        r.frame(1.0 / 60.0);
+    }
+    assert_eq!(r.scroll_pinned("v"), Some(true));
+    let y0 = live_rect(&r, "suffix")[1];
+    assert!(
+        (y0 - 504.0).abs() < 1e-3,
+        "scale={scale} image={image} nested={nested}: expected suffix y=504, got {y0}"
+    );
+    let kind = if image { KIND_IMAGE } else { KIND_GLYPH };
+    let before = kind_rects(&r, kind);
+    assert!(!before.is_empty(), "scale={scale} image={image} nested={nested}: expected painted instances");
+    if image && (scale - 1.0).abs() < 1e-5 {
+        assert_eq!(
+            before[0][0],
+            before[0][0].round(),
+            "scale=1.0 nested={nested}: resting inline image x must be pixel-snapped: {:?}",
+            before[0]
+        );
+    }
+    r.frame(0.0);
+    assert_eq!(kind_rects(&r, kind), before);
+
+    for (phase, open) in [("open", true), ("close", false)] {
+        r.update(move |s, tx| {
+            s.open = open;
+            tx.animated();
+        });
+        for f in 0..=100 {
+            r.frame(if f == 0 { 0.0 } else { 1.0 / 120.0 });
+            assert_eq!(
+                r.scroll_pinned("v"),
+                Some(true),
+                "scale={scale} image={image} nested={nested} {phase} frame {f}: lost bottom pin"
+            );
+            let y = live_rect(&r, "suffix")[1];
+            assert!(
+                (y - y0).abs() <= 1e-3,
+                "scale={scale} image={image} nested={nested} {phase} frame {f}: suffix moved {y0} -> {y}"
+            );
+            assert_eq!(
+                kind_rects(&r, kind),
+                before,
+                "scale={scale} image={image} nested={nested} {phase} frame {f}: stationary suffix paint shifted"
+            );
+        }
+    }
+}
+
+#[test]
+fn bottom_pinned_nested_growth_fold_text_stays_invariant_at_fractional_scales() {
+    for scale in [1.0_f32, 1.25, 1.5, 1.8125] {
+        for nested in [false, true] {
+            run_pinned_suffix_cycle(scale, false, nested);
+        }
+    }
+}
+
+#[test]
+fn bottom_pinned_vertical_fold_inline_image_keeps_horizontal_and_vertical_snap() {
+    for scale in [1.0_f32, 1.25, 1.8125] {
+        for nested in [false, true] {
+            run_pinned_suffix_cycle(scale, true, nested);
+        }
+    }
+}
+
+#[test]
+fn horizontal_scroll_inline_image_glides_subpixel_on_x_and_keeps_y_snapped() {
+    fn hscroll_view(px: &Pixels, _: &mut Cx<Pixels>) -> El {
+        col().key("strip").size(300.0, 80.0).scroll_x().child(
+            row()
+                .w(900.0)
+                .h(80.0)
+                .pl(80.0)
+                .center_y()
+                .child(
+                    text("Prefix = img")
+                        .inline_image(9..12, InlineImage::new(px.clone(), 24.0, 13.25, 2.75)),
+                ),
+        )
+    }
+
+    let mut r = Runtime::new(
+        make_checker_pixels(),
+        hscroll_view,
+        (300.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    r.frame(0.0);
+    for _ in 0..30 {
+        r.frame(1.0 / 60.0);
+    }
+    let before = kind_rects(&r, KIND_IMAGE);
+    assert_eq!(before.len(), 1, "expected one inline image");
+    let img0 = before[0];
+    assert_eq!(img0[0], img0[0].round(), "resting x must be integer-snapped: {img0:?}");
+    assert_eq!(img0[1], img0[1].round(), "resting y must be integer-snapped: {img0:?}");
+    assert_eq!((img0[2], img0[3]), (24.0, 16.0), "native size preserved at rest: {img0:?}");
+
+    r.update(|_, tx| tx.scroll_to("strip", 60.0, 0.0));
+    let mut saw_fractional_x = false;
+    let mut prev_x = img0[0];
+    for f in 0..180 {
+        r.frame(if f == 0 { 0.0 } else { 1.0 / 120.0 });
+        let cur = kind_rects(&r, KIND_IMAGE);
+        assert_eq!(cur.len(), 1, "frame {f}: expected inline image");
+        let img = cur[0];
+        assert_eq!(img[1], img0[1], "frame {f}: y shifted during horizontal scroll: {img:?}");
+        assert_eq!((img[2], img[3]), (24.0, 16.0), "frame {f}: size changed during horizontal scroll: {img:?}");
+        assert!(
+            img[0] <= prev_x + 1e-3,
+            "frame {f}: horizontal scroll jumped backward ({prev_x} -> {})",
+            img[0]
+        );
+        if (img[0] - img[0].round()).abs() > 1e-3 {
+            saw_fractional_x = true;
+        }
+        prev_x = img[0];
+    }
+    assert!(
+        saw_fractional_x,
+        "expected inline image to glide through fractional horizontal positions while scrolling"
+    );
+    let after = kind_rects(&r, KIND_IMAGE)[0];
+    assert_eq!(after[0], after[0].round(), "settled x must land on integer grid: {after:?}");
+    assert!(
+        (after[0] - (img0[0] - 60.0)).abs() <= 1e-3,
+        "settled x mismatch: expected {}, got {}",
+        img0[0] - 60.0,
+        after[0]
+    );
+}

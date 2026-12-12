@@ -108,7 +108,7 @@ impl Old {
 
 fn drive(requests: &mut Requests, input: Input) -> Placement {
     let anchor = |v: &str, p: &str, header: Option<&str>| Keep { path: p.into(), viewport: v.into(), was: 7.0, virtual_row: None,
-        hold: header.map(|h| Hold { path: h.into(), inset: 1.0 }), fallbacks: Vec::new(), explicit: false };
+        hold: header.map(|h| Hold { path: h.into(), inset: 1.0, just_finished_give: false }), fallbacks: Vec::new(), explicit: false };
     let effects = match input {
         CaptureKey { viewport, virtualized, header } => requests.step(Event::Arrive(Request::Capture(Keep { virtual_row:
             virtualized.then(|| ("list".into(), "row".into(), 3.0)), ..anchor(viewport, "item", header) }))),

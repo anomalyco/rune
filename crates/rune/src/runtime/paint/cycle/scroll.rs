@@ -486,7 +486,7 @@ impl RuntimeCore {
         let lists = self.node_lists();
         let slots = &self.paint.keep.cycles.scrolls;
         let track_slots = &self.paint.keep.cycles.track_slots;
-        let scale_f64 = f64::from(self.env.scale * self.zoom());
+        let scale_f64 = f64::from(self.env.scale);
         let land_wheels = !self.wheel_glides();
         let commit_gen = self.commit.commit_gen();
         let mut steps = Vec::with_capacity(slots.len());

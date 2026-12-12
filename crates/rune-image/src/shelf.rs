@@ -64,6 +64,10 @@ pub struct ImagePage {
     pub(crate) resized: bool,
     /// Whether this page's current live slots have been uploaded to a GPU texture.
     pub(crate) gpu_uploaded: bool,
+    /// Whether this page has a pre-uploaded GPU texture (standalone, block, or shared tail) waiting
+    /// to be adopted by the renderer with `dirty == None`, so partial-damage planning still
+    /// invalidates quads sampling this page.
+    pub(crate) pending_adopt: bool,
     /// Dedup flag indicating this page index is already queued in `ImageAtlas::dirty_pages`.
     pub(crate) dirty_queued: bool,
     /// `with_gpu_only(true)` decoded buffers copied into `self.data` while in `Backing::Cpu`
@@ -307,6 +311,7 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            pending_adopt: false,
             dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
@@ -345,6 +350,7 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            pending_adopt: false,
             dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
@@ -386,6 +392,7 @@ impl ImagePage {
             full_upload: !pre_uploaded,
             resized: false,
             gpu_uploaded: pre_uploaded,
+            pending_adopt: pre_uploaded,
             dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
@@ -570,6 +577,7 @@ impl ImagePage {
         self.full_upload = false;
         self.resized = false;
         self.gpu_uploaded = false;
+        self.pending_adopt = false;
         self.deferred_gpu_only_releases = Vec::new();
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();

@@ -90,6 +90,17 @@ impl RuntimeCore {
         self.motion.arm_loop_wake(wake, at);
     }
 
+    /// Wakes for a discrete hard-blink caret toggle at logical clock `due` without marking
+    /// `cycles.mixed`, so quiet loop frames and `loop_step` continue running while `clock < due`
+    /// and decline to an ordinary frame once `due` arrives.
+    pub(in crate::runtime) fn wake_for_caret_blink(&mut self, due: f64) {
+        if !self.frame.live.visible() || self.time_scale <= 0.0 {
+            return;
+        }
+        let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
+        self.motion.arm_loop_wake(due, at);
+    }
+
     /// Wakes for one frame at clock time `due` and draws nothing before it, as a delayed start
     /// does: an instant scroll's hover hold asks for the frame it lets go on this way, so a
     /// resting window draws no frame while the hold waits.
@@ -391,11 +402,7 @@ impl RuntimeCore {
         }
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
-        self.motion.launches_mut().update_placeholder_clearance(
-            &self.tree.node_index,
-            &self.paint.drawn,
-            self.t,
-        );
+        self.step_placeholder_clearance();
         animating |= build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);

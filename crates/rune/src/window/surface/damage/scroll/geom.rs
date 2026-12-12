@@ -42,26 +42,156 @@ pub(super) fn is_scroll_safe_layer(inst: &Instance) -> bool {
         && all_finite(inst.fill)
 }
 
-/// Validates every instance in `instances` for GPU scroll-blit safety and balanced layer scopes.
-/// Returns `Some(has_layers)` when safe, or `None` on any hazard (`BackdropBlur`, `Effect`,
-/// unknown kind, non-in-place layer, unbalanced layer markers, or non-finite geometry).
-pub(super) fn validate_stream(instances: &[Instance]) -> Option<bool> {
+/// Expands an axis-aligned instance's `rect ∩ clip` outward by `pad + 1.0` device pixels, clamped
+/// to `size`. Returns `None` on non-finite geometry or negative padding, `Some(None)` when empty.
+#[inline]
+fn hazard_expanded_bounds(inst: &Instance, pad: f32, size: (u32, u32)) -> Option<Option<[u32; 4]>> {
+    if !all_finite(inst.rect) || !all_finite(inst.clip) || !pad.is_finite() || pad < 0.0 {
+        return None;
+    }
+    let x0 = inst.rect[0].max(inst.clip[0]);
+    let y0 = inst.rect[1].max(inst.clip[1]);
+    let x1 = (inst.rect[0] + inst.rect[2]).min(inst.clip[2]);
+    let y1 = (inst.rect[1] + inst.rect[3]).min(inst.clip[3]);
+    if !(x1 > x0 && y1 > y0) {
+        return Some(None);
+    }
+    let m = pad + 1.0;
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let rx0 = (x0 - m).floor().clamp(0.0, w) as u32;
+    let ry0 = (y0 - m).floor().clamp(0.0, h) as u32;
+    let rx1 = (x1 + m).ceil().clamp(0.0, w) as u32;
+    let ry1 = (y1 + m).ceil().clamp(0.0, h) as u32;
+    Some((rx1 > rx0 && ry1 > ry0).then_some([rx0, ry0, rx1, ry1]))
+}
+
+/// Whether `inst` is an axis-aligned non-scroll-safe `Kind::Layer` (plain blur, `LAYER_MASK_PARAM`,
+/// or `LAYER_FADE_STOPS_PARAM`) whose footprint can be conservatively bounded in screen space when
+/// it sits completely inside the unchanged `prefix` or `suffix` and stays disjoint from the scroll
+/// blit and dirty rects.
+#[inline]
+fn edge_disjoint_layer_pad(inst: &Instance) -> Option<f32> {
+    if inst.kind() != Some(Kind::Layer)
+        || inst.is_affine_layer()
+        || inst.is_perspective_layer()
+        || inst.border[1] != 0.0
+        || !inst.params[2].is_finite()
+        || inst.params[2] < 0.0
+        || !all_finite(inst.rect)
+        || !all_finite(inst.clip)
+        || !all_finite(inst.radii)
+        || !all_finite(inst.fill)
+    {
+        return None;
+    }
+    if !(inst.params[3] == 0.0
+        || inst.params[3] == 1.0
+        || inst.params[3] == crate::render::LAYER_MASK_PARAM
+        || inst.params[3] == crate::render::LAYER_FADE_STOPS_PARAM)
+    {
+        return None;
+    }
+    Some((3.0 * inst.params[2]).ceil() + 2.0)
+}
+
+#[inline]
+fn overlaps_any(r: [u32; 4], regions: &[[u32; 4]]) -> bool {
+    regions.iter().any(|&reg| intersect_rect(r, reg).is_some())
+}
+
+#[inline]
+fn expand_rect_clamped(r: [u32; 4], pad: f32, size: (u32, u32)) -> [u32; 4] {
+    let m = pad.max(0.0).ceil() as u32;
+    [
+        r[0].saturating_sub(m),
+        r[1].saturating_sub(m),
+        r[2].saturating_add(m).min(size.0),
+        r[3].saturating_add(m).min(size.1),
+    ]
+}
+
+/// Validates `instances` for GPU scroll-blit safety and balanced layer scopes, scoping strict
+/// scroll-safe layer / backdrop-blur rejection to the active differing middle slice and scopes
+/// overlapping `active` (`join(init_dst, init_src)`).
+///
+/// Self-contained, axis-aligned unchanged edge hazards (`BackdropBlur`, `LAYER_MASK_PARAM`,
+/// `LAYER_FADE_STOPS_PARAM`, or blurred layers sitting strictly inside `0..prefix` or
+/// `suffix_start..instances.len()` and disjoint from `active`) are admitted and flagged via the
+/// second tuple element so [`disjoint_edge_hazards_clear`] verifies them against final dirty rects.
+pub(super) fn validate_stream(
+    instances: &[Instance],
+    active: [u32; 4],
+    size: (u32, u32),
+    prefix: usize,
+    suffix_start: usize,
+) -> Option<(bool, bool)> {
     let mut depth = 0usize;
     let mut has_layers = false;
-    for inst in instances {
+    let mut has_edge_hazards = false;
+    let mut disjoint_layer: Option<(usize, bool, f32)> = None;
+    let active_slice = [active];
+
+    for (idx, inst) in instances.iter().enumerate() {
+        if idx == prefix && disjoint_layer.is_some() {
+            return None;
+        }
+        let in_edge = idx < prefix || idx >= suffix_start;
         match inst.kind() {
             Some(Kind::Layer) => {
-                if !is_scroll_safe_layer(inst) {
+                if let Some((open_depth, was_prefix, outer_pad)) = disjoint_layer {
+                    let pad = edge_disjoint_layer_pad(inst)?;
+                    let total_pad = outer_pad + pad;
+                    if let Some(b) = hazard_expanded_bounds(inst, total_pad, size)?
+                        && overlaps_any(b, &active_slice)
+                    {
+                        return None;
+                    }
+                    disjoint_layer = Some((open_depth, was_prefix, total_pad));
+                    depth += 1;
+                    has_layers = true;
+                } else if is_scroll_safe_layer(inst) {
+                    depth += 1;
+                    has_layers = true;
+                } else if in_edge {
+                    let pad = edge_disjoint_layer_pad(inst)?;
+                    if let Some(b) = hazard_expanded_bounds(inst, pad, size)?
+                        && overlaps_any(b, &active_slice)
+                    {
+                        return None;
+                    }
+                    disjoint_layer = Some((depth, idx < prefix, pad));
+                    has_edge_hazards = true;
+                    depth += 1;
+                    has_layers = true;
+                } else {
                     return None;
                 }
-                depth += 1;
-                has_layers = true;
             }
             Some(Kind::LayerEnd) => {
                 depth = depth.checked_sub(1)?;
                 has_layers = true;
+                if let Some((open_depth, was_prefix, _)) = disjoint_layer
+                    && open_depth == depth
+                {
+                    if was_prefix != (idx < prefix) {
+                        return None;
+                    }
+                    disjoint_layer = None;
+                }
             }
-            Some(Kind::BackdropBlur | Kind::Effect) | None => return None,
+            Some(Kind::BackdropBlur) => {
+                if !in_edge || !inst.params[0].is_finite() || inst.params[0] < 0.0 {
+                    return None;
+                }
+                let pad = (3.0 * inst.params[0]).ceil() + 2.0;
+                if let Some(b) = hazard_expanded_bounds(inst, pad, size)?
+                    && overlaps_any(b, &active_slice)
+                {
+                    return None;
+                }
+                has_edge_hazards = true;
+            }
+            Some(Kind::Effect) | None => return None,
             Some(kind) => {
                 if !all_finite(inst.rect) || !all_finite(inst.clip) {
                     return None;
@@ -69,10 +199,89 @@ pub(super) fn validate_stream(instances: &[Instance]) -> Option<bool> {
                 if matches!(kind, Kind::Rect | Kind::Shadow) && !all_finite(inst.uv) {
                     return None;
                 }
+                if let Some((_, _, blur_pad)) = disjoint_layer
+                    && let Some(b) = bounds(inst, size)
+                    && overlaps_any(expand_rect_clamped(b, blur_pad, size), &active_slice)
+                {
+                    return None;
+                }
             }
         }
     }
-    (depth == 0).then_some(has_layers)
+    (depth == 0 && disjoint_layer.is_none()).then_some((has_layers, has_edge_hazards))
+}
+
+/// Verifies every unchanged edge `BackdropBlur` or non-scroll-safe `Kind::Layer` (and its
+/// children, expanded by any enclosing blur filter radius) in `0..prefix` and
+/// `suffix_start..instances.len()` stays strictly disjoint from all `regions` (final `draw_xy`,
+/// `dst_rect`, and `src_rect`).
+pub(super) fn disjoint_edge_hazards_clear(
+    instances: &[Instance],
+    regions: &[[u32; 4]],
+    size: (u32, u32),
+    prefix: usize,
+    suffix_start: usize,
+) -> bool {
+    if regions.is_empty() {
+        return true;
+    }
+    for slice in [&instances[..prefix], &instances[suffix_start..]] {
+        let mut depth = 0usize;
+        let mut disjoint_depth: Option<(usize, f32)> = None;
+        for inst in slice {
+            match inst.kind() {
+                Some(Kind::Layer) => {
+                    if disjoint_depth.is_some() || !is_scroll_safe_layer(inst) {
+                        let Some(pad) = edge_disjoint_layer_pad(inst) else {
+                            return false;
+                        };
+                        let total_pad = disjoint_depth.map_or(pad, |(_, outer)| outer + pad);
+                        let Some(maybe_b) = hazard_expanded_bounds(inst, total_pad, size) else {
+                            return false;
+                        };
+                        if maybe_b.is_some_and(|b| overlaps_any(b, regions)) {
+                            return false;
+                        }
+                        disjoint_depth = Some(match disjoint_depth {
+                            Some((d, _)) => (d, total_pad),
+                            None => (depth, total_pad),
+                        });
+                    }
+                    depth += 1;
+                }
+                Some(Kind::LayerEnd) => {
+                    let Some(next) = depth.checked_sub(1) else {
+                        return false;
+                    };
+                    depth = next;
+                    if let Some((d, _)) = disjoint_depth
+                        && d == depth
+                    {
+                        disjoint_depth = None;
+                    }
+                }
+                Some(Kind::BackdropBlur) => {
+                    let pad = (3.0 * inst.params[0].max(0.0)).ceil() + 2.0;
+                    let Some(maybe_b) = hazard_expanded_bounds(inst, pad, size) else {
+                        return false;
+                    };
+                    if maybe_b.is_some_and(|b| overlaps_any(b, regions)) {
+                        return false;
+                    }
+                }
+                Some(_) => {
+                    if let Some((_, blur_pad)) = disjoint_depth
+                        && let Some(b) = bounds(inst, size)
+                        && overlaps_any(expand_rect_clamped(b, blur_pad, size), regions)
+                    {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Translation axis mode for voter bucketing.

@@ -355,6 +355,7 @@ impl RuntimeCore {
             win_end,
             (custom_limit_raw, custom_suffix_floor),
             (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end),
+            &mut proof_compared,
         );
         prefix_has_layers |= interior_has_layers;
 
@@ -512,6 +513,106 @@ impl RuntimeCore {
         }
 
         total_len - suffix_frontier
+    }
+
+    /// Whether `SELF_LAYER` container node `i` (previously `o`) is a balanced, pointwise in-place
+    /// layer scope whose opening `Kind::Layer` slice matches `k.instances` bit-for-bit, allowing
+    /// interior span certification to descend into its children.
+    ///
+    /// Fails closed on unbalanced `Kind::Layer`/`Kind::LayerEnd`, non-in-place blur/turn/transform
+    /// or custom shader/mask layers, `Effect`/`BackdropBlur`, or mismatched opening bytes.
+    pub(super) fn self_layer_descent_ok(
+        &self,
+        i: usize,
+        o: usize,
+        first_child: usize,
+        tree_order: bool,
+    ) -> Option<(usize, u64)> {
+        let k = &self.paint.keep;
+        let (now, was) = (k.recs[i], k.prev[o]);
+        let (open_start, was_open_start) = (now.inst[0] as usize, was.inst[0] as usize);
+        let (now_end, was_end) = (now.inst[1] as usize, was.inst[1] as usize);
+        let child_inst0 = k.recs[first_child].inst[0] as usize;
+        if open_start != was_open_start
+            || child_inst0 <= open_start
+            || child_inst0 > now_end
+            || now_end > self.instances.len()
+            || was_end > k.instances.len()
+            || child_inst0 > was_end
+        {
+            return None;
+        }
+        // Confirm `o`'s first child in the previous frame also started at `child_inst0`, so `was`
+        // could not have opened extra `Kind::Layer` markers past `open_start..child_inst0`.
+        let prev_first_child_ok = if k.old[first_child] != NONE {
+            let co = k.old[first_child] as usize;
+            k.prev.get(co).is_some_and(|wfc| {
+                wfc.up != 0
+                    && co >= wfc.up as usize
+                    && co - wfc.up as usize == o
+                    && wfc.inst[0] as usize == child_inst0
+            })
+        } else if !tree_order {
+            k.prev
+                .get(o + 1)
+                .is_some_and(|wfc| wfc.up == 1 && wfc.inst[0] as usize == child_inst0)
+        } else {
+            false
+        };
+        if !prev_first_child_ok {
+            return None;
+        }
+        let open_len = child_inst0 - open_start;
+        if open_len > MAX_ANCESTOR_BOX_INSTANCES {
+            return None;
+        }
+        let cur_open = &self.instances[open_start..child_inst0];
+        let prev_open = &k.instances[open_start..child_inst0];
+        let mut opened_layers = 0usize;
+        for inst in cur_open {
+            match inst.kind() {
+                Some(crate::render::Kind::Layer) => {
+                    if !inst.params[2].is_finite()
+                        || inst.params[2] > 0.0
+                        || inst.border[1] != 0.0
+                        || inst.is_affine_layer()
+                        || inst.is_perspective_layer()
+                        || !(inst.params[3] == 0.0
+                            || inst.params[3] == 1.0
+                            || inst.params[3] == crate::render::LAYER_FADE_STOPS_PARAM)
+                    {
+                        return None;
+                    }
+                    opened_layers += 1;
+                }
+                Some(
+                    crate::render::Kind::LayerEnd
+                    | crate::render::Kind::Effect
+                    | crate::render::Kind::BackdropBlur,
+                )
+                | None => return None,
+                Some(_) => {}
+            }
+        }
+        if opened_layers == 0
+            || now_end.saturating_sub(child_inst0) < opened_layers
+            || was_end.saturating_sub(child_inst0) < opened_layers
+        {
+            return None;
+        }
+        if !self.instances[now_end - opened_layers..now_end]
+            .iter()
+            .all(|q| q.kind() == Some(crate::render::Kind::LayerEnd))
+            || !k.instances[was_end - opened_layers..was_end]
+                .iter()
+                .all(|q| q.kind() == Some(crate::render::Kind::LayerEnd))
+        {
+            return None;
+        }
+        if !crate::render::upload::same(cur_open, prev_open) {
+            return None;
+        }
+        Some((opened_layers, open_len as u64))
     }
 
     pub(super) fn subtree_is_unshifted_keep_copy(

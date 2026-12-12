@@ -74,6 +74,7 @@ impl Markdown {
             current_block_key: RefCell::new("b0".into()),
             current_top_block: Cell::new(0),
             doc_id: None,
+            fence_doc: None,
             code_frame,
             flow: Cell::default(),
             settled_greedy_tail: false,

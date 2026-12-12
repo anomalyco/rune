@@ -12,6 +12,7 @@ use crate::slots::{Slot, Slots};
 mod allocate;
 mod blocks;
 mod budget;
+mod dirty;
 mod hold;
 mod index;
 mod lifecycle;
@@ -21,8 +22,8 @@ mod upload;
 
 pub use blocks::BlockUpload;
 pub use crate::shelf::ImagePage;
+pub use dirty::{DirtyAtlasRect, DirtyImages};
 pub use standalone::StandaloneUpload;
-pub use upload::{DirtyAtlasRect, DirtyImages};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
@@ -139,6 +140,9 @@ pub struct ImageAtlas {
     layout_gen: u64,
     /// Page indices whose content, binding, or active state changed since the last GPU upload.
     pub(super) dirty_pages: Vec<usize>,
+    /// Set whenever a page is evicted, dropped, reset, or the whole atlas is invalidated/cleared,
+    /// cleared on `take_dirty_pages`, forcing [`Self::dirty_images`] to return `DirtyImages::Whole`.
+    pub(super) dirty_whole: bool,
     /// Monotonic epoch bumped whenever any page is marked dirty.
     pub(super) dirty_epoch: u64,
     /// Monotonic epoch bumped on `invalidate()`, `clear()`, or full-sync transitions.

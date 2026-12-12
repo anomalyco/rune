@@ -62,6 +62,19 @@ impl TouchedSlots {
         }
     }
 
+    fn clear_keeping_capacity(&mut self) {
+        self.row_at_y.clear();
+        self.rows.clear();
+    }
+
+    fn trim_unused(&mut self) {
+        if self.rows.is_empty() && (self.row_at_y.capacity() > 0 || self.rows.capacity() > 0) {
+            self.row_at_y = Vec::new();
+            self.rows = Vec::new();
+            self.gauge.set(0);
+        }
+    }
+
     #[inline]
     fn bit(&mut self, x: u16, y: u16) -> (&mut u64, u64) {
         let row = usize::from(self.row_at_y[usize::from(y)]);
@@ -81,6 +94,8 @@ pub(super) struct Shelf {
     pub(super) age: u64,
     // Unique slots plus bounded estimates for runs without slot identities.
     pub(super) live_texels: u32,
+    /// Previous frame's `live_texels` so mid-frame eviction prefers colder pages over active UI chrome.
+    prev_live_texels: u32,
     packed_texels: u32,
 }
 
@@ -96,12 +111,33 @@ impl Shelf {
             evicted: false,
             age,
             live_texels: 0,
+            prev_live_texels: 0,
             packed_texels: 0,
         }
     }
 
     pub(super) fn reset(&mut self, age: u64) {
         *self = Self::new(age);
+    }
+
+    pub(super) fn reset_keeping_capacity(&mut self, age: u64) {
+        self.touched.clear_keeping_capacity();
+        self.x = 1;
+        self.y = 1;
+        self.h = 0;
+        self.used = Use::Idle;
+        self.full = false;
+        self.evicted = false;
+        self.age = age;
+        self.live_texels = 0;
+        self.prev_live_texels = 0;
+        self.packed_texels = 0;
+    }
+
+    pub(super) fn trim_unused(&mut self) {
+        if !self.non_empty() {
+            self.touched.trim_unused();
+        }
     }
 
     pub(super) fn non_empty(&self) -> bool {
@@ -165,6 +201,7 @@ impl Shelf {
     }
 
     pub(super) fn end_frame(&mut self) {
+        self.prev_live_texels = self.live_texels;
         self.used = match self.used {
             Use::ThisFrame => Use::LastFrame,
             Use::Idle | Use::LastFrame => Use::Idle,
@@ -250,24 +287,25 @@ impl Atlas {
             self.icons.retain(|_, v| v.is_some());
         }
         self.clock += 1;
+        self.page_clock += 1;
         self.resets += 1;
         let age = self.clock;
         let next_gen = self.alloc_page_gen();
         if page == 0 {
             self.dirty = None;
             self.dirty_rect = None;
-            self.shelf.reset(age);
+            self.shelf.reset_keeping_capacity(age);
             self.shelf.evicted = true;
-            self.sparse.clear_and_free();
+            self.sparse.clear_keeping_capacity();
             self.page0_gen = next_gen;
             self.page0_rev = 0;
             self.page0_drained_rev = 0;
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             p.dirty = None;
             p.dirty_rect = None;
-            p.shelf.reset(age);
+            p.shelf.reset_keeping_capacity(age);
             p.shelf.evicted = true;
-            p.sparse.clear_and_free();
+            p.sparse.clear_keeping_capacity();
             p.epoch = next_gen;
             p.content_rev = 0;
             p.drained_rev = 0;
@@ -290,17 +328,18 @@ impl Atlas {
         let total_live: u64 = (0..total)
             .map(|p| u64::from(self.shelf(p).live_texels))
             .sum();
+        let steady = self.steady_pages();
         let half_page = (ATLAS_SIZE * ATLAS_SIZE / 2) as u64;
-        let needed = ((total_live / half_page) as usize + MAX_STEADY_PAGES)
-            .clamp(MAX_STEADY_PAGES, MAX_OVERFLOW_PAGES);
+        let needed = ((total_live / half_page) as usize + steady)
+            .clamp(steady, MAX_OVERFLOW_PAGES);
         let full_count = (0..total).filter(|&p| self.shelf(p).full).count();
         if full_count >= needed || total > needed {
             let keep = needed.min(total);
-            if let Some(oldest) = (0..keep)
+            if let Some(victim) = (0..keep)
                 .filter(|&p| self.shelf(p).full && (pinned_mask & (1u32 << p.min(31))) == 0)
-                .min_by_key(|&p| self.shelf(p).age)
+                .min_by_key(|&p| (self.shelf(p).live_texels, self.shelf(p).age))
             {
-                self.evict_page(oldest);
+                self.evict_page(victim);
             }
             for p in keep..total {
                 if (pinned_mask & (1u32 << p.min(31))) == 0 && self.shelf(p).non_empty() {
@@ -376,14 +415,14 @@ impl Atlas {
             let (x, y) = self.shelf_mut(p).alloc(w, h).unwrap();
             return Some((p, x, y));
         }
-        // Once we have the steady-state page pair, recycle the oldest page not touched this frame.
-        if total >= MAX_STEADY_PAGES
+        // Once we have the steady-state page set, recycle the coldest page not touched this frame.
+        if total >= self.steady_pages()
             && let Some(p) = (0..total)
                 .filter(|&p| {
                     let s = self.shelf(p);
                     s.used != Use::ThisFrame && s.non_empty()
                 })
-                .min_by_key(|&p| self.shelf(p).age)
+                .min_by_key(|&p| (self.shelf(p).prev_live_texels, self.shelf(p).age))
         {
             self.evict_page(p);
             let (x, y) = self.shelf_mut(p).alloc(w, h).unwrap();
@@ -391,6 +430,7 @@ impl Atlas {
         }
         if total < MAX_OVERFLOW_PAGES {
             self.clock += 1;
+            self.page_clock += 1;
             let epoch = self.alloc_page_gen();
             let mut page = AtlasPage::new(self.clock, epoch);
             let (x, y) = page.shelf.alloc(w, h).unwrap();

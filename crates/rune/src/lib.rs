@@ -205,7 +205,7 @@ pub use image::{
     ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
     LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterInfo, RgbaError,
     SanitizedSvg, SurfaceFit, SurfacePlace, SvgDiagnostic, SvgDiagnosticKind, SvgLimits,
-    admit_icon_svg, probe_raster, sanitize_svg,
+    admit_icon_svg, probe_raster, raster_rgba_cover, sanitize_svg,
 };
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
@@ -289,6 +289,7 @@ pub use platform::macos::{appearance as macos_appearance, panel_bridge as macos_
 pub use platform::preferences::{
     Appearance, SystemContrast, last_appearance, leave_preferences_to_app,
 };
+pub use platform::promote_launch_qos;
 #[doc(hidden)]
 pub use platform::scroll_bars::current_runtime_id;
 pub use platform::scroll_bars::{
@@ -333,8 +334,8 @@ pub use print::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
 pub use quit::{
-    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, orderly_exit, quit_reason, quitting,
-    session_ending,
+    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
+    quit_reason, quitting, session_ending,
 };
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{
@@ -436,7 +437,7 @@ pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{
     ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
     DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
-    LazyFont, LineHeightMode, LineLayout, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
+    LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
     SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight,
 };

@@ -325,7 +325,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         self.rt.set_live_visible(false);
         let _ = self.sync_rect(canvas, pointer, env.scale);
         if let Some(setup) = self.setup.take() {
-            setup(&mut self.rt.state, wake);
+            self.rt.in_turn_scope(|rt| setup(&mut rt.state, wake));
         }
         if let Some(mut on_created) = self.on_created.take() {
             on_created(OverlayCreated { window_number: None, capabilities: caps });
@@ -458,8 +458,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
 
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let (core, mut driver) = self.rt.split_mut();
-        f(core, &mut driver);
+        self.rt.with_scoped_driver(|core, driver| f(core, driver));
     }
 
     fn close_now(&mut self) {

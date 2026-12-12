@@ -28,6 +28,7 @@ impl ImageAtlas {
             page.reset_shelves();
             let (x, y) = page.allocate(w, h).unwrap();
             self.rebuild_budget_indices();
+            self.dirty_whole = true;
             self.mark_page_dirty(i);
             return Some((i, x, y));
         }
@@ -44,6 +45,7 @@ impl ImageAtlas {
             self.pages[i] = ImagePage::new(w, h, retain_cpu);
             let (x, y) = self.pages[i].allocate(w, h).unwrap();
             self.rebuild_budget_indices();
+            self.dirty_whole = true;
             self.mark_page_dirty(i);
             return Some((i, x, y));
         }

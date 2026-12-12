@@ -29,6 +29,7 @@ impl Renderer {
                 copy_dst,
             },
             None,
+            false,
         );
     }
 
@@ -39,6 +40,7 @@ impl Renderer {
         rects: &[[u32; 4]],
         target: DamageTarget,
         precomputed_pixels: Option<u64>,
+        scroll_blit: bool,
     ) {
         let DamageTarget {
             clear,
@@ -68,15 +70,19 @@ impl Renderer {
             needs_blit,
         };
         let policy = d.policy;
-        let armed_pixels =
-            if !policy.exceeds_cap_for(size, format) && policy.gates_target_for(size, format) {
+        let event = if scroll_blit {
+            RetainedEvent::ArmScroll { spec }
+        } else {
+            let armed_pixels = if !policy.exceeds_cap_for(size, format)
+                && policy.gates_small_area_for(size, format)
+            {
                 precomputed_pixels.unwrap_or_else(|| armed_rect_pixels(rects, size))
             } else {
                 0
             };
-        let (effect, retired) = d
-            .retained
-            .step_with_policy(RetainedEvent::Arm { spec, armed_pixels }, policy);
+            RetainedEvent::Arm { spec, armed_pixels }
+        };
+        let (effect, retired) = d.retained.step_with_policy(event, policy);
         if effect == RetainedEffect::None {
             d.armed.clear();
             d.loop_armed = false;
@@ -249,6 +255,24 @@ impl Renderer {
         format: wgpu::TextureFormat,
         copy_dst: bool,
     ) {
+        self.arm_damage_culled_inner(
+            device, queue, instances, rects, clear, size, format, copy_dst, false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arm_damage_culled_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        rects: &[[u32; 4]],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        copy_dst: bool,
+        scroll_blit: bool,
+    ) {
         let target = DamageTarget {
             clear,
             size,
@@ -261,12 +285,12 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         let gate_cap = policy.exceeds_cap_for(size, format);
-        let gate_pixels = (!gate_cap && policy.gates_target_for(size, format))
+        let gate_pixels = (!scroll_blit && !gate_cap && policy.gates_small_area_for(size, format))
             .then(|| armed_rect_pixels(rects, size));
         let gate_skip =
             gate_cap || gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
         if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || gate_skip {
-            self.arm_damage_target(device, queue, rects, target, gate_pixels);
+            self.arm_damage_target(device, queue, rects, target, gate_pixels, scroll_blit);
             return;
         }
         let rect_count = rects.len().min(MAX_RECTS);
@@ -286,7 +310,7 @@ impl Renderer {
         } else {
             rects
         };
-        self.arm_damage_target(device, queue, armed_rects, target, gate_pixels);
+        self.arm_damage_target(device, queue, armed_rects, target, gate_pixels, scroll_blit);
         let mut d = lock(&self.damage);
         if d.armed.is_empty() {
             if let Some((runs, _)) = culled {
@@ -333,8 +357,8 @@ impl Renderer {
         if lock(&self.damage).slots != Slots::Off {
             return false;
         }
-        self.arm_damage_culled(
-            device, queue, instances, rects, clear, size, format, copy_dst,
+        self.arm_damage_culled_inner(
+            device, queue, instances, rects, clear, size, format, copy_dst, true,
         );
         let mut retired_scroll = None;
         let armed = {
@@ -399,12 +423,12 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         if policy.exceeds_cap_for(target.size, target.format) {
-            self.arm_damage_target(device, queue, &[], target, None);
+            self.arm_damage_target(device, queue, &[], target, None, false);
             return Err(policy.reject_reason(true));
         }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
-        self.arm_damage_target(device, queue, draw, target, None);
+        self.arm_damage_target(device, queue, draw, target, None, false);
         let mut d = lock(&self.damage);
         if d.armed.is_empty() {
             return Err(d
@@ -421,7 +445,7 @@ impl Renderer {
     /// the frame the kept texture holds, and only in colour. Arms the rectangles they draw in,
     /// each with only the instances whose quads reach it (what the rest drew there stays as
     /// drawn). `Err` says why this frame draws whole.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn arm_cycle(
         &mut self,
@@ -464,8 +488,7 @@ impl Renderer {
     }
 
     /// Zero-allocation variant of [`Self::arm_loop`] returning inline [`RectList`] present
-    /// rectangles and reusing `DamageState::filtered_patched` across frames.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// rectangles and reusing `DamageState::filtered_patched` across frames on native targets.
     #[allow(clippy::too_many_arguments)]
     pub fn arm_loop_inline(
         &mut self,
@@ -487,7 +510,6 @@ impl Renderer {
 
     /// Arms the loop draw and returns its present rectangles and whether the only rectangle
     /// was synthesized for an empty diff. A real one-pixel change is not synthetic.
-    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn arm_loop_inline_damage(
         &mut self,
@@ -516,12 +538,15 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         if policy.exceeds_cap_for(size, format) {
-            self.arm_damage_target(device, queue, &[], target, None);
+            self.arm_damage_target(device, queue, &[], target, None, false);
             return Err(policy.reject_reason(true));
         }
         let compositor = self.armed_for_compositor();
         self.non_spatial_in_place(compositor)?;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut filtered = std::mem::take(&mut lock(&self.damage).filtered_patched);
+        #[cfg(target_arch = "wasm32")]
+        let mut filtered = Vec::with_capacity(patched.len());
         let res = self.arm_loop_inline_with(
             device,
             queue,
@@ -532,6 +557,7 @@ impl Renderer {
             target,
             compositor,
         );
+        #[cfg(not(target_arch = "wasm32"))]
         {
             let mut d = lock(&self.damage);
             filtered.clear();
@@ -541,7 +567,6 @@ impl Renderer {
         res
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     fn arm_loop_inline_with(
         &mut self,
@@ -575,10 +600,12 @@ impl Renderer {
         filtered.extend(patched.iter().copied().filter(|&i| {
             bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize])
         }));
+        #[cfg(not(target_arch = "wasm32"))]
         let geom_changed = filtered
             .iter()
             .any(|&i| loop_instance_geom_changed(&held[i as usize], &instances[i as usize]));
         // Also catch a `Kind::Layer` / `Kind::LayerEnd` marker replaced by a non-marker.
+        #[cfg(not(target_arch = "wasm32"))]
         let held_has_layer = geom_changed
             && filtered
                 .iter()
@@ -586,6 +613,7 @@ impl Renderer {
         if let Err(e) =
             hazards::check_patched_slots(filtered, instances, Some(held), &self.layers.hazards)
         {
+            #[cfg(not(target_arch = "wasm32"))]
             if geom_changed {
                 lock(&self.damage).loop_units.recycle();
             }
@@ -603,6 +631,7 @@ impl Renderer {
             },
             size,
         ) else {
+            #[cfg(not(target_arch = "wasm32"))]
             if geom_changed {
                 lock(&self.damage).loop_units.recycle();
             }
@@ -611,6 +640,7 @@ impl Renderer {
         // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
         let synthetic_present = rects.is_empty();
         if synthetic_present && !rects.try_push([0, 0, 1, 1]) {
+            #[cfg(not(target_arch = "wasm32"))]
             if geom_changed {
                 lock(&self.damage).loop_units.recycle();
             }
@@ -627,13 +657,14 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         let gate_pixels = policy
-            .gates_target_for(size, format)
+            .gates_small_area_for(size, format)
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
         if gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
+            #[cfg(not(target_arch = "wasm32"))]
             if geom_changed {
                 lock(&self.damage).loop_units.recycle();
             }
-            self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels);
+            self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels, false);
             return Err(policy.reject_reason(false));
         }
         if let Err(e) = self.check_i32_rects_in_place(
@@ -642,6 +673,7 @@ impl Renderer {
             size,
             Some(hazards::min_slot(filtered).unwrap_or(usize::MAX)),
         ) {
+            #[cfg(not(target_arch = "wasm32"))]
             if geom_changed {
                 lock(&self.damage).loop_units.recycle();
             }
@@ -650,25 +682,39 @@ impl Renderer {
         let (runs, layers) = {
             let mut guard = lock(&self.damage);
             let d = &mut *guard;
-            let units_ref = d.loop_units.sync_for_loop(
-                (paint, size),
-                instances,
-                filtered,
-                geom_changed,
-                held_has_layer,
-            )?;
-            d.scratch.cull_into(
-                &mut d.runs,
-                instances,
-                units_ref,
-                rects.as_slice(),
-                filtered,
-            )
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let units_ref = d.loop_units.sync_for_loop(
+                    (paint, size),
+                    instances,
+                    filtered,
+                    geom_changed,
+                    held_has_layer,
+                )?;
+                d.scratch.cull_into(
+                    &mut d.runs,
+                    instances,
+                    units_ref,
+                    rects.as_slice(),
+                    filtered,
+                )
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                d.scratch.cull_instances_always(
+                    &mut d.runs,
+                    instances,
+                    size,
+                    rects.as_slice(),
+                    filtered,
+                )?
+            }
         };
-        self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels);
+        self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels, false);
         {
             let mut d = lock(&self.damage);
             if d.armed.is_empty() {
+                #[cfg(not(target_arch = "wasm32"))]
                 d.loop_units.recycle();
                 d.scratch.stash_runs(Some(runs));
                 d.sync_gauge();
@@ -680,6 +726,7 @@ impl Renderer {
             (d.runs, d.layers_reached, d.loop_armed) = (Some(runs), layers, true);
             d.record_armed_prefix(instances);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if crate::pixel_check::on() {
             self.pixel_check_arm(device, size, format);
         }
@@ -691,7 +738,6 @@ impl Renderer {
     /// paint `paint`'s. Arms the pixels they drew on and draw on now, each with only the instances
     /// that reach it (what the rest drew there stays as drawn). Returns those rectangles (x0, y0,
     /// x1, y1) to present, or why this frame draws whole.
-    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn arm_loop(
         &mut self,
@@ -712,7 +758,5 @@ impl Renderer {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 mod bounds;
-#[cfg(not(target_arch = "wasm32"))]
 pub use bounds::gather_bounds_inline;

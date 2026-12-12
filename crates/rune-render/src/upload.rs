@@ -19,6 +19,7 @@ pub mod image_fast;
 pub mod images;
 pub mod occlude;
 mod page_ring;
+mod pages;
 pub mod prefix;
 mod state;
 pub mod surfaces;
@@ -47,10 +48,6 @@ pub use state::Uploads;
 mod prefix_tests;
 #[cfg(test)]
 mod streaming_tests;
-
-/// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
-/// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
-const RECT_GATHER_MAX: usize = 1 << 20;
 
 fn pack((w, h): (u32, u32)) -> u64 {
     u64::from(w) << 32 | u64::from(h)
@@ -147,92 +144,6 @@ impl Renderer {
         staging.record(encoder);
     }
 
-    /// Writes rows `y0..y1` of `texture` from its tightly packed CPU copy `data`.
-    pub fn write_rows(
-        staging: &Staging,
-        texture: &wgpu::Texture,
-        data: &[u8],
-        (y0, y1): (u32, u32),
-    ) {
-        if y1 <= y0 {
-            return;
-        }
-        let row = texture.width() * texture.format().block_copy_size(None).unwrap_or(1);
-        let max_y = (data.len() / row as usize) as u32;
-        let y1 = y1.min(max_y);
-        if y1 <= y0 {
-            return;
-        }
-        staging.write_texture_rows(texture, y0, &data[(y0 * row) as usize..(y1 * row) as usize]);
-    }
-
-    /// Writes rectangle `(x0, y0, x1, y1)` of `texture` from its full-width CPU copy `data`. A
-    /// narrow rectangle's rows are gathered into `scratch` so only the changed texels go up;
-    /// full-width rows or a rectangle past [`RECT_GATHER_MAX`] copy the rows as they are.
-    fn write_rect(
-        staging: &Staging,
-        texture: &wgpu::Texture,
-        data: &[u8],
-        (x0, y0, x1, y1): (u32, u32, u32, u32),
-        scratch: &mut Vec<u8>,
-    ) {
-        let width = texture.width();
-        let block = texture.format().block_copy_size(None).unwrap_or(1) as usize;
-        let stride = width as usize * block;
-        let (y0, y1) = (y0, y1.min((data.len() / stride) as u32));
-        let (x0, x1) = (x0.min(width), x1.min(width));
-        if y1 <= y0 || x1 <= x0 {
-            return;
-        }
-        let row = (x1 - x0) as usize * block;
-        let bytes = row * (y1 - y0) as usize;
-        if (x0 == 0 && x1 == width) || bytes > RECT_GATHER_MAX {
-            return Self::write_rows(staging, texture, data, (y0, y1));
-        }
-        scratch.clear();
-        scratch.reserve(bytes);
-        for y in y0..y1 {
-            let at = y as usize * stride + x0 as usize * block;
-            scratch.extend_from_slice(&data[at..at + row]);
-        }
-        staging.write_texture_rect(texture, x0, y0, x1 - x0, y1 - y0, scratch);
-    }
-
-    /// Uploads pending writes for glyph atlas `page` into `texture`, draining flat `page.data`
-    /// when present (CPU-backed / external callers) or compact sparse entries in GPU-backed mode.
-    /// Returns `true` when any texels were uploaded.
-    fn upload_atlas_page(
-        staging: &Staging,
-        texture: &wgpu::Texture,
-        atlas: &mut Atlas,
-        page: usize,
-        force_full: bool,
-        scratch: &mut Vec<u8>,
-    ) -> bool {
-        let mut wrote = false;
-        if atlas.page_data(page).is_some_and(|d| !d.is_empty()) {
-            atlas.merge_sparse_into_cpu_page(page);
-            if force_full {
-                atlas.resend_page(page);
-            }
-            if let Some(rect) = atlas.take_dirty_rect(page) {
-                atlas.rows_uploaded(page, (rect.1, rect.3));
-                let data = atlas.page_data(page).unwrap_or(&[]);
-                Self::write_rect(staging, texture, data, rect, scratch);
-                wrote = true;
-            }
-        } else {
-            atlas.drain_sparse_uploads(page, force_full, scratch, |x, y, w, h, bytes| {
-                wrote = true;
-                staging.write_texture_rect(texture, x, y, w, h, bytes);
-            });
-        }
-        if scratch.capacity() > RECT_GATHER_MAX {
-            *scratch = Vec::new();
-        }
-        wrote
-    }
-
     /// Uploads several instance lists back to back (one buffer, one glyph upload) and returns
     /// each list's instance range for `draw_range`. A compositor's version of `prepare`.
     pub fn prepare_lists(
@@ -289,6 +200,13 @@ impl Renderer {
         let _ = self.prepare_inner(
             device, queue, atlas, instances, viewport, false, false, false,
         );
+    }
+
+    /// Monotonic sequence incremented on every `prepare*`, `forget_instances`, and
+    /// `invalidate_ui_baseline` call so callers can verify no intervening upload ran.
+    #[inline]
+    pub fn prepare_seq(&self) -> u64 {
+        self.uploads.prepare_seq
     }
 
     /// The default UI pass draws the root into one known target. Its float intermediate layers
@@ -415,6 +333,7 @@ impl Renderer {
         arming_pose: bool,
         allow_lcd_frame: bool,
     ) -> bool {
+        self.uploads.bump_prepare_seq();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
         if !arming_pose {
             self.disarm_pose();
@@ -461,8 +380,9 @@ impl Renderer {
         } else {
             rune_present::timing::stage::StageGuard::default()
         };
-        let atlas_gen_before = self.layers.atlas_content_gen;
+        let atlas_structural_gen_before = self.layers.atlas_structural_gen;
         let bindings_before = self.layers.binding_generation();
+        let prev_atlas_clock = self.uploads.atlas_clock;
         let atlas_reset = self.uploads.atlas_resets != atlas.resets();
         if atlas_reset {
             self.uploads.atlas_resets = atlas.resets();
@@ -471,152 +391,25 @@ impl Renderer {
         // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`) into their atlas pages strictly before
         // glyph atlas page uploads so touched pages are dirty and reach the GPU on this frame.
         atlas.flush_cpu_only_fills();
-        let (mut atlas_mutated, mut glyph_dropped_or_replaced, mut atlas_changed) =
+        let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
-        // The first page's texture grows with what its shelves hold and its pending explicit rows.
-        // Already-uploaded GPU-backed pages with `COPY_SRC` (ClearType/DirectWrite sparse masks,
-        // Windfoil fills, and promoted `GpuMask`s) copy existing rows GPU-to-GPU instead of
-        // resending every mask through staging; other growths resend placed rows. Pages 1..N keep theirs.
-        let mut pre_pages = Self::snapshot_atlas_page_states(atlas);
-        let rows = atlas.page_rows(0);
-        let filled = self.uber.outlines().is_some();
-        if rows > self.atlas.height() {
-            self.submit_fills();
-            let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            let grown = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, height));
-            let old = std::mem::replace(&mut self.atlas, grown);
-            if self.can_copy_grown_atlas_page(atlas, 0, &old, staging_lost) {
-                staging.copy_texture_rows(&old, &self.atlas, old.height());
-            } else {
-                atlas.resend_page(0);
-                pre_pages[0].2 = true;
-            }
-            self.rebind_all(device);
-            atlas_mutated = true;
-        } else if rows == 0
-            && self.uploads.external_atlas_rows(0) == 0
-            && self.atlas.height() > ATLAS_START_ROWS
-        {
-            // Emptied shelf-managed page 0: shrink straight back to `ATLAS_START_ROWS` on all backends (zero `COPY_SRC`).
-            self.submit_fills();
-            self.atlas = Self::atlas_texture(device, filled, ATLAS_START_ROWS).into();
-            self.uploads.set_atlas_page_state(0, (0, 0));
-            self.rebind_all(device);
-            atlas_mutated = true;
-        }
-        atlas.outlines.set_support(self.effective_outline_support(retain_cpu));
-        let lcd_ready = self.lcd_ready(device, atlas.lcd_wanted);
-        self.lcd_frame = allow_lcd_frame && lcd_ready && atlas.lcd;
-        let wrote0 = Self::upload_atlas_page(
+        let pages::GlyphPageSync {
+            atlas_mutated,
+            atlas_overwrote,
+            glyph_dropped_or_replaced,
+            atlas_changed,
+            pre_pages,
+        } = self.sync_glyph_atlas_pages(
+            device,
             &staging,
-            &self.atlas,
             atlas,
-            0,
-            false,
-            &mut self.uploads.atlas_rect,
+            staging_lost,
+            retain_cpu,
+            allow_lcd_frame,
+            atlas_mutated,
+            glyph_dropped_or_replaced,
+            atlas_changed,
         );
-        if wrote0 && atlas.page_rows(0) < rows {
-            self.uploads.note_external_atlas_rows(0, rows);
-        }
-        atlas_mutated |= wrote0;
-        if self.atlas_pages.len() > atlas.pages.len() {
-            self.atlas_pages.truncate(atlas.pages.len());
-            self.uploads
-                .atlas_external_rows
-                .truncate(1 + atlas.pages.len());
-            self.uploads
-                .atlas_page_epochs
-                .truncate(1 + atlas.pages.len());
-            self.layers.truncate_glyph_versions(atlas.pages.len());
-            glyph_dropped_or_replaced = true;
-            atlas_changed = true;
-        }
-        for index in 0..atlas.pages.len() {
-            let page_rows = atlas.page_rows(index + 1);
-            let needed = page_rows
-                .next_power_of_two()
-                .clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            let mut created = false;
-            if index >= self.atlas_pages.len() {
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, needed));
-                let bind = Self::bind_group(
-                    device,
-                    &self.bind_layout,
-                    &self.globals,
-                    self.uber.outlines(),
-                    &texture,
-                    &texture,
-                    &self.image_sampler,
-                    None,
-                );
-                self.atlas_pages.push((texture, bind));
-                self.uploads.set_atlas_page_state(index + 1, (0, 0));
-                if let Some(slot) = pre_pages.get_mut(index + 1) {
-                    slot.2 = true;
-                }
-                self.layers.push_glyph_version();
-                atlas_changed = true;
-                created = true;
-            } else if needed > self.atlas_pages[index].0.height() {
-                self.submit_fills();
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, needed));
-                let bind = Self::bind_group(
-                    device,
-                    &self.bind_layout,
-                    &self.globals,
-                    self.uber.outlines(),
-                    &texture,
-                    &texture,
-                    &self.image_sampler,
-                    None,
-                );
-                let (old, _) = std::mem::replace(&mut self.atlas_pages[index], (texture, bind));
-                if self.can_copy_grown_atlas_page(atlas, index + 1, &old, staging_lost) {
-                    staging.copy_texture_rows(&old, &self.atlas_pages[index].0, old.height());
-                } else {
-                    atlas.resend_page(index + 1);
-                    if let Some(slot) = pre_pages.get_mut(index + 1) {
-                        slot.2 = true;
-                    }
-                }
-                self.layers.bump_glyph_version(index);
-                atlas_changed = true;
-                glyph_dropped_or_replaced = true;
-            } else if page_rows == 0
-                && self.uploads.external_atlas_rows(index + 1) == 0
-                && self.atlas_pages[index].0.height() > ATLAS_START_ROWS
-            {
-                self.submit_fills();
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, ATLAS_START_ROWS));
-                let bind = Self::bind_group(
-                    device,
-                    &self.bind_layout,
-                    &self.globals,
-                    self.uber.outlines(),
-                    &texture,
-                    &texture,
-                    &self.image_sampler,
-                    None,
-                );
-                self.atlas_pages[index] = (texture, bind);
-                self.uploads.set_atlas_page_state(index + 1, (0, 0));
-                self.layers.bump_glyph_version(index);
-                atlas_changed = true;
-                glyph_dropped_or_replaced = true;
-            }
-            let wrote = Self::upload_atlas_page(
-                &staging,
-                &self.atlas_pages[index].0,
-                atlas,
-                index + 1,
-                created,
-                &mut self.uploads.atlas_rect,
-            );
-            if wrote && atlas.page_rows(index + 1) < page_rows {
-                self.uploads.note_external_atlas_rows(index + 1, page_rows);
-            }
-            atlas_mutated |= wrote;
-        }
         self.sync_atlas_used_rows(atlas);
         if !retain_cpu {
             atlas.release_cpu_pages();
@@ -628,7 +421,22 @@ impl Renderer {
         let fills_mutated =
             atlas.has_pending_fills() && self.fill_atlas(device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
-        if atlas_mutated || atlas_changed || atlas_reset || outlines_mutated || fills_mutated {
+        // Sample and persist `atlas.clock()` strictly AFTER uploads and fills complete because
+        // `rows_uploaded()` can evict overlapping `GpuMask` entries mid-frame.
+        let atlas_clock_after = atlas.clock();
+        let atlas_evicted = atlas_clock_after != prev_atlas_clock;
+        if atlas_evicted {
+            self.uploads.atlas_clock = atlas_clock_after;
+        }
+        let atlas_rebound = atlas_reset
+            || atlas_evicted
+            || atlas_changed
+            || glyph_dropped_or_replaced
+            || atlas_overwrote
+            || self.layers.binding_generation() != bindings_before;
+        if atlas_rebound {
+            self.layers.bump_atlas_structural_gen();
+        } else if atlas_mutated || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
         Self::release_cpu_outlines(atlas, retain_cpu);
@@ -645,10 +453,6 @@ impl Renderer {
             byte_source,
             [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()],
         );
-        let atlas_rebound = atlas_reset
-            || atlas_changed
-            || glyph_dropped_or_replaced
-            || self.layers.binding_generation() != bindings_before;
         let id = (instances.as_ptr().addr(), instances.len());
         let has_prefix_candidate = !self
             .uploads
@@ -669,7 +473,7 @@ impl Renderer {
                 unsubmitted_flush,
                 host_lost,
                 atlas_rebound,
-                atlas_gen_before,
+                atlas_structural_gen_before,
             )
         });
         let write_out = self.write_instances(

@@ -403,10 +403,12 @@ impl Running {
         let res = self.in_canvas.manager.drain_all(primary_focus_req);
         if !res.removed_slots.is_empty() {
             self.in_canvas.drop_slot_caches(&res.removed_slots);
+            self.input.invalidate_copy_stamp();
         }
         if res.focus_changed {
             self.app.set_window_focus(res.primary_focused);
             self.input.mirror.invalidate();
+            self.input.invalidate_copy_stamp();
         }
         if added_overlay || res.changed {
             self.last_presented = None;
@@ -722,15 +724,27 @@ impl Running {
         if rt.web_context(&mut self.input.mirror) || reset {
             self.input.sync_mirror();
         }
-        let next_copy = self
-            .in_canvas
-            .manager
-            .with_focused_driver(|rt, app, _| rt.copy_text(app))
-            .flatten()
-            .unwrap_or_default();
-        if self.input.copy_cache != next_copy {
-            self.input.copy_cache = next_copy;
-            input::sync_copy(&self.input.handle, &self.input.copy_cache);
+        let copy_rev = rt.web_copy_stamp();
+        let slot_id = self.in_canvas.manager.focused_slot();
+        let next_stamp = match (slot_id, copy_rev) {
+            (Some(slot), Some(rev)) => input::CopyStamp::Active { owner: input::CopyOwner::InCanvas(slot), rev },
+            _ => input::CopyStamp::Empty,
+        };
+        if self.input.copy_stamp != next_stamp {
+            self.input.copy_stamp = next_stamp;
+            let next_copy = match next_stamp {
+                input::CopyStamp::Unchecked | input::CopyStamp::Empty => String::new(),
+                input::CopyStamp::Active { .. } => self
+                    .in_canvas
+                    .manager
+                    .with_focused_driver(|rt, app, _| rt.copy_text(app))
+                    .flatten()
+                    .unwrap_or_default(),
+            };
+            if self.input.copy_cache != next_copy {
+                self.input.copy_cache = next_copy;
+                input::sync_copy(&self.input.handle, &self.input.copy_cache);
+            }
         }
         if focus {
             input::activate(&self.input.handle);

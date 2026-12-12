@@ -110,13 +110,19 @@ struct Pending {
     next: u32,
 }
 
+const META_ALIVE: u8 = 1 << 0;
+/// Set on tracks created or updated through `Scene` (so `Scene::shrink_to_live` can safely
+/// retire settled at-base tracks and recreate them from `Scene::base` on demand). Cleared on
+/// direct `AnimationStore` / `Choreography` writes so explicitly seeded tracks survive compaction.
+const META_SCENE_OWNED: u8 = 1 << 1;
+
 #[derive(Clone, Copy)]
 struct Meta {
     node: NodeId,
     prop: PropId,
     class: PropClass,
     generation: NonZeroU32,
-    alive: bool,
+    flags: u8,
     epoch: u32,
     token: u64,
     logical_at: f64,
@@ -367,7 +373,7 @@ impl AnimationStore {
         self.events.begin();
         self.touched.clear();
         let meta = &self.t_meta;
-        let live = |id: &&TrackId| meta.get(id.index as usize).is_some_and(|m| m.alive && m.generation == id.generation);
+        let live = |id: &&TrackId| meta.get(id.index as usize).is_some_and(|m| m.is_alive() && m.generation == id.generation);
         self.touched.extend(self.set_touched.iter().filter(live));
         self.set_touched.clear();
         std::mem::swap(&mut self.starts, &mut self.ticked_starts);
@@ -490,7 +496,7 @@ impl AnimationStore {
     }
 
     pub fn track_len(&self) -> usize {
-        self.t_meta.iter().filter(|m| m.alive).count()
+        self.t_meta.iter().filter(|m| m.is_alive()).count()
     }
 
     /// Estimates heap bytes retained by this animation store's lane, track, pool, and map tables.
@@ -540,7 +546,31 @@ impl AnimationStore {
 
 impl Meta {
     fn new(node: NodeId, prop: PropId, class: PropClass, generation: NonZeroU32, node_next: u32) -> Meta {
-        Meta { node, prop, class, generation, alive: true, epoch: 0, token: 0, logical_at: f64::NEG_INFINITY, node_next }
+        Meta { node, prop, class, generation, flags: META_ALIVE, epoch: 0, token: 0, logical_at: f64::NEG_INFINITY, node_next }
+    }
+
+    #[inline]
+    fn is_alive(self) -> bool {
+        self.flags & META_ALIVE != 0
+    }
+
+    #[inline]
+    fn mark_dead(&mut self) {
+        self.flags &= !META_ALIVE;
+    }
+
+    #[inline]
+    fn is_scene_owned(self) -> bool {
+        self.flags & META_SCENE_OWNED != 0
+    }
+
+    #[inline]
+    fn set_scene_owned(&mut self, owned: bool) {
+        if owned {
+            self.flags |= META_SCENE_OWNED;
+        } else {
+            self.flags &= !META_SCENE_OWNED;
+        }
     }
 }
 

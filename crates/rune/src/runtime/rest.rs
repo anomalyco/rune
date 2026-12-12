@@ -233,6 +233,7 @@ impl RuntimeCore {
         self.marks = Vec::new();
         self.surfaces = Vec::new();
         self.motion.clear_flights();
+        self.motion.launches_mut().clear_recent_sources();
         self.text.release_hidden();
         paint::shape::clear_stroke_cache();
         self.paint.release_hidden();
@@ -270,6 +271,8 @@ impl RuntimeCore {
         self.scroll.rest(idle_rest);
         if idle_rest {
             paint::shape::clear_stroke_cache();
+        } else {
+            paint::shape::trim_stroke_cache();
         }
         let live_sticky_frames = self.scroll.sticky_frame.frames_len();
         self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);
@@ -316,7 +319,6 @@ impl RuntimeCore {
     /// virtual lists warm, skips full companion thread-local rest hooks, O(words) rewind-tape
     /// compaction (shrinking only slack rewind buffer capacities with 2× hysteresis), and
     /// `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_unused(&mut self) {
         // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
         // references from prior commits drop their strong counts on this pass; if zero view
@@ -324,17 +326,8 @@ impl RuntimeCore {
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(drop_spare, !self.commit.memo.is_empty());
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let now_s = self.now_clock();
-            self.commit.trim_unused(now_s);
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.commit.retained.trim_unused();
-            self.commit.layout.trim_in_place(false);
-            self.commit.sync_layout_gauge();
-        }
+        let now_s = self.now_clock();
+        self.commit.trim_unused(now_s);
         self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
@@ -344,6 +337,38 @@ impl RuntimeCore {
         self.shrink_frame_tables(false);
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
+    }
+
+    /// Post-close cold-cache trim requested via [`Tx::request_cold_trim`]: drops `spare_nodes`
+    /// elements so closed-view `Rc<Layout>` handles release immediately, flushes cold memos,
+    /// parked subtrees, and `recent_virtuals`, evicts unreferenced stale `TextSystem` layouts down
+    /// to `512 KiB` and resets oversized `LayoutContext` scratch, trims unshown images and frame
+    /// scratch tables, and runs registered companion `trim_unused` hooks without marking the view
+    /// dirty or disturbing mounted views or active loops.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn trim_after_view_close(&mut self) {
+        self.prune_path_ids();
+        self.tree.rest(false, !self.commit.memo.is_empty());
+        self.commit.trim_after_view_close();
+        self.touch_visible_glyph_cache();
+        self.text.trim_after_view_close();
+        self.images.trim_unused();
+        self.motion.rest(&self.tree.node_index);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.motion.trim_unused();
+        self.shrink_frame_tables(false);
+        self.host.companion.trim_unused(self.commit.commits);
+        run_thread_trim_hooks();
+    }
+
+    /// Executes [`Self::trim_after_view_close`] once if a handler requested [`Tx::request_cold_trim`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn apply_pending_cold_trim(&mut self) -> bool {
+        if !self.take_cold_trim() {
+            return false;
+        }
+        self.trim_after_view_close();
+        true
     }
 
     /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
@@ -475,6 +500,13 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn take_release_damage_copy(&self) -> bool {
         self.host.companion.take_release_damage_copy()
+    }
+
+    /// Returns `true` and clears the flag when a handler requested [`Tx::request_cold_trim`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn take_cold_trim(&self) -> bool {
+        self.host.companion.take_cold_trim()
     }
 
     /// Whether any [`Tx::read_gpu_resources`] callback is queued for host fulfillment.
@@ -628,3 +660,7 @@ mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "rest_glyph_trim_tests.rs"]
 mod glyph_trim_tests;
+
+#[cfg(test)]
+#[path = "rest_cold_trim_tests.rs"]
+mod cold_trim_tests;

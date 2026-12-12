@@ -615,3 +615,357 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+fn offscreen_copy_dst(gpu: &Gpu, size: (u32, u32), label: &str) -> Offscreen {
+    Offscreen::from_texture(gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    }))
+}
+
+struct CompositorStepResult {
+    active: bool,
+    slots: rune_render::damaged::Slots,
+    drawn: Result<crate::render::KeptDraw, &'static str>,
+    copy_plan: Option<rune_render::damaged::CopyPlan>,
+    scroll_blit: Option<crate::render::ScrollBlit>,
+    seeded: u8,
+    is_seeded: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_compositor_frame<S: 'static>(
+    gpu: &Gpu,
+    app: &mut TypedWindowApp<S>,
+    renderer: &mut Renderer,
+    damage: &mut crate::window::surface::damage::Damage,
+    target: &Offscreen,
+    size: (u32, u32),
+    preserving: crate::render::CopyRingTarget,
+) -> CompositorStepResult {
+    use crate::frame::stage::{FrameStage, StageGuard};
+    use crate::render::CopyRingTarget;
+    use crate::window::host::render::is_compositor_active;
+    use crate::window::surface::damage::{GlyphAtlas, InlinePlan};
+
+    app.with_driver(&mut |core, driver| { let _ = core.frame(driver, 0.0); });
+    let active = is_compositor_active(&*app);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let slots;
+    {
+        let _upload = StageGuard::enter(FrameStage::Upload);
+        app.rt_mut().frame.clear_default_ui_prepared();
+        {
+            let rt = app.rt_mut();
+            renderer.next_instances_with_prefix(rt.paint_count(), None, rt.upload_prefix_proof(false), &rt.instances);
+        }
+        renderer.arm_for_compositor(active && app.compositor_partial_frames());
+        slots = renderer.core.lock_damage().slots;
+        renderer.set_damage_copy_target(if active { CopyRingTarget::NonPreserving } else { preserving });
+        let rt = app.rt();
+        let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+        let planned = damage.plan_with_images_and_surfaces_inline(
+            renderer.last_instances(), &rt.instances, size, clear, 1,
+            GlyphAtlas::of(&rt.text.atlas), rt.fade_stops(), true, &[], &[], 0, !active,
+        );
+        match planned.plan {
+            InlinePlan::All(_) => {}
+            InlinePlan::Part { draw, .. } => {
+                renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, clear, size, OFFSCREEN_FORMAT, true);
+            }
+            InlinePlan::ScrollBlit { blit, draw, .. } => {
+                assert!(
+                    !active && renderer.arm_damage_scroll_culled(
+                        &gpu.device, &gpu.queue, &rt.instances, blit, &draw, rt.clear_color(), size, OFFSCREEN_FORMAT, true,
+                    ),
+                    "quiet compositor must arm ScrollBlit cleanly",
+                );
+            }
+        }
+        if !active {
+            let rt = app.rt_mut();
+            renderer.set_fade_stops(rt.fade_stops());
+            crate::frame::host_step::sync_effect_slices(renderer, rt);
+            let paint = rt.paint_buffers_mut();
+            renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
+            if renderer.core.held_instances(rt.paint_count(), rt.instances.len()).is_some() {
+                let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+                rt.frame.latch_default_ui_prepared(
+                    renderer.core.prepare_seq(), size, clear, renderer.fade_stops(),
+                    renderer.srgb_blend(), rt.paint_count(), rt.instances.len(),
+                );
+            }
+        }
+    }
+    {
+        let _encode = StageGuard::enter(FrameStage::Encode);
+        let _ = app.render_compositor(CompositorFrame {
+            device: &gpu.device, queue: &gpu.queue, encoder: &mut encoder,
+            target: &target.view, format: OFFSCREEN_FORMAT, size, dt: 0.0, update_ms: 0.0, ui: renderer,
+        });
+        app.rt_mut().frame.clear_default_ui_prepared();
+    }
+    let (scroll_blit, copy_plan) = {
+        let d = renderer.core.lock_damage();
+        (d.last_scroll_blit.get(), d.last_copy_plan.get())
+    };
+    let drawn = renderer.damage_drawn();
+    let (seeded, is_seeded) = {
+        let d = renderer.core.lock_damage();
+        (d.copy_ring.seeded_frames(), d.copy_ring.is_seeded())
+    };
+    renderer.submit(&gpu.queue, encoder);
+    assert!(!app.rt().frame.default_ui_prepared(), "latch must be cleared after render");
+    CompositorStepResult { active, slots, drawn, copy_plan, scroll_blit, seeded, is_seeded }
+}
+
+#[test]
+fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_ui() {
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicBool;
+    use crate::frame::stage::{FrameStage, StageBoundary, StageGuard, new_host_observability};
+    use crate::render::{CopyRingTarget, KeptDraw};
+    use crate::window::surface::damage::Damage;
+    use rune_render::damaged::{CopyPlan, Slots};
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let gpu = Arc::new(gpu);
+    let size = (320u32, 240u32);
+
+    #[derive(Clone, Copy)]
+    enum CompAction { DrawUi, SkipDrawUi, PrepareThenDrawUi, PrepareAndMutateSizeThenDrawUi, DirectUiPrepareThenDrawUi, MutateSizeThenDrawUi, FrameScaledThenDrawUi, PaintFrameScaledThenDrawUi }
+    struct SceneState { scroll_y: f32, badge_on: bool }
+
+    fn scene_view(s: &SceneState, _: &mut Cx<SceneState>) -> El {
+        let badge = if s.badge_on { Color { r: 0.90, g: 0.30, b: 0.25, a: 1.0 } } else { Color { r: 0.25, g: 0.75, b: 0.40, a: 1.0 } };
+        let mut list = el().absolute(0.0, 24.0).size(320.0, 216.0).clip_fade(0.0, 0.0, 0.0, 0.0).fill(Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 });
+        for row in 0..24usize {
+            let y = row as f32 * 16.0 - s.scroll_y;
+            if y + 16.0 <= 0.0 || y >= 216.0 { continue; }
+            let c = Color { r: 0.15 + (row as f32 * 0.03).min(0.75), g: 0.25 + ((row % 5) as f32 * 0.12), b: 0.65, a: 1.0 };
+            list = list.child(el().absolute(8.0, y + 2.0).size(304.0, 12.0).fill(c));
+        }
+        el().w_full().h_full().fill(Color { r: 0.06, g: 0.07, b: 0.09, a: 1.0 })
+            .child(el().absolute(296.0, 4.0).size(16.0, 16.0).fill(badge))
+            .child(list)
+    }
+
+    struct QuietComp { draws_own: Arc<AtomicBool>, action: Arc<Mutex<CompAction>>, scaled: Offscreen }
+    impl Compositor<SceneState> for QuietComp {
+        fn render(&mut self, f: &mut Frame<'_, SceneState>) {
+            match *self.action.lock().unwrap() {
+                CompAction::DrawUi => f.draw_ui(),
+                CompAction::SkipDrawUi => {}
+                CompAction::PrepareThenDrawUi => { f.prepare_ui(); f.draw_ui(); }
+                CompAction::PrepareAndMutateSizeThenDrawUi => { f.prepare_ui(); f.size = (160, 120); f.draw_ui(); }
+                CompAction::DirectUiPrepareThenDrawUi => {
+                    let paint = f.rt.paint_buffers_mut();
+                    f.ui.prepare(f.device, f.queue, paint.atlas, paint.instances, f.size);
+                    f.draw_ui();
+                }
+                CompAction::MutateSizeThenDrawUi => { f.size = (160, 120); f.draw_ui(); }
+                CompAction::FrameScaledThenDrawUi => {
+                    f.draw_ui_at_scale(&self.scaled.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Clear(wgpu::Color::BLACK), 1.0)
+                        .expect("draw_ui_at_scale");
+                    f.draw_ui();
+                }
+                CompAction::PaintFrameScaledThenDrawUi => {
+                    let mut pf = f.paint_frame();
+                    pf.draw_ui_at_scale(&self.scaled.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Clear(wgpu::Color::BLACK), 1.0)
+                        .expect("paint_frame draw_ui_at_scale");
+                    pf.draw_ui();
+                }
+            }
+        }
+        fn draws_own(&self) -> bool { self.draws_own.load(Ordering::Relaxed) }
+        fn partial_frames(&self) -> bool { true }
+    }
+
+    let draws_own = Arc::new(AtomicBool::new(false));
+    let action = Arc::new(Mutex::new(CompAction::DrawUi));
+    let events = Rc::new(RefCell::new(Vec::<(FrameStage, StageBoundary)>::new()));
+    let sink = events.clone();
+    let mut app_spec = App::new(AppSpec::new("QuietComp", (320.0, 240.0), || SceneState { scroll_y: 0.0, badge_on: false }, scene_view))
+        .on_frame_stage(move |e| sink.borrow_mut().push((e.stage(), e.boundary())))
+        .compositor(QuietComp { draws_own: Arc::clone(&draws_own), action: Arc::clone(&action), scaled: offscreen_copy_dst(&gpu, size, "quiet-comp-scaled") });
+    let obs = new_host_observability(app_spec.observability.take(), Some("main"));
+    let mut app = TypedWindowApp::from_app(app_spec, Arc::new(|| {}));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let targets = [offscreen_copy_dst(&gpu, size, "quiet-bb0"), offscreen_copy_dst(&gpu, size, "quiet-bb1"), offscreen_copy_dst(&gpu, size, "quiet-bb2")];
+    let mut damage = Damage::default();
+    let preserving = CopyRingTarget::Preserving { generation: 1, buffer_count: 3 };
+
+    // Frames 0..=5: badge toggles seed preserving CopyRing and reach CopyPlan::SubRects, calling
+    // prepare_ui once per frame inside Upload with zero Upload nested inside Encode.
+    let mut saw_subrects = false;
+    for step in 0..6usize {
+        if step > 0 { app.rt.update(|s, tx| { s.badge_on = !s.badge_on; tx.instant(); }); }
+        events.borrow_mut().clear();
+        let before = renderer.core.uploads.prefix_stats.frames_total;
+        let out = {
+            let _scope = obs.scope_stages(Some(step as u64 + 1));
+            let _redraw = StageGuard::enter(FrameStage::Redraw);
+            drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[step % 3], size, preserving)
+        };
+        assert!(!out.active && out.slots == Slots::Off);
+        assert_eq!(renderer.core.uploads.prefix_stats.frames_total - before, 1, "step {step}: single prepare_ui");
+        let (mut in_encode, mut upload_in_encode) = (0usize, 0usize);
+        for &(stage, boundary) in events.borrow().iter() {
+            match (stage, boundary) {
+                (FrameStage::Encode, StageBoundary::Begin) => in_encode += 1,
+                (FrameStage::Encode, StageBoundary::End) => in_encode -= 1,
+                (FrameStage::Upload, StageBoundary::Begin) if in_encode > 0 => upload_in_encode += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(upload_in_encode, 0, "step {step}: zero duplicate Upload inside Encode");
+        if matches!(out.copy_plan, Some(CopyPlan::SubRects(_))) {
+            assert_eq!(out.drawn, Ok(KeptDraw::Partial));
+            saw_subrects = true;
+        }
+    }
+    assert!(saw_subrects, "quiet compositor must reach CopyPlan::SubRects");
+
+    // Frames 6..=7: vertical scroll steps unlock GPU ScrollBlit with single prepare_ui.
+    let mut saw_scroll_blit = false;
+    for step in 6..8usize {
+        app.rt.update(|s, tx| { s.scroll_y += 16.0; tx.instant(); });
+        let before = renderer.core.uploads.prefix_stats.frames_total;
+        let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[step % 3], size, preserving);
+        assert_eq!(renderer.core.uploads.prefix_stats.frames_total - before, 1);
+        if out.scroll_blit.is_some() {
+            assert_eq!(out.drawn, Ok(KeptDraw::Partial));
+            saw_scroll_blit = true;
+        }
+    }
+    assert!(saw_scroll_blit, "quiet compositor must execute GPU ScrollBlit");
+
+    // Skipping draw_ui clears the latch; custom prepare_ui / scaled draws fail closed and re-prepare.
+    *action.lock().unwrap() = CompAction::SkipDrawUi;
+    app.rt.update(|s, tx| { s.badge_on = !s.badge_on; tx.instant(); });
+    let _ = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[2], size, preserving);
+    assert!(!app.rt().frame.default_ui_prepared());
+    for (idx, act) in [
+        (9usize, CompAction::PrepareThenDrawUi), (10, CompAction::PrepareAndMutateSizeThenDrawUi),
+        (11, CompAction::DirectUiPrepareThenDrawUi), (12, CompAction::MutateSizeThenDrawUi),
+        (13, CompAction::FrameScaledThenDrawUi), (14, CompAction::PaintFrameScaledThenDrawUi),
+    ] {
+        *action.lock().unwrap() = act;
+        app.rt.update(|s, tx| { s.badge_on = !s.badge_on; tx.instant(); });
+        let before = renderer.core.uploads.prefix_stats.frames_total;
+        let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[idx % 3], size, preserving);
+        assert!(renderer.core.uploads.prefix_stats.frames_total - before >= 2, "step {idx}: must fail closed");
+        if matches!(act, CompAction::MutateSizeThenDrawUi | CompAction::PrepareAndMutateSizeThenDrawUi) {
+            assert_eq!(out.drawn, Err("not armed"), "mutated f.size must disarm stale armed damage");
+        }
+    }
+}
+
+#[test]
+fn compositor_mid_session_transition_resets_copy_ring_and_reseeds_before_subrects() {
+    use std::sync::atomic::AtomicBool;
+    use crate::render::{CopyRingTarget, KeptDraw};
+    use crate::window::host::render::is_compositor_active;
+    use crate::window::surface::damage::Damage;
+    use rune_render::damaged::{CopyPlan, Slots};
+
+    const FX_MARK: u32 = 42;
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let gpu = Arc::new(gpu);
+    let size = (320u32, 240u32);
+
+    struct TransitionState { badge_on: bool, show_effect: bool, mark: u32 }
+    fn transition_view(s: &TransitionState, _: &mut Cx<TransitionState>) -> El {
+        let badge = if s.badge_on { Color { r: 0.85, g: 0.25, b: 0.20, a: 1.0 } } else { Color { r: 0.20, g: 0.70, b: 0.35, a: 1.0 } };
+        let mut root = el().w_full().h_full().fill(Color { r: 0.06, g: 0.07, b: 0.09, a: 1.0 })
+            .child(el().absolute(280.0, 12.0).size(20.0, 20.0).fill(badge).mark(s.mark));
+        if s.show_effect {
+            root = root.child(el().absolute(20.0, 40.0).size(80.0, 60.0).effect(FX_MARK));
+        }
+        root
+    }
+
+    struct DynamicComp { draws_own: Arc<AtomicBool> }
+    impl Compositor<TransitionState> for DynamicComp {
+        fn render(&mut self, f: &mut Frame<'_, TransitionState>) {
+            if f.effect_slot(FX_MARK).is_some() {
+                self.draws_own.store(true, Ordering::Relaxed);
+                let clear = f.rt.clear_color();
+                f.prepare_ui();
+                f.ui.draw_with(f.encoder, f.target, clear, &mut |_pass, _site| {});
+            } else {
+                self.draws_own.store(false, Ordering::Relaxed);
+                f.draw_ui();
+            }
+        }
+        fn draws_own(&self) -> bool { self.draws_own.load(Ordering::Relaxed) }
+        fn partial_frames(&self) -> bool { true }
+    }
+
+    let draws_own = Arc::new(AtomicBool::new(false));
+    let mut app = TypedWindowApp::from_app(
+        App::new(AppSpec::new("DynamicComp", (320.0, 240.0), || TransitionState { badge_on: false, show_effect: false, mark: 0 }, transition_view))
+            .compositor(DynamicComp { draws_own: Arc::clone(&draws_own) }),
+        Arc::new(|| {}),
+    );
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let targets = [offscreen_copy_dst(&gpu, size, "dyn-bb0"), offscreen_copy_dst(&gpu, size, "dyn-bb1"), offscreen_copy_dst(&gpu, size, "dyn-bb2")];
+    let mut damage = Damage::default();
+    let preserving = CopyRingTarget::Preserving { generation: 1, buffer_count: 3 };
+
+    // Phase 1: Quiet frames 0..=5 seed the 3-buffer ring and reach CopyPlan::SubRects.
+    let mut idx = 0usize;
+    let mut reached_subrects = false;
+    for _ in 0..6 {
+        if idx > 0 { app.rt.update(|s, tx| { s.badge_on = !s.badge_on; tx.instant(); }); }
+        let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[idx % 3], size, preserving);
+        assert!(!out.active && out.slots == Slots::Off);
+        if matches!(out.copy_plan, Some(CopyPlan::SubRects(_))) {
+            assert!(out.is_seeded && out.drawn == Ok(KeptDraw::Partial));
+            reached_subrects = true;
+        }
+        idx += 1;
+    }
+    assert!(reached_subrects);
+
+    // Phase 2 (Frame K: false -> marker -> true): El::effect activates compositor_active before draws_own flips.
+    assert!(!app.compositor_draws_own());
+    app.rt.update(|s, tx| { s.show_effect = true; s.badge_on = !s.badge_on; tx.instant(); });
+    let k = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[idx % 3], size, preserving);
+    assert!(k.active && k.slots == Slots::Armed && k.seeded == 0 && !k.is_seeded && !matches!(k.copy_plan, Some(CopyPlan::SubRects(_))));
+    assert!(app.compositor_draws_own());
+    idx += 1;
+
+    // Phase 3 (Frame M: markers removed while draws_own is still true until render releases state).
+    app.rt.update(|s, tx| { s.show_effect = false; s.badge_on = !s.badge_on; tx.instant(); });
+    let m = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[idx % 3], size, preserving);
+    assert!(m.active && m.slots == Slots::Armed && m.seeded == 0 && !m.is_seeded && !app.compositor_draws_own());
+    idx += 1;
+
+    // Phase 4 (Frames M+1..=M+4: true -> false): re-seeds all 3 swapchain buffers with Whole before SubRects.
+    for step in 0..4usize {
+        app.rt.update(|s, tx| { s.badge_on = !s.badge_on; tx.instant(); });
+        let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[idx % 3], size, preserving);
+        assert!(!out.active && out.slots == Slots::Off);
+        if step < 3 {
+            assert_eq!(out.copy_plan, Some(CopyPlan::Whole), "re-seed frame {step} (seeded={})", out.seeded);
+        } else {
+            assert_eq!(out.drawn, Ok(KeptDraw::Partial));
+            assert!(matches!(out.copy_plan, Some(CopyPlan::SubRects(_))), "got {:?}", out.copy_plan);
+        }
+        idx += 1;
+    }
+
+    // Non-zero El::mark without El::effect also activates compositor_active immediately.
+    app.rt.update(|s, tx| { s.mark = 9; tx.instant(); });
+    app.with_driver(&mut |core, driver| { let _ = core.frame(driver, 0.0); });
+    assert!(app.rt().paint.has_compositor_markers() && is_compositor_active(&app));
+}

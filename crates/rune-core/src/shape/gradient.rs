@@ -239,6 +239,14 @@ impl Gradient {
         self.stops.is_empty()
     }
 
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        match &self.stops {
+            Stops::Empty | Stops::Pair(_) => 0,
+            Stops::Heap(v) => v.len().saturating_mul(std::mem::size_of::<(f32, Color)>()),
+        }
+    }
+
     /// Normalized, sorted `(position, color)` stops in `0.0..=1.0`.
     pub fn stops(&self) -> &[(f32, Color)] {
         self.stops.as_slice()

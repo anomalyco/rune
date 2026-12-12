@@ -39,6 +39,32 @@ impl Drop for FakeOwned {
     }
 }
 
+struct FakeGuardedEncoder {
+    key: u64,
+    reg: Rc<RefCell<DeferRegistry<FakeHandle>>>,
+}
+
+impl FakeGuardedEncoder {
+    fn new(key: u64, reg: Rc<RefCell<DeferRegistry<FakeHandle>>>) -> Self {
+        assert!(reg.borrow_mut().begin_guarded_encoder(key));
+        Self { key, reg }
+    }
+
+    fn submit(self) {
+        // Explicit submit drops `self`, settling retired resources synchronously.
+        drop(self);
+    }
+}
+
+impl Drop for FakeGuardedEncoder {
+    fn drop(&mut self) {
+        let ready = self.reg.borrow_mut().finish_encoder(self.key);
+        for h in ready {
+            h.destroy();
+        }
+    }
+}
+
 #[test]
 fn owned_wrappers_match_raw_wgpu_handle_sizes() {
     assert_eq!(std::mem::size_of::<OwnedTexture>(), std::mem::size_of::<wgpu::Texture>());
@@ -76,17 +102,80 @@ fn into_inner_suppresses_retirement() {
 }
 
 #[test]
-fn deferred_retirement_dedups_encoder_and_flushes_synchronously_after_submit() {
+fn guarded_encoder_retire_and_submit_settles_synchronously_with_zero_callbacks() {
     let destroyed = Rc::new(RefCell::new(Vec::new()));
     let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
 
+    let enc = FakeGuardedEncoder::new(55, Rc::clone(&reg));
+    assert!(!reg.borrow_mut().begin_guarded_encoder(55), "duplicate guarded registration deduplicates");
+    // Subsequent `track_encoder` calls on a guarded encoder arm zero callbacks.
+    assert!(reg.borrow_mut().begin_external_encoder(55).is_none());
+    assert_eq!(reg.borrow().active_encoders(), 1);
+    assert_eq!(reg.borrow().armed_callbacks(), 0);
+
+    drop(FakeOwned::new(501, Rc::clone(&destroyed), Rc::clone(&reg)));
+    drop(FakeOwned::new(502, Rc::clone(&destroyed), Rc::clone(&reg)));
+    assert!(destroyed.borrow().is_empty(), "must defer destruction while guarded encoder is open");
+    assert_eq!(reg.borrow().retired_len(), 2);
+    assert_eq!(reg.borrow().armed_callbacks(), 0, "guarded encoder never attaches on_submitted_work_done");
+
+    enc.submit();
+    let mut got = destroyed.borrow().clone();
+    got.sort_unstable();
+    assert_eq!(got, vec![501, 502]);
+    assert_eq!(reg.borrow().active_encoders(), 0);
+    assert_eq!(reg.borrow().retired_len(), 0);
+}
+
+#[test]
+fn guarded_encoder_drop_unsubmitted_settles_deterministically_with_zero_callbacks() {
+    let destroyed = Rc::new(RefCell::new(Vec::new()));
+    let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
+
+    {
+        let _enc = FakeGuardedEncoder::new(66, Rc::clone(&reg));
+        assert!(reg.borrow_mut().begin_external_encoder(66).is_none());
+        drop(FakeOwned::new(601, Rc::clone(&destroyed), Rc::clone(&reg)));
+        assert!(destroyed.borrow().is_empty());
+        assert_eq!(reg.borrow().armed_callbacks(), 0);
+        // `_enc` drops unsubmitted at end of scope.
+    }
+
+    assert_eq!(*destroyed.borrow(), vec![601]);
+    assert_eq!(reg.borrow().active_encoders(), 0);
+    assert_eq!(reg.borrow().retired_len(), 0);
+}
+
+#[test]
+fn external_encoder_arms_callback_eagerly_and_never_leaks_on_submit_or_drop() {
+    let destroyed = Rc::new(RefCell::new(Vec::new()));
+    let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
+
+    // 1. External encoder with zero retired resources still arms eagerly so unsubmitted drop
+    //    cannot leak a stale active entry.
+    let key_empty = 99u64;
+    let tok_empty = reg
+        .borrow_mut()
+        .begin_external_encoder(key_empty)
+        .expect("external encoder must arm eagerly on first registration");
+    assert_eq!(reg.borrow().active_encoders(), 1);
+    assert_eq!(reg.borrow().armed_callbacks(), 1);
+    assert!(reg.borrow_mut().end_encoder_token(key_empty, &tok_empty).is_empty());
+    assert_eq!(reg.borrow().active_encoders(), 0, "unsubmitted external encoder must not leak");
+
+    // 2. External encoder with retired resources settles synchronously on submit and ignores
+    //    late callback invocation.
     let key_a = 101u64;
-    let tok_a = reg.borrow_mut().begin_encoder(key_a).expect("first registration returns token");
+    let tok_a = reg
+        .borrow_mut()
+        .begin_external_encoder(key_a)
+        .expect("first registration returns token");
     assert!(
-        reg.borrow_mut().begin_encoder(key_a).is_none(),
+        reg.borrow_mut().begin_external_encoder(key_a).is_none(),
         "duplicate track_encoder on same encoder deduplicates",
     );
     assert_eq!(reg.borrow().active_encoders(), 1);
+    assert_eq!(reg.borrow().armed_callbacks(), 1);
 
     drop(FakeOwned::new(10, Rc::clone(&destroyed), Rc::clone(&reg)));
     drop(FakeOwned::new(11, Rc::clone(&destroyed), Rc::clone(&reg)));
@@ -120,15 +209,16 @@ fn interleaved_encoders_submit_a_keeps_shared_resource_alive_until_b_finishes() 
     let key_a = 1u64;
     let key_b = 2u64;
 
-    // Open encoder A and drop resource 100 (only A is active).
-    let tok_a = reg.borrow_mut().begin_encoder(key_a).expect("track A");
+    // Open encoder A (guarded) and drop resource 100 (only A is active).
+    assert!(reg.borrow_mut().begin_guarded_encoder(key_a));
     drop(FakeOwned::new(100, Rc::clone(&destroyed), Rc::clone(&reg)));
 
-    // Open encoder B while A is still unsubmitted, then drop resource 200 (both A & B active).
-    let tok_b = reg.borrow_mut().begin_encoder(key_b).expect("track B");
+    // Open encoder B (external) while A is still unsubmitted, then drop resource 200 (both active).
+    let tok_b = reg.borrow_mut().begin_external_encoder(key_b).expect("track B");
     drop(FakeOwned::new(200, Rc::clone(&destroyed), Rc::clone(&reg)));
     assert!(destroyed.borrow().is_empty());
     assert_eq!(reg.borrow().active_encoders(), 2);
+    assert_eq!(reg.borrow().armed_callbacks(), 1);
     assert_eq!(reg.borrow().retired_len(), 2);
 
     // Submit encoder A while encoder B is STILL open and unsubmitted:
@@ -146,8 +236,8 @@ fn interleaved_encoders_submit_a_keeps_shared_resource_alive_until_b_finishes() 
     assert_eq!(*destroyed.borrow(), vec![100]);
     assert_eq!(reg.borrow().retired_len(), 2);
 
-    // Submit (or drop unsubmitted) encoder B: both 200 and 300 destroy now.
-    for h in reg.borrow_mut().finish_encoder(key_b) {
+    // External B settles via its callback token: both 200 and 300 destroy now.
+    for h in reg.borrow_mut().end_encoder_token(key_b, &tok_b) {
         h.destroy();
     }
     let mut got = destroyed.borrow().clone();
@@ -156,8 +246,7 @@ fn interleaved_encoders_submit_a_keeps_shared_resource_alive_until_b_finishes() 
     assert_eq!(reg.borrow().active_encoders(), 0);
     assert_eq!(reg.borrow().retired_len(), 0);
 
-    // Late callbacks for both encoders are clean no-ops.
-    assert!(reg.borrow_mut().end_encoder_token(key_a, &tok_a).is_empty());
+    // Late callback on B is a clean no-op.
     assert!(reg.borrow_mut().end_encoder_token(key_b, &tok_b).is_empty());
 }
 
@@ -166,8 +255,8 @@ fn deferred_retirement_waits_for_unsubmitted_encoder_guard_drops() {
     let destroyed = Rc::new(RefCell::new(Vec::new()));
     let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
 
-    let enc_a = reg.borrow_mut().begin_encoder(11).expect("track A");
-    let enc_b = reg.borrow_mut().begin_encoder(22).expect("track B");
+    let enc_a = reg.borrow_mut().begin_external_encoder(11).expect("track A");
+    let enc_b = reg.borrow_mut().begin_external_encoder(22).expect("track B");
 
     drop(FakeOwned::new(20, Rc::clone(&destroyed), Rc::clone(&reg)));
     assert!(destroyed.borrow().is_empty());
@@ -230,6 +319,14 @@ fn owned_gpu_texture_and_buffer_lifecycle_and_into_inner() {
     track_encoder(&mut encoder);
     queue.submit([encoder.finish()]);
     flush_retired_for_encoder(key);
+
+    // OwnedEncoder submits and drops unsubmitted cleanly.
+    let mut guarded = OwnedEncoder::new(device.create_command_encoder(&Default::default()));
+    let _ = guarded.encoder_mut();
+    guarded.submit(&queue);
+    let unsubmitted = OwnedEncoder::new(device.create_command_encoder(&Default::default()));
+    drop(unsubmitted);
+
     drop(buf);
     drop(raw);
 }

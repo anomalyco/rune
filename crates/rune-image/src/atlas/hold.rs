@@ -154,6 +154,9 @@ impl ImageAtlas {
         self.deferred_this_frame = Vec::new();
         self.deferred_prev_frame = Vec::new();
         self.dirty_pages = Vec::new();
+        if had {
+            self.dirty_whole = true;
+        }
         self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
         self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
         self.free_pages = Vec::new();

@@ -501,7 +501,11 @@ impl WindowFrame<'_> {
         if self.host.app.rt().has_dirty_versioned_shape() {
             let _runtime = StageGuard::enter(FrameStage::Runtime);
             let started = crate::time::now();
-            if self.host.app.rt_mut().repaint_dirty_versioned_shapes() {
+            let repainted = {
+                let _paint = StageGuard::enter(FrameStage::Paint);
+                self.host.app.rt_mut().repaint_dirty_versioned_shapes()
+            };
+            if repainted {
                 self.state.looped = None;
                 self.state.ran_loop_step = false;
             }

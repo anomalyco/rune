@@ -778,3 +778,161 @@ fn retained_region_inside_el_portal_expands_mounts_at_portal_path_and_updates() 
     assert!(!rt.state.pop_region.is_mounted());
     assert_eq!(unmounted.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn cloned_and_moved_prebuilt_retained_region_mounts_without_virtual_rows() {
+    use std::cell::Cell;
+
+    struct State {
+        show_cached: bool,
+        use_moved: bool,
+        tick: u32,
+        cached_region: RetainedRegion,
+        moved_region: RetainedRegion,
+        cached: El,
+        moved: Cell<Option<El>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(240.0, 120.0);
+        if s.show_cached {
+            root = root.child(s.cached.clone());
+        }
+        if s.use_moved && let Some(el) = s.moved.take() {
+            root = root.child(el);
+        }
+        root
+    }
+
+    let cached_region = RetainedRegion::new();
+    let cached = col().key("cached-wrap").size(240.0, 40.0).child(
+        cached_region
+            .view("pre-reg", |s: &State, _| text(format!("pre:{}", s.tick)).key("pre-txt").size(240.0, 40.0))
+            .size(240.0, 40.0),
+    );
+    let moved_region = RetainedRegion::new();
+    let moved = col().key("moved-wrap").size(240.0, 40.0).child(
+        moved_region
+            .view("mv-reg", |s: &State, _| text(format!("mv:{}", s.tick)).key("mv-txt").size(240.0, 40.0))
+            .size(240.0, 40.0),
+    );
+
+    let mut rt = Runtime::new(
+        State {
+            show_cached: false,
+            use_moved: false,
+            tick: 0,
+            cached_region,
+            moved_region,
+            cached,
+            moved: Cell::new(Some(moved)),
+        },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.cached_region.is_mounted() && !rt.state.moved_region.is_mounted());
+
+    // Conditional mount of a prebuilt cloned El with no other RetainedRegion in view().
+    rt.update(|s, tx| { s.show_cached = true; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.cached_region.is_mounted(), "cloned prebuilt region must expand and mount");
+    assert_eq!(find_live(&rt.elements(), "pre-txt").and_then(|e| e.text.as_deref()), Some("pre:0"));
+
+    // Isolated splice on the mounted cloned region must succeed without rebuilding.
+    let rb = rt.stats.rebuilds;
+    rt.update_retained(|s, tx| { s.tick = 1; tx.instant(); let _ = s.cached_region.invalidate(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.rebuilds, rb, "isolated splice on prebuilt region must not rebuild");
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(find_live(&rt.elements(), "pre-txt").and_then(|e| e.text.as_deref()), Some("pre:1"));
+
+    // Moving a prebuilt El directly into view() (no clone during commit) must also mount.
+    rt.update(|s, tx| { s.show_cached = false; s.use_moved = true; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.cached_region.is_mounted());
+    assert!(rt.state.moved_region.is_mounted(), "moved prebuilt region must expand and mount");
+    assert_eq!(find_live(&rt.elements(), "mv-txt").and_then(|e| e.text.as_deref()), Some("mv:1"));
+}
+
+#[test]
+fn cloned_prebuilt_retained_region_mounts_in_virtual_items_and_portal_virtual_rows() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use crate::{GrowthSpec, VirtualItems};
+
+    struct PrebuiltItems {
+        version: Cell<u64>,
+        keys: RefCell<Vec<String>>,
+        cached_item: El,
+    }
+    impl VirtualItems for PrebuiltItems {
+        fn version(&self) -> u64 { self.version.get() }
+        fn keys(&self) -> Vec<String> { self.keys.borrow().clone() }
+        fn build(&self, key: &str) -> El {
+            if key == "r-item" { self.cached_item.clone() } else { el().size(200.0, 32.0).child(text(key.to_owned())) }
+        }
+    }
+
+    struct State {
+        tick: u32,
+        open_portal: bool,
+        item_region: RetainedRegion,
+        portal_row_region: RetainedRegion,
+        items: Rc<PrebuiltItems>,
+        cached_portal_row: El,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut trigger = el().key("trigger").size(80.0, 28.0);
+        if s.open_portal {
+            trigger = trigger.portal(
+                TEST_POPOVERS,
+                col().key("pop-vp").size(200.0, 80.0).scroll(ScrollSpec::default()).child(
+                    col().key("pop-list").w(200.0).growth(GrowthSpec::default()).virtual_rows(
+                        4,
+                        32.0,
+                        |_: &State, i| Cow::Owned(format!("pr-{i}")),
+                        |s: &State, i| {
+                            if i == 0 { s.cached_portal_row.clone() } else { el().size(200.0, 32.0).child(text(format!("plain-{i}"))) }
+                        },
+                    ),
+                ),
+            );
+        }
+        col()
+            .size(300.0, 200.0)
+            .child(col().key("vitems").size(200.0, 80.0).virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>))
+            .child(trigger)
+            .child(el().key("pop-layer").size(300.0, 200.0).overlay_target(TEST_POPOVERS))
+    }
+
+    let item_region = RetainedRegion::new();
+    let cached_item = col().size(200.0, 32.0).child(
+        item_region.view("vi-reg", |s: &State, _| text(format!("vi:{}", s.tick)).key("vi-txt").size(200.0, 32.0)).size(200.0, 32.0),
+    );
+    let portal_row_region = RetainedRegion::new();
+    let cached_portal_row = col().size(200.0, 32.0).child(
+        portal_row_region.view("pv-reg", |s: &State, _| text(format!("pv:{}", s.tick)).key("pv-txt").size(200.0, 32.0)).size(200.0, 32.0),
+    );
+    let items = Rc::new(PrebuiltItems { version: Cell::new(1), keys: RefCell::new(vec!["plain-0".to_owned()]), cached_item });
+    let mut rt = Runtime::new(
+        State { tick: 0, open_portal: false, item_region, portal_row_region, items, cached_portal_row },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.item_region.is_mounted() && !rt.state.portal_row_region.is_mounted());
+
+    rt.update_if(|s, tx| { s.items.keys.borrow_mut().push("r-item".to_owned()); s.items.version.set(2); tx.instant(); false });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.item_region.is_mounted(), "cloned virtual_items region must expand and mount");
+    assert_eq!(find_live(&rt.elements(), "vi-txt").and_then(|e| e.text.as_deref()), Some("vi:0"));
+
+    rt.update(|s, tx| { s.open_portal = true; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.portal_row_region.is_mounted(), "cloned RetainedRegion inside portal virtual_rows must expand and mount");
+    assert_eq!(find_live(&rt.elements(), "pv-txt").and_then(|e| e.text.as_deref()), Some("pv:0"));
+}

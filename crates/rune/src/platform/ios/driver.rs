@@ -54,6 +54,7 @@ struct PendingApp<S: 'static> {
     spec: AppSpec<S>,
     state: S,
     runtime_config: RuntimeConfig<S>,
+    observability: crate::frame::stage::WindowObservability,
 }
 
 pub(super) struct BoxedApp<S: 'static> {
@@ -119,6 +120,7 @@ impl<S: 'static> BoxedApp<S> {
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
         let compositor = app.compositor.take();
+        let observability = app.observability.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
         let on_ready = app.on_ready.take();
@@ -139,6 +141,7 @@ impl<S: 'static> BoxedApp<S> {
                 spec,
                 state: *state,
                 runtime_config,
+                observability,
             }),
             host: None,
             shared,
@@ -311,7 +314,8 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 self.wide_color_depth,
             )
         }?
-        .with_system_clipboard();
+        .with_system_clipboard()
+        .with_observability(pending.observability, Some(self.handle.key()));
         if let Some(compositor) = self.compositor.take() {
             host = host.with_boxed_compositor(compositor);
         }

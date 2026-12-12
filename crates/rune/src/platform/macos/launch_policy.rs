@@ -22,17 +22,16 @@ pub(crate) fn bundle_of(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Whether `launch::begin` should run its pre-`NSApplication.shared` parallel warm-up path
-/// (raising the task role and spawning background CoreGraphics/AppKit/CoreText threads).
+/// (spawning background CoreGraphics/AppKit/CoreText threads).
 ///
 /// Plain main-thread launch is the default for **both** bundled `.app` apps and bare
 /// executables: calling `CGMainDisplayID` (opening SkyLight's WindowServer connection before
 /// AppKit registers with Launch Services), `+[NSImage imageWithSystemSymbolName:]` (touching
-/// AppKit off the main thread before `NSApplication.shared`), `CTFontCreateUIFontForLanguage`,
-/// and `task_policy_set(TASK_FOREGROUND_APPLICATION)` concurrently with
-/// `NSApplication.sharedApplication` can permanently break Dock communication on macOS 27 —
-/// losing custom Dock icons on bare executables and leaving bundled `.app` apps permanently
-/// flagged "Application Not Responding / Force Quit" with missing `applicationDockMenu:` items
-/// even across `killall Dock`.
+/// AppKit off the main thread before `NSApplication.shared`), and `CTFontCreateUIFontForLanguage`
+/// concurrently with `NSApplication.sharedApplication` can permanently break Dock communication
+/// on macOS 27 — losing custom Dock icons on bare executables and leaving bundled `.app` apps
+/// permanently flagged "Application Not Responding / Force Quit" with missing
+/// `applicationDockMenu:` items even across `killall Dock`.
 ///
 /// - `plain_env` (`RUNE_LAUNCH_PLAIN` set) always forces the plain main-thread path.
 /// - `parallel_env` (`RUNE_LAUNCH_PARALLEL` set) explicitly opts bundled `.app` launches
@@ -54,6 +53,21 @@ pub(crate) fn should_parallel_launch_for(
     warm_launch: bool,
 ) -> bool {
     warm_launch && should_parallel_launch(is_bundled, plain_env, parallel_env)
+}
+
+/// Whether `launch::begin` should promote the main thread and task to foreground scheduling
+/// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) synchronously before
+/// `NSApplication.shared`.
+///
+/// Runs for every bundled `.app` launch that takes foreground activation even when
+/// [`should_parallel_launch`] is `false`: promoting the task role and main-thread QoS on the
+/// main thread makes zero off-thread AppKit or SkyLight calls, keeping `main()`, storage
+/// startup, GPU prewarm, and early `NSApplication.shared` off Apple Silicon efficiency cores
+/// (`TASK_DEFAULT_APPLICATION`). `launch::settle` demotes the role back 1 second later if the
+/// app stayed inactive (`open -g`, `open -j`, or focus taken elsewhere).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const fn should_promote_foreground(is_bundled: bool, takes_activation: bool) -> bool {
+    is_bundled && takes_activation
 }
 
 /// Whether the macOS event loop should dispatch `NewEvents(Init)` and `Resumed` inside

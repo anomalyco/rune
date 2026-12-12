@@ -340,6 +340,7 @@ impl Renderer {
                 pinned_ready,
                 is_lcd_pass,
                 force_split,
+                self.span_run_policy,
                 |run, slot| {
                     let resolve_lcd = |r: &Range<u32>| {
                         if let Some(atlas_pipe) = lcd_atlas_pipeline

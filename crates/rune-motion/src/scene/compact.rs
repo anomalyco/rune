@@ -377,7 +377,7 @@ impl Scene {
                 let Some((base, len)) = self.base_lanes(i, prop_id) else {
                     continue;
                 };
-                if self.store.is_track_at_rest_on_bits(tid, &base[..len]) {
+                if self.store.is_scene_owned(tid) && self.store.is_track_at_rest_on_bits(tid, &base[..len]) {
                     self.store.remove_track_id(tid);
                     self.clear_node_track(i, prop_id);
                 }
@@ -385,6 +385,7 @@ impl Scene {
             if !self.presence_opacity_tracks.is_empty()
                 && self.node_track(i, prop::PRESENCE.id).is_none()
                 && let Some(tid) = self.presence_opacity_track(i)
+                && self.store.is_scene_owned(tid)
                 && self.store.is_track_at_rest_on_bits(tid, &[1.0])
             {
                 self.store.remove_track_id(tid);

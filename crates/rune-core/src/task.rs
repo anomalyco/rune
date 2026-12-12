@@ -171,6 +171,26 @@ pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> s
     }
 }
 
+/// Runs background `work` off the UI thread: on the shared native task pool natively, or on the
+/// web's background lane so slow background jobs (bulk prefetch, asset decode, or indexing) can
+/// never saturate the reserved foreground JSPI fibers. Fails only when the system has no thread
+/// left to give.
+pub fn spawn_background(
+    name: impl Into<String>,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        pool::run(name.into(), Box::new(work))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let _ = name;
+        web::queue_background(Box::new(work));
+        Ok(())
+    }
+}
+
 /// [`spawn`] after `delay`: scheduled on one shared lazy timer thread natively (so pending
 /// timers do not park pool worker threads), or a timer on the web.
 pub fn spawn_after(name: impl Into<String>, delay: Duration, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {

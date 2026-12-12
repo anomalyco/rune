@@ -279,6 +279,154 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
     .expect("STA thread panicked");
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
+    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
+    use ::windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+    };
+
+    // 1. Fresh uninitialized thread (like startup before WebView2/wry OLE/STA init):
+    // dispatching WinRT work to the dedicated MTA worker must NOT initialize MTA on the calling
+    // thread, leaving it free to enter STA cleanly.
+    let worker_tid_1 = std::thread::spawn(|| {
+        let caller_tid = std::thread::current().id();
+        let worker_tid = windows::run_in_winrt_mta(move || {
+            let tid = std::thread::current().id();
+            assert_ne!(tid, caller_tid, "WinRT work must run on the dedicated MTA worker");
+            // SAFETY: verifies the dedicated worker thread already belongs to the MTA (`S_FALSE`)
+            // and immediately balances the temporary reference.
+            unsafe {
+                assert_eq!(
+                    CoInitializeEx(None, COINIT_MULTITHREADED),
+                    S_FALSE,
+                    "dedicated WinRT worker thread must hold a live MTA apartment"
+                );
+                CoUninitialize();
+            }
+            tid
+        })
+        .expect("WinRT MTA worker must execute task");
+
+        // SAFETY: dedicated fresh caller thread whose apartment must remain untouched so
+        // STA/OLE consumers can initialize STA cleanly (`S_OK`).
+        unsafe {
+            assert_eq!(
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED),
+                S_OK,
+                "caller thread must not have been forced into MTA"
+            );
+            CoUninitialize();
+        }
+        worker_tid
+    })
+    .join()
+    .expect("fresh caller thread panicked");
+
+    // 2. Already-STA thread (like an active UI thread): WinRT work runs on the same persistent
+    // MTA worker thread without perturbing or uninitializing the caller's STA apartment.
+    let worker_tid_2 = std::thread::spawn(|| {
+        let caller_tid = std::thread::current().id();
+        // SAFETY: dedicated thread with no prior COM init; balanced below.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+        }
+        let worker_tid = windows::run_in_winrt_mta(move || {
+            let tid = std::thread::current().id();
+            assert_ne!(tid, caller_tid);
+            tid
+        })
+        .expect("WinRT MTA worker must execute task from STA caller");
+
+        // SAFETY: verifies the caller's STA apartment is still active (`S_FALSE`) and has no
+        // leaked reference after balancing both STA refs.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+            CoUninitialize();
+        }
+        worker_tid
+    })
+    .join()
+    .expect("STA caller thread panicked");
+
+    assert_eq!(
+        worker_tid_1, worker_tid_2,
+        "all WinRT calls must share the single persistent MTA worker thread"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_mta_worker_keeps_retained_winrt_toast_objects_valid_across_calls() {
+    use ::windows::Data::Xml::Dom::XmlDocument;
+    use ::windows::Foundation::TypedEventHandler;
+    use ::windows::UI::Notifications::ToastNotification;
+    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
+    use ::windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
+    use ::windows::core::{HSTRING, IInspectable, Ref};
+
+    // Create and retain a real WinRT `ToastNotification` (plus `Activated` token) from an
+    // ephemeral uninitialized thread, mimicking `POSTED` retaining a toast after `post()`
+    // returns.
+    let (toast, token) = std::thread::spawn(|| {
+        windows::run_in_winrt_mta(|| -> ::windows::core::Result<(ToastNotification, i64)> {
+            let doc = XmlDocument::new()?;
+            doc.LoadXml(&HSTRING::from(
+                "<toast><visual><binding template=\"ToastGeneric\"><text>Hello</text></binding></visual></toast>",
+            ))?;
+            let toast = ToastNotification::CreateToastNotification(&doc)?;
+            toast.SetTag(&HSTRING::from("retained-tag"))?;
+            toast.SetGroup(&HSTRING::from("rune"))?;
+            let token = toast.Activated(&TypedEventHandler::new(
+                move |_sender: Ref<ToastNotification>, _args: Ref<IInspectable>| Ok(()),
+            ))?;
+            Ok((toast, token))
+        })
+        .expect("WinRT MTA worker must execute")
+        .expect("creating WinRT ToastNotification inside persistent MTA must succeed")
+    })
+    .join()
+    .expect("producer thread panicked");
+
+    // After the producer thread exits, a separate STA thread inspects, detaches, and drops the
+    // retained `ToastNotification` through the same live MTA without tearing down COM or
+    // perturbing its STA apartment.
+    std::thread::spawn(move || {
+        // SAFETY: dedicated thread entering STA; balanced below.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+        }
+        let (tag, group) = windows::run_in_winrt_mta(
+            move || -> ::windows::core::Result<(String, String)> {
+                let tag = toast.Tag()?.to_string_lossy();
+                let group = toast.Group()?.to_string_lossy();
+                toast.RemoveActivated(token)?;
+                drop(toast);
+                Ok((tag, group))
+            },
+        )
+        .expect("WinRT MTA worker must execute")
+        .expect("retained ToastNotification must remain valid across calls");
+        assert_eq!(tag, "retained-tag");
+        assert_eq!(group, "rune");
+
+        // SAFETY: verifies STA remains active (`S_FALSE`) and balances both refs cleanly.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+        }
+    })
+    .join()
+    .expect("consumer STA thread panicked");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_auth_options_include_sound_only_when_requested() {

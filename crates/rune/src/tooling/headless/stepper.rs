@@ -3,6 +3,9 @@
 
 #[path = "stepper/frame.rs"]
 mod frame;
+#[cfg(test)]
+#[path = "stepper/sinks_tests.rs"]
+mod sinks_tests;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -15,14 +18,18 @@ use crate::el::Tx;
 use crate::frame::encoded::FrameReports;
 use crate::frame::stage::{HostObservability, StageRegistration, new_host_observability};
 use crate::render::surface_alpha::AlphaSurface;
-use crate::render::{Gpu, Offscreen, Renderer};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::{Env, Runtime};
 use crate::tooling::record::decode_readback_to_srgb_rgba8;
+use crate::tooling::{CaptureEncode, FrameSink};
 
 use super::HeadlessWake;
 use super::capture::clamped_dims_px;
+use super::gpu_sink::{
+    CapturePlan, GpuSinkDriver, make_headless_target_with_binding, resolve_capture_plan,
+};
 use super::rgba::{
-    HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame,
+    HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame,
     decode_raw_to_linear_f32,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,6 +61,11 @@ pub struct HeadlessStepper<S: 'static> {
     pub(super) alpha: Option<AlphaSurface>,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_timer: Option<GpuTimer>,
+    pub(super) frame_sink: Option<Box<dyn FrameSink>>,
+    pub(super) frame_sink_used: bool,
+    pub(super) gpu_sink: Option<GpuSinkDriver>,
+    pub(super) sink_failed: bool,
+    pub(super) sink_frame_index: usize,
     pub(super) config: HeadlessStepperConfig,
     pub(super) target_format: wgpu::TextureFormat,
     size: (f32, f32),
@@ -65,6 +77,8 @@ pub struct HeadlessStepper<S: 'static> {
     pub(super) shutter_accum: super::shutter::ShutterAccumulator,
     pub(super) rendered_any: bool,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) target_has_readback_frame: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) cached_raw_readback: Option<Vec<u8>>,
     pub(super) last_timings: Option<PassTimings>,
     prev_layer_allocations: u64,
@@ -74,6 +88,16 @@ pub struct HeadlessStepper<S: 'static> {
 
 impl<S: 'static> Drop for HeadlessStepper<S> {
     fn drop(&mut self) {
+        if !self.sink_failed {
+            if let Some(driver) = self.gpu_sink.take() {
+                drop(driver.finish_all(&self.gpu.device));
+            }
+            if let Some(mut sink) = self.frame_sink.take()
+                && self.frame_sink_used
+            {
+                drop(sink.finish());
+            }
+        }
         if let Some(mut comp) = self.comp.take() {
             comp.release_gpu();
         }
@@ -105,29 +129,54 @@ impl<S: 'static> HeadlessStepper<S> {
         if let Some(gpu) = app.gpu.take() {
             return Self::with_gpu(app, Arc::new(gpu), config);
         }
-        let target_format = config.pixel_format.texture_format();
-        let features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
+        let gpu_sink = app
+            .gpu_frame_sink
+            .take()
+            .map(|sink| GpuSinkDriver::try_new(sink, 1))
+            .transpose()?;
+        let plan = resolve_stepper_capture_plan(gpu_sink.as_ref(), config.pixel_format, None);
+        let comp_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
+        #[cfg(not(target_arch = "wasm32"))]
+        let features = if config.gpu_timestamps && app.compositor.is_some() {
+            comp_features
+                | wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        } else {
+            comp_features
+        };
+        #[cfg(target_arch = "wasm32")]
+        let features = comp_features;
         let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
-            Renderer::try_new_classified(&gpu.device, target_format)
+            Renderer::try_new_classified(&gpu.device, plan.render_format)
                 .map_err(crate::render::SurfaceSetupError::from_shader)
         })
         .map_err(|e| e.message)?;
-        Self::build(app, Arc::new(gpu), Some(renderer), config)
+        Self::build(app, Arc::new(gpu), Some(renderer), gpu_sink, config)
     }
 
     /// Creates a new deterministic headless stepper reusing an existing [`Arc<Gpu>`].
-    pub fn with_gpu(app: App<S>, gpu: Arc<Gpu>, config: HeadlessStepperConfig) -> Result<Self, String> {
+    pub fn with_gpu(
+        mut app: App<S>,
+        gpu: Arc<Gpu>,
+        config: HeadlessStepperConfig,
+    ) -> Result<Self, String> {
         config.validate()?;
         if gpu.is_lost() {
             return Err("the provided GPU device was lost before headless stepping started".into());
         }
-        Self::build(app, gpu, None, config)
+        let gpu_sink = app
+            .gpu_frame_sink
+            .take()
+            .map(|sink| GpuSinkDriver::try_new(sink, 1))
+            .transpose()?;
+        Self::build(app, gpu, None, gpu_sink, config)
     }
 
     fn build(
         mut app: App<S>,
         gpu: Arc<Gpu>,
         prebuilt_renderer: Option<Renderer>,
+        gpu_sink: Option<GpuSinkDriver>,
         config: HeadlessStepperConfig,
     ) -> Result<Self, String> {
         let size = config.size.unwrap_or(app.spec.size);
@@ -140,6 +189,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let (chrome, titlebar, borderless) = (app.chrome, app.titlebar, app.window_options.borderless);
         let (fit_height, resize_anchor, color_scheme) =
             (app.fit_content_height, app.resize_anchor, app.color_scheme);
+        let frame_sink = app.frame_sink.take();
         let comp = app.compositor.take();
         let settle_ready = app.settle_ready.take();
         let on_ready = if config.run_on_ready { app.on_ready.take() } else { None };
@@ -181,8 +231,10 @@ impl<S: 'static> HeadlessStepper<S> {
             wake.waker(),
             Some(runtime_cfg),
         );
-        let target_format = config.pixel_format.texture_format();
-        let srgb_blend = config.pixel_format.srgb_blend();
+        let plan = resolve_stepper_capture_plan(gpu_sink.as_ref(), config.pixel_format, None);
+        let target_format = plan.render_format;
+        let srgb_blend = plan.srgb_blend;
+        let hdr_encode = plan.needs_hdr_pass;
         rt.core_mut().set_window_key(Some("main"));
         rt.core_mut().headless_chrome(chrome, titlebar, borderless);
         rt.core_mut().transparent = transparent;
@@ -200,7 +252,17 @@ impl<S: 'static> HeadlessStepper<S> {
         renderer.set_srgb_blend(srgb_blend);
         renderer.attach_text(&mut rt.core_mut().text.atlas);
 
-        let target = Offscreen::with_format(&gpu.device, wp, hp, target_format);
+        let has_gpu_sink = gpu_sink.is_some();
+        let shutter_active = config.shutter.is_some_and(super::shutter::Shutter::is_active);
+        let target = make_headless_target_with_binding(
+            &gpu.device,
+            wp,
+            hp,
+            target_format,
+            has_gpu_sink,
+            !has_gpu_sink || frame_sink.is_some() || hdr_encode || shutter_active,
+            hdr_encode,
+        );
         let alpha = transparent.then(|| AlphaSurface::new(&gpu.device, target_format, (wp, hp)));
         #[cfg(not(target_arch = "wasm32"))]
         let gpu_timer = config.gpu_timestamps.then(|| GpuTimer::new(&gpu)).flatten();
@@ -211,9 +273,12 @@ impl<S: 'static> HeadlessStepper<S> {
             gpu, renderer, target, alpha,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_timer,
+            frame_sink, frame_sink_used: false, gpu_sink, sink_failed: false, sink_frame_index: 0,
             config, target_format, size, wp, hp,
             frame_index: 0, time_s: 0.0, virtual_clock_s: 0.0,
             shutter_accum: super::shutter::ShutterAccumulator::new(), rendered_any: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            target_has_readback_frame: false,
             #[cfg(not(target_arch = "wasm32"))]
             cached_raw_readback: None,
             last_timings: None, prev_layer_allocations,
@@ -250,6 +315,9 @@ impl<S: 'static> HeadlessStepper<S> {
     pub fn step_by(&mut self, dt: f64) -> Result<PassTimings, String> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(bad_step_dt(dt));
+        }
+        if let Some(shutter) = self.active_shutter() {
+            return self.step_by_shuttered(shutter, dt);
         }
         if !self.rendered_any {
             if dt <= 1e-12 {
@@ -369,16 +437,50 @@ impl<S: 'static> HeadlessStepper<S> {
         let max_dim = self.gpu.device.limits().max_texture_dimension_2d;
         let (new_wp, new_hp) = clamped_dims_px(size, scale, max_dim);
         if (new_wp, new_hp) != (self.wp, self.hp) {
+            if let Some(driver) = self.gpu_sink.as_mut()
+                && let Err(err) = driver.finish_in_flight(&self.gpu.device)
+            {
+                self.sink_failed = true;
+                return Err(err);
+            }
             self.wp = new_wp;
             self.hp = new_hp;
-            self.target = Offscreen::with_format(&self.gpu.device, new_wp, new_hp, self.target_format);
+            self.target = self.make_target(new_wp, new_hp);
             if self.alpha.is_some() {
                 self.alpha = Some(AlphaSurface::new(&self.gpu.device, self.target_format, (new_wp, new_hp)));
             }
         }
         self.shutter_accum.clear();
         #[cfg(not(target_arch = "wasm32"))]
-        { self.cached_raw_readback = None; }
+        {
+            self.target_has_readback_frame = false;
+            self.cached_raw_readback = None;
+        }
+        Ok(())
+    }
+
+    /// Flushes and finalizes any attached [`App::gpu_frame_sink`] and [`App::frame_sink`] once
+    /// stepping is complete, propagating any sink `finish()` error.
+    ///
+    /// Sinks are left untouched if zero frames were delivered or if an earlier sink callback
+    /// returned an error. Dropping the stepper without calling `finish()` also finalizes
+    /// unfinished sinks while discarding finish errors.
+    pub fn finish(mut self) -> Result<(), String> {
+        let failed = self.sink_failed;
+        self.sink_failed = true;
+        let gpu_sink = self.gpu_sink.take();
+        let frame_sink = self.frame_sink.take();
+        if failed {
+            return Ok(());
+        }
+        if let Some(driver) = gpu_sink {
+            driver.finish_all(&self.gpu.device)?;
+        }
+        if let Some(mut sink) = frame_sink
+            && self.frame_sink_used
+        {
+            sink.finish()?;
+        }
         Ok(())
     }
 
@@ -444,12 +546,53 @@ impl<S: 'static> HeadlessStepper<S> {
     #[inline]
     pub fn renderer(&self) -> &Renderer { &self.renderer }
 
+    #[inline]
+    pub(super) fn capture_plan(&self) -> CapturePlan {
+        resolve_stepper_capture_plan(
+            self.gpu_sink.as_ref(),
+            self.config.pixel_format,
+            Some(self.rt.srgb_blend()),
+        )
+    }
+
+    #[inline]
+    pub(super) fn gpu_encode(&self) -> CaptureEncode {
+        self.gpu_sink.as_ref().map_or(CaptureEncode::Native, GpuSinkDriver::encode)
+    }
+
+    #[inline]
+    pub(super) fn has_hdr_gpu_encode(&self) -> bool {
+        self.gpu_encode().is_hdr()
+    }
+
+    pub(super) fn make_target(&self, width: u32, height: u32) -> Offscreen {
+        let has_gpu_sink = self.gpu_sink.is_some();
+        let hdr_encode = self.has_hdr_gpu_encode();
+        let shutter_active = self.active_shutter().is_some();
+        let with_readback = !has_gpu_sink || self.frame_sink.is_some() || hdr_encode || shutter_active;
+        make_headless_target_with_binding(
+            &self.gpu.device,
+            width,
+            height,
+            self.target_format,
+            has_gpu_sink,
+            with_readback,
+            hdr_encode,
+        )
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn read_raw_target_bytes(&mut self) -> Result<&[u8], String> {
         if !self.rendered_any {
             return Err("no frame has been rendered yet; call step_frame() or seek_to_time() first".into());
         }
         if self.cached_raw_readback.is_none() {
+            if !self.target_has_readback_frame || !self.target.has_readback() {
+                return Err(
+                    "CPU pixel readback is unavailable when rendering directly into a zero-readback GpuFrameSink without a companion FrameSink, HDR encode pass, or shutter"
+                        .into(),
+                );
+            }
             if self.gpu.is_lost() {
                 return Err("GPU device was lost before pixel readback".into());
             }
@@ -464,6 +607,37 @@ impl<S: 'static> HeadlessStepper<S> {
     #[cfg(target_arch = "wasm32")]
     fn read_raw_target_bytes(&mut self) -> Result<&[u8], String> {
         Err("blocking GPU readback is unsupported on web".into())
+    }
+}
+
+pub(super) fn resolve_stepper_capture_plan(
+    driver: Option<&GpuSinkDriver>,
+    pixel_format: HeadlessPixelFormat,
+    rt_srgb_blend: Option<bool>,
+) -> CapturePlan {
+    if let Some(driver) = driver {
+        let encode = driver.encode();
+        let requested = driver.requested_format();
+        if encode.is_hdr() || requested.is_some() {
+            let srgb = rt_srgb_blend.unwrap_or_else(|| pixel_format.srgb_blend());
+            return resolve_capture_plan(requested, encode, srgb);
+        }
+    }
+    if pixel_format == HeadlessPixelFormat::LinearRgba16F {
+        return CapturePlan {
+            render_format: wgpu::TextureFormat::Rgba16Float,
+            sink_format: wgpu::TextureFormat::Rgba16Float,
+            srgb_blend: false,
+            needs_hdr_pass: false,
+        };
+    }
+    let srgb_blend = rt_srgb_blend.unwrap_or_else(|| pixel_format.srgb_blend());
+    let format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+    CapturePlan {
+        render_format: format,
+        sink_format: format,
+        srgb_blend,
+        needs_hdr_pass: false,
     }
 }
 

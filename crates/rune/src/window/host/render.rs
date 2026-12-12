@@ -279,6 +279,18 @@ impl FrameProfile {
     }
 }
 
+/// Whether the attached compositor may paint custom passes or effect slots on this frame.
+///
+/// Mirrors `window::win32::resize_sync::frame::drag_target_exact`: when an attached compositor
+/// reports `draws_own() == false` and the frame carries no `El::effect` slots or non-zero
+/// `El::mark`s, it delegates straight to `Frame::draw_ui` and can share the preserving copy-ring,
+/// GPU `ScrollBlit`, and pre-encode `prepare_ui` fast paths.
+#[inline]
+pub(super) fn is_compositor_active(app: &dyn super::WindowApp) -> bool {
+    app.has_compositor()
+        && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_window_render(
     host: &mut Host,
@@ -290,6 +302,7 @@ pub(super) fn prepare_window_render(
     info: &mut StepInfo,
 ) -> RenderPrep<PreparedWindowFrame> {
     let _upload = StageGuard::enter(FrameStage::Upload);
+    host.app.rt_mut().frame.clear_default_ui_prepared();
     let (size, has_alpha) = match host.win.as_ref() {
         Some(l) => ((l.config.width, l.config.height), l.alpha.is_some()),
         None => unreachable!("window lives across frame"),
@@ -386,6 +399,7 @@ pub(super) fn prepare_window_render(
         !dirty_images.is_none(),
         looped.is_some(),
     );
+    let compositor_active = is_compositor_active(host.app.as_ref());
     let (part, whole_why) = if pose_arming {
         if let Some(l) = host.win.as_mut() {
             l.damage.reset();
@@ -410,14 +424,17 @@ pub(super) fn prepare_window_render(
             Some("image")
         } else if surface_whole {
             Some("surface")
-        } else if host.app.compositor_draws_own() && !host.app.compositor_partial_frames() {
+        } else if compositor_active && !host.app.compositor_partial_frames() {
             Some("compositor")
         } else {
             gpu.whole_frames_reason()
         };
         // A compositor that opted in to partial frames: its `draw_with` takes what's armed, and
         // its effect slots, unchanged (`Frame::effects_unchanged`), don't stop the arming.
-        renderer.arm_for_compositor(whole.is_none() && host.app.compositor_partial_frames());
+        // Keep `Slots::Off` while the compositor is quiet so `ScrollBlit` stays eligible.
+        renderer.arm_for_compositor(
+            whole.is_none() && compositor_active && host.app.compositor_partial_frames(),
+        );
         // A new swap chain (`rebind_alpha`, a replaced surface, any configure: a resize, a blend
         // switch, `acquire` retrying an outdated surface) draws its first frame whole, through
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
@@ -425,7 +442,7 @@ pub(super) fn prepare_window_render(
         renderer.set_damage_copy_target(damage::copy_ring_target(
             l.surface.as_ref(),
             swap,
-            whole.is_none() && corners == 0.0 && !host.app.has_compositor(),
+            whole.is_none() && corners == 0.0 && !compositor_active,
         ));
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
         let fade_stops = rt.fade_stops();
@@ -478,7 +495,7 @@ pub(super) fn prepare_window_render(
             let skip_prefix = renderer
                 .damage_skip_prefix(rt.upload_prefix_proof(looped.is_some()), &rt.instances);
             let allow_scroll = copy_dst
-                && !host.app.has_compositor()
+                && !compositor_active
                 && crate::render::scroll_blit_fits(size, l.config.format);
             let planned = l.damage.plan_with_images_and_surfaces_inline(
                 renderer.last_instances(),
@@ -527,7 +544,7 @@ pub(super) fn prepare_window_render(
                     draw,
                     present,
                 } => {
-                    if !host.app.has_compositor()
+                    if !compositor_active
                         && renderer.arm_damage_scroll_culled(
                             &gpu.device,
                             &gpu.queue,
@@ -552,13 +569,14 @@ pub(super) fn prepare_window_render(
     };
     // Run default-UI `prepare_ui` inside `FrameStage::Upload` so shadow diffing, compact glyph
     // repacking, and staging writes are not misattributed to `FrameStage::Encode`.
-    let ui_prepared = if !host.app.has_compositor()
+    let ui_prepared = if !compositor_active
         && !pose_arming
         && !host.poll_gpu_loss()
         && let Some((gpu, renderer)) = host.gpu.as_mut()
     {
         let rt = host.app.rt_mut();
         renderer.set_fade_stops(rt.fade_stops());
+        crate::frame::host_step::sync_effect_slices(renderer, rt);
         let before = (
             rt.text.atlas.clock(),
             rt.text.atlas.outlines.generation(),
@@ -566,13 +584,32 @@ pub(super) fn prepare_window_render(
         );
         let paint = rt.paint_buffers_mut();
         renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
-        if rt.text.atlas.clock() != before.0
+        let invalidated = rt.text.atlas.clock() != before.0
             || rt.text.atlas.outlines.generation() != before.1
-            || rt.text.atlas.resident_caches.len() < before.2
-        {
+            || rt.text.atlas.resident_caches.len() < before.2;
+        if invalidated {
             rt.invalidate();
         }
-        true
+        let has_shadow = !invalidated
+            && renderer
+                .core
+                .held_instances(rt.paint_count(), rt.instances.len())
+                .is_some();
+        if has_shadow {
+            let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+            rt.frame.latch_default_ui_prepared(
+                renderer.core.prepare_seq(),
+                size,
+                clear,
+                renderer.fade_stops(),
+                renderer.srgb_blend(),
+                rt.paint_count(),
+                rt.instances.len(),
+            );
+        } else {
+            rt.frame.clear_default_ui_prepared();
+        }
+        !invalidated
     } else {
         false
     };
@@ -609,6 +646,7 @@ pub(super) fn render_window_frame(
 ) -> RenderFrameOutcome {
     let _encode = StageGuard::enter(FrameStage::Encode);
     if host.poll_gpu_loss() {
+        host.app.rt_mut().frame.clear_default_ui_prepared();
         return RenderFrameOutcome {
             comp_animating: false,
             gpu_failed: true,
@@ -622,6 +660,7 @@ pub(super) fn render_window_frame(
     });
     super::draw::gpu_telemetry::begin_gpu_frame_telemetry(host, has_corners || has_alpha);
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+        host.app.rt_mut().frame.clear_default_ui_prepared();
         return RenderFrameOutcome {
             comp_animating: false,
             gpu_failed: true,
@@ -629,7 +668,7 @@ pub(super) fn render_window_frame(
     };
     let target = l.alpha.as_ref().map_or(&prepared.view, |a| &a.view);
     let comp_animating = if host.app.has_compositor() {
-        host.app.render_compositor(CompositorFrame {
+        let animating = host.app.render_compositor(CompositorFrame {
             device: &gpu.device,
             queue: &gpu.queue,
             encoder: &mut prepared.encoder,
@@ -639,8 +678,11 @@ pub(super) fn render_window_frame(
             dt: info.dt,
             update_ms: info.update_ms,
             ui: &mut *renderer,
-        })
+        });
+        host.app.rt_mut().frame.clear_default_ui_prepared();
+        animating
     } else if prepared.ui_prepared {
+        host.app.rt_mut().frame.clear_default_ui_prepared();
         renderer.draw(
             &mut prepared.encoder,
             target,

@@ -190,7 +190,7 @@ impl RuntimeCore {
     }
 
     fn selectable_touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
-        if self.is_selection_ui_hidden() { return None; }
+        if self.is_selection_ui_hidden() || self.pointer.touch_in_select_drag() { return None; }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;
@@ -356,9 +356,17 @@ impl RuntimeCore {
     /// reopening the Android floating `ActionMode` after a handle drag, Select All, or tapping
     /// the caret handle.
     pub(crate) fn open_selection_text_menu(&mut self, app: &mut dyn AppDriver) -> bool {
+        self.open_selection_text_menu_at(app, (0.0, 0.0))
+    }
+
+    /// Like [`Self::open_selection_text_menu`], anchoring the queued pop-up at view point `anchor`
+    /// (used by web touch selection handles so the Copy/field menu opens beside the selection).
+    pub(crate) fn open_selection_text_menu_at(&mut self, app: &mut dyn AppDriver, anchor: (f32, f32)) -> bool {
         if self.front_is_text_menu() {
             // Can't fail: a front menu is open (no `NotOpen`) and a cancel picks no item.
             self.resolve_popup(app, None).ok();
+        } else {
+            self.dismiss_front_text_menu();
         }
         if let Some(i) = self.focused_index()
             && !self.subtree_exiting(i)
@@ -366,12 +374,12 @@ impl RuntimeCore {
             && self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some() && inp.edit.preedit().is_none())
         {
             let path = self.tree.nodes[i].path.clone();
-            let Some((menu, field)) = self.build_field_menu(app, i, path.to_string(), (0.0, 0.0), None) else {
+            let Some((menu, field)) = self.build_field_menu(app, i, path.to_string(), anchor, None) else {
                 return false;
             };
             self.host.popups.push_back(crate::popup_menu::Request {
                 menu,
-                anchor: crate::PopupAnchor::Point(0.0, 0.0),
+                anchor: crate::PopupAnchor::Point(anchor.0, anchor.1),
                 on_pick: Box::new(|_, _, _| {}),
                 field: Some(Box::new(field)),
                 text_menu: true,
@@ -392,7 +400,7 @@ impl RuntimeCore {
         };
         self.host.popups.push_back(crate::popup_menu::Request {
             menu,
-            anchor: crate::PopupAnchor::Point(0.0, 0.0),
+            anchor: crate::PopupAnchor::Point(anchor.0, anchor.1),
             on_pick: Box::new(move |_, picked, tx| {
                 if picked == Some("copy") {
                     tx.copy_text_or_html(text, html);
