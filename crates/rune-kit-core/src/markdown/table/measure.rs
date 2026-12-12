@@ -236,11 +236,11 @@ impl Renderer<'_> {
                 if inl.text.is_empty() && self.inline_text.is_none() {
                     continue;
                 }
-                let resolved = self.resolve_links(inl);
+                let (resolved, code_ranges) = self.resolve_links_with_code(inl);
                 let shortcuts = self.shortcut_hits(&resolved);
                 let link_pills = self.resolve_link_pills(&resolved);
                 let (mut spans, span_styles) =
-                    self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
+                    self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
                 let images = maps.get(j).map_or(&[][..], |m| &*m.1);
                 let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
                 if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
@@ -272,12 +272,15 @@ impl Renderer<'_> {
                 // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
-                let in_link = |a: usize, b: usize| resolved.links.iter().any(|l| l.0 <= a && b <= l.1);
+                let in_outer_or_code_link = |a: usize, b: usize| {
+                    code_ranges.binary_search(&(a, b)).is_ok()
+                        || resolved.links.iter().any(|l| l.0 <= a && b <= l.1 && (l.0 < a || b < l.1))
+                };
                 let open_end = resolved.spans.iter().any(|c| {
                     let (a, b) = (c.0 as usize, c.1 as usize);
                     c.2 == Style::Code
                         && b >= resolved.text.len()
-                        && !in_link(a, b)
+                        && !in_outer_or_code_link(a, b)
                         && !shortcuts.iter().any(|h| h.code_range == (a..b))
                 });
                 let pad = if open_end { self.s.inline_code_pad } else { 0.0 };

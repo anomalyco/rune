@@ -472,3 +472,231 @@ fn autolink_false_late_reference_definition_falls_back_to_full_parse() {
     assert_eq!(*d_blocks, wd_blocks);
     assert_eq!((&d_sources[..], &d_tasks[..], &d_starts[..], &d_maps[..]), (&wd_sources[..], &wd_tasks[..], &wd_starts[..], &wd_maps[..]));
 }
+
+fn para_links_with(src: &str, dialect: Dialect) -> Vec<(String, String)> {
+    let blocks = parse_with(src, dialect);
+    let mut out = Vec::new();
+    for b in blocks {
+        if let Block::Para(inl) = b {
+            for (a, z, u) in &inl.links {
+                out.push((inl.text[*a..*z].to_owned(), u.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn assert_link_spans_match(blocks: &[Block], src: &str) {
+    fn check(inl: &Inline, src: &str) {
+        let from_spans: Vec<(usize, usize)> = inl
+            .spans
+            .iter()
+            .filter(|(_, _, st)| matches!(st, Style::Link))
+            .map(|&(a, b, _)| (a as usize, b as usize))
+            .collect();
+        let from_links: Vec<(usize, usize)> = inl.links.iter().map(|&(a, b, _)| (a, b)).collect();
+        assert_eq!(from_spans, from_links, "Style::Link spans match links order for {src:?}");
+        for &(a, b, _) in &inl.links {
+            assert!(a < b && b <= inl.text.len(), "valid bounds {a}..{b} in {:?}", inl.text);
+            assert!(inl.text.is_char_boundary(a) && inl.text.is_char_boundary(b));
+        }
+    }
+    for b in blocks {
+        match b {
+            Block::Para(inl) | Block::Heading(_, inl) => check(inl, src),
+            Block::List { items, .. } => {
+                for item in items {
+                    assert_link_spans_match(item, src);
+                }
+            }
+            Block::Quote(inner) => assert_link_spans_match(inner, src),
+            Block::Table(t) => {
+                for c in &t.head {
+                    check(c, src);
+                }
+                for r in &t.rows {
+                    for c in r {
+                        check(c, src);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn autolink_code_matches_whole_span_embedded_ipv6_and_balanced_delimiters() {
+    let code_on = Dialect::new().autolink_code(true);
+    for (src, want) in [
+        ("`https://github.com/anomalyco/rune/pull/6513`", vec!["https://github.com/anomalyco/rune/pull/6513"]),
+        ("`http://localhost:3000/api`", vec!["http://localhost:3000/api"]),
+        ("`HTTP://EXAMPLE.COM/Path`", vec!["HTTP://EXAMPLE.COM/Path"]),
+        ("`curl -fsSL https://opencode.ai/install | bash`", vec!["https://opencode.ai/install"]),
+        ("`fetch('https://api.example.com/v1?x=1#top')`", vec!["https://api.example.com/v1?x=1#top"]),
+        ("`fetch(\"https://api.example.com/v2\")`", vec!["https://api.example.com/v2"]),
+        ("`{'url':'https://example.com/a','m':'GET'}`", vec!["https://example.com/a"]),
+        (
+            "`{'a':'https://a.example','b':'https://b.example'}`",
+            vec!["https://a.example", "https://b.example"],
+        ),
+        (
+            "`https://en.wikipedia.org/wiki/Murphy's_law`",
+            vec!["https://en.wikipedia.org/wiki/Murphy's_law"],
+        ),
+        (
+            "`(https://en.wikipedia.org/wiki/Rust_(programming_language))`",
+            vec!["https://en.wikipedia.org/wiki/Rust_(programming_language)"],
+        ),
+        ("`http://[::1]`", vec!["http://[::1]"]),
+        ("`http://[::1]:3000/api`", vec!["http://[::1]:3000/api"]),
+        ("`http://[2001:db8::1]:8080/health`", vec!["http://[2001:db8::1]:8080/health"]),
+        ("`https://example.com/a.`", vec!["https://example.com/a"]),
+        ("`https://example.com/a,`", vec!["https://example.com/a"]),
+        ("`https://example.com/a;`", vec!["https://example.com/a"]),
+        ("`https://example.com/a:`", vec!["https://example.com/a"]),
+        ("`https://example.com/a!`", vec!["https://example.com/a"]),
+        ("`https://example.com/a?`", vec!["https://example.com/a"]),
+        ("`{https://example.com}`", vec!["https://example.com"]),
+        ("`<https://example.com/wrapped>`", vec!["https://example.com/wrapped"]),
+        ("`<span>https://example.com/tag</span>`", vec!["https://example.com/tag"]),
+        (
+            "`https://github.com/anomalyco/rune/compare/dev...main`",
+            vec!["https://github.com/anomalyco/rune/compare/dev...main"],
+        ),
+        (
+            "`curl https://a.example/x, https://b.example/y;`",
+            vec!["https://a.example/x", "https://b.example/y"],
+        ),
+    ] {
+        let expected: Vec<(String, String)> = want.into_iter().map(|u| (u.to_owned(), u.to_owned())).collect();
+        assert_eq!(para_links_with(src, code_on), expected, "autolink_code(true) for {src:?}");
+        assert!(para_links_with(src, Dialect::default()).is_empty(), "default keeps {src:?} plain");
+        assert_link_spans_match(&parse_with(src, code_on), src);
+    }
+}
+
+#[test]
+fn autolink_code_rejects_placeholders_ellipses_unsafe_schemes_bare_www_and_blocks() {
+    let code_on = Dialect::new().autolink_code(true);
+    for src in [
+        "`www.example.com`",
+        "`javascript:alert(1)`",
+        "`data:text/html,<script>alert(1)</script>`",
+        "`file:///etc/hosts`",
+        "`mailto:user@example.com`",
+        "`vbscript:msgbox(1)`",
+        "`https://example.com/<id>`",
+        "`http://host:<port>`",
+        "`http://<host>:8080/api`",
+        "`https://example.com/{id}`",
+        "`https://example.com/${id}`",
+        "`https://example.com/$id`",
+        "`https://$HOST/api`",
+        "``https://example.com/`cmd` ``",
+        "`https://example.com/...`",
+        "`https://example.com/…`",
+        "`(https://example.com/...)`",
+        "`http://...`",
+        "`https://*.example.com`",
+        "`http://user:pass@example.com`",
+        "`http://[placeholder]/api`",
+        "`http://[::1]:<port>`",
+        "`http://[::1]:`",
+        "`foohttps://example.com`",
+        "`my_http://example.com`",
+        "`https://`",
+        "```\nhttps://in.fence.example\n```",
+        "    https://in.indented.example\n",
+    ] {
+        let blocks = parse_with(src, code_on);
+        for b in &blocks {
+            if let Block::Para(inl) = b {
+                assert!(inl.links.is_empty(), "must not autolink {src:?}, got {:?}", inl.links);
+            }
+        }
+    }
+}
+
+#[test]
+fn autolink_code_preserves_outer_links_orders_mixed_links_and_works_across_containers() {
+    let code_on = Dialect::new().autolink_code(true);
+    let code_only = Dialect::new().autolink(false).autolink_code(true);
+
+    // Explicit outer link wrapping an inline-code URL keeps the outer destination untouched.
+    assert_eq!(
+        para_links_with("[`https://foo.com`](https://bar.com)", code_on),
+        vec![("\u{2066}https://foo.com\u{2069}".into(), "https://bar.com".into())]
+    );
+    assert_link_spans_match(&parse_with("[`https://foo.com`](https://bar.com)", code_on), "outer");
+
+    // Inline-code URL before a prose URL keeps `inl.links` and `Style::Link` spans sorted.
+    let mixed = "Run `https://first.example` then visit https://second.example and [third](https://third.example).";
+    assert_eq!(
+        para_links_with(mixed, code_on),
+        vec![
+            ("https://first.example".into(), "https://first.example".into()),
+            ("https://second.example".into(), "https://second.example".into()),
+            ("third".into(), "https://third.example".into()),
+        ]
+    );
+    assert_link_spans_match(&parse_with(mixed, code_on), mixed);
+
+    // `autolink(false).autolink_code(true)` links inline-code URLs while leaving bare prose plain.
+    assert_eq!(
+        para_links_with(mixed, code_only),
+        vec![
+            ("https://first.example".into(), "https://first.example".into()),
+            ("third".into(), "https://third.example".into()),
+        ]
+    );
+    assert_link_spans_match(&parse_with(mixed, code_only), mixed);
+
+    // Works in headings, lists, quotes, and tables.
+    let doc = concat!(
+        "# See `https://head.example`\n\n",
+        "- Run `curl https://list.example/sh`\n\n",
+        "> Check `https://quote.example/q`\n\n",
+        "| Link |\n| --- |\n| `https://table.example/t` |\n",
+    );
+    let blocks = parse_with(doc, code_on);
+    assert_link_spans_match(&blocks, doc);
+    let Block::Heading(_, h) = &blocks[0] else { panic!("{blocks:?}") };
+    assert_eq!(h.links.iter().map(|(_, _, u)| u.as_str()).collect::<Vec<_>>(), ["https://head.example"]);
+    let Block::List { items, .. } = &blocks[1] else { panic!("{blocks:?}") };
+    let Block::Para(li) = &items[0][0] else { panic!("{items:?}") };
+    assert_eq!(li.links.iter().map(|(_, _, u)| u.as_str()).collect::<Vec<_>>(), ["https://list.example/sh"]);
+    let Block::Quote(q) = &blocks[2] else { panic!("{blocks:?}") };
+    let Block::Para(qp) = &q[0] else { panic!("{q:?}") };
+    assert_eq!(qp.links.iter().map(|(_, _, u)| u.as_str()).collect::<Vec<_>>(), ["https://quote.example/q"]);
+    let Block::Table(t) = &blocks[3] else { panic!("{blocks:?}") };
+    assert_eq!(t.rows[0][0].links.iter().map(|(_, _, u)| u.as_str()).collect::<Vec<_>>(), ["https://table.example/t"]);
+}
+
+#[test]
+fn autolink_code_streaming_char_by_char_parity_and_dialect_cache_isolation() {
+    let src = "See `https://github.com/anomalyco/rune/pull/6513` and `curl -fsSL https://opencode.ai/install | bash` plus [`https://foo.com`](https://bar.com).";
+    let code_on = Dialect::new().autolink_code(true);
+    let code_off = Dialect::default();
+
+    for (byte_idx, ch) in src.char_indices() {
+        let end = byte_idx + ch.len_utf8();
+        let prefix = &src[..end];
+        let streamed = parse_streaming_with(prefix, code_on).0;
+        assert_link_spans_match(&streamed, prefix);
+        let ((cached, ..), _) = stream_cached_with_meta(prefix, code_on);
+        assert_eq!(*cached, streamed, "cached streaming prefix {prefix:?} matches direct parse");
+    }
+
+    let full_stream = parse_streaming_with(src, code_on).0;
+    let full_static = parse_doc_with(src, code_on).0;
+    assert_eq!(full_stream, full_static, "finished stream equals non-streaming parse");
+
+    // Cache isolates `autolink_code(false)` vs `autolink_code(true)` on identical source.
+    let ((off_blocks, ..), _) = doc_cached_with_meta(src, code_off);
+    let ((on_blocks, ..), _) = doc_cached_with_meta(src, code_on);
+    let Block::Para(off_p) = &off_blocks[0] else { panic!() };
+    let Block::Para(on_p) = &on_blocks[0] else { panic!() };
+    assert_eq!(off_p.links.len(), 1, "only explicit outer link when autolink_code is false");
+    assert_eq!(on_p.links.len(), 3, "both inline-code URLs plus outer link when autolink_code is true");
+}

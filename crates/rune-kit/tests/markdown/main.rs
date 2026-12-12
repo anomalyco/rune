@@ -1,6 +1,7 @@
 // `Runtime<String>` view function pointers require `fn(&String, &mut Cx<String>) -> El`.
 #[allow(clippy::ptr_arg)]
 mod markdown;
+mod markdown_autolink_code;
 #[allow(clippy::ptr_arg)]
 mod markdown_blocks_and_highlights;
 mod markdown_copy_source;

@@ -22,6 +22,15 @@ pub static GITHUB: Icon = Icon {
 /// What an app draws before an external link: the site's favicon, once it has it.
 pub(super) type FaviconWire = (Rc<dyn Fn(&str) -> Option<Pixels>>, std::any::TypeId);
 
+/// Whether byte range `a..b` lies within an inline code span of `inl` (such as an autolinked
+/// inline-code URL or a [`Markdown::code_link`], as opposed to an enclosing outer link like
+/// `` [`code`](url) ``).
+pub(super) fn is_in_code_span(inl: &Inline, a: usize, b: usize) -> bool {
+    inl.spans
+        .iter()
+        .any(|&(ca, cb, st)| st == Style::Code && (ca as usize) <= a && b <= (cb as usize))
+}
+
 /// The host of an `http` or `https` URL, borrowed without its user, port or path.
 pub(super) fn link_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).or_else(|| {
@@ -66,7 +75,7 @@ impl Markdown {
 
 impl Renderer<'_> {
     /// Whether [`Self::link_icons`] attaches at least one inline icon to `inl` (already resolved
-    /// via [`Self::resolve_links`]).
+    /// via [`Self::resolve_links_with_code`]).
     pub(super) fn has_link_icons(
         &self,
         inl: &Inline,
@@ -74,7 +83,8 @@ impl Renderer<'_> {
     ) -> bool {
         self.s.link_icon.is_some()
             && inl.links.iter().any(|(a, b, url)| {
-                !links::is_link_pill(link_pills, *a, *b)
+                !is_in_code_span(inl, *a, *b)
+                    && !links::is_link_pill(link_pills, *a, *b)
                     && link_host(url).is_some()
                     && inl.text.get(*a..*b).is_some_and(|t| !t.trim().is_empty())
             })
@@ -89,7 +99,7 @@ impl Renderer<'_> {
     ) -> El {
         let Some([size, gap]) = self.s.link_icon else { return e };
         for (a, b, url) in &inl.links {
-            if links::is_link_pill(link_pills, *a, *b) {
+            if is_in_code_span(inl, *a, *b) || links::is_link_pill(link_pills, *a, *b) {
                 continue;
             }
             let Some(host) = link_host(url) else { continue };

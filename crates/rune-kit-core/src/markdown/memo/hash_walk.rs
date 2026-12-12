@@ -97,9 +97,14 @@ impl Renderer<'_> {
         self.emoji.is_none()
             && (self.code_link.is_none() || flags & HAS_INLINE_CODE == 0)
             && (self.link_targets.is_none() || links.is_empty())
+            && (self.s.link_icon.is_none()
+                || self.link_favicon.is_none()
+                || self.link_keys.link_favicon.is_some()
+                || flags & HAS_INLINE_CODE == 0
+                || links.is_empty())
     }
 
-    fn hash_link_url(&self, url: &str, h: &mut PairHasher) {
+    fn hash_link_url(&self, url: &str, allow_icon: bool, h: &mut PairHasher) {
         let pill_matched = if self.link_keys.link_pill.is_none()
             && let Some((pill, _)) = &self.link_pill
         {
@@ -134,7 +139,8 @@ impl Renderer<'_> {
             if let Some(ring) = &self.link_ring { ring(url).map(|(c, w)| (c, w.to_bits())).hash(h); }
         }
         if self.link_keys.link_help.is_none() && let Some((help, _)) = &self.link_help { help(url).hash(h); }
-        if !pill_matched
+        if allow_icon
+            && !pill_matched
             && self.link_keys.link_favicon.is_none()
             && self.s.link_icon.is_some()
             && let Some(host) = link_icon::link_host(url)
@@ -152,7 +158,7 @@ impl Renderer<'_> {
         if links.is_empty() { return; }
         self.hash_link_keys(h);
         if self.has_unkeyed_link_url_callbacks() {
-            for url in links { self.hash_link_url(url, h); }
+            for url in links { self.hash_link_url(url, true, h); }
         }
     }
 
@@ -179,18 +185,19 @@ impl Renderer<'_> {
 
     pub(in crate::markdown) fn hash_inline_direct(&self, inl: &Inline, h: &mut PairHasher) -> bool {
         if inl.spans.iter().any(|s| matches!(s.2, Style::Math)) { return false; }
-        let resolved = self.resolve_links(inl);
+        let (resolved, code_ranges) = self.resolve_links_with_code(inl);
         let has_links = !resolved.links.is_empty();
         if !self.can_memo_links(has_links) { return false; }
         (1u8, &*resolved).hash(h);
         self.hash_emoji(inl, h);
         if has_links {
             self.hash_link_keys(h);
-            let code_ranges = self.code_link_ranges(&resolved);
             let per_url = self.has_unkeyed_link_url_callbacks();
             for (a, b, url) in &resolved.links {
                 self.code_link_color_in(*a, *b, &code_ranges, &resolved.links).hash(h);
-                if per_url { self.hash_link_url(url, h); }
+                if per_url {
+                    self.hash_link_url(url, !link_icon::is_in_code_span(&resolved, *a, *b), h);
+                }
             }
         }
         true
@@ -433,7 +440,7 @@ impl Renderer<'_> {
             }
             None => {
                 for inl in cells.iter().take(n) {
-                    let resolved = self.resolve_links(inl);
+                    let (resolved, _) = self.resolve_links_with_code(inl);
                     resolved.hash(&mut h);
                     self.hash_emoji(inl, &mut h);
                     for (_, _, url) in &resolved.links { self.hash_link_look_width(url, &mut h); }

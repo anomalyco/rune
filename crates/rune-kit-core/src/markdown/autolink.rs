@@ -2,42 +2,78 @@
 
 use super::*;
 
-/// Scans `inl.text` outside inline code and existing links for bare GFM autolinks (`https://…`,
-/// `http://…`, `www.…`) and wires them into `inl.links` and `inl.spans`.
-pub(super) fn autolink_inline(inl: &mut Inline, image_ranges: &[(usize, usize)]) {
-    if !inl.text.contains("://") && !inl.text.contains("www.") {
+/// Scans `inl.text` for bare GFM autolinks in prose (`autolink_prose`) and HTTP(S) URLs inside
+/// inline code spans (`autolink_code`), wiring matches into `inl.links` and `inl.spans`.
+pub(super) fn autolink_inline(
+    inl: &mut Inline,
+    image_ranges: &[(usize, usize)],
+    autolink_prose: bool,
+    autolink_code: bool,
+) {
+    let has_scheme = inl.text.contains("://");
+    if !has_scheme && (!autolink_prose || !inl.text.contains("www.")) {
         return;
     }
-    let mut excluded: Vec<(usize, usize)> = inl
-        .spans
-        .iter()
-        .filter(|(_, _, st)| matches!(st, Style::Code | Style::CodePad | Style::Link | Style::Math))
-        .map(|&(a, b, _)| (a as usize, b as usize))
-        .chain(image_ranges.iter().copied())
-        .collect();
-    excluded.sort_unstable_by_key(|&(a, _)| a);
 
     let mut found: Vec<(usize, usize, String)> = Vec::new();
-    let mut cursor = 0;
-    for (ex_a, ex_b) in excluded {
-        if cursor < ex_a {
-            scan_bare_urls(&inl.text, cursor, ex_a, &mut found);
+    if autolink_prose {
+        let mut excluded: Vec<(usize, usize)> = inl
+            .spans
+            .iter()
+            .filter(|(_, _, st)| matches!(st, Style::Code | Style::CodePad | Style::Link | Style::Math))
+            .map(|&(a, b, _)| (a as usize, b as usize))
+            .chain(image_ranges.iter().copied())
+            .collect();
+        excluded.sort_unstable_by_key(|&(a, _)| a);
+
+        let mut cursor = 0;
+        for (ex_a, ex_b) in excluded {
+            if cursor < ex_a {
+                scan_bare_urls(&inl.text, cursor, ex_a, &mut found);
+            }
+            cursor = cursor.max(ex_b);
         }
-        cursor = cursor.max(ex_b);
+        if cursor < inl.text.len() {
+            scan_bare_urls(&inl.text, cursor, inl.text.len(), &mut found);
+        }
     }
-    if cursor < inl.text.len() {
-        scan_bare_urls(&inl.text, cursor, inl.text.len(), &mut found);
+
+    if autolink_code && has_scheme {
+        let hard_excluded: Vec<(usize, usize)> = inl
+            .spans
+            .iter()
+            .filter(|(_, _, st)| matches!(st, Style::Link | Style::Math))
+            .map(|&(a, b, _)| (a as usize, b as usize))
+            .chain(image_ranges.iter().copied())
+            .collect();
+
+        for &(a32, b32, st) in &inl.spans {
+            if st != Style::Code {
+                continue;
+            }
+            let (a, b) = (a32 as usize, b32 as usize);
+            if a >= b || b > inl.text.len() {
+                continue;
+            }
+            if hard_excluded.iter().any(|&(ea, eb)| ea < b && a < eb) {
+                continue;
+            }
+            if inl.text[a..b].contains("://") {
+                scan_code_urls(&inl.text, a, b, &mut found);
+            }
+        }
     }
+
     if found.is_empty() {
         return;
     }
-    let had_links = !inl.links.is_empty();
+    let need_sort = !inl.links.is_empty() || found.len() > 1;
     for (start, end, dest) in found {
         if push_span(&mut inl.spans, start, end, Style::Link) {
             inl.links.push((start, end, dest));
         }
     }
-    if had_links {
+    if need_sort {
         inl.links.sort_unstable_by_key(|l| (l.0, l.1));
         // Keep `Style::Link` spans in `inl.spans` ordered by start byte to match `inl.links`.
         let mut k = 0;
@@ -202,10 +238,123 @@ fn trim_gfm_autolink(text: &str, start: usize, prefix_len: usize, end: &mut usiz
     }
 }
 
+/// Scans an inline code span `text[seg_start..seg_end]` for explicit `https://` and `http://`
+/// URLs (never bare `www.` or non-HTTP(S) schemes), supporting both whole-span URLs and URLs
+/// embedded inside commands or snippets while rejecting placeholders and omission ellipses.
+fn scan_code_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(usize, usize, String)>) {
+    let mut i = seg_start;
+    while i < seg_end {
+        let rest = &text[i..seg_end];
+        let prefix_len = if rest.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+            8
+        } else if rest.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+            7
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        if !valid_code_url_prev(&text[seg_start..i]) {
+            i += prefix_len;
+            continue;
+        }
+        let single_quoted = i > seg_start && text.as_bytes()[i - 1] == b'\'';
+        let raw_len = rest
+            .find(|c: char| is_url_terminator(c) || c == '\\' || (single_quoted && c == '\''))
+            .unwrap_or(rest.len());
+        let raw_end = i + raw_len;
+        let raw_slice = &text[i..raw_end];
+        let after_raw = &text[raw_end..seg_end];
+        if has_code_url_placeholder_suffix(raw_slice, after_raw) {
+            i = raw_end.max(i + prefix_len);
+            continue;
+        }
+        let mut end = raw_end;
+        trim_code_url(text, i, prefix_len, &mut end);
+        let matched = &text[i..end];
+        if !matched.bytes().any(|b| matches!(b, b'{' | b'}' | b'$' | b'`'))
+            && valid_autolink_domain(&matched[prefix_len..], false)
+        {
+            out.push((i, end, matched.to_owned()));
+            i = end.max(i + prefix_len);
+        } else {
+            i = raw_end.max(i + prefix_len);
+        }
+    }
+}
+
+fn valid_code_url_prev(before: &str) -> bool {
+    before.as_bytes().last().is_none_or(|&prev| !prev.is_ascii_alphanumeric() && prev != b'_')
+}
+
+fn has_code_url_placeholder_suffix(raw_slice: &str, after_raw: &str) -> bool {
+    // Reject attached `<placeholder>` directly continuing the URL token (while still allowing
+    // HTML closing tags like `</span>` immediately after a URL inside markup).
+    if after_raw.starts_with('<') && !after_raw.starts_with("</") {
+        let rem_end = after_raw.find(char::is_whitespace).unwrap_or(after_raw.len());
+        if after_raw[..rem_end].contains('>') {
+            return true;
+        }
+    }
+    // Reject omission ellipses (`...` or Unicode `…`) at the end of the pre-trim URL token.
+    if after_raw.starts_with('\u{2026}') {
+        return true;
+    }
+    let core = raw_slice.trim_end_matches([')', ']', '}', '\'', '"']);
+    core.ends_with("...")
+}
+
+/// Trims trailing sentence/code delimiters (`.`, `,`, `;`, `:`, `!`, `?`, `'`, `"`, and
+/// unbalanced `)`, `]`, `}`) from a candidate URL inside an inline code span.
+fn trim_code_url(text: &str, start: usize, prefix_len: usize, end: &mut usize) {
+    loop {
+        let slice = &text[start..*end];
+        if slice.len() <= prefix_len {
+            break;
+        }
+        let Some(last) = slice.chars().next_back() else { break };
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"') {
+            *end -= last.len_utf8();
+            continue;
+        }
+        if let Some(open) = match last {
+            ')' => Some(b'('),
+            ']' => Some(b'['),
+            '}' => Some(b'{'),
+            _ => None,
+        } {
+            let close = last as u8;
+            let body = &slice[prefix_len..];
+            let opens = body.bytes().filter(|&b| b == open).count();
+            let closes = body.bytes().filter(|&b| b == close).count();
+            if closes > opens {
+                *end -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+}
+
 /// Validates the authority/domain portion of a bare URL after `https://`, `http://`, or `www.`.
 fn valid_autolink_domain(after_prefix: &str, is_www: bool) -> bool {
     let host_end = after_prefix.find(['/', '?', '#']).unwrap_or(after_prefix.len());
     let mut host = &after_prefix[..host_end];
+    if !is_www && host.starts_with('[') {
+        let Some(close) = host.find(']') else {
+            return false;
+        };
+        let inner = &host[1..close];
+        let rest_after = &host[close + 1..];
+        if !rest_after.is_empty() {
+            let Some(port) = rest_after.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
     if let Some((h, port)) = host.rsplit_once(':')
         && !port.is_empty()
         && port.bytes().all(|b| b.is_ascii_digit())
