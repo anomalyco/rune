@@ -97,7 +97,7 @@ fn dialog_suspend_machine_covers_sync_explicit_show_explicit_hide_and_policy_tog
 
     // Shown overlay with policy enabled suspends and later restores.
     let effects = step(&mut state, DialogSuspendEvent::Sync { dialogs_active: true, policy: true, shown: true });
-    assert_eq!(effects.as_slice(), &[DialogSuspendEffect::SuspendHide]);
+    assert_eq!(effects.into_iter().collect::<Vec<_>>(), vec![DialogSuspendEffect::SuspendHide]);
     assert_eq!(state, DialogSuspend::Suspended);
 
     // Staying active while already suspended is idempotent.
@@ -106,7 +106,7 @@ fn dialog_suspend_machine_covers_sync_explicit_show_explicit_hide_and_policy_tog
 
     // Ending all file dialogs restores immediately.
     let effects = step(&mut state, DialogSuspendEvent::Sync { dialogs_active: false, policy: true, shown: false });
-    assert_eq!(effects.as_slice(), &[DialogSuspendEffect::RestoreShow]);
+    assert_eq!(effects.into_iter().collect::<Vec<_>>(), vec![DialogSuspendEffect::RestoreShow]);
     assert_eq!(state, DialogSuspend::Idle);
 
     // Explicit show while dialogs are active enters Suspended without showing over the picker.
@@ -121,20 +121,20 @@ fn dialog_suspend_machine_covers_sync_explicit_show_explicit_hide_and_policy_tog
 
     // Runtime policy toggle off while suspended restores immediately; toggle on while active suspends.
     let effects = step(&mut state, DialogSuspendEvent::PolicyChanged { dialogs_active: true, policy: true, shown: true });
-    assert_eq!(effects.as_slice(), &[DialogSuspendEffect::SuspendHide]);
+    assert_eq!(effects.into_iter().collect::<Vec<_>>(), vec![DialogSuspendEffect::SuspendHide]);
     assert_eq!(state, DialogSuspend::Suspended);
     let effects = step(&mut state, DialogSuspendEvent::PolicyChanged { dialogs_active: true, policy: false, shown: false });
-    assert_eq!(effects.as_slice(), &[DialogSuspendEffect::RestoreShow]);
+    assert_eq!(effects.into_iter().collect::<Vec<_>>(), vec![DialogSuspendEffect::RestoreShow]);
     assert_eq!(state, DialogSuspend::Idle);
 
     // Explicit show when no dialogs are active (or policy is false) emits ShowNow.
     assert_eq!(
-        step(&mut state, DialogSuspendEvent::ExplicitShow { dialogs_active: false, policy: true }).as_slice(),
-        &[DialogSuspendEffect::ShowNow]
+        step(&mut state, DialogSuspendEvent::ExplicitShow { dialogs_active: false, policy: true }).into_iter().collect::<Vec<_>>(),
+        vec![DialogSuspendEffect::ShowNow]
     );
     assert_eq!(
-        step(&mut state, DialogSuspendEvent::ExplicitShow { dialogs_active: true, policy: false }).as_slice(),
-        &[DialogSuspendEffect::ShowNow]
+        step(&mut state, DialogSuspendEvent::ExplicitShow { dialogs_active: true, policy: false }).into_iter().collect::<Vec<_>>(),
+        vec![DialogSuspendEffect::ShowNow]
     );
 }
 
@@ -317,7 +317,7 @@ fn self_suspension_keeps_own_dialog_alive_and_delivers_answer_after_restore() {
             shown: ov.core.presence.shown(),
         },
     );
-    assert_eq!(effects.as_slice(), &[DialogSuspendEffect::SuspendHide]);
+    assert_eq!(effects.into_iter().collect::<Vec<_>>(), vec![DialogSuspendEffect::SuspendHide]);
     ov.hide_for_suspend();
     assert!(!ov.core.presence.shown());
     assert!(ov.core.dialog_suspend.is_suspended());
@@ -351,7 +351,7 @@ fn self_suspension_keeps_own_dialog_alive_and_delivers_answer_after_restore() {
             shown: ov.core.presence.shown(),
         },
     );
-    assert_eq!(effects.as_slice(), &[DialogSuspendEffect::RestoreShow]);
+    assert_eq!(effects.into_iter().collect::<Vec<_>>(), vec![DialogSuspendEffect::RestoreShow]);
     ov.mark_shown_for_test();
     assert!(ov.core.presence.shown());
     ov.rt.frame(2.0 / 60.0);
@@ -480,8 +480,8 @@ fn sibling_suspension_and_explicit_hide_during_suspension() {
             &mut opt_in.core.dialog_suspend,
             DialogSuspendEvent::Sync { dialogs_active: true, policy: true, shown: opt_in.core.presence.shown() }
         )
-        .as_slice(),
-        &[DialogSuspendEffect::SuspendHide]
+        .into_iter().collect::<Vec<_>>(),
+        vec![DialogSuspendEffect::SuspendHide]
     );
     opt_in.hide_for_suspend();
     assert!(!opt_in.core.presence.shown());
