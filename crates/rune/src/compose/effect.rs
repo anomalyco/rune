@@ -201,6 +201,7 @@ impl PaintFrame<'_> {
     /// into [`Self::ui`] via [`Renderer::prepare`].
     #[inline]
     pub fn prepare_ui(&mut self) {
+        self.core.frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
         let (clock_before, outlines_before) = (
@@ -221,6 +222,7 @@ impl PaintFrame<'_> {
     /// [`Renderer::prepare_lists`].
     #[inline]
     pub fn prepare_ui_lists(&mut self, lists: &[&[Instance]]) -> Vec<std::ops::Range<u32>> {
+        self.core.frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
         let (clock_before, outlines_before) = (
@@ -290,6 +292,7 @@ impl PaintFrame<'_> {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        self.core.frame.clear_default_ui_prepared();
         let paint = self.core.paint_buffers_mut();
         #[cfg(feature = "media")]
         let had_live_surfaces = !paint.surfaces.is_empty();

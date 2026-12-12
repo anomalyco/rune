@@ -290,6 +290,13 @@ impl Renderer {
         );
     }
 
+    /// Monotonic sequence incremented on every `prepare*`, `forget_instances`, and
+    /// `invalidate_ui_baseline` call so callers can verify no intervening upload ran.
+    #[inline]
+    pub fn prepare_seq(&self) -> u64 {
+        self.uploads.prepare_seq
+    }
+
     /// The default UI pass draws the root into one known target. Its float intermediate layers
     /// have their own projection and keep their source precision in the shader.
     pub fn prepare_ui(
@@ -414,6 +421,7 @@ impl Renderer {
         arming_pose: bool,
         allow_lcd_frame: bool,
     ) -> bool {
+        self.uploads.bump_prepare_seq();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
         if !arming_pose {
             self.disarm_pose();

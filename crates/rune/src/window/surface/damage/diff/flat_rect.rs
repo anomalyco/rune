@@ -292,23 +292,71 @@ pub(in crate::window::surface::damage) fn push_hole(holes: &mut Vec<[u32; 4]>, h
     }
 }
 
-/// Whether `prefix` (`old_full[..start]`) leaves no non-in-place or `NaN`-clip `Kind::Layer` open
-/// and has no underflowing `Kind::LayerEnd`.
-pub(in crate::window::surface::damage) fn prefix_layers_safe(prefix: &[Instance]) -> bool {
+/// Whether a `Kind::Layer` scope preserves pointwise opaque interior invariance for resizing
+/// solid opaque `Kind::Rect` symmetric-difference pairing: in-place (`!blur`, `!turned`, no
+/// custom element shader), full opacity (`fill[3] == 1.0`), no rounded clip or clip fade
+/// (`fade == [0; 4]`), standard `SourceOver` / `Normal` blend (`params[0] == 0.0`), and a
+/// non-`NaN` clip rect.
+#[inline]
+fn flat_rect_layer_safe(inst: &Instance) -> bool {
+    layer_is_in_place(inst)
+        && inst.fill[3] == 1.0
+        && inst.fade == [0; 4]
+        && inst.params[0] == 0.0
+        && !inst.clip.iter().any(|v| v.is_nan())
+}
+
+#[inline]
+fn scan_middle_layers(mid: &[Instance], start_depth: usize) -> Option<usize> {
+    let mut depth = start_depth;
+    for inst in mid {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if !flat_rect_layer_safe(inst) {
+                    return None;
+                }
+                depth += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                depth = depth.checked_sub(1)?;
+            }
+            _ => {}
+        }
+    }
+    Some(depth)
+}
+
+/// Whether `prefix` + `old_mid` and `prefix` + `new_mid` keep `flat_rect` symmetric-difference
+/// pairing sound:
+/// - `layer_markers_unchanged` confirms every `Kind::Layer | Kind::LayerEnd` in `old_mid`/`new_mid`
+///   is unchanged between the two frames,
+/// - `prefix` has no underflowing `Kind::LayerEnd` and leaves no unsafe `Kind::Layer` open,
+/// - every `Kind::Layer` in `old_mid` and `new_mid` satisfies [`flat_rect_layer_safe`],
+/// - neither `old_mid` nor `new_mid` underflows the layer depth carried from `prefix`, and
+/// - both sides exit the middle slice at the same layer depth.
+pub(in crate::window::surface::damage) fn middle_layers_safe(
+    prefix: &[Instance],
+    old_mid: &[Instance],
+    new_mid: &[Instance],
+    layer_markers_unchanged: bool,
+) -> bool {
+    if !layer_markers_unchanged {
+        return false;
+    }
     let mut depth = 0usize;
     let mut unsafe_depth: Option<usize> = None;
     for inst in prefix {
         match inst.kind() {
             Some(Kind::Layer) => {
-                if unsafe_depth.is_none()
-                    && (!layer_is_in_place(inst) || inst.clip.iter().any(|v| v.is_nan()))
-                {
+                if unsafe_depth.is_none() && !flat_rect_layer_safe(inst) {
                     unsafe_depth = Some(depth);
                 }
                 depth += 1;
             }
             Some(Kind::LayerEnd) => {
-                let Some(next) = depth.checked_sub(1) else { return false; };
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
                 depth = next;
                 if unsafe_depth == Some(depth) {
                     unsafe_depth = None;
@@ -317,11 +365,24 @@ pub(in crate::window::surface::damage) fn prefix_layers_safe(prefix: &[Instance]
             _ => {}
         }
     }
-    unsafe_depth.is_none()
+    if unsafe_depth.is_some() {
+        return false;
+    }
+    let Some(old_end) = scan_middle_layers(old_mid, depth) else {
+        return false;
+    };
+    let Some(new_end) = scan_middle_layers(new_mid, depth) else {
+        return false;
+    };
+    old_end == new_end
 }
 
 /// Pairs unique (`+1` / `-1`) same-style opaque `Kind::Rect` instances falling in the same
 /// unmatched gap `[old_gap)` / `[new_gap)` between consecutive matched anchors.
+///
+/// On equal-length aligned gaps (`old.len() == new.len() && old_gap == new_gap`), also splits on
+/// any positionally byte-identical element (`old[k] == new[k]`) whose hash had non-zero net count
+/// elsewhere in the slice, matching `diff/fast.rs`'s contiguous-diff run boundaries.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_gap_pairs(
     old: &[Instance],
@@ -337,15 +398,56 @@ pub(super) fn collect_gap_pairs(
     if out.len() >= MAX_SYM_HOLES {
         return;
     }
+    if old.len() == new.len() && old_gap == new_gap {
+        let mut sub_start = old_gap.start;
+        for k in old_gap.clone() {
+            if old_hashes[k] == new_hashes[k]
+                && bytemuck::bytes_of(&old[k]) == bytemuck::bytes_of(&new[k])
+            {
+                if sub_start < k {
+                    collect_gap_pairs_inner(
+                        old, new, old_hashes, new_hashes, counts,
+                        sub_start..k, sub_start..k, size, out,
+                    );
+                }
+                sub_start = k + 1;
+            }
+        }
+        if sub_start < old_gap.end {
+            collect_gap_pairs_inner(
+                old, new, old_hashes, new_hashes, counts,
+                sub_start..old_gap.end, sub_start..old_gap.end, size, out,
+            );
+        }
+        return;
+    }
+    collect_gap_pairs_inner(
+        old, new, old_hashes, new_hashes, counts, old_gap, new_gap, size, out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_gap_pairs_inner(
+    old: &[Instance],
+    new: &[Instance],
+    old_hashes: &[u64],
+    new_hashes: &[u64],
+    counts: &Counts,
+    old_gap: std::ops::Range<usize>,
+    new_gap: std::ops::Range<usize>,
+    size: (u32, u32),
+    out: &mut Vec<SymPair>,
+) {
+    if out.len() >= MAX_SYM_HOLES {
+        return;
+    }
     let mut old_cands = [(0usize, 0u64); MAX_GAP_CANDIDATES];
     let mut old_n = 0usize;
-    let new_gap_hashes = &new_hashes[new_gap.clone()];
-    let old_gap_hashes = &old_hashes[old_gap.clone()];
     for i in old_gap {
         let h = old_hashes[i];
         if counts[&h].0 == 1
             && is_flat_opaque_rect(&old[i])
-            && !new_gap_hashes.contains(&h)
+            && !new_hashes.contains(&h)
             && !out.iter().any(|p| p.old_hash == h)
             && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
         {
@@ -365,7 +467,7 @@ pub(super) fn collect_gap_pairs(
         let h = new_hashes[j];
         if counts[&h].0 == -1
             && is_flat_opaque_rect(&new[j])
-            && !old_gap_hashes.contains(&h)
+            && !old_hashes.contains(&h)
             && !out.iter().any(|p| p.new_hash == h)
             && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
         {
