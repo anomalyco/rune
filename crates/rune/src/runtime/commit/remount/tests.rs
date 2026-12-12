@@ -725,6 +725,8 @@ fn retained_region_in_staying_virtual_row_remounts_and_leaving_or_entering_falls
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
+    // Let Frame 0's deferred unpinned overscan fill settle so offscreen overscan row 8 mounts.
+    while rt.frame(1.0 / 120.0) {}
     assert!(rt.state.row8.is_mounted(), "row 8 retained region must mount initially");
     assert!(!rt.state.row45.is_mounted());
 
@@ -863,4 +865,46 @@ fn cloned_entering_retained_region_row_falls_back_from_remount() {
         rt.elements().iter().any(|e| e.key.as_deref() == Some("vr45-txt") && !e.exiting),
         "cloned entering RetainedRegion child must mount"
     );
+
+    // Let any deferred overscan fill finish, then verify isolated splice and unmount/remount cycle.
+    while rt.frame(1.0 / 120.0) {}
+    let rb1 = rt.stats.rebuilds;
+    rt.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        let _ = s.row45.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.rebuilds, rb1, "isolated splice on cloned row45 must not rebuild");
+    assert_eq!(rt.retained_stats().splices, 1, "cloned row45 must splice cleanly");
+    let vr45_text = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vr45-txt") && !e.exiting)
+        .and_then(|e| e.text);
+    assert_eq!(vr45_text.as_deref(), Some("r45:1"));
+
+    // Scroll back to top so cloned row 45 unmounts, then return and verify clean remount.
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 0.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.row45.is_mounted(), "cloned row45 must unmount when scrolled out");
+
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 1760.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.row45.is_mounted(), "cloned row45 must remount when scrolled back in");
+    let live_vr45: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("vr45-txt") && !e.exiting)
+        .collect();
+    assert_eq!(live_vr45.len(), 1, "cloned row45 must mount exactly one child");
+    assert_eq!(live_vr45[0].text.as_deref(), Some("r45:1"));
 }

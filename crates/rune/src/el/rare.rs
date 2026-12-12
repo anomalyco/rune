@@ -148,6 +148,8 @@ pub(crate) struct ElRare {
     pub(crate) lead: Option<(Spring, Spring)>,
     /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
     pub(crate) animated_changes: bool,
+    /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
+    pub(crate) unmirrored: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.
     pub(crate) instant_entrances: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
@@ -279,7 +281,7 @@ impl Empty for ElRare {
         looping: None, loop_times: None, trace_name: None, trace_namespace: None,
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
-        animated_changes: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
+        animated_changes: false, unmirrored: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
         ime_purpose: ImePurpose::Normal, window_resize: None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,
@@ -633,8 +635,10 @@ impl ElFlags {
     /// `El::dir`: none (its parent's), `Ltr`, `Rtl` or `Auto`.
     const DIR_SHIFT: u16 = 13;
     const DIR_MASK: u16 = 0b11 << Self::DIR_SHIFT;
-    /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
-    pub(crate) const UNMIRRORED: u16 = 1 << 15;
+    /// This element or an unexpanded descendant mounts a [`RetainedRegion`](crate::RetainedRegion)
+    /// (excluding inline [`El::portal`](crate::El::portal) attachments, which expand when portals relocate).
+    pub(crate) const HAS_RETAINED: u16 = 1 << 15;
+    const PROPAGATED: u16 = Self::HAS_VIRTUAL | Self::HAS_RETAINED;
 
     #[inline(always)]
     pub(crate) fn dir(self) -> Option<crate::Direction> {
@@ -664,6 +668,12 @@ impl ElFlags {
     #[inline(always)]
     pub(crate) fn set(&mut self, bit: u16, on: bool) {
         if on { self.0 |= bit } else { self.0 &= !bit }
+    }
+
+    /// Copies bottom-up subtree markers (`HAS_VIRTUAL`, `HAS_RETAINED`) from a child.
+    #[inline(always)]
+    pub(crate) fn propagate_from(&mut self, child: ElFlags) {
+        self.0 |= child.0 & Self::PROPAGATED;
     }
 
     #[inline(always)]

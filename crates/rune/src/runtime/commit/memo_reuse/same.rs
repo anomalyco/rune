@@ -311,6 +311,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         opacity_motion,
         lead,
         animated_changes,
+        unmirrored,
         instant_entrances,
         option_as_alt,
         ime_purpose,
@@ -388,6 +389,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && opt_box_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
         && a.animated_changes == *animated_changes
+        && a.unmirrored == *unmirrored
         && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
@@ -602,6 +604,7 @@ pub(in crate::runtime) fn same_root_el(
     } = base;
     // Flags flattening handles itself, or that only describe the children.
     let ignored = crate::el::ElFlags::HAS_VIRTUAL
+        | crate::el::ElFlags::HAS_RETAINED
         | crate::el::ElFlags::MEMO_EXTENDED
         | crate::el::ElFlags::VIRTUAL_MOUNT;
     let mut a = el.flags;

@@ -10,25 +10,20 @@ const MAX_NESTED_DEPTH: u8 = 32;
 
 impl Measurement<'_> {
     /// Expands every [`El::retained`](crate::El::retained) container encountered in `root` during
-    /// a full rebuild (`O(1)` no-op when no retained region was created or reused in this pass).
+    /// a full rebuild (`O(1)` no-op when `root` carries no unexpanded retained regions).
     pub(in crate::runtime::commit) fn expand_retained(&mut self, root: &mut El, cx_out: &mut cx::CxCore) {
-        if !crate::memo::take_retained_seen() {
+        if !root.flags.has(ElFlags::HAS_RETAINED) {
             return;
         }
         self.expand_retained_node(root, "", 0, cx_out, 0, true);
-        // Any nested `RetainedRegion` constructed during expansion was already expanded
-        // recursively above; clear the flag so the post-`window_tree` pass stays an O(1) no-op
-        // unless `window_tree` itself built a retained region inside a virtual row.
-        let _ = crate::memo::take_retained_seen();
     }
 
-    /// Cheap scan (`O(1)` across memo placeholders without retained descendants) checking whether
-    /// `el` contains any unexpanded [`El::retained`](crate::El::retained) container directly in
-    /// its subtree (excluding nested `El::portal` attachments, handled when those finalize).
+    /// `O(1)` check for whether `el` contains any unexpanded [`El::retained`](crate::El::retained)
+    /// container directly in its subtree (excluding nested `El::portal` attachments, handled when
+    /// those finalize).
+    #[inline]
     pub(in crate::runtime::commit) fn may_have_retained_in(el: &El) -> bool {
-        el.cold.get().is_some_and(|c| c.retained.is_some())
-            || el.cold.memo_ref().is_some_and(|b| b.has_retained)
-            || el.children.iter().any(Self::may_have_retained_in)
+        el.flags.has(ElFlags::HAS_RETAINED)
     }
 
     /// Expands any [`El::retained`](crate::El::retained) containers under `el` using `parent` and
@@ -42,7 +37,6 @@ impl Measurement<'_> {
         cx_out: &mut cx::CxCore,
     ) {
         self.expand_retained_node(el, parent, index, cx_out, 0, false);
-        let _ = crate::memo::take_retained_seen();
     }
 
     fn expand_retained_node(
@@ -54,7 +48,11 @@ impl Measurement<'_> {
         depth: u8,
         allow_sibling_reuse: bool,
     ) -> bool {
+        if !el.flags.has(ElFlags::HAS_RETAINED) {
+            return el.flags.has(ElFlags::HAS_VIRTUAL);
+        }
         if depth >= MAX_NESTED_DEPTH {
+            el.flags.set(ElFlags::HAS_RETAINED, false);
             return el.flags.has(ElFlags::HAS_VIRTUAL);
         }
         let own_retained = el.cold.get().is_some_and(|c| c.retained.is_some());
@@ -62,6 +60,7 @@ impl Measurement<'_> {
             && el.children.is_empty()
             && el.cold.memo_ref().is_some_and(|b| !b.has_retained)
         {
+            el.flags.set(ElFlags::HAS_RETAINED, false);
             return el.flags.has(ElFlags::HAS_VIRTUAL);
         }
         let retained_plan_built = memo_reuse::take_retained_sibling_candidate(el, allow_sibling_reuse && !own_retained);
@@ -138,6 +137,7 @@ impl Measurement<'_> {
         if let Some(built) = retained_plan_built {
             memo_reuse::attach_retained_sibling_plan(el, &path, built, self.focused, self.retained);
         }
+        el.flags.set(ElFlags::HAS_RETAINED, false);
         if child_has_virtual {
             el.flags.set(ElFlags::HAS_VIRTUAL, true);
         }

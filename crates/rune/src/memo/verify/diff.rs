@@ -88,7 +88,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
             Some(format!("{:?} -> {:?}", a.role_name(), b.role_name())),
         ));
     }
-    let ignored_flags = ElFlags::HAS_VIRTUAL | ElFlags::MEMO_EXTENDED | ElFlags::VIRTUAL_MOUNT;
+    let ignored_flags = ElFlags::HAS_VIRTUAL | ElFlags::HAS_RETAINED | ElFlags::MEMO_EXTENDED | ElFlags::VIRTUAL_MOUNT;
     let (mut fa, mut fb) = (a.flags, b.flags);
     fa.set(ignored_flags, false);
     fb.set(ignored_flags, false);

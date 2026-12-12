@@ -265,9 +265,7 @@ impl El {
         };
         let child = child.w(slot.width()).h(slot.height());
         let at32 = at as u32;
-        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
-            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
-        }
+        self.flags.propagate_from(child.flags);
         if !has_memo && self.children.len() == t.cold.inline_boxes.len() {
             let pos = t.cold.inline_boxes.partition_point(|b| b.at <= at32);
             self.children.insert(pos, child);
@@ -315,9 +313,7 @@ impl El {
         let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
         let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
-        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
-            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
-        }
+        self.flags.propagate_from(child.flags);
         if let Some(prev) = t.cold.trailing_last_line
             && !has_memo
             && (prev.child as usize) < self.children.len()
@@ -374,9 +370,7 @@ impl El {
             return self;
         }
         let child = child.w_full().h(height);
-        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
-            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
-        }
+        self.flags.propagate_from(child.flags);
         self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
         let ord = memo_len + self.children.len();
         self.children.push(child);

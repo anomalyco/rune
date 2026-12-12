@@ -465,7 +465,7 @@ fn finalize_portal_content(
             keep_windows,
             false,
         );
-        if crate::memo::take_retained_seen() {
+        if Measurement::may_have_retained_in(&content) {
             meas.expand_retained_subtree(&mut content, p, 0, cx);
         }
     }
