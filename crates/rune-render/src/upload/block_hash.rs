@@ -17,7 +17,7 @@ use super::{INSTANCE_WORDS, Instance, Kind, occlude};
 mod classify;
 mod digest;
 
-use classify::classify_shadow_span_counted;
+pub(super) use classify::classify_shadow_span_counted;
 pub use classify::{classify_patched_span, classify_shadow_span};
 pub use digest::{
     BlockDigest, diff_with_hashes, diff_with_hashes_with, digest_all, digest_block, hash_block_batch,

@@ -598,45 +598,48 @@ impl RuntimeCore {
         if k.prev_dot_cycles.is_empty() && k.dot_cycles.is_empty() {
             return true;
         }
-        let mut prev_count = 0usize;
-        for prev_kd in &k.prev_dot_cycles {
-            if prev_kd.node < o || prev_kd.node >= was_end {
-                continue;
-            }
-            prev_count += 1;
-            let expected_now_node = i + (prev_kd.node - o);
-            let Some(now_kd) = k.dot_cycles.iter().find(|kd| kd.node == expected_now_node) else {
-                return false;
-            };
-            match (&prev_kd.kind, &now_kd.kind) {
-                (
-                    cycle::dot_cycle::KeptDotKind::Gpu(prev_g),
-                    cycle::dot_cycle::KeptDotKind::Gpu(now_g),
-                ) => {
-                    if !prev_g
-                        .slot
-                        .same_painted_sample(&now_g.slot, self.clock, self.reduced_motion)
-                    {
+        let mut prev_it = k
+            .prev_dot_cycles
+            .iter()
+            .filter(|kd| kd.node >= o && kd.node < was_end);
+        let mut now_it = k
+            .dot_cycles
+            .iter()
+            .filter(|kd| kd.node >= i && kd.node < end);
+        loop {
+            match (prev_it.next(), now_it.next()) {
+                (None, None) => return true,
+                (Some(prev_kd), Some(now_kd)) => {
+                    if now_kd.node != i + (prev_kd.node - o) {
                         return false;
                     }
-                }
-                (
-                    cycle::dot_cycle::KeptDotKind::Ca(prev_c),
-                    cycle::dot_cycle::KeptDotKind::Ca(now_c),
-                ) => {
-                    if prev_c.after_instance != now_c.after_instance {
-                        return false;
+                    match (&prev_kd.kind, &now_kd.kind) {
+                        (
+                            cycle::dot_cycle::KeptDotKind::Gpu(prev_g),
+                            cycle::dot_cycle::KeptDotKind::Gpu(now_g),
+                        ) => {
+                            if !prev_g.slot.same_painted_sample(
+                                &now_g.slot,
+                                self.clock,
+                                self.reduced_motion,
+                            ) {
+                                return false;
+                            }
+                        }
+                        (
+                            cycle::dot_cycle::KeptDotKind::Ca(prev_c),
+                            cycle::dot_cycle::KeptDotKind::Ca(now_c),
+                        ) => {
+                            if prev_c.after_instance != now_c.after_instance {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
                 }
                 _ => return false,
             }
         }
-        let now_count = k
-            .dot_cycles
-            .iter()
-            .filter(|kd| kd.node >= i && kd.node < end)
-            .count();
-        prev_count == now_count
     }
 }
 

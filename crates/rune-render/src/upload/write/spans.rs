@@ -98,35 +98,10 @@ pub(crate) fn diff_shadow_with_clean_spans(
     )
 }
 
-#[inline]
-fn note_first_changed(
-    fc: usize,
-    prev_len: usize,
-    held: &[Instance],
-    instances: &[Instance],
-    outcome: &mut DiffOutcome,
-    keep_empty_occ: &mut bool,
-) {
-    if outcome.first_changed.is_none() {
-        outcome.first_changed = Some(fc);
-        if *keep_empty_occ
-            && (held[fc..prev_len]
-                .iter()
-                .any(occlude::tail_breaks_empty_occlusion)
-                || instances[fc..]
-                    .iter()
-                    .any(occlude::tail_breaks_empty_occlusion))
-        {
-            *keep_empty_occ = false;
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn scan_subblock(
     held: &mut [Instance],
     instances: &[Instance],
-    prev_len: usize,
     sub_start: usize,
     end: usize,
     scopes: &[(u32, u32)],
@@ -165,7 +140,9 @@ fn scan_subblock(
             !same(&instances[i..=i], &held[i..=i])
         })
         .map_or(first + 1, |i| i + 1);
-    note_first_changed(first, prev_len, held, instances, outcome, keep_empty_occ);
+    if outcome.first_changed.is_none() {
+        outcome.first_changed = Some(first);
+    }
     join_shadow_span(
         held,
         instances,
@@ -173,6 +150,8 @@ fn scan_subblock(
         first..last,
         scopes,
         outcome,
+        keep_empty_occ,
+        compared,
         flush_span,
     );
 }
@@ -181,7 +160,6 @@ fn scan_subblock(
 fn scan_gap(
     held: &mut [Instance],
     instances: &[Instance],
-    prev_len: usize,
     gap_start: usize,
     gap_end: usize,
     scopes: &[(u32, u32)],
@@ -200,7 +178,6 @@ fn scan_gap(
         scan_subblock(
             held,
             instances,
-            prev_len,
             gap_start,
             block_end,
             scopes,
@@ -218,7 +195,6 @@ fn scan_gap(
         scan_subblock(
             held,
             instances,
-            prev_len,
             start,
             (start + BLOCK).min(gap_end),
             scopes,
@@ -266,7 +242,6 @@ fn diff_shadow_clean_spans_dyn(
             scan_gap(
                 held,
                 instances,
-                prev_len,
                 cursor,
                 s,
                 scopes,
@@ -283,7 +258,6 @@ fn diff_shadow_clean_spans_dyn(
         scan_gap(
             held,
             instances,
-            prev_len,
             cursor,
             shared,
             scopes,
@@ -295,14 +269,17 @@ fn diff_shadow_clean_spans_dyn(
         );
     }
     if !same_len {
-        note_first_changed(
-            shared,
-            prev_len,
-            held,
-            instances,
-            &mut outcome,
-            &mut keep_empty_occ,
-        );
+        if outcome.first_changed.is_none() {
+            outcome.first_changed = Some(shared);
+        }
+        if keep_empty_occ
+            && shared < prev_len
+            && held[shared..prev_len]
+                .iter()
+                .any(occlude::tail_breaks_empty_occlusion)
+        {
+            keep_empty_occ = false;
+        }
     }
     held.resize(instances.len(), Instance::zeroed());
     if instances.len() > shared {
@@ -313,18 +290,44 @@ fn diff_shadow_clean_spans_dyn(
             shared..instances.len(),
             scopes,
             &mut outcome,
+            &mut keep_empty_occ,
+            &mut compared,
             flush_span,
         );
     }
     if let Some(span) = open {
-        write_shadow_span(held, instances, span, scopes, &mut outcome, flush_span);
+        write_shadow_span(
+            held,
+            instances,
+            span,
+            scopes,
+            &mut outcome,
+            &mut keep_empty_occ,
+            &mut compared,
+            flush_span,
+        );
     }
-    if keep_empty_occ {
-        outcome.invalidate_occlusion = false;
+    // Empty-occlusion rescue only runs when `invalidate_occlusion` was actually triggered (never
+    // on occlusion-preserving opacity/color edits such as `DotCycle` ticks) and none of the dirty
+    // spans or removed tail already disqualified it. Every overwritten/removed `held` slot was
+    // checked above before mutation; because unchanged clean spans have `held == instances`
+    // bit-for-bit, a single pass over `instances[fc..]` suffices (and is required for soundness:
+    // an unchanged large opaque rect or layer after `fc` could now occlude a moved/resized element
+    // at `fc`).
+    if keep_empty_occ && outcome.invalidate_occlusion {
+        let can_keep = outcome.first_changed.is_none_or(|fc| {
+            !instances[fc..]
+                .iter()
+                .any(occlude::tail_breaks_empty_occlusion)
+        });
+        if can_keep {
+            outcome.invalidate_occlusion = false;
+        }
     }
     (outcome, compared)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join_shadow_span(
     held: &mut [Instance],
     instances: &[Instance],
@@ -332,27 +335,58 @@ fn join_shadow_span(
     span: Range<usize>,
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
+    keep_empty_occ: &mut bool,
+    compared: &mut u64,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) {
     match open {
         Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
         _ => {
             if let Some(o) = open.replace(span) {
-                write_shadow_span(held, instances, o, scopes, outcome, flush_span);
+                write_shadow_span(
+                    held,
+                    instances,
+                    o,
+                    scopes,
+                    outcome,
+                    keep_empty_occ,
+                    compared,
+                    flush_span,
+                );
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_shadow_span(
     held: &mut [Instance],
     instances: &[Instance],
     span: Range<usize>,
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
+    keep_empty_occ: &mut bool,
+    compared: &mut u64,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) {
-    let scan = block_hash::classify_shadow_span(held, instances, span.clone(), scopes, outcome);
+    if *keep_empty_occ
+        && (held[span.clone()]
+            .iter()
+            .any(occlude::tail_breaks_empty_occlusion)
+            || instances[span.clone()]
+                .iter()
+                .any(occlude::tail_breaks_empty_occlusion))
+    {
+        *keep_empty_occ = false;
+    }
+    let scan = block_hash::classify_shadow_span_counted(
+        held,
+        instances,
+        span.clone(),
+        scopes,
+        outcome,
+        compared,
+    );
     held[span.clone()].copy_from_slice(&instances[span.clone()]);
     outcome.uploaded_spans += 1;
     outcome.uploaded_instances += span.len() as u64;

@@ -605,11 +605,18 @@ impl RuntimeCore {
         }
     }
 
-    /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` folds into its lone primitive.
-    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize, owner_slot: u8) {
+    /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` with `layer_opacity` folds
+    /// into its lone primitive, shifting indices down and preserving the folded opacity scale.
+    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(
+        k: &mut PaintKeep, start: usize, owner_slot: u8, layer_opacity: f32,
+    ) {
         for kd in &mut k.dot_cycles {
             if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
             match &mut kd.kind {
+                KeptDotKind::Gpu(g) if g.slot.count == 1 && g.slot.first_inst == start + 1 => {
+                    g.slot.first_inst = start;
+                    g.slot.scale *= layer_opacity;
+                }
                 KeptDotKind::Gpu(g) if g.slot.first_inst > start => g.slot.first_inst -= 1,
                 KeptDotKind::Ca(c) if c.after_instance > start => c.after_instance -= 1,
                 _ => {}

@@ -952,3 +952,44 @@ fn dot_cycle_fps_quantization_skips_substep_resamples_and_preserves_display_rate
         prev_disp = cur;
     }
 }
+
+#[test]
+fn single_dot_cycle_under_folded_translucent_parent_preserves_opacity_across_ticks() {
+    static ONE_DOT: &[DotCycleDot] = &[DotCycleDot {
+        x: 4.0, y: 4.0, size: 4.0, radius: 0.5, still: 0.5,
+        cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: TEST_STOPS, still: 0.5, fps: 30.0 }),
+    }];
+    fn view(counter: &u32, _: &mut Cx<u32>) -> El {
+        let dot = el().key("dot").size(16.0, 16.0).pixel_snap(false)
+            .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: ONE_DOT, essential: false });
+        col().key("root").size(120.0, 64.0)
+            .child(el().key("faded").size(20.0, 20.0).layer_opacity(0.5).child(dot))
+            .child(text(format!("c{counter}")).key("ctr"))
+    }
+    let mut rt = Runtime::new(0u32, view, (120.0, 64.0), Env::new(true, 1.0));
+    rt.core_mut().set_paint_keep_force_copy(true);
+    rt.frame(0.0);
+    let d0 = gpu_dot_instances(&rt);
+    assert_eq!(d0.len(), 1);
+    assert!((d0[0].params[3] - 0.5).abs() < 1e-4, "initial folded opacity must be 0.5, got {}", d0[0].params[3]);
+
+    // Sub-step inside the same 30 Hz quantum keeps the folded dot bit-identical.
+    rt.update(|c, _| *c = 1);
+    rt.frame(1.0 / 165.0);
+    assert_eq!(bytemuck::cast_slice::<_, u8>(&gpu_dot_instances(&rt)), bytemuck::cast_slice::<_, u8>(&d0));
+
+    // Next 30 Hz tick must resample with the folded 0.5 opacity (never snap back to 1.0).
+    rt.update(|c, _| *c = 2);
+    rt.frame(1.0 / 30.0);
+    let d2 = gpu_dot_instances(&rt);
+    assert_eq!(d2.len(), 1);
+    assert!(d2[0].params[3] < d0[0].params[3] && d2[0].params[3] <= 0.51, "folded dot opacity drifted: {}", d2[0].params[3]);
+
+    let mut fresh = Runtime::new(2u32, view, (120.0, 64.0), Env::new(true, 1.0));
+    fresh.frame(rt.clock);
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&d2),
+        bytemuck::cast_slice::<_, u8>(&gpu_dot_instances(&fresh)),
+        "quantized kept-copy tick under folded layer_opacity must match fresh paint bit-for-bit"
+    );
+}
