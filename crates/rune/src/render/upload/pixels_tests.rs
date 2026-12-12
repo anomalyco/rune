@@ -324,8 +324,10 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
     assert_near(&out1, 128, 32, 32, [220, 30, 40, 255], "initial red A");
 
     // Frame 2 (crossfade): A and B both draw; B lands on shelf 1 (y = 360), growing to 1024x1024.
-    rt.state.show_b = true;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.show_b = true;
+        tx.instant();
+    });
     rt.frame(0.0);
     let out2 = draw_read(&mut rt, &mut renderer);
     assert_eq!(
@@ -343,8 +345,10 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
     assert_near(&out2, 128, 96, 32, [30, 210, 60, 255], "crossfade green B");
 
     // Frame 3 (crossfade done): only B shows, still sitting on shelf 1 (y = 360).
-    rt.state.show_a = false;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.show_a = false;
+        tx.instant();
+    });
     rt.frame(0.0);
     let out3 = draw_read(&mut rt, &mut renderer);
     assert_near(&out3, 128, 32, 32, [30, 210, 60, 255], "settled green B before rest");
@@ -503,8 +507,10 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
     assert_eq!(rt.images.pages[0].height, 512);
 
     // Frame 2: B (base stream) and C (inside retained layer) both land on shelf 1 (y = 360).
-    rt.state.show_bc = true;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.show_bc = true;
+        tx.instant();
+    });
     rt.frame(0.0);
     let _ = draw_gpu(&mut gpu_ctx, &mut rt);
     assert_eq!(
@@ -523,8 +529,10 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
     );
 
     // Frame 3: crossfade finishes; only B and C remain on shelf 1 (y = 360).
-    rt.state.show_a = false;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.show_a = false;
+        tx.instant();
+    });
     rt.frame(0.0);
     let _ = draw_gpu(&mut gpu_ctx, &mut rt);
     let imgs_before: Vec<_> = rt
