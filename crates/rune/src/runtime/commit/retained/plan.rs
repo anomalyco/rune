@@ -2,10 +2,11 @@
 //! host container is still mounted under an unbroken parent chain, holds no host-level
 //! blockers (focus, IME, scrolling, growth, sticky positioning, virtual lists, text,
 //! portals, extra static children, or `on_path`), contains no nested regions or interior
-//! blockers (focus/IME, portals, anchored overlays, matched geometry, or virtual lists —
-//! interior scroll viewports, sticky headers, and growth stacks are spliceable), and
-//! overlaps no other plan.
-use super::eligibility::{node_subtree_spliceable, path_eq_or_under};
+//! blockers (focus/IME, portals, anchored overlays, matched geometry, or unscrolled virtual
+//! lists relying on an exterior scrollport — interior scroll viewports, sticky headers, growth
+//! stacks, scrolled virtual lists, and `virtual_items` are spliceable), and overlaps no other
+//! plan.
+use super::eligibility::{has_interior_scrollport, node_subtree_spliceable, path_eq_or_under};
 use super::*;
 
 impl Measurement<'_> {
@@ -73,6 +74,10 @@ impl Measurement<'_> {
         if self
             .focused
             .is_some_and(|f| path_eq_or_under(f, &entry.path))
+            || self
+                .virtual_inputs
+                .keys()
+                .any(|p| path_eq_or_under(p, &entry.path))
         {
             return Err(RetainedFallbackReason::FocusOrIme);
         }
@@ -82,7 +87,7 @@ impl Measurement<'_> {
         {
             subtree_end += 1;
         }
-        for n in &self.nodes[old_idx + 1..subtree_end] {
+        for (offset, n) in self.nodes[old_idx + 1..subtree_end].iter().enumerate() {
             if self.retained.path_to_id.contains_key(n.path.as_str()) {
                 return Err(RetainedFallbackReason::NestedRetained);
             }
@@ -93,6 +98,17 @@ impl Measurement<'_> {
                     RetainedFallbackReason::UnsupportedSubtree
                 };
                 return Err(reason);
+            }
+            if n.virtual_list() {
+                let idx = old_idx + 1 + offset;
+                let interior_scroll = has_interior_scrollport(self.nodes, old_idx, idx)
+                    && self.virtuals.get(n.path.as_str()).is_some_and(|v| {
+                        v.scroll_path != entry.path
+                            && path_eq_or_under(&v.scroll_path, &entry.path)
+                    });
+                if !interior_scroll {
+                    return Err(RetainedFallbackReason::UnsupportedSubtree);
+                }
             }
         }
         if plans
@@ -113,6 +129,7 @@ impl Measurement<'_> {
             builder: entry.builder.clone(),
             child: None,
             window_size_read: cx::WindowSizeRead::NONE,
+            windowed_virtuals: Vec::new(),
             #[cfg(debug_assertions)]
             snapshot: Vec::new(),
         })

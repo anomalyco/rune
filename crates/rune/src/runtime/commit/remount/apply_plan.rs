@@ -9,10 +9,16 @@ fn build_indexed_row(
     path: &str,
     key: &str,
     i: usize,
+    enclosing_region: Option<u64>,
     key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) -> El {
     let tag = crate::memo::virtual_row_tag(path, key);
-    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i)).key(key.to_owned());
+    let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+    let mut row = match enclosing_region {
+        Some(region_id) => crate::memo::in_retained_region(region_id, build_row),
+        None => build_row(),
+    }
+    .key(key.to_owned());
     if crate::input::key_diagnostics::clean(&row) {
         return row;
     }
@@ -281,6 +287,7 @@ impl Measurement<'_> {
             root_authored_height: None,
             retained_rebuilt: 0,
             retained_window_reads: Vec::new(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })
@@ -358,9 +365,10 @@ impl Measurement<'_> {
                 active_plan_idx.set(Some(plan_idx));
                 match plan {
                     Plan::List(plan) => {
+                        let enclosing = self.retained.enclosing_id(&plan.path);
                         let v = self.virtuals.get_mut(&plan.path).unwrap();
                         if let Some(i) = plan.focused {
-                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
+                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
                             measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
                             if plan.pinned.contains(&i) {
                                 let before = v.selection.pins.texts().len();
@@ -383,7 +391,7 @@ impl Measurement<'_> {
                             if Some(i) == plan.focused {
                                 continue;
                             }
-                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
+                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
                             let before = v.selection.pins.texts().len();
                             selectable::virtual_selection::collect_row_into_pins(
                                 &mut v.selection.pins,
@@ -407,7 +415,7 @@ impl Measurement<'_> {
                                 v.check_append_row_key(&plan.path, row_i, self.commits, &plan.rows, state);
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
-                                let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
+                                let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, enclosing, self.key_diagnostics);
                                 if Measurement::may_have_retained_in(&row) {
                                     retained_blocker = Some(plan.path.clone());
                                     break;
@@ -436,11 +444,16 @@ impl Measurement<'_> {
                         }
                     }
                     Plan::Items(plan) => {
+                        let enclosing = self.retained.enclosing_id(&plan.path);
                         for (pos, key) in plan.next_mounted.iter().enumerate() {
                             if !plan.mounted_items.contains_key(key) {
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
-                                let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
+                                let build_item = || virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
+                                let item = match enclosing {
+                                    Some(region_id) => crate::memo::in_retained_region(region_id, build_item),
+                                    None => build_item(),
+                                };
                                 if Measurement::may_have_retained_in(&item) {
                                     retained_blocker = Some(plan.path.clone());
                                     break;
@@ -715,6 +728,7 @@ impl Measurement<'_> {
             root_authored_height: None,
             retained_rebuilt: 0,
             retained_window_reads: Vec::new(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })

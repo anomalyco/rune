@@ -44,7 +44,7 @@ struct Entry {
 }
 
 /// Per-commit pre-resize scroll proportions for viewports opted into `El::scroll_resize_proportion`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::runtime) struct ResizeProportions {
     entries: Vec<Entry>,
 }

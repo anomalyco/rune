@@ -101,6 +101,7 @@ impl Measurement<'_> {
             root_authored_height: prev_root_height,
             retained_rebuilt: 0,
             retained_window_reads: Vec::new(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })
@@ -136,6 +137,14 @@ impl Measurement<'_> {
     /// Whether a virtual list's viewport came near the edge of its mounted rows, or its rows grew
     /// a viewport past the overscan; the view then mounts the window again.
     pub(in crate::runtime::commit) fn windows_move(&self, nodes: &[Node]) -> bool {
+        self.windows_move_excluding(nodes, |_| false)
+    }
+
+    pub(in crate::runtime::commit) fn windows_move_excluding(
+        &self,
+        nodes: &[Node],
+        exclude: impl Fn(&str) -> bool,
+    ) -> bool {
         let is_hidden_at = |path: &str, keep: fn(&Node) -> bool| {
             self.path_ids
                 .get(path)
@@ -146,7 +155,10 @@ impl Measurement<'_> {
                 .is_some_and(|i| nodes[i].hidden())
         };
         self.virtuals.iter().any(|(path, v)| {
-            if is_hidden_at(path, Node::virtual_list) || is_hidden_at(&v.scroll_path, |_| true) {
+            if exclude(path)
+                || is_hidden_at(path, Node::virtual_list)
+                || is_hidden_at(&v.scroll_path, |_| true)
+            {
                 return false;
             }
             self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
@@ -154,7 +166,9 @@ impl Measurement<'_> {
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
         }) || self.virtual_items.iter().any(|(path, c)| {
-            !is_hidden_at(path, Node::virtual_items) && c.wants_window(path, self.focused)
+            !exclude(path)
+                && !is_hidden_at(path, Node::virtual_items)
+                && c.wants_window(path, self.focused)
         })
     }
 

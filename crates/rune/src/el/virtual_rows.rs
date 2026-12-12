@@ -128,7 +128,7 @@ impl std::fmt::Debug for RowLabels {
 
 /// Ordered-set item ordinals computed from all eager [`El::virtualize`](crate::El::virtualize)
 /// children before windowing culls offscreen rows, matching Chromium's `ComputeSetSizePosInSet`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct EagerSetItems {
     /// 0-based ordinal among unconditional ordered-set item roles (`article`, `listitem`,
     /// `option`, `treeitem`, `tab`, `radio`, `menuitem*`); `None` for non-items and `Row`.

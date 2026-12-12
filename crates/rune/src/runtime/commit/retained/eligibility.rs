@@ -43,12 +43,25 @@ pub(super) fn path_eq_or_under(path: &str, ancestor: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether `nodes[idx]` has an enclosing `.scroll()` viewport strictly inside `container_idx`.
+pub(super) fn has_interior_scrollport(nodes: &[Node], container_idx: usize, idx: usize) -> bool {
+    let mut cur = nodes[idx].parent();
+    while let Some(p) = cur {
+        if p <= container_idx {
+            return false;
+        }
+        if nodes[p].scroll.is_some() {
+            return true;
+        }
+        cur = nodes[p].parent();
+    }
+    false
+}
+
 pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
     n.input.is_none()
         && !n.ime_cursor()
         && !n.is_secure()
-        && !n.virtual_list()
-        && !n.virtual_items()
         && !n.has_portal_state()
         && n.handlers.get().is_none_or(|h| h.modal.is_none())
         && n.cold.get().is_none_or(|c| {
@@ -59,6 +72,11 @@ pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
 }
 
 pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
+    el_splice_blocker_inner(el, false)
+}
+
+fn el_splice_blocker_inner(el: &El, has_interior_scroll: bool) -> Option<RetainedFallbackReason> {
+    let mut own_scroll = false;
     if let Some(c) = el.cold.get() {
         if c.retained.is_some() {
             return Some(RetainedFallbackReason::NestedRetained);
@@ -67,9 +85,6 @@ pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
         if c.a11y.secure
-            || c.virtual_estimate.is_some()
-            || c.virtual_rows.is_some()
-            || c.virtual_items.is_some()
             || c.above.is_some()
             || c.portal.is_some()
             || c.aspect_fit > 0.0
@@ -77,16 +92,20 @@ pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
         {
             return Some(RetainedFallbackReason::UnsupportedSubtree);
         }
+        if (c.virtual_estimate.is_some() || c.virtual_rows.is_some()) && !has_interior_scroll {
+            return Some(RetainedFallbackReason::UnsupportedSubtree);
+        }
+        own_scroll = c.scroll.is_some();
     }
     if el.flags.has(ElFlags::IME_CURSOR) {
         return Some(RetainedFallbackReason::FocusOrIme);
     }
-    if el.flags.has(ElFlags::HAS_VIRTUAL)
-        || el.text.as_ref().is_some_and(|t| t.redacted)
+    if el.text.as_ref().is_some_and(|t| t.redacted)
         || el.handlers.get().is_some_and(|h| h.modal.is_some())
     {
         return Some(RetainedFallbackReason::UnsupportedSubtree);
     }
+    let child_scroll = has_interior_scroll || own_scroll;
     if let Some(shared) = el.memo_children() {
         if shared.has_retained {
             return Some(RetainedFallbackReason::NestedRetained);
@@ -94,17 +113,17 @@ pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
         if shared.focused_input {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
-        if shared.has_virtual || shared.has_portal || shared.has_overlay_target {
+        if shared.has_portal || shared.has_overlay_target {
             return Some(RetainedFallbackReason::UnsupportedSubtree);
         }
         for child in &shared.children {
-            if let Some(reason) = el_splice_blocker(child) {
+            if let Some(reason) = el_splice_blocker_inner(child, child_scroll) {
                 return Some(reason);
             }
         }
     }
     for child in &el.children {
-        if let Some(reason) = el_splice_blocker(child) {
+        if let Some(reason) = el_splice_blocker_inner(child, child_scroll) {
             return Some(reason);
         }
     }

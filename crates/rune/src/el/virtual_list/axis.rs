@@ -119,9 +119,41 @@ pub(crate) struct ChildBoundsX {
     row: bool,
 }
 
+/// Style-only sibling of [`child_bounds_x`] for reconstructing pre-layout width bounds along a
+/// committed `Node` spine without `El`s.
+pub(crate) fn child_bounds_x_styles(
+    style: &CompactStyle,
+    scrolls_x: bool,
+    bound: f32,
+    children: &[&CompactStyle],
+) -> ChildBoundsX {
+    if scrolls_x {
+        return ChildBoundsX { outer: f32::INFINITY, inner: f32::INFINITY, fixed: 0.0, row: false };
+    }
+    let pad = style.padding();
+    let inner = bound - length_pct(pad.left) - length_pct(pad.right);
+    let row = style.display() == Display::Flex
+        && style.flex_wrap() == FlexWrap::NoWrap
+        && matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
+    if !row || children.len() < 2 {
+        return ChildBoundsX { outer: bound, inner, fixed: 0.0, row: false };
+    }
+    let gaps = length_pct(style.gap().width)
+        * children.iter().filter(|c| in_flow(c)).count().saturating_sub(1) as f32;
+    ChildBoundsX {
+        outer: bound,
+        inner: inner - gaps,
+        fixed: children.iter().map(|c| fixed_width(c)).sum(),
+        row,
+    }
+}
+
 impl ChildBoundsX {
     pub fn of(&self, child: &El) -> f32 {
-        let style = &child.style;
+        self.of_style(&child.style)
+    }
+
+    pub(crate) fn of_style(&self, style: &CompactStyle) -> f32 {
         let bound = if style.position() == Position::Absolute {
             let inset = style.inset();
             match (length_auto(inset.left), length_auto(inset.right)) {
@@ -218,9 +250,41 @@ pub(crate) struct ChildBounds {
     column: bool,
 }
 
+/// Style-only sibling of [`child_bounds`] for reconstructing pre-layout height bounds along a
+/// committed `Node` spine without `El`s.
+pub(crate) fn child_bounds_styles(
+    style: &CompactStyle,
+    scrolls: bool,
+    bound: f32,
+    children: &[&CompactStyle],
+) -> ChildBounds {
+    if scrolls {
+        return ChildBounds { outer: f32::INFINITY, inner: f32::INFINITY, fixed: 0.0, column: false };
+    }
+    let pad = style.padding();
+    let inner = bound - length_pct(pad.top) - length_pct(pad.bottom);
+    let column = style.display() == Display::Flex
+        && style.flex_wrap() == FlexWrap::NoWrap
+        && matches!(style.flex_direction(), FlexDirection::Column | FlexDirection::ColumnReverse);
+    if !column || children.len() < 2 {
+        return ChildBounds { outer: bound, inner, fixed: 0.0, column: false };
+    }
+    let gaps = length_pct(style.gap().height)
+        * children.iter().filter(|c| in_flow(c)).count().saturating_sub(1) as f32;
+    ChildBounds {
+        outer: bound,
+        inner: inner - gaps,
+        fixed: children.iter().map(|c| fixed_height(c)).sum(),
+        column,
+    }
+}
+
 impl ChildBounds {
     pub fn of(&self, child: &El) -> f32 {
-        let style = &child.style;
+        self.of_style(&child.style)
+    }
+
+    pub(crate) fn of_style(&self, style: &CompactStyle) -> f32 {
         let bound = if style.position() == Position::Absolute {
             let inset = style.inset();
             match (length_auto(inset.top), length_auto(inset.bottom)) {

@@ -96,7 +96,7 @@ impl Measurement<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn window_tree_inner(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
+    pub(in crate::runtime::commit) fn window_tree_inner(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
         if !el.flags.has(ElFlags::HAS_VIRTUAL) {
             return;
         }
@@ -167,14 +167,21 @@ impl Measurement<'_> {
             }
         } else if let Some(source) = el.cold.virtual_items.clone() {
             assert!(el.children.is_empty(), "`.virtual_items(..)` at {path:?} builds its own items; it takes no children");
-            el.children = self.virtual_items.populate_rebuild(
-                &path,
-                source,
-                force_all,
-                self.focused,
-                self.key_diagnostics,
-                self.virtual_culled,
-            );
+            let enclosing = self.retained.enclosing_id(&path);
+            let build = |this: &mut Self| {
+                this.virtual_items.populate_rebuild(
+                    &path,
+                    source,
+                    force_all,
+                    this.focused,
+                    this.key_diagnostics,
+                    this.virtual_culled,
+                )
+            };
+            el.children = match enclosing {
+                Some(region_id) => crate::memo::in_retained_region(region_id, || build(self)),
+                None => build(self),
+            };
             for c in &el.children {
                 el.flags.propagate_from(c.flags);
             }
@@ -304,6 +311,7 @@ impl Measurement<'_> {
     ) {
         let state = self.app.states_ref();
         let frozen_texts = self.frozen_texts;
+        let enclosing_region = self.retained.enclosing_id(path);
         let v = self.virtuals.get_mut(path).unwrap();
         let list_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path.to_owned()) } else { group.map(str::to_owned) };
         v.selection.scope = selectable::virtual_selection::Scope { group_path: list_group.clone(), inert, selection_off, freeze_while_selected, in_secure };
@@ -334,7 +342,11 @@ impl Measurement<'_> {
                 let mut build = |i: usize| {
                     let key = &keys[i];
                     let tag = crate::memo::virtual_row_tag(path, key);
-                    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+                    let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+                    let mut row = match enclosing_region {
+                        Some(region_id) => crate::memo::in_retained_region(region_id, build_row),
+                        None => build_row(),
+                    };
                     // Memo rows already carry their key. Keep that allocation when it agrees
                     // with the source; the source still wins over any different builder key.
                     if row.key.as_deref() != Some(key.as_str()) { row.set_key(key.as_str()); }

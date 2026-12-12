@@ -19,7 +19,7 @@ fn row_index_u32(i: usize) -> u32 {
 /// indices (`9 B/bucket`), not a second copy of every key, so a list of 100,000 rows takes new
 /// keys without 100,000 allocations. Any key whose 32-bit hash another key took first routes
 /// losslessly into `collided`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Places {
     by_hash: HashMap<u32, u32>,
     collided: HashMap<RowKey, u32>,

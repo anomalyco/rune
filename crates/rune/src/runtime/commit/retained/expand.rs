@@ -21,6 +21,9 @@ impl Measurement<'_> {
         cx_out: &mut cx::CxCore,
         before_window: bool,
     ) {
+        if before_window {
+            self.retained.begin_staging();
+        }
         if !root.flags.has(ElFlags::HAS_RETAINED) {
             return;
         }

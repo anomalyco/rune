@@ -14,6 +14,7 @@ use fill::{Fill, FillEffect, FillEvent};
 
 /// Pending window commit computed during `measure` or `remount`, finalized into the
 /// container's committed state only when `RuntimeCore::apply` commits the pass.
+#[derive(Clone)]
 pub(crate) struct StagedWindow {
     seen_version: u64,
     desired_keys: Vec<String>,
@@ -24,6 +25,7 @@ pub(crate) struct StagedWindow {
 }
 
 /// Per-container state for an `El::virtual_items` node at a tree path.
+#[derive(Clone)]
 pub(crate) struct ItemContainer {
     pub(crate) source: Rc<dyn crate::VirtualItems>,
     seen_version: Option<u64>,
@@ -409,6 +411,32 @@ impl VirtualItemsState {
         for entry in self.containers.values_mut() {
             entry.commit_staged();
         }
+    }
+
+    /// Snapshots containers matching `matches` so an isolated `RetainedRegion` splice can roll
+    /// back newly mounted or source-replaced `virtual_items` containers atomically on fallback.
+    pub(in crate::runtime) fn snapshot_under(
+        &self,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> Vec<(String, ItemContainer)> {
+        self.containers
+            .iter()
+            .filter(|(p, _)| matches(p.as_str()))
+            .map(|(p, c)| (p.clone(), c.clone()))
+            .collect()
+    }
+
+    /// Restores containers matching `matches` from a prior [`Self::snapshot_under`].
+    pub(in crate::runtime) fn restore_under(
+        &mut self,
+        mut matches: impl FnMut(&str) -> bool,
+        saved: Vec<(String, ItemContainer)>,
+    ) {
+        self.containers.retain(|p, _| !matches(p.as_str()));
+        for (p, c) in saved {
+            self.containers.insert(p, c);
+        }
+        self.clear_staged();
     }
 
     /// Drops any unapplied staged window state (e.g., on retry or fallback).

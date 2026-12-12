@@ -56,7 +56,7 @@ impl KnownHeightsStamp {
 }
 
 /// Cached scan stamp for either `El::virtual_row_heights` or `El::virtual_row_estimates`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::el::virtual_list) struct StampSlot {
     stamp: Option<KnownHeightsStamp>,
     /// `true` when the last checked sync received a callback (even if every row returned `None`,
