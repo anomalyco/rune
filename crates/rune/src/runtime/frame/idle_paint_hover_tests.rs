@@ -306,11 +306,11 @@ fn settled_post_hover_quiet_frame_skips_build_while_hover_change_repaints() {
     }
 
     let mut rt = Runtime::new((), view, (260.0, 140.0), Env::new(true, 1.0));
-    rt.set_system_reduced_motion(true);
     rt.set_live_visible(true);
     assert!(!rt.frame(0.0));
 
-    // Enter hover button -> must repaint immediately, then settle.
+    // 1. Enter hover button -> real hover spring + live_only handler must repaint immediately,
+    //    then settle naturally and arm idle_stamp.
     let paints_before_hover = rt.core().paint_count();
     rt.pointer_move(60.0, 48.0);
     let _ = rt.frame(DT);
@@ -318,7 +318,7 @@ fn settled_post_hover_quiet_frame_skips_build_while_hover_change_repaints() {
         rt.core().paint_count() > paints_before_hover,
         "entering hover button must repaint immediately"
     );
-    for _ in 0..8 {
+    for _ in 0..120 {
         if !rt.frame(DT) && rt.core().paint.fast.idle_stamp.is_some() {
             break;
         }
@@ -328,30 +328,44 @@ fn settled_post_hover_quiet_frame_skips_build_while_hover_change_repaints() {
         "settled post-hover frame must arm idle_stamp"
     );
 
-    // Settled Gate::QuietTimer (PassiveShapeMode::Hold) frame must skip build() even if
-    // last_build_interaction was set, because hover_dirty is false, no springs run, and queue is empty.
+    // 2. Settled post-hover Gate::QuietTimer (PassiveShapeMode::Hold) wakes (including a no-op
+    //    live wake) must skip self.build() and keep_swap() completely.
     let paints_settled = rt.core().paint_count();
     let skips_settled = rt.core().idle_skip_counts().0;
-    rt.core_mut().paint.fast.last_build_interaction = true;
     rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Hold;
+    assert!(!rt.frame(DT));
+    rt.core().live_notifier()();
     assert!(!rt.frame(DT));
     assert_eq!(
         rt.core().paint_count(),
         paints_settled,
-        "settled post-hover quiet wake must skip self.build()"
+        "settled post-hover quiet wakes must skip self.build()"
     );
     assert_eq!(
         rt.core().idle_skip_counts().0,
-        skips_settled + 1,
-        "settled post-hover quiet wake must increment idle_build_skips"
+        skips_settled + 2,
+        "settled post-hover quiet wakes must increment idle_build_skips"
     );
     rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
 
-    // Leaving the hover button MUST still repaint immediately.
+    // 3. Leaving the hover button MUST repaint immediately, then settle and skip quiet wakes again.
     rt.pointer_move(60.0, 16.0);
     let _ = rt.frame(DT);
     assert!(
         rt.core().paint_count() > paints_settled,
         "leaving hover button must repaint immediately"
     );
+    for _ in 0..120 {
+        if !rt.frame(DT) && rt.core().paint.fast.idle_stamp.is_some() {
+            break;
+        }
+    }
+    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    let paints_left = rt.core().paint_count();
+    let skips_left = rt.core().idle_skip_counts().0;
+    rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Hold;
+    assert!(!rt.frame(DT));
+    assert_eq!(rt.core().paint_count(), paints_left);
+    assert_eq!(rt.core().idle_skip_counts().0, skips_left + 1);
+    rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
 }

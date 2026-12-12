@@ -640,6 +640,11 @@ impl RuntimeCore {
             self.paint.fast.active_shape_splices,
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn clear_idle_stamp_for_test(&mut self) {
+        self.paint.fast.clear_idle_stamp();
+    }
 }
 
 #[cfg(test)]

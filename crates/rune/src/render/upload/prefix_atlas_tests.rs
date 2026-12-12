@@ -623,6 +623,29 @@ fn between_custom_layer_draws_certifies_and_admits_depth_zero_clean_span() {
     );
 }
 
+fn visible_tail_layout(tail_live: &LiveText, badge: Option<&crate::pixels::Pixels>) -> El {
+    let font = TextStyle::new(13.0, 400.0);
+    // 10 x 18 px = 180 px plus 24 px tail_card = 204 px, keeping all rows, badge, and tail inside 240 px.
+    let rows = col().key("static_rows").w_full().children((0..10).map(|i| {
+        row()
+            .key(format!("r{i}"))
+            .w_full()
+            .h(18.0)
+            .fill(if i % 2 == 0 { rgb(0.10, 0.12, 0.16) } else { rgb(0.12, 0.14, 0.19) })
+            .child(text(format!("Row {i} static line")).key(format!("t{i}")).font(font).color(Color::WHITE))
+    }));
+    let mut tail = row().key("tail_card").w_full().h(24.0).fill(rgb(0.18, 0.15, 0.24));
+    if let Some(px) = badge {
+        tail = tail.child(crate::el().key("badge").size(16.0, 16.0).pixels(px));
+    }
+    tail = tail.child(text("v0").key("tail_live").size(200.0, 20.0).font(font).color(Color::WHITE).live_text(tail_live));
+    col().key("root").w_full().h_full().fill(rgb(0.06, 0.07, 0.10)).child(rows).child(tail)
+}
+
+fn visible_append_view(s: &AppendScene, _: &mut Cx<AppendScene>) -> El {
+    visible_tail_layout(&s.tail, None)
+}
+
 #[test]
 fn unchanged_build_between_drawn_frames_preserves_upload_prefix_without_stream_mismatch() {
     let Some(gpu) = Gpu::test_headless() else {
@@ -635,13 +658,13 @@ fn unchanged_build_between_drawn_frames_preserves_upload_prefix_without_stream_m
 
     let mut rt_fast = Runtime::new(
         AppendScene { tail: LiveText::new("v0") },
-        append_view,
+        visible_append_view,
         vp,
         Env::new(true, 1.0),
     );
     let mut rt_ref = Runtime::new(
         AppendScene { tail: LiveText::new("v0") },
-        append_view,
+        visible_append_view,
         vp,
         Env::new(true, 1.0),
     );
@@ -703,7 +726,7 @@ fn unchanged_build_between_drawn_frames_preserves_upload_prefix_without_stream_m
     let uploaded_snapshot = rt_fast.instances.clone();
     for step in 0..2 {
         let paints_before = rt_fast.paint_count();
-        rt_fast.core_mut().paint.fast.idle_stamp = None;
+        rt_fast.core_mut().clear_idle_stamp_for_test();
         rt_fast.frame(dt);
         assert!(
             rt_fast.paint_count() > paints_before,
@@ -755,48 +778,7 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
     }
 
     fn image_view(s: &ImageScene, _: &mut Cx<ImageScene>) -> El {
-        let font = TextStyle::new(13.0, 400.0);
-        let rows = col()
-            .key("static_rows")
-            .w_full()
-            .children((0..72).map(|i| {
-                row()
-                    .key(format!("r{i}"))
-                    .w_full()
-                    .h(18.0)
-                    .fill(if i % 2 == 0 {
-                        rgb(0.10, 0.12, 0.16)
-                    } else {
-                        rgb(0.12, 0.14, 0.19)
-                    })
-                    .child(
-                        text(format!("Row {i} image prefix"))
-                            .key(format!("t{i}"))
-                            .font(font)
-                            .color(Color::WHITE),
-                    )
-            }));
-        let tail = row()
-            .key("tail_card")
-            .w_full()
-            .h(24.0)
-            .fill(rgb(0.18, 0.15, 0.24))
-            .child(crate::el().key("badge").size(16.0, 16.0).pixels(&s.badge))
-            .child(
-                text("v0")
-                    .key("tail_live")
-                    .size(200.0, 20.0)
-                    .font(font)
-                    .color(Color::WHITE)
-                    .live_text(&s.tail),
-            );
-        col()
-            .key("root")
-            .w_full()
-            .h_full()
-            .fill(rgb(0.06, 0.07, 0.10))
-            .child(rows)
-            .child(tail)
+        visible_tail_layout(&s.tail, Some(&s.badge))
     }
 
     let badge_rgba = [40u8, 180, 240, 255].repeat(16 * 16);
