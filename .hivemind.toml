@@ -1,0 +1,3 @@
+[cargo]
+linux = true
+linux_exclude = ["rune-mac", "rune-gpu"]
