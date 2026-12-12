@@ -263,7 +263,7 @@ fn fallible_constructors_match_valid_inputs_and_const_eval() {
 
     for (d, b) in [
         (1e-6, 0.0),
-        (1e-18, 0.0),
+        (1e-5, 0.0),
         (0.3, 0.0),
         (0.5, 0.3),
         (0.4, -0.5),
@@ -282,7 +282,7 @@ fn fallible_constructors_match_valid_inputs_and_const_eval() {
         assert_spring_invariants(s);
     }
 
-    for (r, df) in [(0.55, 0.825), (0.15, 0.86), (1.0, 2.0), (0.5, 1e-6), (0.5, 1e6)] {
+    for (r, df) in [(1e-6, 1.0), (0.55, 0.825), (0.15, 0.86), (1.0, 2.0), (0.5, 1e-6), (0.5, 1e6)] {
         let s = Spring::try_from_response(r, df).expect("valid response spring");
         assert_eq!(s, Spring::from_response(r, df));
         assert_spring_invariants(s);
@@ -315,14 +315,16 @@ fn fallible_constructors_reject_invalid_and_extreme_inputs() {
         (0.0, 0.0),
         (-0.0, 0.0),
         (-0.5, 0.0),
+        (1e-7, 0.0),
+        (1e-18, 0.0),
+        (1e-20, 0.0),
+        (f32::MIN_POSITIVE, 0.0),
+        (sub, 0.0),
         (1e4, 0.0),
         (1e5, 0.0),
         (f32::INFINITY, 0.0),
         (f32::NEG_INFINITY, 0.0),
         (f32::NAN, 0.0),
-        (f32::MIN_POSITIVE, 0.0),
-        (sub, 0.0),
-        (1e-20, 0.0),
         (0.5, -1.0),
         (0.5, 1.0),
         (0.5, -1.5),
@@ -338,6 +340,8 @@ fn fallible_constructors_reject_invalid_and_extreme_inputs() {
         (0.0, 0.0),
         (-0.0, 0.0),
         (-0.5, 0.0),
+        (1e-7, 0.0),
+        (1e-18, 0.0),
         (1e4 / 1.2, 0.0),
         (1e4, 0.0),
         (f32::MAX, 0.0),
@@ -359,6 +363,8 @@ fn fallible_constructors_reject_invalid_and_extreme_inputs() {
         (0.0, 1.0),
         (-0.0, 1.0),
         (-1.0, 1.0),
+        (1e-7, 1.0),
+        (1e-18, 1.0),
         (1e4, 1.0),
         (f32::INFINITY, 1.0),
         (f32::NEG_INFINITY, 1.0),
@@ -383,6 +389,7 @@ fn fallible_constructors_reject_invalid_and_extreme_inputs() {
         (core::f32::consts::TAU / 1e4, 1.0),
         (f32::MIN_POSITIVE, 1.0),
         (sub, 1.0),
+        (1e7, 1.0),
         (1e20, 1.0),
         (f32::MAX, 1.0),
         (f32::INFINITY, 1.0),
@@ -401,6 +408,7 @@ fn fallible_constructors_reject_invalid_and_extreme_inputs() {
     for (k, c, m) in [
         (f32::INFINITY, 10.0, 1.0),
         (1e-7, 1.0, 1.0),
+        (1e15, 1.0, 1.0),
         (-100.0, 10.0, -1.0),
         (0.0, 10.0, 1.0),
         (-0.0, 10.0, 1.0),
@@ -433,49 +441,109 @@ fn fallible_constructors_reject_invalid_and_extreme_inputs() {
 }
 
 #[test]
-#[should_panic]
+fn extreme_short_duration_sampling_never_produces_nan() {
+    // Sub-microsecond durations are rejected by `try_new`.
+    assert_eq!(Spring::try_new(1e-18, 0.0), None);
+
+    // Minimum valid duration (`Spring::NONE` = 1e-6 s) samples finitely and settles at target.
+    let min_spring = Spring::try_new(1e-6, 0.0).expect("1e-6 duration is valid");
+    for t in [0.0f32, 1.0 / 60.0, 0.5] {
+        let (x, v) = min_spring.sample(0.0, 0.0, 10.0, t);
+        assert!(x.is_finite() && v.is_finite(), "t={t}: x={x} v={v}");
+    }
+    let (x_end, v_end) = min_spring.sample(0.0, 0.0, 10.0, 1.0 / 60.0);
+    assert_eq!((x_end, v_end), (10.0, 0.0));
+    let settle = min_spring.settling_duration(1e-3);
+    assert!(settle.is_finite() && settle >= 0.0 && settle < 1e-3, "{settle}");
+
+    // Even a manually constructed extreme struct literal must never produce `NaN` when sampled.
+    let direct = Spring { duration: 1e-18, bounce: 0.0 };
+    let (x0, v0) = direct.sample(0.0, 0.0, 10.0, 0.0);
+    assert!(x0.is_finite() && v0.is_finite(), "t=0: x={x0} v={v0}");
+    let (x1, v1) = direct.sample(0.0, 0.0, 10.0, 1.0 / 60.0);
+    assert_eq!((x1, v1), (10.0, 0.0));
+}
+
+#[test]
+fn extreme_overdamped_spring_converges_monotonically_without_stalling() {
+    let s = Spring::try_new(0.5, -0.9999).expect("valid extreme overdamped spring");
+    let times = [0.0f32, 1.0 / 60.0, 0.1, 1.0, 10.0, 100.0, 1_000.0, 10_000.0];
+    let mut prev_x = -1.0f32;
+    for t in times {
+        let (x, v) = s.sample(0.0, 0.0, 1.0, t);
+        assert!(x.is_finite() && v.is_finite(), "t={t}: x={x} v={v}");
+        assert!(x >= 0.0 && x <= 1.0, "t={t}: x={x} out of [0, 1]");
+        assert!(v >= 0.0, "t={t}: negative velocity {v}");
+        assert!(x > prev_x, "t={t}: spring stalled or regressed ({x} <= {prev_x})");
+        prev_x = x;
+    }
+    assert!(prev_x > 0.99, "expected convergence toward target, got {prev_x}");
+    let settle = s.settling_duration(1e-3);
+    assert!(settle.is_finite() && settle > 0.0, "{settle}");
+}
+
+#[test]
+#[should_panic(expected = "spring duration must be positive seconds")]
 fn new_panics_on_invalid_duration() {
     std::hint::black_box(Spring::new(0.0, 0.0));
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "spring bounce must be in (-1, 1)")]
 fn new_panics_on_invalid_bounce() {
     std::hint::black_box(Spring::new(0.5, 1.0));
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "spring duration must be positive seconds")]
 fn from_motion_panics_on_invalid_duration() {
     std::hint::black_box(Spring::from_motion(0.0, 0.0));
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "spring bounce must be in (-1, 1)")]
+fn from_motion_panics_on_invalid_bounce() {
+    std::hint::black_box(Spring::from_motion(0.5, 1.0));
+}
+
+#[test]
+#[should_panic(expected = "spring duration must be positive seconds")]
 fn from_response_panics_on_invalid_response() {
     std::hint::black_box(Spring::from_response(0.0, 1.0));
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "omega and zeta must be positive")]
+fn from_response_panics_on_invalid_damping_fraction() {
+    std::hint::black_box(Spring::from_response(0.5, 0.0));
+}
+
+#[test]
+#[should_panic(expected = "omega and zeta must be positive")]
 fn from_omega_zeta_panics_on_infinite_zeta() {
     std::hint::black_box(Spring::from_omega_zeta(10.0, f32::INFINITY));
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "spring duration must be positive seconds")]
+fn from_omega_zeta_panics_on_period_overflow() {
+    std::hint::black_box(Spring::from_omega_zeta(1e-4, 1.0));
+}
+
+#[test]
+#[should_panic(expected = "omega and zeta must be positive")]
 fn from_stiffness_damping_panics_on_infinite_stiffness() {
     std::hint::black_box(Spring::from_stiffness_damping(f32::INFINITY, 10.0, 1.0));
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "spring duration must be positive seconds")]
 fn from_stiffness_damping_panics_on_tiny_stiffness_period_overflow() {
     std::hint::black_box(Spring::from_stiffness_damping(1e-7, 1.0, 1.0));
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "omega and zeta must be positive")]
 fn from_stiffness_damping_panics_on_negative_stiffness_and_mass() {
     std::hint::black_box(Spring::from_stiffness_damping(-100.0, 10.0, -1.0));
 }

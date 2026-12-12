@@ -27,31 +27,37 @@ pub struct Spring {
 }
 
 impl Spring {
-    /// Fallible [`Spring::new`]. Returns `None` if `duration` is not in `(0, 1e4)`, if `bounce`
-    /// is not in `(−1, 1)`, or if `duration` is too small to represent finite angular frequency
-    /// and stiffness in `f32`.
+    /// Shortest valid spring duration in seconds (`Spring::NONE`), keeping `ω²` and layer
+    /// coefficients well inside finite `f32` range.
+    const MIN_DURATION: f32 = 1e-6;
+
+    /// Fallible [`Spring::new`]. Returns `None` if `duration` is not in `[1e-6, 1e4)` or if
+    /// `bounce` is not in `(−1, 1)`.
     pub const fn try_new(duration: f32, bounce: f32) -> Option<Spring> {
-        if !(duration > 0.0 && duration < 1e4 && bounce > -1.0 && bounce < 1.0) {
-            return None;
+        if duration >= Self::MIN_DURATION && duration < 1e4 && bounce > -1.0 && bounce < 1.0 {
+            Some(Spring { duration, bounce })
+        } else {
+            None
         }
-        let omega = core::f32::consts::TAU / duration;
-        if !(omega.is_finite() && (omega * omega).is_finite()) {
-            return None;
-        }
-        Some(Spring { duration, bounce })
     }
 
-    /// `Spring(duration:bounce:)`. Panics (also in `const` contexts) on an invalid duration or a
-    /// bounce outside `(−1, 1)`.
+    /// `Spring(duration:bounce:)`. Panics (also in `const` contexts) on a duration outside
+    /// `[1e-6, 1e4)` or a bounce outside `(−1, 1)`.
     pub const fn new(duration: f32, bounce: f32) -> Spring {
-        Spring::try_new(duration, bounce)
-            .expect("spring duration must be positive seconds (< 1e4) and bounce in (-1, 1)")
+        if let Some(spring) = Spring::try_new(duration, bounce) {
+            return spring;
+        }
+        assert!(
+            duration >= Self::MIN_DURATION && duration < 1e4,
+            "spring duration must be positive seconds"
+        );
+        panic!("spring bounce must be in (-1, 1)");
     }
 
     /// Fallible [`Spring::from_response`]. Returns `None` if `response` is not a valid spring
     /// duration or `damping_fraction` is non-finite or non-positive.
     pub const fn try_from_response(response: f32, damping_fraction: f32) -> Option<Spring> {
-        if !(response > 0.0 && response < 1e4) {
+        if !(response >= Self::MIN_DURATION && response < 1e4) {
             return None;
         }
         Spring::try_from_omega_zeta(core::f32::consts::TAU / response, damping_fraction)
@@ -59,8 +65,14 @@ impl Spring {
 
     /// SwiftUI `.spring(response:dampingFraction:)`: ω = 2π/response, ζ = dampingFraction.
     pub const fn from_response(response: f32, damping_fraction: f32) -> Spring {
-        Spring::try_from_response(response, damping_fraction)
-            .expect("spring response must be positive seconds (< 1e4) and damping_fraction positive")
+        if let Some(spring) = Spring::try_from_response(response, damping_fraction) {
+            return spring;
+        }
+        assert!(
+            damping_fraction.is_finite() && damping_fraction > 0.0,
+            "omega and zeta must be positive"
+        );
+        panic!("spring duration must be positive seconds");
     }
 
     /// Fallible [`Spring::from_omega_zeta`]. Returns `None` if `omega` or `zeta` is non-finite or
@@ -83,8 +95,14 @@ impl Spring {
 
     /// From angular frequency ω (rad/s) and damping ratio ζ (> 0).
     pub const fn from_omega_zeta(omega: f32, zeta: f32) -> Spring {
-        Spring::try_from_omega_zeta(omega, zeta)
-            .expect("omega and zeta must be finite positive numbers with valid period")
+        if let Some(spring) = Spring::try_from_omega_zeta(omega, zeta) {
+            return spring;
+        }
+        assert!(
+            omega.is_finite() && omega > 0.0 && zeta.is_finite() && zeta > 0.0,
+            "omega and zeta must be positive"
+        );
+        panic!("spring duration must be positive seconds");
     }
 
     /// Fallible [`Spring::from_stiffness_damping`]. Returns `None` if `stiffness`, `damping`, or
@@ -110,8 +128,28 @@ impl Spring {
 
     /// SwiftUI `Spring(mass:stiffness:damping:)` / CSS-physics / Motion `{ stiffness, damping, mass }`.
     pub fn from_stiffness_damping(stiffness: f32, damping: f32, mass: f32) -> Spring {
-        Spring::try_from_stiffness_damping(stiffness, damping, mass)
-            .expect("stiffness, damping, and mass must be finite positive numbers with valid period")
+        if let Some(spring) = Spring::try_from_stiffness_damping(stiffness, damping, mass) {
+            return spring;
+        }
+        assert!(
+            stiffness.is_finite()
+                && stiffness > 0.0
+                && damping.is_finite()
+                && damping > 0.0
+                && mass.is_finite()
+                && mass > 0.0,
+            "omega and zeta must be positive"
+        );
+        let k = f64::from(stiffness);
+        let c = f64::from(damping);
+        let m = f64::from(mass);
+        let omega = (k / m).sqrt() as f32;
+        let zeta = (c / (2.0 * (k * m).sqrt())) as f32;
+        assert!(
+            omega.is_finite() && omega > 0.0 && zeta.is_finite() && zeta > 0.0,
+            "omega and zeta must be positive"
+        );
+        panic!("spring duration must be positive seconds");
     }
 
     /// Fallible [`Spring::from_motion`]. Returns `None` if `visual_duration * 1.2` is not a valid
@@ -124,8 +162,15 @@ impl Spring {
     /// So Motion `visualDuration: 0.45` is `Spring::new(0.54, ..)`. Psychopomp's
     /// `SpringPlan::visual(d, b)` uses the same 1.2 factor.
     pub const fn from_motion(visual_duration: f32, bounce: f32) -> Spring {
-        Spring::try_from_motion(visual_duration, bounce)
-            .expect("spring visual_duration must be positive seconds and bounce in (-1, 1)")
+        if let Some(spring) = Spring::try_from_motion(visual_duration, bounce) {
+            return spring;
+        }
+        let duration = visual_duration * 1.2;
+        assert!(
+            duration >= Self::MIN_DURATION && duration < 1e4,
+            "spring duration must be positive seconds"
+        );
+        panic!("spring bounce must be in (-1, 1)");
     }
 
     /// The `visualDuration` to hand Motion for the same physical spring.
