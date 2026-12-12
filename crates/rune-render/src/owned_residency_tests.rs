@@ -173,7 +173,7 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
         });
     }
     queue.submit([enc.finish()]);
-    let _ = rune_gpu::health::poll(&device, wgpu::PollType::wait_indefinitely());
+    rune_gpu::health::poll(&device, wgpu::PollType::wait_indefinitely()).expect("poll device");
 }
 
 #[test]
