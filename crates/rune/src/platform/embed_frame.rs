@@ -589,6 +589,7 @@ impl EmbedDamage {
         let dirty_images = rt.images.dirty_images();
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
         let prefix_proof = rt.upload_prefix_proof(false);
+        rt.note_upload_prefix_submitted(rt.paint_count(), prefix_proof, rt.instances.len());
         renderer.next_instances_with_prefix(rt.paint_count(), None, prefix_proof, &rt.instances);
         renderer.arm_for_compositor(false);
         let in_place = !target.has_alpha

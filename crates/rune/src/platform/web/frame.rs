@@ -124,6 +124,7 @@ impl FrameHost for WebFrameHost<'_> {
     }
 
     fn on_unchanged(&mut self, info: &StepInfo) {
+        self.r.app.rt_mut().restore_unchanged_upload_prefix();
         let mut info = *info;
         self.sync_after_step(&mut info);
         if let Draw::Gpu(side) = &mut self.r.draw {

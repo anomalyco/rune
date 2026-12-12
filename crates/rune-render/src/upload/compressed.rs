@@ -82,6 +82,7 @@ pub(crate) struct BlockImageState {
     pub(crate) last_atlas_id: Option<u64>,
     pub(crate) last_full_sync_epoch: u64,
     pub(crate) last_dirty_epoch: u64,
+    pub(crate) last_layout_gen: u64,
     pub(crate) needs_full_sync: bool,
     /// Page indices that could not bind on a prior frame (e.g. awaiting async reload/upload).
     pub(crate) retry_pages: Vec<usize>,
@@ -104,6 +105,7 @@ impl Default for BlockImageState {
             last_atlas_id: None,
             last_full_sync_epoch: 0,
             last_dirty_epoch: 0,
+            last_layout_gen: 0,
             needs_full_sync: true,
             retry_pages: Vec::new(),
             dirty_scratch: Vec::new(),

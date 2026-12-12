@@ -339,7 +339,7 @@ impl Layers {
     /// Resets all layer content, reuse, blur-uniform, and descriptor caches after `Staging::lost()` grows.
     pub fn on_upload_loss(&mut self) {
         self.bump_atlas_structural_gen();
-        self.bump_image_content_gen();
+        self.bump_image_structural_gen();
         self.invalidate_all_render_reuse();
         self.forget_blur_uniforms();
         self.forget_descriptors();

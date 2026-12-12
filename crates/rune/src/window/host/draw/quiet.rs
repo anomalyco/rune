@@ -379,6 +379,7 @@ impl WindowFrame<'_> {
     }
 
     pub(super) fn handle_unchanged(&mut self, info: &StepInfo) {
+        self.host.app.rt_mut().restore_unchanged_upload_prefix();
         let _ = self.host.app.rt_mut().take_urgent_frame();
         let _ = self.host.app.rt_mut().take_hold_frame();
         let menu_scheme = self.host.effective_menu_scheme();
