@@ -44,6 +44,11 @@ impl CompactDiffKey {
     }
 
     #[inline]
+    pub(crate) const fn file(self) -> u32 {
+        self.file
+    }
+
+    #[inline]
     pub(crate) const fn kind(self) -> DiffKeyKind {
         self.kind
     }
@@ -150,6 +155,11 @@ pub(super) struct BuiltLayout {
 }
 
 pub(super) const CHUNK: u32 = 128;
+
+/// Maximum row count cached in `DiffState::alt_layout` for O(1) `Split <-> Unified` toggles
+/// (~64 MiB for `rows` + `keys`), avoiding unbounded retention on pathological inputs while
+/// easily covering multi-hundred-thousand-line diffs.
+const MAX_ALT_LAYOUT_ROWS: usize = 2_000_000;
 
 impl DiffState {
     /// Line `n` of `side` of file `f`, from its whole text, its hunks or an unchanged range.
@@ -323,7 +333,21 @@ impl DiffState {
         }
     }
 
-    /// Clears all cached syntax-highlight chunks and releases backing storage.
+    /// Releases any cached opposite-[`DiffMode`] layout without disturbing the active layout or
+    /// syntax-highlight chunks.
+    pub fn clear_alt_layout(&self) {
+        if let Ok(mut alt) = self.alt_layout.try_borrow_mut() {
+            *alt = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_alt_layout(&self, mode: DiffMode) -> bool {
+        self.alt_layout.borrow().as_ref().is_some_and(|(m, _)| *m == mode)
+    }
+
+    /// Clears all cached syntax-highlight chunks and cached opposite-mode layout, releasing
+    /// backing storage.
     ///
     /// Hosts should invoke this from `App::on_rest` when a window or diff view becomes idle; for
     /// periodic active soft trims while scrolling, prefer [`Self::trim_chunks_to_visible`].
@@ -331,24 +355,16 @@ impl DiffState {
         if let Ok(mut cache) = self.chunks.try_borrow_mut() {
             cache.clear();
         }
+        self.clear_alt_layout();
     }
 
     /// Lay the rows out again from the files, modes and expanded ranges.
     pub(super) fn rebuild(&mut self) {
+        *self.alt_layout.get_mut() = None;
         self.rev += 1;
         self.nav = None;
         let edit_info = self.edit.as_ref().map(|e| (e.file, e.line, e.line_count()));
         let mut built = build_layout(&self.files, &self.ui, &self.gaps, self.mode, self.only, edit_info);
-        if !self.visible_rows.is_empty() {
-            if let Some(&top) = self.keys.get(self.visible_rows.start)
-                && let Some(start) = built.keys.iter().position(|&k| k == top)
-            {
-                let len = self.visible_rows.len();
-                self.visible_rows = start..start.saturating_add(len).min(built.rows.len());
-            } else {
-                self.visible_rows = 0..0;
-            }
-        }
         self.rows = built.rows;
         self.file_rows = built.file_rows;
         self.hunk_rows = built.hunk_rows;
@@ -357,11 +373,99 @@ impl DiffState {
         {
             built.keys[r] = CompactDiffKey::edit(file);
         }
+        remap_visible_rows(&mut self.visible_rows, &self.keys, &built.keys, &self.file_rows);
         if self.keys_rev == 0 || self.keys != built.keys {
             self.keys_rev = built.keys_rev;
         }
         self.keys = built.keys;
         self.prune_cursor();
+    }
+
+    /// Switches to `mode`, swapping in the cached opposite-mode layout in O(1) when warm or
+    /// building it once and caching the previous mode's layout for instant round-trip toggles.
+    pub(super) fn switch_mode(&mut self, mode: DiffMode) {
+        let prev_mode = self.mode;
+        if prev_mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.rev += 1;
+        self.nav = None;
+
+        let cached = self.alt_layout.get_mut().take().filter(|(m, _)| *m == mode).map(|(_, l)| l);
+        if let Some(cached) = cached {
+            remap_visible_rows(&mut self.visible_rows, &self.keys, &cached.keys, &cached.file_rows);
+            let prev_layout = BuiltLayout {
+                rows: std::mem::replace(&mut self.rows, cached.rows),
+                keys: std::mem::replace(&mut self.keys, cached.keys),
+                file_rows: std::mem::replace(&mut self.file_rows, cached.file_rows),
+                hunk_rows: std::mem::replace(&mut self.hunk_rows, cached.hunk_rows),
+                keys_rev: std::mem::replace(&mut self.keys_rev, cached.keys_rev),
+            };
+            if prev_layout.rows.len() <= MAX_ALT_LAYOUT_ROWS && prev_layout.keys_rev != 0 {
+                *self.alt_layout.get_mut() = Some((prev_mode, prev_layout));
+            }
+            self.prune_cursor();
+            return;
+        }
+
+        let edit_info = self.edit.as_ref().map(|e| (e.file, e.line, e.line_count()));
+        let mut built = build_layout(&self.files, &self.ui, &self.gaps, self.mode, self.only, edit_info);
+        let prev_rows = std::mem::replace(&mut self.rows, built.rows);
+        let prev_file_rows = std::mem::replace(&mut self.file_rows, built.file_rows);
+        let prev_hunk_rows = std::mem::replace(&mut self.hunk_rows, built.hunk_rows);
+        if let Some((file, line, _)) = edit_info
+            && let Some(r) = self.row_of_line(file, Side::New, line)
+        {
+            built.keys[r] = CompactDiffKey::edit(file);
+        }
+        remap_visible_rows(&mut self.visible_rows, &self.keys, &built.keys, &self.file_rows);
+        let next_keys_rev = if self.keys_rev == 0 || self.keys != built.keys {
+            built.keys_rev
+        } else {
+            self.keys_rev
+        };
+        let prev_keys = std::mem::replace(&mut self.keys, built.keys);
+        let prev_keys_rev = std::mem::replace(&mut self.keys_rev, next_keys_rev);
+        if prev_rows.len() <= MAX_ALT_LAYOUT_ROWS && prev_keys_rev != 0 {
+            *self.alt_layout.get_mut() = Some((
+                prev_mode,
+                BuiltLayout {
+                    rows: prev_rows,
+                    keys: prev_keys,
+                    file_rows: prev_file_rows,
+                    hunk_rows: prev_hunk_rows,
+                    keys_rev: prev_keys_rev,
+                },
+            ));
+        }
+        self.prune_cursor();
+    }
+}
+
+fn find_key_row(keys: &[CompactDiffKey], file_rows: &[u32], target: CompactDiffKey) -> Option<usize> {
+    let f = target.file() as usize;
+    let start = (*file_rows.get(f)? as usize).min(keys.len());
+    let end = file_rows.get(f + 1).map_or(keys.len(), |&r| (r as usize).min(keys.len()));
+    keys.get(start..end)?.iter().position(|&k| k == target).map(|off| start + off)
+}
+
+fn remap_visible_rows(
+    visible_rows: &mut std::ops::Range<usize>,
+    prev_keys: &[CompactDiffKey],
+    next_keys: &[CompactDiffKey],
+    next_file_rows: &[u32],
+) {
+    if visible_rows.is_empty() {
+        return;
+    }
+    if let Some(&top) = prev_keys.get(visible_rows.start)
+        && let Some(start) = find_key_row(next_keys, next_file_rows, top)
+    {
+        let len = visible_rows.len();
+        *visible_rows = start..start.saturating_add(len).min(next_keys.len());
+    } else {
+        *visible_rows = 0..0;
     }
 }
 
@@ -382,9 +486,25 @@ pub(super) fn build_layout(
         if !ui[f].collapsed {
             est_hunks += file.hunks.len();
             if file.hunks.is_empty() {
-                est_rows += 1;
+                if let Some((_, _, total)) = edit.filter(|&(ef, _, _)| ef == f) {
+                    let n = file.new_len().unwrap_or(0).min(file.old_len().unwrap_or(u32::MAX));
+                    est_rows += n.max(total) as usize;
+                } else {
+                    est_rows += 1;
+                }
             } else {
+                for (gap, &g) in gaps[f].iter().enumerate() {
+                    let (top, bottom) = ui[f].folds[gap].shown(g.len);
+                    let top = g.len.map_or(top, |n| top.min(n));
+                    let bottom = g.len.map_or(0, |n| bottom.min(n.saturating_sub(top)));
+                    let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
+                    est_rows += top as usize + bottom as usize + usize::from(hidden.is_some_and(|n| n > 0));
+                }
                 est_rows += file.hunks.iter().map(|h| h.lines.len()).sum::<usize>();
+                if let Some((_, _, total)) = edit.filter(|&(ef, _, _)| ef == f) {
+                    let tail = total.saturating_sub(file.new_len().unwrap_or(0));
+                    est_rows += tail as usize;
+                }
             }
         }
     }

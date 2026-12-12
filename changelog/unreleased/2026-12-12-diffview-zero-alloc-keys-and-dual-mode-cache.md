@@ -1,0 +1,1 @@
+- Added `El::virtual_rows_key_with` for zero-allocation stack-formatted row keys, wired `rune_kit::diff::DiffView` onto it, pre-sized `DiffState` row/key vectors including expanded context folds, and cached the opposite `DiffMode` layout in `DiffState` for O(1) `Split <-> Unified` toggles (cleared on mutations and `DiffState::rest` / `DiffState::clear_alt_layout`).

@@ -36,7 +36,7 @@ use chunks::ChunkCache;
 pub(crate) use layout::CompactDiffKey;
 #[cfg(test)]
 use layout::DiffKeyKind;
-use layout::gaps_with_len;
+use layout::{BuiltLayout, gaps_with_len};
 pub(crate) use measure::mono_advance;
 use prepared::{AttachedText, FileMetrics, GapFold, is_file_monotonic};
 
@@ -212,6 +212,7 @@ pub struct DiffState {
     hunk_rows: Vec<u32>,
     pub(crate) rev: u64,
     pub(crate) keys_rev: u64,
+    alt_layout: RefCell<Option<(DiffMode, BuiltLayout)>>,
     visible_rows: std::ops::Range<usize>,
     view_w: std::cell::Cell<f32>,
     pub(crate) mono_adv: std::cell::Cell<f32>,
@@ -281,6 +282,7 @@ impl DiffState {
             hunk_rows: Vec::new(),
             rev: 0,
             keys_rev: 0,
+            alt_layout: RefCell::new(None),
             visible_rows: 0..0,
             view_w: std::cell::Cell::new(0.0),
             mono_adv: std::cell::Cell::new(0.0),
@@ -332,6 +334,7 @@ impl DiffState {
     fn reset_transient(&mut self, visible: usize) {
         self.attached_texts.clear();
         *self.file_widths.borrow_mut() = None;
+        *self.alt_layout.get_mut() = None;
         self.chunks.borrow_mut().clear();
         self.set_selection(None);
         (self.cursor, self.cursor_before_drag, self.cursor_side) = (None, None, Side::New);
@@ -432,6 +435,8 @@ mod cursor_tests;
 mod edit_tests;
 #[cfg(test)]
 mod key_tests;
+#[cfg(test)]
+mod layout_cache_tests;
 #[cfg(test)]
 mod nav_visible_tests;
 #[cfg(test)]

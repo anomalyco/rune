@@ -321,7 +321,7 @@ impl Measurement<'_> {
             let ((), reads) = rows.record(|| {
                 #[cfg(debug_assertions)]
                 if v.append_only_fast {
-                    for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, |i| (rows.key)(state, i)); }
+                    for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, &rows, state); }
                 }
                 let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
                 let pinned_geom = pinned_header_geom(v);
