@@ -159,7 +159,8 @@ impl Ops {
         out.reserve(self.ops.len());
         for op in &self.ops {
             let tg = &self.targets[op.first as usize..op.first as usize + op.lanes as usize];
-            let t = store.ensure(op.node, op.prop, op.class, tg) as usize;
+            let (t, created) = store.ensure(op.node, op.prop, op.class, tg);
+            let t = t as usize;
             if set {
                 store.set_raw(t as u32, tg);
             } else {
@@ -167,7 +168,10 @@ impl Ops {
                 let k = store.node_time_scale(op.node);
                 let delay = if k > 0.0 { delay * k } else { delay };
                 let anim = Anim { delay: op.anim.delay + delay, ..op.anim };
-                store.animate_raw(t, tg, anim, None);
+                let changed = store.animate_raw(t, tg, anim, None);
+                if created && !changed {
+                    store.mark_set_touched(t);
+                }
             }
             let id = store.id_of(t);
             out.push((id, store.epoch(id).unwrap_or(0)));

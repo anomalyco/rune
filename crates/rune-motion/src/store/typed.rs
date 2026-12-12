@@ -19,7 +19,7 @@ impl AnimationStore {
                 return (self.id_of(t as usize), false);
             }
         }
-        let t = self.ensure(node, prop.id, prop.class, v);
+        let (t, _) = self.ensure(node, prop.id, prop.class, v);
         self.set_raw(t, v);
         (self.id_of(t as usize), true)
     }
@@ -104,8 +104,12 @@ impl AnimationStore {
     ) -> TrackId {
         let v = lanes(&target);
         let vel = lanes(&velocity);
-        let t = self.ensure(node, prop.id, prop.class, &v[..T::LANES]) as usize;
-        self.animate_raw(t, &v[..T::LANES], anim.into(), Some(&vel[..T::LANES]));
+        let (t, created) = self.ensure(node, prop.id, prop.class, &v[..T::LANES]);
+        let t = t as usize;
+        let changed = self.animate_raw(t, &v[..T::LANES], anim.into(), Some(&vel[..T::LANES]));
+        if created && !changed {
+            self.mark_set_touched(t);
+        }
         self.id_of(t)
     }
 

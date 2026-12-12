@@ -1,0 +1,1 @@
+- Fix `Choreography`, `PhaseAnimator`, and reduced-motion `Keyframes` first-use animations leaving `Scene::presented` out of sync with `AnimationStore` by marking newly created dormant tracks dirty for the next frame.

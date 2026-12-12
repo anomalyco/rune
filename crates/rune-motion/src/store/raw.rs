@@ -9,10 +9,11 @@ use crate::props::{NodeId, PropClass, PropId};
 use crate::value::MAX_LANES;
 
 impl AnimationStore {
-    pub(crate) fn ensure(&mut self, node: NodeId, prop: PropId, class: PropClass, init: &[f32]) -> u32 {
+    /// Returns `(track_index, created)` where `created` is `true` when a new track was allocated.
+    pub(crate) fn ensure(&mut self, node: NodeId, prop: PropId, class: PropClass, init: &[f32]) -> (u32, bool) {
         if let Some(&t) = self.index.get(&(node.0, prop.0)) {
             self.check_lanes(t as usize, init.len());
-            return t;
+            return (t, false);
         }
         let n = init.len();
         assert!(n > 0 && n <= MAX_LANES);
@@ -70,7 +71,13 @@ impl AnimationStore {
         };
         self.index.insert((node.0, prop.0), t);
         self.node_head.insert(node.0, t);
-        t
+        (t, true)
+    }
+
+    /// Marks a dormant track as touched so the next `tick` reports it to `Scene::frame`.
+    #[inline]
+    pub(crate) fn mark_set_touched(&mut self, t: usize) {
+        self.set_touched.push(self.id_of(t));
     }
 
     pub(crate) fn id_of(&self, t: usize) -> TrackId {
@@ -126,7 +133,7 @@ impl AnimationStore {
             let slot = self.t_slot[t] as usize;
             self.deactivate(t, slot);
         }
-        self.set_touched.push(TrackId { index: t as u32, generation: self.t_meta[t].generation });
+        self.mark_set_touched(t);
     }
 
     /// Animates lanes of track `t` toward `targets`. `lane_vel` overrides per-lane start velocity.

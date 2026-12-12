@@ -119,7 +119,8 @@ impl AnimationStore {
         let first = kf.frames[0].value();
         let start = if self.has(node, prop) { self.sample(node, prop).unwrap() } else { first };
         let init = lanes(&start);
-        let t = self.ensure(node, prop.id, prop.class, &init[..T::LANES]) as usize;
+        let (t, created) = self.ensure(node, prop.id, prop.class, &init[..T::LANES]);
+        let t = t as usize;
         let n = T::LANES;
         if self.reduced_motion() && prop.class.reduce(Curve::Spring(Spring::SMOOTH)) != Curve::Spring(Spring::SMOOTH) {
             let target = lanes(&last);
@@ -135,7 +136,10 @@ impl AnimationStore {
                 if total > 0.0 { Curve::ease_in_out(total) } else { Curve::Instant }
             };
             let anim = crate::Anim { delay: kf.delay, ..crate::Anim::new(curve) };
-            self.animate_raw(t, &target[..n], anim, None);
+            let changed = self.animate_raw(t, &target[..n], anim, None);
+            if created && !changed {
+                self.mark_set_touched(t);
+            }
             return Some(self.id_of(t));
         }
         self.cancel_track_pending(t);
