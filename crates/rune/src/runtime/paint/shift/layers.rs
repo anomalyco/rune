@@ -238,31 +238,48 @@ pub(super) fn overlay_hits_differ(now: &[[f32; 4]], was: &[[f32; 4]], plan: &Shi
         || now.iter().zip(was).any(|(&r1, &r2)| !near_rect(r1, shift_hit(r2, plan), r2, pow2))
 }
 
-/// Debug check: verifies subtree-internal `InhCold::rounded` masks shifted bit-for-bit.
+/// Debug check: verifies subtree-internal `InhCold::rounded` masks shifted bit-for-bit while
+/// stationary ancestor rounded masks outside inner `clip_radius` / `clip_corners` scopes stayed put.
 #[cfg(debug_assertions)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn visible_rounded_differ(
+    nodes: &[crate::runtime::types::Node],
+    r: usize,
     now_inh: &[Inh],
     now_cold: &[InhCold],
     prev_inh: &[Inh],
     prev_cold: &[InhCold],
+    prev_recs: &[PaintRec],
+    o: usize,
     shift_x: f32,
     shift_y: f32,
 ) -> bool {
     let get = |h: &Inh, table: &[InhCold]| {
         h.cold.checked_sub(1).and_then(|c| table.get(c as usize)).and_then(|c| c.rounded)
     };
-    now_inh.iter().zip(prev_inh).any(|(cur, was)| {
+    let mut round_end = 0usize;
+    for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
+        let nv = &nodes[r + d].vis;
+        if nv.clip_radius.is_some() || nv.clip_corners.is_some() {
+            round_end = round_end.max((prev_recs[d].end as usize).saturating_sub(o));
+        }
         let mut expected = get(was, prev_cold);
-        shift_rounded_mask(&mut expected, shift_x, shift_y);
-        match (get(cur, now_cold), expected) {
+        if d < round_end {
+            shift_rounded_mask(&mut expected, shift_x, shift_y);
+        }
+        let differs = match (get(cur, now_cold), expected) {
             (None, None) => false,
             (Some((cm, cr)), Some((em, er))) => {
                 cm.map(f32::to_bits) != em.map(f32::to_bits)
                     || cr.map(f32::to_bits) != er.map(f32::to_bits)
             }
             _ => true,
+        };
+        if differs {
+            return true;
         }
-    })
+    }
+    false
 }
 
 /// Debug check: verifies shifted descendants' `InhCold::group_rect`, `fade_origin`,

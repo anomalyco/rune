@@ -44,6 +44,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) hit_clip: [f32; 4],
     pub(super) fade: [f32; 4],
     pub(super) fade_origin: [f32; 4],
+    pub(super) rounded: Option<([f32; 4], [f32; 4])>,
     pub(super) vp: [f32; 4],
     pub(super) pressed: f32,
     pub(super) press_to: Option<Color>,
@@ -81,7 +82,7 @@ impl RuntimeCore {
     pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
         let NodePaint {
             i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
-            radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
+            radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin, rounded,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer,
             loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
@@ -171,13 +172,15 @@ impl RuntimeCore {
             let c = m.as_slice();
             c[15] == 0.0 && c[16] == 0.0 && c[17] == 0.0 && c[18].is_finite() && c[19].is_finite() && c[18] + c[19] >= 1.0
         });
-        let has_rounded_clip = pcold.rounded.is_some() || n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
+        let box_rect = [r[0], r[1], w, h];
+        let box_shape = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
+        let round_opaque = shadow_paint::own_round_preserves_opaque_caster(box_rect, box_shape, pcold.rounded, rounded);
         let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && !n.vis.has_surface()
-            && fade == [0.0; 4] && !has_rounded_clip && matrix_opaque;
+            && fade == [0.0; 4] && round_opaque && matrix_opaque;
         let see_through = casts && fill_a < 1.0 && (fill_a > 0.0 || n.vis.shadow_outside);
         let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
         let cast = shadow_paint::Caster {
-            rect: [r[0], r[1], w, h], radii, shape: if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii },
+            rect: box_rect, radii, shape: box_shape,
             k_px, opacity: o, srgb, clip, fade, hole: native_material.or(wayland_blur_hole).or(windows_blur_hole).or(blur_hole).or(dim_hole), opaque,
         };
         shadow_paint::push_node_outer_shadows(&mut self.instances, &self.scene, &self.motion, self.reduced_motion, n, stuck_shadows, focus_flat, &cast);

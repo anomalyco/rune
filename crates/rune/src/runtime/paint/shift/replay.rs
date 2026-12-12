@@ -146,10 +146,16 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
     let has_sticky = rt.tree.has_sticky;
-    let (mut last_cold, mut last_clip, mut last_sticky, mut layer_end, mut self_contain_end) = ((0u32, 0u32), (0u16, 0u16), (0u16, 0u16), 0usize, 0usize);
+    let (mut last_cold, mut last_clip, mut last_sticky, mut layer_end, mut round_end, mut self_contain_end) = ((0u32, 0u32), (0u16, 0u16), (0u16, 0u16), 0usize, 0usize, 0usize);
     for d in 0..len {
         if has_layer && (k.prev_shift[o + d].flags & SELF_LAYER) != 0 {
             layer_end = layer_end.max((k.prev[o + d].end as usize).saturating_sub(o));
+        }
+        if shift_round {
+            let nv = &rt.tree.nodes[i + d].vis;
+            if nv.clip_radius.is_some() || nv.clip_corners.is_some() {
+                round_end = round_end.max((k.prev[o + d].end as usize).saturating_sub(o));
+            }
         }
         if has_self_contain
             && rt.tree.nodes[i + d].vis.cold.get().and_then(|vc| vc.paint_contain)
@@ -177,7 +183,8 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
         let new_drawn = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, (&rt.scene, &rt.tree.nodes[idx], row_h));
         rt.paint.drawn[idx] = new_drawn;
         let shift_contain_x = plan.ddx != 0.0 && (plan.contain_x_shifted || d < self_contain_end);
-        if has_hover || shift_round || plan.group_rect_moved || plan.fade_origin_changed || shift_contain_x || cold_opt.is_some() {
+        let shift_node_round = shift_round && d < round_end;
+        if has_hover || shift_node_round || plan.group_rect_moved || plan.fade_origin_changed || shift_contain_x || cold_opt.is_some() {
             let mut cold = cold_opt.unwrap_or_else(|| {
                 if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] }
             });
@@ -200,7 +207,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 cold.snap_steady[0] = shift_offset(cold.snap_steady[0], plan.ddx, s, pow2);
                 cold.snap_contain[0] = shift_offset(cold.snap_contain[0], plan.ddx, s, pow2);
             }
-            if shift_round {
+            if shift_node_round {
                 layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y);
             }
             h.cold = if cold == InhCold::DEFAULT {

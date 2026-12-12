@@ -272,11 +272,11 @@ pub(super) fn visible_safe_bounds(
     if let Some((mask, radii)) = pcold.rounded {
         let e = radii.map(crate::render::corner_extent);
         for safe in [&mut old_safe, &mut new_safe] {
-            if ddx != 0.0 {
+            if ddx != 0.0 || (check_axes & 1) != 0 {
                 safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
                 safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));
             }
-            if ddy != 0.0 {
+            if ddy != 0.0 || (check_axes & 2) != 0 {
                 safe[1] = safe[1].max(mask[1] + e[0].max(e[1]));
                 safe[3] = safe[3].min(mask[3] - e[2].max(e[3]));
             }
