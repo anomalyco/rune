@@ -69,7 +69,7 @@ impl Renderer {
         };
         let policy = d.policy;
         let armed_pixels =
-            if !policy.exceeds_cap_for(size, format) && policy.gates_target_for(size, format) {
+            if !policy.exceeds_cap_for(size, format) && policy.gates_small_area_for(size, format) {
                 precomputed_pixels.unwrap_or_else(|| armed_rect_pixels(rects, size))
             } else {
                 0
@@ -261,7 +261,7 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         let gate_cap = policy.exceeds_cap_for(size, format);
-        let gate_pixels = (!gate_cap && policy.gates_target_for(size, format))
+        let gate_pixels = (!gate_cap && policy.gates_small_area_for(size, format))
             .then(|| armed_rect_pixels(rects, size));
         let gate_skip =
             gate_cap || gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
@@ -627,7 +627,7 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         let gate_pixels = policy
-            .gates_target_for(size, format)
+            .gates_small_area_for(size, format)
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
         if gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
             if geom_changed {

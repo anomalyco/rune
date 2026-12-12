@@ -187,6 +187,7 @@ impl Renderer {
         crate::host::maybe_trim_heap_post_compile();
         let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
+        let adapter_info = device.adapter_info();
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
@@ -236,8 +237,9 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled: true,
             count: 0,
+            span_run_policy: crate::draw::SpanRunPolicy::for_backend(adapter_info.backend),
             layers: super::layers::Layers::with_spare_policy(
-                super::layers::SparePolicy::for_device_type(device.adapter_info().device_type),
+                super::layers::SparePolicy::for_device_type(adapter_info.device_type),
             ),
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),
