@@ -101,6 +101,7 @@ impl Measurement<'_> {
             root_authored_height: prev_root_height,
             retained_rebuilt: 0,
             retained_window_reads: Vec::new(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })
@@ -109,7 +110,19 @@ impl Measurement<'_> {
     /// Anchors each virtual list's reader to the first row in view, as a commit's window pass
     /// does, so rows above it that rewrap leave it in place.
     pub(in crate::runtime::commit) fn anchor_virtuals(&mut self) {
-        for v in self.virtuals.values_mut() {
+        self.anchor_virtuals_matching(|_| true);
+    }
+
+    /// Anchors only virtual lists whose path satisfies `include`, leaving exterior untouched lists
+    /// completely unmutated during isolated `RetainedRegion` splices.
+    pub(in crate::runtime::commit) fn anchor_virtuals_matching(
+        &mut self,
+        mut include: impl FnMut(&str) -> bool,
+    ) {
+        for (path, v) in self.virtuals.iter_mut() {
+            if !include(path) {
+                continue;
+            }
             let scroll = self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id));
             let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
@@ -136,6 +149,14 @@ impl Measurement<'_> {
     /// Whether a virtual list's viewport came near the edge of its mounted rows, or its rows grew
     /// a viewport past the overscan; the view then mounts the window again.
     pub(in crate::runtime::commit) fn windows_move(&self, nodes: &[Node]) -> bool {
+        self.windows_move_excluding(nodes, |_| false)
+    }
+
+    pub(in crate::runtime::commit) fn windows_move_excluding(
+        &self,
+        nodes: &[Node],
+        exclude: impl Fn(&str) -> bool,
+    ) -> bool {
         let is_hidden_at = |path: &str, keep: fn(&Node) -> bool| {
             self.path_ids
                 .get(path)
@@ -146,7 +167,10 @@ impl Measurement<'_> {
                 .is_some_and(|i| nodes[i].hidden())
         };
         self.virtuals.iter().any(|(path, v)| {
-            if is_hidden_at(path, Node::virtual_list) || is_hidden_at(&v.scroll_path, |_| true) {
+            if exclude(path)
+                || is_hidden_at(path, Node::virtual_list)
+                || is_hidden_at(&v.scroll_path, |_| true)
+            {
                 return false;
             }
             self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
@@ -154,7 +178,9 @@ impl Measurement<'_> {
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
         }) || self.virtual_items.iter().any(|(path, c)| {
-            !is_hidden_at(path, Node::virtual_items) && c.wants_window(path, self.focused)
+            !exclude(path)
+                && !is_hidden_at(path, Node::virtual_items)
+                && c.wants_window(path, self.focused)
         })
     }
 

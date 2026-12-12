@@ -19,7 +19,7 @@ fn row_index_u32(i: usize) -> u32 {
 /// indices (`9 B/bucket`), not a second copy of every key, so a list of 100,000 rows takes new
 /// keys without 100,000 allocations. Any key whose 32-bit hash another key took first routes
 /// losslessly into `collided`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Places {
     by_hash: HashMap<u32, u32>,
     collided: HashMap<RowKey, u32>,
@@ -178,6 +178,27 @@ impl Places {
             }
         }
         self.keys_heap_bytes = self.keys_heap_bytes.saturating_add(key.heap_bytes());
+    }
+
+    /// Removes all keys appended at `prev_len..keys.len()` in `O(added)` during delta rollback.
+    pub(super) fn remove_tail(&mut self, keys: &[RowKey], prev_len: usize) {
+        for key in keys[prev_len..].iter().rev() {
+            let heap = key.heap_bytes();
+            self.keys_heap_bytes = self.keys_heap_bytes.saturating_sub(heap);
+            if self.collided.remove(key.as_str()).is_some() {
+                self.collided_heap_bytes = self.collided_heap_bytes.saturating_sub(heap);
+            } else {
+                let hash = Self::hash(key);
+                if self
+                    .by_hash
+                    .get(&hash)
+                    .copied()
+                    .is_some_and(|idx| idx as usize >= prev_len)
+                {
+                    self.by_hash.remove(&hash);
+                }
+            }
+        }
     }
 
     /// Cached sum of spilled heap bytes owned by indexed [`RowKey`] values (`0` for inline keys).

@@ -16,7 +16,7 @@ pub(super) use stamp::StampSlot;
 /// Per-list cached metadata for skipping unchanged `sync_known_heights` / `sync_row_estimates`
 /// scans and verifying environment and cross-axis geometry when a parked [`VirtualList`] is
 /// restored after a tab switch (including across multi-pass retries and `discard_measured`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct HeightsCache {
     pub(super) known: StampSlot,
     pub(super) estimates: StampSlot,

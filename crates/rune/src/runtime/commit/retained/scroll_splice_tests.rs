@@ -687,8 +687,8 @@ impl VirtualItems for StubItems {
 }
 
 // 6. Fail-closed negative guards: host `.scroll()`, host `.sticky_top()`, `Position::Static` host
-//    with absolute child, unscrolled auto-height bounds escape, direct `virtual_rows` /
-//    `virtual_items`, and `bind_path`-injected virtual lists.
+//    with absolute child, unscrolled auto-height bounds escape, exterior-scrollport `virtual_rows`,
+//    and `bind_path`-injected virtual lists.
 #[test]
 fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_virtuals() {
     for host_sticky in [false, true] {
@@ -772,12 +772,12 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
         assert_eq!(scroll_state_by_key(&rt, "sib-vp").offset.to_bits(), offset_before.to_bits());
     }
 
-    // Interior `virtual_rows`, `virtual_items`, and `bind_path`-injected virtual lists all fail
-    // closed with UnsupportedSubtree until Phase 2.
-    for mode in 0u8..4 {
+    // Unscrolled `virtual_rows` relying on an exterior scrollport and `bind_path`-injected
+    // virtual lists still fail closed with UnsupportedSubtree.
+    for mode in 0u8..3 {
         struct VirtState { mode: u8, active: bool, items: Rc<StubItems>, region: RetainedRegion }
         fn make_vrows() -> El {
-            col().key("vlist").w_full().virtual_rows(
+            col().key("vlist").w_full().growth(GrowthSpec::default()).virtual_rows(
                 40, 24.0,
                 |_: &VirtState, i| Cow::Owned(format!("vr-{i}")),
                 |_: &VirtState, i| el().w_full().h(24.0).child(text(format!("V{i}"))),
@@ -786,9 +786,8 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
         fn virt_view(s: &VirtState, _: &mut Cx<VirtState>) -> El {
             let host = s.region.view("virt-host", |s: &VirtState, _| {
                 match s.mode {
-                    0 => col().key("vvp").w_full().h_full().scroll(ScrollSpec::default()).child(make_vrows()),
-                    1 => el().key("vitems").w_full().h_full().virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>),
-                    2 => {
+                    0 => make_vrows(),
+                    1 => {
                         let inject = s.active;
                         col().key("bvp").w_full().h_full().scroll(ScrollSpec::default()).bind_path(move |_, patch| {
                             if inject { patch.child(make_vrows()); }
@@ -804,7 +803,11 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
                     }
                 }
             }).size(240.0, 160.0);
-            col().size(300.0, 200.0).child(host)
+            if s.mode == 0 {
+                col().key("ext-vp").size(300.0, 200.0).scroll(ScrollSpec::default()).child(host)
+            } else {
+                col().size(300.0, 200.0).child(host)
+            }
         }
         let mut rt = Runtime::new(
             VirtState { mode, active: false, items: Rc::new(StubItems(Cell::new(1))), region: RetainedRegion::new() },

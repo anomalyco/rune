@@ -61,7 +61,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock, live_clock: &$core.frame.live_clock,
+            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None,
             $($rest)*
         }
     };
@@ -498,10 +498,13 @@ impl CommitState {
 
     /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn discard_measured(
         &mut self,
         old_nodes: &mut [Node],
         spare_nodes: &mut Vec<Node>,
+        scrolls: &mut HashMap<NodeId, ScrollState>,
+        touch_scroll: &mut Option<scroll_touch::TouchScroll>,
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
@@ -514,6 +517,18 @@ impl CommitState {
         }
         measured.memo_reused.clear();
         self.memo.reused_scratch = measured.memo_reused;
+        if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
+            checkpoint.rollback(
+                &mut self.virtuals,
+                &mut self.recent_virtuals,
+                &mut self.virtual_items,
+                scrolls,
+                touch_scroll,
+                &mut self.resize_proportions,
+                &mut self.virtual_inputs,
+                &mut self.virtual_culled,
+            );
+        }
         self.recent_virtuals.rollback_probes(&mut self.virtuals);
         self.virtual_items.clear_staged();
         self.retained.clear_staged();
@@ -673,7 +688,14 @@ impl RuntimeCore {
     pub(super) fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
         let was_retained = measured.kind == relayout::CommitKind::Retained;
         self.tree.nodes_changed();
-        self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured, reason);
+        self.commit.discard_measured(
+            &mut self.tree.nodes,
+            &mut self.tree.spare_nodes,
+            &mut self.scroll.scrolls,
+            self.pointer.touch_scroll_mut(),
+            measured,
+            reason,
+        );
         if was_retained {
             self.tree.node_index.rebuild(self.tree.nodes.len());
             for (i, n) in self.tree.nodes.iter().enumerate() {

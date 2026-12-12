@@ -108,7 +108,7 @@ pub(crate) struct ReconcileStats {
 
 /// Explicit state machine governing viewport-first lazy invalidation and bounded offscreen
 /// reconciliation. Zero heap bytes when [`Self::Clean`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) enum ReconcileState {
     /// Every row in `extents` matches the active layout environment (`!extents.has_stale()`).
     #[default]
@@ -119,7 +119,7 @@ pub(super) enum ReconcileState {
 }
 
 /// Active state for an in-progress lazy reconciliation generation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PendingReconcile {
     pub(super) generation: u32,
     pub(super) approx: StaleApprox,

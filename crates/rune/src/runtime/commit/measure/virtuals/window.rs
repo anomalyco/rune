@@ -97,6 +97,11 @@ impl Measurement<'_> {
         let prev_full_row_w = v.grid_full_row_width();
         let (target_grid_cols, target_full_rows) = if let Some(gs) = grid_spec {
             let (col_gap, row_gap) = crate::el::virtual_list::grid_gaps(&el.style);
+            if let Some(undo) = self.splice_undo.as_mut()
+                && v.gap_val() != row_gap
+            {
+                undo.promote_full(path, v);
+            }
             v.set_gap(row_gap);
             v.grid_cell_w = gs.cell_w;
             v.grid_col_gap = col_gap;
@@ -121,11 +126,17 @@ impl Measurement<'_> {
             }
             (cols, full_rows)
         } else {
-            v.set_gap(if horizontal {
+            let next_gap = if horizontal {
                 crate::el::virtual_list::gap_x(&el.style)
             } else {
                 crate::el::virtual_list::gap_y(&el.style)
-            });
+            };
+            if let Some(undo) = self.splice_undo.as_mut()
+                && v.gap_val() != next_gap
+            {
+                undo.promote_full(path, v);
+            }
+            v.set_gap(next_gap);
             v.grid_cell_w = 0.0;
             v.grid_col_gap = 0.0;
             v.grid_fixed_cols = None;
@@ -181,7 +192,14 @@ impl Measurement<'_> {
             || (prefix_version.is_some() && prefix_version == prev_prefix_version);
         let appended = source
             .filter(|_| el.cold.virtual_rows_append_only && prefix_invariant)
-            .and_then(|rows| v.try_append_rows(path, rows, state, self.commits, (!pinned && !v.passed()).then_some(offset)));
+            .and_then(|rows| {
+                if v.grid_cols > 0
+                    && let Some(undo) = self.splice_undo.as_mut()
+                {
+                    undo.promote_full(path, v);
+                }
+                v.try_append_rows(path, rows, state, self.commits, (!pinned && !v.passed()).then_some(offset))
+            });
         let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor = if same {
             if pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
@@ -215,6 +233,9 @@ impl Measurement<'_> {
             let skip_anchor_on_reorder = anchor_offset.is_some() && keys.len() == v.keys.len()
                 && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
             // Deduplicate and index in one pass so unique lists pay no extra duplicate set.
+            if let Some(undo) = self.splice_undo.as_mut() {
+                undo.promote_full(path, v);
+            }
             let (anchor, renamed) = v.set_keys_deduping(keys, self.commits, anchor_offset, skip_anchor_on_reorder);
             if !renamed.is_empty() {
                 let sibling_count = v.keys.len();
@@ -242,9 +263,19 @@ impl Measurement<'_> {
         };
         // Apply the new estimate, known heights and grid column count after finding the anchor
         // against the previous layout, so `anchor_delta` compensates the scroll offset for reflow.
+        if let Some(undo) = self.splice_undo.as_mut()
+            && (v.grid_cols != target_grid_cols || v.grid_full_rows != target_full_rows)
+        {
+            undo.promote_full(path, v);
+        }
         let grid_cols_changed = v.set_grid_layout(target_grid_cols, target_full_rows)
             || crate::el::virtual_list::norm_f32_bits(v.grid_full_row_width())
                 != crate::el::virtual_list::norm_f32_bits(prev_full_row_w);
+        if let Some(undo) = self.splice_undo.as_mut()
+            && v.estimate_val() != estimate
+        {
+            undo.promote_full(path, v);
+        }
         v.set_estimate(estimate);
         let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
@@ -253,11 +284,25 @@ impl Measurement<'_> {
             || scroll_ctx.rtl
             || matches!(el.style.flex_direction(), taffy::style::FlexDirection::RowReverse | taffy::style::FlexDirection::ColumnReverse);
         let exact_need = exact_need_for_virtual(v, path, scroll_path, tx, self.scroll_requests);
+        let estimates_key = crate::el::virtual_list::KnownHeightsKey { version: el.cold.virtual_row_estimates_version, ..heights_key };
+        if let Some(undo) = self.splice_undo.as_mut()
+            && v.will_sync_touch_prefix(
+                el.cold.virtual_row_heights.as_ref(),
+                heights_key,
+                el.cold.virtual_row_estimates.as_ref(),
+                estimates_key,
+                same,
+                appended_from,
+                allow_skip,
+            )
+        {
+            undo.promote_full(path, v);
+        }
         let (heights_changed, estimates_changed) = v.sync_extents_checked(
             el.cold.virtual_row_heights.as_ref(),
             heights_key,
             el.cold.virtual_row_estimates.as_ref(),
-            crate::el::virtual_list::KnownHeightsKey { version: el.cold.virtual_row_estimates_version, ..heights_key },
+            estimates_key,
             state,
             crate::el::virtual_list::SyncContext {
                 offset,

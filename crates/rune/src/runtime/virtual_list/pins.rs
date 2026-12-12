@@ -8,7 +8,7 @@ use crate::el::{El, SelectionCopy, TextSpec};
 
 /// Where an offscreen row comes from: the view's row builder, or the row the view built itself
 /// and the list kept by index. One or the other, never both.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) enum Source {
     /// `El::virtual_rows`: a row is built when selection needs it.
     Rebuild(std::rc::Rc<crate::el::virtual_rows::RowSource>),
@@ -58,7 +58,7 @@ pub(crate) struct Scope {
 }
 
 /// Offscreen selection state retained on a [`crate::el::virtual_list::VirtualList`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PinnedSelection {
     /// The pinned rows, their texts and the source every unbuilt row comes from.
     pub pins: Pins,
@@ -85,7 +85,7 @@ impl std::fmt::Debug for PinnedSelection {
 
 /// What a list keeps for text selection. One state, so the pinned rows, their texts and the row
 /// source are cleared and filled together.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) enum Pins {
     /// The list has not committed yet: nothing pinned and no source to build a row from.
     #[default]
