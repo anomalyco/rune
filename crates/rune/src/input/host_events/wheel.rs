@@ -197,13 +197,49 @@ pub(crate) fn decode_web_wheel_meta(buf: &[f64; 5]) -> Option<WebWheelMeta> {
     })
 }
 
+/// Matches an integer `|wheelDelta|` magnitude `ai` against Blink's zoom-truncated mouse-wheel
+/// tick formula `trunc(120 * k / zoom)` for positive integer notch counts `k >= 1`.
+///
+/// Exact dyadic zooms (`(zoom * 64.0).fract() == 0.0`, e.g. `1.0`, `1.25`, `1.5`, `1.75`, `2.0`,
+/// `0.75`, `0.5`) are checked at their exact value; non-dyadic zooms (`1.4`, `1.1`, `0.9`, `0.8`,
+/// `4/3`, …) widen by `±2.5e-7` to cover `f32` ULP representation of `window.devicePixelRatio`.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+fn match_zoom_notch_count(ai: f64, zoom: f64) -> Option<i32> {
+    if !zoom.is_finite() || !(0.2..=16.0).contains(&zoom) {
+        return None;
+    }
+    let k_est = (((ai + 0.5) * zoom) / 120.0).round();
+    if !k_est.is_finite() || k_est > 10_000.0 {
+        return None;
+    }
+    let center = (k_est as i32).max(1);
+    let (z_lo, z_hi) = if (zoom * 64.0).fract() == 0.0 {
+        (zoom, zoom)
+    } else {
+        (zoom - 2.5e-7, zoom + 2.5e-7)
+    };
+    for k in [center - 1, center, center + 1] {
+        if k < 1 {
+            continue;
+        }
+        let lo = (120.0 * f64::from(k) / z_hi).trunc();
+        let hi = (120.0 * f64::from(k) / z_lo).trunc();
+        if (lo..=hi).contains(&ai) {
+            return Some(k);
+        }
+    }
+    None
+}
+
 /// Classifies whether a browser `MouseScrollDelta::PixelDelta` came from a discrete notched mouse
 /// wheel (as Chromium and WebKit/Safari emit with `deltaMode === 0`) rather than a continuous
 /// touchpad/trackpad or free-spinning wheel.
 ///
-/// Requires single-axis motion (`delta_x == 0.0` XOR `delta_y == 0.0`) with legacy
-/// `wheelDeltaX`/`wheelDeltaY` present on that axis as a non-zero multiple of `120` (excluding
-/// Blink/WebKit's continuous `wheelDelta ≈ -3 * delta` trackpad formula).
+/// Requires single-axis motion (`delta_x == 0.0` XOR `delta_y == 0.0`) with opposite-sign integer
+/// legacy `wheelDeltaX`/`wheelDeltaY` present on that axis matching `trunc(120 * k / zoom)` for a
+/// positive integer notch count `k >= 1` across `zoom = 1.0`, `scale`, and common compound
+/// `(os_scale, browser_zoom)` ratios (excluding Blink/WebKit's continuous
+/// `wheelDelta = trunc(-3 * delta)` trackpad formula).
 ///
 /// Returns `Some(ticks)` in Rune's vertical tick sign convention (positive = wheel up / content
 /// down, matching `LineDelta`; `0.0` for horizontal-only notches) when discrete, or `None` to
@@ -211,6 +247,8 @@ pub(crate) fn decode_web_wheel_meta(buf: &[f64; 5]) -> Option<WebWheelMeta> {
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn web_pixel_delta_notch_ticks(
     delta: MouseScrollDelta,
+    scale: f32,
+    is_mac: bool,
     mods: crate::Mods,
     meta: Option<WebWheelMeta>,
 ) -> Option<f32> {
@@ -249,16 +287,53 @@ pub(crate) fn web_pixel_delta_notch_ticks(
     } else {
         (meta.delta_x, wdx)
     };
-    let a = wd.abs();
-    if a < 119.99 || (a - (a / 120.0).round() * 120.0).abs() >= 0.01 {
+    // Browser `delta{X,Y}` and legacy `wheelDelta{X,Y}` always have opposite signs.
+    if (d > 0.0) != (wd < 0.0) {
         return None;
     }
-    // Reject Blink/WebKit's continuous trackpad formula (`wheelDelta ≈ -3 * delta`, e.g. a
-    // fast 40 px swipe producing `wheelDeltaY = -120`).
-    if (wd + 3.0 * d).abs() <= 0.55 {
+    // WebIDL `wheelDelta{X,Y}` are signed integers (`long`).
+    let a = f64::from(wd.abs());
+    let ai = a.round();
+    if ai < 1.0 || (a - ai).abs() >= 0.01 {
         return None;
     }
-    Some(clean_zero(wdy / 120.0))
+    // Reject Blink/WebKit's continuous trackpad formula (`static_cast<int>(-3.0 * delta)`,
+    // whose truncation error is in `[0.0, 1.0)` — e.g. a fast 40 px swipe producing
+    // `wheelDeltaY = -120`, or `-85` at 140% zoom).
+    if (f64::from(wd) + 3.0 * f64::from(d)).abs() <= 1.25 {
+        return None;
+    }
+    let s = f64::from(scale);
+    // Evaluate candidate browser zoom divisors in deterministic priority order: `1.0` first so
+    // unscaled `±120 * k` on Safari / 100%-zoom HiDPI always recovers exact `k`, then `scale`
+    // and compound `(os_scale, browser_zoom)` ratios (`scale / os_scale`).
+    let mac_hi = [1.0, s / 2.0, s, s / 3.0];
+    let mac_lo = [1.0, s, s / 2.0];
+    let win_linux = [
+        1.0,
+        s,
+        s / 1.25,
+        s / 1.5,
+        s / 1.75,
+        s / 2.0,
+        s / 2.25,
+        s / 2.5,
+        s / 3.0,
+    ];
+    let candidates: &[f64] = if is_mac {
+        if s >= 1.75 { &mac_hi } else { &mac_lo }
+    } else {
+        &win_linux
+    };
+    let k = candidates
+        .iter()
+        .find_map(|&zoom| match_zoom_notch_count(ai, zoom))?;
+    if meta.delta_y != 0.0 {
+        let sign = if wdy < 0.0 { -1.0 } else { 1.0 };
+        Some(clean_zero(sign * (k as f32)))
+    } else {
+        Some(0.0)
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -303,7 +378,7 @@ pub(crate) fn web_mouse_wheel_input_with_meta(
             pinch: false,
         },
     );
-    if let Some(ticks) = web_pixel_delta_notch_ticks(delta, mods, meta) {
+    if let Some(ticks) = web_pixel_delta_notch_ticks(delta, scale, is_mac, mods, meta) {
         input.precise = false;
         input.notch = true;
         input.ticks = Some(ticks);
