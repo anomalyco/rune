@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use rune::{Color, Direction, El, Side, TextStyle, row, text};
 
 use crate::ui::format::format_1;
+use crate::ui::sections::HEADER_NOTE_GAP;
 use crate::ui::snapshot::BinMetrics;
 use crate::ui::theme::{PerfTheme, typo};
 use crate::{Activity, Capture};
@@ -100,7 +101,7 @@ pub(crate) fn format_pace_primary(pace: DisplayPace) -> String {
     }
 }
 
-/// Formats the rich hover tooltip explaining refresh-anchored pace and demand-driven cadence.
+/// Formats the concise multi-line hover tooltip explaining refresh-anchored pace and cadence.
 pub(crate) fn format_pace_tooltip(
     pace: DisplayPace,
     activity: Activity,
@@ -129,40 +130,50 @@ pub(crate) fn format_pace_tooltip(
             .ok();
         }
     }
-    write!(out, " · Vsync {} ms", format_1(Some(pace.vsync_ms))).ok();
+    write!(out, "\nVsync {} ms", format_1(Some(pace.vsync_ms))).ok();
     if let Some(p95) = pace.p95_ms {
         write!(out, " · p95 {} ms", format_1(Some(p95))).ok();
     }
     match activity {
-        Activity::Rest => out.push_str(" · Rest (window idle)"),
-        Activity::Idle => out.push_str(" · Idle (0 draws/s)"),
+        Activity::Rest => out.push_str("\nCadence: Rest (window idle)"),
+        Activity::Idle => out.push_str("\nCadence: Idle (0 draws/s)"),
         Activity::Active { drawn_hz } if drawn_hz.is_finite() => {
             write!(
                 out,
-                " · {} draws/s on demand",
+                "\nCadence: {} draws/s on demand",
                 drawn_hz.round().max(0.0) as u64
             )
             .ok();
         }
-        Activity::Active { .. } => out.push_str(" · Active on demand"),
+        Activity::Active { .. } => out.push_str("\nCadence: Active on demand"),
         Activity::PhantomWake { unchanged_hz } if unchanged_hz.is_finite() => {
             write!(
                 out,
-                " · Phantom wake: {} unchanged wakes/s",
+                "\nPhantom wake: {} unchanged wakes/s",
                 unchanged_hz.round().max(0.0) as u64
             )
             .ok();
         }
-        Activity::PhantomWake { .. } => out.push_str(" · Phantom wake"),
-        Activity::Unknown => out.push_str(" · Warming up"),
+        Activity::PhantomWake { .. } => out.push_str("\nPhantom wake"),
+        Activity::Unknown => out.push_str("\nCadence: Warming up"),
     }
-    if breaches > 0 {
-        write!(out, " · {breaches} over budget").ok();
-    }
-    match capture {
-        Capture::Frozen => out.push_str(" · Frozen"),
-        Capture::ArmedTrigger => out.push_str(" · Armed"),
-        Capture::Live => {}
+    let capture_tag = match capture {
+        Capture::Frozen => Some("Frozen"),
+        Capture::ArmedTrigger => Some("Armed"),
+        Capture::Live => None,
+    };
+    match (breaches > 0, capture_tag) {
+        (true, Some(tag)) => {
+            write!(out, "\n{breaches} over budget · {tag}").ok();
+        }
+        (true, None) => {
+            write!(out, "\n{breaches} over budget").ok();
+        }
+        (false, Some(tag)) => {
+            out.push('\n');
+            out.push_str(tag);
+        }
+        (false, None) => {}
     }
     out
 }
@@ -194,16 +205,16 @@ pub(crate) fn render_pace_cluster(
         PaceTier::Slipping => theme.amber,
         PaceTier::Lagging => theme.vermilion,
     };
-    let primary_font = if compact {
-        typo::PACE_TAPE
+    let (primary_font, note_font) = if compact {
+        (typo::META_MED, typo::META_MED)
     } else {
-        typo::PACE_NUM
+        (typo::HEADER_VALUE, typo::HEADER_NOTE_MED)
     };
     let tip = format_pace_tooltip(pace, activity, breaches, capture);
     let mut cluster = row()
         .key([key_prefix, "-pace"].concat())
-        .gap(5.0)
-        .items_center()
+        .gap(HEADER_NOTE_GAP)
+        .items_baseline()
         .shrink_by(0.0)
         .help(tip)
         .help_delay(0.0)
@@ -214,7 +225,7 @@ pub(crate) fn render_pace_cluster(
         if pace.tier == PaceTier::Lagging && breaches > 0 {
             cluster = cluster.child(ltr(
                 format!("· {breaches} over"),
-                typo::MICRO_MED,
+                note_font,
                 theme.vermilion,
             ));
         }
@@ -224,14 +235,14 @@ pub(crate) fn render_pace_cluster(
             } else {
                 0
             };
-            cluster = cluster.child(ltr(format!("· Wake {hz}/s"), typo::MICRO_MED, theme.amber));
+            cluster = cluster.child(ltr(format!("· Wake {hz}/s"), note_font, theme.amber));
         }
         match capture {
             Capture::Frozen => {
-                cluster = cluster.child(ltr("· Frozen", typo::MICRO_MED, theme.text_muted));
+                cluster = cluster.child(ltr("· Frozen", note_font, theme.text_muted));
             }
             Capture::ArmedTrigger => {
-                cluster = cluster.child(ltr("· Armed", typo::MICRO_MED, theme.amber));
+                cluster = cluster.child(ltr("· Armed", note_font, theme.amber));
             }
             Capture::Live => {}
         }

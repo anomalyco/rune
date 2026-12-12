@@ -10,7 +10,10 @@ use std::hash::{Hash, Hasher};
 
 use rune::{Color, Direction, El, Shape, Side, TextStyle, col, el, row, text};
 
-pub(crate) use self::rows::{build_memory_footer, format_memory_tooltip, resolve_gfx_gauge};
+pub(crate) use self::rows::{
+    ALLOC_TOOLTIP, build_memory_footer, format_heap_tooltip, format_memory_tooltip,
+    resolve_gfx_gauge,
+};
 
 use crate::Capture;
 use crate::ui::charts::{ChartOpts, PerfChartKind};
@@ -18,6 +21,7 @@ use crate::ui::dock::PerfLayout;
 use crate::ui::format::{
     format_1_key, format_alloc_mean, format_alloc_mean_key, format_bytes_mb, format_bytes_mb_key,
 };
+use crate::ui::sections::{HEADER_NOTE_GAP, header_left_cluster, metric_pair, section_header};
 use crate::ui::snapshot::{
     MemoryPoint, PrimaryMemory, PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary,
     memory_breakdown, primary_memory,
@@ -254,46 +258,42 @@ pub(crate) fn render_memory_section<S: 'static>(
 
         let bd = pm.as_ref().and_then(memory_breakdown);
 
-        // Header (25 pt): `Memory` (omitted when tight) + `{primary_mb} MB` + conditional amber
-        // `+{slope:.1}/s` left; pixel-locked right dock reserve right.
+        // Header (25 pt): `Memory` (omitted when tight) + baseline-locked `{primary_mb} MB` +
+        // conditional amber `+{slope:.1}/s` left; pixel-locked right dock reserve right.
         let show_title = trailing_reserve <= 0.0 || (col_w - trailing_reserve) >= 170.0;
         let primary_str = pm
             .map(|m| format_bytes_mb(m.bytes, false))
             .unwrap_or_else(|| "—".to_owned());
-        let mut hdr_left = row()
-            .key([key_prefix, "-mhdr-l"].concat())
-            .gap(6.0)
-            .items_center()
-            .shrink()
-            .min_w(0.0)
-            .clip_soft(0.0);
-        if show_title {
-            hdr_left = hdr_left.child(ltr("Memory", typo::SECTION_TITLE, theme.text_muted));
-        }
-        hdr_left = hdr_left.child(ltr(primary_str, typo::PACE_NUM, theme.text_chrome));
+        let mut readout = row()
+            .gap(HEADER_NOTE_GAP)
+            .items_baseline()
+            .shrink_by(0.0)
+            .child(ltr(primary_str, typo::HEADER_VALUE, theme.text_chrome));
         if climbing && let Some(s) = slope_mb {
-            hdr_left = hdr_left.child(ltr(format!("+{s:.1}/s"), typo::MICRO_MED, theme.amber));
+            readout = readout.child(ltr(
+                format!("+{s:.1}/s"),
+                typo::HEADER_NOTE_MED,
+                theme.amber,
+            ));
         }
+        let mut hdr_left = header_left_cluster(
+            [key_prefix, "-mhdr-l"].concat(),
+            show_title.then_some("Memory"),
+            Some(readout),
+            theme,
+        );
         if let Some(m) = pm {
             hdr_left = hdr_left
                 .help(format_memory_tooltip(&m, slope_mb, rest_drop))
                 .help_delay(0.0)
                 .help_side(Side::Top);
         }
-
-        let mut header = row()
-            .key([key_prefix, "-mhdr"].concat())
-            .w_full()
-            .h(25.0)
-            .px(12.0)
-            .items_center()
-            .justify_between()
-            .gap(6.0)
-            .shrink_by(0.0)
-            .child(hdr_left);
-        if trailing_reserve > 0.0 {
-            header = header.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
-        }
+        let header = section_header(
+            [key_prefix, "-mhdr"].concat(),
+            hdr_left,
+            None,
+            trailing_reserve,
+        );
 
         // Body: 54 pt clean MemorySpark tray + 6 pt domain-pure composition bar + 2×2 vitals grid.
         let body = if p.status != ProcessStatus::Available {
@@ -379,13 +379,13 @@ pub(crate) fn render_memory_section<S: 'static>(
                 let spark = rune::memo(spark_tray_key, spark_ver, || {
                     let spark_help = match pm.kind {
                         PrimaryMemoryKind::PrivateWs => {
-                            "Private WS (solid) and counted live heap (dashed)"
+                            "Process memory history\nSolid: Private WS · Dashed: live heap"
                         }
                         PrimaryMemoryKind::Footprint => {
-                            "Physical footprint (solid), peak (dashed), and live heap (dashed)"
+                            "Process memory history\nSolid: footprint · Dashed: peak & live heap"
                         }
                         PrimaryMemoryKind::Rss => {
-                            "Resident working set (solid), peak (dashed), and live heap (dashed)"
+                            "Process memory history\nSolid: RSS · Dashed: peak & live heap"
                         }
                     };
                     chart_tray(
@@ -413,7 +413,7 @@ pub(crate) fn render_memory_section<S: 'static>(
                     let comp_theme = *theme;
                     let comp_tip = match bd {
                         Some(b) => format!(
-                            "{} composition (domain-pure) · Heap {} ({}%) · Native {} ({}%) · {} ({}) reported separately",
+                            "{} breakdown\nHeap {} ({}%) · Native {} ({}%)\n{} ({}) tracked separately",
                             pm.label,
                             format_bytes_mb(Some(b.heap_bytes), false),
                             b.heap_pct,
@@ -423,11 +423,11 @@ pub(crate) fn render_memory_section<S: 'static>(
                             gfx.value,
                         ),
                         None if trimmed => {
-                            "Live heap exceeds resident working set (pages trimmed/paged out)"
+                            "Process memory breakdown\nLive heap exceeds resident WS\n(pages trimmed or paged out)"
                                 .to_owned()
                         }
                         None => format!(
-                            "{} composition · {} ({}) reported separately",
+                            "{} breakdown\n{} ({}) tracked separately",
                             pm.label, gfx.label, gfx.value
                         ),
                     };
@@ -454,27 +454,15 @@ pub(crate) fn render_memory_section<S: 'static>(
                         .map(|b| b.non_heap_bytes)
                         .or_else(|| if heap_u64.is_none() { pm.bytes } else { None });
                     let native_val = format_bytes_mb(native_bytes, false);
-                    let heap_tip = match bd {
-                        Some(b) => format!(
-                            "Live Rust heap · {} ({}% of {})",
-                            format_bytes_mb(Some(b.heap_bytes), false),
-                            b.heap_pct,
-                            pm.label
-                        ),
-                        None if trimmed => {
-                            "Live Rust heap · exceeds resident working set (pages trimmed/paged out)"
-                                .to_owned()
-                        }
-                        None => "Live Rust heap".to_owned(),
-                    };
+                    let heap_tip = format_heap_tooltip(&pm);
                     let native_tip = match bd {
                         Some(b) => format!(
-                            "Non-heap private memory · {} ({}% — allocator pages, driver, stacks)",
+                            "Non-heap private memory\n{} ({}% — allocator, driver, stacks)",
                             format_bytes_mb(Some(b.non_heap_bytes), false),
                             b.overhead_pct
                         ),
                         None => {
-                            "Non-heap private memory (allocator pages, driver, stacks)".to_owned()
+                            "Non-heap private memory\nAllocator pages, driver, stacks".to_owned()
                         }
                     };
 
@@ -504,7 +492,7 @@ pub(crate) fn render_memory_section<S: 'static>(
                                 )
                                 .child(ltr("Heap", typo::ROW_LABEL_NARROW, theme.text_muted)),
                         )
-                        .child(ltr(heap_val, typo::ROW_VALUE, theme.text_chrome));
+                        .child(ltr(heap_val, typo::ROW_VALUE_NARROW, theme.text_chrome));
 
                     let native_cell = row()
                         .key([key_prefix, "-v-native"].concat())
@@ -531,9 +519,9 @@ pub(crate) fn render_memory_section<S: 'static>(
                                             build_hatch_swatch_shape(size, surf2, hatch)
                                         }),
                                 )
-                                .child(ltr("Native", typo::ROW_LABEL_NARROW, theme.text_faint)),
+                                .child(ltr("Native", typo::ROW_LABEL_NARROW, theme.text_muted)),
                         )
-                        .child(ltr(native_val, typo::ROW_VALUE, theme.text_muted));
+                        .child(ltr(native_val, typo::ROW_VALUE_NARROW, theme.text_muted));
 
                     let row1 = row()
                         .key([key_prefix, "-v-r1"].concat())
@@ -596,29 +584,29 @@ pub(crate) fn render_memory_section<S: 'static>(
             if let Some(m) = pm {
                 let f = build_memory_footer(&m, rest_drop);
                 let tip = format_memory_tooltip(&m, slope_mb, rest_drop);
-                let left = row()
-                    .key([key_prefix, "-mf-l"].concat())
-                    .gap(4.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .help(tip.clone())
-                    .help_delay(0.0)
-                    .help_side(Side::Top)
-                    .child(ltr(f.left_label, typo::MICRO, theme.text_faint))
-                    .child(ltr(f.left_value, typo::META_MED, theme.text_muted));
-                let right = row()
-                    .key([key_prefix, "-mf-r"].concat())
-                    .gap(4.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .help(tip)
-                    .help_delay(0.0)
-                    .help_side(Side::Top)
-                    .child(ltr(f.right_label, typo::MICRO, theme.text_faint))
-                    .child(ltr(f.right_value, typo::META, theme.text_muted));
+                let left = metric_pair(
+                    [key_prefix, "-mf-l"].concat(),
+                    f.left_label,
+                    f.left_value,
+                    theme.text_muted,
+                    theme,
+                )
+                .help(tip.clone())
+                .help_delay(0.0)
+                .help_side(Side::Top);
+                let right = metric_pair(
+                    [key_prefix, "-mf-r"].concat(),
+                    f.right_label,
+                    f.right_value,
+                    theme.text_muted,
+                    theme,
+                )
+                .help(tip)
+                .help_delay(0.0)
+                .help_side(Side::Top);
                 r = r.child(left).child(right);
             } else {
-                r = r.child(ltr("—", typo::MICRO, theme.text_faint));
+                r = r.child(ltr("—", typo::META, theme.text_faint));
             }
             r
         });
@@ -656,7 +644,7 @@ fn render_vitals_row2(
         .child(ltr(gfx.label, typo::ROW_LABEL_NARROW, theme.text_muted))
         .child(ltr(
             gfx.value.clone(),
-            typo::ROW_VALUE,
+            typo::ROW_VALUE_NARROW,
             if gfx.has_value {
                 theme.text_chrome
             } else {
@@ -672,13 +660,13 @@ fn render_vitals_row2(
         .items_center()
         .justify_between()
         .gap(4.0)
-        .help("UI frame allocation rate · Mean Rust heap allocated per drawn frame (> 100 KB/f amber)")
+        .help(ALLOC_TOOLTIP)
         .help_delay(0.0)
         .help_side(Side::Top)
-        .child(ltr("Alloc", typo::ROW_LABEL_NARROW, theme.text_faint))
+        .child(ltr("Alloc", typo::ROW_LABEL_NARROW, theme.text_muted))
         .child(ltr(
             alloc_str.to_owned(),
-            typo::ROW_VALUE,
+            typo::ROW_VALUE_NARROW,
             if alloc_warn {
                 theme.amber
             } else {

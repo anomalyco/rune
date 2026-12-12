@@ -6,25 +6,27 @@
 //!   a pixel-locked far-right chrome dock (`[GPU]/[CPU]`, `[Pause] [Export] [Expand] [Close]`).
 //! - [`PerfLayout::RightTape`]: chromeless `52 pt` vertical wall strip.
 
-use std::fmt::Write as _;
-
 use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
+use rune_perf::live::CacheCounts;
 
 use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::dock::PerfLayout;
 use crate::ui::format::{
     format_1, format_2, format_activity, format_alloc_mean, format_bin_short, format_bytes_mb,
 };
-use crate::ui::memory_section::{ALLOC_WARN_BYTES, format_memory_tooltip, resolve_gfx_gauge};
+use crate::ui::memory_section::{
+    ALLOC_TOOLTIP, ALLOC_WARN_BYTES, format_heap_tooltip, format_memory_tooltip, resolve_gfx_gauge,
+};
 use crate::ui::pace::{PaceTier, render_pace_cluster, render_renderer_chip};
 use crate::ui::ring::base_ceil_for_budget;
+use crate::ui::sections::{format_quantiles_tooltip, metric_pair};
 use crate::ui::snapshot::{ProcessStatus, primary_memory};
 use crate::ui::stage_section::{
-    format_cache_tooltip, format_cache_whole, format_host_spans_tooltip, format_top_span_label,
+    format_cache_whole, format_host_spans_tooltip, format_top_span_label, format_waterfall_tooltip,
     rank_host_spans,
 };
 use crate::ui::theme::{CARD_CORNER_RADIUS, typo};
-use crate::ui::waterfall::{WATERFALL_STAGE_LABELS, WaterfallData, resolve_waterfall};
+use crate::ui::waterfall::{WATERFALL_STAGE_LABELS, resolve_waterfall};
 use crate::ui::{
     PanelViewCtx, bottom_dock_width, chart_el, chart_tray, export_icon_button, f32_canon_bits,
     freeze_icon_button, h_rule, pinned_bottom_dock, pinned_right_dock, sep_dot, v_rule_h,
@@ -59,45 +61,22 @@ fn truncate_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) 
     text(content)
         .font(font)
         .color(color)
+        .nowrap()
         .truncate()
         .shrink()
         .min_w(0.0)
         .dir(Direction::Ltr)
 }
 
-fn format_waterfall_tooltip(wf: &WaterfallData) -> String {
-    if !wf.has_data {
-        return "Stages · waiting for stage samples".to_owned();
-    }
-    let mut out = String::with_capacity(160);
-    write!(
-        out,
-        "Stages · {} ms ({}% of {} ms vsync)",
-        format_1(Some(wf.total_ms)),
-        wf.budget_pct,
-        format_1(Some(wf.budget_ms))
-    )
-    .ok();
-    let culprits = wf.culprit_names();
-    if !culprits.is_empty() {
-        out.push_str("\nCulprits: ");
-        for (i, c) in culprits.iter().enumerate() {
-            if i > 0 {
-                out.push_str(" + ");
-            }
-            out.push_str(c);
+fn format_cache_line(label: &str, counts: CacheCounts) -> String {
+    let total = counts.total();
+    match counts.hit_rate().filter(|r| r.is_finite()) {
+        Some(rate) => {
+            let pct = (rate * 100.0).clamp(0.0, 100.0);
+            format!("{label}: {}/{total} hits ({pct:.1}%)", counts.hits)
         }
+        None => format!("{label}: no samples yet"),
     }
-    for (idx, &lbl) in WATERFALL_STAGE_LABELS.iter().enumerate() {
-        let ms = wf.stages[idx];
-        if ms > 0.0 {
-            write!(out, "\n{lbl}: {} ms", format_2(Some(ms))).ok();
-        }
-    }
-    if wf.unattr_ms > 0.0 {
-        write!(out, "\nUnattributed: {} ms", format_2(Some(wf.unattr_ms))).ok();
-    }
-    out
 }
 
 /// Renders [`PerfLayout::BottomTape`]: a chart-free `36 pt` horizontal telemetry strip with
@@ -152,22 +131,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .input_to_frame_p95_ms
             .filter(|v| v.is_finite())
             .or_else(|| w.latest_input_ms.filter(|v| v.is_finite()));
-        let in_tip = match input_ms {
-            Some(v) => format!("{} ms", format_1(Some(v))),
-            None => "—".to_owned(),
-        };
-        let q_tip = format!(
-            "Frame work & input latency · p50 {p50_s} ms · p95 {p95_s} ms · p99 {p99_s} ms · p99.5 {p995_s} ms · Max {max_s} ms · Input {in_tip}"
-        );
-        let qpair = |key: &'static str, lbl: &'static str, val: String, col: Color| {
-            row()
-                .key(key)
-                .gap(3.0)
-                .items_center()
-                .shrink_by(0.0)
-                .child(ltr(lbl, typo::MICRO, theme.text_faint))
-                .child(ltr(val, typo::META_MED, col))
-        };
+        let q_tip = format_quantiles_tooltip(&p50_s, &p95_s, &p99_s, &p995_s, &max_s, input_ms);
         let mut qrow = row()
             .key("bt-quantiles")
             .gap(8.0)
@@ -176,15 +140,34 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .help(q_tip)
             .help_delay(0.0)
             .help_side(Side::Top)
-            .child(qpair("bt-p50", "p50", p50_s, theme.text_chrome))
-            .child(qpair("bt-p95", "p95", p95_s, theme.text_chrome))
-            .child(qpair("bt-p995", "p99.5", p995_s, theme.text_chrome));
+            .child(metric_pair(
+                "bt-p50",
+                "p50",
+                p50_s,
+                theme.text_chrome,
+                theme,
+            ))
+            .child(metric_pair(
+                "bt-p95",
+                "p95",
+                p95_s,
+                theme.text_chrome,
+                theme,
+            ))
+            .child(metric_pair(
+                "bt-p995",
+                "p99.5",
+                p995_s,
+                theme.text_chrome,
+                theme,
+            ));
         if show_input && let Some(v) = input_ms {
-            qrow = qrow.child(qpair(
+            qrow = qrow.child(metric_pair(
                 "bt-in",
                 "In",
                 format!("{} ms", format_1(Some(v))),
                 theme.text_muted,
+                theme,
             ));
         }
         g1 = g1.child(qrow);
@@ -246,14 +229,14 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                         .key("bt-span")
                         .max_w(160.0)
                         .gap(4.0)
-                        .items_center()
+                        .items_baseline()
                         .shrink_by(0.0)
                         .help(span_tip)
                         .help_delay(0.0)
                         .help_side(Side::Top)
                         .child(ltr(
                             "↳",
-                            typo::MICRO,
+                            typo::META,
                             if hot {
                                 theme.vermilion
                             } else {
@@ -262,7 +245,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                         ))
                         .child(truncate_ltr(
                             display_name,
-                            if hot { typo::MICRO_MED } else { typo::MICRO },
+                            if hot { typo::META_MED } else { typo::META },
                             if hot {
                                 theme.text_chrome
                             } else {
@@ -271,7 +254,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                         ))
                         .child(ltr(
                             format_2(Some(ms)),
-                            typo::MICRO_MED,
+                            typo::META_MED,
                             if hot {
                                 theme.vermilion
                             } else {
@@ -286,10 +269,10 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             let (memo_s, memo_cold) = format_cache_whole(w.caches.memo);
             let (paint_s, paint_cold) = format_cache_whole(w.caches.paint);
             let cache_tip = format!(
-                "{}\n{}\n{}",
-                format_cache_tooltip("View memo cache", w.caches.memo),
-                format_cache_tooltip("PaintKeep cache", w.caches.paint),
-                format_cache_tooltip("App cache", w.caches.app),
+                "Cache hit rates\n{}\n{}\n{}",
+                format_cache_line("View memo", w.caches.memo),
+                format_cache_line("PaintKeep", w.caches.paint),
+                format_cache_line("App", w.caches.app),
             );
             g2 = g2.child(
                 row()
@@ -300,26 +283,28 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                     .help(cache_tip)
                     .help_delay(0.0)
                     .help_side(Side::Top)
-                    .child(ltr("Memo", typo::MICRO, theme.text_faint))
-                    .child(ltr(
+                    .child(metric_pair(
+                        "bt-cm",
+                        "Memo",
                         memo_s,
-                        typo::MICRO_MED,
                         if memo_cold {
                             theme.amber
                         } else {
                             theme.text_muted
                         },
+                        theme,
                     ))
                     .child(sep_dot("bt-csep", theme))
-                    .child(ltr("Paint", typo::MICRO, theme.text_faint))
-                    .child(ltr(
+                    .child(metric_pair(
+                        "bt-cp",
+                        "Paint",
                         paint_s,
-                        typo::MICRO_MED,
                         if paint_cold {
                             theme.amber
                         } else {
                             theme.text_muted
                         },
+                        theme,
                     )),
             );
         }
@@ -335,12 +320,11 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         let mut mem_primary = row()
             .key("bt-mem")
             .gap(4.0)
-            .items_center()
+            .items_baseline()
             .shrink_by(0.0)
             .child(ltr(mem_str, typo::META_MED, theme.text_chrome));
         if climbing && let Some(s) = slope_mb {
-            mem_primary =
-                mem_primary.child(ltr(format!("+{s:.1}/s"), typo::MICRO_MED, theme.amber));
+            mem_primary = mem_primary.child(ltr(format!("+{s:.1}/s"), typo::META_MED, theme.amber));
         }
         if let Some(m) = pm {
             mem_primary = mem_primary
@@ -356,21 +340,20 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .child(mem_primary);
 
         if show_heap
-            && let Some(heap_u64) =
-                pm.and_then(|m| m.heap_bytes.and_then(|b| u64::try_from(b).ok()))
+            && let Some(m) = pm
+            && let Some(heap_u64) = m.heap_bytes.and_then(|b| u64::try_from(b).ok())
         {
             g3 = g3.child(
-                row()
-                    .key("bt-heap")
-                    .gap(3.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .child(ltr("Heap", typo::MICRO, theme.text_faint))
-                    .child(ltr(
-                        format_bytes_mb(Some(heap_u64), false),
-                        typo::MICRO_MED,
-                        theme.text_muted,
-                    )),
+                metric_pair(
+                    "bt-heap",
+                    "Heap",
+                    format_bytes_mb(Some(heap_u64), false),
+                    theme.text_muted,
+                    theme,
+                )
+                .help(format_heap_tooltip(&m))
+                .help_delay(0.0)
+                .help_side(Side::Top),
             );
         }
 
@@ -378,16 +361,10 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             let gfx = resolve_gfx_gauge(ctx.renderer_kind, ctx.attribution.gauges);
             if gfx.has_value {
                 g3 = g3.child(
-                    row()
-                        .key("bt-gfx")
-                        .gap(3.0)
-                        .items_center()
-                        .shrink_by(0.0)
+                    metric_pair("bt-gfx", gfx.label, gfx.value, theme.text_muted, theme)
                         .help(gfx.tooltip)
                         .help_delay(0.0)
-                        .help_side(Side::Top)
-                        .child(ltr(gfx.label, typo::MICRO, theme.text_faint))
-                        .child(ltr(gfx.value, typo::MICRO_MED, theme.text_muted)),
+                        .help_side(Side::Top),
                 );
             }
         }
@@ -399,12 +376,12 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                     .key("bt-alloc")
                     .items_center()
                     .shrink_by(0.0)
-                    .help("UI frame allocation rate (> 100 KB/f amber)")
+                    .help(ALLOC_TOOLTIP)
                     .help_delay(0.0)
                     .help_side(Side::Top)
                     .child(ltr(
                         format_alloc_mean(Some(alloc)),
-                        typo::MICRO_MED,
+                        typo::META_MED,
                         if alloc_warn {
                             theme.amber
                         } else {

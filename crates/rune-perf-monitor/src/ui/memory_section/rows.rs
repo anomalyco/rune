@@ -1,5 +1,5 @@
 //! Domain-pure memory helpers: GPU/CPU atlas gauge resolver, platform-aware footer builder, and
-//! multi-part process memory tooltip formatter shared across expanded and compact layouts.
+//! multi-line process memory tooltip formatters shared across expanded and compact layouts.
 
 use std::fmt::Write as _;
 
@@ -14,6 +14,10 @@ use crate::ui::snapshot::{
 };
 
 const HEAP_EXCEEDS_WS_NOTE: &str = "Live heap exceeds resident WS (pages trimmed/paged out)";
+
+/// Shared multi-line tooltip for UI frame allocation rate (`*-v-alloc` and `bt-alloc`).
+pub(crate) const ALLOC_TOOLTIP: &str =
+    "UI frame allocation rate\nMean Rust heap per drawn frame\nAmber above 100 KB/f";
 
 /// Resolved GPU or CPU-atlas readout for Column 3's `2×2` vitals grid and `BottomTape`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +35,22 @@ pub(crate) struct MemoryFooter {
     pub left_value: String,
     pub right_label: &'static str,
     pub right_value: String,
+}
+
+/// Formats the concise multi-line tooltip for live Rust heap cells (`*-v-heap` and `bt-heap`).
+pub(crate) fn format_heap_tooltip(pm: &PrimaryMemory) -> String {
+    match memory_breakdown(pm) {
+        Some(b) => format!(
+            "Live Rust heap\n{} ({}% of {})",
+            format_bytes_mb(Some(b.heap_bytes), false),
+            b.heap_pct,
+            pm.label
+        ),
+        None if is_heap_exceeding_primary(pm) => {
+            "Live Rust heap\nExceeds resident WS (pages trimmed/paged out)".to_owned()
+        }
+        None => "Live Rust heap\nCounted Rust allocations".to_owned(),
+    }
 }
 
 /// Resolves the `GPU` or `CPU atlas` cell from `renderer_kind` and `attribution.gauges`,
@@ -99,17 +119,19 @@ pub(crate) fn resolve_gfx_gauge(
     let use_cpu =
         renderer.is_cpu() || (gpu_logical.is_none_or(|g| g.bytes == 0) && cpu_atlas.is_some());
 
-    let (label, primary, base_tip) = if use_cpu {
+    let (label, primary, title, subtitle) = if use_cpu {
         (
             "CPU atlas",
             cpu_atlas,
-            "Software rasterizer glyph & image atlas",
+            "Software rasterizer atlas",
+            "Glyph & image surfaces",
         )
     } else {
         (
             "GPU",
             gpu_logical,
-            "Logical GPU textures & buffers (separate from OS RAM)",
+            "Logical GPU memory",
+            "Textures & buffers (separate from OS RAM)",
         )
     };
 
@@ -119,17 +141,22 @@ pub(crate) fn resolve_gfx_gauge(
     };
 
     let mut tooltip = String::with_capacity(128);
-    tooltip.push_str(base_tip);
+    tooltip.push_str(title);
     if let Some(g) = primary {
         write!(tooltip, " · {}", format_bytes_gauge(g.bytes)).ok();
-        if let Some(detail) = g.detail.filter(|d| !d.is_empty()) {
-            tooltip.push_str(" (");
-            tooltip.push_str(detail);
-            tooltip.push(')');
-        }
+    }
+    tooltip.push('\n');
+    tooltip.push_str(subtitle);
+    if let Some(g) = primary
+        && let Some(detail) = g.detail.filter(|d| {
+            !d.is_empty() && !d.starts_with("Logical GPU") && !d.starts_with("Rune CPU")
+        })
+    {
+        tooltip.push('\n');
+        tooltip.push_str(detail);
     }
     if !use_cpu && let Some(ev) = gpu_evictable {
-        write!(tooltip, " · {} evictable", format_bytes_gauge(ev.bytes)).ok();
+        write!(tooltip, "\n{} evictable", format_bytes_gauge(ev.bytes)).ok();
     }
     for g in extras {
         write!(tooltip, "\n{}: {}", g.name, format_bytes_gauge(g.bytes)).ok();
@@ -179,7 +206,7 @@ pub(crate) fn build_memory_footer(pm: &PrimaryMemory, rest_drop_mb: Option<i64>)
     }
 }
 
-/// Formats the multi-part process memory tooltip shared by expanded headers/footers and compact
+/// Formats the multi-line process memory tooltip shared by expanded headers/footers and compact
 /// tape readouts (`bt-mem` and `rt-mem`), including primary memory, live heap share/trimmed note,
 /// RSS/shared WS, peak, commit, slope, and non-zero rest reclaim delta.
 pub(crate) fn format_memory_tooltip(
@@ -194,27 +221,31 @@ pub(crate) fn format_memory_tooltip(
             let (gap_label, gap_sources) = match pm.kind {
                 PrimaryMemoryKind::PrivateWs => ("Non-heap private", "alloc, GPU, stacks"),
                 PrimaryMemoryKind::Footprint => ("Overhead", "alloc, GPU, stacks"),
-                PrimaryMemoryKind::Rss => ("Overhead", "alloc, GPU, stacks, shared files"),
+                PrimaryMemoryKind::Rss => ("Overhead", "alloc, GPU, stacks, files"),
             };
-            out.push_str(" · Heap live ");
+            out.push_str("\nHeap live ");
             write_bytes_mb(out, Some(b.heap_bytes), false);
-            write!(out, " ({}%) · {gap_label} ", b.heap_pct).ok();
+            write!(out, " ({}%)\n{gap_label} ", b.heap_pct).ok();
             write_bytes_mb(out, Some(b.non_heap_bytes), false);
             write!(out, " ({}%: {gap_sources})", b.overhead_pct).ok();
         } else if let Some(heap) = pm.heap_bytes.and_then(|v| u64::try_from(v).ok()) {
-            out.push_str(" · Heap live ");
+            out.push_str("\nHeap live ");
             write_bytes_mb(out, Some(heap), false);
             if is_heap_exceeding_primary(pm) {
-                out.push_str(" · ");
+                out.push('\n');
                 out.push_str(HEAP_EXCEEDS_WS_NOTE);
             }
         }
     };
 
-    fn seg(out: &mut String, label: &str, bytes: Option<u64>) {
+    fn seg(out: &mut String, sep: &str, label: &str, bytes: Option<u64>) -> bool {
         if bytes.is_some() {
+            out.push_str(sep);
             out.push_str(label);
             write_bytes_mb(out, bytes, false);
+            true
+        } else {
+            false
         }
     }
     let rss = pm.kind == PrimaryMemoryKind::Rss;
@@ -228,38 +259,55 @@ pub(crate) fn format_memory_tooltip(
         PrimaryMemoryKind::PrivateWs => {
             out.push_str(" (Task Manager)");
             append_heap(&mut out);
-            seg(&mut out, " · RSS ", pm.rss_bytes);
-            if pm.rss_bytes.is_some()
+            if seg(&mut out, "\n", "RSS ", pm.rss_bytes)
                 && let Some(s) = pm.shared_bytes
             {
                 out.push_str(" (≈ ");
                 write_bytes_mb(&mut out, Some(s), false);
                 out.push_str(" shared WS)");
             }
-            seg(&mut out, " · RSS peak ", pm.peak_bytes);
-            seg(&mut out, " · Commit ", pm.commit_bytes);
+            let has_peak = seg(&mut out, "\n", "RSS peak ", pm.peak_bytes);
+            seg(
+                &mut out,
+                if has_peak { " · " } else { "\n" },
+                "Commit ",
+                pm.commit_bytes,
+            );
         }
         PrimaryMemoryKind::Footprint => {
-            seg(&mut out, " · Peak ", pm.peak_bytes);
-            seg(&mut out, " · RSS ", pm.rss_bytes);
+            seg(&mut out, " · ", "Peak ", pm.peak_bytes);
+            seg(&mut out, "\n", "RSS ", pm.rss_bytes);
             append_heap(&mut out);
         }
         PrimaryMemoryKind::Rss => {
-            seg(&mut out, " · Peak ", pm.peak_bytes);
-            seg(&mut out, " · Commit ", pm.commit_bytes);
-            seg(&mut out, " · Anon RSS ", pm.anon_bytes);
-            seg(&mut out, " · Shared ", pm.shared_bytes);
+            seg(&mut out, " · ", "Peak ", pm.peak_bytes);
+            seg(&mut out, " · ", "Commit ", pm.commit_bytes);
+            let has_anon = seg(&mut out, "\n", "Anon RSS ", pm.anon_bytes);
+            seg(
+                &mut out,
+                if has_anon { " · " } else { "\n" },
+                "Shared ",
+                pm.shared_bytes,
+            );
             append_heap(&mut out);
         }
     }
 
-    if let Some(slope) = slope_mb.filter(|v| v.is_finite()) {
-        out.push_str(if rss { " · Slope " } else { " · RSS slope " });
-        write_signed_rate(&mut out, Some(slope), false);
-    }
-    if let Some(drop_mb) = rest_drop_mb.filter(|&d| d != 0) {
-        out.push_str(if rss { " · Rest " } else { " · RSS rest " });
-        write_rest_drop_mb(&mut out, drop_mb);
+    let slope = slope_mb.filter(|v| v.is_finite());
+    let rest = rest_drop_mb.filter(|&d| d != 0);
+    if slope.is_some() || rest.is_some() {
+        out.push('\n');
+        if let Some(s) = slope {
+            out.push_str(if rss { "Slope " } else { "RSS slope " });
+            write_signed_rate(&mut out, Some(s), false);
+        }
+        if let Some(drop_mb) = rest {
+            if slope.is_some() {
+                out.push_str(" · ");
+            }
+            out.push_str(if rss { "Rest " } else { "RSS rest " });
+            write_rest_drop_mb(&mut out, drop_mb);
+        }
     }
     out
 }

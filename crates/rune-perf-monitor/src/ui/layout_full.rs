@@ -197,14 +197,7 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     // Frame (132) + Stages(1 span, 162) + Memory min (144) + dividers (1) = 439 -> show Memory at >= 448.
     let show_mem = show_stages && inner_h >= 448.0;
     let has_lower = show_stages || show_mem;
-    let max_spans = if inner_h >= 540.0 { 3 } else { 1 };
-    let shown_spans = if !ctx.resolved_spans.is_empty() {
-        ctx.resolved_spans.len().min(max_spans)
-    } else if ctx.has_host_span_table || ctx.host_spans_top_system.is_some() {
-        1
-    } else {
-        0
-    };
+    let max_spans: usize = if inner_h >= 540.0 { 3 } else { 1 };
 
     let frame_h = if show_mem {
         132.0f32
@@ -214,7 +207,8 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         inner_h
     };
     let hist_tray_h = (frame_h - 60.5).clamp(52.0, 104.0);
-    let stages_h = 162.0 + (shown_spans.saturating_sub(1) as f32) * 13.0;
+    // Lock Stages height strictly to viewport max_spans so blame slot changes never shift Memory.
+    let stages_h = 162.0 + (max_spans.saturating_sub(1) as f32) * 12.5;
     let stage_body_h = (stages_h - 58.5).max(104.0);
     let mem_avail_h = (inner_h - frame_h - stages_h - 1.0).max(144.0);
     let spark_h = (mem_avail_h - 106.0).clamp(40.0, 96.0);

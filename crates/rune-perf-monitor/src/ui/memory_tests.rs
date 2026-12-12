@@ -295,3 +295,468 @@ fn linux_shared_memory_surfaces_in_tooltip_and_summary_without_touching_other_pl
     );
     assert!(!win_text.contains("| shared ~"));
 }
+
+fn seeded_polish_snapshot(with_unattr: bool) -> std::rc::Rc<PanelSnapshot> {
+    use crate::{Activity, CacheCounts, Capture, Readiness};
+
+    let frames: Vec<FramePoint> = (0..64u64)
+        .map(|i| FramePoint {
+            seq: i + 1,
+            at_ms: (i as f64) * 6.06,
+            work_ms: Some(2.4 + ((i % 7) as f64) * 0.2),
+            input_to_frame_ms: Some(3.1),
+            ui_alloc_bytes: Some(48 * 1024),
+            rolling_p995: Some(BinMetrics {
+                lower_ms: 4.0,
+                upper_exclusive_ms: Some(4.1),
+            }),
+        })
+        .collect();
+    let samples = vec![
+        MemoryPoint {
+            at_ms: 0.0,
+            resident_bytes: Some(180 * 1024 * 1024),
+            resident_peak_bytes: Some(210 * 1024 * 1024),
+            anonymous_resident_bytes: Some(140 * 1024 * 1024),
+            private_commit_bytes: Some(165 * 1024 * 1024),
+            heap_live_bytes: Some(60 * 1024 * 1024),
+            ..MemoryPoint::default()
+        },
+        MemoryPoint {
+            at_ms: 1_000.0,
+            resident_bytes: Some(184 * 1024 * 1024),
+            resident_peak_bytes: Some(210 * 1024 * 1024),
+            anonymous_resident_bytes: Some(144 * 1024 * 1024),
+            private_commit_bytes: Some(168 * 1024 * 1024),
+            heap_live_bytes: Some(62 * 1024 * 1024),
+            ..MemoryPoint::default()
+        },
+    ];
+    let mean_ms = if with_unattr { 4.2 } else { 2.85 };
+    std::rc::Rc::new(PanelSnapshot {
+        window: WindowMetrics {
+            revision: 1,
+            capture: Capture::Live,
+            readiness: Readiness::Ready,
+            activity: Activity::Active { drawn_hz: 120.0 },
+            latency: LatencyMetrics {
+                count: 240,
+                minimum_samples: 200,
+                budget_ms: 6.06,
+                breaches: 2,
+                verdict: VerdictKind::Calm,
+                p50: Some(BinMetrics {
+                    lower_ms: 2.1,
+                    upper_exclusive_ms: Some(2.2),
+                }),
+                p95: Some(BinMetrics {
+                    lower_ms: 3.4,
+                    upper_exclusive_ms: Some(3.5),
+                }),
+                p99: Some(BinMetrics {
+                    lower_ms: 4.1,
+                    upper_exclusive_ms: Some(4.2),
+                }),
+                p995: Some(BinMetrics {
+                    lower_ms: 4.8,
+                    upper_exclusive_ms: Some(4.9),
+                }),
+                mean_ms: Some(mean_ms),
+                max_ms: Some(7.4),
+            },
+            ceil_ms: Some(8.0),
+            mean_alloc_bytes: Some(48.0 * 1024.0),
+            input_to_frame_p95_ms: Some(3.1),
+            latest_input_ms: Some(2.8),
+            dominant_breach_stage: None,
+            eligible_stage_frames: 240,
+            mean_stages: Some(StageBreakdown {
+                group_ms: [
+                    ("host", 0.62),
+                    ("view", 0.44),
+                    ("layout", 0.36),
+                    ("text", 0.25),
+                    ("paint", 0.72),
+                    ("encodeSubmit", 0.46),
+                    ("pacing", 0.0),
+                    ("other", 0.0),
+                ],
+            }),
+            held_peak: None,
+            worst: None,
+            caches: CacheMetrics {
+                memo: CacheCounts::new(912, 48),
+                paint: CacheCounts::new(880, 32),
+                app: CacheCounts::new(410, 14),
+            },
+            frames,
+        },
+        process: ProcessMetrics {
+            revision: 1,
+            status: ProcessStatus::Available,
+            samples,
+            rss_slope_bytes_per_sec: Some(420_000.0),
+            last_rest_reclaim_at_ms: None,
+            last_rest_drop_bytes: None,
+        },
+    })
+}
+
+struct PolishHarness {
+    panel: PerfPanelState,
+    spans: Vec<PerfSpanEntry<'static>>,
+}
+
+fn polish_view(s: &PolishHarness, cx: &mut rune::Cx<PolishHarness>) -> rune::El {
+    let gauges = [
+        PerfByteGauge::new("gpu.logical", 20 * 1024 * 1024)
+            .with_detail("Logical GPU textures & buffers"),
+        PerfByteGauge::new("gpu.evictable", 8 * 1024 * 1024),
+    ];
+    let panel = PerfPanel::new(&s.panel)
+        .theme(PerfTheme::dark())
+        .display_hz(165.0)
+        .attribution(PerfAttribution {
+            spans: &s.spans,
+            gauges: &gauges,
+        })
+        .view(cx, |_, _, _| {});
+    rune::col().w_full().h_full().child(panel)
+}
+
+fn elem_key<'a>(elems: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
+    elems
+        .iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key:?}"))
+}
+
+fn descendant_texts<'a>(elems: &'a [rune::ElementInfo], key: &str) -> Vec<&'a rune::ElementInfo> {
+    let root_idx = elems
+        .iter()
+        .position(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing root key {key:?}"));
+    elems
+        .iter()
+        .enumerate()
+        .filter(|(idx, e)| {
+            if e.text.is_none() {
+                return false;
+            }
+            let mut cur = Some(*idx);
+            while let Some(i) = cur {
+                if i == root_idx {
+                    return true;
+                }
+                cur = elems[i].parent;
+            }
+            false
+        })
+        .map(|(_, e)| e)
+        .collect()
+}
+
+#[test]
+fn headers_footers_and_vitals_lock_baselines_and_typography_tiers() {
+    use rune::{Env, Runtime};
+
+    let mut panel = PerfPanelState::default().with_layout(PerfLayout::BottomFull);
+    panel.install_seeded(seeded_polish_snapshot(false));
+    let mut rt = Runtime::new(
+        PolishHarness {
+            panel,
+            spans: vec![PerfSpanEntry::new("app.tick", 420).with_stage("runtime")],
+        },
+        polish_view,
+        (1_280.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let elems = rt.elements();
+
+    // 1. All three section header clusters lock to Tier 1 (12.0 pt / 16.0 lh) with identical baseline Y.
+    let mut hdr_texts = Vec::new();
+    for key in ["bf-fhdr-l", "bf-shdr-l", "bf-mhdr-l"] {
+        let ts = descendant_texts(&elems, key);
+        assert!(!ts.is_empty(), "header cluster {key} had no text children");
+        hdr_texts.extend(ts);
+    }
+    let ref_y = hdr_texts[0].target[1];
+    for t in &hdr_texts {
+        let st = t.text_style.as_ref().expect("header text style");
+        assert!(
+            (st.size - 12.0).abs() < 1e-3 && (st.line_height - 16.0).abs() < 1e-3,
+            "header {:?} must be 12/16, got {} / {}",
+            t.text,
+            st.size,
+            st.line_height
+        );
+        assert!(
+            (t.target[1] - ref_y).abs() < 0.05,
+            "header {:?} baseline y={} drifted from ref y={}",
+            t.text,
+            t.target[1],
+            ref_y
+        );
+    }
+
+    // 2. Footers share Tier 2 (11.0 / 14.0), and Col 3 RSS + Commit match weight 500.
+    for key in [
+        "bf-p50", "bf-p95", "bf-p995", "bf-cm", "bf-cp", "bf-ca", "bf-mf-l", "bf-mf-r",
+    ] {
+        let pair = descendant_texts(&elems, key);
+        assert_eq!(pair.len(), 2, "footer pair {key} expected 2 text children");
+        let lbl = pair[0].text_style.as_ref().expect("label style");
+        let val = pair[1].text_style.as_ref().expect("value style");
+        assert!(
+            (lbl.size - 11.0).abs() < 1e-3 && (lbl.weight - 400.0).abs() < 1e-3,
+            "{key} label={lbl:?}"
+        );
+        assert!(
+            (val.size - 11.0).abs() < 1e-3 && (val.weight - 500.0).abs() < 1e-3,
+            "{key} value={val:?}"
+        );
+    }
+
+    // 3. Memory 2x2 vitals all use Tier 3 (10.5 / 13.0) with unified text_muted labels.
+    let muted = PerfTheme::dark().text_muted;
+    for key in ["bf-v-heap", "bf-v-native", "bf-v-gfx", "bf-v-alloc"] {
+        let pair = descendant_texts(&elems, key);
+        assert_eq!(pair.len(), 2, "vital {key} expected 2 text children");
+        assert_eq!(
+            pair[0].text_color,
+            Some(muted),
+            "vital {key} label must use text_muted"
+        );
+        for t in pair {
+            let st = t.text_style.as_ref().expect("vital text style");
+            assert!(
+                (st.size - 10.5).abs() < 1e-3 && (st.line_height - 13.0).abs() < 1e-3,
+                "{key} {:?}: {st:?}",
+                t.text
+            );
+        }
+    }
+
+    // 4. RightFull pace header also uses Tier 1 (12.0 pt), while BottomTape uses Tier 2 (11.0 pt).
+    rt.state.panel.set_layout(PerfLayout::RightFull);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let rf_elems = rt.elements();
+    let rf_pace = descendant_texts(&rf_elems, "rf-pace");
+    assert!((rf_pace[0].text_style.as_ref().unwrap().size - 12.0).abs() < 1e-3);
+
+    rt.state.panel.set_layout(PerfLayout::BottomTape);
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    let bt_elems = rt.elements();
+    let bt_pace = descendant_texts(&bt_elems, "bt-pace");
+    let bt_st = bt_pace[0].text_style.as_ref().unwrap();
+    assert!((bt_st.size - 11.0).abs() < 1e-3 && (bt_st.weight - 500.0).abs() < 1e-3);
+}
+
+#[test]
+fn blame_slot_keeps_zero_vertical_jitter_across_idle_short_and_long_spans() {
+    use rune::{Env, Runtime};
+
+    let long_name = "workspace.timeline.markdown.render_very_long_blamed_host_span_identifier_name";
+    let states: Vec<Vec<PerfSpanEntry<'static>>> = vec![
+        vec![],
+        vec![PerfSpanEntry::new("app.tick", 420).with_stage("runtime")],
+        vec![
+            PerfSpanEntry::new(long_name, 4_200).with_stage("runtime"),
+            PerfSpanEntry::new("view.diff_tree_with_long_name_for_truncation", 2_100)
+                .with_stage("view"),
+            PerfSpanEntry::new("paint.flush_glyph_atlas_surface_upload", 1_400).with_stage("paint"),
+        ],
+    ];
+
+    for (layout, prefix) in [
+        (PerfLayout::BottomFull, "bf"),
+        (PerfLayout::RightFull, "rf"),
+    ] {
+        let mut panel = PerfPanelState::default().with_layout(layout);
+        panel.install_seeded(seeded_polish_snapshot(false));
+        let mut rt = Runtime::new(
+            PolishHarness {
+                panel,
+                spans: Vec::new(),
+            },
+            polish_view,
+            (1_280.0, 680.0),
+            Env::new(true, 1.0),
+        );
+
+        let mut baseline_rows: Option<Vec<f32>> = None;
+        let mut baseline_mem_y: Option<f32> = None;
+        for (state_idx, spans) in states.iter().enumerate() {
+            rt.state.spans = spans.clone();
+            rt.invalidate();
+            rt.frame((state_idx as f64) / 60.0);
+            let elems = rt.elements();
+
+            assert!(
+                rt.find(&format!("{prefix}-hspans")).is_some(),
+                "{layout:?} state={state_idx}: blame slot must stay permanently mounted"
+            );
+            if spans.is_empty() {
+                assert!(
+                    rt.find(&format!("{prefix}-hsp-empty")).is_some(),
+                    "{layout:?}: idle state must render {prefix}-hsp-empty placeholder"
+                );
+            }
+            if state_idx == 2 {
+                let hsp_texts = descendant_texts(&elems, &format!("{prefix}-hsp-0"));
+                let name_el = hsp_texts
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(long_name))
+                    .expect("long blame name element");
+                assert!(
+                    !name_el.wrap && name_el.truncate,
+                    "long blame must stay single-line truncated"
+                );
+            }
+
+            let ys: Vec<f32> = (0..6)
+                .map(|i| elem_key(&elems, &format!("{prefix}-wf-{i}")).target[1])
+                .collect();
+            if let Some(ref base) = baseline_rows {
+                for (i, (&y, &by)) in ys.iter().zip(base.iter()).enumerate() {
+                    assert!(
+                        (y - by).abs() < 1e-3,
+                        "{layout:?} state={state_idx} wf-{i} drifted vertically: {y} vs {by}"
+                    );
+                }
+            } else {
+                baseline_rows = Some(ys);
+            }
+            if layout == PerfLayout::RightFull {
+                let mem_y = elem_key(&elems, "rf-mhdr").target[1];
+                if let Some(by) = baseline_mem_y {
+                    assert!(
+                        (mem_y - by).abs() < 1e-3,
+                        "RightFull rf-mhdr drifted vertically across blame states: {mem_y} vs {by}"
+                    );
+                } else {
+                    baseline_mem_y = Some(mem_y);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tooltips_are_concise_multiline_and_deduplicate_gfx_prefixes() {
+    use crate::ui::memory_section::resolve_gfx_gauge;
+    use rune::{Env, RendererKind, Runtime};
+
+    // Deduplicates redundant host detail prefixes while preserving custom detail.
+    let dup = [PerfByteGauge::new("gpu.logical", 16 * 1024 * 1024)
+        .with_detail("Logical GPU textures & buffers (wgpu)")];
+    let gpu = resolve_gfx_gauge(RendererKind::Gpu, &dup);
+    assert!(
+        gpu.tooltip.contains('\n'),
+        "gpu tooltip must be multiline: {:?}",
+        gpu.tooltip
+    );
+    assert!(
+        !gpu.tooltip.contains("(wgpu)"),
+        "redundant Logical GPU detail must be deduplicated: {:?}",
+        gpu.tooltip
+    );
+    let custom =
+        [PerfByteGauge::new("rune.cpu_atlas", 512 * 1024).with_detail("Tile raster cache")];
+    let cpu = resolve_gfx_gauge(RendererKind::Cpu, &custom);
+    assert!(
+        cpu.tooltip.contains("Tile raster cache"),
+        "custom detail kept: {:?}",
+        cpu.tooltip
+    );
+
+    let mut panel = PerfPanelState::default().with_layout(PerfLayout::BottomFull);
+    panel.install_seeded(seeded_polish_snapshot(true));
+    let mut rt = Runtime::new(
+        PolishHarness {
+            panel,
+            spans: vec![PerfSpanEntry::new("app.tick", 420).with_stage("runtime")],
+        },
+        polish_view,
+        (1_320.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let bf_elems = rt.elements();
+
+    let multiline_keys = [
+        "bf-pace",
+        "bf-hist-tray",
+        "bf-qfoot",
+        "bf-shdr-l",
+        "bf-avg",
+        "bf-spike",
+        "bf-wf-0",
+        "bf-wf-unattr",
+        "bf-hsp-0",
+        "bf-cm",
+        "bf-cp",
+        "bf-ca",
+        "bf-mhdr-l",
+        "bf-mspark-tray",
+        "bf-msplit",
+        "bf-v-heap",
+        "bf-v-native",
+        "bf-v-gfx",
+        "bf-v-alloc",
+        "bf-mf-l",
+        "bf-mf-r",
+    ];
+    for key in multiline_keys {
+        let tip = elem_key(&bf_elems, key)
+            .help
+            .as_deref()
+            .unwrap_or_else(|| panic!("missing tooltip on {key}"));
+        assert!(
+            tip.contains('\n'),
+            "tooltip on {key} must be multiline: {tip:?}"
+        );
+        for line in tip.lines() {
+            assert!(
+                line.chars().count() <= 72,
+                "tooltip line on {key} exceeded 72 chars ({} chars): {line:?}",
+                line.chars().count()
+            );
+        }
+    }
+
+    // BottomTape tooltips also use concise multi-line formatting.
+    rt.state.panel.set_layout(PerfLayout::BottomTape);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let bt_elems = rt.elements();
+    for key in [
+        "bt-pace",
+        "bt-quantiles",
+        "bt-stg",
+        "bt-cache",
+        "bt-mem",
+        "bt-heap",
+        "bt-gfx",
+        "bt-alloc",
+    ] {
+        let tip = elem_key(&bt_elems, key)
+            .help
+            .as_deref()
+            .unwrap_or_else(|| panic!("missing tooltip on {key}"));
+        assert!(
+            tip.contains('\n'),
+            "tooltip on {key} must be multiline: {tip:?}"
+        );
+        for line in tip.lines() {
+            assert!(
+                line.chars().count() <= 72,
+                "tooltip line on {key} exceeded 72 chars ({} chars): {line:?}",
+                line.chars().count()
+            );
+        }
+    }
+}
