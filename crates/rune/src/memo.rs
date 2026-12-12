@@ -163,7 +163,6 @@ struct Entry {
     cold_since: u64,
     /// `NaN` while live; otherwise the clock seconds (`RuntimeCore::now_clock`) when this entry
     /// first went unmounted, for native age expiry on `TrimUnused` (see `cold_age`).
-    #[cfg(not(target_arch = "wasm32"))]
     cold_at_s: f64,
     /// `0` when built in `view`, else [`virtual_row_tag`] of the `virtual_rows` row that built it.
     virtual_row: u64,

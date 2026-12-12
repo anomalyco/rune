@@ -40,7 +40,6 @@ pub(in crate::runtime) const MIN_PARK_LEN: usize = 16;
 pub(in crate::runtime) const PARKED_TAFFY_SENTINEL: SlotId = SlotId(u32::MAX);
 
 /// Clock stamp of a parked flattened subtree for native `TrimUnused` age expiry.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ParkedAt {
     /// Parked during `apply` before stamping with `RuntimeCore::memo_cold_clock()`.
@@ -52,7 +51,6 @@ enum ParkedAt {
     Unstamped,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ParkedAt {
     #[inline]
     fn from_clock(now_s: f64) -> Self {
@@ -115,7 +113,6 @@ pub(crate) struct ParkedFlatSubtree {
     hover_withins: Box<[(u32, (Anim, Anim))]>,
     nested_flats: Box<[NestedFlat]>,
     estimated_bytes: usize,
-    #[cfg(not(target_arch = "wasm32"))]
     parked_at: ParkedAt,
 }
 
@@ -210,9 +207,6 @@ impl ParkedSubtrees {
     /// keep their original stamp. No-op on `wasm32`.
     #[inline]
     pub(super) fn stamp_pending(&mut self, now_s: f64) {
-        #[cfg(target_arch = "wasm32")]
-        let _ = now_s;
-        #[cfg(not(target_arch = "wasm32"))]
         if !self.entries.is_empty() {
             let stamp = ParkedAt::from_clock(now_s);
             for entry in &mut self.entries {
@@ -224,7 +218,6 @@ impl ParkedSubtrees {
     }
 
     /// Expires parked subtrees aged `>= max_age_s` at `now_s` and shrinks slack deck capacity.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self, now_s: f64, max_age_s: f64) {
         if now_s.is_finite() && !self.entries.is_empty() {
             let (mut kept_nodes, mut kept_bytes) = (0usize, 0usize);

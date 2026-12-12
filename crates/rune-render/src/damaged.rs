@@ -40,12 +40,12 @@ pub use retained::{
     is_low_fill_rate_uma,
 };
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32, rect_covers};
-#[cfg(not(target_arch = "wasm32"))]
 pub use arm::gather_bounds_inline;
 #[cfg(not(target_arch = "wasm32"))]
 pub use restore::restore_via_copy;
+pub use cull::{gather_bounds, patched_bounds};
 #[cfg(not(target_arch = "wasm32"))]
-pub use cull::{LoopUnitsState, PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, loop_instance_geom_changed, patch_loop_units, patched_bounds, units};
+pub use cull::{LoopUnitsState, PresentBaseline, Units, backdrop_effects_fit_present, loop_instance_geom_changed, patch_loop_units, units};
 
 use super::*;
 

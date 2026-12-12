@@ -23,7 +23,6 @@ pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 16;
 pub(in crate::runtime) const RECENT_VIRTUALS_MAX_KEYS: usize = 65_536;
 
 /// Clock stamp of a parked [`VirtualList`] for native `TrimUnused` age expiry.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ParkedAt {
     /// Parked during `apply` or `prune_exited` before `commit` stamps it with `now_clock()`.
@@ -35,7 +34,6 @@ enum ParkedAt {
     Unstamped,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ParkedAt {
     #[inline]
     fn from_clock(now_s: f64) -> Self {
@@ -46,7 +44,6 @@ impl ParkedAt {
 struct ParkedVirtual {
     path: Box<str>,
     list: VirtualList,
-    #[cfg(not(target_arch = "wasm32"))]
     parked_at: ParkedAt,
 }
 
@@ -86,7 +83,6 @@ impl RecentVirtuals {
         self.entries.push_back(ParkedVirtual {
             path: path.into_boxed_str(),
             list,
-            #[cfg(not(target_arch = "wasm32"))]
             parked_at: ParkedAt::Pending,
         });
     }
@@ -97,9 +93,6 @@ impl RecentVirtuals {
     /// their expiry. No-op on `wasm32`, which has no periodic `TrimUnused` sweep.
     #[inline]
     pub(in crate::runtime) fn stamp_pending(&mut self, now_s: f64) {
-        #[cfg(target_arch = "wasm32")]
-        let _ = now_s;
-        #[cfg(not(target_arch = "wasm32"))]
         if !self.entries.is_empty() {
             let stamp = ParkedAt::from_clock(now_s);
             for entry in &mut self.entries {
@@ -118,7 +111,6 @@ impl RecentVirtuals {
     /// (for example `prune_exited` finishing an exit transition during loop-only frames) is
     /// stamped with `now_s` on its first sweep so it stays warm for that grace window and expires
     /// on the next.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
         if now_s.is_finite() && !self.entries.is_empty() {
             let mut kept_keys = 0usize;
@@ -150,7 +142,6 @@ impl RecentVirtuals {
         self.shrink_slack();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn shrink_slack(&mut self) {
         if self.entries.is_empty() {
             if self.entries.capacity() > 0 {

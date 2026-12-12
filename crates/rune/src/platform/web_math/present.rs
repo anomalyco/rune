@@ -75,12 +75,45 @@ impl WebFrameTouch {
 /// Explicit web frame execution decision selected at `WebFrameHost::gate`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WebFrameDecision {
-    /// Normal full runtime step (`clock_advance` or `paint_cycle_tick`) and standard draw.
+    /// Normal full runtime step (`clock_advance`) and standard draw.
     #[default]
     Full,
+    /// Loop-only fast path (`RuntimeCore::loop_step` + `Renderer::arm_loop`).
+    LoopOnly,
     /// 16-byte GPU pose-only retained scroll fast path (`view_rebuilds == 0`,
     /// `layer_reencodes == 0`, `0` child-instance uploads).
     PoseOnly,
+}
+
+/// Host conditions allowing an untouched web GPU frame woken only by loops to run
+/// `RuntimeCore::loop_step` and `Renderer::arm_loop` instead of a full frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebLoopGate {
+    pub(crate) draw: WebDrawKind,
+    pub(crate) touch: WebFrameTouch,
+    pub(crate) has_busy_retained: bool,
+    pub(crate) checking_gpu: bool,
+    pub(crate) compositor_draws_own: bool,
+    pub(crate) compositor_animating: bool,
+    pub(crate) srgb_matches: bool,
+    pub(crate) in_canvas_dirty: bool,
+    pub(crate) has_pending_native_view_focus: bool,
+}
+
+impl WebLoopGate {
+    /// Whether this frame may take [`WebFrameDecision::LoopOnly`].
+    #[inline]
+    pub(crate) const fn allowed(self) -> bool {
+        matches!(self.draw, WebDrawKind::Gpu)
+            && matches!(self.touch, WebFrameTouch::Untouched)
+            && !self.has_busy_retained
+            && !self.checking_gpu
+            && !self.compositor_draws_own
+            && !self.compositor_animating
+            && self.srgb_matches
+            && !self.in_canvas_dirty
+            && !self.has_pending_native_view_focus
+    }
 }
 
 /// Web host and runtime inputs evaluated at `WebFrameHost::gate` to decide whether the frame may
@@ -176,6 +209,38 @@ pub(crate) fn should_record_presented_with_pose(
         && !has_busy_retained
 }
 
+/// Selects [`WebFrameDecision::PoseOnly`], [`WebFrameDecision::LoopOnly`], or
+/// [`WebFrameDecision::Full`] at `WebFrameHost::gate`, mirroring native `decide_frame_path`.
+#[inline]
+pub(crate) fn decide_web_frame_path_with_loop(
+    pose: WebPoseGate,
+    has_busy_retained: bool,
+    has_pending_native_view_focus: bool,
+) -> WebFrameDecision {
+    if decide_web_frame_path(pose) == WebFrameDecision::PoseOnly {
+        return WebFrameDecision::PoseOnly;
+    }
+    let loop_gate = WebLoopGate {
+        draw: pose.draw,
+        touch: pose.touch,
+        has_busy_retained,
+        checking_gpu: pose.checking_gpu,
+        compositor_draws_own: pose.compositor_draws_own,
+        compositor_animating: pose.compositor_animating,
+        srgb_matches: pose.srgb_matches,
+        in_canvas_dirty: pose.in_canvas_dirty,
+        has_pending_native_view_focus,
+    };
+    if loop_gate.allowed() {
+        WebFrameDecision::LoopOnly
+    } else {
+        WebFrameDecision::Full
+    }
+}
+
 #[cfg(test)]
 #[path = "present_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "present_loop_tests.rs"]
+mod loop_tests;

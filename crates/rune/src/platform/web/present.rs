@@ -343,9 +343,10 @@ impl Running {
         touch: super::web_math::present::WebFrameTouch,
     ) -> super::web_math::present::WebFrameDecision {
         use super::web_math::present::{
-            WebFrameDecision, WebFrameTouch, WebPoseGate, decide_web_frame_path,
+            WebFrameDecision, WebFrameTouch, WebPoseGate, decide_web_frame_path_with_loop,
         };
         let has_active_retained = self.app.rt().has_active_retained_layers();
+        let has_busy_retained = self.app.rt().has_busy_retained_layers();
         let (checking_gpu, srgb_matches) = match &self.draw {
             Draw::Gpu(side) => (
                 side.renderer.checking_gpu(),
@@ -363,17 +364,22 @@ impl Running {
         let in_canvas_dirty = self.in_canvas.wants_redraw()
             || self.in_canvas.manager.needs_composite_redraw()
             || self.in_canvas.has_live_pending();
-        let decision = decide_web_frame_path(WebPoseGate {
-            draw: self.draw.kind(),
-            touch,
-            has_active_retained,
-            runtime_allows_pose: runtime_pose.is_ok(),
-            checking_gpu,
-            compositor_draws_own,
-            compositor_animating,
-            srgb_matches,
-            in_canvas_dirty,
-        });
+        let has_pending_native_view_focus = self.native_views.has_pending_focus_events();
+        let decision = decide_web_frame_path_with_loop(
+            WebPoseGate {
+                draw: self.draw.kind(),
+                touch,
+                has_active_retained,
+                runtime_allows_pose: runtime_pose.is_ok(),
+                checking_gpu,
+                compositor_draws_own,
+                compositor_animating,
+                srgb_matches,
+                in_canvas_dirty,
+            },
+            has_busy_retained,
+            has_pending_native_view_focus,
+        );
         if has_active_retained && decision != WebFrameDecision::PoseOnly {
             self.app.rt_mut().record_pose_gate_rejection(
                 touch.is_scroll_only(),
