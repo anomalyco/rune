@@ -326,6 +326,15 @@ impl Renderer<'_> {
         seed(&mut h);
         if !content(&mut h) { return None; }
         hash_flow(self.flow.get(), &mut h);
+        // Frame and wrap callbacks observe the fence's document-wide ordinal (`src_at`), so a
+        // settled block or list item whose earlier siblings gain or lose a fence must not reuse a
+        // cached element stamped with the previous ordinal.
+        if !srcs.is_empty()
+            && (self.code_frame.as_ref().is_some_and(|w| w.frame.is_some() || w.wrap.is_some())
+                || self.diagram_frame.is_some())
+        {
+            src_at.hash(&mut h);
+        }
         for s in srcs {
             let lang_gen = super::super::renderers::lang_generation(s.lang.as_deref());
             (&s.lang, s.len, s.coloured, s.open, lang_gen).hash(&mut h);
