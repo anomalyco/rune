@@ -248,7 +248,7 @@ fn web_dict_waiters_survive_sibling_dict_completing_and_deduplicate() {
 
 #[test]
 fn non_checkable_inputs_short_circuit_without_worker_or_com_init() {
-    let checked_before = CHECKED.with_borrow(|(_, checked)| checked.len());
+    let checked_before = CHECKED.with_borrow(|checked| checked.entries.len());
     let words_before = WORDS.with_borrow(|w| (w.known.len(), w.lines.len(), w.asked.len()));
     // Snapshot process-global Windows worker/COM counters before the test so assertions stay
     // isolated even under `--test-threads=1` if a sibling test initializes COM earlier.
@@ -274,8 +274,8 @@ fn non_checkable_inputs_short_circuit_without_worker_or_com_init() {
     learn("   \t\n ");
     worker::ask(0, Vec::new(), None);
 
-    CHECKED.with_borrow(|(_, checked)| {
-        assert_eq!(checked.len(), checked_before, "non-checkable queries must not populate CHECKED");
+    CHECKED.with_borrow(|checked| {
+        assert_eq!(checked.entries.len(), checked_before, "non-checkable queries must not populate CHECKED");
     });
     WORDS.with_borrow(|w| {
         assert_eq!(
@@ -910,17 +910,24 @@ fn words_overflow_shrinks_backing_capacity_and_tracks_spell_caches_gauge() {
 fn checked_cache_and_worker_done_queue_balance_spell_caches_gauge() {
     let mut checked = CheckedCache::default();
     for i in 0..=256u64 {
-        checked.entries.insert(i, Rc::from(&[(0usize, 3usize)][..]));
+        checked.insert(i, Rc::from(&[(0usize, 3usize)][..]));
     }
+    // Overwriting an existing key adjusts payload accounting without drift.
+    checked.insert(0, Rc::from(&[(0usize, 3usize), (4usize, 8usize)][..]));
+    checked.sync_gauge();
+    let grown = checked.backing_bytes();
+    checked.insert(0, Rc::from(&[(0usize, 3usize)][..]));
     checked.sync_gauge();
     let checked_bytes = checked.backing_bytes();
     assert!(checked_bytes > 0);
     if procwatch::gauges_enabled() {
+        assert_eq!(grown - checked_bytes, std::mem::size_of::<(usize, usize)>());
         assert_eq!(checked.gauge.bytes(), checked_bytes);
         assert!(SPELL_CACHES_GAUGE.get() >= checked_bytes as i64);
     }
 
-    checked.clear_overflow();
+    assert!(checked.clear_overflow());
+    checked.sync_gauge();
     assert!(checked.entries.is_empty());
     assert_eq!(checked.entries.capacity(), 0, "overflowed CHECKED must release bucket table");
     assert_eq!(checked.backing_bytes(), 0);

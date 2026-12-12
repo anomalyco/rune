@@ -106,42 +106,57 @@ const RESET_CAPACITY: usize = 256;
 fn table_bytes<T>(cap: usize) -> usize { cap.saturating_mul(std::mem::size_of::<T>().saturating_add(1)) }
 #[inline]
 fn parts_bytes(parts: &Parts) -> usize { parts.len().saturating_mul(std::mem::size_of::<(u32, u32)>()) }
+#[inline]
+fn ranges_bytes(ranges: &Ranges) -> usize { ranges.len().saturating_mul(std::mem::size_of::<(usize, usize)>()) }
 
 /// Thread-local cache of checked whole-text misspelled ranges for one dictionary generation.
-struct CheckedCache {
+pub(crate) struct CheckedCache {
     generation: u64,
     entries: FxHashMap<u64, Ranges>,
+    payload_bytes: usize,
     gauge: procwatch::Lease,
 }
 
 impl Default for CheckedCache {
     fn default() -> Self {
-        Self { generation: 0, entries: FxHashMap::default(), gauge: procwatch::Lease::empty(&SPELL_CACHES_GAUGE) }
+        Self { generation: 0, entries: FxHashMap::default(), payload_bytes: 0, gauge: procwatch::Lease::empty(&SPELL_CACHES_GAUGE) }
     }
 }
 
 impl CheckedCache {
     fn backing_bytes(&self) -> usize {
-        let payloads: usize = self.entries.values().map(|r| r.len().saturating_mul(std::mem::size_of::<(usize, usize)>())).sum();
-        table_bytes::<(u64, Ranges)>(self.entries.capacity()).saturating_add(payloads)
+        table_bytes::<(u64, Ranges)>(self.entries.capacity()).saturating_add(self.payload_bytes)
     }
 
     #[inline]
-    fn sync_gauge(&mut self) {
+    pub(crate) fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() { self.gauge.set(self.backing_bytes()); }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, key: &u64) -> Option<&Ranges> { self.entries.get(key) }
+
+    pub(crate) fn insert(&mut self, key: u64, found: Ranges) {
+        let new_bytes = if procwatch::gauges_enabled() { ranges_bytes(&found) } else { 0 };
+        let old = self.entries.insert(key, found);
+        if procwatch::gauges_enabled() {
+            let old_bytes = old.as_ref().map_or(0, ranges_bytes);
+            self.payload_bytes = self.payload_bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+        }
     }
 
     fn reset(&mut self, generation: u64) {
         self.generation = generation;
         self.entries = FxHashMap::default();
+        self.payload_bytes = 0;
         self.sync_gauge();
     }
 
-    fn clear_overflow(&mut self) {
-        if self.entries.len() > 256 {
-            self.entries = FxHashMap::default();
-            self.sync_gauge();
-        }
+    pub(crate) fn clear_overflow(&mut self) -> bool {
+        if self.entries.len() <= 256 { return false; }
+        self.entries = FxHashMap::default();
+        self.payload_bytes = 0;
+        true
     }
 }
 
@@ -383,20 +398,15 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
             checked.reset(self::generation());
         }
         #[cfg(any(target_os = "macos", target_os = "android"))]
-        {
-            let len_before = checked.entries.len();
-            let cap_before = checked.entries.capacity();
-            platform::drain_async(checked.generation, &mut checked.entries);
-            if checked.entries.len() != len_before || checked.entries.capacity() != cap_before {
-                checked.sync_gauge();
-            }
-        }
+        platform::drain_async(checked.generation, checked);
         if let Some(found) = checked.entries.get(&key) {
             return found.clone();
         }
         // Typing checks a new text per key: keep the cache to the latest few hundred, releasing
         // excess bucket allocations instead of pinning peak capacity.
-        checked.clear_overflow();
+        if checked.clear_overflow() {
+            checked.sync_gauge();
+        }
         #[cfg(any(target_os = "macos", target_os = "android"))]
         if let Some(wake) = wake {
             return platform::request_misspelled(key, checked.generation, text, wake);
@@ -422,7 +432,7 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
         let found: Ranges = Rc::from(found);
         // A text with words still on the checker thread is put together again when they're back.
         if whole {
-            checked.entries.insert(key, found.clone());
+            checked.insert(key, found.clone());
             checked.sync_gauge();
         }
         found
@@ -485,7 +495,6 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
                 whole = false;
             }
         }
-        w.sync_gauge();
         let mut found = Vec::new();
         let mut at = 0;
         for (line, k) in text.split('\n').zip(&keys) {
@@ -495,6 +504,9 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
             }
             at += line.len() + 1;
         }
+        w.clear_lines_if_over();
+        w.clear_known_if_over(0);
+        w.sync_gauge();
         (found, whole)
     })
 }
@@ -569,46 +581,46 @@ impl Words {
     }
 
     fn insert_known(&mut self, word: Box<str>, parts: Parts) {
-        let (wb, pb) = (word.len(), parts_bytes(&parts));
-        if let Some(old) = self.known.insert(word, parts) {
-            self.known_payload_bytes = self.known_payload_bytes.saturating_sub(parts_bytes(&old)).saturating_add(pb);
-        } else {
-            self.known_payload_bytes = self.known_payload_bytes.saturating_add(wb).saturating_add(pb);
+        let (wb, pb) = if procwatch::gauges_enabled() { (word.len(), parts_bytes(&parts)) } else { (0, 0) };
+        let old = self.known.insert(word, parts);
+        if procwatch::gauges_enabled() {
+            self.known_payload_bytes = match old {
+                Some(o) => self.known_payload_bytes.saturating_sub(parts_bytes(&o)).saturating_add(pb),
+                None => self.known_payload_bytes.saturating_add(wb).saturating_add(pb),
+            };
         }
     }
 
     fn insert_line(&mut self, key: u64, parts: Parts) {
-        let pb = parts_bytes(&parts);
-        if let Some(old) = self.lines.insert(key, parts) {
-            self.lines_payload_bytes = self.lines_payload_bytes.saturating_sub(parts_bytes(&old)).saturating_add(pb);
-        } else {
-            self.lines_payload_bytes = self.lines_payload_bytes.saturating_add(pb);
+        let pb = if procwatch::gauges_enabled() { parts_bytes(&parts) } else { 0 };
+        let old = self.lines.insert(key, parts);
+        if procwatch::gauges_enabled() {
+            let ob = old.as_ref().map_or(0, parts_bytes);
+            self.lines_payload_bytes = self.lines_payload_bytes.saturating_sub(ob).saturating_add(pb);
         }
     }
 
     fn insert_asked(&mut self, word: Box<str>) {
         let len = word.len();
-        if self.asked.insert(word) { self.asked_payload_bytes = self.asked_payload_bytes.saturating_add(len); }
+        if self.asked.insert(word) && procwatch::gauges_enabled() { self.asked_payload_bytes = self.asked_payload_bytes.saturating_add(len); }
     }
 
     fn remove_asked(&mut self, word: &str) {
-        if self.asked.remove(word) { self.asked_payload_bytes = self.asked_payload_bytes.saturating_sub(word.len()); }
+        if self.asked.remove(word) && procwatch::gauges_enabled() { self.asked_payload_bytes = self.asked_payload_bytes.saturating_sub(word.len()); }
     }
 
     fn clear_lines_if_over(&mut self) {
-        if self.lines.len() > MAX_WORDS {
-            self.lines.clear();
-            self.lines.shrink_to(RESET_CAPACITY);
-            self.lines_payload_bytes = 0;
-        }
+        if self.lines.len() <= MAX_WORDS { return; }
+        self.lines.clear();
+        self.lines.shrink_to(RESET_CAPACITY);
+        self.lines_payload_bytes = 0;
     }
 
     fn clear_known_if_over(&mut self, incoming: usize) {
-        if self.known.len().saturating_add(incoming) > MAX_WORDS {
-            self.known.clear();
-            self.known.shrink_to(RESET_CAPACITY);
-            self.known_payload_bytes = 0;
-        }
+        if self.known.len().saturating_add(incoming) <= MAX_WORDS { return; }
+        self.known.clear();
+        self.known.shrink_to(RESET_CAPACITY);
+        self.known_payload_bytes = 0;
     }
 
     fn shrink_asked(&mut self) {
@@ -677,7 +689,9 @@ mod worker {
 
         pub(super) fn push_batch(&mut self, generation: u64, found: Vec<(Box<str>, super::Parts)>) {
             for (word, parts) in found {
-                self.payload_bytes = self.payload_bytes.saturating_add(word.len()).saturating_add(super::parts_bytes(&parts));
+                if procwatch::gauges_enabled() {
+                    self.payload_bytes = self.payload_bytes.saturating_add(word.len()).saturating_add(super::parts_bytes(&parts));
+                }
                 self.items.push((generation, word, parts));
             }
             self.sync_gauge();

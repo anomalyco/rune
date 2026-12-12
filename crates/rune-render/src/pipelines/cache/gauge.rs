@@ -213,8 +213,12 @@ impl Store {
             + usize::from(self.element_shader_base.is_some());
 
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        let disk_cache_bytes =
-            if self.disk_cache.is_some() { rune_gpu::WGPU_CPU_PIPELINE_CACHE_BYTES } else { 0 };
+        let disk_cache_bytes = match &self.disk_cache {
+            Some(dc) if dc.is_handle_open() => rune_gpu::WGPU_CPU_PIPELINE_CACHE_BYTES
+                .saturating_add(rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES),
+            Some(_) => rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES,
+            None => 0,
+        };
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
         let disk_cache_bytes = 0usize;
 

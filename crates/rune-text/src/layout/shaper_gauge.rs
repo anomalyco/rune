@@ -30,11 +30,11 @@ pub(crate) fn sync_shaper_gauge() {
     }
 }
 
-/// Lock-free change-checked refresh invoked when `TrackedLayoutCx` is mutably borrowed for active
-/// cold shaping: skips `SHAPER_GAUGE_LOCK` whenever `parley_engine::Shaper`'s live total already
-/// matches `SHAPER_GAUGE` (two relaxed atomic loads), and compiles out when gauges are disabled.
+/// Lock-free change-checked refresh invoked after active cold shaping finishes: skips
+/// `SHAPER_GAUGE_LOCK` whenever `parley_engine::Shaper`'s live total already matches
+/// `SHAPER_GAUGE` (two relaxed atomic loads), and compiles out when gauges are disabled.
 #[inline]
-fn sync_shaper_gauge_if_changed() {
+pub(crate) fn sync_shaper_gauge_if_changed() {
     if !procwatch::gauges_enabled() {
         return;
     }
@@ -82,10 +82,7 @@ impl Deref for TrackedLayoutCx {
 
 impl DerefMut for TrackedLayoutCx {
     #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        sync_shaper_gauge_if_changed();
-        &mut self.cx
-    }
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.cx }
 }
 
 #[cfg(test)]
@@ -94,31 +91,24 @@ mod tests {
     use crate::{TextStyle, TextSystem};
 
     #[test]
-    fn shaper_gauge_syncs_during_active_shaping_and_balances_without_underflow() {
+    fn shaper_gauge_syncs_on_first_cold_shape_and_balances_without_underflow() {
         assert_eq!(SHAPER_GAUGE.name(), "rune.text.shaper");
         assert_eq!(SHAPER_GAUGE.kind(), procwatch::GaugeKind::Heap);
 
         let mut text = TextSystem::default();
+        // A single cold shape (without a second shape or `end_commit()`) must update
+        // `SHAPER_GAUGE` immediately once `layout_with_scratch` completes.
         let _ = text.layout_rich(
-            "Active shaper gauge warm-up alpha",
+            "Single cold shape gauge probe",
             &[],
             TextStyle::new(14.0, 400.0),
-            1.0,
-            None,
-        );
-        // Second cold shape enters `TrackedLayoutCx::deref_mut` without calling `end_commit()`,
-        // refreshing `SHAPER_GAUGE` live from `parley_engine::Shaper::total_retained_bytes()`.
-        let _ = text.layout_rich(
-            "Active shaper gauge probe beta",
-            &[],
-            TextStyle::new(16.0, 400.0),
             1.0,
             None,
         );
         if procwatch::gauges_enabled() {
             assert!(
                 SHAPER_GAUGE.get() > 0,
-                "rune.text.shaper must update during active shaping before end_commit",
+                "rune.text.shaper must update on the very first cold shape before end_commit",
             );
         }
 

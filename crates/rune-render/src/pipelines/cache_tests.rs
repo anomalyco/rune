@@ -124,3 +124,77 @@ fn wgpu_cpu_gauge_tracks_device_lifecycle_entries_and_eviction_without_drift() {
     drop(cache_a);
     assert!(rune_gpu::WGPU_CPU_GAUGE.get() >= 0, "rune.gpu.wgpu_cpu must never underflow");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    if let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        && let Ok(pair) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    {
+        return Some(pair);
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop.enable = true;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shader_purge_decrements_wgpu_cpu_gauge_by_purged_shader_modules() {
+    use super::DevicePipelineCache;
+    use crate::dxbc;
+
+    let Some((device, _queue)) = test_device_and_queue() else {
+        return;
+    };
+    let wgsl = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } \
+                @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    let lcd_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("wgpu_cpu_purge_test_lcd"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let csd_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("wgpu_cpu_purge_test_csd"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+
+    let cache = DevicePipelineCache::new(Some(test_device_id(0xC3)));
+    let baseline = cache.wgpu_cpu_leased_bytes();
+    cache.put_lcd_shader(false, dxbc::Shaders::one(lcd_mod));
+    cache.put_csd_corners_shader(dxbc::TrackedShader::untracked(csd_mod));
+
+    let with_shaders = cache.wgpu_cpu_leased_bytes();
+    let expected_delta = 2 * rune_gpu::WGPU_CPU_SHADER_MODULE_BYTES;
+    if procwatch::gauges_enabled() {
+        assert!(
+            with_shaders >= baseline + expected_delta,
+            "caching 2 distinct shader modules must add at least {expected_delta} B (before {baseline}, after {with_shaders})",
+        );
+    }
+
+    cache.drop_shader_modules();
+    let after_purge = cache.wgpu_cpu_leased_bytes();
+    if procwatch::gauges_enabled() {
+        assert_eq!(
+            with_shaders - after_purge,
+            expected_delta,
+            "drop_shader_modules must release exactly the purged shader-module bytes",
+        );
+    }
+    drop(cache);
+    assert!(rune_gpu::WGPU_CPU_GAUGE.get() >= 0, "rune.gpu.wgpu_cpu must never underflow");
+}

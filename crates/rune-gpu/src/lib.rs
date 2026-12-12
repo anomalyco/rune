@@ -449,10 +449,15 @@ pub const WGPU_CPU_LAYOUT_BYTES: usize = 1024;
 #[doc(hidden)]
 pub const WGPU_CPU_SAMPLER_BYTES: usize = 512;
 
-/// Conservative CPU-side Rust-heap bytes for an open `wgpu::PipelineCache` Rust wrapper and
-/// coordinator bookkeeping (excludes off-heap driver mmaps; `rune.gpu.wgpu_cpu`).
+/// Conservative CPU-side Rust-heap bytes for an open `wgpu::PipelineCache` Rust wrapper
+/// (excludes off-heap driver mmaps; `rune.gpu.wgpu_cpu`).
 #[doc(hidden)]
 pub const WGPU_CPU_PIPELINE_CACHE_BYTES: usize = 4 * 1024;
+
+/// Conservative CPU-side Rust-heap bytes for a persistent Vulkan disk-cache coordinator retained
+/// after the `wgpu::PipelineCache` handle itself is released (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_PIPELINE_CACHE_COORD_BYTES: usize = 256;
 
 /// Creates an empty [`procwatch::Lease`] bound to [`WGPU_CPU_GAUGE`].
 #[doc(hidden)]

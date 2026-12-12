@@ -643,20 +643,19 @@ impl DevicePipelineCache {
         Some(f(&guard))
     }
 
-    fn write<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
-        if self.is_evicted() {
-            return None;
-        }
+    fn write_unsynced<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+        if self.is_evicted() { return None; }
         #[cfg(not(target_arch = "wasm32"))]
         let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_arch = "wasm32")]
         let mut guard = self.store.borrow_mut();
-        if self.is_evicted() {
-            return None;
-        }
-        let out = f(&mut guard);
-        guard.sync_wgpu_cpu_gauge(self.id.is_some());
-        Some(out)
+        if self.is_evicted() { return None; }
+        Some(f(&mut guard))
+    }
+
+    fn write<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+        let has_device = self.id.is_some();
+        self.write_unsynced(|s| { let out = f(s); s.sync_wgpu_cpu_gauge(has_device); out })
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
