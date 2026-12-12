@@ -246,6 +246,37 @@ fn flush_reply() {
     }
 }
 
+/// Orders every `NSWindow` in `NSApp.windows` off screen and flushes Core Animation
+/// synchronously before `quit.last` (`storage::close()`, WAL flush, trace finish) runs on a fast
+/// exit, matching Windows's instant window teardown.
+///
+/// No-ops off the main thread or when `NSApp` has not been initialized yet so headless CLI and
+/// unit-test exits never initialize `NSApplication`.
+pub(super) fn order_out_own_windows() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(app) = crate::platform::macos::appearance::existing_shared_app(mtm) else {
+        return;
+    };
+    autoreleasepool(|_| {
+        let windows = app.windows();
+        if windows.is_empty() {
+            return;
+        }
+        for window in windows.iter() {
+            window.orderOut(None);
+        }
+        if let Some(transaction) = AnyClass::get(c"CATransaction") {
+            // SAFETY: main thread (`mtm`); `+[CATransaction flush]` commits the pending
+            // window removals to WindowServer before `quit.last` runs.
+            unsafe {
+                let _: () = msg_send![transaction, flush];
+            }
+        }
+    });
+}
+
 pub(super) fn install(wake_request: impl Fn() -> bool + 'static) {
     WAKE_REQUEST.with(|w| *w.borrow_mut() = Some(Box::new(wake_request)));
     let Some(mtm) = MainThreadMarker::new() else { return };

@@ -52,6 +52,8 @@ pub(crate) fn end_fast(last: fn()) -> ! {
     // already released and synced in `Windows::exiting` while winit's display handle is in scope).
     #[cfg(target_os = "windows")]
     crate::platform::win32::destroy_own_windows();
+    #[cfg(target_os = "macos")]
+    super::mac::order_out_own_windows();
     // What the loop's end does for an orderly exit (`event_loop::run_configured`).
     crate::tooling::interaction::flush();
     crate::platform::ready_signal::clear();
