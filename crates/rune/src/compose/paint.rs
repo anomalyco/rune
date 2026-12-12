@@ -2,11 +2,78 @@
 
 #![forbid(unsafe_code)]
 
+use rune_paint::Kind;
+
 use super::Frame;
 use crate::frame::stage::{FrameStage, StageGuard};
+use crate::present::PoseRejectReason;
 use crate::render::pose::{PoseArmInput, StagedPoseOp};
-use crate::render::{Instance, Renderer};
+use crate::render::{Instance, LAYER_SCROLL_FADE_BLUR_PARAM, Renderer};
 use crate::runtime::{PreparedUiConsume, RuntimeCore};
+
+/// Pre-checks `[prefix, retained, suffix]` before staging `StagedPoseOp::ArmAndDraw` (shared by
+/// native and web hosts) so frames carrying pose-incompatible effects, backdrop blurs, scroll-fade
+/// blurs, or layers overlapping/enclosing the retained range stay on normal partial damage instead
+/// of forcing a wasted whole-frame arm + double upload.
+pub(crate) fn precheck_pose_arm_stream(
+    prefix: &[Instance],
+    retained: &[Instance],
+    suffix: &[Instance],
+) -> Result<(), PoseRejectReason> {
+    let mut depth = 0usize;
+    for inst in prefix {
+        match inst.kind() {
+            Some(Kind::Effect | Kind::BackdropBlur) => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer) if inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer) => depth += 1,
+            Some(Kind::LayerEnd) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(PoseRejectReason::EnclosingLayer);
+    }
+    for inst in retained {
+        match inst.kind() {
+            Some(Kind::Effect | Kind::BackdropBlur) => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer | Kind::LayerEnd) => {
+                return Err(PoseRejectReason::InnerLayersOrEffects);
+            }
+            _ => {}
+        }
+    }
+    for inst in suffix {
+        match inst.kind() {
+            Some(Kind::Effect | Kind::BackdropBlur) => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer) if inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM => {
+                return Err(PoseRejectReason::CompositorOrEffectPass);
+            }
+            Some(Kind::Layer) => depth += 1,
+            Some(Kind::LayerEnd) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(PoseRejectReason::CompositorOrEffectPass);
+    }
+    Ok(())
+}
 
 /// Reconciled default UI render pass shared by [`Frame::draw_ui`] and host `draw_ui`: consumes any
 /// staged one-shot retained pose operation (validating content revision and single-layer identity

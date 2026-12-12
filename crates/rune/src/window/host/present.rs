@@ -7,70 +7,12 @@
 //! entry point returns on one null check with zero allocations, zero background threads, zero
 //! platform feedback probes, and zero wakes.
 
-use rune_paint::{Instance, Kind};
-
 use super::Host;
 use crate::PresentedOutcome;
+use crate::compose::paint::precheck_pose_arm_stream;
 use crate::present::{FrameId, PosePlan, PoseRejectReason};
 use crate::render::pose::StagedPoseOp;
 use crate::time::Instant;
-
-/// Pre-checks `[prefix, retained, suffix]` before staging `StagedPoseOp::ArmAndDraw` so frames
-/// carrying pose-incompatible effects/backdrops or layers overlapping/enclosing the retained range
-/// stay on normal partial damage instead of forcing a wasted whole-frame arm + double upload.
-fn precheck_pose_arm_stream(
-    prefix: &[Instance],
-    retained: &[Instance],
-    suffix: &[Instance],
-) -> Result<(), PoseRejectReason> {
-    let mut depth = 0usize;
-    for inst in prefix {
-        match inst.kind() {
-            Some(Kind::Effect | Kind::BackdropBlur) => {
-                return Err(PoseRejectReason::CompositorOrEffectPass);
-            }
-            Some(Kind::Layer) => depth += 1,
-            Some(Kind::LayerEnd) => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(PoseRejectReason::EnclosingLayer);
-    }
-    for inst in retained {
-        match inst.kind() {
-            Some(Kind::Effect | Kind::BackdropBlur) => {
-                return Err(PoseRejectReason::CompositorOrEffectPass);
-            }
-            Some(Kind::Layer | Kind::LayerEnd) => {
-                return Err(PoseRejectReason::InnerLayersOrEffects);
-            }
-            _ => {}
-        }
-    }
-    for inst in suffix {
-        match inst.kind() {
-            Some(Kind::Effect | Kind::BackdropBlur) => {
-                return Err(PoseRejectReason::CompositorOrEffectPass);
-            }
-            Some(Kind::Layer) => depth += 1,
-            Some(Kind::LayerEnd) => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(PoseRejectReason::CompositorOrEffectPass);
-    }
-    Ok(())
-}
 
 impl Host {
     /// Synchronizes display refresh rate, swap-chain surface generation, and coalesced background
@@ -230,6 +172,7 @@ impl Host {
             || !rt.paint.element_shaders().is_empty()
             || !rt.paint.layer_masks().is_empty()
             || !rt.paint.layer_scroll_fade_blurs().is_empty()
+            || !rt.paint.layer_drop_shadows().is_empty()
             || !rt.paint.backdrop_filters().is_empty()
             || !rt.paint.materials().is_empty()
             || rt.has_pending_frame_captures()

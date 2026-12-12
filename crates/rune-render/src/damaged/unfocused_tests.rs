@@ -49,6 +49,22 @@ fn unfocused_arm_scroll_primes_allocates_and_expires_after_2s_idle() {
     );
     assert!(st.unfocused_since().is_some());
 
+    // Even without `ActiveTrim`, an `ArmScroll` arriving after >= 2 s idle must expire the stale
+    // `PrimedUnfocused` state and re-prime (`PrimeDirect`), never immediately `Allocate`.
+    let mut stale = RetainedState::Cold;
+    stale.step_with_clock(RetainedEvent::WindowFocus { focused: false }, policy, || at(0));
+    assert_eq!(
+        stale.step_with_clock(RetainedEvent::ArmScroll { spec: s }, policy, || at(3_000)).0,
+        RetainedEffect::PrimeDirect
+    );
+    stale.step_with_clock(RetainedEvent::FinishDraw { partial: false }, policy, || at(3_016));
+    assert!(matches!(stale, RetainedState::PrimedUnfocused { .. }));
+    assert_eq!(
+        stale.step_with_clock(RetainedEvent::ArmScroll { spec: s }, policy, || at(63_000)).0,
+        RetainedEffect::PrimeDirect
+    );
+    assert!(matches!(stale, RetainedState::PrimingUnfocused { .. }));
+
     // Idle for < 2 s keeps `PrimedUnfocused`; idle >= 2 s reclaims back to `ColdUnfocused`.
     st.step_with_clock(RetainedEvent::ActiveTrim, policy, || at(5_031));
     assert!(matches!(st, RetainedState::PrimedUnfocused { .. }));

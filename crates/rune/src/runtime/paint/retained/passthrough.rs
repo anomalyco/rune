@@ -210,12 +210,15 @@ impl RuntimeCore {
     }
 
     /// Returns `true` when any eligible pass-through scrollport fallback in `bridge.frame_captures`
-    /// owns an overlay `scroll_chrome` that is still revealing/fading in during an active scroll
-    /// gesture, preserving pending `lazy_pose_arm` so `PoseOnly` arms on the first settled frame.
+    /// owns a vertical overlay `scroll_chrome` that is genuinely mid-reveal (active fade-in
+    /// animation, or certified `Phase::Hidden` transitioning on an active wheel/ease gesture) —
+    /// excluding permanently incompatible bars (2-axis `scroll-bar-x`, arrow buttons, user
+    /// `on_scroll_offset`, non-native styles) and settled hidden bars.
     fn passthrough_scrollport_scroll_chrome_revealing(
         &self,
         bridge: &crate::present::PresentBridge,
     ) -> bool {
+        let now = self.now_clock();
         for cap in &bridge.frame_captures {
             let CapturedLayer::Fallback { id, traits, .. } = cap else {
                 continue;
@@ -229,17 +232,68 @@ impl RuntimeCore {
                     .get()
                     .and_then(|c| c.retained_layer.as_deref())
                     .is_some_and(|s| s.id == *id);
-                if !matches_id || node.scroll.is_none() {
+                if !matches_id
+                    || node.scroll.is_none()
+                    || node.hidden()
+                    || node.inert()
+                    || self.subtree_exiting(idx)
+                    || node
+                        .handlers
+                        .get()
+                        .is_some_and(|h| h.on_scroll_offset.is_some())
+                {
                     continue;
                 }
-                let has_chrome = node
+                let Some(driver) = node
                     .cold
                     .get()
                     .and_then(|c| c.rare.get())
                     .and_then(|r| r.scroll_chrome.as_ref())
-                    .is_some();
-                if has_chrome && self.scroll_chrome_blocks_open(idx) {
-                    return true;
+                else {
+                    continue;
+                };
+                let Some(st) = self.scroll.scrolls.get(&node.id) else {
+                    continue;
+                };
+                if st.slack.height().abs() > 1e-5 {
+                    continue;
+                }
+                if let Some(outer_idx) = node.parent() {
+                    let mut permanent_block = false;
+                    for j in (outer_idx + 1)..self.tree.nodes.len() {
+                        if !self.is_descendant_of(j, outer_idx) {
+                            break;
+                        }
+                        let key = self.tree.nodes[j].key.as_deref();
+                        if (self.tree.nodes[j].parent() == Some(outer_idx)
+                            && key == Some("scroll-bar-x"))
+                            || matches!(key, Some("arrow-start" | "arrow-end"))
+                        {
+                            permanent_block = true;
+                            break;
+                        }
+                    }
+                    if permanent_block {
+                        continue;
+                    }
+                }
+                let animating = self.scroll_chrome_animating(idx);
+                let scrolling =
+                    st.mode.wheel().is_some() || self.scroll.wheel_active_phased(now);
+                if !animating && !scrolling {
+                    continue;
+                }
+                match driver.snapshot_vertical_native(now) {
+                    Some(_) if animating => return true,
+                    Some(snap) if !snap.visible && snap.overlay && scrolling => {
+                        let sp = &snap.spec;
+                        let len = sp.viewport_size[1] - sp.top_offset - 2.0 * sp.inset;
+                        if sp.max_scroll[1].max(0.0) > 0.5 && len >= sp.min_thumb {
+                            return true;
+                        }
+                    }
+                    None if animating => return true,
+                    _ => {}
                 }
             }
         }

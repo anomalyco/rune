@@ -119,16 +119,16 @@ fn plan_disjoint_from_pose_range_rejects_overlapping_enclosing_and_effects() {
 }
 
 #[test]
-fn has_ready_pose_targets_fails_closed_when_stationary_target_missing_or_out_of_bounds() {
+fn has_ready_pose_targets_fails_closed_when_stationary_target_or_pipeline_missing() {
     let fmt = wgpu::TextureFormat::Bgra8Unorm;
     let mut layers = Layers::default();
-    assert!(layers.has_ready_pose_targets(fmt, 0));
+    assert!(layers.has_ready_pose_targets(fmt, 0, true));
 
     // Stationary inline / skip layers need no offscreen target and pass while within `instance_count`.
     layers.plan.push(make_layer(2, 8));
     layers.planner.dispositions.push(Disposition::Inline);
-    assert!(layers.has_ready_pose_targets(fmt, 64));
-    assert!(!layers.has_ready_pose_targets(fmt, 8));
+    assert!(layers.has_ready_pose_targets(fmt, 64, true));
+    assert!(!layers.has_ready_pose_targets(fmt, 8, true));
 
     // Isolated `Disposition::Render` with missing/evicted target slot (`None`) fails closed.
     layers.planner.dispositions[0] = Disposition::Render {
@@ -136,5 +136,19 @@ fn has_ready_pose_targets_fails_closed_when_stationary_target_missing_or_out_of_
         cache: None,
     };
     layers.targets.push(None);
-    assert!(!layers.has_ready_pose_targets(fmt, 64));
+    assert!(!layers.has_ready_pose_targets(fmt, 64, false));
+    assert!(!layers.has_ready_pose_targets(fmt, 64, true));
+
+    // `Disposition::BlurAtlas` with cleared blur-atlas pipelines fails closed.
+    layers.planner.dispositions[0] = Disposition::BlurAtlas {
+        rect: [0.0, 0.0, 100.0, 40.0],
+    };
+    assert!(!layers.has_ready_pose_targets(fmt, 64, false));
+
+    // `slices_have_pose_incompatible_markers` rejects scroll-fade-blur markers before side tables clear.
+    let mut sfb_open: crate::Instance = bytemuck::Zeroable::zeroed();
+    sfb_open.params[1] = crate::KIND_LAYER;
+    sfb_open.params[3] = crate::LAYER_SCROLL_FADE_BLUR_PARAM;
+    assert!(super::slices_have_pose_incompatible_markers(&[sfb_open], &[], &[]));
+    assert!(!super::slices_have_pose_incompatible_markers(&[], &[], &[]));
 }

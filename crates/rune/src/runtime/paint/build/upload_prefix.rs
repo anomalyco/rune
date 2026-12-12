@@ -168,8 +168,8 @@ impl RuntimeCore {
         // When a second `build()` runs in the same frame before GPU upload (`uploaded_stream_gen`
         // is non-zero and still lags `active_stream_gen`), do NOT anchor `prev_stream_gen` to the
         // unsubmitted Pass #1 generation; emit `NoCandidate` cleanly instead of `StreamOrPaintMismatch`.
-        let active_submitted =
-            t.uploaded_stream_gen == 0 || t.active_stream_gen == t.uploaded_stream_gen;
+        let active_submitted = t.uploaded_stream_gen == 0
+            || (t.active_stream_gen == t.uploaded_stream_gen && t.active_len == t.uploaded_len);
         let active_valid =
             t.active_stream_gen != 0 && t.active_len == gpu_len && active_submitted;
         t.prev_paint = if active_valid && t.active_paint != 0 {
@@ -435,7 +435,9 @@ impl RuntimeCore {
             )
         } else if t.active_stream_gen != 0
             && t.active_len == pre_len
-            && (t.uploaded_stream_gen == 0 || t.active_stream_gen == t.uploaded_stream_gen)
+            && (t.uploaded_stream_gen == 0
+                || (t.active_stream_gen == t.uploaded_stream_gen
+                    && t.active_len == t.uploaded_len))
         {
             let base_paint = if t.active_paint != 0 {
                 t.active_paint
@@ -655,6 +657,9 @@ impl RuntimeCore {
             t.uploaded_paint = 0;
             t.uploaded_stream_gen = 0;
             t.uploaded_len = 0;
+            t.active_paint = 0;
+            t.active_stream_gen = 0;
+            t.active_len = 0;
         }
     }
 

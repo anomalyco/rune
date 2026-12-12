@@ -49,7 +49,10 @@ impl Renderer {
         if let Some(pose) = self.pose.as_deref_mut() {
             pose.last_submit = None;
         }
-        if !self.can_execute_pose_plan(&plan) || view.texture().mip_level_count() != 1 {
+        if !self.can_execute_pose_plan(&plan)
+            || !self.pose.as_deref().is_some_and(|p| p.targets_encoded)
+            || view.texture().mip_level_count() != 1
+        {
             return None;
         }
         rune_staging::track_encoder(encoder);
@@ -106,7 +109,7 @@ impl Renderer {
                 //    resident textures via `draw_layer_range` with 0 offscreen passes.
                 if !prefix.is_empty() {
                     if has_layers {
-                        let mut active = pass::ActivePass::borrowed(&mut pass)
+                        let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
                             .with_unscaled_viewport(unscaled_viewport);
                         self.draw_layer_range(
                             &mut active,
@@ -158,7 +161,7 @@ impl Renderer {
                 if plan.retained_end < plan.total_instances {
                     let suffix = plan.retained_end..plan.total_instances;
                     if has_layers {
-                        let mut active = pass::ActivePass::borrowed(&mut pass)
+                        let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
                             .with_unscaled_viewport(unscaled_viewport);
                         self.draw_layer_range(
                             &mut active,
@@ -247,6 +250,13 @@ impl Renderer {
         clear: [f32; 4],
         input: PoseArmInput<'_>,
     ) -> Option<ArmedPoseDraw> {
+        // Reject pose-incompatible scroll-fade/effect/backdrop markers BEFORE clearing side tables
+        // so scroll-fade-blur layers can never lose their side-table entry and silently degrade.
+        if super::slices_have_pose_incompatible_markers(input.prefix, input.retained, input.suffix)
+        {
+            self.disarm_pose();
+            return None;
+        }
         self.set_fade_stops(input.fade_stops);
         self.set_element_shaders(input.element_shaders);
         self.set_layer_masks(input.layer_masks);
@@ -269,6 +279,9 @@ impl Renderer {
             }
             if !self.layers.plan_is_empty() {
                 let _ = self.encode_layers_timed_inner(encoder, None, &mut |_, _| {});
+                if let Some(pose) = self.pose.as_deref_mut() {
+                    pose.targets_encoded = true;
+                }
             }
             if self.draw_pose_only(device, queue, encoder, view, clear, input.plan) {
                 let (atlas_epoch, binding_epoch) = self.pose_epochs();

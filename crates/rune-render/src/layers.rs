@@ -182,9 +182,15 @@ impl Layers {
         })
     }
 
-    /// Returns `true` when every planned stationary layer's GPU composite target/slot is resident
-    /// and ready to composite with zero offscreen passes on a `PoseOnly` frame.
-    pub(crate) fn has_ready_pose_targets(&self, format: wgpu::TextureFormat, instance_count: u32) -> bool {
+    /// Returns `true` when every planned stationary layer's GPU composite target, pipeline, bind
+    /// group, and (when `require_encoded` is set) recorded/submitted texture content is ready to
+    /// composite with zero offscreen passes on a `PoseOnly` frame.
+    pub(crate) fn has_ready_pose_targets(
+        &self,
+        format: wgpu::TextureFormat,
+        instance_count: u32,
+        require_encoded: bool,
+    ) -> bool {
         if self.plan.is_empty() {
             return true;
         }
@@ -192,14 +198,24 @@ impl Layers {
             return false;
         }
         let has_base_pipeline = self.pipelines.iter().any(|(f, _)| *f == format);
+        let content_ready = |sync: &encode::TargetEncodeSync| {
+            !require_encoded || sync.is_confirmed() || sync.has_unsubmitted()
+        };
         for (index, l) in self.plan.iter().enumerate() {
             if l.end >= instance_count {
                 return false;
             }
+            let blend_mode = if !l.blend_mode.is_normal() {
+                l.blend_mode
+            } else {
+                BlendMode::Normal
+            };
             match self.planner.dispositions[index] {
                 Disposition::Skip | Disposition::Inline => {}
                 Disposition::InlineCutout(slot) => {
-                    if self.cutout.is_none() || (slot as usize) >= self.inline_cutouts.len() {
+                    if self.cutout.as_ref().and_then(|c| c.get(format)).is_none()
+                        || (slot as usize) >= self.inline_cutouts.len()
+                    {
                         return false;
                     }
                 }
@@ -207,33 +223,57 @@ impl Layers {
                     let Some(t) = self.targets.get(index).and_then(Option::as_ref) else {
                         return false;
                     };
-                    if self.slabs.quad_slice(t.slab_slot.index()).is_none() {
+                    if self.slabs.quad_slice(t.slab_slot.index()).is_none()
+                        || !content_ready(&t.encode_sync)
+                    {
                         return false;
                     }
                     if l.drop_shadow.is_some() {
-                        if self.drop_shadow.get(index).is_none() {
+                        if self
+                            .drop_shadow
+                            .pipelines
+                            .as_ref()
+                            .and_then(|p| p.get_composite(format, blend_mode))
+                            .is_none()
+                            || self.drop_shadow.get(index).is_none()
+                        {
                             return false;
                         }
                     } else if l.motion_blur.is_some() {
-                        if self.motion_blur.is_none() {
+                        if self
+                            .motion_blur
+                            .as_ref()
+                            .and_then(|m| m.get(format, blend_mode))
+                            .is_none()
+                        {
                             return false;
                         }
                     } else if l.mask.is_some() {
-                        if self.mask.is_none() {
+                        if self
+                            .mask
+                            .as_ref()
+                            .and_then(|m| m.get(format, blend_mode))
+                            .is_none()
+                        {
                             return false;
                         }
                     } else if matches!(
                         l.turn,
                         Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
                     ) {
-                        if self.affine.is_none() {
+                        if self
+                            .affine
+                            .as_ref()
+                            .and_then(|a| a.get(format, blend_mode))
+                            .is_none()
+                        {
                             return false;
                         }
                     } else if !l.blend_mode.is_normal() {
                         if !self
                             .blend_pipelines
                             .iter()
-                            .any(|(f, m, _)| *f == format && *m == l.blend_mode)
+                            .any(|(f, m, _)| *f == format && *m == blend_mode)
                         {
                             return false;
                         }
@@ -249,16 +289,36 @@ impl Layers {
                         return false;
                     };
                     if al.tiles.is_empty()
-                        || al
-                            .tiles
-                            .iter()
-                            .any(|tile| self.slabs.quad_slice(tile.target.slab_slot.index()).is_none())
+                        || al.tiles.iter().any(|tile| {
+                            self.slabs.quad_slice(tile.target.slab_slot.index()).is_none()
+                                || !content_ready(&tile.target.encode_sync)
+                        })
                     {
                         return false;
                     }
                 }
                 Disposition::BlurAtlas { .. } => {
-                    if self.blur_atlas.lookup(index).is_none() {
+                    if self
+                        .blur_atlas
+                        .pipelines
+                        .as_ref()
+                        .and_then(|p| p.get_composite(format))
+                        .is_none()
+                    {
+                        return false;
+                    }
+                    let Some((page_idx, slot)) = self.blur_atlas.lookup(index) else {
+                        return false;
+                    };
+                    let Some(page) = self.blur_atlas.active_pages().get(page_idx) else {
+                        return false;
+                    };
+                    let Some(tile) = page.tiles.get(slot) else {
+                        return false;
+                    };
+                    if !content_ready(&page.encode_sync)
+                        || page.composite_bind_for(tile.source, None).is_none()
+                    {
                         return false;
                     }
                 }

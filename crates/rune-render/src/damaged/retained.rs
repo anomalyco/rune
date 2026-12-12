@@ -536,11 +536,18 @@ impl RetainedState {
                 return self.arm(spec, armed_pixels, false, policy);
             }
             RetainedEvent::ArmScroll { spec } => {
-                if self.unfocused_since().is_some() {
+                if let Some(since) = self.unfocused_since() {
                     if policy.exceeds_cap_for(spec.size, spec.format) {
                         return (RetainedEffect::None, self.release_preserving_focus());
                     }
                     let t = now();
+                    let expired =
+                        t.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER;
+                    if expired {
+                        let retired = self.release();
+                        *self = Self::PrimingUnfocused { spec, since: t };
+                        return (RetainedEffect::PrimeDirect, retired);
+                    }
                     match self {
                         Self::Behind { retained, unfocused_since, .. }
                         | Self::Current { retained, unfocused_since, .. }
@@ -774,5 +781,5 @@ impl RetainedState {
 #[path = "retained_tests.rs"]
 mod retained_tests;
 #[cfg(test)]
-#[path = "unfocused_scroll_tests.rs"]
-mod unfocused_scroll_tests;
+#[path = "unfocused_tests.rs"]
+mod unfocused_tests;

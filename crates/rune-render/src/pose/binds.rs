@@ -33,6 +33,7 @@ impl Renderer {
                     image_binds: Vec::new(),
                     glyph_binds: Vec::new(),
                     armed: None,
+                    targets_encoded: false,
                     staged: None,
                     chrome_resident: [None; POSE_MAX_CHROME_QUADS],
                     last_submit: None,
