@@ -6,6 +6,8 @@ mod decode;
 mod encode;
 #[cfg(test)]
 mod tests;
+#[allow(dead_code)]
+pub(crate) mod worker;
 
 use rune::Color;
 
@@ -34,6 +36,14 @@ pub(crate) const FLAG_GROWING: u32 = 1 << 0;
 /// normal browser `wasm32` render path to avoid duplicating geometry already stored in `pieces`).
 #[allow(dead_code)]
 pub(crate) const FLAG_INCLUDE_OPS: u32 = 1 << 1;
+/// `render_scene` flag: retain and reuse `SteadyMemory` inside the guest's 8-slot LRU cache
+/// keyed by `(FenceKey, font_epoch)` instead of round-tripping `SteadyMemory` over the wire.
+#[allow(dead_code)]
+pub(crate) const FLAG_USE_FENCE_SLOT: u32 = 1 << 2;
+/// `render_scene` flag: clear any existing guest `SteadyMemory` slot for `FenceKey` before
+/// running this growing build (used when a fence's source was rewritten rather than appended).
+#[allow(dead_code)]
+pub(crate) const FLAG_RESET_FENCE_SLOT: u32 = 1 << 3;
 /// `render_svg` flag: wrap the emitted SVG in the rounded surface card frame.
 #[allow(dead_code)]
 pub(crate) const FLAG_SVG_FRAMED: u32 = 1 << 0;

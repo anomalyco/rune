@@ -280,7 +280,7 @@ pub(crate) fn growing_fence(
 ) -> (Result<Rc<Scene>, MermaidError>, bool) {
     let src = src.trim_end_matches(['\r', '\n']);
     let font_epoch = rune::text::font_epoch();
-    let web_gen = crate::web_ready_generation();
+    let web_gen = crate::web_state::web_module_generation();
     let (prev, good_memory, good_src, last_good) = {
         let slot = fences_slot();
         let mut fences = slot.borrow_mut();
@@ -295,6 +295,93 @@ pub(crate) fn growing_fence(
             } => (prev, good_memory, good_src, last_good),
         }
     };
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    if !crate::wasm_host::is_ready() || crate::wasm_host::is_worker_mode() {
+        use crate::header::{HeaderKind, classify_header};
+        use crate::wasm_host::SceneDispatch;
+        use crate::web_state::JobKey;
+
+        let diagram_hint = match classify_header(src) {
+            HeaderKind::Empty => {
+                return store_fence_outcome(
+                    id,
+                    src,
+                    style,
+                    hover,
+                    font_epoch,
+                    web_gen,
+                    Err(MermaidError::Empty),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            HeaderKind::Unsupported(header) => {
+                return store_fence_outcome(
+                    id,
+                    src,
+                    style,
+                    hover,
+                    font_epoch,
+                    web_gen,
+                    Err(MermaidError::UnsupportedDiagram {
+                        header: header.to_owned(),
+                    }),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            HeaderKind::Supported(name) => name,
+        };
+        let lookup = Lookup::with_epoch(src, style, hover, true, font_epoch);
+        let reset_slot = prev.is_none();
+        let prev_mem = prev.as_ref().and_then(|p| p.as_deref());
+        match crate::wasm_host::render_scene_or_enqueue(
+            JobKey::Fence(id),
+            lookup.hash,
+            src,
+            style,
+            hover,
+            true,
+            Some(id),
+            reset_slot,
+            prev_mem,
+            font_epoch,
+            web_gen,
+            diagram_hint,
+        ) {
+            SceneDispatch::Pending => {
+                if let Some(good) = last_good
+                    && good_src.as_deref().is_some_and(|g| extends_lines(g, src))
+                {
+                    return (Ok(good), true);
+                }
+                return (Err(MermaidError::ModuleUnavailable), false);
+            }
+            SceneDispatch::Settled(res, next_mem) => {
+                let built = (res.map(Rc::new), next_mem.map(Rc::new));
+                cache_built(&lookup, &built);
+                return store_fence_outcome(
+                    id,
+                    src,
+                    style,
+                    hover,
+                    font_epoch,
+                    web_gen,
+                    built.0,
+                    built.1,
+                    good_memory,
+                    good_src,
+                    last_good,
+                );
+            }
+        }
+    }
+
     let pre = prev.is_some().then(|| Lookup::new(src, style, hover, true));
     let built = match prev {
         Some(prev) => build(src, style, hover, Some(prev)),
@@ -309,6 +396,34 @@ pub(crate) fn growing_fence(
         None => built,
     };
     let (result, memory) = built;
+    store_fence_outcome(
+        id,
+        src,
+        style,
+        hover,
+        font_epoch,
+        web_gen,
+        result,
+        memory,
+        good_memory,
+        good_src,
+        last_good,
+    )
+}
+
+fn store_fence_outcome(
+    id: FenceId,
+    src: &str,
+    style: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+    font_epoch: u64,
+    web_gen: u64,
+    result: Result<Rc<Scene>, MermaidError>,
+    memory: Option<Rc<SteadyMemory>>,
+    good_memory: Option<Rc<SteadyMemory>>,
+    good_src: Option<Box<str>>,
+    last_good: Option<Rc<Scene>>,
+) -> (Result<Rc<Scene>, MermaidError>, bool) {
     let (result, held, memory, good_src) = match result {
         Ok(scene) => (Ok(scene), false, memory, Some(src.into())),
         Err(err) => match last_good {
@@ -324,7 +439,7 @@ pub(crate) fn growing_fence(
     // A build reads the app's fonts and the browser module it was given: tag the slot with what
     // they are now, as the scene cache does, and drop a build they moved under mid-way.
     let post_epoch = rune::text::font_epoch();
-    let post_web = crate::web_ready_generation();
+    let post_web = crate::web_state::web_module_generation();
     if settled_epoch(font_epoch, post_epoch).is_some() && post_web == web_gen {
         let slot = fences_slot();
         let mut fences = slot.borrow_mut();
@@ -350,9 +465,80 @@ pub(crate) fn growing_fence(
     (result, held)
 }
 
+/// Applies a settled off-thread Worker layout for streaming fence `id` onto its active slot.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn apply_async_fence_result(
+    id: FenceId,
+    src: &str,
+    style: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+    font_epoch: u64,
+    module_gen: u64,
+    result: Result<Scene, MermaidError>,
+) {
+    if matches!(result, Err(MermaidError::ModuleUnavailable)) {
+        return;
+    }
+    let post_epoch = rune::text::font_epoch();
+    let post_web = crate::web_state::web_module_generation();
+    let Some(epoch) = settled_epoch(font_epoch, post_epoch) else {
+        return;
+    };
+    if post_web != module_gen {
+        return;
+    }
+    let built: (Result<Rc<Scene>, MermaidError>, Option<Rc<SteadyMemory>>) =
+        (result.map(Rc::new), None);
+    let lookup = Lookup::with_epoch(src, style, hover, true, epoch);
+    cache_built(&lookup, &built);
+
+    let slot = fences_slot();
+    let mut fences = slot.borrow_mut();
+    let Some(i) = fences.slots.iter().position(|s| {
+        s.matches(id, style, hover, font_epoch, module_gen)
+            || s.matches(id, style, hover, epoch, module_gen)
+    }) else {
+        return;
+    };
+    let (good_memory, good_src, last_good) = {
+        let s = &fences.slots[i];
+        (
+            s.memory.clone(),
+            s.good_src.clone(),
+            s.result.as_ref().ok().cloned(),
+        )
+    };
+    let (result, held, memory, good_src) = match built.0 {
+        Ok(scene) => (Ok(scene), false, None, Some(src.into())),
+        Err(err) => match last_good {
+            Some(good)
+                if err.recoverable()
+                    && good_src.as_deref().is_some_and(|g| extends_lines(g, src)) =>
+            {
+                (Ok(good), true, good_memory, good_src)
+            }
+            _ => (Err(err), false, None, None),
+        },
+    };
+    fences.store(
+        i,
+        src,
+        Kept {
+            result,
+            held,
+            memory,
+            good_src,
+        },
+        epoch,
+        post_web,
+    );
+}
+
 /// Drops what fence `id` held: its closing line arrived, its stream ended, or it unmounted.
 pub(crate) fn forget_fence(id: FenceId) {
     fences_slot().borrow_mut().forget(id);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::wasm_host::forget_fence(id);
 }
 
 #[cfg(test)]
@@ -422,7 +608,8 @@ mod tests {
         assert!(!held);
 
         let (drawn, held) = growing_fence(id(), "flowchart TD; A --> B", &style, None);
-        let scene = drawn.expect("completed 1-line diagram must render instead of freezing on Empty");
+        let scene =
+            drawn.expect("completed 1-line diagram must render instead of freezing on Empty");
         assert!(!held);
         assert!(scene.pieces.iter().any(|p| p.key == "n:A"));
         assert!(scene.pieces.iter().any(|p| p.key == "n:B"));
@@ -527,7 +714,12 @@ mod tests {
     fn a_rewrite_never_holds_the_old_drawing() {
         reset();
         let style = DiagramStyle::neutral(true);
-        drop(growing_fence(id(), "flowchart TD\n  A --> B\n", &style, None));
+        drop(growing_fence(
+            id(),
+            "flowchart TD\n  A --> B\n",
+            &style,
+            None,
+        ));
         inject_failure();
         let (result, held) = growing_fence(id(), "sequenceDiagram\n  X->>Y: hi\n", &style, None);
         assert!(
@@ -541,7 +733,12 @@ mod tests {
     fn a_configuration_change_starts_a_new_slot() {
         reset();
         let style = DiagramStyle::neutral(true);
-        drop(growing_fence(id(), "flowchart TD\n  A --> B\n", &style, None));
+        drop(growing_fence(
+            id(),
+            "flowchart TD\n  A --> B\n",
+            &style,
+            None,
+        ));
         let wide = DiagramStyle {
             max_width: 320.0,
             ..style
@@ -566,14 +763,29 @@ mod tests {
             offset: 0,
         };
         for i in 0..FENCE_LEN {
-            drop(growing_fence(fence(i), "flowchart TD\n  A --> B\n", &style, None));
+            drop(growing_fence(
+                fence(i),
+                "flowchart TD\n  A --> B\n",
+                &style,
+                None,
+            ));
         }
         assert_eq!(fences_slot().borrow().count(), FENCE_LEN);
 
         // Touch fence(0) so fence(1) becomes the LRU slot, then insert 4 more distinct fences.
-        drop(growing_fence(fence(0), "flowchart TD\n  A --> B\n", &style, None));
+        drop(growing_fence(
+            fence(0),
+            "flowchart TD\n  A --> B\n",
+            &style,
+            None,
+        ));
         for i in FENCE_LEN..(FENCE_LEN + 4) {
-            drop(growing_fence(fence(i), "flowchart TD\n  A --> B\n", &style, None));
+            drop(growing_fence(
+                fence(i),
+                "flowchart TD\n  A --> B\n",
+                &style,
+                None,
+            ));
             assert!(
                 fences_slot().borrow().count() <= FENCE_LEN,
                 "insertion must stay bounded at <= FENCE_LEN"
@@ -603,7 +815,11 @@ mod tests {
                 s.commit = if s.id == fence(0) { 100 } else { 1 };
             }
             fences.trim_unused_at(1 + FENCE_STALE + 1);
-            assert_eq!(fences.count(), 1, "fresh paused fence stays intact while stale ones sweep");
+            assert_eq!(
+                fences.count(),
+                1,
+                "fresh paused fence stays intact while stale ones sweep"
+            );
             assert_eq!(fences.slots[0].id, fence(0));
             assert!(fences.slots.capacity() <= 2);
         }

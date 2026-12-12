@@ -668,3 +668,289 @@ fn max_width_validation_and_steady_rank_cap_fail_closed() {
         Err(WireError::LimitExceeded)
     );
 }
+
+#[test]
+fn rw01_frame_codec_enforces_header_invariants_and_size_bounds() {
+    use super::worker::{
+        MAX_WORKER_INPUT_BYTES, MAX_WORKER_OUTPUT_BYTES, RW01_HEADER_BYTES, RW01_KIND_REPLY_ERR,
+        RW01_KIND_REPLY_OK, RW01_KIND_REQUEST, RW01_MAGIC, RW01_VERSION, decode_rw01_reply,
+        encode_rw01_request,
+    };
+
+    assert_eq!(MAX_WORKER_INPUT_BYTES, 256 * 1024);
+    assert_eq!(MAX_WORKER_OUTPUT_BYTES, 2 * 1024 * 1024);
+
+    // Request id 0 and oversized payloads > 256 KiB are rejected.
+    assert!(encode_rw01_request(0, b"hi").is_none());
+    let oversized = vec![0u8; MAX_WORKER_INPUT_BYTES + 1];
+    assert!(encode_rw01_request(1, &oversized).is_none());
+
+    let frame = encode_rw01_request(42, b"hello").expect("valid RW01 request");
+    assert_eq!(frame.len(), RW01_HEADER_BYTES + 5);
+    assert_eq!(&frame[..4], &RW01_MAGIC);
+    assert_eq!(frame[4], RW01_VERSION);
+    assert_eq!(frame[5], RW01_KIND_REQUEST);
+    assert_eq!(u16::from_le_bytes([frame[6], frame[7]]), 0);
+    assert_eq!(u32::from_le_bytes(frame[8..12].try_into().unwrap()), 42);
+    assert_eq!(u32::from_le_bytes(frame[12..16].try_into().unwrap()), 5);
+    assert_eq!(&frame[16..], b"hello");
+
+    // Reply framing round-trip + malformed header rejections.
+    let mut reply = frame.clone();
+    reply[5] = RW01_KIND_REPLY_OK;
+    assert_eq!(
+        decode_rw01_reply(&reply, MAX_WORKER_OUTPUT_BYTES),
+        Some((RW01_KIND_REPLY_OK, 42, b"hello".as_slice()))
+    );
+
+    let mut err_reply = reply.clone();
+    err_reply[5] = RW01_KIND_REPLY_ERR;
+    assert_eq!(
+        decode_rw01_reply(&err_reply, MAX_WORKER_OUTPUT_BYTES),
+        Some((RW01_KIND_REPLY_ERR, 42, b"hello".as_slice()))
+    );
+
+    // Reject request kind, bad magic, bad version, non-zero reserved, zero id, length mismatch, over cap.
+    assert!(decode_rw01_reply(&frame, MAX_WORKER_OUTPUT_BYTES).is_none());
+    let mut bad = reply.clone();
+    bad[0] = b'X';
+    assert!(decode_rw01_reply(&bad, MAX_WORKER_OUTPUT_BYTES).is_none());
+    let mut bad = reply.clone();
+    bad[4] = 2;
+    assert!(decode_rw01_reply(&bad, MAX_WORKER_OUTPUT_BYTES).is_none());
+    let mut bad = reply.clone();
+    bad[6] = 1;
+    assert!(decode_rw01_reply(&bad, MAX_WORKER_OUTPUT_BYTES).is_none());
+    let mut bad = reply.clone();
+    bad[8..12].copy_from_slice(&0u32.to_le_bytes());
+    assert!(decode_rw01_reply(&bad, MAX_WORKER_OUTPUT_BYTES).is_none());
+    assert!(decode_rw01_reply(&reply, 4).is_none());
+    let mut truncated = reply.clone();
+    truncated.pop();
+    assert!(decode_rw01_reply(&truncated, MAX_WORKER_OUTPUT_BYTES).is_none());
+}
+
+#[test]
+fn worker_rpc_requests_replies_and_compact_need_measures_round_trip() {
+    use super::worker::{
+        FenceKey, FontBits, MEASURE_ROLE_BALANCED, MEASURE_ROLE_LINES, MEASURE_ROLE_PLAIN,
+        MEASURE_ROLE_WRAP, MeasureAnswer, MeasureQuery, SpanKey, SuppliedMeasure, WorkerReply,
+        WorkerRequest, decode_worker_reply, decode_worker_request, encode_worker_reply,
+        encode_worker_request,
+    };
+    use super::{FLAG_GROWING, FLAG_USE_FENCE_SLOT};
+
+    let style = DiagramStyle::neutral(true);
+    let mut style_bytes = Vec::new();
+    encode_style_request(&style, None, None, &mut style_bytes).expect("encode style");
+
+    let font_bits = FontBits {
+        size: 13.0f32.to_bits(),
+        weight: 400.0f32.to_bits(),
+        line_height: 18.0f32.to_bits(),
+        italic: false,
+    };
+
+    let q_plain = MeasureQuery {
+        role: MEASURE_ROLE_PLAIN,
+        text: "Start".into(),
+        font: font_bits,
+        max_w_bits: None,
+        spans: Vec::new(),
+    };
+    let q_wrap = MeasureQuery {
+        role: MEASURE_ROLE_WRAP,
+        text: "call fetch() now".into(),
+        font: font_bits,
+        max_w_bits: Some(200.0f32.to_bits()),
+        spans: vec![SpanKey {
+            start: 5,
+            end: 12,
+            size: 12.0f32.to_bits(),
+        }],
+    };
+    let q_bal = MeasureQuery {
+        role: MEASURE_ROLE_BALANCED,
+        text: "Balanced multi word label".into(),
+        font: font_bits,
+        max_w_bits: Some(200.0f32.to_bits()),
+        spans: Vec::new(),
+    };
+    let q_lines = MeasureQuery {
+        role: MEASURE_ROLE_LINES,
+        text: "Line one\nLine two".into(),
+        font: font_bits,
+        max_w_bits: Some(180.0f32.to_bits()),
+        spans: Vec::new(),
+    };
+
+    let fence = FenceKey {
+        document: 99,
+        index: 2,
+        offset: 1024,
+    };
+    let requests = vec![
+        WorkerRequest::RenderScene {
+            flags: FLAG_GROWING | FLAG_USE_FENCE_SLOT,
+            font_epoch: 3,
+            fence: Some(fence),
+            src: "flowchart TD\n  A --> B".into(),
+            style_bytes: style_bytes.clone(),
+            supplied: Vec::new(),
+        },
+        WorkerRequest::RenderScene {
+            flags: FLAG_GROWING | FLAG_USE_FENCE_SLOT,
+            font_epoch: 3,
+            fence: Some(fence),
+            src: "flowchart TD\n  A --> B".into(),
+            style_bytes: style_bytes.clone(),
+            supplied: vec![
+                SuppliedMeasure {
+                    query: q_plain.clone(),
+                    answer: MeasureAnswer::Size {
+                        w: 36.5,
+                        h: 18.0,
+                        wrap: false,
+                    },
+                },
+                SuppliedMeasure {
+                    query: q_wrap.clone(),
+                    answer: MeasureAnswer::Size {
+                        w: 112.0,
+                        h: 18.0,
+                        wrap: false,
+                    },
+                },
+                SuppliedMeasure {
+                    query: q_bal.clone(),
+                    answer: MeasureAnswer::Size {
+                        w: 140.0,
+                        h: 36.0,
+                        wrap: true,
+                    },
+                },
+                SuppliedMeasure {
+                    query: q_lines.clone(),
+                    answer: MeasureAnswer::Lines(vec![(0..8, 13.0), (9..17, 31.0)]),
+                },
+            ],
+        },
+        WorkerRequest::RenderSvg {
+            flags: super::FLAG_SVG_FRAMED,
+            font_epoch: 3,
+            src: "flowchart TD\n  A --> B".into(),
+            style_bytes,
+            supplied: Vec::new(),
+        },
+        WorkerRequest::IsSupported {
+            max_items: 400,
+            src: "flowchart TD\n  A --> B".into(),
+        },
+        WorkerRequest::ForgetFence(fence),
+        WorkerRequest::ClearCache,
+        WorkerRequest::SupplyMeasures {
+            font_epoch: 4,
+            supplied: vec![SuppliedMeasure {
+                query: q_plain,
+                answer: MeasureAnswer::Size {
+                    w: 36.5,
+                    h: 18.0,
+                    wrap: false,
+                },
+            }],
+        },
+    ];
+
+    let mut buf = Vec::new();
+    for req in &requests {
+        encode_worker_request(req, &mut buf).expect("encode worker request");
+        assert_eq!(
+            decode_worker_request(&buf).expect("decode worker request"),
+            *req
+        );
+        // Trailing byte must fail closed.
+        buf.push(0);
+        assert_eq!(decode_worker_request(&buf), Err(WireError::TrailingBytes));
+    }
+
+    // Compact REPLY_NEED_MEASURES for 20 typical flowchart labels stays well under 2 KiB.
+    let twenty: Vec<MeasureQuery> = (0..20)
+        .map(|i| MeasureQuery {
+            role: MEASURE_ROLE_BALANCED,
+            text: format!("Service Node {i:02}"),
+            font: font_bits,
+            max_w_bits: Some(200.0f32.to_bits()),
+            spans: Vec::new(),
+        })
+        .collect();
+    let need_reply = WorkerReply::NeedMeasures(twenty);
+    encode_worker_reply(&need_reply, &mut buf).expect("encode need_measures");
+    assert!(
+        buf.len() < 2048,
+        "20-label REPLY_NEED_MEASURES must stay < 2 KiB (was {} bytes)",
+        buf.len()
+    );
+    assert_eq!(
+        decode_worker_reply(&buf).expect("decode need_measures"),
+        need_reply
+    );
+
+    for reply in [
+        WorkerReply::Scene(b"MD01\x02sample".to_vec()),
+        WorkerReply::Svg(b"MD01\x03<svg/>".to_vec()),
+        WorkerReply::Supported(true),
+        WorkerReply::Ack,
+    ] {
+        encode_worker_reply(&reply, &mut buf).expect("encode worker reply");
+        assert_eq!(
+            decode_worker_reply(&buf).expect("decode worker reply"),
+            reply
+        );
+    }
+
+    // Invalid font size (NaN), non-UTF-8 char-boundary span, and role/answer mismatch fail closed.
+    let bad_query = MeasureQuery {
+        role: MEASURE_ROLE_PLAIN,
+        text: "héllo".into(),
+        font: font_bits,
+        max_w_bits: None,
+        spans: vec![SpanKey {
+            start: 1,
+            end: 2, // inside 2-byte 'é'
+            size: 12.0f32.to_bits(),
+        }],
+    };
+    assert_eq!(
+        encode_worker_reply(&WorkerReply::NeedMeasures(vec![bad_query]), &mut buf),
+        Err(WireError::InvalidCodeRange)
+    );
+    let bad_nan = MeasureQuery {
+        role: MEASURE_ROLE_PLAIN,
+        text: "ok".into(),
+        font: FontBits {
+            size: f32::NAN.to_bits(),
+            ..font_bits
+        },
+        max_w_bits: None,
+        spans: Vec::new(),
+    };
+    assert_eq!(
+        encode_worker_reply(&WorkerReply::NeedMeasures(vec![bad_nan]), &mut buf),
+        Err(WireError::NonFiniteFloat)
+    );
+    let bad_role_answer = WorkerRequest::SupplyMeasures {
+        font_epoch: 1,
+        supplied: vec![SuppliedMeasure {
+            query: q_lines,
+            answer: MeasureAnswer::Size {
+                w: 10.0,
+                h: 10.0,
+                wrap: false,
+            },
+        }],
+    };
+    assert_eq!(
+        encode_worker_request(&bad_role_answer, &mut buf),
+        Err(WireError::InvalidTag)
+    );
+}

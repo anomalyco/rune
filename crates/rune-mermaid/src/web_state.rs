@@ -1,16 +1,19 @@
-//! Cross-platform web module configuration APIs and the explicit state machine governing lazy
-//! browser `mermaid.wasm` loading.
+//! Cross-platform web module configuration APIs and pure-Rust explicit state machines governing
+//! lazy browser `mermaid.wasm` loading, the off-thread `RW01` Blob Web Worker lifecycle, and the
+//! streaming latest-frontier request coalescer.
 //!
-//! Keeping the state machine, `\0asm` header check, and export/import validation in pure Rust
-//! (parameterized over the compiled module type `M`) lets native unit tests exercise every
-//! transition, stale-attempt guard, URL reconfiguration path, and binary check directly while
-//! `src/wasm_host.rs` supplies `M = js_sys::WebAssembly::Module` on `wasm32-unknown-unknown`.
+//! Keeping the module loader machine, worker lifecycle machine, coalescer, `\0asm` header check,
+//! and export/import ABI classifier in pure Rust lets native unit tests (`web_state_tests.rs`)
+//! exercise every transition, stale-attempt guard, `pagehide`/BFCache `pageshow` cycle, CSP
+//! fallback, and coalescing invariant directly while `wasm_host.rs` and `bridge.rs` drive the
+//! browser JS/WebAssembly APIs on `wasm32-unknown-unknown`.
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static READY_GENERATION: AtomicU64 = AtomicU64::new(0);
+static MODULE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Default URL from which browser `wasm32-unknown-unknown` builds fetch `mermaid.wasm`.
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
@@ -24,13 +27,42 @@ pub(crate) const MIN_WASM_BYTES: usize = 8;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const MAX_WASM_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum `RW01` request payload size sent to the Mermaid Web Worker (256 KiB).
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+pub(crate) const MAX_INPUT_BYTES: usize = 256 * 1024;
+
+/// Maximum `RW01` reply payload size accepted from the Mermaid Web Worker (2 MiB).
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+pub(crate) const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Per-request deadline in milliseconds before a runaway Worker layout is terminated.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+pub(crate) const REQUEST_DEADLINE_MS: i32 = 500;
+
+/// Startup deadline in milliseconds for inline Blob Web Worker instantiation.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+pub(crate) const INIT_DEADLINE_MS: i32 = 5_000;
+
+/// Maximum `REPLY_NEED_MEASURES` -> `OP_SUPPLY_AND_RENDER` round-trips per single diagram job.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+pub(crate) const MAX_MEASURE_ROUNDS: u8 = 8;
+
 /// WebAssembly binary magic header (`\0asm`).
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const WASM_MAGIC: [u8; 4] = *b"\0asm";
 
-/// Bitmask requiring all 6 exported functions (`bits 0..6`) plus exported `"memory"` (`bit 6`).
+/// Bitmask requiring the 6 base exported functions (`bits 0..6`) plus exported `"memory"` (`bit 6`).
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 7) - 1;
+
+/// Additional export bit identifying a zero-import Worker-capable guest (`handle_request`).
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) const WORKER_EXPORT_BIT: u32 = 1 << 7;
 
 /// Configures the URL from which browser `wasm32-unknown-unknown` builds fetch `mermaid.wasm`
 /// (defaults to `"mermaid.wasm"`). No-op on native and non-browser targets.
@@ -50,21 +82,27 @@ fn set_web_mermaid_url_inner(url: &str) {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn set_web_mermaid_url_inner(_url: &str) {}
 
-/// Returns a monotonic generation counter bumped when browser `wasm32-unknown-unknown` finishes
-/// fetching and compiling `mermaid.wasm` into a validated `WebAssembly.Module`. Always `0` on
-/// native and non-browser targets where diagram parsers and layout are statically compiled into
-/// the binary.
+/// Returns a monotonic generation counter bumped on browser `wasm32-unknown-unknown` when
+/// `mermaid.wasm` transitions readiness or an off-thread Web Worker finishes laying out a diagram.
+/// Always `0` on native and non-browser targets where diagram parsers and layout are statically
+/// compiled into the binary.
 ///
-/// Host caches can include this generation in their cache key (or compare it against their last
-/// observed generation after the callback registered via [`set_web_waker`] fires) to upgrade
-/// frames that initially fell back to plain code blocks.
+/// Host UI caches (such as `Markdown` memos) include this generation in their cache key so
+/// fallback code blocks upgrade in place once `mermaid.wasm` loads or a Worker layout settles.
 pub fn web_ready_generation() -> u64 {
     READY_GENERATION.load(Ordering::Acquire)
 }
 
+/// Internal module-epoch generation bumped only when `mermaid.wasm` itself loads, fails, or is
+/// reconfigured. Scene and fence caches key on this counter rather than [`web_ready_generation`]
+/// so completing one off-thread diagram never invalidates already-settled sibling diagrams.
+pub(crate) fn web_module_generation() -> u64 {
+    MODULE_GENERATION.load(Ordering::Acquire)
+}
+
 /// Registers a callback invoked on browser `wasm32-unknown-unknown` when `mermaid.wasm` finishes
-/// streaming-compiling and transitions to ready, so the host UI can schedule a redraw and upgrade
-/// fallback code blocks to rendered Mermaid diagrams. No-op on native and non-browser targets.
+/// streaming-compiling or an off-thread Web Worker layout completes, so the host UI can schedule a
+/// redraw and upgrade fallback code blocks to rendered Mermaid diagrams. No-op on native targets.
 pub fn set_web_waker(waker: impl Fn() + Send + Sync + 'static) {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::wasm_host::set_waker(Arc::new(waker));
@@ -74,6 +112,12 @@ pub fn set_web_waker(waker: impl Fn() + Send + Sync + 'static) {
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) fn bump_ready_generation() {
+    READY_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn bump_module_generation() {
+    MODULE_GENERATION.fetch_add(1, Ordering::AcqRel);
     READY_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -87,7 +131,7 @@ pub(crate) fn is_valid_wasm_header(prefix: &[u8], total_len: usize) -> bool {
         && prefix[..WASM_MAGIC.len()] == WASM_MAGIC
 }
 
-/// Returns the bit for one required export of `mermaid.wasm`, or `0` if unrelated.
+/// Returns the bit for one recognized export of `mermaid.wasm`, or `0` if unrelated.
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn required_export_bit(name: &str, kind: &str) -> u32 {
     match (name, kind) {
@@ -98,17 +142,48 @@ pub(crate) fn required_export_bit(name: &str, kind: &str) -> u32 {
         ("render_svg", "function") => 1 << 4,
         ("is_supported", "function") => 1 << 5,
         ("memory", "memory") => 1 << 6,
+        ("handle_request", "function") => WORKER_EXPORT_BIT,
         _ => 0,
     }
 }
 
-/// Whether the host supplies `(module, name, kind)` when instantiating `mermaid.wasm`.
+/// Whether the legacy main-thread host supplies `(module, name, kind)` when instantiating an
+/// older `mermaid.wasm` build that still imports synchronous measurement callbacks.
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn is_supported_import(module: &str, name: &str, kind: &str) -> bool {
     matches!(
         (module, name, kind),
         ("env", "measure_text" | "measure_lines", "function")
     )
+}
+
+/// Execution ABI detected for a validated `mermaid.wasm` binary.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModuleAbi {
+    /// Zero-import `mermaid.wasm` exporting `handle_request`; eligible for the off-thread `RW01`
+    /// Blob Web Worker (and main-thread synchronous fallback if CSP blocks `Worker`/`Blob`).
+    ZeroImportWorker,
+    /// Legacy `mermaid.wasm` importing `env.measure_text` / `env.measure_lines`; executed on the
+    /// main-thread host-import fallback for 100% backward compatibility.
+    LegacyImports,
+}
+
+/// Classifies a compiled `mermaid.wasm` binary from its export bitmask and import declarations,
+/// returning `None` if required exports are missing or any unexpected import is declared.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn classify_module_abi(
+    export_mask: u32,
+    import_count: usize,
+    all_imports_supported: bool,
+) -> Option<ModuleAbi> {
+    if (export_mask & ALL_EXPORTS_MASK) != ALL_EXPORTS_MASK {
+        return None;
+    }
+    if import_count == 0 {
+        return ((export_mask & WORKER_EXPORT_BIT) != 0).then_some(ModuleAbi::ZeroImportWorker);
+    }
+    all_imports_supported.then_some(ModuleAbi::LegacyImports)
 }
 
 /// Explicit lifecycle state for browser `mermaid.wasm` fetching and compilation.
@@ -145,8 +220,8 @@ pub(crate) enum ModuleEvent<M> {
 pub(crate) enum ModuleEffect {
     /// Spawn an async fetch + compile task for `(attempt, url)`.
     StartFetch { attempt: u64, url: String },
-    /// Clear any cached guest instance, bump [`web_ready_generation`], and invoke any registered
-    /// waker so host caches and fallback UI views refresh cleanly.
+    /// Clear cached instances/worker state, bump module + ready generations, and invoke any
+    /// registered waker so host caches and fallback UI views refresh cleanly.
     NotifyStateChanged,
 }
 
@@ -262,6 +337,241 @@ impl<M> ModuleMachine<M> {
         }
     }
 }
+
+/// Explicit lifecycle state for the off-thread `mermaid.wasm` `RW01` Blob Web Worker.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MermaidWorkerState {
+    /// No worker is running; a compiled zero-import module spawns one lazily on demand (including
+    /// after a BFCache `pagehide` -> `pageshow` restore or after a deadline/trap fault).
+    #[default]
+    Idle,
+    /// Inline `Blob` Web Worker spawned and instantiating `mermaid.wasm`; pending slots wait.
+    Starting { worker_id: u64 },
+    /// Worker instantiated zero-import `mermaid.wasm` cleanly and serves `RW01` frames off-thread.
+    Ready { worker_id: u64, instance_gen: u64 },
+    /// `Worker`/`Blob` unavailable (CSP/environment), init failed, or loaded module uses legacy
+    /// `env.measure_*` imports; run safely on the main-thread fallback.
+    Fallback,
+    /// Browser fired `pagehide`: Worker terminated and Blob URL revoked; stays quiet until
+    /// `pageshow` restores `Idle` for lazy respawn on the next request.
+    Suspended,
+    /// Deterministically disposed until [`MermaidWorkerEvent::Reset`].
+    Disposed,
+}
+
+/// Inputs to [`MermaidWorkerMachine::step`].
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MermaidWorkerEvent {
+    Start {
+        supports_worker: bool,
+        zero_import: bool,
+    },
+    Ready {
+        worker_id: u64,
+        instance_gen: u64,
+    },
+    InitFailed {
+        worker_id: u64,
+    },
+    Faulted {
+        worker_id: u64,
+    },
+    PageHide,
+    PageShow,
+    Dispose,
+    Reset,
+}
+
+/// Side effect returned by [`MermaidWorkerMachine::step`] for `bridge.rs` to execute outside any
+/// `RefCell` borrow.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MermaidWorkerEffect {
+    SpawnWorker { worker_id: u64 },
+    FlushQueued { worker_id: u64, instance_gen: u64 },
+    TerminateAndFallback { worker_id: u64 },
+    TerminateAndFault { worker_id: u64, instance_gen: u64 },
+    TerminateForPageHide { worker_id: u64 },
+    NotifyPageShow,
+    TerminateAndDispose { worker_id: u64 },
+    ClearPending,
+}
+
+/// Pure-Rust explicit state machine governing the `mermaid.wasm` Web Worker lifecycle.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Debug, Default)]
+pub(crate) struct MermaidWorkerMachine {
+    state: MermaidWorkerState,
+    next_worker_id: u64,
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(dead_code)]
+impl MermaidWorkerMachine {
+    pub(crate) fn state(&self) -> MermaidWorkerState {
+        self.state
+    }
+
+    pub(crate) fn is_worker_active(&self) -> bool {
+        matches!(
+            self.state,
+            MermaidWorkerState::Starting { .. } | MermaidWorkerState::Ready { .. }
+        )
+    }
+
+    pub(crate) fn is_fallback(&self) -> bool {
+        matches!(self.state, MermaidWorkerState::Fallback)
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        matches!(self.state, MermaidWorkerState::Suspended)
+    }
+
+    pub(crate) fn is_disposed(&self) -> bool {
+        matches!(self.state, MermaidWorkerState::Disposed)
+    }
+
+    pub(crate) fn ready_gen(&self) -> Option<u64> {
+        match self.state {
+            MermaidWorkerState::Ready { instance_gen, .. } => Some(instance_gen),
+            _ => None,
+        }
+    }
+
+    fn alloc_worker_id(&mut self) -> u64 {
+        self.next_worker_id = self.next_worker_id.wrapping_add(1).max(1);
+        self.next_worker_id
+    }
+
+    pub(crate) fn step(&mut self, event: MermaidWorkerEvent) -> Option<MermaidWorkerEffect> {
+        match event {
+            MermaidWorkerEvent::Start {
+                supports_worker,
+                zero_import,
+            } => match self.state {
+                MermaidWorkerState::Idle => {
+                    if supports_worker && zero_import {
+                        let worker_id = self.alloc_worker_id();
+                        self.state = MermaidWorkerState::Starting { worker_id };
+                        Some(MermaidWorkerEffect::SpawnWorker { worker_id })
+                    } else {
+                        self.state = MermaidWorkerState::Fallback;
+                        None
+                    }
+                }
+                MermaidWorkerState::Starting { .. }
+                | MermaidWorkerState::Ready { .. }
+                | MermaidWorkerState::Fallback
+                | MermaidWorkerState::Suspended
+                | MermaidWorkerState::Disposed => None,
+            },
+            MermaidWorkerEvent::Ready {
+                worker_id,
+                instance_gen,
+            } => match self.state {
+                MermaidWorkerState::Starting { worker_id: cur } if cur == worker_id => {
+                    self.state = MermaidWorkerState::Ready {
+                        worker_id,
+                        instance_gen,
+                    };
+                    Some(MermaidWorkerEffect::FlushQueued {
+                        worker_id,
+                        instance_gen,
+                    })
+                }
+                _ => None,
+            },
+            MermaidWorkerEvent::InitFailed { worker_id } => match self.state {
+                MermaidWorkerState::Starting { worker_id: cur } if cur == worker_id => {
+                    self.state = MermaidWorkerState::Fallback;
+                    Some(MermaidWorkerEffect::TerminateAndFallback { worker_id })
+                }
+                _ => None,
+            },
+            MermaidWorkerEvent::Faulted { worker_id } => match self.state {
+                MermaidWorkerState::Starting { worker_id: cur } if cur == worker_id => {
+                    self.state = MermaidWorkerState::Fallback;
+                    Some(MermaidWorkerEffect::TerminateAndFallback { worker_id })
+                }
+                MermaidWorkerState::Ready {
+                    worker_id: cur,
+                    instance_gen,
+                } if cur == worker_id => {
+                    self.state = MermaidWorkerState::Idle;
+                    Some(MermaidWorkerEffect::TerminateAndFault {
+                        worker_id,
+                        instance_gen,
+                    })
+                }
+                _ => None,
+            },
+            MermaidWorkerEvent::PageHide => match self.state {
+                MermaidWorkerState::Starting { worker_id }
+                | MermaidWorkerState::Ready { worker_id, .. } => {
+                    self.state = MermaidWorkerState::Suspended;
+                    Some(MermaidWorkerEffect::TerminateForPageHide { worker_id })
+                }
+                MermaidWorkerState::Idle => {
+                    self.state = MermaidWorkerState::Suspended;
+                    None
+                }
+                MermaidWorkerState::Fallback
+                | MermaidWorkerState::Suspended
+                | MermaidWorkerState::Disposed => None,
+            },
+            MermaidWorkerEvent::PageShow => match self.state {
+                MermaidWorkerState::Suspended => {
+                    self.state = MermaidWorkerState::Idle;
+                    Some(MermaidWorkerEffect::NotifyPageShow)
+                }
+                MermaidWorkerState::Idle
+                | MermaidWorkerState::Starting { .. }
+                | MermaidWorkerState::Ready { .. }
+                | MermaidWorkerState::Fallback
+                | MermaidWorkerState::Disposed => None,
+            },
+            MermaidWorkerEvent::Dispose => match self.state {
+                MermaidWorkerState::Starting { worker_id }
+                | MermaidWorkerState::Ready { worker_id, .. } => {
+                    self.state = MermaidWorkerState::Disposed;
+                    Some(MermaidWorkerEffect::TerminateAndDispose { worker_id })
+                }
+                MermaidWorkerState::Idle
+                | MermaidWorkerState::Fallback
+                | MermaidWorkerState::Suspended => {
+                    self.state = MermaidWorkerState::Disposed;
+                    Some(MermaidWorkerEffect::ClearPending)
+                }
+                MermaidWorkerState::Disposed => None,
+            },
+            MermaidWorkerEvent::Reset => match self.state {
+                MermaidWorkerState::Starting { worker_id }
+                | MermaidWorkerState::Ready { worker_id, .. } => {
+                    self.state = MermaidWorkerState::Idle;
+                    Some(MermaidWorkerEffect::TerminateAndDispose { worker_id })
+                }
+                MermaidWorkerState::Fallback
+                | MermaidWorkerState::Suspended
+                | MermaidWorkerState::Disposed => {
+                    self.state = MermaidWorkerState::Idle;
+                    Some(MermaidWorkerEffect::ClearPending)
+                }
+                MermaidWorkerState::Idle => None,
+            },
+        }
+    }
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(unused_imports)]
+pub(crate) use crate::coalesce::{
+    CompleteOutcome, JobKey, LatestCoalescer, MAX_COALESCER_SLOTS, SlotState, SubmitOutcome,
+};
 
 #[cfg(test)]
 #[path = "web_state_tests.rs"]
