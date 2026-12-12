@@ -465,6 +465,9 @@ struct MaterialState {
     continuous: bool,
     opacity: f32,
     tint_opacity: Option<f32>,
+    macos_material: Option<crate::MacVisualEffectMaterial>,
+    fade_x: Option<(f32, f32)>,
+    fade_y: Option<(f32, f32)>,
     zoom: f32,
     polls: u32,
     poll_changes: bool,
@@ -484,6 +487,9 @@ impl MaterialState {
             continuous: false,
             opacity: 1.0,
             tint_opacity: None,
+            macos_material: None,
+            fade_x: None,
+            fade_y: None,
             zoom: 1.0,
             polls: 0,
             poll_changes: false,
@@ -497,10 +503,19 @@ fn material_view(s: &MaterialState, cx: &mut Cx<MaterialState>) -> El {
     if !s.show {
         return root;
     }
-    let params = match s.tint_opacity {
-        Some(a) => crate::MaterialParams::new().tint_opacity(a),
-        None => crate::MaterialParams::new(),
-    };
+    let mut params = crate::MaterialParams::new();
+    if let Some(a) = s.tint_opacity {
+        params = params.tint_opacity(a);
+    }
+    if let Some(m) = s.macos_material {
+        params = params.macos_material(m);
+    }
+    if let Some((l, r)) = s.fade_x {
+        params = params.fade_x(l, r);
+    }
+    if let Some((t, b)) = s.fade_y {
+        params = params.fade_y(t, b);
+    }
     let primary_key = if s.alt_key { "mat-alt" } else { "mat-a" };
     let mut primary = el()
         .key(primary_key)
@@ -656,6 +671,27 @@ fn presented_tracks_static_system_materials_and_detects_every_change() {
         &mut presents,
         "params tint_opacity",
         |s| s.tint_opacity = Some(0.25),
+    );
+    assert_changed(
+        &mut rt,
+        &mut presented,
+        &mut presents,
+        "params macos_material",
+        |s| s.macos_material = Some(crate::MacVisualEffectMaterial::HudWindow),
+    );
+    assert_changed(
+        &mut rt,
+        &mut presented,
+        &mut presents,
+        "params fade_x",
+        |s| s.fade_x = Some((1.0, 0.0)),
+    );
+    assert_changed(
+        &mut rt,
+        &mut presented,
+        &mut presents,
+        "params fade_y",
+        |s| s.fade_y = Some((0.0, 1.0)),
     );
     assert_changed(
         &mut rt,
