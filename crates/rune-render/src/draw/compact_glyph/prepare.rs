@@ -49,36 +49,38 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn reset_compact_glyphs_to_inactive(&mut self) {
-        self.apply_compact_lifecycle(CompactLifecycleEvent::ResetToInactive);
-    }
+    pub(crate) fn reset_compact_glyphs_to_inactive(&mut self) { self.apply_compact_lifecycle(CompactLifecycleEvent::ResetToInactive); }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reap_compact_glyph_workers(&mut self) {
-        self.compact_glyph_draining.reap_finished();
-    }
+    pub(crate) fn reap_compact_glyph_workers(&mut self) { self.compact_glyph_draining.reap_finished(); }
 
     #[inline]
     pub(crate) fn compact_glyphs_allowed(&self) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
-        if !self.compact_glyphs_enabled {
-            return false;
-        }
+        if !self.compact_glyphs_enabled { return false; }
         self.vertex_entry == "vs" && !self.compact_glyphs.is_unsupported()
     }
 
     #[inline]
     pub(crate) fn compact_lcd_wanted(&self) -> bool {
         #[cfg(feature = "frame-profile")]
-        if crate::pinned_forced() == Some(false) {
-            return false;
-        }
+        if crate::pinned_forced() == Some(false) { return false; }
         self.lcd_frame && self.lcd.uber().is_some() && self.compact_glyphs_allowed()
     }
 
-    pub(crate) fn forget_compact_glyphs(&mut self) {
-        if let Some(cg) = self.compact_glyphs.active_mut() {
-            cg.forget();
+    pub(crate) fn forget_compact_glyphs(&mut self) { if let Some(cg) = self.compact_glyphs.active_mut() { cg.forget(); } }
+
+    /// Builds (and caches in `DevicePipelineCache` unless bypassed via `without_pipeline_cache`)
+    /// the `24 B` compact gray-glyph pipeline for this renderer's primary and layer formats so
+    /// browser WebGPU async warming pre-compiles `glyph_compact.wgsl` before Frame 1 text runs.
+    #[doc(hidden)]
+    pub fn prewarm_compact_glyph_pipeline(&self, device: &wgpu::Device) {
+        if !self.compact_glyphs_allowed() || !supports_compact_glyphs(device) { return; }
+        let mut base = super::pipeline::get_or_build_base(device, self.uber_key, &self.bind_layout);
+        let _ = super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, self.format);
+        let layer_fmt = self.layer_format();
+        if layer_fmt != self.format {
+            let _ = super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, layer_fmt);
         }
     }
 

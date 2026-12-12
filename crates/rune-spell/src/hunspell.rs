@@ -6,6 +6,7 @@
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 use std::borrow::Cow;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +35,11 @@ pub(crate) fn misspelled_with(
         {
             continue;
         }
-        for (at, word) in chunk.split_word_bound_indices() {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let words = chunk.split_word_bound_indices();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let words = web_word_bound_indices(chunk);
+        for (at, word) in words {
             if !checked(word) {
                 continue;
             }
@@ -54,6 +59,60 @@ pub(crate) fn misspelled(dicts: &[&spellbook::Dictionary], text: &str) -> Vec<(u
         return Vec::new();
     }
     misspelled_with(text, |word| dicts.iter().any(|d| d.check(word)))
+}
+
+/// Zero-allocation word-token scanner for browser `wasm32` that avoids linking
+/// `unicode-segmentation` while preserving UAX #29 WB5–WB10 boundaries for words filtered by
+/// [`checked`]: alphanumeric runs stay glued (so `abc123` is rejected as one token) and a single
+/// internal apostrophe/dot/colon/middle-dot joins adjacent alphanumeric runs (so `don't` stays
+/// intact while `'hello'` strips outer quotes and `foo.bar` / `foo:bar` stay glued and rejected).
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn web_word_bound_indices(chunk: &str) -> WebWords<'_> {
+    WebWords { text: chunk, offset: 0 }
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct WebWords<'a> {
+    text: &'a str,
+    offset: usize,
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+impl<'a> Iterator for WebWords<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rest = &self.text[self.offset..];
+        let mut chars = rest.char_indices().peekable();
+        let start = loop {
+            let (i, ch) = chars.next()?;
+            if ch.is_alphanumeric() {
+                break i;
+            }
+        };
+        let mut end = start + rest[start..].chars().next().map_or(0, char::len_utf8);
+        while let Some(&(i, ch)) = chars.peek() {
+            if ch.is_alphanumeric() {
+                chars.next();
+                end = i + ch.len_utf8();
+            } else if matches!(ch, '\'' | '\u{2019}' | '.' | ':' | '\u{00B7}' | '\u{2027}') {
+                chars.next();
+                if let Some(&(_, next_ch)) = chars.peek()
+                    && next_ch.is_alphanumeric()
+                {
+                    end = i + ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let abs_start = self.offset + start;
+        let abs_end = self.offset + end;
+        self.offset = abs_end;
+        Some((abs_start, &self.text[abs_start..abs_end]))
+    }
 }
 
 /// A word worth checking: letters (an apostrophe inside), at least two, no digits, and no

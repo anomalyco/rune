@@ -288,9 +288,88 @@ thread_local! {
     static HINTERS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Browser `wasm32` hinting policy: never references `Engine::Auto` / `Engine::AutoFallback`
+/// so the FreeType auto-hinter (~340 KiB) stays dead code in web builds. Uses `Engine::Interpreter`
+/// for hinted TrueType (`glyf` with `fpgm`/`prep`) and returns `None` (unhinted outlines) for
+/// `HintKind::Auto`, CFF/CFF2, or unhinted WOFF2 fonts.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+fn web_hinting_options(
+    kind: HintKind,
+    format: Option<skrifa::outline::OutlineGlyphFormat>,
+    prefer_interpreter: bool,
+) -> Option<skrifa::outline::HintingOptions> {
+    use skrifa::outline::{Engine, HintingOptions, OutlineGlyphFormat, SmoothMode, Target};
+    if format != Some(OutlineGlyphFormat::Glyf) || !prefer_interpreter {
+        return None;
+    }
+    match kind {
+        HintKind::TrueType => Some(HintingOptions {
+            engine: Engine::Interpreter,
+            target: Target::Smooth {
+                mode: SmoothMode::Lcd,
+                symmetric_rendering: true,
+                preserve_linear_metrics: true,
+            },
+        }),
+        HintKind::Vertical => Some(HintingOptions {
+            engine: Engine::Interpreter,
+            target: Target::Smooth {
+                mode: SmoothMode::Normal,
+                symmetric_rendering: true,
+                preserve_linear_metrics: true,
+            },
+        }),
+        HintKind::Auto => None,
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn hinting_options(
+    kind: HintKind,
+    _outlines: &skrifa::outline::OutlineGlyphCollection<'_>,
+) -> Option<skrifa::outline::HintingOptions> {
+    use skrifa::outline::{Engine, HintingOptions, SmoothMode, Target};
+    Some(match kind {
+        HintKind::TrueType => HintingOptions {
+            engine: Engine::AutoFallback,
+            target: Target::Smooth {
+                mode: SmoothMode::Lcd,
+                symmetric_rendering: true,
+                preserve_linear_metrics: true,
+            },
+        },
+        HintKind::Vertical => HintingOptions {
+            engine: Engine::Interpreter,
+            target: Target::Smooth {
+                mode: SmoothMode::Normal,
+                symmetric_rendering: true,
+                preserve_linear_metrics: true,
+            },
+        },
+        HintKind::Auto => HintingOptions {
+            engine: Engine::Auto(None),
+            target: Target::Smooth {
+                mode: SmoothMode::Light,
+                symmetric_rendering: true,
+                preserve_linear_metrics: true,
+            },
+        },
+    })
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn hinting_options(
+    kind: HintKind,
+    outlines: &skrifa::outline::OutlineGlyphCollection<'_>,
+) -> Option<skrifa::outline::HintingOptions> {
+    web_hinting_options(kind, outlines.format(), outlines.prefer_interpreter())
+}
+
 /// `glyph`'s outline at `ppem` px, y up, hinted with `kind`: FreeType's light autohint
 /// (`Auto`), the TrueType v40 interpreter vertically only (`Vertical`), or full smooth LCD-target
-/// hinting (`TrueType`). `id` names the font (its blob's id): the hinting instance is kept under it.
+/// hinting (`TrueType`). On browser `wasm32`, falls back to `Engine::Interpreter` for hinted
+/// TrueType or unhinted outlines for CFF/unhinted fonts and `Auto`. `id` names the font (its
+/// blob's id): the hinting instance is kept under it.
 #[allow(clippy::too_many_arguments)]
 fn skrifa_hinted_into(
     font: &skrifa::FontRef<'_>,
@@ -303,9 +382,23 @@ fn skrifa_hinted_into(
     commands: &mut Vec<zeno::Command>,
     location: &mut Vec<skrifa::instance::NormalizedCoord>,
 ) -> Option<()> {
-    use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, SmoothMode, Target};
+    use skrifa::outline::{DrawSettings, HintingInstance};
     let outlines = font.outline_glyphs();
     let g = outlines.get(skrifa::GlyphId::new(glyph as u32))?;
+    let Some(options) = hinting_options(kind, &outlines) else {
+        location.clear();
+        location.extend(coords.iter().map(|&c| skrifa::instance::NormalizedCoord::from_bits(c)));
+        let mut pen = Pen(commands);
+        g.draw(
+            DrawSettings::unhinted(
+                skrifa::instance::Size::new(ppem),
+                skrifa::instance::LocationRef::new(location),
+            ),
+            &mut pen,
+        )
+        .ok()?;
+        return Some(());
+    };
     let ppem_bits = ppem.to_bits();
     HINTERS.with_borrow_mut(|kept| {
         // Hit first: compare in place; only a miss copies `coords` into a new key.
@@ -324,11 +417,6 @@ fn skrifa_hinted_into(
                 };
                 location.clear();
                 location.extend(coords.iter().map(|&c| skrifa::instance::NormalizedCoord::from_bits(c)));
-                let options = match kind {
-                    HintKind::TrueType => HintingOptions { engine: Engine::AutoFallback, target: Target::Smooth { mode: SmoothMode::Lcd, symmetric_rendering: true, preserve_linear_metrics: true } },
-                    HintKind::Vertical => HintingOptions { engine: Engine::Interpreter, target: Target::Smooth { mode: SmoothMode::Normal, symmetric_rendering: true, preserve_linear_metrics: true } },
-                    HintKind::Auto => HintingOptions { engine: Engine::Auto(None), target: Target::Smooth { mode: SmoothMode::Light, symmetric_rendering: true, preserve_linear_metrics: true } },
-                };
                 let instance = HintingInstance::new(&outlines, skrifa::instance::Size::new(ppem), skrifa::instance::LocationRef::new(location), options).ok()?;
                 #[cfg(test)]
                 HINTERS_MADE.set(HINTERS_MADE.get() + 1);
