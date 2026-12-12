@@ -391,6 +391,7 @@ function resolveAutomation(opt = false) {
 }
 
 let nextBridgeId = 1;
+const handledPastes = new WeakSet();
 
 function syncEmbeddedMirrorBox(h) {
     if (!h.embedded || h.page || !h.canvas.parentElement) return;
@@ -1158,6 +1159,77 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         }
         passwordInput(event, password, h.key, send);
     });
+    const isInsideNode = (root, target) => {
+        if (!root || !target) return false;
+        if (target === root) return true;
+        if (typeof root.contains === 'function') {
+            try { if (root.contains(target)) return true; } catch {}
+        }
+        let cur = target.parentNode ?? target.parentElement;
+        while (cur) {
+            if (cur === root) return true;
+            cur = cur.parentNode ?? cur.parentElement;
+        }
+        return false;
+    };
+    const isEditableElement = target => {
+        const el = target?.nodeType === 3 ? (target.parentElement ?? target.parentNode) : target;
+        if (!el) return false;
+        if (el === textarea || el === input || el === password || el._autoTextbox) return true;
+        const tag = el.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return true;
+        let cur = el;
+        while (cur && cur !== document) {
+            if (cur.isContentEditable) return true;
+            const ce = cur.getAttribute?.('contenteditable');
+            if (ce !== null && ce !== undefined) return String(ce).toLowerCase() !== 'false';
+            cur = cur.parentElement ?? cur.parentNode;
+        }
+        return false;
+    };
+    const deliverPaste = (event, isSecure) => {
+        if (event.defaultPrevented || handledPastes.has(event)) return;
+        // Suppress Linux middle-click primary-selection paste into the hidden IME field while
+        // middle-click autoscroll is active or unwinding from its triggering/cancelling click.
+        if (h.autoscroll || h.suppressMiddlePaste) {
+            handledPastes.add(event);
+            event.preventDefault();
+            return;
+        }
+        handledPastes.add(event);
+        event.preventDefault();
+        const data = event.clipboardData;
+        h.image = !isSecure ? findClipboardImageFile(data?.items, data?.files) : undefined;
+        // Files go only to non-secure text fields: a password field takes text alone.
+        const files = !isSecure ? offerFiles(clipboardFiles(data)) : [];
+        try {
+            send({ kind: 'paste', text: data?.getData('text/plain') ?? '', html: !isSecure ? data?.getData('text/html') ?? '' : '', image: !!h.image, files }, () => settleFiles(files));
+        } finally {
+            if (h.syncing) queueMicrotask(() => { h.image = undefined; });
+            else h.image = undefined;
+        }
+    };
+    const ownsAppImePaste = target => {
+        const active = activeElementIn(h);
+        if (active && active !== textarea && isEditableElement(active)) return false;
+        if (isInsideNode(a11y, target)) return true;
+        const activeOwned = active === textarea
+            || active === canvas
+            || isInsideNode(a11y, active)
+            || (!embedded && !h.clickThroughEmpty && !h.preserveHostFocus
+                && (active === document.body || active === document.documentElement || !active));
+        if (isInsideNode(canvas, target) || (h.pick && isInsideNode(h.pick, target))) return activeOwned;
+        if (target === document.body || target === document.documentElement || target === document) return activeOwned;
+        return false;
+    };
+    const handleAppImePaste = event => {
+        if (h.disposed || event.defaultPrevented || handledPastes.has(event)) return;
+        if (!isAppImeField(h.field)) return;
+        const target = rawTarget(event);
+        if (isEditableElement(target)) return;
+        if (!ownsAppImePaste(target)) return;
+        deliverPaste(event, false);
+    };
     for (const field of [textarea, input, password]) {
         const isSecure = field === password;
         for (const ev of ['pointerdown', 'mousedown', 'auxclick']) {
@@ -1172,22 +1244,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             // Suppress Linux middle-click primary-selection paste into the hidden IME field while
             // middle-click autoscroll is active or unwinding from its triggering/cancelling click.
             if (h.autoscroll || h.suppressMiddlePaste) {
+                handledPastes.add(event);
                 event.preventDefault();
                 return;
             }
             // Only a paste into a Rune field or active app-IME proxy is Rune's; the browser keeps the rest.
             if ((!h.key && !isAppImeField(field)) || field !== h.field) return;
-            event.preventDefault();
-            const data = event.clipboardData;
-            h.image = !isSecure ? findClipboardImageFile(data?.items, data?.files) : undefined;
-            // Files go only to non-secure text fields: a password field takes text alone.
-            const files = !isSecure ? offerFiles(clipboardFiles(data)) : [];
-            try {
-                send({ kind: 'paste', text: data?.getData('text/plain') ?? '', html: !isSecure ? data?.getData('text/html') ?? '' : '', image: !!h.image, files }, () => settleFiles(files));
-            } finally {
-                if (h.syncing) queueMicrotask(() => { h.image = undefined; });
-                else h.image = undefined;
-            }
+            deliverPaste(event, isSecure);
         });
         listen(field, 'beforeinput', event => {
             if ((h.autoscroll || h.suppressMiddlePaste)
@@ -1357,6 +1420,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(field, 'blur', event => { if (isTempClipboard(event)) return; h.shift = false; onFieldLostFocus(event); });
         listen(field, 'focusout', onFieldLostFocus);
     }
+    // In app-IME apps (`isAppImeField(h.field)`), `keydown` leaves Cmd/Ctrl+V un-prevented so the
+    // browser fires a native `paste` event. When a DOM selection is active (for example on a
+    // mirrored a11y `<button>` or `<p>`), browsers target that `paste` event at the selection's
+    // container rather than the hidden textarea; catch those non-editable pastes on `a11y` and
+    // `document` through the shared delivery path while leaving native inputs and other islands alone.
+    listen(a11y, 'paste', handleAppImePaste);
+    listen(document, 'paste', handleAppImePaste);
     // Synchronous copy support for read-only `El::selectable` selections (`Edit › Copy` / ⌘C).
     listen(document, 'copy', event => {
         if (event.target?.hasAttribute?.('data-rune-clipboard')) return;
@@ -1807,7 +1877,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 if ((tag === 'BUTTON' || tag === 'A') && (event.key === 'Enter' || event.key === ' ') && !event.ctrlKey && !event.metaKey && !event.altKey) return;
                 const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
                 const nav = ['Escape', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+                if (isAppImeField(h.field) && ((chord && event.key.toLowerCase() === 'v') || (event.shiftKey && event.key === 'Insert'))) {
+                    clearMiddlePasteSuppression(h);
+                }
                 if (!chord && !nav.includes(event.key)) return;
+                if (isAppImeField(h.field) && chord && event.key.toLowerCase() === 'v') return;
                 const browser = browserShortcut(event, false);
                 if (!browser) event.preventDefault();
                 h.keyUsed = false;

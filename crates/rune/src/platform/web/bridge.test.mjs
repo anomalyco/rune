@@ -10842,3 +10842,311 @@ test('preserveHostFocus retains pendingHostTabDir past microtasks, skips mirror 
         bridge.destroy(h);
     }
 });
+
+test('appIme paste targeting an a11y mirror button or text node delivers text, html, image, and files once without double-delivery (#6652)', async () => {
+    const { doc, body, canvas, events, h } = setup();
+    try {
+        canvas.focus();
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        assert.equal(doc.activeElement, h.textarea);
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/cell', r: [10, 10, 120, 32], t: 'Selected cell' },
+        ]));
+        const btn = h.a11yNodes.get('button:#0/cell');
+        assert.ok(btn, 'a11y mirror button mounted');
+        events.length = 0;
+
+        // 1. Ctrl+V on hidden textarea stays un-prevented; subsequent paste targeting the a11y
+        //    mirror button (and bubbling to document) delivers once with text, html, image, and files.
+        assert.equal(dispatchKeydown(h.textarea, { key: 'v', code: 'KeyV', ctrlKey: true }), false);
+        assert.deepEqual(events, []);
+
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+        const imgFile = {
+            name: 'clip.png',
+            type: 'image/png',
+            size: pngBytes.length,
+            arrayBuffer: async () => pngBytes.buffer.slice(0),
+        };
+        const makePasteEvent = (target, text, html = '', files = [], items = []) => {
+            let prevented = false;
+            const ev = {
+                type: 'paste',
+                target,
+                clipboardData: {
+                    getData(mime) {
+                        if (mime === 'text/plain') return text;
+                        if (mime === 'text/html') return html;
+                        return '';
+                    },
+                    items,
+                    files,
+                },
+                preventDefault() { prevented = true; },
+            };
+            return { ev, isPrevented: () => prevented };
+        };
+
+        // Simulate bubbling from a11y -> document with a fake preventDefault that does not toggle
+        // `defaultPrevented`, verifying both WeakSet dedup and exact single delivery.
+        const origEventsLen = events.length;
+        const { ev: btnPaste, isPrevented: btnPrevented } = makePasteEvent(
+            btn,
+            'replacement',
+            '<b>replacement</b>',
+            [imgFile],
+            [{ kind: 'file', type: 'image/png', getAsFile: () => imgFile }],
+        );
+        h.a11y.dispatchEvent(btnPaste);
+        doc.dispatchEvent(btnPaste);
+        assert.equal(btnPrevented(), true);
+        assert.equal(events.length - origEventsLen, 1, 'paste bubbling from a11y to document must deliver once');
+        assert.equal(events[0].kind, 'paste');
+        assert.equal(events[0].text, 'replacement');
+        assert.equal(events[0].html, '<b>replacement</b>');
+        assert.equal(events[0].image, true);
+        assert.equal(events[0].files.length, 1);
+        assert.equal(events[0].files[0].name, 'clip.png');
+        events.length = 0;
+
+        // 2. Text node inside an a11y mirror button also resolves through the same path.
+        const textNode = Object.assign(doc.createTextNode('Selected cell'), { nodeType: 3 });
+        btn.append(textNode);
+        const { ev: textPaste, isPrevented: textPrevented } = makePasteEvent(textNode, 'from text node');
+        h.a11y.dispatchEvent(textPaste);
+        doc.dispatchEvent(textPaste);
+        assert.equal(textPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'from text node', html: '', image: false, files: [] }]);
+        events.length = 0;
+
+        // 3. Normal paste targeting h.textarea directly and bubbling to document delivers once (no double-delivery).
+        const { ev: fieldPaste, isPrevented: fieldPrevented } = makePasteEvent(h.textarea, 'direct textarea');
+        h.textarea.dispatchEvent(fieldPaste);
+        doc.dispatchEvent(fieldPaste);
+        assert.equal(fieldPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'direct textarea', html: '', image: false, files: [] }]);
+        events.length = 0;
+
+        // 4. Paste targeting document.body or canvas while h.textarea holds appIme focus delivers via document.
+        const { ev: bodyPaste, isPrevented: bodyPrevented } = makePasteEvent(body, 'body fallback');
+        doc.dispatchEvent(bodyPaste);
+        assert.equal(bodyPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'body fallback', html: '', image: false, files: [] }]);
+        events.length = 0;
+
+        // 5. Paste when DOM focus itself sits on the a11y mirror button still delivers once.
+        doc.activeElement = btn;
+        const { ev: focusedBtnPaste, isPrevented: focusedBtnPrevented } = makePasteEvent(btn, 'focused button');
+        h.a11y.dispatchEvent(focusedBtnPaste);
+        doc.dispatchEvent(focusedBtnPaste);
+        assert.equal(focusedBtnPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'focused button', html: '', image: false, files: [] }]);
+        events.length = 0;
+
+        // 6. Autoscroll and suppressMiddlePaste prevent default and drop mirror pastes; Ctrl+V clears suppression.
+        doc.activeElement = h.textarea;
+        bridge.syncAutoscroll(h, true);
+        const { ev: autoPaste, isPrevented: autoPrevented } = makePasteEvent(btn, 'dropped autoscroll');
+        h.a11y.dispatchEvent(autoPaste);
+        doc.dispatchEvent(autoPaste);
+        assert.equal(autoPrevented(), true);
+        assert.deepEqual(events, []);
+
+        bridge.syncAutoscroll(h, false);
+        assert.equal(h.suppressMiddlePaste, true);
+        const { ev: midPaste, isPrevented: midPrevented } = makePasteEvent(btn, 'dropped middle paste');
+        h.a11y.dispatchEvent(midPaste);
+        doc.dispatchEvent(midPaste);
+        assert.equal(midPrevented(), true);
+        assert.deepEqual(events, []);
+
+        assert.equal(dispatchKeydown(h.textarea, { key: 'v', code: 'KeyV', ctrlKey: true }), false);
+        assert.equal(h.suppressMiddlePaste, false);
+        const { ev: afterClear, isPrevented: afterClearPrevented } = makePasteEvent(btn, 'after ctrl+v');
+        h.a11y.dispatchEvent(afterClear);
+        assert.equal(afterClearPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'after ctrl+v', html: '', image: false, files: [] }]);
+        events.length = 0;
+
+        // 7. Native host inputs, textareas, and contenteditable elements are never hijacked even while appIme is active.
+        const hostInput = doc.createElement('input');
+        const hostTextarea = doc.createElement('textarea');
+        const hostEditable = doc.createElement('div');
+        hostEditable.setAttribute('contenteditable', 'true');
+        const hostEditableChild = doc.createElement('span');
+        hostEditable.append(hostEditableChild);
+        body.append(hostInput, hostTextarea, hostEditable);
+        for (const nativeTarget of [hostInput, hostTextarea, hostEditable, hostEditableChild]) {
+            doc.activeElement = nativeTarget;
+            const { ev, isPrevented } = makePasteEvent(nativeTarget, 'host text');
+            doc.dispatchEvent(ev);
+            assert.equal(isPrevented(), false, `must not hijack paste on ${nativeTarget.tagName}`);
+            assert.deepEqual(events, []);
+        }
+
+        // 8. When appIme is off or a built-in Rune field owns focus, pastes targeting a11y mirror buttons are ignored.
+        doc.activeElement = h.textarea;
+        bridge.sync(h, 'editor', 'hello', 0, 5, 5, false);
+        events.length = 0;
+        const { ev: builtInPaste, isPrevented: builtInPrevented } = makePasteEvent(btn, 'ignored built-in');
+        h.a11y.dispatchEvent(builtInPaste);
+        doc.dispatchEvent(builtInPaste);
+        assert.equal(builtInPrevented(), false);
+        assert.deepEqual(events, []);
+
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false);
+        events.length = 0;
+        const { ev: idlePaste, isPrevented: idlePrevented } = makePasteEvent(btn, 'ignored idle');
+        h.a11y.dispatchEvent(idlePaste);
+        doc.dispatchEvent(idlePaste);
+        assert.equal(idlePrevented(), false);
+        assert.deepEqual(events, []);
+
+        // 9. Verify pastedImage reads the PNG captured during an a11y mirror paste.
+        const imgCanvas = doc.createElement('canvas');
+        body.append(imgCanvas);
+        let imagePromise = null;
+        let hImg = null;
+        hImg = bridge.mount(imgCanvas, msg => {
+            const ev = JSON.parse(msg);
+            if (ev.kind === 'paste' && ev.image && hImg) imagePromise = bridge.pastedImage(hImg, 1024);
+        }, false, false, false);
+        try {
+            imgCanvas.focus();
+            bridge.sync(hImg, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+            bridge.syncA11y(hImg, JSON.stringify([
+                { k: 'button', p: '#0/cell', r: [10, 10, 120, 32], t: 'Cell' },
+            ]));
+            const imgBtn = hImg.a11yNodes.get('button:#0/cell');
+            const { ev: imgPaste, isPrevented: imgPrevented } = makePasteEvent(
+                imgBtn,
+                '',
+                '',
+                [imgFile],
+                [{ kind: 'file', type: 'image/png', getAsFile: () => imgFile }],
+            );
+            hImg.a11y.dispatchEvent(imgPaste);
+            assert.equal(imgPrevented(), true);
+            assert.ok(imagePromise, 'a11y mirror paste must expose h.image for pastedImage');
+            assert.deepEqual(await imagePromise, pngBytes);
+        } finally {
+            bridge.destroy(hImg);
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('appIme a11y mirror paste isolates embedded islands, supports page mode, and respects automation mirror textboxes (#6652)', () => {
+    // 1. Multiple embedded islands both in appIme mode stay strictly isolated.
+    const { doc, body, canvas: canvasA, events: eventsA, h: hA } = setup({ embedded: true });
+    const canvasB = doc.createElement('canvas');
+    body.append(canvasB);
+    const eventsB = [];
+    const hB = bridge.mount(canvasB, msg => eventsB.push(JSON.parse(msg)), true, false, false);
+    try {
+        canvasA.focus();
+        bridge.sync(hA, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.sync(hB, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.syncA11y(hA, JSON.stringify([{ k: 'button', p: '#0/a', r: [0, 0, 80, 24], t: 'A' }]));
+        bridge.syncA11y(hB, JSON.stringify([{ k: 'button', p: '#0/b', r: [0, 0, 80, 24], t: 'B' }]));
+        const btnA = hA.a11yNodes.get('button:#0/a');
+        doc.activeElement = hA.textarea;
+        eventsA.length = 0;
+        eventsB.length = 0;
+
+        let prevented = false;
+        const pasteA = {
+            type: 'paste',
+            target: btnA,
+            clipboardData: { getData: m => (m === 'text/plain' ? 'for-A' : ''), items: [], files: [] },
+            preventDefault() { prevented = true; },
+        };
+        hA.a11y.dispatchEvent(pasteA);
+        doc.dispatchEvent(pasteA);
+        assert.equal(prevented, true);
+        assert.deepEqual(eventsA, [{ kind: 'paste', text: 'for-A', html: '', image: false, files: [] }]);
+        assert.deepEqual(eventsB, [], 'unfocused embedded island must not receive island A paste');
+
+        // Unrelated host div paste when body is active is ignored by both embedded islands.
+        const hostDiv = doc.createElement('div');
+        body.append(hostDiv);
+        doc.activeElement = body;
+        eventsA.length = 0;
+        eventsB.length = 0;
+        let hostPrevented = false;
+        doc.dispatchEvent({
+            type: 'paste',
+            target: hostDiv,
+            clipboardData: { getData: () => 'host', items: [], files: [] },
+            preventDefault() { hostPrevented = true; },
+        });
+        assert.equal(hostPrevented, false);
+        assert.deepEqual(eventsA, []);
+        assert.deepEqual(eventsB, []);
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
+    }
+
+    // 2. Page (web_document) mode delivers appIme a11y mirror paste cleanly.
+    const pageCtx = setup({ page: true });
+    try {
+        bridge.sync(pageCtx.h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.activate(pageCtx.h);
+        bridge.syncA11y(pageCtx.h, JSON.stringify([{ k: 'button', p: '#0/pbtn', r: [0, 0, 80, 24], t: 'PageBtn' }]));
+        const pBtn = pageCtx.h.a11yNodes.get('button:#0/pbtn');
+        pageCtx.events.length = 0;
+        let pagePrevented = false;
+        const pEv = {
+            type: 'paste',
+            target: pBtn,
+            clipboardData: { getData: m => (m === 'text/plain' ? 'page-paste' : ''), items: [], files: [] },
+            preventDefault() { pagePrevented = true; },
+        };
+        pageCtx.h.a11y.dispatchEvent(pEv);
+        pageCtx.doc.dispatchEvent(pEv);
+        assert.equal(pagePrevented, true);
+        assert.deepEqual(pageCtx.events, [{ kind: 'paste', text: 'page-paste', html: '', image: false, files: [] }]);
+    } finally {
+        bridge.destroy(pageCtx.h);
+    }
+
+    // 3. Automation mode: mirror textbox (<input> inside a11y) is never hijacked, while Ctrl+V
+    //    on a focused mirror button during appIme stays un-prevented so native paste fires.
+    const prevAuto = globalThis.RUNE_AUTOMATION;
+    globalThis.RUNE_AUTOMATION = true;
+    const autoCtx = setup();
+    try {
+        autoCtx.canvas.focus();
+        bridge.sync(autoCtx.h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.syncA11y(autoCtx.h, JSON.stringify([
+            { k: 'button', p: '#0/btn', r: [0, 0, 80, 24], t: 'Cell' },
+            { k: 'textbox', g: 'input', p: '#0/tb', r: [0, 30, 120, 24], o: 'textbox', t: 'Field', v: '' },
+        ]));
+        const autoBtn = autoCtx.h.a11yNodes.get('button:#0/btn');
+        const autoTb = autoCtx.h.a11yNodes.get('input:#0/tb');
+        autoCtx.events.length = 0;
+
+        // Automation mirror textbox paste is ignored by appIme paste fallback.
+        let tbPrevented = false;
+        const tbEv = {
+            type: 'paste',
+            target: autoTb,
+            clipboardData: { getData: () => 'native-tb', items: [], files: [] },
+            preventDefault() { tbPrevented = true; },
+        };
+        autoCtx.h.a11y.dispatchEvent(tbEv);
+        autoCtx.doc.dispatchEvent(tbEv);
+        assert.equal(tbPrevented, false);
+        assert.deepEqual(autoCtx.events, []);
+
+        // Ctrl+V keydown on a mirror button in automation mode stays un-prevented under appIme.
+        assert.equal(dispatchKeydown(autoCtx.h.a11y, { target: autoBtn, key: 'v', code: 'KeyV', ctrlKey: true }), false);
+        assert.deepEqual(autoCtx.events, []);
+    } finally {
+        bridge.destroy(autoCtx.h);
+        if (prevAuto === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prevAuto;
+    }
+});
