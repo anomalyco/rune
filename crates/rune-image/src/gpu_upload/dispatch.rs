@@ -201,7 +201,7 @@ fn finalize_ready_without_tail(state: &Arc<State>) {
     }
     crate::Image::new(Arc::clone(state)).drain_followers();
     if let Some(waker) = &state.waker {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker()));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
     }
 }
 
@@ -252,7 +252,7 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
     start_budget_heads_after_decode(&state, plan);
     crate::Image::new(Arc::clone(&state)).drain_followers();
     if let Some(waker) = &state.waker {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker()));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
     }
 }
 

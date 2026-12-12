@@ -560,7 +560,7 @@ fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
     renderer.draw(&mut enc2, &target.view, [0.0, 0.0, 0.0, 1.0]);
 
     // Wait for serial 1 to finish while enc2 still keeps tail page 0 non-idle!
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
     // Load 8 brand-new images while enc2 holds page 0 non-idle: the 8 slots freed after serial 1
     // must reclaim by submission serial and reuse page 0 with 0 overflow tail pages!

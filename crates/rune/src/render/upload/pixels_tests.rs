@@ -695,7 +695,7 @@ fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations
     }
 
     // Once idle, prune_images drops all spare ring textures down to the 1 active page texture.
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    device.poll(wgpu::PollType::wait_indefinitely()).ok();
     renderer.prune_images(&images);
     assert_eq!(
         renderer.image_texture_count(),

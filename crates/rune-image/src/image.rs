@@ -409,7 +409,7 @@ impl Image {
             if let Some(follower) = weak.upgrade()
                 && Image::new(follower).finish_from_canonical(&self.0)
             {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker()));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
             }
         }
     }

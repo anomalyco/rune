@@ -223,7 +223,7 @@ fn cold_file_scaled_executes_zero_ui_thread_fs_ops_across_1000_calls() {
         "rune-file-scaled-zero-io-{}",
         std::process::id()
     ));
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok();
     let ktx_path = dir.join("sample.ktx2");
     std::fs::write(&ktx_path, build_astc4x4_ktx2(128, 128, 8, [120, 180, 220, 255])).unwrap();
 
@@ -247,7 +247,7 @@ fn cold_file_scaled_executes_zero_ui_thread_fs_ops_across_1000_calls() {
         "1,000 cold file_scaled calls must execute 0 filesystem syscalls on the UI thread"
     );
     drop(handles);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn concurrent_cold_ktx2_widths_decode_body_once_and_share_one_tail_slot() {
         "rune-ktx2-prebody-dedup-{}",
         std::process::id()
     ));
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok();
     let ktx_path = dir.join("dedup.ktx2");
     // 256×256 KTX2 (9 mip levels): widths 33..=52 all pick start_level = 2 (64×64).
     std::fs::write(&ktx_path, build_astc4x4_ktx2(256, 256, 9, [200, 90, 60, 255])).unwrap();
@@ -336,7 +336,7 @@ fn concurrent_cold_ktx2_widths_decode_body_once_and_share_one_tail_slot() {
 
     unregister_gpu_uploader(DEV_KEY);
     reset_residency_for_test();
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -486,7 +486,7 @@ fn pre_device_ktx2_followers_wait_without_deadlock_and_wake_once_on_uploader_reg
         "rune-ktx2-predevice-followers-{}",
         std::process::id()
     ));
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok();
     let ktx_path = dir.join("predevice.ktx2");
     std::fs::write(&ktx_path, build_astc4x4_ktx2(256, 256, 9, [80, 200, 120, 255])).unwrap();
 
@@ -521,7 +521,7 @@ fn pre_device_ktx2_followers_wait_without_deadlock_and_wake_once_on_uploader_reg
     drop(imgs);
     unregister_gpu_uploader(DEV_KEY);
     reset_residency_for_test();
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
