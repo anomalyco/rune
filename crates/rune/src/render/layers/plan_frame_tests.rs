@@ -452,6 +452,7 @@ fn in_place_rejects_active_element_shader_layers() {
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
         blur: 0.0,
+        blur_atlas: false,
         shader,
         mask: None,
         motion_blur: None, motion_blur_reach: [0.0; 2],
@@ -623,8 +624,8 @@ fn sdr_layer_opacity_gamma_and_sdr_hdr_format_switch() {
             assert_eq!(renderer.layer_format(), want_layer_fmt);
             assert!(!renderer.layers.has_targets(), "old-format targets invalidated on switch to {surface_fmt:?}");
             renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &blur_scene, (w, h));
-            let t = renderer.layers.targets[0].as_ref().unwrap();
-            assert_eq!(t.texture.format(), want_layer_fmt);
+            let page_fmt = renderer.layers.blur_atlas.active_pages()[0].texture.format();
+            assert_eq!(page_fmt, want_layer_fmt);
             assert_eq!(renderer.layer_stats().bytes, 2 * 64 * 64 * want_bpp);
             let out = crate::render::Offscreen::with_format(&gpu.device, w, h, surface_fmt);
             let mut enc = gpu.device.create_command_encoder(&Default::default());

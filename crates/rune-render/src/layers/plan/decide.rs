@@ -14,6 +14,14 @@ use crate::layers::{MAX_SPARE_TARGETS, spare_bytes_for_bpp};
 /// Exact-bucket targets always fit even when bucket rounding alone exceeds twice the layer's area,
 /// and the 2x area cap floors each axis to one bucket so tiny or thin layers keep a spare they
 /// claimed and do not thrash on every step.
+/// Buckets `bounds` to 64-pixel steps clamped to `max_target` so layers up to the device limit
+/// allocate within `max_target` instead of overflowing due to bucket rounding.
+#[inline]
+fn clamped_bucket_of(bounds: [f32; 4], max_target: u32) -> ([u32; 2], u32, u32) {
+    let (raw, width, height) = bucket_of(bounds);
+    ([raw[0].min(max_target), raw[1].min(max_target)], width, height)
+}
+
 fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool {
     size[0] >= width
         && size[1] >= height
@@ -156,6 +164,10 @@ impl Planner {
                 self.dispositions[index] = Disposition::ScrollFadeBlur { rect };
                 continue;
             }
+            if layer.blur_atlas {
+                self.dispositions[index] = Disposition::BlurAtlas { rect };
+                continue;
+            }
             let mut bounds = rect;
             let (bucket, width, height) = bucket_of(bounds);
             let mut cache = None;
@@ -243,10 +255,10 @@ impl Planner {
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            let (bucket, width, height) = bucket_of(bounds);
+            let (_, width, height) = clamped_bucket_of(bounds, max_target);
             self.dispositions[index] = if width == 0 || height == 0 {
                 Disposition::Skip
-            } else if bucket[0] > max_target || bucket[1] > max_target {
+            } else if width > max_target || height > max_target {
                 // No texture that size can be made: drawn unisolated beats failing the frame.
                 static LOGGED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
@@ -267,8 +279,7 @@ impl Planner {
                     });
                 if first_log || first_emit {
                     let msg = format!(
-                        "layer target {}x{} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
-                        bucket[0], bucket[1],
+                        "layer target {width}x{height} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
                     );
                     if first_log {
                         eprintln!("rune: {msg}");
@@ -299,7 +310,7 @@ impl Planner {
         for (index, layer) in plan.iter().enumerate() {
             let (bounds, is_cached) = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
-                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } => {
+                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {
                     if self.park_slot_untrimmed(index, pools) {
                         parked_needs_trim = true;
                     }
@@ -307,7 +318,7 @@ impl Planner {
                 }
                 Disposition::Render { rect, cache } => (rect, cache.is_some()),
             };
-            let (bucket, width, height) = bucket_of(bounds);
+            let (bucket, width, height) = clamped_bucket_of(bounds, max_target);
             let reserved_cache_bytes = if is_cached {
                 u64::from(bucket[0]) * u64::from(bucket[1]) * bpp
             } else {
@@ -359,7 +370,7 @@ impl Planner {
                     }
                     break;
                 }
-                if let Some(later) = self.later_taker(index, held.size, pools) {
+                if let Some(later) = self.later_taker(index, held.size, max_target, pools) {
                     self.slots.swap(index, later);
                     self.moves.push(Move::Swap(index, later));
                     if plan[later].blur == 0.0 {
@@ -501,13 +512,14 @@ impl Planner {
         &self,
         after: usize,
         size: [u32; 2],
+        max_target: u32,
         pools: &Pools<'_, T>,
     ) -> Option<usize> {
         ((after + 1)..self.dispositions.len()).find(|&later| {
             let Disposition::Render { rect, .. } = self.dispositions[later] else {
                 return false;
             };
-            let (bucket, width, height) = bucket_of(rect);
+            let (bucket, width, height) = clamped_bucket_of(rect, max_target);
             !self.slot_fits(later, width, height, bucket, pools)
                 && size_fits(size, width, height, bucket)
         })
@@ -594,6 +606,7 @@ mod tests {
             blend: Blend::SourceOver,
             blend_mode: rune_core::BlendMode::Normal,
             blur: 0.0,
+            blur_atlas: false,
             shader: None,
             mask: None,
             motion_blur: None,

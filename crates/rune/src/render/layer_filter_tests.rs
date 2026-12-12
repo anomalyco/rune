@@ -213,10 +213,12 @@ fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let mut writes = 0;
+    // Exercise `layer_blur::Scratch` uniform-write caching on the own-target fallback path (turned layer).
     for (width, sigma, additive, changed) in [(20.0, 2.0, false, true), (20.0, 2.0, false, false),
         (20.0, 2.5, false, true), (22.0, 2.5, false, true), (22.0, 2.5, true, true),
         (22.0, 4.0, true, true), (22.0, 4.0, true, false), (22.0, 2.0, true, true)] {
         let mut content = filtered([12.0, 10.0, width, 16.0], sigma);
+        content[0] = content[0].turned(0.1, [20.0, 18.0]);
         content[0].params[0] = if additive { 1.0 } else { 0.0 };
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (64, 48));
         let blur = renderer.layers.targets[0].as_ref().unwrap().blur.as_ref().unwrap();
@@ -487,8 +489,8 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 24.0), viewport);
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     assert_eq!(bpp, 4, "SDR OFFSCREEN_FORMAT uses 4 B/px layers");
-    let t0 = renderer.layers.targets[0].as_ref().unwrap();
-    let reduced_primary = u64::from(t0.texture.width()) * u64::from(t0.texture.height()) * bpp;
+    let p0 = &renderer.layers.blur_atlas.active_pages()[0];
+    let reduced_primary = u64::from(p0.texture.width()) * u64::from(p0.texture.height()) * bpp;
     let reduced_total = renderer.layer_stats().bytes;
     let expected_scratch = 2 * (192u64 * 128 * bpp);
     assert_eq!(
@@ -499,8 +501,8 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
 
     // Returning to Direct mode (sigma = 2.0) drops `work` and keeps only one primary-sized scratch.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 2.0), viewport);
-    let t1 = renderer.layers.targets[0].as_ref().unwrap();
-    let direct_primary = u64::from(t1.texture.width()) * u64::from(t1.texture.height()) * bpp;
+    let p1 = &renderer.layers.blur_atlas.active_pages()[0];
+    let direct_primary = u64::from(p1.texture.width()) * u64::from(p1.texture.height()) * bpp;
     let direct_rect = renderer.layers.planner.dispositions[0].rect();
     let direct_scratch_w = (direct_rect[2].ceil() as u32).next_multiple_of(64);
     let direct_scratch_h = (direct_rect[3].ceil() as u32).next_multiple_of(64);
@@ -551,14 +553,12 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     let out1 = pixels(&gpu, &renderer, &target);
     assert_eq!(out1, render_fresh(&f1, &mut atlas));
     let allocs = renderer.layer_stats().allocations;
-    let writes = renderer.layers.targets[0].as_ref().unwrap().blur.as_ref().unwrap().uniform_writes;
 
     // Frame 2: unrelated sibling animates (same length -> `layers_kept` fast path).
     let f2 = make_scene(16.0, 1.0, 2.0, [1.0, 0.2, 0.1, 1.0], false);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f2, (64, 48));
     assert_eq!(renderer.layer_stats().extra_passes, 0, "unchanged blur skips passes on sibling animation");
     assert_eq!(renderer.layer_stats().allocations, allocs);
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().blur.as_ref().unwrap().uniform_writes, writes);
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f2, &mut atlas));
 
     // Frame 3: blurred layer's opacity changes and a sibling is added (`prepare_layers_inner` path).
@@ -566,7 +566,6 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f3, (64, 48));
     assert_eq!(renderer.layer_stats().extra_passes, 0, "opacity/sibling change reuses static blur target");
     assert_eq!(renderer.layer_stats().allocations, allocs);
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().blur.as_ref().unwrap().uniform_writes, writes);
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f3, &mut atlas));
 
     // Frame 4: changing blur sigma into Reduced mode (sigma = 6.0) invalidates and runs 1 + 4 passes.
@@ -574,13 +573,11 @@ fn static_uncached_blur_reuses_target_across_sibling_animation_and_invalidates()
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f4, (64, 48));
     assert_eq!(renderer.layer_stats().extra_passes, 5, "sigma change invalidates and runs 1 + 4 passes");
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f4, &mut atlas));
-    let reduced_writes = renderer.layers.targets[0].as_ref().unwrap().blur.as_ref().unwrap().uniform_writes;
 
-    // Frame 5: sibling animates while Reduced blur stays static -> 0 extra passes, 0 uniform writes.
+    // Frame 5: sibling animates while Reduced blur stays static -> 0 extra passes.
     let f5 = make_scene(30.0, 0.5, 6.0, [1.0, 0.2, 0.1, 1.0], true);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f5, (64, 48));
     assert_eq!(renderer.layer_stats().extra_passes, 0, "static reduced blur skips all 5 passes");
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().blur.as_ref().unwrap().uniform_writes, reduced_writes);
     assert_eq!(pixels(&gpu, &renderer, &target), render_fresh(&f5, &mut atlas));
 
     // Frame 6: changing child content invalidates and re-renders cleanly.

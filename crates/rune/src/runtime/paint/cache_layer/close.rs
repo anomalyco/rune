@@ -76,7 +76,7 @@ impl state::PaintState {
         let bw = (b2 - b0).max(0.0);
         let bh = (b3 - b1).max(0.0);
         let fits_mono = bw <= crate::render::MAX_CACHE_DIM as f32 && bh <= crate::render::MAX_CACHE_DIM as f32;
-        let is_additive = instances[start].params[0] == crate::render::shader_consts::LAYER_ADDITIVE_PARAM;
+        let is_additive = instances[start].layer_blend() == crate::render::Blend::PlusLighter;
         let tileable = ac.allow_tiled && layer_grow == 0.0 && !is_additive
             && instances[start].layer_blend_mode().is_normal()
             && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);

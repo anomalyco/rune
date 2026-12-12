@@ -220,7 +220,7 @@ impl Renderer {
                             );
                         }
                     }
-                    Disposition::Skip | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
+                    Disposition::Skip | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
                 }
             }
             cursor = l.end + 1;

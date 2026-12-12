@@ -47,11 +47,13 @@ impl Layers {
         match disposition {
             Disposition::Skip => Some(backdrop_blur::LayerStep::Skip { end: l.end }),
             Disposition::Inline | Disposition::InlineCutout(_) => Some(backdrop_blur::LayerStep::Inline),
-            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } | Disposition::ScrollFadeBlur { rect } => {
+            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } | Disposition::ScrollFadeBlur { rect } | Disposition::BlurAtlas { rect } => {
                 let has_backing = if matches!(disposition, Disposition::Tiled { .. }) {
                     self.tiled.get(index).is_some_and(|al| !al.tiles.is_empty())
                 } else if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
                     self.scroll_fade_blur.get(index).is_some()
+                } else if matches!(disposition, Disposition::BlurAtlas { .. }) {
+                    self.blur_atlas.lookup(index).is_some()
                 } else {
                     self.targets.get(index).and_then(Option::as_ref).is_some()
                 };
@@ -127,7 +129,7 @@ impl Renderer {
             let l = self.layers.plan[index];
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             match disposition {
-                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) => return None,
+                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) | Disposition::BlurAtlas { .. } => return None,
                 Disposition::ScrollFadeBlur { .. } => { layer = l.parent; }
                 Disposition::Render { .. } => {
                     if self.layers.targets[index].is_some() {
@@ -186,6 +188,7 @@ impl Renderer {
         let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
         let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
+        self.encode_blur_atlas(encoder, &mut first, begin_ts, &mut recorded_targets);
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
@@ -260,6 +263,10 @@ impl Renderer {
                 self.layers.element_shaders.as_ref().unwrap().encode(encoder, shader, &target.view);
             }
             if let Some(blur) = &target.blur {
+                for _ in 0..blur.passes() {
+                    self.frame_draw_counters.add_pass();
+                    self.frame_draw_counters.add_draws(1);
+                }
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &self.layers.blur_pool, &target.view);
             }
             if l.drop_shadow.is_some() {
@@ -353,6 +360,37 @@ impl Renderer {
                         self.frame_draw_counters.add_draws(1);
                         pass.draw(0..4, 0..1);
                     }
+                }
+            } else if matches!(disposition, Disposition::BlurAtlas { .. }) {
+                if let Some((page_idx, start_slot)) = self.layers.blur_atlas.lookup(index) {
+                    let mut end_slot = start_slot as u32 + 1;
+                    let mut run_end = l.end;
+                    let mut next_idx = index + 1;
+                    // Coalesce contiguous sibling BlurAtlas tiles on the same page with zero
+                    // intervening primitives into a single instanced composite draw call.
+                    while next_idx < plan.len() {
+                        let nl = plan[next_idx];
+                        if nl.begin != run_end + 1 || nl.end >= range.end {
+                            break;
+                        }
+                        if !matches!(self.layers.planner.dispositions.get(next_idx), Some(Disposition::BlurAtlas { .. })) {
+                            break;
+                        }
+                        if self.layers.blur_atlas.lookup(next_idx) != Some((page_idx, end_slot as usize)) {
+                            break;
+                        }
+                        end_slot += 1;
+                        run_end = nl.end;
+                        index = next_idx;
+                        next_idx += 1;
+                    }
+                    self.draw_blur_atlas_run(pass, format, page_idx, start_slot as u32..end_slot, target);
+                    cursor = run_end + 1;
+                    if cursor >= range.end {
+                        break;
+                    }
+                    index += 1;
+                    continue;
                 }
             } else if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
                 self.draw_scroll_fade_blur_layer(pass, format, index, target, hook);

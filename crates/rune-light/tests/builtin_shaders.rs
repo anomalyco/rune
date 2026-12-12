@@ -73,6 +73,8 @@ fn every_builtin_shader_source_matches_precompiled_table() {
         ("rune/backdrop_blur.wgsl", include_str!("../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
         ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../rune-render/src/shaders/backdrop_composite.wgsl"))),
         ("rune/layer_blur.wgsl", include_str!("../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
+        ("rune/blur_atlas.wgsl", include_str!("../../rune-render/src/shaders/blur_atlas.wgsl").to_owned()),
+        ("rune/blur_atlas_composite.wgsl", format!("{clip}\n{}", include_str!("../../rune-render/src/shaders/blur_atlas_composite.wgsl"))),
         ("rune-media/video.wgsl", include_str!("../../rune-media/src/native_surface/video.wgsl").to_owned()),
         ("rune/surface_alpha.wgsl", include_str!("../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
         // rune-fx

@@ -41,6 +41,11 @@ pub const RECT_OPAQUE: [&[u8]; 2] = crate::uber_wgsl::RECT_OPAQUE_DXBC_BYTES;
 /// The fast solid/circular-rounded `Kind::Rect` pass (`shaders/rect_fast.wgsl`): `[vs, fs]`,
 /// empty slices until `regen_dxbc` generates `rect_fast.vs.dxbc` / `rect_fast.fs.dxbc`.
 pub const RECT_FAST: [&[u8]; 2] = crate::uber_wgsl::RECT_FAST_DXBC_BYTES;
+/// The batched blur-atlas pass (`shaders/blur_atlas.wgsl`): `[vs_blur_atlas, fs_blur_atlas]`.
+pub const BLUR_ATLAS: [&[u8]; 2] = crate::uber_wgsl::BLUR_ATLAS_DXBC_BYTES;
+/// The batched blur-atlas composite pass (`shaders/blur_atlas_composite.wgsl`):
+/// `[vs_blur_atlas_composite, fs_blur_atlas_composite]`.
+pub const BLUR_ATLAS_COMPOSITE: [&[u8]; 2] = crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_DXBC_BYTES;
 
 /// The straight-alpha pass (render/surface_alpha.rs) from its precompiled stages, when they were
 /// compiled from `wgsl` and the driver takes them.
@@ -165,6 +170,14 @@ pub const RECT_OPAQUE_ABI_MATCHES: bool =
 pub const RECT_FAST_ABI_MATCHES: bool =
     crate::variant::windfoil_abi_hash() == RECT_FAST_DXBC_ABI_FNV64;
 
+/// Whether the shipped `blur_atlas` DXBC matches `layers::blur_atlas`'s layout ABI.
+pub const BLUR_ATLAS_ABI_MATCHES: bool =
+    crate::layers::blur_atlas::blur_atlas_abi_hash() == BLUR_ATLAS_DXBC_ABI_FNV64;
+
+/// Whether the shipped `blur_atlas_composite` DXBC matches Windfoil's group-0 + `UBER_VERTEX_ATTRS` ABI.
+pub const BLUR_ATLAS_COMPOSITE_ABI_MATCHES: bool =
+    crate::variant::windfoil_abi_hash() == BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64;
+
 /// Compile-time freshness of `glyph_compact.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
 pub const GLYPH_COMPACT_FRESH: bool = {
     use crate::uber_wgsl::same;
@@ -243,6 +256,38 @@ pub const RECT_FAST_FRESH: bool = {
         && same(crate::uber_wgsl::RECT_FAST_WGSL_BLAKE3, RECT_FAST_DXBC_WGSL_BLAKE3)
         && same(crate::uber_wgsl::RECT_FAST_VS_BLAKE3, RECT_FAST_DXBC_VS_BLAKE3)
         && same(crate::uber_wgsl::RECT_FAST_FS_BLAKE3, RECT_FAST_DXBC_FS_BLAKE3)
+};
+
+/// Compile-time freshness of `blur_atlas.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
+pub const BLUR_ATLAS_FRESH: bool = {
+    use crate::uber_wgsl::same;
+    glyph_compact_ready(
+        BLUR_ATLAS[0],
+        BLUR_ATLAS[1],
+        BLUR_ATLAS_DXBC_WGSL_BLAKE3,
+        BLUR_ATLAS_DXBC_VS_BLAKE3,
+        BLUR_ATLAS_DXBC_FS_BLAKE3,
+        BLUR_ATLAS_DXBC_ABI_FNV64,
+    ) && BLUR_ATLAS_ABI_MATCHES
+        && same(crate::uber_wgsl::BLUR_ATLAS_WGSL_BLAKE3, BLUR_ATLAS_DXBC_WGSL_BLAKE3)
+        && same(crate::uber_wgsl::BLUR_ATLAS_VS_BLAKE3, BLUR_ATLAS_DXBC_VS_BLAKE3)
+        && same(crate::uber_wgsl::BLUR_ATLAS_FS_BLAKE3, BLUR_ATLAS_DXBC_FS_BLAKE3)
+};
+
+/// Compile-time freshness of `blur_atlas_composite.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
+pub const BLUR_ATLAS_COMPOSITE_FRESH: bool = {
+    use crate::uber_wgsl::same;
+    glyph_compact_ready(
+        BLUR_ATLAS_COMPOSITE[0],
+        BLUR_ATLAS_COMPOSITE[1],
+        BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3,
+        BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3,
+        BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3,
+        BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64,
+    ) && BLUR_ATLAS_COMPOSITE_ABI_MATCHES
+        && same(crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3, BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3)
+        && same(crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_VS_BLAKE3, BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3)
+        && same(crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_FS_BLAKE3, BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3)
 };
 
 /// Pure presence predicate for paired VS+FS precompiled DXBC blobs and recorded metadata.
@@ -453,6 +498,50 @@ pub fn rect_fast<T>(
         RECT_FAST_DXBC_VS_BLAKE3,
         RECT_FAST_DXBC_FS_BLAKE3,
         RECT_FAST_DXBC_ABI_FNV64,
+        make_pipeline,
+    )
+}
+
+/// The batched blur-atlas pass (`shaders/blur_atlas.wgsl`): from precompiled DXBC when present,
+/// matching both stage hashes, `wgsl`, and the blur-atlas ABI.
+pub fn blur_atlas<T>(
+    device: &wgpu::Device,
+    wgsl: &str,
+    make_pipeline: impl FnOnce(&Shaders) -> T,
+) -> Option<(Shaders, T)> {
+    load_paired_pass(
+        device,
+        BLUR_ATLAS,
+        ["vs_blur_atlas", "fs_blur_atlas"],
+        "blur atlas",
+        wgsl,
+        crate::layers::blur_atlas::blur_atlas_abi_hash(),
+        BLUR_ATLAS_DXBC_WGSL_BLAKE3,
+        BLUR_ATLAS_DXBC_VS_BLAKE3,
+        BLUR_ATLAS_DXBC_FS_BLAKE3,
+        BLUR_ATLAS_DXBC_ABI_FNV64,
+        make_pipeline,
+    )
+}
+
+/// The batched blur-atlas composite pass (`clip.wgsl` + `shaders/blur_atlas_composite.wgsl`):
+/// from precompiled DXBC when present, matching both stage hashes, `wgsl`, and Windfoil's ABI.
+pub fn blur_atlas_composite<T>(
+    device: &wgpu::Device,
+    wgsl: &str,
+    make_pipeline: impl FnOnce(&Shaders) -> T,
+) -> Option<(Shaders, T)> {
+    load_paired_pass(
+        device,
+        BLUR_ATLAS_COMPOSITE,
+        ["vs_blur_atlas_composite", "fs_blur_atlas_composite"],
+        "blur atlas composite",
+        wgsl,
+        crate::variant::windfoil_abi_hash(),
+        BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3,
+        BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3,
+        BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3,
+        BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64,
         make_pipeline,
     )
 }

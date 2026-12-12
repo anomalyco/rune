@@ -533,6 +533,7 @@ mod tests {
             blend: Blend::SourceOver,
             blend_mode: BlendMode::Normal,
             blur: 0.0,
+            blur_atlas: false,
             shader: None,
             mask: None,
             motion_blur: None,

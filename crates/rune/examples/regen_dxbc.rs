@@ -244,6 +244,34 @@ fn main() {
 
     drop(logged);
 
+    // The batched blur-atlas pass (`blur_atlas.wgsl`) and composite (`clip.wgsl` + `blur_atlas_composite.wgsl`).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_blur_atlas(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (blur_atlas_vs, blur_atlas_fs) = (
+        fxc(&stage(&logged[start..], "vs_blur_atlas"), "vs_blur_atlas", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_blur_atlas"), "fs_blur_atlas", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/blur_atlas.vs.dxbc"), &blur_atlas_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/blur_atlas.fs.dxbc"), &blur_atlas_fs).unwrap();
+    let blur_atlas_wgsl = blake3::hash(read("blur_atlas.wgsl").as_bytes()).to_hex();
+    let blur_atlas_vs_hash = blake3::hash(&blur_atlas_vs).to_hex();
+    let blur_atlas_fs_hash = blake3::hash(&blur_atlas_fs).to_hex();
+    let blur_atlas_abi = rune::render::blur_atlas_abi_hash();
+    println!("blur_atlas.vs.dxbc {} bytes, blur_atlas.fs.dxbc {} bytes, WGSL {blur_atlas_wgsl}, ABI {blur_atlas_abi:#018x}", blur_atlas_vs.len(), blur_atlas_fs.len());
+
+    let (blur_atlas_comp_vs, blur_atlas_comp_fs) = (
+        fxc(&stage(&logged[start..], "vs_blur_atlas_composite"), "vs_blur_atlas_composite", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_blur_atlas_composite"), "fs_blur_atlas_composite", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/blur_atlas_composite.vs.dxbc"), &blur_atlas_comp_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/blur_atlas_composite.fs.dxbc"), &blur_atlas_comp_fs).unwrap();
+    let blur_atlas_comp_wgsl = blake3::hash(format!("{clip_src}\n{}", read("blur_atlas_composite.wgsl")).as_bytes()).to_hex();
+    let blur_atlas_comp_vs_hash = blake3::hash(&blur_atlas_comp_vs).to_hex();
+    let blur_atlas_comp_fs_hash = blake3::hash(&blur_atlas_comp_fs).to_hex();
+    println!("blur_atlas_composite.vs.dxbc {} bytes, blur_atlas_composite.fs.dxbc {} bytes, WGSL {blur_atlas_comp_wgsl}, ABI {abi:#018x}", blur_atlas_comp_vs.len(), blur_atlas_comp_fs.len());
+    drop(logged);
+
     // rune-media's video pass (native surfaces: browser pages, video frames), written into rune-media.
     let start = HLSL.lock().unwrap().len();
     rune::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
@@ -284,7 +312,15 @@ fn main() {
          pub const GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{glyph_lcd_atlas_wgsl}\";\n\
          pub const GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3: &str = \"{glyph_lcd_atlas_vs}\";\n\
          pub const GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3: &str = \"{glyph_lcd_atlas_fs}\";\n\
-         pub const GLYPH_LCD_ATLAS_DXBC_ABI_FNV64: u64 = {abi:#018x};\n")).unwrap();
+         pub const GLYPH_LCD_ATLAS_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const BLUR_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_wgsl}\";\n\
+         pub const BLUR_ATLAS_DXBC_VS_BLAKE3: &str = \"{blur_atlas_vs_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_FS_BLAKE3: &str = \"{blur_atlas_fs_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_ABI_FNV64: u64 = {blur_atlas_abi:#018x};\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_comp_wgsl}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n")).unwrap();
 
 }
 

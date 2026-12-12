@@ -230,6 +230,8 @@ impl Renderer {
         #[doc(hidden)]
         core pub fn make_backdrop_blur(&self, device: &wgpu::Device);
         #[doc(hidden)]
+        core pub fn make_blur_atlas(&self, device: &wgpu::Device);
+        #[doc(hidden)]
         core pub fn make_compact_glyph(&self, device: &wgpu::Device);
         #[cfg(target_os = "windows")]
         #[doc(hidden)]

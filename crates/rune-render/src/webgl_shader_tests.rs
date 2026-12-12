@@ -318,3 +318,12 @@ fn outline_rgb_subpixel_translates_to_valid_webgl2_glsl_and_naga() {
             .unwrap_or_else(|e| panic!("{name} Naga validation failed: {e}"));
     }
 }
+
+#[test]
+fn blur_atlas_shaders_translate_to_valid_webgl2_glsl() {
+    check_webgl2_shader("blur_atlas_blur", layers::blur_atlas::wgsl::BLUR_WGSL, &[])
+        .unwrap_or_else(|err| panic!("{err}"));
+    let comp = layers::blur_atlas::wgsl::composite_source();
+    check_webgl2_shader("blur_atlas_composite", comp, &[])
+        .unwrap_or_else(|err| panic!("{err}"));
+}

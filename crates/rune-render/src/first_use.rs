@@ -12,6 +12,16 @@ impl Renderer {
         BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format()).ensure_composite(device, self.format);
     }
 
+    /// Makes and drops the batched blur-atlas pass and composite pipelines from WGSL, for
+    /// `regen_dxbc` and `builtin_shaders`.
+    #[doc(hidden)]
+    pub fn make_blur_atlas(&self, device: &wgpu::Device) {
+        let mut p = super::layers::blur_atlas::BlurAtlasPipelines::new(device, &self.bind_layout);
+        p.ensure_blur(device, self.layer_format());
+        p.ensure_for_format(device, self.format);
+        p.ensure_for_format(device, self.layer_format());
+    }
+
     /// Makes and drops the 24 B compact gray-glyph pipeline from WGSL against this renderer's
     /// group 0 bind layout, for `regen_dxbc`.
     #[doc(hidden)]
@@ -72,6 +82,7 @@ impl Renderer {
         let mut out = vec![
             ("backdrop_blur", ms(|| BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format()).ensure_composite(device, self.format))),
             ("layer_blur", ms(|| drop(layer_blur::Pipeline::new(device, self.layer_format())))),
+            ("blur_atlas", ms(|| self.make_blur_atlas(device))),
         ];
         #[cfg(feature = "media")]
         out.push(("video", ms(|| drop(rune_media::native_surface::SurfaceRenderer::new(device, self.format)))));

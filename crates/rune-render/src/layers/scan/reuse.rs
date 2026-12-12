@@ -22,6 +22,7 @@ impl Layers {
         if self.atlas_content_gen == 0 {
             self.atlas_content_gen = 1;
         }
+        self.blur_atlas.invalidate_render_reuse();
     }
 
     #[inline]
@@ -36,6 +37,11 @@ impl Layers {
                 t.invalidate_render_reuse();
             }
         }
+        for p in &mut self.blur_atlas.pages {
+            if p.rendered_image_mask != 0 {
+                p.invalidate_render_reuse();
+            }
+        }
         self.scroll_fade_blur.invalidate_image_reuse();
     }
 
@@ -44,6 +50,7 @@ impl Layers {
         for t in self.targets.iter_mut().flatten() {
             t.invalidate_render_reuse();
         }
+        self.blur_atlas.invalidate_render_reuse();
         self.scroll_fade_blur.invalidate_render_reuse();
         self.drop_shadow.invalidate_render_reuse();
     }
@@ -117,7 +124,8 @@ impl Renderer {
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { .. }
                 | Disposition::Tiled { .. }
-                | Disposition::ScrollFadeBlur { .. } => return None,
+                | Disposition::ScrollFadeBlur { .. }
+                | Disposition::BlurAtlas { .. } => return None,
             };
             if !disp_rect.iter().all(|v| v.is_finite()) {
                 return None;
@@ -316,6 +324,42 @@ impl Renderer {
                     layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
                 }
                 _ => {}
+            }
+        }
+        let active_pages = self.layers.blur_atlas.active_pages;
+        for page_idx in 0..active_pages {
+            let slot_idx = self.layers.blur_atlas.pages[page_idx].capture.slab_slot.index();
+            let proj_ok = self.layers.slabs.projection_is_submitted(slot_idx, ctx);
+            let page = &mut self.layers.blur_atlas.pages[page_idx];
+            let valid = page.rendered_sig.is_some()
+                && page.rendered_fade_stops == fade_stops
+                && page.composite_binding == bindings;
+            let confirmed = valid
+                && proj_ok
+                && page.encode_sync.is_confirmed()
+                && !unsubmitted_flush
+                && !ctx.device_lost
+                && page.encoded_lost_gen == ctx.lost_gen
+                && page.encoded_error_gen == ctx.error_gen;
+            if confirmed {
+                page.skip_render = true;
+            } else if valid {
+                page.skip_render = false;
+                page.encoded_lost_gen = ctx.lost_gen;
+                page.encoded_error_gen = ctx.error_gen;
+                page.encode_sync.invalidate();
+                self.layers.slabs.reupload_projection_if_unconfirmed(
+                    slot_idx,
+                    ctx,
+                    &mut self.layers.descriptor_commit,
+                );
+            } else {
+                page.invalidate_render_reuse();
+                self.layers.slabs.reupload_projection_if_unconfirmed(
+                    slot_idx,
+                    ctx,
+                    &mut self.layers.descriptor_commit,
+                );
             }
         }
         self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);

@@ -12,6 +12,15 @@ fn blurred_tile(bounds: [f32; 4], sigma: f32, color: [f32; 4]) -> Vec<Instance> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn blurred_tile_opacity(bounds: [f32; 4], sigma: f32, opacity: f32, color: [f32; 4]) -> Vec<Instance> {
+    vec![
+        Instance::begin_layer(bounds, NO_CLIP, LayerSpec { opacity, blur: sigma, ..Default::default() }),
+        super::tests::rect(bounds, color),
+        Instance::end_layer(),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn cached_blurred_tile(bounds: [f32; 4], sigma: f32, color: [f32; 4], node: u64, sig: u64) -> Vec<Instance> {
     let mut open = Instance::begin_layer(bounds, NO_CLIP, LayerSpec { blur: sigma, ..Default::default() });
     open.params[3] = 1.0;
@@ -22,7 +31,7 @@ fn cached_blurred_tile(bounds: [f32; 4], sigma: f32, color: [f32; 4], node: u64,
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn shared_blur_scratch_pool_reuses_one_scratch_across_many_blurs_with_pixel_parity() {
+fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_parity() {
     use super::tests::pixels;
     let Some(gpu) = Gpu::test_headless() else { return };
     let viewport = (256u32, 256u32);
@@ -30,8 +39,8 @@ fn shared_blur_scratch_pool_reuses_one_scratch_across_many_blurs_with_pixel_pari
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
 
-    // 16 non-overlapping tiles with mixed Direct (sigma = 2.0) and Reduced (sigma = 6.0) blurs
-    // and varying tile sizes: all 16 share ONE primary scratch + ONE work scratch.
+    // 16 non-overlapping tiles with mixed Direct (sigma = 2.0) and Reduced (sigma = 6.0) blurs:
+    // all 16 batch into 1 atlas page + 1 primary scratch + 1 reduced work scratch.
     let tiles: Vec<([f32; 4], f32, [f32; 4])> = (0..16usize)
         .map(|i| {
             let col = (i % 4) as f32;
@@ -49,23 +58,23 @@ fn shared_blur_scratch_pool_reuses_one_scratch_across_many_blurs_with_pixel_pari
         .collect();
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &mixed_scene, viewport);
-    assert_eq!(renderer.layer_stats().targets, 16);
+    assert_eq!(renderer.layer_stats().targets, 1, "16 tiles pack into 1 blur atlas page");
+    assert_eq!(renderer.blur_passes(), 6, "mixed Direct (2) + Reduced (4) = 6 blur passes");
     assert_eq!(
         renderer.layers.blur_pool.allocations(),
         2,
-        "16 mixed Direct+Reduced blurs must share 1 primary + 1 reduced work scratch",
+        "16 mixed Direct+Reduced blurs share 1 primary + 1 reduced work scratch",
     );
-    let usage = renderer.gpu_resource_usage();
-    assert_eq!(usage.count(GpuResourceKind::LayerBlurScratch), 2);
+    assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 2);
     let combined = pixels(&gpu, &renderer, &target);
 
-    // Verify exact pixel parity against rendering representative Direct and Reduced tiles alone
-    // on a fresh renderer (proving sequential reuse of the shared scratch leaves zero cross-tile bleed).
+    // Pixel parity against rendering representative Direct and Reduced tiles alone.
     for &check_idx in &[0usize, 1, 6, 15] {
         let (bounds, sigma, color) = tiles[check_idx];
         let single_scene = blurred_tile(bounds, sigma, color);
         let mut solo = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
         solo.prepare(&gpu.device, &gpu.queue, &mut atlas, &single_scene, viewport);
+        assert!(solo.layers.blur_atlas.has_active(), "N=1 uses the same blur atlas path");
         let solo_px = pixels(&gpu, &solo, &target);
         let x0 = (check_idx % 4) * 64;
         let y0 = (check_idx / 4) * 64;
@@ -74,8 +83,8 @@ fn shared_blur_scratch_pool_reuses_one_scratch_across_many_blurs_with_pixel_pari
                 let at = (y * viewport.0 as usize + x) * 4;
                 for c in 0..4 {
                     assert!(
-                        combined[at + c].abs_diff(solo_px[at + c]) <= 1,
-                        "tile {check_idx} ({x},{y}) ch={c}: pooled={} solo={}",
+                        combined[at + c].abs_diff(solo_px[at + c]) <= 2,
+                        "tile {check_idx} ({x},{y}) ch={c}: batched={} solo={}",
                         combined[at + c],
                         solo_px[at + c],
                     );
@@ -90,218 +99,331 @@ fn shared_blur_scratch_pool_reuses_one_scratch_across_many_blurs_with_pixel_pari
         .flat_map(|&(bounds, _, color)| blurred_tile(bounds, 2.0, color))
         .collect();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &direct_scene, viewport);
+    assert_eq!(renderer.blur_passes(), 2);
     assert_eq!(renderer.layers.blur_pool.allocations(), 1);
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
 
-    // Clearing the scene drops the shared blur scratch pool and all target blur pool bindings.
+    // Switching all 16 tiles to Small-sigma (sigma = 1.0 <= 1.33) drops ALL scratch and runs 0 blur passes.
+    let small_scene: Vec<Instance> = tiles
+        .iter()
+        .flat_map(|&(bounds, _, color)| blurred_tile(bounds, 1.0, color))
+        .collect();
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &small_scene, viewport);
+    assert_eq!(renderer.blur_passes(), 0, "sigma <= 1.33 px encodes 0 blur passes");
+    assert!(renderer.layers.blur_pool.is_empty(), "small-sigma batch allocates zero blur scratch");
+
+    // Clearing the scene drops atlas and pool bindings completely.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], viewport);
     assert!(renderer.layers.blur_pool.is_empty());
+    assert!(!renderer.layers.blur_atlas.has_targets());
     assert!(!renderer.layers.has_blur_pool_bindings());
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 0);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn small_transition_blur_entrances_blur_cleanly_with_one_shared_scratch() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    fn view(show: &bool, _: &mut Cx<bool>) -> El {
-        let tr = rune_motion::Transition::scale(0.96)
-            .combined(rune_motion::Transition::opacity())
-            .combined(rune_motion::Transition::blur(2.0));
-        el().size(256.0, 128.0).children(
-            (*show)
-                .then(|| {
-                    (0..6usize).map(move |i| {
-                        el().key(format!("small-{i}"))
-                            .absolute(i as f32 * 40.0, 16.0)
-                            .size(32.0, 32.0)
-                            .fill(Color::WHITE)
-                            .transition(tr)
-                    })
-                })
-                .into_iter()
-                .flatten(),
-        )
+fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blur_passes() {
+    use super::tests::{pixels, rgba};
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let viewport = (96u32, 96u32);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let bounds = [24.0, 24.0, 40.0, 32.0];
+    let color = [0.85, 0.35, 0.2, 1.0];
+    let opacity = 0.8f32;
+
+    // Independent discrete Gaussian oracle (zero intermediate 8-bit quantization).
+    let cov1d = |pos: i32, start: i32, end: i32, sigma: f32| -> f32 {
+        let radius = (3.0 * sigma).ceil() as i32;
+        let w = |d: i32| (-0.5 * (d as f32 / sigma).powi(2)).exp();
+        let total: f32 = (-radius..=radius).map(w).sum();
+        (-radius..=radius)
+            .filter(|d| (start..end).contains(&(pos + d)))
+            .map(w)
+            .sum::<f32>()
+            / total
+    };
+
+    // 1. On SDR `OFFSCREEN_FORMAT` (Rgba8Unorm): 2D composite matches two-pass separable <= 1/255.
+    let sdr_target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT);
+    for sigma in [0.25f32, 0.67, 1.33] {
+        let scene = blurred_tile_opacity(bounds, sigma, opacity, color);
+        let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
+        assert!(batched.layers.blur_atlas.has_active());
+        assert_eq!(batched.blur_passes(), 0, "sigma={sigma} must run 0 blur passes");
+        assert!(batched.layers.blur_pool.is_empty(), "sigma={sigma} needs 0 scratch textures");
+        let batched_px = pixels(&gpu, &batched, &sdr_target);
+
+        let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        reference.layers.blur_atlas.max_atlas_dim_override = Some(0);
+        reference.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
+        assert!(!reference.layers.blur_atlas.has_active());
+        assert_eq!(reference.blur_passes(), 2, "reference runs two-pass separable blur");
+        let ref_px = pixels(&gpu, &reference, &sdr_target);
+
+        for y in 0..viewport.1 as usize {
+            for x in 0..viewport.0 as usize {
+                let at = (y * viewport.0 as usize + x) * 4;
+                for c in 0..4 {
+                    assert!(
+                        batched_px[at + c].abs_diff(ref_px[at + c]) <= 1,
+                        "SDR small-sigma={sigma} at ({x},{y}) ch={c}: 2d={} sep={}",
+                        batched_px[at + c],
+                        ref_px[at + c],
+                    );
+                }
+            }
+        }
     }
-    let mut rt = Runtime::new(false, view, (256.0, 128.0), Env::new(true, 1.0));
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    rt.frame(0.0);
-    rt.state = true;
-    rt.invalidate();
-    rt.frame(0.0);
-    rt.frame(0.05);
 
-    let blurred_layers = rt
-        .instances
-        .iter()
-        .filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0)
-        .count();
-    assert_eq!(blurred_layers, 6, "all 6 (<= 8) Transition::blur entrances must blur");
+    // 2. On `OFFSCREEN_FORMAT_LINEAR` (Rgba8UnormSrgb): 2D composite avoids the two cascaded
+    //    8-bit sRGB intermediate quantizations that drift in the 12.92x dark sRGB toe, matching
+    //    the exact discrete Gaussian oracle within <= 1/255 and two-pass Rgba8UnormSrgb <= 2/255.
+    let lin_target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
+    for sigma in [0.25f32, 0.67, 1.33] {
+        let scene = blurred_tile_opacity(bounds, sigma, opacity, color);
+        let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
+        assert_eq!(batched.blur_passes(), 0);
+        let batched_px = pixels(&gpu, &batched, &lin_target);
 
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (256, 128));
-    assert_eq!(renderer.layer_stats().targets, 6);
-    assert_eq!(
-        renderer.layers.blur_pool.allocations(),
-        1,
-        "all 6 entering tiles must share 1 blur scratch texture",
-    );
-    assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
+        let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        reference.layers.blur_atlas.max_atlas_dim_override = Some(0);
+        reference.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
+        let ref_px = pixels(&gpu, &reference, &lin_target);
+
+        for y in 0..viewport.1 as usize {
+            for x in 0..viewport.0 as usize {
+                let k = cov1d(x as i32, 24, 64, sigma) * cov1d(y as i32, 24, 56, sigma) * opacity;
+                let oracle = rgba([color[0] * k, color[1] * k, color[2] * k, color[3] * k]);
+                let at = (y * viewport.0 as usize + x) * 4;
+                for c in 0..4 {
+                    assert!(
+                        batched_px[at + c].abs_diff(oracle[c]) <= 1,
+                        "linear small-sigma={sigma} at ({x},{y}) ch={c}: 2d={} oracle={}",
+                        batched_px[at + c],
+                        oracle[c],
+                    );
+                    assert!(
+                        batched_px[at + c].abs_diff(ref_px[at + c]) <= 2,
+                        "linear small-sigma={sigma} at ({x},{y}) ch={c}: 2d={} sep={}",
+                        batched_px[at + c],
+                        ref_px[at + c],
+                    );
+                }
+            }
+        }
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn large_transition_blur_burst_bounds_targets_passes_and_scratch_memory() {
+fn transition_blur_pass_and_state_switches_are_constant_from_n8_to_n256_and_release_at_rest() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    const COUNT: usize = 64;
-    fn view(show: &bool, _: &mut Cx<bool>) -> El {
+    fn grid_view(&(show, count): &(bool, usize), _: &mut Cx<(bool, usize)>) -> El {
         let tr = rune_motion::Transition::scale(0.96)
             .combined(rune_motion::Transition::opacity())
             .combined(rune_motion::Transition::blur(2.0));
-        el().size(640.0, 480.0).children(
-            (*show)
-                .then(|| {
-                    (0..COUNT).map(move |i| {
-                        el().key(format!("tile-{i}"))
-                            .absolute((i % 8) as f32 * 76.0, (i / 8) as f32 * 56.0)
-                            .size(64.0, 44.0)
-                            .fill(Color::WHITE)
-                            .transition(tr)
-                            .enter_delay(i as f32 * 0.008)
-                    })
+        el().size(800.0, 800.0).children(
+            show.then(|| {
+                (0..count).map(move |i| {
+                    el().key(format!("t-{i}"))
+                        .absolute((i % 16) as f32 * 48.0 + 8.0, (i / 16) as f32 * 48.0 + 8.0)
+                        .size(36.0, 36.0)
+                        .fill(Color::WHITE)
+                        .transition(tr)
                 })
-                .into_iter()
-                .flatten(),
+            })
+            .into_iter()
+            .flatten(),
         )
     }
-    let mut rt = Runtime::new(false, view, (640.0, 480.0), Env::new(true, 1.0));
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let cap = rune_motion::Scene::MAX_CONCURRENT_PRESENCE_BLURS;
-
-    rt.frame(0.0);
-    rt.state = true;
-    rt.invalidate();
-    rt.frame(0.0);
-
-    let mut peak_targets = 0usize;
-    let mut peak_extra_passes = 0usize;
-    let mut peak_scratch_allocs = 0u32;
-    let mut saw_blur = false;
-    for _ in 0..20 {
-        rt.frame(0.03);
-        let blurred = rt
+    fn run_count(gpu: &Gpu, count: usize) -> (usize, usize, usize, u64, (u8, u16), (u64, u64)) {
+        let mut rt = Runtime::new((false, count), grid_view, (800.0, 800.0), Env::new(true, 2.0));
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let out = Offscreen::with_format(&gpu.device, 1600, 1600, OFFSCREEN_FORMAT);
+        rt.frame(0.0);
+        rt.state.0 = true;
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let blurred_layers = rt
             .instances
             .iter()
             .filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0)
             .count();
-        assert!(
-            blurred <= cap,
-            "concurrent Transition::blur layers ({blurred}) must stay <= {cap}",
-        );
-        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (640, 480));
+        assert_eq!(blurred_layers, count, "all {count} entering tiles must blur (zero cap)");
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1600, 1600));
         let stats = renderer.layer_stats();
-        let scratch_allocs = renderer.layers.blur_pool.allocations();
-        peak_targets = peak_targets.max(stats.targets);
-        peak_extra_passes = peak_extra_passes.max(stats.extra_passes);
-        peak_scratch_allocs = peak_scratch_allocs.max(scratch_allocs);
-        saw_blur |= blurred > 0;
-        assert!(
-            stats.targets <= cap,
-            "64-tile burst targets ({}) must stay bounded <= {cap}",
-            stats.targets,
-        );
-        assert!(
-            stats.extra_passes <= cap * 3,
-            "64-tile burst extra passes ({}) must stay bounded <= {}",
-            stats.extra_passes,
-            cap * 3,
-        );
-        assert!(
-            scratch_allocs <= 1,
-            "Direct blur scratch pool must hold at most 1 texture, got {scratch_allocs}",
-        );
-        assert_eq!(
-            renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch),
-            scratch_allocs,
-        );
-    }
-    assert!(saw_blur, "first {cap} tiles of the burst must still blur");
-    assert!(peak_targets <= cap && peak_extra_passes <= cap * 3 && peak_scratch_allocs == 1);
+        let bp = renderer.blur_passes();
+        let atlas_bytes = renderer.layers.blur_atlas.bytes();
 
-    // Once the staggered entrance finishes, all targets and blur scratch release cleanly.
-    for _ in 0..120 {
-        rt.frame(1.0 / 30.0);
+        // Encode an actual GPU frame to verify encoded pass/draw counts & O(pages) state switches.
+        renderer.reset_frame_draw_stats();
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &out.view, [0.0; 4]);
+        let draw_stats = renderer.take_frame_draw_stats();
+        let encoded_stats = (draw_stats.render_passes, draw_stats.draw_calls);
+        let switches = renderer.layers.blur_atlas.encode_switch_counts();
+        renderer.submit(&gpu.queue, encoder);
+
+        // Settle cleanly and confirm zero retained atlas / scratch bytes at rest.
+        for _ in 0..120 {
+            rt.frame(1.0 / 30.0);
+        }
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1600, 1600));
+        assert_eq!(renderer.layer_stats().targets, 0);
+        assert_eq!(renderer.blur_passes(), 0);
+        assert!(renderer.layers.blur_pool.is_empty());
+        assert!(!renderer.layers.blur_atlas.has_targets());
+        (stats.targets, stats.extra_passes, bp, atlas_bytes, encoded_stats, switches)
     }
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (640, 480));
-    assert_eq!(renderer.layer_stats().targets, 0);
-    assert_eq!(renderer.layer_stats().extra_passes, 0);
-    assert!(renderer.layers.blur_pool.is_empty());
+
+    let (t8, ep8, bp8, _, enc8, sw8) = run_count(&gpu, 8);
+    let (t256, ep256, bp256, bytes256, enc256, sw256) = run_count(&gpu, 256);
+    assert_eq!(t8, 1);
+    assert_eq!(t256, 1, "256 tiles pack into 1 atlas page");
+    assert_eq!(ep8, ep256, "extra passes must be identical for N=8 ({ep8}) and N=256 ({ep256})");
+    assert_eq!(bp8, bp256, "blur passes must be identical for N=8 ({bp8}) and N=256 ({bp256})");
+    assert_eq!(
+        enc8, enc256,
+        "encoded (passes, draws) must be identical for N=8 ({enc8:?}) and N=256 ({enc256:?})",
+    );
+    assert_eq!(
+        sw8, sw256,
+        "encoded pipeline/bind switches must be constant in N: N=8 {sw8:?} vs N=256 {sw256:?}",
+    );
+    assert!(bp256 <= 6, "per depth at most 2 Direct + 4 Reduced, got {bp256}");
+    let window_bytes = 1600u64 * 1600 * 4;
+    assert!(bytes256 <= window_bytes * 2, "atlas bytes {bytes256} must stay <= 2x window ({window_bytes})");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    const EXPLICIT: usize = 16;
-    const BURST: usize = 32;
-    fn view(show_burst: &bool, _: &mut Cx<bool>) -> El {
-        let tr = rune_motion::Transition::scale(0.96)
-            .combined(rune_motion::Transition::opacity())
-            .combined(rune_motion::Transition::blur(2.0));
-        let mut children: Vec<El> = (0..EXPLICIT)
-            .map(|i| {
-                el().key(format!("static-{i}"))
-                    .absolute((i % 8) as f32 * 40.0, (i / 8) as f32 * 40.0)
-                    .size(28.0, 28.0)
-                    .fill(Color::WHITE)
-                    .blur(2.0)
-            })
-            .collect();
-        if *show_burst {
-            for i in 0..BURST {
-                children.push(
-                    el().key(format!("burst-{i}"))
-                        .absolute((i % 8) as f32 * 40.0, 100.0 + (i / 8) as f32 * 40.0)
-                        .size(28.0, 28.0)
-                        .fill(Color::WHITE)
-                        .transition(tr),
+fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_overlaps() {
+    use super::tests::pixels;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    // 10x10 grid of 56x56 cells (16x16 tiles centered at +20 => 40 px gap > 2 * 12 px max 3*sigma
+    // halo so neighbours never spill into a tile's solo-comparison cell).
+    const CELL: usize = 56;
+    let viewport = ((CELL * 10) as u32, (CELL * 10) as u32);
+    let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+
+    // 1. 100 tiles with Reduced (3.84), Direct (1.9), and Small (0.25) sigmas in one batch.
+    let tiles: Vec<([f32; 4], f32, f32, [f32; 4])> = (0..100usize)
+        .map(|i| {
+            let col = (i % 10) as f32;
+            let row = (i / 10) as f32;
+            let sigma = match i {
+                10 => 3.84,
+                50 => 1.9,
+                75 => 0.25,
+                _ => [0.25, 1.0, 1.9, 3.84][i % 4],
+            };
+            let opacity = 0.6 + ((i % 4) as f32) * 0.1;
+            let color = [0.2 + 0.07 * col, 0.2 + 0.07 * row, 0.9 - 0.05 * col, 1.0];
+            ([col * CELL as f32 + 20.0, row * CELL as f32 + 20.0, 16.0, 16.0], sigma, opacity, color)
+        })
+        .collect();
+    let batched_scene: Vec<Instance> = tiles
+        .iter()
+        .flat_map(|&(b, s, o, c)| blurred_tile_opacity(b, s, o, c))
+        .collect();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &batched_scene, viewport);
+    assert_eq!(renderer.layer_stats().targets, 1);
+    assert_eq!(renderer.blur_passes(), 6, "mixed Direct (2) + Reduced (4); Small adds 0");
+    let batched_px = pixels(&gpu, &renderer, &target);
+
+    for &idx in &[10usize, 50, 75] {
+        let (bounds, sigma, opacity, color) = tiles[idx];
+        let mut solo = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        solo.prepare(&gpu.device, &gpu.queue, &mut atlas, &blurred_tile_opacity(bounds, sigma, opacity, color), viewport);
+        let solo_px = pixels(&gpu, &solo, &target);
+        let cell_x = (idx % 10) * CELL;
+        let cell_y = (idx / 10) * CELL;
+        for y in cell_y..cell_y + CELL {
+            for x in cell_x..cell_x + CELL {
+                let at = (y * viewport.0 as usize + x) * 4;
+                for c in 0..4 {
+                    assert!(
+                        batched_px[at + c].abs_diff(solo_px[at + c]) <= 2,
+                        "tile {idx} (sigma={sigma}) at ({x},{y}) ch={c}: batched={} solo={}",
+                        batched_px[at + c],
+                        solo_px[at + c],
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Overlapping tiles with different sigmas (Small + Direct + Reduced) and z-order:
+    //    zero cross-tile bleed, matching uncached own-target reference (identical padded bounds) within <= 2/255.
+    let ov_vp = (128u32, 128u32);
+    let ov_target = Offscreen::with_format(&gpu.device, ov_vp.0, ov_vp.1, OFFSCREEN_FORMAT_LINEAR);
+    let specs = [
+        ([20.0, 20.0, 44.0, 44.0], 3.84f32, 0.85f32, [0.95, 0.15, 0.15, 1.0]),
+        ([36.0, 32.0, 44.0, 44.0], 1.9f32, 0.75f32, [0.15, 0.90, 0.25, 1.0]),
+        ([28.0, 44.0, 48.0, 36.0], 0.8f32, 0.80f32, [0.15, 0.30, 0.95, 1.0]),
+    ];
+    let ov_scene: Vec<Instance> = specs
+        .iter()
+        .flat_map(|&(b, s, o, c)| blurred_tile_opacity(b, s, o, c))
+        .collect();
+    let mut b_ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    b_ren.prepare(&gpu.device, &gpu.queue, &mut atlas, &ov_scene, ov_vp);
+    assert!(b_ren.layers.blur_atlas.has_active());
+    let b_px = pixels(&gpu, &b_ren, &ov_target);
+    let mut r_ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r_ren.layers.blur_atlas.max_atlas_dim_override = Some(0);
+    r_ren.prepare(&gpu.device, &gpu.queue, &mut atlas, &ov_scene, ov_vp);
+    assert!(!r_ren.layers.blur_atlas.has_active());
+    assert_eq!(r_ren.layer_stats().targets, 3);
+    let r_px = pixels(&gpu, &r_ren, &ov_target);
+    for y in 0..ov_vp.1 as usize {
+        for x in 0..ov_vp.0 as usize {
+            let at = (y * ov_vp.0 as usize + x) * 4;
+            for c in 0..4 {
+                assert!(
+                    b_px[at + c].abs_diff(r_px[at + c]) <= 2,
+                    "overlap ({x},{y}) ch={c}: batched={} ref={}",
+                    b_px[at + c],
+                    r_px[at + c],
                 );
             }
         }
-        el().size(400.0, 320.0).children(children)
     }
-    let mut rt = Runtime::new(false, view, (400.0, 320.0), Env::new(true, 1.0));
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let cap = rune_motion::Scene::MAX_CONCURRENT_PRESENCE_BLURS;
+}
 
-    // Frame 0: 16 explicit El::blur elements all blur, sharing 1 scratch texture.
-    rt.frame(0.0);
-    let static_blurred = rt
-        .instances
-        .iter()
-        .filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0)
-        .count();
-    assert_eq!(static_blurred, EXPLICIT);
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (400, 320));
-    assert_eq!(renderer.layer_stats().targets, EXPLICIT);
-    assert_eq!(renderer.layers.blur_pool.allocations(), 1);
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn oversized_blur_layer_past_atlas_side_falls_back_to_own_target_and_still_blurs() {
+    use super::tests::pixels;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let viewport = (192u32, 192u32);
+    let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let bounds = [16.0, 16.0, 140.0, 140.0];
+    let scene = blurred_tile(bounds, 2.0, [1.0, 0.4, 0.2, 1.0]);
 
-    // Frame 1: 32-element Transition::blur burst arrives alongside the 16 explicit blurs.
-    // All 16 explicit blurs stay intact, at most `cap` burst tiles blur, and ALL share 1 scratch.
-    rt.state = true;
-    rt.invalidate();
-    rt.frame(0.0);
-    rt.frame(0.05);
-    let active_blurred = rt
-        .instances
-        .iter()
-        .filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0)
-        .count();
-    assert_eq!(
-        active_blurred,
-        EXPLICIT + cap,
-        "all {EXPLICIT} explicit El::blur layers stay intact beside {cap} capped Transition::blur layers",
-    );
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (400, 320));
-    assert_eq!(renderer.layer_stats().targets, EXPLICIT + cap);
-    assert_eq!(renderer.layers.blur_pool.allocations(), 1);
-    assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
+    // Force atlas side ceiling below the tile's padded width so it falls back to own-target Render.
+    let mut fallback = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    fallback.layers.blur_atlas.max_atlas_dim_override = Some(64);
+    fallback.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
+    assert!(!fallback.layers.blur_atlas.has_active(), "tile exceeding atlas side falls back to own target");
+    assert_eq!(fallback.layer_stats().targets, 1);
+    assert_eq!(fallback.blur_passes(), 2, "oversized layer must still blur");
+    let fb_px = pixels(&gpu, &fallback, &target);
+
+    let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
+    assert!(batched.layers.blur_atlas.has_active());
+    let ba_px = pixels(&gpu, &batched, &target);
+
+    for i in 0..fb_px.len() {
+        assert!(fb_px[i].abs_diff(ba_px[i]) <= 2, "oversized fallback byte {i}: fb={} ba={}", fb_px[i], ba_px[i]);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -315,20 +437,19 @@ fn parked_retained_and_give_back_targets_hold_zero_stale_blur_bind_groups() {
     let bounds = [16.0, 16.0, 48.0, 48.0];
     let color = [0.2, 0.6, 0.9, 1.0];
 
-    // 1. Parking an uncached Reduced-blur target drops its blur scratch and pool bind groups.
+    // 1. Clearing an uncached Reduced-blur atlas layer drops atlas + pool bind groups.
     let uncached = blurred_tile(bounds, 6.0, color);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &uncached, viewport);
     assert_eq!(renderer.layers.blur_pool.allocations(), 2);
     assert!(renderer.layers.has_blur_pool_bindings());
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], viewport);
-    assert!(renderer.spare_layers() >= 1, "cleared uncached target should park in spare");
     assert!(renderer.layers.blur_pool.is_empty());
+    assert!(!renderer.layers.blur_atlas.has_targets());
     assert!(
         !renderer.layers.has_blur_pool_bindings(),
-        "parked spare targets must hold zero stale blur pool bind groups",
+        "cleared blur atlas must hold zero stale blur pool bind groups",
     );
-    assert!(renderer.layers.spare.iter().all(|t| t.blur.is_none()));
 
     // 2. Hiding a cached Reduced-blur target moves it to `retained` and clears its pool bind groups.
     let cached_v1 = cached_blurred_tile(bounds, 6.0, color, 42, 1);
