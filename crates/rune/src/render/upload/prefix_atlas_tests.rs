@@ -338,7 +338,7 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
 }
 
 #[test]
-fn disjoint_fade_fold_matches_isolated_layer_render_at_zero_lsb() {
+fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
@@ -414,15 +414,59 @@ fn disjoint_fade_fold_matches_isolated_layer_render_at_zero_lsb() {
 
     let px_folded = render_stream(&folded);
     let px_isolated = render_stream(&isolated);
-    let max_lsb = px_folded
-        .iter()
-        .zip(&px_isolated)
-        .map(|(&a, &b)| a.abs_diff(b))
-        .max()
-        .unwrap_or(0);
+    let mut max_lsb = 0u8;
+    let mut interior_max_lsb = 0u8;
+    for y in 0..size.1 as usize {
+        for x in 0..size.0 as usize {
+            let base = (y * size.0 as usize + x) * 4;
+            for c in 0..4 {
+                let d = px_folded[base + c].abs_diff(px_isolated[base + c]);
+                max_lsb = max_lsb.max(d);
+                // Strictly inside the non-fade interior ([8 + 20 .. 152 - 20]), clip_alpha == 1.0.
+                if (29..131).contains(&x) && (9..55).contains(&y) {
+                    interior_max_lsb = interior_max_lsb.max(d);
+                }
+            }
+        }
+    }
     assert_eq!(
-        max_lsb, 0,
-        "folded pairwise-disjoint scroll-faded row must match isolated layer render at 0 LSB",
+        interior_max_lsb, 0,
+        "non-fade interior pixels must match isolated layer render at exact 0 LSB",
+    );
+    // Soft-fade ramp edges match single-primitive fade folding: eliminating the intermediate 8-bit
+    // SDR offscreen texture removes the extra `round(ch * 255) / 255` step (<= 1 LSB in 8-bit SDR).
+    assert!(
+        max_lsb <= 1,
+        "folded pairwise-disjoint scroll-faded row must stay within <= 1 LSB on 8-bit SDR, got {max_lsb}",
+    );
+
+    // On unquantized Rgba16Float targets, verify algebraic parity across the entire fade ramp.
+    let render_f16 = |stream: &[Instance]| -> Vec<u8> {
+        let mut r = Renderer::new(device, wgpu::TextureFormat::Rgba16Float);
+        r.attach_gpu(&gpu);
+        let target = Offscreen::with_format(device, size.0, size.1, wgpu::TextureFormat::Rgba16Float);
+        let mut local_atlas = Atlas::new();
+        r.prepare(device, queue, &mut local_atlas, stream, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        r.submit(queue, enc);
+        target.read(device)
+    };
+    let f16_folded = render_f16(&folded);
+    let f16_isolated = render_f16(&isolated);
+    let max_f16_diff = f16_folded
+        .chunks_exact(2)
+        .zip(f16_isolated.chunks_exact(2))
+        .map(|(a, b)| {
+            let fa = f16_bits_to_f32(u16::from_le_bytes([a[0], a[1]]));
+            let fb = f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            (fa - fb).abs()
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_f16_diff <= 1e-3,
+        "Rgba16Float folded scroll-fade row must match isolated layer algebraically, got max diff {max_f16_diff}",
     );
 }
 
@@ -513,6 +557,7 @@ fn between_custom_layer_draws_certifies_and_admits_depth_zero_clean_span() {
         r_f.set_strict_upload_prefix_check(true);
         r_f.reset_upload_prefix_stats();
         r_f.set_fade_stops(rt_f.fade_stops());
+        r_f.set_layer_masks(rt_f.layer_masks());
         let proof = rt_f.upload_prefix_proof();
         let inst_f = rt_f.instances.clone();
         r_f.next_instances_with_prefix(rt_f.paint_count(), None, proof, &inst_f);
@@ -523,6 +568,7 @@ fn between_custom_layer_draws_certifies_and_admits_depth_zero_clean_span() {
         r_f.submit(queue, enc_f);
 
         r_r.set_fade_stops(rt_r.fade_stops());
+        r_r.set_layer_masks(rt_r.layer_masks());
         r_r.uploads.forget_instances();
         let inst_r = rt_r.instances.clone();
         r_r.prepare_ui(device, queue, &mut rt_r.text.atlas, &inst_r, size);

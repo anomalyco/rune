@@ -1,4 +1,4 @@
-//! Unit tests for 0-LSB pairwise-disjoint `end_layer` inline clip/fade folding and fail-closed
+//! Unit tests for pairwise-disjoint `end_layer` inline clip/fade folding and fail-closed
 //! boundaries (opacity < 1, LCD glyphs, overlapping bounds, `> 8` primitives, rounded clips,
 //! rotated glyphs, non-finite fields, and non-leaf kinds).
 

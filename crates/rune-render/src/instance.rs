@@ -373,7 +373,8 @@ pub fn end_layer(
         && (2..=MAX_DISJOINT_FOLD_PRIMITIVES).contains(&primitives)
         && try_fold_disjoint_layer(instances, marks, start, primitives, scope)
     {
-        // Folded inline onto pairwise-disjoint direct leaf primitives with exact 0-LSB clip/fade/opacity.
+        // Folded inline onto pairwise-disjoint direct non-LCD leaf primitives (algebraically exact;
+        // matches single-primitive fade folding by skipping the intermediate 8-bit SDR quantization).
     } else {
         instances.push(Instance::end_layer());
         if let Some(&mark) = marks.get(start) {

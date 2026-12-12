@@ -76,13 +76,16 @@ impl paint_state::PaintState {
         let folded = instances.len() < before;
         if folded {
             self.shift_selection_rect_indices_signed(start + 1, -1);
+            if (is_cycle || is_track) && primitives > 1 {
+                self.keep.cycles.exclude_multi_fold_geometry_slots(start);
+            }
         }
         if is_cycle {
             self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if is_track {
             self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if folded {
-            self.keep.cycles.layer_folded_scope(start, primitives > 1, opacity);
+            self.keep.cycles.layer_folded(start, primitives, opacity);
         }
         folded
     }
