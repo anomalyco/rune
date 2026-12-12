@@ -1,0 +1,397 @@
+//! Pure Android APK build planning and external tool command-argument builders.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::CliError;
+use crate::android::config::ResolvedAndroidConfig;
+use crate::android::manifest::{validate_android_activity_name, validate_android_package_id};
+use crate::android::toolchain::NdkAbiTools;
+use crate::android::{AndroidAbi, HostOs};
+use crate::args::error_fmt;
+
+/// One planned APK artifact produced by `rune android build`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApkOutputPlan {
+    pub label: String,
+    pub output_path: PathBuf,
+    pub unaligned_path: PathBuf,
+    pub aligned_path: PathBuf,
+    pub abis: Vec<AndroidAbi>,
+}
+
+/// Summary returned by a completed (or dry-run) Android build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildResult {
+    pub app_id: String,
+    pub activity: String,
+    pub apks: Vec<ApkOutputPlan>,
+}
+
+/// Computes planned APK output artifacts for single-ABI, universal multi-ABI, or `--split-per-abi`.
+pub fn plan_apk_outputs(
+    package: &str,
+    abis: &[AndroidAbi],
+    split_per_abi: bool,
+    work_dir: &Path,
+    out_dir: &Path,
+) -> Vec<ApkOutputPlan> {
+    if split_per_abi || abis.len() == 1 {
+        abis.iter()
+            .map(|&abi| {
+                let label = abi.as_str().to_string();
+                ApkOutputPlan {
+                    output_path: out_dir.join(format!("{package}-{label}.apk")),
+                    unaligned_path: work_dir.join(format!("unaligned-{label}.apk")),
+                    aligned_path: work_dir.join(format!("aligned-{label}.apk")),
+                    label,
+                    abis: vec![abi],
+                }
+            })
+            .collect()
+    } else {
+        vec![ApkOutputPlan {
+            label: "universal".to_string(),
+            output_path: out_dir.join(format!("{package}-universal.apk")),
+            unaligned_path: work_dir.join("unaligned-universal.apk"),
+            aligned_path: work_dir.join("aligned-universal.apk"),
+            abis: abis.to_vec(),
+        }]
+    }
+}
+
+/// Selects the APK to install on a device from the set of built APKs.
+pub fn select_apk_for_device(
+    apks: &[ApkOutputPlan],
+    device_abi: Option<AndroidAbi>,
+) -> Result<&ApkOutputPlan, CliError> {
+    if apks.len() == 1 {
+        return Ok(&apks[0]);
+    }
+    if let Some(abi) = device_abi {
+        if let Some(found) = apks.iter().find(|plan| plan.abis.contains(&abi)) {
+            return Ok(found);
+        }
+        let built: Vec<&str> = apks.iter().map(|p| p.label.as_str()).collect();
+        return Err(error_fmt(format_args!(
+            "connected device ABI is `{abi}`, which was not built (built: {})",
+            built.join(", ")
+        )));
+    }
+    Err(CliError::new(
+        "multiple split APKs were built and device ABI could not be determined; pass `--abi <abi>` or omit `--split-per-abi`",
+    ))
+}
+
+/// Constructs `cargo build` arguments and NDK compiler/linker environment variables for one ABI.
+pub fn build_cargo_command_spec(
+    config: &ResolvedAndroidConfig,
+    abi_tools: &NdkAbiTools,
+) -> (Vec<OsString>, Vec<(String, OsString)>) {
+    let mut args = vec![
+        OsString::from("build"),
+        OsString::from("--manifest-path"),
+        config.manifest_path.as_os_str().to_os_string(),
+        OsString::from("--target"),
+        OsString::from(abi_tools.abi.rust_target()),
+        OsString::from("-p"),
+        OsString::from(&config.package),
+    ];
+    if config.release {
+        args.push(OsString::from("--release"));
+    }
+    if config.no_default_features {
+        args.push(OsString::from("--no-default-features"));
+    }
+    if !config.features.is_empty() {
+        args.push(OsString::from("--features"));
+        args.push(OsString::from(config.features.join(",")));
+    }
+    if let Some(target_dir) = &config.target_dir {
+        args.push(OsString::from("--target-dir"));
+        args.push(target_dir.as_os_str().to_os_string());
+    }
+
+    let cc_suffix = abi_tools.abi.cc_env_suffix();
+    let cargo_suffix = abi_tools.abi.cargo_env_suffix();
+    let env_vars = vec![
+        (
+            format!("CC_{cc_suffix}"),
+            abi_tools.clang.as_os_str().to_os_string(),
+        ),
+        (
+            format!("AR_{cc_suffix}"),
+            abi_tools.ar.as_os_str().to_os_string(),
+        ),
+        (
+            format!("CARGO_TARGET_{cargo_suffix}_LINKER"),
+            abi_tools.clang.as_os_str().to_os_string(),
+        ),
+    ];
+
+    (args, env_vars)
+}
+
+/// Constructs `aapt2 compile --dir <res_dir> -o <compiled_zip>` arguments.
+pub fn build_aapt2_compile_args(res_dir: &Path, compiled_zip: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("compile"),
+        OsString::from("--dir"),
+        res_dir.as_os_str().to_os_string(),
+        OsString::from("-o"),
+        compiled_zip.as_os_str().to_os_string(),
+    ]
+}
+
+/// Constructs `aapt2 link` arguments, including `--min-sdk-version`, optional compiled resources,
+/// and `R.java` generation.
+pub fn build_aapt2_link_args(
+    android_jar: &Path,
+    manifest: &Path,
+    min_sdk: u32,
+    compiled_res_zip: Option<&Path>,
+    java_gen_dir: Option<&Path>,
+    base_apk: &Path,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("link"),
+        OsString::from("-I"),
+        android_jar.as_os_str().to_os_string(),
+        OsString::from("--manifest"),
+        manifest.as_os_str().to_os_string(),
+        OsString::from("--min-sdk-version"),
+        OsString::from(min_sdk.to_string()),
+    ];
+    if let Some(res_zip) = compiled_res_zip {
+        args.push(OsString::from("--auto-add-overlay"));
+        if let Some(gen_dir) = java_gen_dir {
+            args.push(OsString::from("--java"));
+            args.push(gen_dir.as_os_str().to_os_string());
+        }
+        args.push(res_zip.as_os_str().to_os_string());
+    }
+    args.push(OsString::from("-o"));
+    args.push(base_apk.as_os_str().to_os_string());
+    args
+}
+
+/// Constructs `kotlinc` arguments for JVM 11 bytecode targeting Android.
+pub fn build_kotlinc_args(
+    android_jar: &Path,
+    output: &Path,
+    kotlin_files: &[PathBuf],
+    java_files: &[PathBuf],
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("-cp"),
+        android_jar.as_os_str().to_os_string(),
+        OsString::from("-jvm-target"),
+        OsString::from("11"),
+        OsString::from("-d"),
+        output.as_os_str().to_os_string(),
+    ];
+    for file in kotlin_files {
+        args.push(file.as_os_str().to_os_string());
+    }
+    for file in java_files {
+        args.push(file.as_os_str().to_os_string());
+    }
+    args
+}
+
+/// Constructs `javac` arguments for compiling consumer `.java` sources and generated `R.java`
+/// against `android.jar`, compiled Kotlin classes, and optional `kotlin-stdlib.jar`.
+pub fn build_javac_args(
+    host: HostOs,
+    android_jar: &Path,
+    kotlin_classes_dir: &Path,
+    kotlin_stdlib: Option<&Path>,
+    output_dir: &Path,
+    java_files: &[PathBuf],
+) -> Vec<OsString> {
+    let sep = host.classpath_separator();
+    let mut classpath = OsString::new();
+    classpath.push(android_jar.as_os_str());
+    classpath.push(sep);
+    classpath.push(kotlin_classes_dir.as_os_str());
+    if let Some(stdlib) = kotlin_stdlib {
+        classpath.push(sep);
+        classpath.push(stdlib.as_os_str());
+    }
+
+    let mut args = vec![
+        OsString::from("-source"),
+        OsString::from("11"),
+        OsString::from("-target"),
+        OsString::from("11"),
+        OsString::from("-cp"),
+        classpath,
+        OsString::from("-d"),
+        output_dir.as_os_str().to_os_string(),
+    ];
+    for file in java_files {
+        args.push(file.as_os_str().to_os_string());
+    }
+    args
+}
+
+/// Constructs `d8` arguments to convert JVM bytecode and `kotlin-stdlib.jar` into DEX files.
+pub fn build_d8_args(
+    android_jar: &Path,
+    min_sdk: u32,
+    dex_dir: &Path,
+    classes_jar: &Path,
+    kotlin_stdlib: &Path,
+) -> Vec<OsString> {
+    vec![
+        OsString::from("--lib"),
+        android_jar.as_os_str().to_os_string(),
+        OsString::from("--min-api"),
+        OsString::from(min_sdk.to_string()),
+        OsString::from("--output"),
+        dex_dir.as_os_str().to_os_string(),
+        classes_jar.as_os_str().to_os_string(),
+        kotlin_stdlib.as_os_str().to_os_string(),
+    ]
+}
+
+/// Constructs `adb [-s <serial>] install -r <apk>` arguments.
+pub fn build_adb_install_args(serial: Option<&str>, apk: &Path) -> Vec<OsString> {
+    let mut args = Vec::new();
+    if let Some(id) = serial {
+        args.push(OsString::from("-s"));
+        args.push(OsString::from(id));
+    }
+    args.push(OsString::from("install"));
+    args.push(OsString::from("-r"));
+    args.push(apk.as_os_str().to_os_string());
+    args
+}
+
+/// Validates an `--inspect-socket` address passed to `adb shell am start`.
+///
+/// Accepts strict socket address characters (`localabstract:<name>`, `127.0.0.1:<port>`,
+/// `[::1]:<port>`, or simple Unix paths) while rejecting empty values, leading dashes,
+/// whitespace, control characters (including NUL/newlines), and shell metacharacters.
+pub fn validate_inspect_socket(sock: &str) -> Result<(), CliError> {
+    if sock.is_empty() || sock.starts_with('-') {
+        return Err(error_fmt(format_args!(
+            "invalid --inspect-socket value '{sock}': must be a non-empty socket address"
+        )));
+    }
+    let valid = sock.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'.' | b':' | b'/' | b'-' | b'[' | b']')
+    });
+    if !valid {
+        return Err(error_fmt(format_args!(
+            "invalid --inspect-socket value '{sock}': contains disallowed characters for adb shell"
+        )));
+    }
+    Ok(())
+}
+
+/// Wraps a validated value in POSIX single quotes for safe passage through `adb shell`
+/// (`/system/bin/sh`), preventing glob expansion (such as `[::1]`) and `$` variable expansion.
+pub fn posix_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Constructs validated and shell-safe `adb [-s <serial>] shell am start -n '<app_id>/<activity>'` arguments.
+pub fn build_adb_launch_args(
+    serial: Option<&str>,
+    app_id: &str,
+    activity: &str,
+    inspect_socket: Option<&str>,
+) -> Result<Vec<OsString>, CliError> {
+    validate_android_package_id(app_id)?;
+    validate_android_activity_name(activity)?;
+    if let Some(sock) = inspect_socket {
+        validate_inspect_socket(sock)?;
+    }
+
+    let mut args = Vec::new();
+    if let Some(id) = serial {
+        args.push(OsString::from("-s"));
+        args.push(OsString::from(id));
+    }
+    args.push(OsString::from("shell"));
+    args.push(OsString::from("am"));
+    args.push(OsString::from("start"));
+    args.push(OsString::from("-n"));
+    args.push(OsString::from(posix_single_quote(&format!(
+        "{app_id}/{activity}"
+    ))));
+    if let Some(sock) = inspect_socket {
+        args.push(OsString::from("--es"));
+        args.push(OsString::from("dev.rune.INSPECT_SOCKET"));
+        args.push(OsString::from(posix_single_quote(sock)));
+    }
+    Ok(args)
+}
+
+/// Recursively collects `.kt` and `.java` files from Rune's Kotlin host dir and extra consumer sources.
+pub fn collect_source_files(
+    rune_kotlin_dir: &Path,
+    extra_sources: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), CliError> {
+    if !rune_kotlin_dir.exists() {
+        return Err(error_fmt(format_args!(
+            "Rune Kotlin host directory does not exist: {} (pass `--rune-kotlin-dir <dir>` to override)",
+            rune_kotlin_dir.display()
+        )));
+    }
+    let mut kt_files = Vec::new();
+    let mut java_files = Vec::new();
+    walk_jvm_sources(rune_kotlin_dir, &mut kt_files, &mut java_files)?;
+    if kt_files.is_empty() {
+        return Err(error_fmt(format_args!(
+            "no `.kt` files found in Rune Kotlin host directory {}",
+            rune_kotlin_dir.display()
+        )));
+    }
+
+    for src in extra_sources {
+        if !src.exists() {
+            return Err(error_fmt(format_args!(
+                "extra Android source path does not exist: {}",
+                src.display()
+            )));
+        }
+        walk_jvm_sources(src, &mut kt_files, &mut java_files)?;
+    }
+
+    kt_files.sort();
+    kt_files.dedup();
+    java_files.sort();
+    java_files.dedup();
+    Ok((kt_files, java_files))
+}
+
+pub(crate) fn walk_jvm_sources(
+    path: &Path,
+    kt_files: &mut Vec<PathBuf>,
+    java_files: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    if path.is_file() {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("kt") => kt_files.push(path.to_path_buf()),
+            Some("java") => java_files.push(path.to_path_buf()),
+            _ => {}
+        }
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(path)
+        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", path.display())))?
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        walk_jvm_sources(&entry, kt_files, java_files)?;
+    }
+    Ok(())
+}

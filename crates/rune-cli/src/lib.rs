@@ -3,6 +3,7 @@
 //! Workspace lints enforce `deny(unsafe_code)` across the crate; only the leaf process-group
 //! signal helpers in `dev::proc` and the Linux `dlopen` probe in `doctor` opt in locally.
 
+pub mod android;
 pub mod args;
 pub mod capture;
 #[cfg(test)]
@@ -125,5 +126,6 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
         args::Command::Capture(cmd) => capture::run(&cmd),
         args::Command::Replay(opts) => replay::run(&opts),
         args::Command::Inspect(cmd) => inspect::run(&cmd),
+        args::Command::Android(cmd) => android::run(&cmd),
     }
 }
