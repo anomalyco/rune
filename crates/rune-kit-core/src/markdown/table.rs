@@ -367,8 +367,6 @@ impl Renderer<'_> {
                 None => frame = frame.growth_card(0.0, 38.0),
             }
         }
-        let round = ring.is_some() || fill.is_some();
-        let mut viewport_corners = if round { [6.0; 4] } else { [0.0; 4] };
         if let Some(body) = &s.table_body {
             // The frame doesn't clip, so the card's shadow shows past it; the header row and
             // the card clip their own overflow instead.
@@ -378,14 +376,14 @@ impl Renderer<'_> {
                     None => frame = ringed(frame.radius(6.0), ring),
                 }
             }
-            // The header's overflow stops at the frame's rounded top corners (handled by the
-            // stationary viewport when `fixed` is set).
-            let r = if round { (6.0 - inset).max(0.0) } else { 0.0 };
             frame = frame.child(data.head(self, &geom));
-            let bot_r = if t.rows.is_empty() { r } else { body.radius };
-            viewport_corners = [r, r, bot_r, bot_r];
             if !t.rows.is_empty() {
-                let mut rows = col().key("tbc").w_full().clip_rounded(body.radius);
+                let mut rows = col().key("tbc").w_full();
+                rows = if s.table_row_hover.is_some() {
+                    rows.clip_rounded(body.radius)
+                } else {
+                    rows.clip_soft(0.0)
+                };
                 for i in 0..t.rows.len() {
                     rows = rows.child(data.body(self, &geom, i));
                 }
@@ -414,7 +412,7 @@ impl Renderer<'_> {
         } else {
             match (ring, fixed.is_some()) {
                 (Some(ring), true) => decor = ringed(decor.radius(6.0), ring),
-                (Some(ring), false) => frame = ringed(frame.radius(6.0), ring).clip_rounded(6.0),
+                (Some(ring), false) => frame = ringed(frame.radius(6.0), ring).clip_soft(0.0),
                 (None, true) => {}
                 (None, false) => frame = frame.clip_soft(0.0),
             }
@@ -436,7 +434,7 @@ impl Renderer<'_> {
             // Centred, the frame and its scroll viewport are only as wide as the table, so they
             // sit in the middle of the column; wider than the column, the viewport keeps the
             // column's width and the rows scroll inside it.
-            return self.wide_frame(decor, frame.w(rows_w), over, center.then_some(card), viewport_corners, live_cols);
+            return self.wide_frame(decor, frame.w(rows_w), over, center.then_some(card), live_cols);
         }
         let card = total + 2.0 * inset;
         let prose_cap = s.prose_width.filter(|_| center).map(|pw| if s.table_full_width { card.max(pw) } else { card });
@@ -466,13 +464,12 @@ impl Renderer<'_> {
 
     /// `rows`, a table sized to the text width, scrolling sideways in `decor` when `over` it, with
     /// a floating overlay scroll bar over its bottom edge that adds zero layout height.
-    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, corners: [f32; 4], live_cols: bool) -> El {
+    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, live_cols: bool) -> El {
         let decor = match cap {
             Some(cap) => decor.max_w(cap).self_center(),
             None => decor,
         };
-        let mut viewport = col().key("scroll").w_full().scroll_x();
-        viewport = if corners == [0.0; 4] { viewport.clip_soft(0.0) } else { viewport.clip_corners(corners) };
+        let mut viewport = col().key("scroll").w_full().scroll_x().clip_soft(0.0);
         if live_cols {
             viewport = viewport.growth_card(0.0, 38.0);
         }
@@ -608,8 +605,12 @@ impl Renderer<'_> {
                 (None, true, true, _) => cell.w_frac(natural / total).shrink().min_w(*natural),
             };
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
-            // not run into the next column.
-            let cell = col_motion(cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0), live_cols)
+            // not run into the next column. Settled `scroll_wide` tables keep every column at or
+            // above its widest word, so skipping per-cell clips avoids corner-cell `Kind::Layer`
+            // splits inside rounded body cards.
+            let cell = cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y);
+            let cell = if self.scroll_wide && !live_cols { cell } else { cell.clip_soft(0.0) };
+            let cell = col_motion(cell, live_cols)
                 .child(self.select_inline_resolved(
                     content,
                     &resolved,

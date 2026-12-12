@@ -14,7 +14,7 @@ use rune::present::{ScrollChromeDriver, VerticalNativeBarSnapshot, VerticalNativ
 
 use super::bar::{Bar, track_len_with};
 use super::style::{ScrollBarStyle, ShowMode};
-use super::visibility::{BarState, Glide, Phase};
+use super::visibility::{BarState, FADE_TAIL, Glide, Phase};
 
 impl ScrollBarStyle {
     /// Returns `true` when this style belongs to the certified declarative vertical subset
@@ -69,15 +69,37 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
         let at = self.bar.pos.get();
         let (_, shows) = track_len_with(at, &style.track, 0.0);
         let thumb_width = if self.bar.wide() { style.hover_width } else { style.width };
-        let settled_visuals = || {
-            (self.bar.opacity.get() - 1.0).abs() <= 1e-4
-                && (self.bar.thumb.get()[2] - thumb_width).abs() <= 1e-3
+        let settled_thumb = || {
+            (self.bar.thumb.get()[2] - thumb_width).abs() <= 1e-3
                 && self.bar.fill.get() == self.bar.thumb_fill()
         };
+        let settled_visuals = || (self.bar.opacity.get() - 1.0).abs() <= 1e-4 && settled_thumb();
         let visible = match state {
             BarState::NoOverflow if !shows => false,
             BarState::Always { glide: Glide::Idle } if shows && !self.overlay => {
                 if !settled_visuals() {
+                    return None;
+                }
+                true
+            }
+            BarState::Overlay { phase: Phase::Hidden, glide: Glide::Idle }
+                if self.overlay && self.bar.opacity.get() <= 1e-4 =>
+            {
+                false
+            }
+            BarState::Overlay { phase: Phase::Pulsing { until }, glide: Glide::Idle }
+                if shows && self.overlay && now < until - FADE_TAIL =>
+            {
+                let delay = f64::from(style.reveal_hit_delay());
+                if !style.track.gutter && !self.bar.hit_gate.get().is_ready(delay, now) {
+                    return None;
+                }
+                // `Live::pulse(1.0, 0.0, hold)` stores rest `0.0` in `opacity.get()` while the
+                // active hold plateau renders at `1.0`; `chrome.rs` verifies `!is_node_animating`
+                // and exact 128-byte `thumb` quad parity before arming.
+                if !settled_thumb()
+                    || (self.bar.opacity.get() > 1e-4 && (self.bar.opacity.get() - 1.0).abs() > 1e-4)
+                {
                     return None;
                 }
                 true
@@ -134,7 +156,15 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
         at.viewport = at.drawn;
         self.bar.pos.set(at);
         self.bar.note_now(now);
-        if overlay && matches!(self.bar.state.get(), BarState::Overlay { .. }) {
+        if overlay
+            && matches!(
+                self.bar.state.get(),
+                BarState::Overlay {
+                    phase: Phase::Held | Phase::HeldScrolled { .. } | Phase::Pulsing { .. },
+                    ..
+                }
+            )
+        {
             let hold_until = now + self.bar.style().track.hold.as_secs_f64();
             self.bar.state.set(BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, glide: Glide::Idle });
         }

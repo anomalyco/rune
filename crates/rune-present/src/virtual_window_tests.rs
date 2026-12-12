@@ -480,7 +480,8 @@ fn composite_straddling_rounded_inner_layer_and_offset_fade_wrap_slice_once_with
         opens
     };
 
-    // 1. Direct compositing wraps the ENTIRE slice ONCE (1 outer + 1 inner = 2 total opens).
+    // 1. Direct compositing wraps ONLY the straddling inner scope (1 outer + 1 inner = 2 total
+    //    opens), leaving the non-straddling leading `faded_glyph` unwrapped outside `Kind::Layer`.
     let (mut direct_out, mut direct_marks) = (Vec::new(), Vec::new());
     let n_direct = append_sampled_layer_instances(
         &make_sample(CompositingMode::Direct),
@@ -493,11 +494,12 @@ fn composite_straddling_rounded_inner_layer_and_offset_fade_wrap_slice_once_with
     assert_eq!(n_direct, 6);
     assert_eq!(direct_marks.len(), 6);
     assert_eq!(assert_balanced(&direct_out), 2);
-    assert_eq!(direct_out[0].clip, [0.0, 0.0, 200.0, 150.0]);
     assert_eq!(
-        direct_out[1].fade, orig_fade,
-        "zero double-quantization drift on offset fade"
+        direct_out[0].fade, orig_fade,
+        "non-straddling faded quad stays unwrapped with zero double-quantization drift"
     );
+    assert_eq!(direct_out[1].kind(), Some(Kind::Layer));
+    assert_eq!(direct_out[1].clip, [0.0, 0.0, 200.0, 150.0]);
     assert_eq!(
         direct_out[2].clip, card_clip,
         "inner rounded layer keeps original corner centers"

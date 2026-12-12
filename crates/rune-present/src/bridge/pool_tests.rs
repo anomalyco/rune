@@ -213,16 +213,23 @@ fn pool_is_bounded_and_prev_content_hits_live_contents_on_second_frame() {
         "prev_content must resolve frame-1 live contents on frame 2 for zero-copy reuse"
     );
 
-    // Frame 2: replace all 12 layers with new captures -> pool caps strictly at 8 buffers.
+    // Frame 2: replace all 12 layers with new captures -> pool caps strictly at 2 buffers.
     for i in 1..=12u64 {
         push_pooled_capture(&mut bridge, RetainedLayerId(i), 100 + i as usize, 16, 2, false);
     }
     let _ = bridge.commit_captures(vp, 1.0, 0.016);
     assert_eq!(
         bridge.pooled_instance_arc_count(),
-        8,
-        "free_instance_arcs must stay bounded at MAX_POOLED_BUFFERS (8)"
+        2,
+        "free_instance_arcs must stay bounded at MAX_POOLED_BUFFERS (2)"
     );
+
+    // Active TrimUnused must clear the capture pool while preserving live layers.
+    let bytes_before_trim = bridge.approx_heap_bytes();
+    bridge.trim_unused();
+    assert_eq!(bridge.pooled_instance_arc_count(), 0);
+    assert_eq!(bridge.contents.len(), 12);
+    assert!(bridge.approx_heap_bytes() < bytes_before_trim);
 
     // Unmount all layers and rest(true): bridge clears pool and returns true to drop itself.
     let _ = bridge.commit_captures(vp, 1.0, 0.032);
@@ -238,10 +245,10 @@ fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_la
     let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
     let big_id = RetainedLayerId(10);
 
-    // Retire one large 10,000-instance (~1.28 MiB) buffer into the pool.
-    push_pooled_capture(&mut bridge, big_id, 0, 10_000, 4, false);
+    // Retire one 2,000-instance (~256 KiB) buffer into the 512 KiB pool.
+    push_pooled_capture(&mut bridge, big_id, 0, 2_000, 4, false);
     let _ = bridge.commit_captures(vp, 1.0, 0.0);
-    push_pooled_capture(&mut bridge, big_id, 1, 10_000, 4, false);
+    push_pooled_capture(&mut bridge, big_id, 1, 2_000, 4, false);
     let _ = bridge.commit_captures(vp, 1.0, 0.016);
     assert_eq!(bridge.pooled_instance_arc_count(), 1);
 
@@ -250,11 +257,11 @@ fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_la
     assert_eq!(empty_arc.capacity(), 0);
     assert_eq!(bridge.pooled_instance_arc_count(), 1);
 
-    // A tiny 2-instance layer must NOT pin the retired 10,000-instance buffer.
+    // A tiny 2-instance layer must NOT pin the retired 2,000-instance buffer.
     let tiny_arc = bridge.take_pooled_instance_arc(2);
     assert!(
         tiny_arc.capacity() <= 64,
-        "tiny layer must not pin a 10,000-instance buffer (got cap={})",
+        "tiny layer must not pin a 2,000-instance buffer (got cap={})",
         tiny_arc.capacity()
     );
     assert_eq!(
@@ -263,9 +270,9 @@ fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_la
         "declined large buffer stays pooled for large sibling layers"
     );
 
-    // Retiring 6 x 10,000-instance (~7.68 MiB) layers must stay strictly within MAX_POOL_BYTES (4 MiB).
+    // Retiring 6 x 2,000-instance (~1.5 MiB) layers must stay strictly within MAX_POOL_BYTES (512 KiB).
     for i in 1..=6u64 {
-        push_pooled_capture(&mut bridge, RetainedLayerId(i), i as usize, 10_000, 1, false);
+        push_pooled_capture(&mut bridge, RetainedLayerId(i), i as usize, 2_000, 1, false);
     }
     let _ = bridge.commit_captures(vp, 1.0, 0.032);
     for i in 1..=6u64 {
@@ -273,20 +280,67 @@ fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_la
             &mut bridge,
             RetainedLayerId(i),
             100 + i as usize,
-            10_000,
+            2_000,
             1,
             false,
         );
     }
     let _ = bridge.commit_captures(vp, 1.0, 0.048);
     assert!(
-        bridge.capture_pool.approx_heap_bytes() <= (4 << 20) + 4096,
-        "pool retained bytes ({}) must stay bounded by MAX_POOL_BYTES",
+        bridge.capture_pool.approx_heap_bytes() <= (512 << 10) + 4096,
+        "pool retained bytes ({}) must stay bounded by MAX_POOL_BYTES (512 KiB)",
         bridge.capture_pool.approx_heap_bytes()
     );
     assert!(
-        bridge.pooled_instance_arc_count() <= 3,
-        "at most three 1.28 MiB instance buffers fit inside the 4 MiB pool cap (got {})",
+        bridge.pooled_instance_arc_count() <= 2,
+        "at most two buffers fit inside MAX_POOLED_BUFFERS / 512 KiB cap (got {})",
         bridge.pooled_instance_arc_count()
+    );
+
+    // A single buffer larger than 512 KiB (5,000 instances = 640 KiB) must be dropped, not pooled.
+    bridge.trim_unused();
+    push_pooled_capture(&mut bridge, RetainedLayerId(99), 0, 5_000, 1, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.064);
+    push_pooled_capture(&mut bridge, RetainedLayerId(99), 1, 5_000, 1, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.080);
+    assert_eq!(
+        bridge.pooled_instance_arc_count(),
+        0,
+        "buffers exceeding MAX_POOL_BYTES (512 KiB) must be released immediately"
+    );
+}
+
+#[test]
+fn displaced_same_owner_timeline_recycles_immediately_and_heap_bytes_include_committed_and_aux() {
+    let epoch = rune_core::time::now();
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+
+    push_pooled_capture(&mut bridge, RetainedLayerId(1), 0, 128, 16, false);
+    if let Some(CapturedLayer::Eligible { content, .. }) = bridge.frame_captures.last_mut() {
+        content.painted_coverage.fixed_viewport_box = true;
+    }
+    let _ = bridge.commit_captures(vp, 1.0, 0.0);
+    assert!(bridge.prev_contents.is_empty());
+
+    // Switching tabs replaces owner_slot 0 with a new RetainedLayerId(2) timeline capture:
+    // old tab 1 must recycle immediately instead of pinning in `prev_contents`.
+    push_pooled_capture(&mut bridge, RetainedLayerId(2), 1, 128, 16, false);
+    if let Some(CapturedLayer::Eligible { content, .. }) = bridge.frame_captures.last_mut() {
+        content.painted_coverage.fixed_viewport_box = true;
+    }
+    let _ = bridge.commit_captures(vp, 1.0, 0.016);
+    assert!(
+        bridge.prev_contents.is_empty(),
+        "displaced same-owner timeline tab must recycle instead of staging in prev_contents"
+    );
+    assert_eq!(bridge.pooled_instance_arc_count(), 1);
+
+    let before_aux = bridge.approx_heap_bytes();
+    bridge.base_overlay_hits.reserve(256);
+    bridge.chrome_paint_spans.reserve(128);
+    assert!(
+        bridge.approx_heap_bytes() > before_aux,
+        "approx_heap_bytes must account for base_overlay_hits and chrome_paint_spans"
     );
 }

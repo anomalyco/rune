@@ -34,9 +34,24 @@ impl RuntimeCore {
         let Some(mut bridge) = self.paint.present.take() else {
             return;
         };
+        let had_passthrough_scrollport = bridge
+            .frame_captures
+            .iter()
+            .any(|c| matches!(c, CapturedLayer::Fallback { traits, .. } if traits.is_eligible()));
+        let keep_rearm = had_passthrough_scrollport
+            && bridge.wants_lazy_pose_arm()
+            && (self
+                .commit
+                .virtuals
+                .values()
+                .any(|v| v.has_deferred_overscan_fill())
+                || self.commit.virtual_fill.resuming(self.now_clock()));
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
             bridge.clear_base_stream();
+            if keep_rearm {
+                bridge.request_same_gesture_rearm();
+            }
         } else if let Some(mut frame) = frame {
             self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
             bridge.save_base_and_composite(
@@ -70,7 +85,7 @@ impl RuntimeCore {
             for bf in &mut self.paint.backdrop_filters {
                 bf.instance = bridge.shifts.offset_for(bf.instance);
             }
-            self.paint.keep.cycles.apply_retained_shifts(&bridge.shifts);
+            self.apply_retained_cycle_shifts(&bridge, &frame);
         }
         self.paint.present = Some(bridge);
         self.sync_captured_drawn_rects_latest();

@@ -61,17 +61,36 @@ impl RuntimeCore {
                 }
             };
 
-            if let Some(CapturedLayer::Eligible { content, .. }) = self
-                .paint
-                .present
-                .as_deref_mut()
-                .and_then(|p| p.frame_captures.get_mut(idx))
-            {
-                match certified {
-                    Some(armed) => {
+            match certified {
+                Some(armed) => {
+                    if let Some(CapturedLayer::Eligible { content, .. }) = self
+                        .paint
+                        .present
+                        .as_deref_mut()
+                        .and_then(|p| p.frame_captures.get_mut(idx))
+                    {
                         content.scroll_chrome = Some(armed);
                     }
-                    None => {
+                }
+                None => {
+                    let demote = self.paint.present.as_deref().is_some_and(|p| {
+                        matches!(
+                            p.frame_captures.get(idx),
+                            Some(CapturedLayer::Eligible { spec, content })
+                                if content.painted_coverage.fixed_viewport_box
+                                    && spec.scroll.is_some()
+                                    && spec.scroll_impulse.is_none()
+                                    && !p.fallback_pose_for(spec).has_active_motion
+                        )
+                    });
+                    if demote {
+                        self.demote_ineligible_scrollport_capture(idx);
+                    } else if let Some(CapturedLayer::Eligible { content, .. }) = self
+                        .paint
+                        .present
+                        .as_deref_mut()
+                        .and_then(|p| p.frame_captures.get_mut(idx))
+                    {
                         // Fail-closed: never scroll a viewport in `PoseOnly` while leaving an
                         // attached scrollbar frozen, uncertified, or hidden with no GPU slot.
                         content.scroll_chrome = None;

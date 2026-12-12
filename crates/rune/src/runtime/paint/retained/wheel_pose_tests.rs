@@ -548,3 +548,140 @@ fn cx_zoom_125_wheel_ease_and_pose_only_match_device_pixel_grid() {
         "horizontal WheelEase must snap to 1.25x device-pixel grid ({expected}), got {final_x}"
     );
 }
+
+#[test]
+fn horizontal_inner_scroller_admits_vertical_pose_preserves_upload_prefix_loop_step_and_dedups_gate()
+{
+    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let mut prefix = col().key("prefix").w_full();
+        for i in 0..72usize {
+            prefix = prefix.child(
+                el().key(format!("p-{i}"))
+                    .size(200.0, 2.0)
+                    .fill(if i % 2 == 0 { CARD_A } else { CARD_B }),
+            );
+        }
+        let list = col()
+            .key("vlist")
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .virtual_rows(
+                40,
+                32.0,
+                |_: &u32, i| format!("vr-{i}").into(),
+                |_: &u32, i| {
+                    let inner = col()
+                        .key(format!("code-{i}"))
+                        .w(180.0)
+                        .h(24.0)
+                        .scroll_x()
+                        .child(el().size(480.0, 24.0).fill(CARD_A));
+                    let mut row_el = col().key(format!("r-{i}")).size(180.0, 32.0).child(inner);
+                    if i == 0 {
+                        row_el = row_el.child(
+                            el().key("spin")
+                                .size(6.0, 6.0)
+                                .fill(CARD_B)
+                                .a11y_hidden()
+                                .cycle(crate::Cycle {
+                                    period: 1.0,
+                                    phase: 0.0,
+                                    stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                                    still: 0.5,
+                                    fps: crate::Cycle::DISPLAY_RATE,
+                                }),
+                        );
+                    }
+                    row_el
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(41))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(prefix)
+            .child(
+                col()
+                    .key("vscroll")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 150.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .retained_layer(spec),
+            )
+            .child(
+                el().key("tail")
+                    .absolute(10.0, 165.0)
+                    .size(16.0 + (*tick as f32), 10.0)
+                    .fill(CARD_A),
+            )
+    }
+
+    let mut rt = Runtime::new(0u32, view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // 1. Horizontal `.scroll_x()` inside vertical `virtual_rows` must NOT block PoseOnly.
+    assert!(
+        rt.present_layer_content(RetainedLayerId(41)).is_some(),
+        "horizontal inner scroller inside vertical virtual_rows must stay Eligible"
+    );
+
+    // 2. Stationary Direct retained layer preserves `upload_prefix_proof` over the unshifted prefix.
+    rt.update(|t, _| *t += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    let proof = rt
+        .core()
+        .upload_prefix_proof(false)
+        .expect("stationary retained layer must preserve upload_prefix_proof");
+    assert!(
+        proof.prefix_len >= 64,
+        "unshifted base prefix must certify >= 64 instances, got {}",
+        proof.prefix_len
+    );
+
+    // 3. `loop_step` patches in-place inside a stationary Direct retained layer and mirrors into
+    //    `content.instances` instead of aborting with `retained present`.
+    rt.wall_start = Some(crate::time::now());
+    let _ = rt.frame(0.0);
+    rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(0.25));
+    let patched = rt
+        .core_mut()
+        .loop_step(1.0 / 20.0)
+        .expect("stationary Direct retained layer must allow loop_step inside layer");
+    assert!(!patched.is_empty());
+
+    // 4. Duplicate `NoArmedLayer` gate logging on `wheel_only` frames is suppressed.
+    rt.wall_start = None;
+    rt.wheel_event(
+        WheelEvent::new(0.0, -16.0)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    let no_armed_after_wheel = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::NoArmedLayer);
+    assert_eq!(no_armed_after_wheel, 1);
+    rt.core_mut().record_pose_gate_rejection(
+        true,
+        false,
+        Err(PoseRejectReason::NoArmedLayer),
+        false,
+        false,
+    );
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::NoArmedLayer),
+        no_armed_after_wheel,
+        "wheel_only gate must not double-count NoArmedLayer already logged by route_wheel_*"
+    );
+
+    // 5. After arming, vertical PoseOnly succeeds even with horizontal inner `.scroll_x()`.
+    let _ = rt.frame(1.0 / 60.0);
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("vertical virtual_rows with horizontal inner .scroll_x() must arm PoseOnly");
+}
