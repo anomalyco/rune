@@ -120,6 +120,7 @@ pub(crate) struct GpuOnlyMeta {
     pub(crate) size: [u32; 2],
     pub(crate) intrinsic: Option<[f32; 2]>,
     pub(crate) gamut: ColorGamut,
+    pub(crate) opaque: bool,
     pub(crate) single_level: bool,
     pub(crate) block: Option<crate::blocks::BlockGpuOnlyMeta>,
 }
@@ -130,6 +131,7 @@ impl GpuOnlyMeta {
             size: decoded.size().unwrap_or([0, 0]),
             intrinsic: decoded.intrinsic,
             gamut: decoded.gamut,
+            opaque: decoded.opaque,
             single_level: decoded.blocks.as_deref().map_or_else(
                 || decoded.mips.is_single_level(),
                 |b| b.mip_count() <= 1,

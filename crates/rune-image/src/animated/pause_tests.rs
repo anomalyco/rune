@@ -22,6 +22,7 @@ fn eager_image(seed: u8, colors: &[[u8; 4]], ends: Vec<f64>) -> Image {
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, None))),
         intrinsic: None,
         gamut: ColorGamut::Srgb,
+        opaque: false,
     };
     let state = Arc::new(State::new([seed; 32], Pixels::new()));
     let img = Image::new(state);

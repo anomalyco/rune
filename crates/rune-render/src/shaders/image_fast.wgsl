@@ -18,12 +18,15 @@ struct Globals {
 @group(0) @binding(2) var images: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
 @group(0) @binding(4) var image_sampler: sampler;
+// Plain `Rgba8Unorm` alias of the image atlas (sRGB-encoded bytes; active when `g.pad.x > 0.5`).
+@group(0) @binding(6) var images_plain: texture_2d<f32>;
 
 struct In {
     @builtin(vertex_index) vi: u32,
     @location(0) rect: vec4<f32>,
     @location(1) radii: vec4<f32>,
     @location(2) fill: vec4<f32>,
+    @location(4) params: vec4<f32>,
     @location(5) uv: vec4<f32>,
     @location(6) clip: vec4<f32>,
     @location(7) fade: vec4<u32>,
@@ -37,13 +40,14 @@ struct Out {
     @location(1) @interpolate(flat) radii: vec4<f32>,
     // Clamped texel-centre bounds `[lo.x + 0.5, lo.y + 0.5, hi.x + 0.5, hi.y + 0.5]`.
     @location(2) @interpolate(flat) uv_bounds: vec4<f32>,
-    // Texel origin `lo_f` in `.xy` and per-pixel UV scale `uv.zw / rect.zw` in `.zw`.
+    // Texel origin `lo_f` in `.xy` and source span `i.uv.zw` in `.zw`.
     @location(3) @interpolate(flat) uv_xform: vec4<f32>,
     @location(4) @interpolate(flat) clip: vec4<f32>,
     // Unpacked non-negative clip corner radii clamped to clip half-size (valid when `img_meta.y > 0.5`).
     @location(5) @interpolate(flat) clip_radii: vec4<f32>,
-    // `.x` = `fill.a` (opacity), `.y` = `1.0` when `fade.w != 0u` (rounded clip active).
-    @location(6) @interpolate(flat) img_meta: vec2<f32>,
+    // `.x` = `fill.a` (opacity), `.y` = `1.0` when `fade.w != 0u` (rounded clip active),
+    // `.z` = `1.0` when `IMAGE_FLAG_OPAQUE` (bit 128) is set on `params.z`.
+    @location(6) @interpolate(flat) img_meta: vec3<f32>,
 };
 
 fn unpack_clip_radii_pos(w: u32) -> vec4<f32> {
@@ -97,15 +101,17 @@ fn vs(i: In) -> Out {
         has_clip_r = 1.0;
     }
 
+    let is_opaque = select(0.0, 1.0, (u32(max(i.params.z, 0.0) + 0.5) & 128u) != 0u);
+
     var o: Out;
     o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
     o.rect_half = vec4<f32>(i.rect.xy, half);
     o.radii = min(i.radii, vec4<f32>(min(half.x, half.y)));
     o.uv_bounds = vec4<f32>(lo_f + vec2<f32>(0.5), hi_f + vec2<f32>(0.5));
-    o.uv_xform = vec4<f32>(lo_f, i.uv.zw / i.rect.zw);
+    o.uv_xform = vec4<f32>(lo_f, i.uv.zw);
     o.clip = i.clip;
     o.clip_radii = clip_r;
-    o.img_meta = vec2<f32>(i.fill.a, has_clip_r);
+    o.img_meta = vec3<f32>(i.fill.a, has_clip_r, is_opaque);
     return o;
 }
 
@@ -129,6 +135,15 @@ fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn image_texel_srgb(t: vec2<i32>) -> vec4<f32> {
+    if (g.pad.x > 0.5) {
+        let e = textureLoad(images_plain, t, 0);
+        if (e.a <= 0.0) {
+            return vec4<f32>(0.0);
+        }
+        if (e.a >= 1.0) {
+            return e;
+        }
+    }
     let c = textureLoad(images, t, 0);
     if (c.a <= 0.0) {
         return vec4<f32>(0.0);
@@ -154,23 +169,30 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     if (alpha <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let uv_pos = (screen - i.rect_half.xy) * i.uv_xform.zw;
+    // Match `shader.wgsl`'s `(screen - rect.xy) * uv.zw / rect.zw` operation order bit-for-bit.
+    let uv_pos = (screen - i.rect_half.xy) * i.uv_xform.zw / (i.rect_half.zw * 2.0);
     var col: vec4<f32>;
     if (g.flags.x > 0.5) {
-        // sRGB-blend frame: filter in premultiplied sRGB encoding so scaled images match vector
-        // anti-aliasing in the same frame, clamped to the slot's own texels.
-        let lo = vec2<i32>(i.uv_xform.xy);
-        let hi = vec2<i32>(i.uv_bounds.zw - vec2<f32>(0.5));
-        let local = uv_pos - vec2<f32>(0.5);
-        let base = floor(local);
-        let f = local - base;
-        let t0 = clamp(lo + vec2<i32>(base), lo, hi);
-        let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
-        col = mix(
-            mix(image_texel_srgb(t0), image_texel_srgb(vec2<i32>(t1.x, t0.y)), f.x),
-            mix(image_texel_srgb(vec2<i32>(t0.x, t1.y)), image_texel_srgb(t1), f.x),
-            f.y,
-        );
+        if (i.img_meta.z > 0.5 && g.pad.x > 0.5) {
+            // Verified opaque premultiplied sRGB image: 1 hardware bilinear tap via `images_plain`.
+            let tex_dim = vec2<f32>(textureDimensions(images, 0));
+            let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
+            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
+        } else {
+            // Translucent premultiplied sRGB (or backend without plain alias): 4-tap premul sRGB.
+            let lo = vec2<i32>(i.uv_xform.xy);
+            let hi = vec2<i32>(i.uv_bounds.zw - vec2<f32>(0.5));
+            let local = uv_pos - vec2<f32>(0.5);
+            let base = floor(local);
+            let f = local - base;
+            let t0 = clamp(lo + vec2<i32>(base), lo, hi);
+            let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
+            col = mix(
+                mix(image_texel_srgb(t0), image_texel_srgb(vec2<i32>(t1.x, t0.y)), f.x),
+                mix(image_texel_srgb(vec2<i32>(t0.x, t1.y)), image_texel_srgb(t1), f.x),
+                f.y,
+            );
+        }
     } else {
         let tex_dim = vec2<f32>(textureDimensions(images, 0));
         let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;

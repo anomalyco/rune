@@ -121,6 +121,7 @@ impl ImageAtlas {
         generation: u64,
         gpu_alloc_id: u64,
         gamut: ColorGamut,
+        opaque: bool,
         data: Option<FrameData>,
         pre_uploaded: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
@@ -240,6 +241,7 @@ impl ImageAtlas {
             premultiplied: true,
             gamut,
             linear: false,
+            opaque,
         };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id, limit, placed });
         self.sync_gauge();
@@ -277,6 +279,7 @@ impl ImageAtlas {
                 premultiplied: true,
                 gamut,
                 linear: false,
+                opaque: handle.meta.opaque,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -294,6 +297,7 @@ impl ImageAtlas {
                 generation,
                 0,
                 gamut,
+                handle.meta.opaque,
                 None,
                 true,
             );

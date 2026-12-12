@@ -327,6 +327,7 @@ pub(crate) fn decode_with_limits(
             motion: None,
             intrinsic: None,
             gamut,
+            opaque: false,
         }));
     }
     let per_frame = eager_frame_bytes(out_w, out_h);
@@ -366,6 +367,7 @@ pub(crate) fn decode_with_limits(
                 motion: Some(Box::new(Motion::Stream(stream))),
                 intrinsic: None,
                 gamut,
+                opaque: false,
             }));
         }
     }
@@ -407,6 +409,7 @@ pub(crate) fn decode_with_limits(
                     motion: Some(Box::new(Motion::Stream(stream))),
                     intrinsic: None,
                     gamut,
+                    opaque: false,
                 }));
             }
             return AnimatedDecode::Done(still(chains, gamut));
@@ -435,13 +438,14 @@ pub(crate) fn decode_with_limits(
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, plays))),
         intrinsic: None,
         gamut,
+        opaque: false,
     }))
 }
 
 /// The first frame alone, for an animation too large to hold.
 fn still(chains: Vec<MipChain>, gamut: crate::ColorGamut) -> Result<Decoded, ImageError> {
     let first = chains.into_iter().next().ok_or_else(|| ImageError("animation has no frames".into()))?;
-    Ok(Decoded { mips: first, blocks: None, motion: None, intrinsic: None, gamut })
+    Ok(Decoded { mips: first, blocks: None, motion: None, intrinsic: None, gamut, opaque: false })
 }
 
 fn finite(count: image::metadata::LoopCount) -> Option<u32> {

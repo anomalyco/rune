@@ -74,6 +74,7 @@ pub struct Placed {
     pub premultiplied: bool,
     pub gamut: crate::ColorGamut,
     pub linear: bool,
+    pub opaque: bool,
 }
 
 /// Old and new atlas-texel bounds of a live slot moved when [`ImageAtlas::rest`] compacts a
@@ -304,7 +305,7 @@ impl ImageAtlas {
                 slot.touched = true;
                 slot.last_frame = self.frame;
                 let page_idx = slot.page;
-                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: page_idx, premultiplied: false, gamut: slot.gamut, linear: false };
+                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: page_idx, premultiplied: false, gamut: slot.gamut, linear: false, opaque: false };
                 let held = Some(Held { id: pixels.id, level: 0, generation: slot.generation, gpu_alloc_id: 0, limit, placed });
                 if !was_touched {
                     self.touched_slots.push((pixels.id, 0));
@@ -350,6 +351,7 @@ impl ImageAtlas {
         let premultiplied = matches!(data, FrameData::Mips(_) | FrameData::GpuOnly { .. });
         let static_rgba = matches!(data, FrameData::Rgba(..) | FrameData::SharedRgba(..));
         let gamut = data.gamut();
+        let opaque = data.opaque();
         enum MipSource<'a> {
             Chain(&'a crate::MipChain),
             Slice(&'a [crate::Mip]),
@@ -478,6 +480,7 @@ impl ImageAtlas {
                         generation,
                         0,
                         decoded.gamut,
+                        decoded.opaque,
                         Some(data),
                         pre,
                     )
@@ -500,6 +503,7 @@ impl ImageAtlas {
                         generation,
                         0,
                         decoded.gamut,
+                        decoded.opaque,
                         Some(data),
                         pre,
                     )
@@ -600,7 +604,7 @@ impl ImageAtlas {
                         slot.touched = true;
                         slot.last_frame = self.frame;
                         let page_idx = slot.page;
-                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: true, gamut, linear: false };
+                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: true, gamut, linear: false, opaque };
                         let held = (!slot.relocate).then_some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
                         if !was_touched {
                             self.touched_slots.push(key);
@@ -729,7 +733,7 @@ impl ImageAtlas {
             self.mark_page_dirty(touched_page);
         }
         let slot = self.slots.get(&key).unwrap();
-        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut, linear: false };
+        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut, linear: false, opaque };
         let held = (!animated).then_some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         self.sync_gauge();
         Some((placed, next, held))

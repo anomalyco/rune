@@ -264,24 +264,14 @@ fn triangle(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, aa: u32) -> 
     return cov;
 }
 
-fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
-    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
-    return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
-}
-
-// CSS Color 4 linear Display P3 / Rec. 2020 -> extended linear sRGB (D65).
-fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(1.2249402 * c.r - 0.22494018 * c.g, -0.042056955 * c.r + 1.042057 * c.g, -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b);
-}
-fn bt2020_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(1.660491 * c.r - 0.5876411 * c.g - 0.07284986 * c.b, -0.12455048 * c.r + 1.1328999 * c.g - 0.008349422 * c.b, -0.018150764 * c.r - 0.1005789 * c.g + 1.1187297 * c.b);
-}
 /// One image texel in the frame's blend space (premultiplied; gamut 0=sRGB, 1=Display P3, 2=BT.2020).
 fn image_texel(t: vec2<i32>, premultiplied: bool, gamut: u32, linear: bool) -> vec4<f32> {
     if (g.flags.x > 0.5) {
-        if (!premultiplied && gamut == 0u && !linear && g.pad.x > 0.5) {
+        if (gamut == 0u && !linear && g.pad.x > 0.5) {
             let e = textureLoad(images_plain, t, 0);
-            return vec4<f32>(e.rgb * e.a, e.a);
+            if (!premultiplied) { return vec4<f32>(e.rgb * e.a, e.a); }
+            if (e.a <= 0.0) { return vec4<f32>(0.0); }
+            if (e.a >= 1.0) { return e; }
         }
         let c = textureLoad(images, t, 0);
         if (c.a <= 0.0) { return vec4<f32>(0.0); }
@@ -303,30 +293,6 @@ fn image_sample_clamped(uv_pos: vec2<f32>, lo: vec2<i32>, hi: vec2<i32>, plain: 
     let sample_uv = clamp(lo_f + uv_pos, lo_f + vec2<f32>(0.5), hi_f + vec2<f32>(0.5)) / tex_dim;
     if (plain) { return textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0); }
     return textureSampleLevel(images, image_sampler, sample_uv, 0.0);
-}
-
-// Wraps integer texel index `k` into `[0, n)` (`n >= 1`) so wrapped images never bleed into
-// neighbouring atlas slots: 3 = Repeat, 4 = Mirror (period 2n), otherwise Extend (2, clamp).
-fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
-    if (mode == 3u) {
-        var m = k % n;
-        if (m < 0) {
-            m = m + n;
-        }
-        return m;
-    }
-    if (mode == 4u) {
-        let p = 2 * n;
-        var m = k % p;
-        if (m < 0) {
-            m = m + p;
-        }
-        if (m >= n) {
-            return p - 1 - m;
-        }
-        return m;
-    }
-    return clamp(k, 0, n - 1);
 }
 
 // Arc length to the point nearest `p` (rect-local) on the centre line of a `bw`-wide ring inside
@@ -497,13 +463,6 @@ fn box_cov(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>) -> f32 {
     return clamp(0.5 - sd_rounded(p, half, radii), 0.0, 1.0);
 }
 
-// A layer composite's round hole (`El::cutout_circle`): centre `h.xy`, clear within `h.z`, whole
-// from `h.w`, linear between and at least a pixel wide; none when `h.w` is zero.
-fn hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {
-    if (h.w <= 0.0) { return 1.0; }
-    return clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);
-}
-
 // A texel of a layer, clamped to [0, 1] when `clamp_unit` is set (`Blend::PlusLighter`), so
 // bilinear filtering saturates each accumulated source texel before interpolation (as
 // `layer_blur.wgsl` does before convolution).
@@ -669,7 +628,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
             }
         } else {
-            // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020, 64=invert.
+            // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020, 64=invert, 128=opaque.
             let flags = u32(max(i.params.z, 0.0) + 0.5);
             let premultiplied = (flags & 1u) != 0u;
             let tinted = (flags & 2u) != 0u;
@@ -678,6 +637,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let linear = (flags & 16u) != 0u;
             let bt2020 = (flags & 32u) != 0u;
             let invert = (flags & 64u) != 0u;
+            let opaque = (flags & 128u) != 0u;
             let gamut = select(select(0u, 1u, display_p3), 2u, bt2020);
             let srgb_blend = g.flags.x > 0.5;
             let hw_bilinear = tinted || (premultiplied && !srgb_blend);
@@ -708,9 +668,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                     c = image_sample_clamped(uv_pos, lo, hi, false);
                 } else {
                     var tapped = false;
-                    if (wrap < 3u && srgb_blend && !premultiplied && gamut == 0u && !linear && g.pad.x > 0.5) {
+                    if (wrap < 3u && srgb_blend && gamut == 0u && !linear && g.pad.x > 0.5 && (opaque || !premultiplied)) {
                         c = image_sample_clamped(uv_pos, lo, hi, true);
-                        tapped = c.a >= 1.0;
+                        tapped = opaque || c.a >= 1.0;
                     }
                     if (!tapped) {
                         // Bilinear in the frame's blend space, clamped/wrapped to the slot's own texels.
