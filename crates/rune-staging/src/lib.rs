@@ -13,6 +13,8 @@
 //! writer, and writes it takes skip the staging.
 
 mod buffer;
+#[cfg(test)]
+mod coalesce_tests;
 mod direct;
 pub mod health;
 mod oversized;
@@ -105,6 +107,8 @@ const _: fn() = || {
 struct StagingShared {
     atomics: Arc<StagingAtomics>,
     returned: Arc<ReturnedQueue>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_queue: wgpu::Queue,
     inner: Mutex<Inner>,
 }
 
@@ -281,6 +285,8 @@ impl Staging {
             shared: Arc::new(StagingShared {
                 atomics: Arc::default(),
                 returned: Arc::default(),
+                #[cfg(target_arch = "wasm32")]
+                wasm_queue: queue.clone(),
                 inner: Mutex::new(Inner {
                     device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
                     normal: ring::State::Burst, oversized_free: VecDeque::new(),
@@ -306,19 +312,43 @@ impl Staging {
         out
     }
 
+    #[inline]
+    fn write_buffer_wasm(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        #[cfg(target_arch = "wasm32")]
+        self.shared.wasm_queue.write_buffer(buffer, offset, data);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (buffer, offset, data);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn write_texture_wasm(&self, texture: &wgpu::Texture, x: u32, y: u32, width: u32, height: u32, row: u32, data: &[u8]) {
+        #[cfg(target_arch = "wasm32")]
+        self.shared.wasm_queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (texture, x, y, width, height, row, data);
+    }
+
     /// Stages a write of `data` to `buffer` at `offset`. Both are multiples of 4.
     pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
         if data.is_empty() { return; }
         if let Some(direct) = direct::DIRECT.get() && direct(buffer, offset, data) {
             return self.lock().stats.record_direct(data.len() as u64);
         }
+        if cfg!(target_arch = "wasm32") {
+            return self.write_buffer_wasm(buffer, offset, data);
+        }
         self.with_locked(|s, atomics, returned, retired| {
-            if cfg!(target_arch = "wasm32") { return s.queue.write_buffer(buffer, offset, data); }
             let size = data.len() as u64;
             let (src, at) = s.stage(size, wgpu::MAP_ALIGNMENT, atomics, returned, retired, |view| {
                 view.slice(..data.len()).copy_from_slice(data);
             });
-            s.pending.push(Pending::Write { src, offset: at, size, dst: Dst::Buffer(buffer.clone(), offset) });
+            s.push_buffer_write(src, at, size, buffer, offset);
         });
     }
 
@@ -369,15 +399,10 @@ impl Staging {
                 }
             }
         }
+        if cfg!(target_arch = "wasm32") {
+            return self.write_texture_wasm(texture, x, y, width, height, row, data);
+        }
         self.with_locked(|s, atomics, returned, retired| {
-            if cfg!(target_arch = "wasm32") {
-                return s.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-                    data,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-                    wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                );
-            }
             let padded = u64::from(row).next_multiple_of(ROW_ALIGN);
             let size = padded * u64::from(height);
             let (src, at) = s.stage(size, TEX_OFFSET_ALIGN, atomics, returned, retired, |view| {
@@ -589,7 +614,13 @@ impl Inner {
                         .map(|(i, _)| i)
                     {
                         Some(i) => self.free.swap_remove(i),
-                        None => self.alloc_chunk("rune staging", CHUNK.max(size.next_power_of_two()), true),
+                        None => {
+                            let alloc_size = CHUNK.max(size.next_power_of_two());
+                            if alloc_size >= ring::CONSOLIDATE_MIN_CHUNK_BYTES {
+                                ring::evict_small_chunks(&mut self.free, retired);
+                            }
+                            self.alloc_chunk("rune staging", alloc_size, true)
+                        }
                     }
                 };
                 self.active.push(chunk);
@@ -615,6 +646,20 @@ impl Inner {
         self.stats.bytes += size;
         atomics.busy.store(true, Ordering::Release);
         (chunk.buffer.clone(), at)
+    }
+
+    /// Appends a buffer write to `pending`, coalescing with the previous `Pending::Write` when
+    /// staging and destination offsets are both strictly contiguous on the same buffers.
+    fn push_buffer_write(&mut self, src: wgpu::Buffer, src_offset: u64, size: u64, dst: &wgpu::Buffer, dst_offset: u64) {
+        if let Some(Pending::Write { src: ps, offset: po, size: pz, dst: Dst::Buffer(pd, pdo) }) = self.pending.last_mut()
+            && *ps == src && *pd == *dst
+            && po.checked_add(*pz) == Some(src_offset) && pdo.checked_add(*pz) == Some(dst_offset)
+            && let Some(merged) = pz.checked_add(size)
+        {
+            *pz = merged;
+            return;
+        }
+        self.pending.push(Pending::Write { src, offset: src_offset, size, dst: Dst::Buffer(dst.clone(), dst_offset) });
     }
 
     /// Moves chunks the GPU is done with to the free lists, pushing overflow/evicted chunks to `retired`.
@@ -756,12 +801,12 @@ impl Inner {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod cpu_heap_tests {
-    use super::*;
-
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn cpu_heap_bytes_tracks_bookkeeping_separately_from_gpu_logical_chunks() {
+        use super::*;
         let Some((device, queue)) = crate::tests::gpu() else { return };
         let staging = Staging::new(&device, &queue);
         let base = staging.cpu_heap_bytes();

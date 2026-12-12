@@ -5,6 +5,17 @@
 pub(crate) const COOLDOWN_SHRINK_TICKS: u8 = 4;
 const _: () = assert!(COOLDOWN_SHRINK_TICKS >= 2);
 
+/// Byte threshold at/above which [`GrowBuffer::grow`] switches from power-of-two doubling to
+/// `1.5×` geometric growth rounded up to clean `256`-item / `32 KiB` multiples (`512 KiB`).
+pub(crate) const GROW_GEOMETRIC_THRESHOLD_BYTES: u64 = 512 << 10;
+
+/// Minimum item-count quantum for `1.5×` geometric [`GrowBuffer`] growth (`256` items).
+const GROW_MIN_ITEM_QUANTUM: usize = 256;
+
+/// Minimum byte quantum for `1.5×` geometric [`GrowBuffer`] growth (`32 KiB`, matching `256`
+/// 128-byte `Instance` slots).
+const GROW_MIN_BYTE_QUANTUM: u64 = 32 << 10;
+
 /// Explicit cooldown state machine for `2×` power-of-two shrink on [`GrowBuffer`].
 ///
 /// Immediate `>= 4×` shrink runs on the first trim tick. When slack sits in the `2×..4×` band,
@@ -188,7 +199,7 @@ impl GrowBuffer {
 
     #[cold]
     fn grow(&mut self, device: &wgpu::Device, count: usize) {
-        let new_cap = count.checked_next_power_of_two().unwrap_or(count);
+        let new_cap = next_growth_capacity(self.capacity, count, self.stride);
         self.reallocate(device, new_cap);
     }
 
@@ -277,6 +288,57 @@ impl GrowBuffer {
     #[inline]
     pub fn slice<S: std::ops::RangeBounds<wgpu::BufferAddress>>(&self, bounds: S) -> wgpu::BufferSlice<'_> {
         self.buffer.slice(bounds)
+    }
+}
+
+/// Computes the next item capacity for [`GrowBuffer::grow`] when `count > cur_cap`.
+///
+/// Preserves power-of-two doubling below [`GROW_GEOMETRIC_THRESHOLD_BYTES`] (`512 KiB`, and for
+/// cold jumps up to `1 MiB`). Once at/above `512 KiB` (or on jumps past `1 MiB`), grows
+/// geometrically by `1.5×` rounded up to clean `256`-item / `32 KiB` multiples so crossing `1 MiB`
+/// (`8,193`–`8,200` 128-byte instances) steps to `1.5 MiB` (`12,288`) instead of `2 MiB` (`16,384`).
+pub(crate) fn next_growth_capacity(cur_cap: usize, count: usize, stride: usize) -> usize {
+    if stride == 0 || count == 0 {
+        return count;
+    }
+    let Some(pow2) = count.checked_next_power_of_two() else {
+        return count;
+    };
+    let stride_u64 = stride as u64;
+    let cur_bytes = (cur_cap as u64).saturating_mul(stride_u64);
+    let pow2_bytes = (pow2 as u64).saturating_mul(stride_u64);
+
+    if cur_bytes < GROW_GEOMETRIC_THRESHOLD_BYTES
+        && pow2_bytes <= GROW_GEOMETRIC_THRESHOLD_BYTES.saturating_mul(2)
+    {
+        return pow2;
+    }
+
+    let quantum = usize::try_from(GROW_MIN_BYTE_QUANTUM.div_ceil(stride_u64))
+        .unwrap_or(GROW_MIN_ITEM_QUANTUM)
+        .max(GROW_MIN_ITEM_QUANTUM)
+        .checked_next_multiple_of(GROW_MIN_ITEM_QUANTUM)
+        .unwrap_or(GROW_MIN_ITEM_QUANTUM);
+
+    if cur_bytes >= GROW_GEOMETRIC_THRESHOLD_BYTES {
+        let mut cap = cur_cap.max(1);
+        while cap < count {
+            let Some(next) = cap.checked_add((cap / 2).max(1)) else {
+                return count;
+            };
+            let Some(aligned) = next.checked_next_multiple_of(quantum) else {
+                return count;
+            };
+            cap = aligned.max(next);
+        }
+        cap
+    } else {
+        let half = pow2 / 2;
+        let mid = half
+            .saturating_add(half / 2)
+            .checked_next_multiple_of(quantum)
+            .unwrap_or(pow2);
+        if count <= mid { mid } else { pow2 }
     }
 }
 
@@ -461,6 +523,10 @@ impl Readback {
 fn wait(device: &wgpu::Device) -> bool {
     crate::health::poll(device, wgpu::PollType::wait_indefinitely()).is_ok()
 }
+
+#[cfg(test)]
+#[path = "buffer_tests.rs"]
+mod buffer_tests;
 
 #[cfg(test)]
 mod tests {

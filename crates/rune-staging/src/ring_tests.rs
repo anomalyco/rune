@@ -84,7 +84,8 @@ fn active_small_flushes_trim_normal_ring_after_hysteresis() {
     });
     let (s4k, s512k, s1m) = (vec![1u8; 4096], vec![3u8; 512 << 10], vec![4u8; 1 << 20]);
     let st = crate::Staging::new(&device, &queue);
-    // Prime free = [128 KiB, 512 KiB, 1 MiB] (1.625 MiB) ending in `Burst`.
+    // Prime free with [128 KiB, 512 KiB, 1 MiB]; promoting >= 512 KiB consolidates out the
+    // obsolete 128 KiB stepping-stone chunk so free converges to [512 KiB, 1 MiB] (1.5 MiB).
     let encs: Vec<_> = [&s4k, &s512k, &s1m].into_iter().map(|data| {
         let mut enc = device.create_command_encoder(&Default::default());
         st.write_buffer(&buf, 0, data);
@@ -93,7 +94,7 @@ fn active_small_flushes_trim_normal_ring_after_hysteresis() {
     }).collect();
     queue.submit(encs);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let burst_bytes = (1 << 20) + (512 << 10) + CHUNK;
+    let burst_bytes = (1 << 20) + (512 << 10);
     assert_eq!(crate::tests::kept_normal_bytes(&st), burst_bytes);
 
     let run = |data: &[u8]| {
@@ -112,22 +113,22 @@ fn active_small_flushes_trim_normal_ring_after_hysteresis() {
     assert_eq!(crate::tests::kept_normal_bytes(&st), burst_bytes);
 
     // Advance across the 599 -> 600 boundary: flush 599 keeps 1 MiB warm; flush 600 drops 1 MiB
-    // while retaining both warm <= 512 KiB chunks (`128 KiB + 512 KiB = 640 KiB <= 1 MiB`).
+    // while retaining the consolidated warm 512 KiB chunk (`512 KiB <= 1 MiB`).
     st.lock().normal = State::QuietCounting { small_flushes: ACTIVE_SMALL_FLUSHES - 2 };
     run(&s4k);
     assert_eq!(st.lock().normal, State::QuietCounting { small_flushes: ACTIVE_SMALL_FLUSHES - 1 });
     assert_eq!(crate::tests::kept_normal_bytes(&st), burst_bytes);
     run(&s4k);
     assert_eq!(st.lock().normal, State::SmallActive);
-    assert_eq!(crate::tests::kept_normal_bytes(&st), (512 << 10) + CHUNK);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), 512 << 10);
 
     let chunks_warm = st.stats().chunks;
     run(&s4k);
     run(&s512k);
-    assert_eq!(st.stats().chunks, chunks_warm, "warm 128 KiB and 512 KiB chunks reuse with 0 allocs");
+    assert_eq!(st.stats().chunks, chunks_warm, "warm 512 KiB chunk reuses for 4 KiB and 512 KiB with 0 allocs");
     assert_eq!(st.lock().normal, State::SmallActive, "<= 512 KiB flushes stay in SmallActive");
     st.trim_oversized();
-    assert_eq!(crate::tests::kept_normal_bytes(&st), CHUNK, "trim_oversized still enforces IDLE_KEEP_BYTES");
+    assert_eq!(crate::tests::kept_normal_bytes(&st), 0, "trim_oversized drops > IDLE_KEEP_BYTES (512 KiB)");
 }
 
 /// Periodic 4 Hz ticks at 165 Hz (~41 frames between ticks) with either `<= 512 KiB` or `1 MiB`
@@ -155,7 +156,7 @@ fn periodic_4hz_ticks_at_165hz_never_thrash_staging_ring() {
     queue.submit([e1.finish(), e2.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(st_small.lock().normal, State::SmallActive);
-    assert_eq!(crate::tests::kept_normal_bytes(&st_small), (512 << 10) + CHUNK);
+    assert_eq!(crate::tests::kept_normal_bytes(&st_small), 512 << 10);
     let warm_small = st_small.stats().chunks;
     for _ in 0..2 {
         for _ in 0..41 {
@@ -188,7 +189,7 @@ fn periodic_4hz_ticks_at_165hz_never_thrash_staging_ring() {
         crate::tests::flush_and_wait(&device, &queue, &st_burst);
     }
     assert_eq!(st_burst.stats().chunks, warm_burst, "4 Hz 1 MiB bursts at 165 Hz allocate 0 chunks");
-    assert_eq!(crate::tests::kept_normal_bytes(&st_burst), (1 << 20) + CHUNK);
+    assert_eq!(crate::tests::kept_normal_bytes(&st_burst), 1 << 20);
 }
 
 /// An intermittent 1 MiB upload every 5 flushes (4 small flushes in between) stays inside the
@@ -206,7 +207,8 @@ fn intermittent_1mib_every_5_flushes_reuses_without_thrash() {
     let s1m = vec![0x66u8; 1 << 20];
     let st = crate::Staging::new(&device, &queue);
 
-    // Prime one 1 MiB chunk + one 128 KiB chunk (1.125 MiB <= KEEP_BYTES).
+    // Prime 128 KiB then 1 MiB: consolidation evicts the obsolete 128 KiB stepping-stone chunk
+    // so both small and 1 MiB flushes reuse the single warm 1 MiB chunk with 0 reallocs.
     let mut enc_small = device.create_command_encoder(&Default::default());
     st.write_buffer(&buf, 0, &s4k);
     st.flush(&mut enc_small);
@@ -215,7 +217,7 @@ fn intermittent_1mib_every_5_flushes_reuses_without_thrash() {
     st.flush(&mut enc_1m);
     queue.submit([enc_small.finish(), enc_1m.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert_eq!(crate::tests::kept_normal_bytes(&st), (1 << 20) + CHUNK);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), 1 << 20);
 
     let chunks_after_warm = st.stats().chunks;
     for _ in 0..4 {
@@ -231,7 +233,7 @@ fn intermittent_1mib_every_5_flushes_reuses_without_thrash() {
         chunks_after_warm,
         "intermittent 1 MiB every 5 flushes stays pooled with 0 reallocs",
     );
-    assert_eq!(crate::tests::kept_normal_bytes(&st), (1 << 20) + CHUNK);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), 1 << 20);
 }
 
 #[test]
@@ -374,8 +376,9 @@ fn small_active_preserves_warm_small_chunks_over_larger_active_and_late_returns(
     assert!(full.iter().all(|c| c.buffer.size() == 256 << 10));
     retired.clear();
     insert_free(&mut full, Chunk::dummy(&device, 512 << 10), State::SmallActive, &mut retired);
-    assert_eq!(retired.len(), 2, "active 512 KiB chunk displaces two stale 256 KiB chunks");
-    assert_eq!(full.iter().map(|c| c.buffer.size()).sum::<u64>(), 1 << 20);
+    assert_eq!(retired.len(), 4, "promoting to 512 KiB evicts all 4 obsolete 256 KiB stepping-stone chunks");
+    assert_eq!(full.len(), 1);
+    assert_eq!(full.iter().map(|c| c.buffer.size()).sum::<u64>(), 512 << 10);
     retired.clear();
     let mut pair_512 = vec![Chunk::dummy(&device, 512 << 10), Chunk::dummy(&device, 512 << 10)];
     insert_free(&mut pair_512, Chunk::dummy(&device, CHUNK), State::SmallActive, &mut retired);
@@ -690,4 +693,68 @@ fn push_returned_rechecks_generation_under_returned_lock() {
     assert_eq!(drained[2].buffer.size(), 1 << 20);
     assert!(returned.is_empty());
     assert_eq!(st.residency().evictable_bytes, 0);
+}
+
+/// Promoting to a `>= 512 KiB` chunk evicts obsolete `128/256 KiB` stepping-stone chunks so
+/// `staging_rings` converges to `1–2` chunks instead of retaining 5 fragmented chunks.
+#[test]
+fn promoting_to_512k_evicts_obsolete_small_stepping_stone_chunks() {
+    let Some((device, queue)) = crate::tests::gpu() else { return };
+
+    // 1. Direct `insert_free` consolidation: [128, 128, 256, 256] + 512 KiB -> [512 KiB].
+    let mut retired = Vec::new();
+    let mut free = vec![
+        Chunk::dummy(&device, CHUNK),
+        Chunk::dummy(&device, CHUNK),
+        Chunk::dummy(&device, 256 << 10),
+        Chunk::dummy(&device, 256 << 10),
+    ];
+    insert_free(&mut free, Chunk::dummy(&device, 512 << 10), State::Burst, &mut retired);
+    assert_eq!(retired.len(), 4, "all 4 obsolete 128/256 KiB stepping-stone chunks evicted");
+    assert_eq!(free.len(), 1);
+    assert_eq!(free[0].buffer.size(), 512 << 10);
+    retired.clear();
+
+    // A second 512 KiB chunk stays double-buffered (2 chunks, 1 MiB) with 0 evictions.
+    insert_free(&mut free, Chunk::dummy(&device, 512 << 10), State::Burst, &mut retired);
+    assert!(retired.is_empty());
+    assert_eq!(free.len(), 2);
+
+    // 2. End-to-end `Staging` stepping-stone ramp (4 KiB -> 200 KiB -> 400 KiB x 2) converges to
+    //    at most 2 chunks (>= 512 KiB each) with zero retained 128/256 KiB fragments.
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging consolidation buf"),
+        size: 1 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let s4k = vec![0x11u8; 4096];
+    let s200k = vec![0x22u8; 200 << 10];
+    let s400k_a = vec![0x33u8; 400 << 10];
+    let s400k_b = vec![0x44u8; 400 << 10];
+    let st = crate::Staging::new(&device, &queue);
+    st.write_buffer(&buf, 0, &s4k);
+    crate::tests::flush_and_wait(&device, &queue, &st);
+    st.write_buffer(&buf, 0, &s200k);
+    crate::tests::flush_and_wait(&device, &queue, &st);
+    st.write_buffer(&buf, 0, &s400k_a);
+    crate::tests::flush_and_wait(&device, &queue, &st);
+
+    // Double-buffered 400 KiB frames settle at 2 x 512 KiB chunks.
+    let mut e1 = device.create_command_encoder(&Default::default());
+    st.write_buffer(&buf, 0, &s400k_a);
+    st.flush(&mut e1);
+    let mut e2 = device.create_command_encoder(&Default::default());
+    st.write_buffer(&buf, 0, &s400k_b);
+    st.flush(&mut e2);
+    queue.submit([e1.finish(), e2.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    assert_eq!(crate::tests::kept_normal_bytes(&st), 1 << 20);
+    let sizes: Vec<u64> = st.lock().free.iter().map(|c| c.buffer.size()).collect();
+    assert!(sizes.len() <= 2, "staging ring must converge to 1-2 chunks, got {sizes:?}");
+    assert!(
+        sizes.iter().all(|&sz| sz >= CONSOLIDATE_MIN_CHUNK_BYTES),
+        "no 128/256 KiB stepping-stone chunks may remain after >= 512 KiB promotion: {sizes:?}",
+    );
 }
