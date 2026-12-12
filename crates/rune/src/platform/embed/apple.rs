@@ -54,6 +54,7 @@ impl LayerHostCore {
                 crate::WideColorBlend::Linear,
                 crate::WideColorDepth::Float16,
                 false,
+                None,
             )
         }
         .map_err(String::from)
@@ -68,6 +69,7 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
+        frame_latency: Option<u32>,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         if layer.is_null() {
             return Err(EmbedError::Surface("null CAMetalLayer pointer".into()));
@@ -80,7 +82,7 @@ impl LayerHostCore {
                 .map_err(|e| EmbedError::Surface(format!("create_surface_unsafe: {e}")))?
         };
         Self::from_gpu_and_surface(
-            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent,
+            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
         )
     }
 
@@ -219,7 +221,12 @@ impl<S: 'static> LayerHost<S> {
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
+        frame_latency: Option<u32>,
     ) -> Result<Self, String> {
+        let options = match frame_latency {
+            Some(frames) => LayerHostOptions::default().frame_latency(frames),
+            None => LayerHostOptions::default(),
+        };
         // SAFETY: caller upholds `from_core_animation_layer_inner`'s safety contract.
         unsafe {
             Self::from_core_animation_layer_inner(
@@ -234,7 +241,7 @@ impl<S: 'static> LayerHost<S> {
                 wide_color,
                 wide_color_blend,
                 wide_color_depth,
-                LayerHostOptions::default(),
+                options,
             )
         }
         .map_err(String::from)
@@ -243,7 +250,8 @@ impl<S: 'static> LayerHost<S> {
     /// Attaches a configured [`App`](crate::App) and Metal surface to `layer` (`CAMetalLayer *`),
     /// forwarding runtime settings and hooks (`recover_panics`, `recover_panics_with`, `on_panic`,
     /// `capture_panic_location`, `srgb_blend`, input/visibility hooks, etc.), wide-color settings,
-    /// transparency (`App::transparent`), color scheme, and any attached [`Compositor`](crate::compose::Compositor).
+    /// swap-chain frame latency (`App::frame_latency`), transparency (`App::transparent`), color
+    /// scheme, and any attached [`Compositor`](crate::compose::Compositor).
     ///
     /// Window-shell lifecycle hooks (`on_window`, `on_ready`, `on_close`, `on_quit`, etc.) stay
     /// host-owned and are not invoked by `LayerHost`. Use [`App::new_with`](crate::App::new_with)
@@ -294,6 +302,7 @@ impl<S: 'static> LayerHost<S> {
         options: LayerHostOptions,
     ) -> Result<Self, EmbedError> {
         let transparent = options.is_transparent() || app.window_options.transparent;
+        let frame_latency = options.requested_frame_latency().or(app.frame_latency);
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
@@ -305,7 +314,7 @@ impl<S: 'static> LayerHost<S> {
         // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
         let (core, size, scale, now) = unsafe {
             LayerHostCore::from_core_animation_layer_with(
-                layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent,
+                layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
             )
         }?;
         let (spec, state, _shared, runtime_config) = app.into_parts(None);
@@ -348,7 +357,14 @@ impl<S: 'static> LayerHost<S> {
         // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
         let (core, size, scale, now) = unsafe {
             LayerHostCore::from_core_animation_layer_with(
-                layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, options.is_transparent(),
+                layer,
+                viewport,
+                scale,
+                wide_color,
+                wide_color_blend,
+                wide_color_depth,
+                options.is_transparent(),
+                options.requested_frame_latency(),
             )
         }?;
         Ok(Self::finish_apple_host(
@@ -406,7 +422,7 @@ impl<S: 'static> LayerHost<S> {
     }
 
     /// Reattaches a fresh `CAMetalLayer *` after [`Self::detach_surface`], keeping the existing
-    /// [`Runtime`](crate::Runtime), app state, and configured transparency option intact.
+    /// [`Runtime`](crate::Runtime), app state, transparency, and frame-latency options intact.
     ///
     /// # Safety
     /// `layer` must be a valid `CAMetalLayer` pointer that outlives the attached surface until
@@ -421,3 +437,7 @@ impl<S: 'static> LayerHost<S> {
         unsafe { self.core.attach_core_animation_layer(self.rt.core_mut(), layer, viewport, scale) }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "apple_tests.rs"]
+mod tests;

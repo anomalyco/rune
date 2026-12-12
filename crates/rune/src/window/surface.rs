@@ -151,28 +151,30 @@ mod wide_color_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const FRAME_LATENCY: u32 = 2;
 
-/// Whether the current target honours an explicit `.frame_latency(...)` request: all desktop
-/// platforms (macOS, Windows, and desktop Unix/Linux/BSD). Mobile platforms (iOS, Android) and
+/// Whether the current target honours an explicit `.frame_latency(...)` request: desktop
+/// platforms (macOS, Windows, and desktop Unix/Linux/BSD) and iOS (`CAMetalLayer`). Android and
 /// the web ignore it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const ALLOW_FRAME_LATENCY: bool = cfg!(any(
     target_os = "macos",
+    target_os = "ios",
     target_os = "windows",
-    all(unix, not(target_os = "ios"), not(target_os = "android")),
+    all(unix, not(target_os = "android")),
 ));
 
 /// Resolves an optional `frame_latency` request for a platform whose default is
 /// `default_latency`.
 ///
-/// Platforms with `honours_request == true` (macOS, Windows, and desktop Unix/Linux) honour
+/// Platforms with `honours_request == true` (macOS, iOS, Windows, and desktop Unix/Linux) honour
 /// `requested` clamped to `1..=2` (where `1` requests 2 drawables/swapchain buffers and `2`
-/// requests 3); mobile platforms and the web ignore it and keep `default_latency`. When
-/// `requested` is `None`, all desktop platforms keep `default_latency` (`2`) across all refresh
-/// rates — on macOS including 60 Hz so `nextDrawable()` never stalls continuous scrolling to
-/// 30 Hz (while `LaunchDrawables` caps new windows to 2 drawables through launch), on Windows so
-/// DX12 overlaps CPU/GPU across 3 flip buffers while keeping 1-frame wake latency at rest, and on
+/// requests 3); Android and the web ignore it and keep `default_latency`. When `requested` is
+/// `None`, all platforms keep `default_latency` (`2`) across all refresh rates — on macOS and
+/// iOS including 60 Hz so `nextDrawable()` never stalls continuous scrolling to 30 Hz (while
+/// `LaunchDrawables` caps new macOS windows to 2 drawables through launch), on Windows so DX12
+/// overlaps CPU/GPU across 3 flip buffers while keeping 1-frame wake latency at rest, and on
 /// Linux so ordinary windows and animating overlays keep triple-buffered pacing. Explicit
-/// `.frame_latency(1)` callers (auxiliary windows and rarely-presenting overlays) receive `1`.
+/// `.frame_latency(1)` callers (auxiliary windows, rarely-presenting overlays, and rarely-drawing
+/// iOS apps) receive `1`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn effective_frame_latency(
     requested: Option<u32>,
