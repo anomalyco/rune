@@ -28,7 +28,9 @@ pub(crate) fn try_claim() -> ClaimDispatch {
             return ClaimDispatch::Fallback;
         };
         controller.dispatch_pending();
-        if controller.state.machine.availability() == Availability::Dead { return ClaimDispatch::Skipped; }
+        if controller.is_dead() || controller.state.machine.availability() == Availability::Dead {
+            return ClaimDispatch::Skipped;
+        }
         let serial = latest_input(controller.display_ptr).map(|c| (c.seat, c.serial));
         let qh = controller.queue.handle();
         let effects = machine::step(&mut controller.state.machine, Event::RequestClaim { serial });
@@ -51,7 +53,7 @@ pub(crate) fn try_claim() -> ClaimDispatch {
 pub(crate) fn provide(source_id: SourceId, text: Option<String>) {
     CONTROLLERS.try_with(|map| {
         for slot in map.borrow_mut().values_mut() {
-            if let DisplaySlot::Live(controller) = slot {
+            if let DisplaySlot::Live(controller) = slot && !controller.is_dead() {
                 let qh = controller.queue.handle();
                 let effects = machine::step(&mut controller.state.machine, Event::Provide { source_id, text: text.clone() });
                 controller.state.apply_effects(effects, &qh, None, None, true);

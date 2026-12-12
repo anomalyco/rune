@@ -174,6 +174,16 @@ impl Frames {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn new_wayland_for_test(
+        display: *mut std::ffi::c_void,
+        surface: *mut std::ffi::c_void,
+        size: (u32, u32),
+        alpha: bool,
+    ) -> Option<Frames> {
+        wayland::Frames::new(display, surface, size, alpha).map(Frames::Wayland)
+    }
+
     /// macOS: attaches a dedicated `CALayer` sublayer to `window`'s content view for presenting
     /// BGRA8 `CGImage` frames at `scale` with `color_space` and `anchor`.
     #[cfg(target_os = "macos")]

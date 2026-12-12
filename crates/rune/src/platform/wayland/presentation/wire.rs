@@ -116,6 +116,7 @@ impl Dispatch<WpPresentationFeedback, (u64, u64)> for ControllerState {
 }
 
 struct DisplayController {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<ControllerState>,
@@ -128,6 +129,7 @@ struct DisplayController {
 impl DisplayController {
     #[allow(unsafe_code)]
     fn new(display_ptr: *mut std::ffi::c_void) -> Option<Self> {
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr as usize);
         // SAFETY: winit owns this `wl_display` for the life of the event loop, and `shutdown()`
         // clears every controller before the display closes; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
@@ -161,6 +163,7 @@ impl DisplayController {
             return None;
         }
         Some(Self {
+            liveness,
             conn,
             globals: Some(globals),
             queue,
@@ -171,8 +174,15 @@ impl DisplayController {
         })
     }
 
+    fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn dispatch(&mut self) {
-        if self.dead {
+        if self.is_dead() {
+            self.dead = true;
             return;
         }
         if !drain_queue(&mut self.queue, &mut self.state) || self.conn.backend().last_error().is_some() {
@@ -181,7 +191,8 @@ impl DisplayController {
     }
 
     fn flush(&mut self) {
-        if self.dead {
+        if self.is_dead() {
+            self.dead = true;
             return;
         }
         if self.queue.flush().is_err() || self.conn.backend().last_error().is_some() {
@@ -192,7 +203,8 @@ impl DisplayController {
 
 impl Drop for DisplayController {
     fn drop(&mut self) {
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }
@@ -244,7 +256,7 @@ impl SurfacePresentation {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(DisplayController::new(display.display.as_ptr().cast())?),
             };
-            if controller.dead || controller.state.clock_id.is_none() {
+            if controller.is_dead() || controller.state.clock_id.is_none() {
                 return None;
             }
             // SAFETY: `handle.surface` is a live `wl_surface` owned by winit, and
@@ -267,7 +279,8 @@ impl SurfacePresentation {
         CONTROLLERS.with(|map| {
             let mut map = map.borrow_mut();
             let controller = map.get_mut(&self.display)?;
-            if controller.dead {
+            if controller.is_dead() {
+                controller.dead = true;
                 return None;
             }
             let has_clock = controller.state.clock_id.is_some();
@@ -302,7 +315,7 @@ impl SurfacePresentation {
         CONTROLLERS.with(|map| {
             let map = map.borrow();
             map.get(&self.display).is_some_and(|c| {
-                !c.dead && c.state.surfaces.get(&self.surface_id).is_some_and(SurfacePresentationState::needs_wake)
+                !c.is_dead() && c.state.surfaces.get(&self.surface_id).is_some_and(SurfacePresentationState::needs_wake)
             })
         })
     }
@@ -312,7 +325,7 @@ impl SurfacePresentation {
         CONTROLLERS.with(|map| {
             let map = map.borrow();
             map.get(&self.display).is_some_and(|c| {
-                !c.dead
+                !c.is_dead()
                     && c.state.surfaces.get(&self.surface_id).is_some_and(SurfacePresentationState::needs_wake)
                     && c.queue.prepare_read().is_none()
             })
@@ -333,9 +346,9 @@ impl SurfacePresentation {
 
 impl Drop for SurfacePresentation {
     fn drop(&mut self) {
-        CONTROLLERS
+        let removed = CONTROLLERS
             .try_with(|map| {
-                let mut map = map.borrow_mut();
+                let Ok(mut map) = map.try_borrow_mut() else { return None };
                 let remove = if let Some(controller) = map.get_mut(&self.display) {
                     controller.state.surfaces.remove(&self.surface_id);
                     controller.surfaces_attached = controller.surfaces_attached.saturating_sub(1);
@@ -343,19 +356,39 @@ impl Drop for SurfacePresentation {
                 } else {
                     false
                 };
-                if remove {
-                    map.remove(&self.display);
-                }
+                if remove { map.remove(&self.display) } else { None }
             })
-            .ok();
+            .ok()
+            .flatten();
+        drop(removed);
     }
+}
+
+/// Marks the presentation controller for `display_ptr` dead so `Drop` skips `libwayland-client`
+/// teardown after a fatal display error or once winit closes `wl_display`.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    CONTROLLERS
+        .try_with(|map| {
+            if let Ok(mut map) = map.try_borrow_mut()
+                && let Some(controller) = map.get_mut(&display_ptr)
+            {
+                controller.dead = true;
+            }
+        })
+        .ok();
 }
 
 /// Tears down any remaining per-display Wayland presentation controllers before the display closes.
 pub(crate) fn shutdown() {
-    CONTROLLERS
+    let drained = CONTROLLERS
         .try_with(|map| {
-            map.borrow_mut().clear();
+            map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()
         })
-        .ok();
+        .unwrap_or_default();
+    drop(drained);
+}
+
+#[cfg(test)]
+pub(crate) fn has_controller(display_ptr: usize) -> bool {
+    CONTROLLERS.try_with(|map| map.borrow().contains_key(&display_ptr)).unwrap_or(false)
 }

@@ -158,6 +158,7 @@ impl Wire for TokenWire<'_> {
 }
 
 struct BoundParts {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     registry: WlRegistry,
     queue: EventQueue<QueueState>,
@@ -170,6 +171,7 @@ struct BoundParts {
 
 /// One window's activation binding, made on first use and kept with the window.
 pub(crate) struct Activator {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     registry: Option<WlRegistry>,
     queue: EventQueue<QueueState>,
@@ -190,6 +192,7 @@ pub(crate) struct Activator {
 impl Activator {
     fn from_bound(parts: BoundParts) -> Self {
         Self {
+            liveness: parts.liveness,
             conn: parts.conn,
             registry: Some(parts.registry),
             queue: parts.queue,
@@ -208,6 +211,12 @@ impl Activator {
         }
     }
 
+    pub(super) fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     /// None off Wayland or when the compositor lacks `xdg_activation_v1`.
     pub fn new(window: &Window) -> Option<Activator> {
         let (conn, surface) = bind::wayland_connection_from_window(window)?;
@@ -215,7 +224,16 @@ impl Activator {
     }
 
     pub(crate) fn from_connection(conn: Connection, surface: WlSurface) -> Option<Activator> {
-        if conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error) {
+        let liveness =
+            crate::platform::wayland::teardown::display_liveness(conn.backend().display_ptr() as usize);
+        if !liveness.load(std::sync::atomic::Ordering::Acquire)
+            || conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
+        {
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                crate::platform::wayland::forget_foreign_connection(&conn);
+            }
             return None;
         }
         let mut queue = conn.new_event_queue::<QueueState>();
@@ -223,6 +241,12 @@ impl Activator {
         let registry = conn.display().get_registry(&queue.handle(), ());
         if queue.roundtrip(&mut state).is_err() {
             state.tearing_down = true;
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                crate::platform::wayland::forget_foreign_connection(&conn);
+                return None;
+            }
             let wl_fixes = state.wl_fixes.take();
             bind::destroy_registry(&conn, registry, wl_fixes);
             if drain_queue(&mut queue, &mut state) {
@@ -232,6 +256,12 @@ impl Activator {
         }
         if !drain_queue(&mut queue, &mut state) {
             state.tearing_down = true;
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                crate::platform::wayland::forget_foreign_connection(&conn);
+                return None;
+            }
             let wl_fixes = state.wl_fixes.take();
             bind::destroy_registry(&conn, registry, wl_fixes);
             return None;
@@ -253,6 +283,7 @@ impl Activator {
         );
         state.activation_global_name = Some(activation_global_name);
         Some(Self::from_bound(BoundParts {
+            liveness,
             conn,
             registry,
             queue,
@@ -265,12 +296,16 @@ impl Activator {
     }
 
     fn can_request_token(&self) -> bool {
-        !self.dead
+        !self.is_dead()
             && self.state.activation_global_name.is_some()
             && self.conn.backend().last_error().is_none()
     }
 
     fn drain_events(&mut self) {
+        if self.is_dead() {
+            self.dead = true;
+            return;
+        }
         if !drain_queue(&mut self.queue, &mut self.state)
             || self.conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
         {
@@ -298,7 +333,7 @@ impl Activator {
         (self.machine.is_pending()
             || self.link_queue.has_pending()
             || self.flash_machine.is_pending())
-            && !self.dead
+            && !self.is_dead()
     }
 
     pub fn has_pending_events(&self) -> bool {
@@ -316,7 +351,8 @@ impl Activator {
 impl Drop for Activator {
     fn drop(&mut self) {
         self.state.tearing_down = true;
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }

@@ -33,8 +33,8 @@ pub(crate) struct SerialGuard {
 
 impl Drop for SerialGuard {
     fn drop(&mut self) {
-        LISTENERS.try_with(|map| {
-            let mut map = map.borrow_mut();
+        let removed = LISTENERS.try_with(|map| {
+            let Ok(mut map) = map.try_borrow_mut() else { return None };
             let remove = if let Some(listener) = map.get_mut(&self.display) {
                 if let Some(surface_id) = self.surface {
                     let drop_surface = if let Some((_, count)) = listener.live_surfaces.get_mut(&surface_id) {
@@ -56,10 +56,9 @@ impl Drop for SerialGuard {
             } else {
                 false
             };
-            if remove {
-                map.remove(&self.display);
-            }
-        }).ok();
+            if remove { map.remove(&self.display) } else { None }
+        }).ok().flatten();
+        drop(removed);
     }
 }
 
@@ -234,8 +233,9 @@ pub(crate) fn latest_activation_input(
 /// after a fatal display error or once winit has closed `wl_display`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
     LISTENERS.try_with(|map| {
-        let mut map = map.borrow_mut();
-        if let Some(listener) = map.get_mut(&display_ptr) {
+        if let Ok(mut map) = map.try_borrow_mut()
+            && let Some(listener) = map.get_mut(&display_ptr)
+        {
             listener.dead = true;
         }
     }).ok();
@@ -243,9 +243,10 @@ pub(crate) fn mark_display_dead(display_ptr: usize) {
 
 /// Tears down all remaining serial listeners on event-loop exit.
 pub(crate) fn shutdown() {
-    LISTENERS.try_with(|map| {
-        map.borrow_mut().clear();
-    }).ok();
+    let drained = LISTENERS
+        .try_with(|map| map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
+        .unwrap_or_default();
+    drop(drained);
 }
 
 struct SeatProxies {
@@ -519,6 +520,7 @@ impl Dispatch<WlKeyboard, u32> for QueueState {
 }
 
 struct SerialListener {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
@@ -532,6 +534,7 @@ struct SerialListener {
 impl SerialListener {
     #[allow(unsafe_code)]
     fn new(display_ptr: *mut std::ffi::c_void) -> Option<Self> {
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr as usize);
         // SAFETY: winit owns `wl_display` while windows are open; `SerialGuard`s drop before
         // winit closes `wl_display` and `shutdown()` clears any remaining listeners on exit.
         let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
@@ -548,6 +551,7 @@ impl SerialListener {
         state.needs_flush = false;
         queue.flush().ok();
         Some(Self {
+            liveness,
             conn,
             globals: Some(globals),
             queue,
@@ -559,8 +563,14 @@ impl SerialListener {
         })
     }
 
+    fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn drain_pending(&mut self) {
-        if self.dead || crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
             self.dead = true;
             return;
         }
@@ -580,7 +590,8 @@ impl SerialListener {
 impl Drop for SerialListener {
     fn drop(&mut self) {
         self.state.tearing_down = true;
-        if self.dead || crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }

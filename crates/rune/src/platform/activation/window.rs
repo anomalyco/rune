@@ -18,6 +18,11 @@ impl Activator {
         if !self.pending_token.as_ref().is_some_and(|(cur, _)| *cur == expected) {
             return;
         }
+        if self.is_dead() {
+            self.dead = true;
+            self.pending_token = None;
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         if let Some((_, token)) = self.pending_token.take() {
             token.destroy();
@@ -90,7 +95,7 @@ impl Activator {
                     }
                 }
                 Effect::Activate { token } => {
-                    if !self.dead && self.state.activation_global_name.is_some() {
+                    if !self.is_dead() && self.state.activation_global_name.is_some() {
                         self.activation.activate(token, &self.surface);
                         let flush_err = self.queue.flush().err();
                         if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
@@ -156,8 +161,12 @@ impl Activator {
         if !self.machine.is_pending() {
             return Outcome::Handled;
         }
-        let flush_err = self.queue.flush().err();
-        if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+        if !self.is_dead() {
+            let flush_err = self.queue.flush().err();
+            if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+                self.dead = true;
+            }
+        } else {
             self.dead = true;
         }
         if !self.can_request_token() {

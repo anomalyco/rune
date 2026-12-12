@@ -57,6 +57,7 @@ fn pool() -> &'static DisplayPool<SharedGlobals> {
 /// `PendingActivationToken`, and overlay `SharedGlobalsHandle` on the same `wl_display`.
 pub(crate) struct SharedGlobals {
     display: usize,
+    liveness: Arc<AtomicBool>,
     conn: Connection,
     compositor: WlCompositor,
     drain_tracker: DrainTracker,
@@ -164,8 +165,11 @@ impl SharedGlobals {
             session_lock: session_lock.clone(),
             ..GlobalsState::default()
         };
+        let display_ptr = display.display.as_ptr() as usize;
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr);
         Some(Self {
-            display: display.display.as_ptr() as usize,
+            display: display_ptr,
+            liveness,
             conn,
             compositor,
             drain_tracker: DrainTracker::new(),
@@ -242,7 +246,7 @@ impl SharedGlobals {
     /// True once this shared connection has hit a fatal Wayland error or been marked dead on
     /// display teardown. Never calls into `libwayland-client`.
     pub(crate) fn is_dead(&self) -> bool {
-        is_connection_dead(&self.fatal, &self.conn)
+        is_connection_dead(&self.fatal, &self.conn) || !self.liveness.load(Ordering::Acquire)
     }
 
     /// Marks this shared foreign connection dead so `Drop` skips all `libwayland-client` calls.

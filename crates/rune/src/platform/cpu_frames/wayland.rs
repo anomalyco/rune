@@ -35,6 +35,7 @@ const _: () = assert!(MISSED <= u8::MAX as usize);
 const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";
 
 pub(crate) struct Frames {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     queue: EventQueue<State>,
     state: State,
@@ -46,6 +47,7 @@ pub(crate) struct Frames {
     made: u32,
     /// The compositor has explicit synchronization (`wp_linux_drm_syncobj_manager_v1`).
     explicit_sync: bool,
+    dead: bool,
 }
 
 /// Buffers the compositor released since the last look: (pool, slot).
@@ -289,6 +291,7 @@ impl Frames {
     pub(super) fn has_alpha(&self) -> bool { self.format == wl_shm::Format::Argb8888 }
 
     pub(super) fn new(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void, size: (u32, u32), alpha: bool) -> Option<Frames> {
+        let liveness = crate::platform::wayland::teardown::display_liveness(display as usize);
         // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
         // outlives every window; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display.cast()) };
@@ -302,10 +305,28 @@ impl Frames {
         let surface = WlSurface::from_id(&conn, id).ok()?;
         // Both formats are ones every compositor takes.
         let format = shm_format(alpha);
-        let mut frames = Frames { conn, queue, state: State::default(), shm, surface, format, pool: None, made: 0, explicit_sync };
+        let mut frames = Frames {
+            liveness,
+            conn,
+            queue,
+            state: State::default(),
+            shm,
+            surface,
+            format,
+            pool: None,
+            made: 0,
+            explicit_sync,
+            dead: false,
+        };
         frames.pool = frames.new_pool(size);
         frames.pool.as_ref()?.touch_first();
         Some(frames)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
     }
 
     fn new_pool(&mut self, size: (u32, u32)) -> Option<Pool> {
@@ -342,6 +363,10 @@ impl Frames {
     }
 
     pub(super) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {
+        if self.is_dead() {
+            self.dead = true;
+            return None;
+        }
         // What winit's last read of the connection put in this queue.
         self.queue.dispatch_pending(&mut self.state).ok()?;
         let size = (size.0.max(1), size.1.max(1));
@@ -390,6 +415,10 @@ impl Frames {
     }
 
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
+        if self.is_dead() {
+            self.dead = true;
+            return false;
+        }
         let Some(pool) = self.pool.as_mut() else { return false };
         let Some(at) = pool.painting.take() else { return false };
         if put.is_empty() {
@@ -412,6 +441,9 @@ impl Frames {
     }
 
     pub(super) fn commit(&self) {
+        if self.is_dead() {
+            return;
+        }
         self.surface.commit();
         self.conn.flush().ok();
     }
@@ -460,7 +492,8 @@ impl Drop for Pool {
 
 impl Drop for Frames {
     fn drop(&mut self) {
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             if let Some(pool) = self.pool.as_mut() { pool.dead = true; }
             self.pool = None;
             crate::platform::wayland::forget_foreign_connection(&self.conn);

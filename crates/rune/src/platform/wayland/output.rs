@@ -611,10 +611,12 @@ mod wayland {
     /// position changes on a private `EventQueue`; driven from `Windows::about_to_wait` while
     /// `window::wayland_wake` enables winit's wake-on-read flag.
     pub(crate) struct OutputWatch {
+        liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
         conn: Connection,
         globals: Option<GlobalList>,
         queue: EventQueue<WatchState>,
         state: WatchState,
+        dead: bool,
     }
 
     impl OutputWatch {
@@ -623,6 +625,8 @@ mod wayland {
             let RawDisplayHandle::Wayland(display) = display else {
                 return None;
             };
+            let liveness =
+                crate::platform::wayland::teardown::display_liveness(display.display.as_ptr() as usize);
             // SAFETY: winit owns this `wl_display` for the life of the event loop, and
             // `DisplayWatch::shutdown` drops `OutputWatch` strictly before teardown closes it.
             let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
@@ -658,28 +662,47 @@ mod wayland {
             }
 
             if !state.outputs.is_empty() && queue.roundtrip(&mut state).is_err() {
-                let watch = Self { conn, globals: Some(globals), queue, state };
+                let watch = Self { liveness, conn, globals: Some(globals), queue, state, dead: false };
                 drop(watch);
                 return None;
             }
             state.tracker.finish_initial_roundtrip();
             state.needs_flush = false;
-            Some(Self { conn, globals: Some(globals), queue, state })
+            Some(Self { liveness, conn, globals: Some(globals), queue, state, dead: false })
+        }
+
+        fn is_dead(&self) -> bool {
+            self.dead
+                || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
         }
 
         /// Dispatches queued Wayland events non-blockingly and flushes any newly bound or
         /// released output proxies back to the compositor.
         pub(crate) fn dispatch_pending(&mut self) {
-            let _ = drain_queue(&mut self.queue, &mut self.state);
+            if self.is_dead() {
+                self.dead = true;
+                return;
+            }
+            if !drain_queue(&mut self.queue, &mut self.state)
+                || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+            {
+                self.dead = true;
+                return;
+            }
             if self.state.needs_flush {
                 self.state.needs_flush = false;
-                self.queue.flush().ok();
+                if self.queue.flush().is_err()
+                    && crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+                {
+                    self.dead = true;
+                }
             }
         }
 
         /// Syscall-free check whether libwayland already has unread events queued for this watch.
         pub(crate) fn has_pending_events(&self) -> bool {
-            self.queue.prepare_read().is_none()
+            !self.is_dead() && self.queue.prepare_read().is_none()
         }
 
         /// Latest committed `RawOutput` for registry global `name`, or `None` if the output is
@@ -691,7 +714,8 @@ mod wayland {
 
     impl Drop for OutputWatch {
         fn drop(&mut self) {
-            if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            if self.is_dead() {
+                self.dead = true;
                 crate::platform::wayland::forget_foreign_connection(&self.conn);
                 return;
             }
