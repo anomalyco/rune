@@ -51,34 +51,52 @@ fn a_task_reads_and_sets_its_own_role() {
 #[test]
 fn settle_does_nothing_when_no_role_was_raised() {
     let _lock = ROLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = RAISED_FROM.swap(UNRAISED, Ordering::AcqRel);
+    let prev_role = RAISED_FROM.swap(UNRAISED, Ordering::AcqRel);
+    let prev_qos = RAISED_QOS_FROM.swap(UNRAISED_QOS, Ordering::AcqRel);
     settle();
     assert_eq!(RAISED_FROM.load(Ordering::Relaxed), UNRAISED);
-    RAISED_FROM.store(prev, Ordering::Release);
+    assert_eq!(RAISED_QOS_FROM.load(Ordering::Relaxed), UNRAISED_QOS);
+    RAISED_FROM.store(prev_role, Ordering::Release);
+    RAISED_QOS_FROM.store(prev_qos, Ordering::Release);
 }
 
+crate::testing::register_main_thread_tests!(
+    begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled
+        => begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_main,
+);
+
 /// Even when `should_parallel_launch` is `false` (the default on macOS), `launch::begin`
-/// promotes bundled activating launches synchronously on the main thread
-/// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) with zero off-thread
-/// AppKit/SkyLight warm-up, while leaving bare and inactive launches untouched.
+/// validates the session first, promotes bundled activating launches synchronously on the real
+/// main thread (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) with zero
+/// off-thread AppKit/SkyLight warm-up, and restores both task role and main-thread QoS on
+/// inactive demotion.
 #[test]
 fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled() {
-    unsafe extern "C" {
-        fn pthread_get_qos_class_np(
-            pthread: libc::pthread_t,
-            qos_class: *mut u32,
-            relative_priority: *mut i32,
-        ) -> i32;
-    }
+    crate::testing::on_main();
+}
+
+fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_main(
+    _mtm: objc2::MainThreadMarker,
+) {
     struct Restore {
         role: Option<i32>,
-        raised: i32,
+        qos: Option<(u32, i32)>,
+        raised_role: i32,
+        raised_qos: u32,
+        raised_rel: i32,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
-            RAISED_FROM.store(self.raised, Ordering::Release);
+            RAISED_FROM.store(self.raised_role, Ordering::Release);
+            RAISED_QOS_REL.store(self.raised_rel, Ordering::Relaxed);
+            RAISED_QOS_FROM.store(self.raised_qos, Ordering::Release);
             if let Some(prev) = self.role {
-                let _ = set_role(prev);
+                set_role(prev);
+            }
+            if let Some((qos, rel)) = self.qos {
+                if qos != 0 {
+                    set_thread_qos(qos, rel.clamp(-15, 0));
+                }
             }
         }
     }
@@ -86,36 +104,58 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled() {
     let _lock = ROLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = Restore {
         role: role(),
-        raised: RAISED_FROM.swap(UNRAISED, Ordering::AcqRel),
+        qos: current_thread_qos(),
+        raised_role: RAISED_FROM.swap(UNRAISED, Ordering::AcqRel),
+        raised_qos: RAISED_QOS_FROM.swap(UNRAISED_QOS, Ordering::AcqRel),
+        raised_rel: RAISED_QOS_REL.load(Ordering::Relaxed),
     };
 
     assert!(!crate::platform::macos::launch_policy::should_parallel_launch(true, false, false));
     assert!(!crate::platform::macos::launch_policy::should_parallel_launch_for(true, false, false, true));
 
-    // Bare executable and inactive launches stay in TASK_DEFAULT_APPLICATION with RAISED_FROM untouched.
     assert!(set_role(TASK_DEFAULT_APPLICATION));
-    let _ = begin_with(false, true, true, false, false);
-    assert_eq!(role(), Some(TASK_DEFAULT_APPLICATION));
-    assert_eq!(RAISED_FROM.load(Ordering::Acquire), UNRAISED);
+    assert!(set_thread_qos(QOS_CLASS_DEFAULT, 0));
 
-    let _ = begin_with(true, false, true, false, false);
+    // Rejected session validation leaves task role and main-thread QoS untouched.
+    let err = begin_with(true, true, true, false, false, true, || false);
+    assert!(err.is_err(), "missing window server session must fail");
     assert_eq!(role(), Some(TASK_DEFAULT_APPLICATION));
+    assert_eq!(current_thread_qos().map(|(c, _)| c), Some(QOS_CLASS_DEFAULT));
     assert_eq!(RAISED_FROM.load(Ordering::Acquire), UNRAISED);
+    assert_eq!(RAISED_QOS_FROM.load(Ordering::Acquire), UNRAISED_QOS);
 
-    // Bundled activating launch with parallel warm-up disabled: promotes synchronously on this
-    // thread and spawns no off-thread warm-up (`session` is `None`).
-    let res = begin_with(true, true, true, false, false);
-    assert_eq!(role(), Some(TASK_FOREGROUND_APPLICATION));
-    assert_eq!(RAISED_FROM.load(Ordering::Acquire), TASK_DEFAULT_APPLICATION);
-    if let Ok(beside) = res {
-        assert!(beside.session.is_none(), "plain launch must not spawn off-thread warm-up");
+    // Bare executable, inactive launch, and non-graphic session leave scheduling untouched.
+    for (bundled, active_launch, graphic) in [(false, true, true), (true, false, true), (true, true, false)] {
+        let beside = begin_with(bundled, active_launch, true, false, false, graphic, || true)
+            .expect("valid session should succeed");
+        assert!(beside.session.is_none());
+        assert_eq!(role(), Some(TASK_DEFAULT_APPLICATION));
+        assert_eq!(current_thread_qos().map(|(c, _)| c), Some(QOS_CLASS_DEFAULT));
+        assert_eq!(RAISED_FROM.load(Ordering::Acquire), UNRAISED);
+        assert_eq!(RAISED_QOS_FROM.load(Ordering::Acquire), UNRAISED_QOS);
     }
 
-    let (mut qos, mut rel_prio) = (0u32, 0i32);
-    // SAFETY: queries the calling thread's own QoS class with valid out pointers.
-    let rc = unsafe { pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel_prio) };
-    assert_eq!(rc, 0);
-    assert_eq!(qos, QOS_CLASS_USER_INTERACTIVE);
+    // Bundled activating launch with parallel warm-up disabled: promotes synchronously on the
+    // real main thread and spawns zero off-thread warm-up (`session` is `None`).
+    let beside = begin_with(true, true, true, false, false, true, || true)
+        .expect("bundled activating launch with valid session should succeed");
+    assert!(beside.session.is_none(), "plain launch must not spawn off-thread warm-up");
+    assert_eq!(role(), Some(TASK_FOREGROUND_APPLICATION));
+    assert_eq!(current_thread_qos().map(|(c, _)| c), Some(QOS_CLASS_USER_INTERACTIVE));
+    assert_eq!(RAISED_FROM.load(Ordering::Acquire), TASK_DEFAULT_APPLICATION);
+    assert_eq!(RAISED_QOS_FROM.load(Ordering::Acquire), QOS_CLASS_DEFAULT);
+
+    // Inactive demotion restores BOTH task role and main-thread QoS.
+    let from_role = RAISED_FROM.swap(UNRAISED, Ordering::AcqRel);
+    let from_qos = RAISED_QOS_FROM.swap(UNRAISED_QOS, Ordering::AcqRel);
+    let from_rel = RAISED_QOS_REL.load(Ordering::Relaxed);
+    let mut restored_qos = false;
+    demote_after_launch(from_role, from_qos, from_rel, false, |qos, rel| {
+        restored_qos = restore_thread_qos_if_raised(qos, rel);
+    });
+    assert!(restored_qos, "demotion must restore main-thread QoS");
+    assert_eq!(role(), Some(TASK_DEFAULT_APPLICATION));
+    assert_eq!(current_thread_qos().map(|(c, _)| c), Some(QOS_CLASS_DEFAULT));
 }
 
 /// AppKit reads the default before it looks for saved window state: once the launch has

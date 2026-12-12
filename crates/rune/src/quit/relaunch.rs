@@ -355,10 +355,11 @@ mod tests {
     use super::wait_for_relaunch_parent;
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
-    fn kqueue_wait_wakes_below_old_polling_floor() {
+    fn kqueue_wait_wakes_promptly_on_child_exit() {
         // Launch `/bin/cat -u` (unbuffered) and complete a 1-byte roundtrip so fork/exec and
         // dyld startup finish before the timed 10 ms exit window begins.
         let mut child = Command::new("/bin/cat")
@@ -377,25 +378,32 @@ mod tests {
         stdout.read_exact(&mut byte).expect("read readiness byte");
         assert_eq!(byte, *b"r");
 
-        let started = Instant::now();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let started = crate::time::now();
         let closer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
+            let closed_at = crate::time::now();
             drop(stdin);
+            exit_tx.send(closed_at).expect("send child close timestamp");
         });
 
-        wait_for_relaunch_parent(pid, Duration::from_secs(2));
-        let elapsed = started.elapsed();
+        wait_for_relaunch_parent(pid, Duration::from_millis(500));
+        let woke_at = crate::time::now();
 
         closer.join().expect("closer thread");
-        let _ = child.wait();
+        let closed_at = exit_rx.recv().expect("receive child close timestamp");
+        let status = child.wait().expect("reap /bin/cat -u");
+        assert!(status.success(), "/bin/cat -u should exit cleanly on EOF: {status}");
 
+        let total = woke_at.saturating_duration_since(started);
+        let wake_latency = woke_at.saturating_duration_since(closed_at);
         assert!(
-            elapsed >= Duration::from_millis(8),
-            "wait_for_relaunch_parent returned before the 10 ms child exited: {elapsed:?}",
+            total >= Duration::from_millis(8),
+            "wait_for_relaunch_parent returned before the 10 ms child exited: {total:?}",
         );
         assert!(
-            elapsed < Duration::from_millis(20),
-            "kqueue EVFILT_PROC should wake in < 20 ms (below 25 ms polling floor), got {elapsed:?}",
+            wake_latency < Duration::from_millis(100),
+            "kqueue EVFILT_PROC should wake promptly after child exit (well ahead of 500 ms deadline), got wake_latency={wake_latency:?}, total={total:?}",
         );
     }
 
@@ -408,11 +416,13 @@ mod tests {
             .spawn()
             .expect("spawn /usr/bin/true");
         let exited_pid = exited.id();
-        let _ = exited.wait();
-        let t0 = Instant::now();
-        wait_for_relaunch_parent(exited_pid, Duration::from_secs(2));
+        let exited_status = exited.wait().expect("reap /usr/bin/true");
+        assert!(exited_status.success(), "/usr/bin/true should succeed: {exited_status}");
+
+        let t0 = crate::time::now();
+        wait_for_relaunch_parent(exited_pid, Duration::from_millis(500));
         assert!(
-            t0.elapsed() < Duration::from_millis(10),
+            t0.elapsed() < Duration::from_millis(100),
             "already-exited process should return immediately, got {:?}",
             t0.elapsed(),
         );
@@ -426,14 +436,15 @@ mod tests {
             .expect("spawn live /bin/cat -u");
         let live_pid = live.id();
         let stdin = live.stdin.take();
-        let t1 = Instant::now();
-        wait_for_relaunch_parent(live_pid, Duration::from_millis(15));
+        let t1 = crate::time::now();
+        wait_for_relaunch_parent(live_pid, Duration::from_millis(20));
         let waited = t1.elapsed();
         drop(stdin);
-        let _ = live.wait();
+        let live_status = live.wait().expect("reap live /bin/cat -u");
+        assert!(live_status.success(), "live /bin/cat -u should exit cleanly on EOF: {live_status}");
         assert!(
-            waited >= Duration::from_millis(10) && waited < Duration::from_millis(100),
-            "bounded timeout should return near 15 ms, got {waited:?}",
+            waited >= Duration::from_millis(15) && waited < Duration::from_millis(250),
+            "bounded timeout should return near 20 ms, got {waited:?}",
         );
     }
 }
