@@ -150,21 +150,16 @@ impl Materials {
                 let _: () = msg_send![host_layer, setZPosition: 0.0f64];
             }
             if let (Some(root), Some(layer)) = (root.as_ref(), self.content_layer.as_deref()) {
-                let layers: *mut AnyObject = msg_send![root, sublayers];
-                let missing = layers.as_ref().is_none_or(|layers| {
-                    let idx: usize = msg_send![layers, indexOfObjectIdenticalTo: layer];
-                    idx == usize::MAX
-                });
-                if missing {
+                let root_ptr: *const AnyObject = root;
+                let superlayer: *const AnyObject = msg_send![layer, superlayer];
+                if !std::ptr::eq(superlayer, root_ptr) {
                     // QuartzCore's `insertSublayer:above:` silently does nothing if the sibling
                     // layer is not yet in `root.sublayers` (for example before AppKit runs a
                     // layer-layout pass after `addSubview:`). Fall back to `addSublayer:` so
                     // the content layer always attaches and composites above via `zPosition`.
                     let host_in_root = host_layer.as_ref().filter(|&hl| {
-                        layers.as_ref().is_some_and(|layers| {
-                            let idx: usize = msg_send![layers, indexOfObjectIdenticalTo: hl];
-                            idx != usize::MAX
-                        })
+                        let hl_super: *const AnyObject = msg_send![hl, superlayer];
+                        std::ptr::eq(hl_super, root_ptr)
                     });
                     if let Some(hl) = host_in_root {
                         let _: () = msg_send![root, insertSublayer: layer, above: hl];
