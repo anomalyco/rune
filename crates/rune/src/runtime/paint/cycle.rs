@@ -319,14 +319,6 @@ impl Slot {
         }
     }
 
-    #[inline]
-    fn has_index(&self, target: usize) -> bool {
-        match &self.kind {
-            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } => *at == target,
-            SlotKind::Instances(items) => items.iter().any(|it| it.at == target),
-        }
-    }
-
     fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
@@ -588,51 +580,59 @@ impl CyclePaint {
         self.rotations.push(RotationSlot { node, node_id, at, base_turn, rect, uv });
     }
 
-    /// A scope opened at instance `start` with layer opacity `opacity` folded into its one
-    /// primitive (`render::end_layer`), removing the marker and shifting the primitive at
-    /// `start + 1` down to `start` (and scaling its opacity by `opacity`).
+    /// A scope opened at instance `start` with layer opacity `opacity` folded into its leaf
+    /// primitive(s) (`render::end_layer`), removing the marker and shifting every recorded slot
+    /// after `start` down by one (and scaling its opacity by `opacity`).
     pub(in crate::runtime) fn layer_folded(&mut self, start: usize, opacity: f32) {
         for slot in self.slots.iter_mut().rev() {
             match &mut slot.kind {
-                SlotKind::Rect { at, .. } if *at == start + 1 => {
-                    *at = start;
+                SlotKind::Rect { at, .. } if *at > start => {
+                    *at -= 1;
                     slot.scale *= opacity;
-                    break;
                 }
-                SlotKind::Instances(items) if items.len() == 1 && items[0].at == start + 1 => {
-                    items[0].at = start;
-                    slot.scale *= opacity;
-                    if !items[0].scale_params_w
-                        && crate::render::Kind::from_f32(items[0].kind).is_some_and(|k| k.opacity_fields().params_w)
-                    {
-                        items[0].params_w *= opacity;
+                SlotKind::Instances(items) if !items.is_empty() && items.iter().all(|it| it.at > start) => {
+                    for it in items.iter_mut() {
+                        it.at -= 1;
+                        if !it.scale_params_w
+                            && crate::render::Kind::from_f32(it.kind).is_some_and(|k| k.opacity_fields().params_w)
+                        {
+                            it.params_w *= opacity;
+                        }
                     }
-                    break;
+                    slot.scale *= opacity;
                 }
                 _ => {}
             }
         }
-        if let Some(slot) = self.dot_cycles.last_mut() && slot.count == 1 && slot.first_inst == start + 1 { slot.first_inst = start; slot.scale *= opacity; }
+        for slot in self.dot_cycles.iter_mut().rev() {
+            if slot.first_inst <= start { break; }
+            slot.first_inst -= 1;
+            slot.scale *= opacity;
+        }
         for slot in self.track_slots.iter_mut().rev() {
-            if slot.layer_folded(start, opacity) { break; }
+            slot.layer_folded(start, opacity);
         }
-        if let Some(slot) = self.rotations.last_mut() && slot.at == start + 1 {
-            slot.at = start;
+        for slot in self.rotations.iter_mut().rev() {
+            if slot.at <= start { break; }
+            slot.at -= 1;
         }
-        if let Some(slot) = self.icons.last_mut() && slot.at == start + 1 {
-            slot.at = start;
+        for slot in self.icons.iter_mut().rev() {
+            if slot.at <= start { break; }
+            slot.at -= 1;
         }
         if let Some(cp) = self.caret_pulse.as_mut() {
-            if cp.rects.len() == 1 && cp.rects[0].0 == start + 1 {
+            if !cp.rects.is_empty() && cp.rects.iter().all(|&(at, _)| at > start) {
                 if cp.fold_scale == 1.0 || opacity == 1.0 {
-                    cp.rects[0].0 = start;
+                    for r in &mut cp.rects {
+                        r.0 -= 1;
+                    }
                     cp.fold_scale *= opacity;
                 } else {
                     // Decline a second non-trivial opacity fold so `(fill * o1) * o2` never
                     // drifts by 1 ULP from `render::end_layer`.
                     self.caret_pulse = None;
                 }
-            } else if cp.rects.iter().any(|&(at, _)| at == start + 1) {
+            } else if cp.rects.iter().any(|&(at, _)| at > start) {
                 self.caret_pulse = None;
             }
         }
@@ -644,11 +644,10 @@ impl CyclePaint {
                 sl.instances.end -= 1;
             }
         }
-        debug_assert!(self.slots.iter().all(|s| !s.has_index(start + 1)));
-        debug_assert!(self.track_slots.iter().all(|s| !s.has_index(start + 1)));
-        debug_assert!(self.rotations.iter().all(|s| s.at != start + 1));
-        debug_assert!(self.icons.iter().all(|s| s.at != start + 1));
-        debug_assert!(self.caret_pulse.as_ref().is_none_or(|cp| cp.rects.iter().all(|&(at, _)| at != start + 1)));
+        for sl in &mut self.scrolls {
+            if sl.inst.start > start { sl.inst.start -= 1; }
+            if sl.inst.end > start { sl.inst.end -= 1; }
+        }
     }
 
     /// Whether node `i` or its composited instance span `abs_start..abs_end` overlaps any recorded

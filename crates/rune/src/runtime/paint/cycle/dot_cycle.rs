@@ -613,11 +613,10 @@ impl RuntimeCore {
         for kd in &mut k.dot_cycles {
             if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
             match &mut kd.kind {
-                KeptDotKind::Gpu(g) if g.slot.count == 1 && g.slot.first_inst == start + 1 => {
-                    g.slot.first_inst = start;
+                KeptDotKind::Gpu(g) if g.slot.first_inst > start => {
+                    g.slot.first_inst -= 1;
                     g.slot.scale *= layer_opacity;
                 }
-                KeptDotKind::Gpu(g) if g.slot.first_inst > start => g.slot.first_inst -= 1,
                 KeptDotKind::Ca(c) if c.after_instance > start => c.after_instance -= 1,
                 _ => {}
             }

@@ -16,6 +16,10 @@ pub const MAX_UPLOAD_CLEAN_SPANS: usize = 16;
 /// [`MAX_UPLOAD_CLEAN_SPANS`] interior spans, and optional trailing suffix.
 pub const MAX_NORMALIZED_CLEAN_SPANS: usize = MAX_UPLOAD_CLEAN_SPANS + 2;
 
+/// Maximum inline sorted, disjoint exclusion intervals (`[start, end)`) carried on the stack for
+/// custom layer draws or baseline effect/backdrop scopes before failing closed to the hull.
+pub const MAX_EXCLUSION_RANGES: usize = 16;
+
 /// One certified unchanged same-offset instance range `[start..end)` (`start < end`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadCleanSpan {
@@ -40,6 +44,100 @@ impl UploadCleanSpan {
     pub const fn is_empty(self) -> bool {
         self.start >= self.end
     }
+}
+
+/// Inline stack buffer of half-open `[start, end)` exclusion intervals (zero heap allocations).
+/// Overflow fails closed (`as_exact_slice()` returns `None`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefixExclusionRanges {
+    ranges: [(u32, u32); MAX_EXCLUSION_RANGES],
+    count: u8,
+    overflow: bool,
+}
+
+impl PrefixExclusionRanges {
+    pub const EMPTY: Self = Self {
+        ranges: [(0, 0); MAX_EXCLUSION_RANGES],
+        count: 0,
+        overflow: false,
+    };
+
+    #[inline]
+    pub fn mark_overflow(&mut self) {
+        self.overflow = true;
+    }
+
+    #[inline]
+    pub fn push(&mut self, start: usize, end: usize) {
+        if self.overflow || start >= end {
+            return;
+        }
+        let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(end)) else {
+            self.overflow = true;
+            return;
+        };
+        if (self.count as usize) == MAX_EXCLUSION_RANGES {
+            self.finalize();
+            if (self.count as usize) == MAX_EXCLUSION_RANGES {
+                self.overflow = true;
+                return;
+            }
+        }
+        let c = self.count as usize;
+        if c > 0 && self.ranges[c - 1].0 <= s && s <= self.ranges[c - 1].1 {
+            self.ranges[c - 1].1 = self.ranges[c - 1].1.max(e);
+            return;
+        }
+        self.ranges[c] = (s, e);
+        self.count = (c + 1) as u8;
+    }
+
+    /// Sorts and coalesces overlapping or adjacent `[start, end)` intervals in place.
+    #[inline]
+    pub fn finalize(&mut self) {
+        let n = (self.count as usize).min(MAX_EXCLUSION_RANGES);
+        if self.overflow || n <= 1 {
+            return;
+        }
+        let slice = &mut self.ranges[..n];
+        slice.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut write = 0usize;
+        for read in 1..n {
+            let (s, e) = slice[read];
+            if s <= slice[write].1 {
+                slice[write].1 = slice[write].1.max(e);
+            } else {
+                write += 1;
+                slice[write] = (s, e);
+            }
+        }
+        self.count = (write + 1) as u8;
+    }
+
+    /// Returns the finalized sorted, disjoint slice, or `None` if capacity overflowed (fail closed).
+    #[inline]
+    pub fn as_exact_slice(&self) -> Option<&[(u32, u32)]> {
+        if self.overflow {
+            None
+        } else {
+            Some(&self.ranges[..(self.count as usize).min(MAX_EXCLUSION_RANGES)])
+        }
+    }
+}
+
+/// Optional exact renderer-side exclusion ranges for admitting depth-0 clean spans strictly
+/// outside disjoint custom layer draws and effectful top-level layer scopes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefixScopeContext<'a> {
+    /// Sorted, disjoint half-open `[start, end)` custom layer draw intervals. `None` falls back to
+    /// the conservative `[env.first_custom_layer_draw..env.last_custom_layer_draw_end)` hull.
+    pub custom_ranges: Option<&'a [(u32, u32)]>,
+    /// Sorted, disjoint half-open `[start, end)` baseline `Effect` / `BackdropBlur` intervals
+    /// widened to any enclosing top-level `(begin, end + 1)` layer scope. `None` fails closed
+    /// whenever `stamp.has_effect_or_backdrop || env.baseline_has_effect_or_backdrop`.
+    pub effect_ranges: Option<&'a [(u32, u32)]>,
+    /// True only when `effect_ranges` is exact and the baseline holds zero `Kind::Layer` scopes.
+    pub baseline_layer_free: bool,
 }
 
 /// Normalized, sorted, strictly disjoint, coalesced same-offset clean spans within `0..shared_len`.
@@ -135,6 +233,20 @@ pub fn span_has_no_layers(scopes: &[(u32, u32)], start: usize, end: usize) -> bo
     scopes.get(pos).is_none_or(|&(begin, _)| begin >= e)
 }
 
+/// Returns `true` when half-open `[start..end)` overlaps zero sorted, disjoint half-open
+/// `(rs, re)` exclusion intervals.
+#[inline]
+pub fn span_disjoint_from_ranges(ranges: &[(u32, u32)], start: usize, end: usize) -> bool {
+    if start >= end {
+        return true;
+    }
+    let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(end)) else {
+        return false;
+    };
+    let pos = ranges.partition_point(|&(_, re)| re <= s);
+    ranges.get(pos).is_none_or(|&(rs, _)| rs >= e)
+}
+
 /// Returns `true` when `[start..end)` lies strictly inside one sorted, disjoint inclusive
 /// `(begin, end)` top-level layer scope (`begin < start && end <= scope_end`), never straddling
 /// its opening `Kind::Layer` or closing `Kind::LayerEnd`.
@@ -152,9 +264,17 @@ pub fn span_inside_top_scope(scopes: &[(u32, u32)], start: usize, end: usize) ->
         .is_some_and(|&(begin, sc_end)| begin < s && e <= sc_end)
 }
 
-/// Steps layer nesting `depth` across `slice`, rejecting `Effect`/`BackdropBlur` and underflow.
+/// Steps layer nesting `depth` across `slice`, rejecting underflow and disallowed
+/// `Effect`/`BackdropBlur` records while tracking whether an open scope encountered an effect.
 #[inline]
-fn step_gap_layers(slice: &[Instance], depth: &mut u32) -> bool {
+fn step_gap_layers_with(
+    slice: &[Instance],
+    depth: &mut u32,
+    open_scope_had_effect: &mut bool,
+    span_inside_open_scope: &mut bool,
+    allow_scoped_effects: bool,
+    allow_depth0_effects: bool,
+) -> bool {
     for inst in slice {
         match inst.kind() {
             Some(Kind::Layer) => *depth += 1,
@@ -163,8 +283,18 @@ fn step_gap_layers(slice: &[Instance], depth: &mut u32) -> bool {
                     return false;
                 };
                 *depth = next;
+                if *depth == 0 {
+                    *open_scope_had_effect = false;
+                    *span_inside_open_scope = false;
+                }
             }
-            Some(Kind::Effect | Kind::BackdropBlur) => return false,
+            Some(Kind::Effect | Kind::BackdropBlur) => {
+                if *depth > 0 && allow_scoped_effects && !*span_inside_open_scope {
+                    *open_scope_had_effect = true;
+                } else if !(*depth == 0 && allow_depth0_effects) {
+                    return false;
+                }
+            }
             _ => {}
         }
     }
@@ -175,7 +305,9 @@ fn step_gap_layers(slice: &[Instance], depth: &mut u32) -> bool {
 #[inline]
 pub fn tail_layers_valid(slice: &[Instance]) -> bool {
     let mut depth = 0u32;
-    step_gap_layers(slice, &mut depth) && depth == 0
+    let mut had_fx = false;
+    let mut in_span = false;
+    step_gap_layers_with(slice, &mut depth, &mut had_fx, &mut in_span, false, false) && depth == 0
 }
 
 #[cold]
@@ -332,12 +464,33 @@ pub(super) fn validate_clean_spans_bounds(
     Some(suffix_start)
 }
 
-/// Returns `true` when custom layer draws are disjoint from prefix, every clean span, and suffix.
+/// Returns `true` when custom layer draws are strictly disjoint from prefix, every clean span,
+/// and suffix (using exact per-draw intervals when available, else the conservative hull).
 pub(super) fn clean_spans_clear_of_custom_draws(
     proof: &UploadPrefixProof,
     env: &PrefixEnv,
     suffix_start: usize,
+    instances_len: usize,
+    custom_ranges: Option<&[(u32, u32)]>,
 ) -> bool {
+    let env_has_custom =
+        env.first_custom_layer_draw < usize::MAX || env.last_custom_layer_draw_end > 0;
+    if let Some(ranges) = custom_ranges
+        && !(ranges.is_empty() && env_has_custom)
+    {
+        if !span_disjoint_from_ranges(ranges, 0, proof.prefix_len)
+            || (proof.suffix_len > 0
+                && !span_disjoint_from_ranges(ranges, suffix_start, instances_len))
+        {
+            return false;
+        }
+        for &span in proof.clean_spans() {
+            if !span_disjoint_from_ranges(ranges, span.start as usize, span.end as usize) {
+                return false;
+            }
+        }
+        return true;
+    }
     if env.first_custom_layer_draw < proof.prefix_len
         || (proof.suffix_len > 0 && env.last_custom_layer_draw_end > suffix_start)
     {
@@ -355,37 +508,70 @@ pub(super) fn clean_spans_clear_of_custom_draws(
 }
 
 /// Returns `true` when baseline top-level layer scopes never straddle any clean range boundary
-/// (admitting balanced interior clean spans either at depth `0` or strictly inside one balanced
-/// top-level scope) and the dirty gaps across `[prefix_len..suffix_start)` maintain balanced layer
-/// depth with zero `Effect`/`BackdropBlur`.
+/// (admitting balanced clean spans at depth `0` outside any modified/effectful top-level
+/// `(begin, end)` layer scope or strictly inside one non-effectful balanced top-level scope) and
+/// dirty gaps across `[prefix_len..suffix_start)` maintain balanced layer depth.
 pub(super) fn clean_spans_layers_valid(
     proof: &UploadPrefixProof,
     instances: &[Instance],
     baseline_layered: bool,
     baseline_top_scopes: Option<&[(u32, u32)]>,
     suffix_start: usize,
+    ctx: &PrefixScopeContext<'_>,
 ) -> bool {
     let scopes = if baseline_layered {
-        let Some(scopes) = baseline_top_scopes.filter(|s| !s.is_empty()) else {
+        if let Some(scopes) = baseline_top_scopes.filter(|s| !s.is_empty()) {
+            Some(scopes)
+        } else if ctx.baseline_layer_free && ctx.effect_ranges.is_some() {
+            None
+        } else {
             return false;
-        };
+        }
+    } else {
+        None
+    };
+    if let Some(scopes) = scopes {
         if !prefix_at_layer_depth_zero(scopes, proof.prefix_len)
             || (proof.suffix_len > 0 && !prefix_at_layer_depth_zero(scopes, suffix_start))
         {
             return false;
         }
-        if !proof.prefix_has_layers && !span_has_no_layers(scopes, 0, proof.prefix_len) {
+        if !proof.prefix_has_layers
+            && (!span_has_no_layers(scopes, 0, proof.prefix_len)
+                || (proof.suffix_len > 0
+                    && !span_has_no_layers(scopes, suffix_start, instances.len())))
+        {
             return false;
         }
-        Some(scopes)
-    } else {
-        None
-    };
+    }
+    if let Some(fx_ranges) = ctx.effect_ranges {
+        if !span_disjoint_from_ranges(fx_ranges, 0, proof.prefix_len)
+            || (proof.suffix_len > 0
+                && !span_disjoint_from_ranges(fx_ranges, suffix_start, instances.len()))
+        {
+            return false;
+        }
+        for &span in proof.clean_spans() {
+            if !span_disjoint_from_ranges(fx_ranges, span.start as usize, span.end as usize) {
+                return false;
+            }
+        }
+    }
+    let allow_depth0_effects = ctx.effect_ranges.is_some();
     let mut cursor = proof.prefix_len;
     let mut depth = 0u32;
+    let mut open_scope_had_effect = false;
+    let mut span_inside_open_scope = false;
     for &span in proof.clean_spans() {
         let (s, e) = (span.start as usize, span.end as usize);
-        if !step_gap_layers(&instances[cursor..s], &mut depth) {
+        if !step_gap_layers_with(
+            &instances[cursor..s],
+            &mut depth,
+            &mut open_scope_had_effect,
+            &mut span_inside_open_scope,
+            true,
+            allow_depth0_effects,
+        ) {
             return false;
         }
         if let Some(scopes) = scopes {
@@ -395,19 +581,29 @@ pub(super) fn clean_spans_layers_valid(
                 if depth != 0 || (!proof.prefix_has_layers && !span_has_no_layers(scopes, s, e)) {
                     return false;
                 }
-            } else if !proof.prefix_has_layers
+            } else if open_scope_had_effect
+                || !proof.prefix_has_layers
                 || depth == 0
                 || !span_inside_top_scope(scopes, s, e)
                 || !tail_layers_valid(&instances[s..e])
             {
                 return false;
+            } else {
+                span_inside_open_scope = true;
             }
         } else if depth != 0 {
             return false;
         }
         cursor = e;
     }
-    step_gap_layers(&instances[cursor..suffix_start], &mut depth) && depth == 0
+    step_gap_layers_with(
+        &instances[cursor..suffix_start],
+        &mut depth,
+        &mut open_scope_had_effect,
+        &mut span_inside_open_scope,
+        true,
+        allow_depth0_effects,
+    ) && depth == 0
 }
 
 /// Verifies prefix, interior clean spans, and suffix against `held`: bit-exact assertions when

@@ -1,0 +1,289 @@
+//! Unit tests for 0-LSB pairwise-disjoint `end_layer` inline clip/fade/opacity folding and
+//! fail-closed boundaries (overlapping bounds, `> 8` primitives, rounded clips, rotated glyphs,
+//! non-finite fields, and non-leaf kinds).
+
+#![forbid(unsafe_code)]
+
+use bytemuck::Zeroable;
+
+use super::*;
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [0.8, 0.4, 0.2, 1.0],
+        border: [0.1, 0.2, 0.3, 0.5],
+        params: [1.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+fn glyph(x: f32, y: f32, w: f32, h: f32, rot: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [0.9, 0.9, 0.9, 1.0],
+        border: [4.0, 5.0, 6.0, 1.0], // Windfoil outline payload must stay untouched
+        params: [rot, KIND_GLYPH, 0.0, 1.0],
+        uv: [0.0, 0.0, w, h],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+fn image(x: f32, y: f32, w: f32, h: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [0.0, 0.0, 0.0, 0.9],
+        border: [x, y, w, h],
+        params: [0.0, KIND_IMAGE, 1.0, 1.0],
+        uv: [0.0, 0.0, w, h],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+fn shadow(x: f32, y: f32, w: f32, h: f32, sigma: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [0.0, 0.0, 0.0, 0.4],
+        params: [0.0, KIND_SHADOW, sigma, 0.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+fn triangle(x: f32, y: f32, w: f32, h: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        radii: [x, y, x + w, y],
+        fill: [0.2, 0.7, 0.3, 1.0],
+        params: [7.0, KIND_TRIANGLE, 0.0, 0.0],
+        uv: [x + w * 0.5, y + h, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+#[test]
+fn disjoint_fade_layer_folds_up_to_8_mixed_leaves_and_aligns_marks() {
+    let scope_clip = [0.0, 0.0, 400.0, 40.0];
+    let mut scope = Instance::begin_layer(
+        [0.0, 0.0, 400.0, 40.0],
+        scope_clip,
+        LayerSpec {
+            opacity: 0.6,
+            ..Default::default()
+        },
+    );
+    scope.fade = pack_fade([12.0, 0.0, 12.0, 0.0], scope_clip, scope_clip);
+    assert_ne!(scope.fade, [0; 4]);
+    assert_eq!(scope.fade[3], 0);
+
+    // 8 strictly disjoint leaves: rounded circle rect, glyph, image, shadow (sigma=2 -> grow=7),
+    // triangle, plus 3 disjoint bars.
+    let mut circle = rect(10.0, 10.0, 16.0, 16.0);
+    circle.radii = [8.0; 4];
+    let leaves = [
+        circle,
+        glyph(34.0, 10.0, 12.0, 16.0, 0.0),
+        image(54.0, 10.0, 16.0, 16.0),
+        shadow(88.0, 10.0, 16.0, 16.0, 2.0), // quad [81..111], +1 apron -> [80..112]
+        triangle(120.0, 10.0, 14.0, 14.0),
+        rect(150.0, 10.0, 16.0, 16.0),
+        rect(180.0, 10.0, 16.0, 16.0),
+        rect(210.0, 10.0, 16.0, 16.0),
+    ];
+
+    let mut list = vec![rect(0.0, 0.0, 4.0, 4.0), scope];
+    list.extend_from_slice(&leaves);
+    let mut marks = vec![10, 20, 101, 102, 103, 104, 105, 106, 107, 108];
+
+    end_layer(&mut list, &mut [], &mut marks, 1, 0);
+
+    assert_eq!(
+        list.len(),
+        1 + leaves.len(),
+        "8 disjoint leaves must fold inline"
+    );
+    assert_eq!(marks, vec![10, 101, 102, 103, 104, 105, 106, 107, 108]);
+    assert!(
+        list.iter()
+            .all(|i| !matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)))
+    );
+
+    for (got, orig) in list[1..].iter().zip(&leaves) {
+        let mut expected = *orig;
+        expected.clip = scope_clip;
+        expected.fade = scope.fade;
+        expected.scale_opacity(0.6);
+        assert_eq!(bytemuck::bytes_of(got), bytemuck::bytes_of(&expected));
+    }
+}
+
+#[test]
+fn hard_clip_layer_intersects_child_clips_cleanly_and_rejects_faded_clipped_child() {
+    let scope_clip = [10.0, 0.0, 200.0, 40.0];
+    let scope = Instance::begin_layer(
+        [0.0, 0.0, 220.0, 40.0],
+        scope_clip,
+        LayerSpec {
+            opacity: 0.5,
+            ..Default::default()
+        },
+    );
+    let mut a = rect(12.0, 8.0, 20.0, 16.0);
+    a.clip = [0.0, 4.0, 120.0, 36.0];
+    let mut b = rect(60.0, 8.0, 20.0, 16.0);
+    b.clip = NO_CLIP;
+
+    let mut list = vec![scope, a, b];
+    let mut marks = vec![1, 2, 3];
+    end_layer(&mut list, &mut [], &mut marks, 0, 0);
+    assert_eq!(
+        list.len(),
+        2,
+        "hard-clip layer with whole-pixel child clips must fold"
+    );
+    assert_eq!(marks, vec![2, 3]);
+    assert_eq!(list[0].clip, [10.0, 4.0, 120.0, 36.0]);
+    assert_eq!(list[1].clip, scope_clip);
+    assert_eq!(list[0].fade, [0; 4]);
+    assert_eq!(list[1].fade, [0; 4]);
+
+    // When `scope.fade != [0; 4]`, a child carrying `c.clip != NO_CLIP` must NOT fold.
+    let mut faded_scope = scope;
+    faded_scope.fade = pack_fade([8.0, 0.0, 8.0, 0.0], scope_clip, scope_clip);
+    let mut list_faded = vec![faded_scope, a, b];
+    let mut marks_faded = vec![1, 2, 3];
+    end_layer(&mut list_faded, &mut [], &mut marks_faded, 0, 0);
+    assert_eq!(
+        list_faded.len(),
+        4,
+        "faded scope with clipped child must stay isolated"
+    );
+    assert_eq!(marks_faded, vec![1, 2, 3, 1]);
+
+    // Fractional hard clips within < 1 px of each other must fail closed (avoid AA ramp mismatch).
+    let mut frac_a = a;
+    frac_a.clip = [10.3, 0.0, 120.0, 36.0];
+    let mut frac_scope = scope;
+    frac_scope.clip = [10.6, 0.0, 200.0, 40.0];
+    let mut list_frac = vec![frac_scope, frac_a, b];
+    end_layer(&mut list_frac, &mut [], &mut Vec::new(), 0, 0);
+    assert_eq!(
+        list_frac.len(),
+        4,
+        "colliding fractional hard clips must stay isolated"
+    );
+}
+
+#[test]
+fn disjoint_fold_fails_closed_on_overlap_count_limit_rounded_clip_rotation_and_non_leaf() {
+    let base_scope = Instance::begin_layer(
+        [0.0, 0.0, 400.0, 80.0],
+        [0.0, 0.0, 400.0, 80.0],
+        LayerSpec {
+            opacity: 0.7,
+            ..Default::default()
+        },
+    );
+
+    let assert_stays_open = |label: &str, scope: Instance, children: &[Instance]| {
+        let mut list = Vec::with_capacity(children.len() + 2);
+        list.push(scope);
+        list.extend_from_slice(children);
+        let mut marks: Vec<u32> = (1..=(children.len() + 1) as u32).collect();
+        end_layer(&mut list, &mut [], &mut marks, 0, 0);
+        assert_eq!(
+            list.len(),
+            children.len() + 2,
+            "{label}: layer must remain isolated"
+        );
+        assert_eq!(list[0].kind(), Some(Kind::Layer), "{label}");
+        assert_eq!(
+            list.last().and_then(Instance::kind),
+            Some(Kind::LayerEnd),
+            "{label}"
+        );
+        assert_eq!(marks.len(), list.len(), "{label}: marks alignment");
+    };
+
+    // 1. Overlapping rects (within AA apron).
+    assert_stays_open(
+        "overlapping_rects",
+        base_scope,
+        &[rect(10.0, 10.0, 20.0, 20.0), rect(29.0, 10.0, 20.0, 20.0)],
+    );
+
+    // 2. Shadow blur halo overlapping neighbor (`sigma = 4.0` -> grow = `13.0`, +1 apron -> `14.0`).
+    assert_stays_open(
+        "overlapping_shadow_halo",
+        base_scope,
+        &[
+            shadow(20.0, 20.0, 16.0, 16.0, 4.0),
+            rect(48.0, 20.0, 16.0, 16.0),
+        ],
+    );
+
+    // 3. More than 8 disjoint children (`9 > MAX_DISJOINT_FOLD_PRIMITIVES`).
+    let nine: Vec<Instance> = (0..9)
+        .map(|k| rect(k as f32 * 40.0, 10.0, 16.0, 16.0))
+        .collect();
+    assert_stays_open("nine_children", base_scope, &nine);
+
+    // 4. Rounded clip on scope (`scope.fade[3] != 0`).
+    let mut rounded_scope = base_scope;
+    rounded_scope.round_clip(6.0, ClipCurve::Circular);
+    assert_ne!(rounded_scope.fade[3], 0);
+    assert_stays_open(
+        "rounded_clip_scope",
+        rounded_scope,
+        &[rect(10.0, 10.0, 16.0, 16.0), rect(60.0, 10.0, 16.0, 16.0)],
+    );
+
+    // 5. Rotated glyph child (`params[0] != 0.0`).
+    assert_stays_open(
+        "rotated_glyph",
+        base_scope,
+        &[
+            glyph(10.0, 10.0, 16.0, 16.0, 0.35),
+            rect(60.0, 10.0, 16.0, 16.0),
+        ],
+    );
+
+    // 6. Non-leaf children: BackdropBlur, Effect, nested Layer.
+    for (name, bad_kind) in [
+        ("backdrop_blur", KIND_BACKDROP_BLUR),
+        ("effect", KIND_EFFECT),
+        ("nested_layer", KIND_LAYER),
+        ("unknown_kind", 99.0),
+    ] {
+        let mut special = rect(60.0, 10.0, 16.0, 16.0);
+        special.params[1] = bad_kind;
+        assert_stays_open(name, base_scope, &[rect(10.0, 10.0, 16.0, 16.0), special]);
+    }
+
+    // 7. Non-finite rect coordinate fails closed.
+    assert_stays_open(
+        "nan_rect",
+        base_scope,
+        &[
+            rect(f32::NAN, 10.0, 16.0, 16.0),
+            rect(60.0, 10.0, 16.0, 16.0),
+        ],
+    );
+
+    // 8. Child with existing soft fade (`c.fade != [0; 4]`) fails closed.
+    let mut faded_child = rect(60.0, 10.0, 16.0, 16.0);
+    faded_child.fade = pack_fade(
+        [4.0, 0.0, 0.0, 0.0],
+        [50.0, 0.0, 100.0, 40.0],
+        [50.0, 0.0, 100.0, 40.0],
+    );
+    assert_stays_open(
+        "faded_child",
+        base_scope,
+        &[rect(10.0, 10.0, 16.0, 16.0), faded_child],
+    );
+}

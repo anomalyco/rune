@@ -285,3 +285,95 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
         "external dirty-row overwrite must reject stale prefix with AtlasEpochChanged",
     );
 }
+
+#[test]
+fn disjoint_fade_fold_matches_isolated_layer_render_at_zero_lsb() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (160u32, 64u32);
+    let scope_clip = [8.0, 8.0, 152.0, 56.0];
+    let mut scope = Instance::begin_layer(
+        [0.0, 0.0, 160.0, 64.0],
+        scope_clip,
+        LayerSpec {
+            opacity: 0.65,
+            ..Default::default()
+        },
+    );
+    scope.fade = pack_fade([20.0, 0.0, 20.0, 0.0], scope_clip, scope_clip);
+
+    let bg = Instance {
+        rect: [0.0, 0.0, 160.0, 64.0],
+        fill: [0.08, 0.10, 0.14, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let children = [
+        Instance {
+            rect: [14.0, 16.0, 24.0, 32.0],
+            radii: [6.0; 4],
+            fill: [0.90, 0.25, 0.20, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        },
+        Instance {
+            rect: [52.0, 18.0, 36.0, 28.0],
+            fill: [0.20, 0.78, 0.45, 0.85],
+            border: [0.85, 0.92, 0.98, 0.85],
+            params: [2.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        },
+        Instance {
+            rect: [108.0, 16.0, 34.0, 32.0],
+            radii: [16.0; 4],
+            fill: [0.22, 0.46, 0.94, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        },
+    ];
+
+    // Folded stream through `end_layer`.
+    let mut folded = vec![bg, scope];
+    folded.extend_from_slice(&children);
+    let mut marks = Vec::new();
+    end_layer(&mut folded, &mut [], &mut marks, 1, 0);
+    assert_eq!(folded.len(), 1 + children.len(), "disjoint faded row must fold inline");
+    assert!(folded.iter().all(|i| i.params[1] != KIND_LAYER));
+
+    // Explicit isolated reference stream (exact same scope + children + LayerEnd).
+    let mut isolated = vec![bg, scope];
+    isolated.extend_from_slice(&children);
+    isolated.push(Instance::end_layer());
+
+    let mut atlas = Atlas::new();
+    let render_stream = |stream: &[Instance]| -> Vec<u8> {
+        let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
+        let target = Offscreen::new(device, size.0, size.1);
+        renderer.prepare(device, queue, &mut atlas, stream, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(queue, enc);
+        target.read(device)
+    };
+
+    let px_folded = render_stream(&folded);
+    let px_isolated = render_stream(&isolated);
+    let max_lsb = px_folded
+        .iter()
+        .zip(&px_isolated)
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_lsb, 0,
+        "folded pairwise-disjoint scroll-faded row must match isolated layer render at 0 LSB",
+    );
+}

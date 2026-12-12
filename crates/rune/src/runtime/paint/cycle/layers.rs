@@ -67,16 +67,20 @@ impl paint_state::PaintState {
             draw.refresh_hash();
             instances[start].uv = crate::render::pack_u64_f32(draw.state_hash);
         }
-        let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
+        let unscaled = ((is_cycle || is_track) && (1..=8).contains(&primitives)).then(|| {
+            let mut buf: [Instance; 8] = [bytemuck::Zeroable::zeroed(); 8];
+            buf[..primitives].copy_from_slice(&instances[start + 1..start + 1 + primitives]);
+            (buf, primitives)
+        });
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
         let folded = instances.len() < before;
         if folded {
             self.shift_selection_rect_indices_signed(start + 1, -1);
         }
         if is_cycle {
-            self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
+            self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if is_track {
-            self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
+            self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if folded {
             self.keep.cycles.layer_folded(start, opacity);
         }
@@ -86,7 +90,7 @@ impl paint_state::PaintState {
     #[allow(clippy::too_many_arguments)]
     fn finish_cycle_layer(
         &mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize,
-        start: usize, before: usize, primitives: usize, folded: bool, lone_unscaled: Option<Instance>,
+        start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>,
     ) {
         let Some(oc) = self.keep.cycles.open_cycle.take() else { return };
         if let Some(why) = oc.disqualified {
@@ -141,8 +145,17 @@ impl paint_state::PaintState {
         let kind = if folded {
             if primitives == 0 {
                 SlotKind::Instances(Vec::new())
-            } else if let Some(unscaled) = lone_unscaled.and_then(|u| SavedInst::from_unscaled(start, &u)) {
-                SlotKind::Instances(vec![unscaled])
+            } else if let Some((buf, count)) = unscaled {
+                let Some(items) = buf[..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, u)| SavedInst::from_unscaled(start + k, u))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    self.keep.cycles.note_missed("a cycle in a layer");
+                    return;
+                };
+                SlotKind::Instances(items)
             } else {
                 self.keep.cycles.note_missed("a cycle in a layer");
                 return;
