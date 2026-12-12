@@ -561,12 +561,16 @@ pub(crate) struct ParsedStyleFeatures {
 
 impl ParsedStyleFeatures {
     fn heap_bytes(&self) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
         let slices = self
             .features
             .len()
             .saturating_add(self.ligated.as_ref().map_or(0, |l| l.len()))
             .saturating_mul(std::mem::size_of::<parley::FontFeature>());
-        slices.saturating_add(std::mem::size_of::<(&'static str, Self)>())
+        let rc_headers = rc_hdr.saturating_mul(1 + usize::from(self.ligated.is_some()));
+        slices
+            .saturating_add(rc_headers)
+            .saturating_add(std::mem::size_of::<(&'static str, Self)>())
     }
 }
 

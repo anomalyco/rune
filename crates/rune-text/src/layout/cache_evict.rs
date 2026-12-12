@@ -144,6 +144,18 @@ pub(crate) const COLD_TRIM_RUN_BYTES: usize = 64 << 10;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) const TRIM_MAX_AGE_COMMITS: u32 = 128;
 
+/// Shrinks an oversized sparse hashbrown table when `cache.map_bytes()` alone exceeds `budget`,
+/// so a large-to-small tab transition does not pin `entry_budget = 0` across subsequent commits.
+#[inline]
+fn shrink_oversized_map<T>(cache: &mut Cache<T>, budget: usize) {
+    if cache.map_bytes() > budget {
+        let target = cache.len().saturating_add(cache.len() >> 2).max(16);
+        if cache.capacity() > target {
+            cache.shrink_to(target);
+        }
+    }
+}
+
 /// Drops what `cache` hasn't used in the current commit (`age >= 1`) once stale entries plus
 /// hashbrown `map_bytes()` outgrow `budget` bytes, least recently used first. A view's layouts all
 /// share the commit it was last shown in, so the outgoing view enters the `budget` LRU immediately
@@ -154,6 +166,7 @@ pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
     if cache.heap_bytes() <= budget {
         return;
     }
+    shrink_oversized_map(cache, budget);
     let stale = |used: u32| g.wrapping_sub(used) >= 1;
     let entry_budget = budget.saturating_sub(cache.map_bytes());
     let total: usize = cache
@@ -190,6 +203,7 @@ pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
                 true
             }
     });
+    shrink_oversized_map(cache, budget);
 }
 
 /// Retains entries matching `keep_always(e)` (last-commit or mounted held `Rc` entries) plus the
@@ -205,6 +219,7 @@ pub(super) fn evict_stale_to<T>(
     max_age: u32,
     mut keep_always: impl FnMut(&Entry<T>) -> bool,
 ) {
+    shrink_oversized_map(cache, budget);
     let entry_budget = budget.saturating_sub(cache.map_bytes());
     let mut has_over_age = false;
     let mut stale_bytes: usize = 0;
@@ -224,6 +239,7 @@ pub(super) fn evict_stale_to<T>(
     }
     if stale_bytes <= entry_budget {
         cache.retain(|_, e| keep_always(e) || g.wrapping_sub(e.used) < max_age);
+        shrink_oversized_map(cache, budget);
         return;
     }
     let mut ages: Vec<(u32, usize)> = cache
@@ -262,4 +278,5 @@ pub(super) fn evict_stale_to<T>(
                 true
             }
     });
+    shrink_oversized_map(cache, budget);
 }

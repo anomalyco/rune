@@ -432,7 +432,8 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
         assert_eq!(rt.commit.layout.live_count(), rt.tree.nodes.len());
         assert!(rt.commit.memo.parked.len() <= MAX_PARKED_SUBTREES);
         assert!(rt.commit.memo.parked.total_nodes() <= MAX_PARKED_NODES);
-        assert!(rt.commit.memo.parked.total_bytes() <= super::MAX_PARKED_BYTES);
+        assert!(rt.commit.memo.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
+        assert!(rt.commit.memo.parked.lease_bytes() <= super::MAX_PARKED_BYTES);
     }
     assert_eq!(rt.commit.memo.parked.len(), MAX_PARKED_SUBTREES);
     if procwatch::gauges_enabled() {
@@ -861,8 +862,8 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo.parked.len(), 1);
-    let single_bytes = rt.commit.memo.parked.total_bytes();
-    assert!(single_bytes > 0);
+    let single_accounted = rt.commit.memo.parked.accounted_bytes();
+    assert!(single_accounted > rt.commit.memo.parked.total_bytes());
     rt.commit.evict_memo_prefix("tab-0");
     assert_eq!(
         rt.commit.memo.parked.len(),
@@ -870,18 +871,17 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
         "evict_prefix prunes parked snapshot"
     );
 
-    // Enforce tight byte budget: allows one tab, evicts oldest when second tab parks, and
-    // rejects snapshots exceeding the budget entirely.
-    rt.commit
-        .memo
-        .parked
-        .set_max_bytes_for_test(Some(single_bytes.saturating_add(256)));
+    // Enforce tight byte budget including deque capacity: allows one tab, evicts oldest when
+    // second tab parks, keeps lease_bytes() <= budget, and rejects oversized snapshots outright.
+    let tight_budget = single_accounted.saturating_add(256);
+    rt.commit.memo.parked.set_max_bytes_for_test(Some(tight_budget));
     rt.update(|s, tx| {
         tx.instant();
         s.active_tab = 2;
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo.parked.len(), 1);
+    assert!(rt.commit.memo.parked.lease_bytes() <= tight_budget);
     rt.update(|s, tx| {
         tx.instant();
         s.active_tab = 3;
@@ -892,7 +892,8 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
         1,
         "byte budget must evict oldest parked subtree"
     );
-    assert!(rt.commit.memo.parked.total_bytes() <= single_bytes.saturating_add(256));
+    assert!(rt.commit.memo.parked.accounted_bytes() <= tight_budget);
+    assert!(rt.commit.memo.parked.lease_bytes() <= tight_budget);
 
     // Direct `MemoCache::rest()` flushes parked subtrees even without calling `Runtime::rest()`.
     rt.commit.memo.rest();
@@ -954,7 +955,8 @@ fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
         0,
         "parked subtrees must drop Rc<Layout<Ink>> clones so TextSystem::trim_unused is never pinned"
     );
-    assert!(rt_m.commit.memo.parked.total_bytes() <= super::MAX_PARKED_BYTES);
+    assert!(rt_m.commit.memo.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
+    assert!(rt_m.commit.memo.parked.lease_bytes() <= super::MAX_PARKED_BYTES);
     let splices0 = rt_m.commit.memo.parked.splice_count();
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "warm9-return-0", |rt| {
         rt.update(|s, tx| { tx.instant(); s.active_tab = 0; });

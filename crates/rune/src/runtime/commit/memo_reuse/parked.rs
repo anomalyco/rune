@@ -162,24 +162,47 @@ impl ParkedSubtrees {
     }
 
     #[inline]
+    fn deck_bytes_for_cap(cap: usize) -> usize {
+        cap.saturating_mul(size_of::<ParkedFlatSubtree>())
+    }
+
+    #[inline]
+    fn projected_deck_bytes(&self, next_len: usize) -> usize {
+        let cap = self.entries.capacity();
+        let next_cap = if next_len <= cap {
+            cap
+        } else if cap == 0 {
+            next_len.max(7)
+        } else {
+            cap.saturating_mul(2).max(next_len)
+        };
+        Self::deck_bytes_for_cap(next_cap)
+    }
+
+    #[inline]
+    pub(crate) fn accounted_bytes(&self) -> usize {
+        self.total_bytes
+            .saturating_add(Self::deck_bytes_for_cap(self.entries.capacity()))
+    }
+
+    #[inline]
     fn sync_lease(&mut self) {
         if procwatch::gauges_enabled() {
-            let deck_bytes = self
-                .entries
-                .capacity()
-                .saturating_mul(size_of::<ParkedFlatSubtree>());
-            self.lease.set(self.total_bytes.saturating_add(deck_bytes));
+            self.lease.set(self.accounted_bytes());
         } else if self.lease.bytes() != 0 {
             self.lease.set(0);
         }
     }
 
     /// Inserts `entry` at the back of the LRU deck, evicting oldest entries to enforce
-    /// `MAX_PARKED_SUBTREES`, `MAX_PARKED_NODES`, and `MAX_PARKED_BYTES`.
+    /// `MAX_PARKED_SUBTREES`, `MAX_PARKED_NODES`, and `MAX_PARKED_BYTES` (including deque
+    /// backing capacity so `lease_bytes()` never exceeds `MAX_PARKED_BYTES`).
     pub(super) fn park(&mut self, entry: ParkedFlatSubtree) {
         let len = entry.nodes.len();
         let max_bytes = self.byte_budget();
-        if !(MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&len) || entry.estimated_bytes > max_bytes {
+        if !(MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&len)
+            || entry.estimated_bytes.saturating_add(Self::deck_bytes_for_cap(1)) > max_bytes
+        {
             return;
         }
         if let Some(pos) = self.entries.iter().position(|e| e.key == entry.key)
@@ -191,16 +214,45 @@ impl ParkedSubtrees {
         while !self.entries.is_empty()
             && (self.entries.len() >= MAX_PARKED_SUBTREES
                 || self.total_nodes.saturating_add(len) > MAX_PARKED_NODES
-                || self.total_bytes.saturating_add(entry.estimated_bytes) > max_bytes)
+                || self
+                    .total_bytes
+                    .saturating_add(entry.estimated_bytes)
+                    .saturating_add(self.projected_deck_bytes(self.entries.len() + 1))
+                    > max_bytes)
         {
             if let Some(evicted) = self.entries.pop_front() {
                 self.total_nodes = self.total_nodes.saturating_sub(evicted.nodes.len());
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes);
             }
         }
+        if self.entries.is_empty()
+            && entry
+                .estimated_bytes
+                .saturating_add(self.projected_deck_bytes(1))
+                > max_bytes
+        {
+            self.entries.shrink_to_fit();
+        }
         self.total_nodes = self.total_nodes.saturating_add(len);
         self.total_bytes = self.total_bytes.saturating_add(entry.estimated_bytes);
         self.entries.push_back(entry);
+        // Guard against actual `VecDeque` growth exceeding the projected capacity.
+        while self.entries.len() > 1 && self.accounted_bytes() > max_bytes {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_nodes = self.total_nodes.saturating_sub(evicted.nodes.len());
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes);
+            }
+        }
+        if self.accounted_bytes() > max_bytes {
+            self.entries.shrink_to_fit();
+        }
+        if self.accounted_bytes() > max_bytes {
+            if let Some(evicted) = self.entries.pop_back() {
+                self.total_nodes = self.total_nodes.saturating_sub(evicted.nodes.len());
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes);
+            }
+            self.entries.shrink_to_fit();
+        }
         self.sync_lease();
     }
 
