@@ -250,7 +250,9 @@ fn write_shared_rgba_rect(
         height: h,
         depth_or_array_layers: 1,
     };
-    if !rune_gpu::write_shared_texture_disjoint(texture, 0, origin, bytes, layout, size) {
+    if rune_gpu::write_shared_texture_disjoint(texture, 0, origin, bytes, layout, size) {
+        staging.record_direct_write(bytes.len() as u64);
+    } else {
         staging.write_texture_rect(texture, x, y, w, h, bytes);
     }
 }

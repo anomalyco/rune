@@ -328,7 +328,16 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
     rt.invalidate();
     rt.frame(0.0);
     let out2 = draw_read(&mut rt, &mut renderer);
-    assert_eq!(rt.images.pages[0].height, 1024);
+    assert_eq!(
+        rt.images.pages[0].height,
+        1024,
+        "pages={} page0={}x{} used_rows={} insts={}",
+        rt.images.pages.len(),
+        rt.images.pages[0].width,
+        rt.images.pages[0].height,
+        rt.images.page_used_rows(0),
+        rt.instances.len(),
+    );
     assert_eq!(renderer.image_texture_bytes(), bytes_1024);
     assert_near(&out2, 128, 32, 32, [220, 30, 40, 255], "crossfade red A");
     assert_near(&out2, 128, 96, 32, [30, 210, 60, 255], "crossfade green B");
@@ -498,7 +507,16 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
     rt.invalidate();
     rt.frame(0.0);
     let _ = draw_gpu(&mut gpu_ctx, &mut rt);
-    assert_eq!(rt.images.pages[0].height, 1024);
+    assert_eq!(
+        rt.images.pages[0].height,
+        1024,
+        "pages={} page0={}x{} used_rows={} insts={}",
+        rt.images.pages.len(),
+        rt.images.pages[0].width,
+        rt.images.pages[0].height,
+        rt.images.page_used_rows(0),
+        rt.instances.len(),
+    );
     assert!(
         rt.core().has_active_retained_layers(),
         "retained image layer must be active",
@@ -629,7 +647,18 @@ fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations
     let mut steady_catchup_bytes = 0u64;
     let mut final_color = [0u8; 4];
 
+    // Pace headless offscreen submissions to `IN_FLIGHT = 3` (matching CAMetalLayer swapchain
+    // pacing): frames N-2 and N-1 stay actively in flight while frame N-3 retires cleanly.
+    let mut in_flight: std::collections::VecDeque<std::sync::Arc<std::sync::atomic::AtomicBool>> =
+        std::collections::VecDeque::new();
     for frame in 0..600u32 {
+        if in_flight.len() >= 3 {
+            let oldest = in_flight.pop_front().unwrap();
+            while !oldest.load(std::sync::atomic::Ordering::Acquire) {
+                device.poll(wgpu::PollType::Poll).ok();
+                std::thread::yield_now();
+            }
+        }
         let color = [
             ((frame * 3) & 0xFF) as u8,
             ((frame * 7 + 40) & 0xFF) as u8,
@@ -663,10 +692,17 @@ fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations
         if frame == 599 {
             target.copy(&mut enc);
         }
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_cb = std::sync::Arc::clone(&done);
         renderer.submit(queue, enc);
+        queue.on_submitted_work_done(move || {
+            done_cb.store(true, std::sync::atomic::Ordering::Release);
+        });
+        in_flight.push_back(done);
         assert!(
             renderer.image_texture_count() <= 4,
-            "page ring must never grow past 4 slots (frame {frame})"
+            "page ring must never grow past 4 slots (frame {frame}, count={})",
+            renderer.image_texture_count(),
         );
     }
 
