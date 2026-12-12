@@ -127,9 +127,9 @@ fn flex_sized_scrollports_admit_while_intrinsic_parent_and_baseline_fail_closed_
             false,
         ),
         (
-            "first-in-flow-baseline",
+            "first-in-flow-no-baseline",
             IneligibleStyle::FirstInFlowWithoutHeader,
-            false,
+            true,
         ),
         (
             "items-baseline-ancestor",
