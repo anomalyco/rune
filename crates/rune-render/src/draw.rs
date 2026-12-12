@@ -322,14 +322,15 @@ impl Renderer {
                     t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
                 }
                 (BatchBind::Image(page), None) => self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, b)| b),
-                (BatchBind::Glyph(page), Some(index)) => match self.layers.targets[index].as_ref().unwrap().glyphs.get(page).and_then(Option::as_ref) {
-                    Some(b) => b,
-                    None => { debug_assert!(false, "missing layer glyph page {}", page + 1); continue; }
-                },
-                (BatchBind::Glyph(page), None) => match self.atlas_pages.get(page) {
-                    Some((_, b)) => b,
-                    None => { debug_assert!(false, "missing glyph atlas page {}", page + 1); continue; }
-                },
+                (BatchBind::Glyph(page), Some(index)) => {
+                    let t = self.layers.targets[index].as_ref().unwrap();
+                    let Some(b) = runs::resolve_glyph_bind(t.glyphs.get(page).and_then(Option::as_ref), &t.base, runs::span_has_glyph(&self.kinds, span.clone()), page) else { continue };
+                    b
+                }
+                (BatchBind::Glyph(page), None) => {
+                    let Some(b) = runs::resolve_glyph_bind(self.atlas_pages.get(page).map(|(_, b)| b), &self.bind_group, runs::span_has_glyph(&self.kinds, span.clone()), page) else { continue };
+                    b
+                }
             };
             let mut draw_vis = |vis: std::ops::Range<u32>| {
                 if vis.is_empty() { return; }

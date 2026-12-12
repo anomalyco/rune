@@ -634,14 +634,20 @@ fn batch_tables_tail(
             | Kind::Gradient
             | Kind::Segment
             | Kind::Triangle
-            | Kind::LayerEnd
             | Kind::Dashed
             | Kind::Radial => continue,
+            Kind::LayerEnd => match bind {
+                BatchBind::Glyph(_) => Some(BatchBind::Image(0)),
+                BatchBind::Image(_) => continue,
+            },
             Kind::Layer => {
                 if first_layer.is_none() {
                     *first_layer = Some(i as u32);
                 }
-                continue;
+                match bind {
+                    BatchBind::Glyph(_) => Some(BatchBind::Image(0)),
+                    BatchBind::Image(_) => continue,
+                }
             }
             Kind::Effect | Kind::BackdropBlur => {
                 effects.push((i as u32, *instance));

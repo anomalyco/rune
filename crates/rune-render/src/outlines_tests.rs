@@ -265,4 +265,24 @@ fn software_adapter_routes_windfoil_fills_to_cpu_and_retains_cpu_outlines() {
     assert!(ts_hw.atlas.has_pending_fills());
     assert!(!flush_pre_upload_fills(&mut ts_hw.atlas, false));
     assert!(ts_hw.atlas.has_pending_fills(), "hardware adapter must keep non-BGR fills queued for FillPass");
+
+    // Hardware-to-WARP fallback: an atlas whose outlines previously switched to `OutlineBacking::Gpu`
+    // (dropping CPU texels) must restore `OutlineBacking::Cpu` so subsequent glyphs fill on CPU
+    // instead of evicting pending masks forever.
+    let _ = ts_hw.atlas.take_fills();
+    ts_hw.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    crate::Renderer::release_cpu_outlines(&mut ts_hw.atlas, false);
+    if !cfg!(target_vendor = "apple") {
+        assert_eq!(ts_hw.atlas.outlines.backing(), OutlineBacking::Gpu);
+    }
+    let _ = flush_pre_upload_fills(&mut ts_hw.atlas, true);
+    assert_eq!(ts_hw.atlas.outlines.backing(), OutlineBacking::Cpu, "WARP transition must restore CPU outline backing");
+    let l3 = ts_hw.layout_rich("Fallback text", &[], rune_core::TextStyle::new(15.0, 400.0), 1.0, None);
+    let mut q3 = Vec::new();
+    ts_hw.glyphs_in_lines_cached(&l3, 0..l3.len(), [0.0, 36.0], 1.0, false, &mut q3);
+    assert!(!q3.is_empty());
+    assert!(ts_hw.atlas.has_pending_fills());
+    assert!(flush_pre_upload_fills(&mut ts_hw.atlas, true), "post-transition glyphs must fill on CPU cleanly");
+    assert!(!ts_hw.atlas.has_pending_fills());
+    assert_eq!(ts_hw.atlas.outlines.backing(), OutlineBacking::Cpu);
 }

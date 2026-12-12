@@ -71,7 +71,9 @@ pub(crate) const fn is_software_device_type(device_type: wgpu::DeviceType) -> bo
 #[inline]
 pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, is_software_adapter: bool) -> bool {
     if is_software_adapter {
-        atlas.flush_all_fills_on_cpu()
+        let flushed = atlas.flush_all_fills_on_cpu();
+        atlas.ensure_cpu_outlines();
+        flushed
     } else {
         atlas.flush_cpu_only_fills()
     }

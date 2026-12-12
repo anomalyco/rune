@@ -221,9 +221,9 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
     assert!(rt.core().paint.fast.idle_stamp.is_some(), "idle_stamp arms on steady frame");
 
     // 1. ColdTrim with no reclaimable idle page leaves `cycles.paint` and `commit.dirty` untouched.
-    let paint_cycle_before_noop = rt.core().paint.keep.cycles.paint;
+    let paint_cycle_before_noop = rt.paint_count();
     rt.core_mut().trim_after_view_close();
-    assert_eq!(rt.core().paint.keep.cycles.paint, paint_cycle_before_noop);
+    assert_eq!(rt.paint_count(), paint_cycle_before_noop);
     assert!(!rt.core().commit.dirty);
 
     // 2. Open an overflow page (`page 1`), drain dirty rects, let 2 builds mark page 1 `Use::Idle`.
@@ -239,12 +239,12 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
     assert!(!rt.core().commit.dirty);
 
     // ColdTrim evicts & pops page 1 -> invalidates PaintKeep, cycles.paint, idle_stamp, and dirty.
-    let paint_cycle_before = rt.core().paint.keep.cycles.paint;
+    let paint_cycle_before = rt.paint_count();
     let skips_before = rt.core().paint.fast.idle_build_skips;
     rt.core_mut().trim_after_view_close();
     assert_eq!(rt.text.atlas.page_count(), 1);
-    assert_ne!(rt.core().paint.keep.cycles.paint, paint_cycle_before, "reclaim must bump cycles.paint");
-    assert!(rt.core().paint.keep.off_once && rt.core().paint.keep.key.is_none(), "reclaim must invalidate PaintKeep");
+    assert_ne!(rt.paint_count(), paint_cycle_before, "reclaim must bump cycles.paint");
+    assert!(rt.core().paint.keep.off_once && !rt.core().paint.keep.has_key(), "reclaim must invalidate PaintKeep");
     assert!(rt.core().paint.fast.idle_stamp.is_none(), "reclaim must invalidate IdlePaintStamp");
     assert!(rt.core().commit.dirty, "reclaim must mark runtime dirty so LoopOnly rebuilds UVs");
 
@@ -265,12 +265,12 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
     assert!(rt.core().paint.fast.idle_stamp.is_some());
     assert!(!rt.core().commit.dirty);
 
-    let paint_cycle_before_rest = rt.core().paint.keep.cycles.paint;
+    let paint_cycle_before_rest = rt.paint_count();
     let skips_before_rest = rt.core().paint.fast.idle_build_skips;
     rt.core_mut().rest();
     assert_eq!(rt.text.atlas.page_count(), 1);
-    assert_ne!(rt.core().paint.keep.cycles.paint, paint_cycle_before_rest, "rest reclaim must bump cycles.paint");
-    assert!(rt.core().paint.keep.off_once && rt.core().paint.keep.key.is_none());
+    assert_ne!(rt.paint_count(), paint_cycle_before_rest, "rest reclaim must bump cycles.paint");
+    assert!(rt.core().paint.keep.off_once && !rt.core().paint.keep.has_key());
     assert!(rt.core().paint.fast.idle_stamp.is_none());
     assert!(rt.core().commit.dirty);
 
