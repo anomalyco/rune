@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use bytemuck::Zeroable;
 
-use super::super::block_hash::{BLOCK, Baseline, BlockDigest, SHADOW_QUIET_AFTER};
+use super::super::block_hash::{
+    BLOCK, Baseline, BlockDigest, SHADOW_QUIET_AFTER, SHADOW_SPARSE_DEMOTE_TICKS, ShadowCadence,
+};
 use super::super::image_fast::SpanImageScan;
 use super::{HashesWake, Uploads};
 use crate::{Instance, KIND_RECT, NO_CLIP};
@@ -173,7 +175,7 @@ fn shrink_digests_reclaims_slack_above_1_5x_floor() {
 
 #[test]
 fn trim_unused_shadow_shrinks_active_clears_scratch_and_demotes_when_quiet() {
-    assert_eq!(SHADOW_QUIET_AFTER, Duration::from_secs(1));
+    assert_eq!(SHADOW_QUIET_AFTER, Duration::from_millis(250));
 
     let mut uploads = Uploads::default();
     let mut vec = Vec::with_capacity(4_096);
@@ -284,6 +286,56 @@ fn hashes_wake_skips_one_noop_expose_and_restores_shadow_on_second_or_mutation()
     assert!(
         fresh_mutated.on_ui_frame(true),
         "any mutated or resized UI frame restores Baseline::Shadow immediately",
+    );
+}
+
+#[test]
+fn sparse_cadence_demotes_1hz_and_2hz_ticks_to_hashes_and_promotes_on_active_burst() {
+    assert_eq!(SHADOW_SPARSE_DEMOTE_TICKS, 2);
+    let mut cadence = ShadowCadence::Active;
+    // 60 Hz / 120 Hz active ticks stay Active and never demote.
+    for _ in 0..10 {
+        assert!(!cadence.note_upload(Duration::from_millis(16)));
+        assert_eq!(cadence, ShadowCadence::Active);
+    }
+    // Single 2 Hz caret tick (500 ms) arms Sparse(1) without demoting yet; fast input resets it.
+    assert!(!cadence.note_upload(Duration::from_millis(500)));
+    assert_eq!(cadence, ShadowCadence::Sparse { streak: 1 });
+    assert!(!cadence.note_upload(Duration::from_millis(50)));
+    assert_eq!(cadence, ShadowCadence::Active);
+
+    // Two consecutive 2 Hz caret-blink (500 ms) or 1 Hz PerfPanel (1000 ms) ticks trigger demotion.
+    assert!(!cadence.note_upload(Duration::from_millis(500)));
+    assert!(cadence.note_upload(Duration::from_millis(1_000)));
+
+    // Demoting a 10,000-instance shadow (~1.28 MB) to sparse Hashes shrinks heap > 300x.
+    let t0 = rune_core::time::now();
+    let vec: Vec<Instance> = (0..10_000)
+        .map(|i| rect_inst((i % 100) as f32, (i / 100) as f32))
+        .collect();
+    let mut baseline = Baseline::shadow_at(vec, Some(1), t0);
+    let shadow_bytes = baseline.heap_bytes();
+    assert!(shadow_bytes >= 10_000 * size_of::<Instance>());
+    assert!(baseline.demote_to_sparse_hashes(t0 + Duration::from_secs(1)));
+    assert!(baseline.heap_bytes() < shadow_bytes / 100);
+
+    // Subsequent 2 Hz / 1 Hz same-length mutated ticks stay in compact Hashes; fast burst or
+    // length change restores Shadow immediately.
+    let Baseline::Hashes { mut wake, .. } = baseline else {
+        panic!("expected Baseline::Hashes after sparse demotion");
+    };
+    let t1 = t0 + Duration::from_secs(1);
+    assert!(!wake.on_ui_frame_at(true, true, t1 + Duration::from_millis(500)));
+    assert!(!wake.on_ui_frame_at(true, true, t1 + Duration::from_millis(1_500)));
+    assert!(
+        wake.on_ui_frame_at(true, true, t1 + Duration::from_millis(1_516)),
+        "60 Hz burst (< SHADOW_QUIET_AFTER) must promote back to Baseline::Shadow",
+    );
+
+    let mut sparse_resize = HashesWake::Sparse { last_tick: t1 };
+    assert!(
+        sparse_resize.on_ui_frame_at(true, false, t1 + Duration::from_secs(1)),
+        "instance count change must promote back to Baseline::Shadow",
     );
 }
 

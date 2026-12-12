@@ -161,10 +161,13 @@ impl Renderer {
             multiview_mask: None,
         }).forget_lifetime();
         let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
-        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
-            .with_opaque(load_is_opaque(&load))
-            .with_unscaled_viewport(unscaled);
-        self.draw_layer_range(&mut active, format, range, None, hook);
+        {
+            let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
+                .with_opaque(load_is_opaque(&load))
+                .with_unscaled_viewport(unscaled);
+            self.draw_layer_range(&mut active, format, range, None, hook);
+        }
+        rune_staging::track_encoder(encoder);
     }
 
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
@@ -534,9 +537,10 @@ impl Renderer {
     /// premultiplied values, encoded by the `*Srgb` target on write.
     pub fn srgb_blend(&self) -> bool { self.srgb_blend }
 
-    pub fn submit(&self, queue: &wgpu::Queue, mut encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
-        let enc_key = rune_staging::encoder_key(&encoder);
-        self.before_submit(&mut encoder);
+    pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        let mut guard = SubmitEncoderGuard::new(encoder);
+        self.before_submit(guard.encoder_mut());
+        let encoder = guard.take();
         #[cfg(feature = "media")]
         let index = if let Some(s) = &self.surfaces {
             s.submit(queue, encoder)
@@ -547,7 +551,7 @@ impl Renderer {
         };
         #[cfg(not(feature = "media"))]
         let index = queue.submit([encoder.finish()]);
-        rune_staging::flush_retired_for_encoder(enc_key);
+        drop(guard);
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
         self.uploads.pinned_budget_atlases.unpin_all();
         index
@@ -637,19 +641,59 @@ impl Renderer {
         });
         let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
         if !blurs {
-            if range.is_empty() && range.end != self.count { return; }
-            self.submit_uploads();
-            self.validate_layer_range(&range);
-            let mut active = ActivePass::borrowed(&mut pass).with_unscaled_viewport(unscaled);
-            self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
+            if !(range.is_empty() && range.end != self.count) {
+                self.submit_uploads();
+                self.validate_layer_range(&range);
+                let mut active = ActivePass::borrowed(&mut pass).with_unscaled_viewport(unscaled);
+                self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
+            }
+            drop(pass);
+            rune_staging::track_encoder(encoder);
             return;
         }
         // Backdrop blurs split the frame pass, which needs it owned along with the encoder.
         let pass = pass.forget_lifetime();
-        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
-            .with_opaque(load_is_opaque(&load))
-            .with_unscaled_viewport(unscaled);
-        self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
+        {
+            let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
+                .with_opaque(load_is_opaque(&load))
+                .with_unscaled_viewport(unscaled);
+            self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
+        }
+        rune_staging::track_encoder(encoder);
+    }
+}
+
+/// RAII submit/drop guard around a `Renderer::submit`-owned `CommandEncoder` that settles any
+/// `wasm32` deferred retirements synchronously after submission (or on unwind/unsubmitted drop)
+/// without registering `GPUQueue.onSubmittedWorkDone`.
+struct SubmitEncoderGuard {
+    key: u64,
+    encoder: Option<wgpu::CommandEncoder>,
+}
+
+impl SubmitEncoderGuard {
+    #[inline]
+    fn new(encoder: wgpu::CommandEncoder) -> Self {
+        let key = rune_staging::encoder_key(&encoder);
+        Self { key, encoder: Some(encoder) }
+    }
+
+    #[inline]
+    fn encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
+        self.encoder.as_mut().expect("submit encoder already taken")
+    }
+
+    #[inline]
+    fn take(&mut self) -> wgpu::CommandEncoder {
+        self.encoder.take().expect("submit encoder already taken")
+    }
+}
+
+impl Drop for SubmitEncoderGuard {
+    #[inline]
+    fn drop(&mut self) {
+        drop(self.encoder.take());
+        rune_staging::flush_retired_for_encoder(self.key);
     }
 }
 

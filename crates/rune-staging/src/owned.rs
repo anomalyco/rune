@@ -161,10 +161,25 @@ impl Drop for OwnedBuffer {
     }
 }
 
+/// Explicit callback-attachment state for an open tracked `CommandEncoder`.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+enum EncoderCallback {
+    /// RAII-guarded encoder (such as `OwnedEncoder` or `Renderer::submit`): settles synchronously
+    /// on submit or drop without ever attaching `on_submitted_work_done`.
+    Guarded,
+    /// External encoder tracked with zero parked resources so far (zero WebGPU callback IPC).
+    LazyUnarmed,
+    /// At least one resource parked while this external encoder was open; the next
+    /// `track_encoder` call lazily attaches `on_submitted_work_done` once.
+    LazyPendingArm,
+    /// `on_submitted_work_done` callback attached with an idempotent settlement token.
+    Armed(Arc<AtomicBool>),
+}
+
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 struct ActiveEncoder {
     key: u64,
-    token: Arc<AtomicBool>,
+    callback: EncoderCallback,
 }
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -195,39 +210,70 @@ impl<R> Default for DeferRegistry<R> {
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 impl<R> DeferRegistry<R> {
     /// Returns `Some(resource)` to destroy immediately when no encoder is open, or parks it
-    /// waiting on all currently open encoders and returns `None`.
+    /// waiting on all currently open encoders and returns `None`. Any open `LazyUnarmed` external
+    /// encoder transitions to `LazyPendingArm` so its next `track_encoder` attaches a fallback
+    /// `on_submitted_work_done` guard lazily.
     #[inline]
     pub(crate) fn retire(&mut self, resource: R) -> Option<R> {
         if self.active_encoders.is_empty() {
             Some(resource)
         } else {
-            let waiting_on = self.active_encoders.iter().map(|e| e.key).collect();
+            let mut waiting_on = Vec::with_capacity(self.active_encoders.len());
+            for enc in &mut self.active_encoders {
+                if matches!(enc.callback, EncoderCallback::LazyUnarmed) {
+                    enc.callback = EncoderCallback::LazyPendingArm;
+                }
+                waiting_on.push(enc.key);
+            }
             self.parked.push(ParkedResource { resource, waiting_on });
             None
         }
     }
 
-    /// Registers an open `CommandEncoder` identified by its move-invariant `key`, returning
-    /// `Some(token)` on the first registration for `key` (or `None` if already tracked).
-    pub(crate) fn begin_encoder(&mut self, key: u64) -> Option<Arc<AtomicBool>> {
-        if self.active_encoders.iter().any(|e| e.key == key) {
+    /// Registers an RAII-guarded encoder whose submit/drop path settles `key` synchronously via
+    /// `finish_encoder(key)` without attaching `on_submitted_work_done`. Returns `true` if newly
+    /// inserted.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn begin_guarded_encoder(&mut self, key: u64) -> bool {
+        if let Some(enc) = self.active_encoders.iter_mut().find(|e| e.key == key) {
+            if matches!(enc.callback, EncoderCallback::LazyUnarmed | EncoderCallback::LazyPendingArm) {
+                enc.callback = EncoderCallback::Guarded;
+            }
+            return false;
+        }
+        self.active_encoders.push(ActiveEncoder { key, callback: EncoderCallback::Guarded });
+        true
+    }
+
+    /// Tracks an external `CommandEncoder` lazily without attaching `on_submitted_work_done` while
+    /// no resources have parked against it. Returns `Some(token)` once when at least one resource
+    /// has parked on `key` (`LazyPendingArm` -> `Armed`), telling the caller to attach a single
+    /// `on_submitted_work_done` fallback guard.
+    pub(crate) fn track_external_encoder(&mut self, key: u64) -> Option<Arc<AtomicBool>> {
+        if let Some(enc) = self.active_encoders.iter_mut().find(|e| e.key == key) {
+            if matches!(enc.callback, EncoderCallback::LazyPendingArm) {
+                let token = Arc::new(AtomicBool::new(false));
+                enc.callback = EncoderCallback::Armed(Arc::clone(&token));
+                return Some(token);
+            }
             return None;
         }
-        let token = Arc::new(AtomicBool::new(false));
-        self.active_encoders.push(ActiveEncoder { key, token: Arc::clone(&token) });
-        Some(token)
+        self.active_encoders.push(ActiveEncoder { key, callback: EncoderCallback::LazyUnarmed });
+        None
     }
 
     /// Settles `key` when that specific encoder submits (via `flush_retired_for_encoder`) or
-    /// completes / drops unsubmitted (via its `on_submitted_work_done` guard). Returns only
-    /// parked resources whose every open-at-drop encoder has now closed, keeping resources still
-    /// referenced by other unsubmitted encoders safely parked.
+    /// completes / drops unsubmitted (via an RAII guard or lazy `on_submitted_work_done` guard).
+    /// Returns only parked resources whose every open-at-drop encoder has now closed, keeping
+    /// resources still referenced by other unsubmitted encoders safely parked.
     pub(crate) fn finish_encoder(&mut self, key: u64) -> Vec<R> {
         let Some(pos) = self.active_encoders.iter().position(|e| e.key == key) else {
             return Vec::new();
         };
         let entry = self.active_encoders.swap_remove(pos);
-        entry.token.store(true, Ordering::Release);
+        if let EncoderCallback::Armed(token) = entry.callback {
+            token.store(true, Ordering::Release);
+        }
         let mut ready = Vec::new();
         let mut i = 0;
         while i < self.parked.len() {
@@ -241,7 +287,7 @@ impl<R> DeferRegistry<R> {
         ready
     }
 
-    /// Settles a guard callback only if its token has not already been settled synchronously.
+    /// Settles a lazy `on_submitted_work_done` guard only if its token has not already settled.
     pub(crate) fn end_encoder_token(&mut self, key: u64, token: &Arc<AtomicBool>) -> Vec<R> {
         if token.swap(true, Ordering::AcqRel) {
             return Vec::new();
@@ -257,6 +303,22 @@ impl<R> DeferRegistry<R> {
     #[cfg(test)]
     pub(crate) fn retired_len(&self) -> usize {
         self.parked.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn armed_callbacks(&self) -> usize {
+        self.active_encoders
+            .iter()
+            .filter(|e| matches!(e.callback, EncoderCallback::Armed(_)))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_callbacks(&self) -> usize {
+        self.active_encoders
+            .iter()
+            .filter(|e| matches!(e.callback, EncoderCallback::LazyPendingArm))
+            .count()
     }
 }
 
@@ -335,9 +397,16 @@ mod wasm_defer {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn begin_guarded_encoder(key: u64) {
+        let _ = DEFER.try_with(|cell| cell.borrow_mut().begin_guarded_encoder(key));
+    }
+
     pub(super) fn track_encoder(encoder: &mut wgpu::CommandEncoder) {
         let key = encoder_key(encoder);
-        let Ok(Some(token)) = DEFER.try_with(|cell| cell.borrow_mut().begin_encoder(key)) else {
+        let Ok(Some(token)) =
+            DEFER.try_with(|cell| cell.borrow_mut().track_external_encoder(key))
+        else {
             return;
         };
         let guard = EncoderGuard { key, token };
@@ -356,9 +425,53 @@ mod wasm_defer {
     }
 }
 
+/// RAII drop/submit guard around a `wgpu::CommandEncoder` that registers it in the `wasm32`
+/// deferral registry without attaching `on_submitted_work_done` and settles retired resources
+/// synchronously after `Queue::submit` or deterministically in `Drop` if dropped unsubmitted.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct OwnedEncoder {
+    key: u64,
+    encoder: Option<wgpu::CommandEncoder>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl OwnedEncoder {
+    #[inline]
+    pub(crate) fn new(encoder: wgpu::CommandEncoder) -> Self {
+        let key = encoder_key(&encoder);
+        #[cfg(target_arch = "wasm32")]
+        wasm_defer::begin_guarded_encoder(key);
+        Self { key, encoder: Some(encoder) }
+    }
+
+    #[inline]
+    pub(crate) fn encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
+        self.encoder.as_mut().expect("OwnedEncoder inner encoder already taken")
+    }
+
+    #[inline]
+    pub(crate) fn submit(mut self, queue: &wgpu::Queue) -> wgpu::SubmissionIndex {
+        let encoder = self.encoder.take().expect("OwnedEncoder inner encoder already taken");
+        let index = queue.submit([encoder.finish()]);
+        drop(self);
+        index
+    }
+}
+
+impl Drop for OwnedEncoder {
+    #[inline]
+    fn drop(&mut self) {
+        // Drop any unsubmitted encoder before settling its retired handles.
+        drop(self.encoder.take());
+        flush_retired_for_encoder(self.key);
+    }
+}
+
 /// Registers an open [`wgpu::CommandEncoder`] so any [`OwnedTexture`] or [`OwnedBuffer`] dropped
 /// before submission defers `.destroy()` until every encoder open at drop time has submitted
-/// ([`flush_retired_for_encoder`]) or dropped unsubmitted. No-op off `wasm32`.
+/// ([`flush_retired_for_encoder`]) or dropped unsubmitted. Attaches `on_submitted_work_done`
+/// lazily only once a resource has actually parked on this encoder (zero per-frame WebGPU
+/// callback IPC on steady frames). No-op off `wasm32`.
 #[inline]
 pub fn track_encoder(encoder: &mut wgpu::CommandEncoder) {
     #[cfg(target_arch = "wasm32")]

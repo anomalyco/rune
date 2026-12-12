@@ -67,7 +67,7 @@ fn apple_tbdr_bypasses_retained_damage_above_32_mib_and_keeps_small_overlays_fas
     assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 32 << 20);
     assert_eq!(APPLE_TBDR_GATE_MIN_BYTES, 8 << 20);
     assert_eq!(APPLE_TBDR_SMALL_AREA_FRAMES, 8);
-    assert_eq!(APPLE_TBDR_BEHIND_RELEASE_FRAMES, 30);
+    assert_eq!(APPLE_TBDR_BEHIND_RELEASE_FRAMES, 16);
     assert_eq!(IS_APPLE_SILICON_TBDR, cfg!(all(target_vendor = "apple", target_arch = "aarch64")));
     let small_popup = spec((1280, 720), wgpu::TextureFormat::Bgra8Unorm, true);
     let exact_gate = spec((2048, 1024), wgpu::TextureFormat::Bgra8Unorm, true);
@@ -747,7 +747,7 @@ fn give_back_false_releases_retained_damage_on_all_platforms_and_keeps_psos_warm
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn trim_unused_expires_current_after_360_non_partial_frames_and_keeps_active_partial() {
+fn trim_unused_expires_current_after_16_non_partial_frames_and_keeps_active_partial() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     fn view(_: &u8, _: &mut Cx<u8>) -> El {
         el().w_full()
@@ -818,10 +818,10 @@ fn trim_unused_expires_current_after_360_non_partial_frames_and_keeps_active_par
         let core = rt.core_mut();
         renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
     }
-    assert!(renderer.has_retained_damage(), "trim_unused must keep Current below 360 non-partial frames");
+    assert!(renderer.has_retained_damage(), "trim_unused must keep Current below 16 non-partial frames");
     assert!(lock(&renderer.damage).retained.is_current());
 
-    // Reaching 360 non-partial frames while still in Current lets trim_unused expire Current cleanly.
+    // Reaching 16 non-partial frames while still in Current lets trim_unused expire Current cleanly.
     assert_eq!(draw_once(&mut renderer, &mut rt, false), Err("not armed"));
     assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
     assert!(lock(&renderer.damage).retained.is_current());
@@ -830,7 +830,7 @@ fn trim_unused_expires_current_after_360_non_partial_frames_and_keeps_active_par
         let core = rt.core_mut();
         renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
     }
-    assert!(!renderer.has_retained_damage(), "trim_unused must expire Current at 360 non-partial frames");
+    assert!(!renderer.has_retained_damage(), "trim_unused must expire Current at 16 non-partial frames");
     assert!(matches!(lock(&renderer.damage).retained, RetainedState::Cold));
     assert_eq!(lock(&renderer.damage).retained.frames_since_partial(), None);
 
@@ -902,9 +902,9 @@ fn apple_tbdr_large_viewport_gates_on_8_small_area_frames_and_resets_on_large_or
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn retained_behind_threshold_depends_on_viewport_bytes_and_policy() {
+fn retained_behind_threshold_releases_all_viewport_sizes_at_16_frames() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    for (height, tbdr, limit) in [(1024, false, 360), (1024, true, 360), (1025, false, 45), (1025, true, 30)] {
+    for (height, tbdr, limit) in [(1024, false, 16), (1024, true, 16), (1025, false, 16), (1025, true, 16)] {
         // At four bytes per pixel, 2048 x 1024 is exactly 8 MiB.
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("behind-release-threshold"),
@@ -939,3 +939,6 @@ fn retained_behind_threshold_depends_on_viewport_bytes_and_policy() {
         );
     }
 }
+
+#[path = "retained_unfocus_tests.rs"]
+mod unfocus_tests;

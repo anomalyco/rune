@@ -136,7 +136,8 @@ impl<K: PartialEq, V: Clone> BoundedList<K, V> {
     }
 }
 
-/// Per device: windows share both the cached modules and the DX12 shader blobs.
+/// Active retention after the last compilation before purging cached `ShaderModule`s and DX12 blobs.
+pub(crate) const SHADER_CACHE_ACTIVE_RETENTION: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 enum ShaderCachePurge {
     #[default]
@@ -170,7 +171,7 @@ impl ShaderCachePurge {
             }
             ShaderEvent::ActiveTrim(now) => {
                 let Self::Compiled { at } = *self else { return ShaderEffect::DropLocal };
-                if now.saturating_duration_since(at) < std::time::Duration::from_secs(60) {
+                if now.saturating_duration_since(at) < SHADER_CACHE_ACTIVE_RETENTION {
                     return ShaderEffect::Keep;
                 }
             }

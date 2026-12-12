@@ -76,22 +76,99 @@ fn into_inner_suppresses_retirement() {
 }
 
 #[test]
-fn deferred_retirement_dedups_encoder_and_flushes_synchronously_after_submit() {
+fn steady_frame_external_encoder_registers_zero_submit_callbacks_when_nothing_parks() {
+    let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
+
+    for key in 1u64..=10 {
+        assert!(
+            reg.borrow_mut().track_external_encoder(key).is_none(),
+            "first track with empty parked set must not arm on_submitted_work_done",
+        );
+        assert!(
+            reg.borrow_mut().track_external_encoder(key).is_none(),
+            "repeat track with empty parked set must still arm zero callbacks",
+        );
+        assert_eq!(reg.borrow().active_encoders(), 1);
+        assert_eq!(reg.borrow().armed_callbacks(), 0);
+        assert_eq!(reg.borrow().pending_callbacks(), 0);
+        assert!(reg.borrow_mut().finish_encoder(key).is_empty());
+        assert_eq!(reg.borrow().active_encoders(), 0);
+    }
+}
+
+#[test]
+fn guarded_encoder_never_arms_callback_even_when_resources_park_and_settles_synchronously() {
+    let destroyed = Rc::new(RefCell::new(Vec::new()));
+    let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
+
+    let key = 55u64;
+    assert!(reg.borrow_mut().begin_guarded_encoder(key));
+    assert!(!reg.borrow_mut().begin_guarded_encoder(key), "duplicate guarded registration deduplicates");
+
+    drop(FakeOwned::new(501, Rc::clone(&destroyed), Rc::clone(&reg)));
+    assert!(destroyed.borrow().is_empty());
+    assert_eq!(reg.borrow().retired_len(), 1);
+    assert_eq!(reg.borrow().pending_callbacks(), 0, "guarded encoders never request submit callbacks");
+    assert_eq!(reg.borrow().armed_callbacks(), 0);
+    assert!(
+        reg.borrow_mut().track_external_encoder(key).is_none(),
+        "external track on an already-guarded encoder must not arm on_submitted_work_done",
+    );
+
+    for h in reg.borrow_mut().finish_encoder(key) {
+        h.destroy();
+    }
+    assert_eq!(*destroyed.borrow(), vec![501]);
+    assert_eq!(reg.borrow().active_encoders(), 0);
+    assert_eq!(reg.borrow().retired_len(), 0);
+
+    // An external encoder upgraded to guarded before its callback arms also stays callback-free.
+    let key2 = 56u64;
+    assert!(reg.borrow_mut().track_external_encoder(key2).is_none());
+    drop(FakeOwned::new(502, Rc::clone(&destroyed), Rc::clone(&reg)));
+    assert_eq!(reg.borrow().pending_callbacks(), 1);
+    assert!(!reg.borrow_mut().begin_guarded_encoder(key2));
+    assert_eq!(reg.borrow().pending_callbacks(), 0);
+    assert!(reg.borrow_mut().track_external_encoder(key2).is_none());
+    for h in reg.borrow_mut().finish_encoder(key2) {
+        h.destroy();
+    }
+    assert_eq!(*destroyed.borrow(), vec![501, 502]);
+}
+
+#[test]
+fn deferred_retirement_arms_callback_lazily_on_park_and_flushes_synchronously_after_submit() {
     let destroyed = Rc::new(RefCell::new(Vec::new()));
     let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
 
     let key_a = 101u64;
-    let tok_a = reg.borrow_mut().begin_encoder(key_a).expect("first registration returns token");
     assert!(
-        reg.borrow_mut().begin_encoder(key_a).is_none(),
+        reg.borrow_mut().track_external_encoder(key_a).is_none(),
+        "initial track with zero parked resources skips on_submitted_work_done",
+    );
+    assert!(
+        reg.borrow_mut().track_external_encoder(key_a).is_none(),
         "duplicate track_encoder on same encoder deduplicates",
     );
     assert_eq!(reg.borrow().active_encoders(), 1);
+    assert_eq!(reg.borrow().armed_callbacks(), 0);
 
     drop(FakeOwned::new(10, Rc::clone(&destroyed), Rc::clone(&reg)));
     drop(FakeOwned::new(11, Rc::clone(&destroyed), Rc::clone(&reg)));
     assert!(destroyed.borrow().is_empty(), "must not destroy while encoder is open");
     assert_eq!(reg.borrow().retired_len(), 2);
+    assert_eq!(reg.borrow().pending_callbacks(), 1);
+
+    let tok_a = reg
+        .borrow_mut()
+        .track_external_encoder(key_a)
+        .expect("lazy callback arms once resources have parked");
+    assert_eq!(reg.borrow().armed_callbacks(), 1);
+    assert_eq!(reg.borrow().pending_callbacks(), 0);
+    assert!(
+        reg.borrow_mut().track_external_encoder(key_a).is_none(),
+        "already-armed encoder must not attach a second callback",
+    );
 
     // Synchronous per-encoder flush right after `Queue::submit`.
     for h in reg.borrow_mut().finish_encoder(key_a) {
@@ -121,12 +198,14 @@ fn interleaved_encoders_submit_a_keeps_shared_resource_alive_until_b_finishes() 
     let key_b = 2u64;
 
     // Open encoder A and drop resource 100 (only A is active).
-    let tok_a = reg.borrow_mut().begin_encoder(key_a).expect("track A");
+    assert!(reg.borrow_mut().track_external_encoder(key_a).is_none());
     drop(FakeOwned::new(100, Rc::clone(&destroyed), Rc::clone(&reg)));
+    let tok_a = reg.borrow_mut().track_external_encoder(key_a).expect("lazy arm A");
 
     // Open encoder B while A is still unsubmitted, then drop resource 200 (both A & B active).
-    let tok_b = reg.borrow_mut().begin_encoder(key_b).expect("track B");
+    assert!(reg.borrow_mut().track_external_encoder(key_b).is_none());
     drop(FakeOwned::new(200, Rc::clone(&destroyed), Rc::clone(&reg)));
+    let tok_b = reg.borrow_mut().track_external_encoder(key_b).expect("lazy arm B");
     assert!(destroyed.borrow().is_empty());
     assert_eq!(reg.borrow().active_encoders(), 2);
     assert_eq!(reg.borrow().retired_len(), 2);
@@ -166,11 +245,15 @@ fn deferred_retirement_waits_for_unsubmitted_encoder_guard_drops() {
     let destroyed = Rc::new(RefCell::new(Vec::new()));
     let reg = Rc::new(RefCell::new(DeferRegistry::<FakeHandle>::default()));
 
-    let enc_a = reg.borrow_mut().begin_encoder(11).expect("track A");
-    let enc_b = reg.borrow_mut().begin_encoder(22).expect("track B");
+    assert!(reg.borrow_mut().track_external_encoder(11).is_none());
+    assert!(reg.borrow_mut().track_external_encoder(22).is_none());
 
     drop(FakeOwned::new(20, Rc::clone(&destroyed), Rc::clone(&reg)));
     assert!(destroyed.borrow().is_empty());
+    assert_eq!(reg.borrow().pending_callbacks(), 2);
+
+    let enc_a = reg.borrow_mut().track_external_encoder(11).expect("lazy arm A");
+    let enc_b = reg.borrow_mut().track_external_encoder(22).expect("lazy arm B");
 
     // Encoder A drops unsubmitted while B is still open: stays parked.
     assert!(reg.borrow_mut().end_encoder_token(11, &enc_a).is_empty());
@@ -230,6 +313,14 @@ fn owned_gpu_texture_and_buffer_lifecycle_and_into_inner() {
     track_encoder(&mut encoder);
     queue.submit([encoder.finish()]);
     flush_retired_for_encoder(key);
+
+    // OwnedEncoder submits and drops unsubmitted cleanly.
+    let mut guarded = OwnedEncoder::new(device.create_command_encoder(&Default::default()));
+    let _ = guarded.encoder_mut();
+    guarded.submit(&queue);
+    let unsubmitted = OwnedEncoder::new(device.create_command_encoder(&Default::default()));
+    drop(unsubmitted);
+
     drop(buf);
     drop(raw);
 }

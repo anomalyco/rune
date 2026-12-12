@@ -330,14 +330,48 @@ impl Renderer {
         dropped
     }
 
-    /// Releases stale damage and resets the copy ring after 360 non-partial draws,
-    /// 5 s behind, or 15 s current without a partial draw. Blit/clear pipelines stay warm.
-    pub fn trim_damage_active(&mut self) -> bool {
+    /// Records native window focus transitions on retained partial damage (`false` arms the
+    /// `2 s` sustained-unfocus release timer; `true` clears it and resumes normal priming).
+    pub fn set_window_focused(&mut self, focused: bool) -> bool {
+        self.set_window_focused_at(focused, rune_core::time::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::set_window_focused`].
+    pub fn set_window_focused_at(&mut self, focused: bool, now: rune_core::time::Instant) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let policy = d.policy;
         let (_, retired) = d
             .retained
-            .step_with_policy(RetainedEvent::ActiveTrim, policy);
+            .step_with_clock(RetainedEvent::WindowFocus { focused }, policy, || now);
+        let dropped = retired.is_some();
+        if dropped {
+            d.copy_ring.reset();
+            d.sync_gauge();
+        }
+        drop(retired);
+        dropped
+    }
+
+    /// Whether the window has been unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`).
+    #[inline]
+    pub fn is_damage_sustained_unfocused_at(&self, now: rune_core::time::Instant) -> bool {
+        lock(&self.damage).retained.is_sustained_unfocused(now)
+    }
+
+    /// Releases stale damage and resets the copy ring after `16` non-partial draws,
+    /// `4 s` behind or current without a partial draw, or `2 s` of window unfocus.
+    /// Blit/clear pipelines stay warm.
+    pub fn trim_damage_active(&mut self) -> bool {
+        self.trim_damage_active_at(rune_core::time::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::trim_damage_active`].
+    pub fn trim_damage_active_at(&mut self, now: rune_core::time::Instant) -> bool {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        let policy = d.policy;
+        let (_, retired) = d
+            .retained
+            .step_with_clock(RetainedEvent::ActiveTrim, policy, || now);
         let dropped = retired.is_some();
         let retired_scroll = if dropped {
             d.copy_ring.reset();

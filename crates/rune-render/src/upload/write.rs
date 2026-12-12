@@ -261,17 +261,16 @@ impl Renderer {
             );
             let mut dirty_spans = std::mem::take(&mut self.uploads.dirty_spans);
             dirty_spans.clear();
-            let diff = {
-                let Baseline::Shadow {
-                    instances: held,
-                    last_used,
-                    ..
-                } = &mut self.uploads.baseline
+            let now = rune_core::time::now();
+            let (diff, demote_sparse) = {
+                let Baseline::Shadow { instances: held, last_used, cadence, .. } =
+                    &mut self.uploads.baseline
                 else {
                     unreachable!()
                 };
-                *last_used = rune_core::time::now();
-                if touches_compact {
+                let demote = cadence.note_upload(now.saturating_duration_since(*last_used));
+                *last_used = now;
+                let diff = if touches_compact {
                     block_hash::write_patched_slots_with(
                         held,
                         &mut self.uploads.promoted,
@@ -292,10 +291,15 @@ impl Renderer {
                         occ_valid,
                         layer_scopes,
                     )
-                }
+                };
+                (diff, demote)
             };
-            self.uploads.patched = true;
-            let installed_proof = if is_ui {
+            if demote_sparse {
+                self.uploads.baseline.demote_to_sparse_hashes(now);
+                self.uploads.shadow_stamp = None;
+            }
+            self.uploads.patched = !demote_sparse;
+            let installed_proof = if is_ui && !demote_sparse {
                 self.uploads.shadow_stamp.map(|prev| {
                     let synced_gen = next_prefix.as_ref().and_then(|p| {
                         let valid_patched_gen = (p.next_stream_gen & (1u64 << 63)) != 0
@@ -369,10 +373,9 @@ impl Renderer {
             if diff.invalidate_occlusion {
                 self.uploads.occlusion.invalidate();
             }
-            if (
-                self.uploads.promoted.capacity(),
-                self.uploads.dirty_spans.capacity(),
-            ) != prev_scratch_caps
+            if demote_sparse
+                || (self.uploads.promoted.capacity(), self.uploads.dirty_spans.capacity())
+                    != prev_scratch_caps
             {
                 self.uploads.sync_gauge();
             }
@@ -465,18 +468,16 @@ impl Renderer {
         dirty_spans.clear();
         let mut needs_compact_sync = false;
         let mut compact_first_dirty = 0usize;
+        let mut demote_sparse_at = None;
 
         let (diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
-            (
-                Baseline::Shadow {
-                    instances: held,
-                    held_paint,
-                    last_used,
-                },
-                true,
-            ) => {
+            (Baseline::Shadow { instances: held, held_paint, last_used, cadence }, true) => {
+                let now = rune_core::time::now();
                 *held_paint = next_paint;
-                *last_used = rune_core::time::now();
+                demote_sparse_at = cadence
+                    .note_upload(now.saturating_duration_since(*last_used))
+                    .then_some(now);
+                *last_used = now;
                 let prev_len = held.len();
                 shadow_prev_len = Some(prev_len);
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
@@ -597,8 +598,12 @@ impl Renderer {
                 // (e.g. one-off OS expose/WM_PAINT), and restore `Baseline::Shadow` on any
                 // mutation, length change, or second consecutive UI frame so ongoing draws regain
                 // partial `Damage`.
-                let restore_shadow =
-                    wake.on_ui_frame(res.uploaded_instances > 0 || prev_len != instances.len());
+                let same_len = prev_len == instances.len();
+                let restore_shadow = wake.on_ui_frame_at(
+                    res.uploaded_instances > 0 || !same_len,
+                    same_len,
+                    rune_core::time::now(),
+                );
                 if restore_shadow {
                     self.uploads.baseline = Baseline::shadow(instances.to_vec(), next_paint);
                 }
@@ -684,6 +689,10 @@ impl Renderer {
         };
         dirty_spans.clear();
         self.uploads.dirty_spans = dirty_spans;
+        if let Some(now) = demote_sparse_at {
+            self.uploads.baseline.demote_to_sparse_hashes(now);
+            self.uploads.shadow_stamp = None;
+        }
 
         self.uploads.record_prefix_upload_stats(
             decision,
@@ -720,7 +729,7 @@ impl Renderer {
                 compact_style_bytes,
             );
         }
-        let installed_proof = if is_ui { next_prefix } else { None };
+        let installed_proof = if is_ui && demote_sparse_at.is_none() { next_prefix } else { None };
         let same_shadow_len = shadow_prev_len == Some(instances.len());
         let batch_resume = shadow_prev_len
             .filter(|_| was_batched && diff.rebatch)

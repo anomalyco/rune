@@ -11,7 +11,7 @@ use bytemuck::Zeroable;
 use rune_staging::Staging;
 
 use super::image_fast::{self, SpanImageScan};
-pub use super::state::HashesWake;
+pub use super::state::{HashesWake, SHADOW_SPARSE_DEMOTE_TICKS, ShadowCadence};
 use super::{INSTANCE_WORDS, Instance, Kind, occlude};
 
 mod classify;
@@ -80,17 +80,18 @@ pub fn index_in_scopes(idx: u32, scopes: &[(u32, u32)]) -> bool {
     pos < scopes.len() && scopes[pos].0 <= idx
 }
 
-/// Quiet duration after the last UI upload before `Renderer::trim_unused` demotes
-/// `Baseline::Shadow` (`128 B/instance`) to compact `Baseline::Hashes` (`24 B` / 64 instances).
-pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+/// Quiet inter-upload duration (`250 ms`, i.e. `<= 4 Hz`) separating active animation/input
+/// bursts from sparse periodic ticks (1 Hz `PerfPanel`, 2 Hz caret blink) and quiet idle trims.
+pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Explicit CPU tracking state for what the GPU instance buffer currently holds.
 ///
 /// Active UI frames stay in [`Baseline::Shadow`] (zero block hashing per frame; exact per-instance
 /// spans and `Damage` / `arm_loop` baselines). Visible idle rest (`give_back(false)`), periodic
-/// active trims (`trim_unused`) after `SHADOW_QUIET_AFTER` without a UI upload, UI baseline
-/// invalidation, and non-UI uploads transition once to [`Baseline::Hashes`] (`24 B` per 64
-/// instances, `0 B` `Vec<Instance>`) so subsequent frames still skip unchanged GPU blocks.
+/// active trims (`trim_unused`) after `SHADOW_QUIET_AFTER` without a UI upload, sustained sparse
+/// ticks (`>= SHADOW_SPARSE_DEMOTE_TICKS` consecutive uploads `>= SHADOW_QUIET_AFTER` apart),
+/// UI baseline invalidation, and non-UI uploads transition once to [`Baseline::Hashes`] (`24 B`
+/// per 64 instances, `0 B` `Vec<Instance>`) so subsequent frames still skip unchanged GPU blocks.
 #[derive(Default)]
 pub enum Baseline {
     /// GPU instance buffer contents are unknown (initial, forgotten, or hidden rest).
@@ -101,6 +102,7 @@ pub enum Baseline {
         instances: Vec<Instance>,
         held_paint: Option<u64>,
         last_used: rune_core::time::Instant,
+        cadence: ShadowCadence,
     },
     /// Compact per-64-instance digests of what the GPU instance buffer holds (`0 B` shadow).
     Hashes { digests: Vec<BlockDigest>, gpu_len: usize, wake: HashesWake },
@@ -108,10 +110,19 @@ pub enum Baseline {
 
 impl Baseline {
     pub fn shadow(instances: Vec<Instance>, held_paint: Option<u64>) -> Self {
+        Self::shadow_at(instances, held_paint, rune_core::time::now())
+    }
+
+    pub fn shadow_at(
+        instances: Vec<Instance>,
+        held_paint: Option<u64>,
+        now: rune_core::time::Instant,
+    ) -> Self {
         Self::Shadow {
             instances,
             held_paint,
-            last_used: rune_core::time::now(),
+            last_used: now,
+            cadence: ShadowCadence::Active,
         }
     }
 
@@ -123,16 +134,27 @@ impl Baseline {
         }
     }
 
-    /// Transitions `Shadow` -> `Hashes` lazily (computing per-64-instance digests once and freeing
-    /// the `Vec<Instance>` shadow); leaves `Empty` and `Hashes` intact.
-    pub fn demote_to_hashes(&mut self) -> bool {
+    /// Transitions `Shadow` -> `Hashes` lazily with `wake` (computing per-64-instance digests once
+    /// and freeing the `Vec<Instance>` shadow); leaves `Empty` and `Hashes` intact.
+    fn demote_to_hashes_with(&mut self, wake: HashesWake) -> bool {
         if let Self::Shadow { instances, .. } = self {
             let gpu_len = instances.len();
             let digests = digest_all(instances);
-            *self = Self::Hashes { digests, gpu_len, wake: HashesWake::Fresh };
+            *self = Self::Hashes { digests, gpu_len, wake };
             return true;
         }
         false
+    }
+
+    /// Transitions `Shadow` -> `Hashes` (`HashesWake::Fresh`); leaves `Empty` and `Hashes` intact.
+    pub fn demote_to_hashes(&mut self) -> bool {
+        self.demote_to_hashes_with(HashesWake::Fresh)
+    }
+
+    /// Transitions `Shadow` -> `Hashes` (`HashesWake::Sparse { last_tick: now }`) after sustained
+    /// low-frequency UI ticks so 1 Hz / 2 Hz timers do not re-pin `Shadow` on the next tick.
+    pub fn demote_to_sparse_hashes(&mut self, now: rune_core::time::Instant) -> bool {
+        self.demote_to_hashes_with(HashesWake::Sparse { last_tick: now })
     }
 
     #[inline]
