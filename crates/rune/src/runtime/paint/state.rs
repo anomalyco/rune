@@ -330,7 +330,7 @@ impl PaintState {
         &mut self,
         live_nodes: usize,
         live_inst: usize,
-        live_hits: (usize, usize),
+        live_hits: [usize; 5],
         live_marks: usize,
         live_sticky_frames: usize,
         idle_rest: bool,

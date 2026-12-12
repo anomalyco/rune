@@ -10,12 +10,12 @@ use crate::runtime::paint::state::PaintState;
 /// (`Malloc Large`). Buffers below this threshold keep tight `1.125×` quantized headroom; buffers
 /// at or above it snap to coarse power-of-two buckets so oscillating multi-megabyte twin buffers
 /// settle in a single VM region instead of churning exact-sized regions.
-pub(super) const LARGE_ALLOC_BYTES: usize = 128 * 1024;
+pub(in crate::runtime::paint) const LARGE_ALLOC_BYTES: usize = 128 * 1024;
 
 /// Quantizes `len` to `1.125×` headroom (`len + max(len >> 3, min(floor / 4, 16))`), rounded up
 /// to a 64-element multiple while preserving small `floor` values when `raw <= floor`.
 #[inline]
-pub(super) fn headroom_1_125(len: usize, floor: usize) -> usize {
+pub(in crate::runtime::paint) fn headroom_1_125(len: usize, floor: usize) -> usize {
     if len == 0 {
         return floor;
     }
@@ -41,8 +41,17 @@ pub(super) fn headroom_1_125(len: usize, floor: usize) -> usize {
 pub(in crate::runtime::paint) fn headroom_for<T>(len: usize, floor: usize) -> usize {
     let tight = headroom_1_125(len, floor);
     let elem_bytes = std::mem::size_of::<T>();
-    if len > 0 && elem_bytes > 0 && tight.saturating_mul(elem_bytes) >= LARGE_ALLOC_BYTES {
-        tight.checked_next_power_of_two().unwrap_or(tight).max(floor)
+    if elem_bytes == 0 {
+        return tight;
+    }
+    let max_cap = (isize::MAX as usize) / elem_bytes;
+    let tight = tight.min(max_cap);
+    if len > 0 && tight.saturating_mul(elem_bytes) >= LARGE_ALLOC_BYTES {
+        let bucket = tight
+            .checked_next_power_of_two()
+            .filter(|&pow2| pow2 <= max_cap)
+            .unwrap_or(tight);
+        bucket.max(floor.min(max_cap))
     } else {
         tight
     }
@@ -118,14 +127,15 @@ impl PaintKeep {
         idle_rest: bool,
     ) {
         let side = (self.inh_clips.len(), self.inh_cold.len(), self.sticky_frame.frames_len());
-        self.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, side, idle_rest);
+        let hits = [live_hits.0, live_hits.1, 0, 0, 0];
+        self.rest_with_side_tables(live_nodes, live_inst, hits, live_marks, side, idle_rest);
     }
 
     pub(in crate::runtime) fn rest_with_side_tables(
         &mut self,
         live_nodes: usize,
         live_inst: usize,
-        live_hits: (usize, usize),
+        live_hits: [usize; 5],
         live_marks: usize,
         live_side: (usize, usize, usize),
         idle_rest: bool,
@@ -155,11 +165,11 @@ impl PaintKeep {
         } else {
             self.marks = Vec::new();
         }
-        shrink_twin_clear(&mut self.hits, live_hits.0, 64, idle_rest);
-        shrink_twin_clear(&mut self.wheel, live_hits.1, 32, idle_rest);
-        shrink_tight_clear(&mut self.overlay, 32);
-        shrink_tight_clear(&mut self.help, 32);
-        shrink_tight_clear(&mut self.drop, 32);
+        shrink_twin_clear(&mut self.hits, live_hits[0], 64, idle_rest);
+        shrink_twin_clear(&mut self.wheel, live_hits[1], 32, idle_rest);
+        shrink_twin_clear(&mut self.overlay, live_hits[2], 32, idle_rest);
+        shrink_twin_clear(&mut self.help, live_hits[3], 32, idle_rest);
+        shrink_twin_clear(&mut self.drop, live_hits[4], 32, idle_rest);
         shrink_twin_clear(&mut self.drawn, live_nodes, 64, idle_rest);
         shrink_twin_clear(&mut self.drawn_scale, live_nodes, 64, idle_rest);
         shrink_twin_clear(&mut self.inh, live_nodes, 64, idle_rest);
@@ -395,7 +405,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     ps: &mut PaintState,
     live_nodes: usize,
     live_inst: usize,
-    live_hits: (usize, usize),
+    live_hits: [usize; 5],
     live_marks: usize,
     live_sticky_frames: usize,
     idle_rest: bool,

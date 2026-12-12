@@ -14,7 +14,7 @@ pub(in crate::runtime::paint) use rest::{
     headroom_for, rest_paint_state, shrink_tight_clear, shrink_tight_vec,
 };
 #[cfg(test)]
-pub(super) use rest::{LARGE_ALLOC_BYTES, headroom_1_125};
+pub(in crate::runtime::paint) use rest::{LARGE_ALLOC_BYTES, headroom_1_125};
 
 /// Clip edge magnitude at or past which an edge represents open `NO_CLIP` and never shifts.
 pub(super) const OPEN_EDGE: f32 = 1e6;
