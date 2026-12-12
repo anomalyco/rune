@@ -199,7 +199,7 @@ fn diff_shadow_with_clean_spans_matches_full_diff_for_same_and_changed_lengths()
     let clean_block = UploadCleanSpans::from_edges_and_spans(
         76,
         &[
-            UploadCleanSpan::new(101, 101 + BLOCK),
+            UploadCleanSpan::new(101, 101 + BLOCK as u32),
             UploadCleanSpan::new(200, 540),
         ],
         0,
