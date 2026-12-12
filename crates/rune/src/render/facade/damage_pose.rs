@@ -295,9 +295,17 @@ impl Renderer {
             input: pose::PoseArmInput<'_>
         ) -> Option<pose::ArmedPoseDraw>;
         #[cfg(not(target_arch = "wasm32"))]
+        #[allow(dead_code)]
         core_mut pub(crate) fn poll_gpu_timer(
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, device_lost: bool
         ) -> rune_render::CompletedTimestamps;
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn poll_gpu_timer_with_mode(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, device_lost: bool,
+            mode: rune_render::gpu_timer::TimerPollMode
+        ) -> rune_render::CompletedTimestamps;
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn gpu_timer_has_idle_slot(&self) -> bool;
         #[cfg(not(target_arch = "wasm32"))]
         core pub(crate) fn has_gpu_timer(&self) -> bool;
         #[cfg(not(target_arch = "wasm32"))]
