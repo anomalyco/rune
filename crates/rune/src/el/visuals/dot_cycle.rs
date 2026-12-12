@@ -116,6 +116,29 @@ impl DotCycle {
         let fps = self.effective_fps();
         (fps != Cycle::DISPLAY_RATE).then(|| 1.0 / f64::from(fps))
     }
+
+    /// Quantizes `clock` to this dot cycle's configured GPU sample rate (`self.fps`), or returns
+    /// `clock` unmodified when sampling at [`Cycle::DISPLAY_RATE`] (`0.0`, negative, or non-finite).
+    #[inline]
+    pub fn sample_clock(&self, clock: f64) -> f64 {
+        if !clock.is_finite() {
+            return clock;
+        }
+        let rate = rune_motion::AnimRate::from_fps(self.fps);
+        if rate.is_display_rate() {
+            clock
+        } else {
+            let hz = f64::from(rate.fps());
+            let q = (clock * hz).floor() / hz;
+            if !q.is_finite() {
+                clock
+            } else if q == 0.0 {
+                0.0
+            } else {
+                q
+            }
+        }
+    }
 }
 
 impl El {

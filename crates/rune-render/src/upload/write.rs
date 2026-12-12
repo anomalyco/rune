@@ -9,45 +9,16 @@ use rune_staging::Staging;
 use super::image_fast::SpanImageScan;
 use super::*;
 
+pub(super) mod spans;
+
+use spans::{push_dirty_bytes, slot_in_ranges};
+
 pub(super) struct WriteInstancesOutcome {
     pub(super) matched_ui: bool,
     pub(super) layers_touched: bool,
     pub(super) same_layer_structure: bool,
     pub(super) installed_proof: Option<prefix::UploadPrefixProof>,
     pub(super) batch_resume: Option<(usize, usize)>,
-}
-
-#[inline]
-fn push_dirty_bytes(dirty: &mut Vec<(Range<usize>, SpanImageScan)>, offset: u64, bytes_len: usize) {
-    let stride = std::mem::size_of::<Instance>();
-    let start = (offset as usize) / stride;
-    let end = start + (bytes_len / stride);
-    if start >= end {
-        return;
-    }
-    if let Some((last_span, last_scan)) = dirty.last_mut()
-        && last_span.end == start
-    {
-        last_span.end = end;
-        *last_scan = SpanImageScan::Unknown;
-    } else {
-        dirty.push((start..end, SpanImageScan::Unknown));
-    }
-}
-
-#[inline]
-fn slot_in_ranges(ranges: &[Range<u32>], slot: u32) -> bool {
-    ranges
-        .binary_search_by(|r| {
-            if r.end <= slot {
-                std::cmp::Ordering::Less
-            } else if r.start > slot {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
 }
 
 impl Uploads {
@@ -334,6 +305,7 @@ impl Renderer {
                             && p.base_len == prev_len
                             && p.prefix_len == 0
                             && p.suffix_len == 0
+                            && p.span_count == 0
                             && p.scale_bits == prev.scale_bits
                             && p.paint_vp_bits == prev.paint_vp_bits
                             && p.text_emit_key == prev.text_emit_key;
@@ -353,6 +325,9 @@ impl Renderer {
                         next_stream_gen,
                         prefix_len: 0,
                         suffix_len: 0,
+                        clean_spans: [prefix::UploadCleanSpan::EMPTY;
+                            prefix::MAX_UPLOAD_CLEAN_SPANS],
+                        span_count: 0,
                         prefix_has_layers: false,
                         scale_bits: prev.scale_bits,
                         paint_vp_bits: prev.paint_vp_bits,
@@ -455,13 +430,20 @@ impl Renderer {
             }
             None => prefix::PrefixDecision::NoCandidate,
         };
-        let (skip_prefix, skip_suffix) = match decision {
+        let (skip_prefix, skip_suffix, skip_spans, skip_span_count) = match decision {
             prefix::PrefixDecision::Admitted {
                 prefix_len,
                 suffix_len,
+                clean_spans,
+                span_count,
                 ..
-            } => (prefix_len, suffix_len),
-            _ => (0, 0),
+            } => (prefix_len, suffix_len, clean_spans, span_count),
+            _ => (
+                0,
+                0,
+                [prefix::UploadCleanSpan::EMPTY; prefix::MAX_UPLOAD_CLEAN_SPANS],
+                0,
+            ),
         };
         let proof_compared = next_prefix
             .as_ref()
@@ -498,16 +480,36 @@ impl Renderer {
                 let prev_len = held.len();
                 shadow_prev_len = Some(prev_len);
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
-                let res = block_hash::diff_with_shadow_from_occ_spans(
-                    held,
-                    instances,
-                    occ_valid,
-                    occ_empty_valid,
-                    layer_scopes,
-                    skip_prefix,
-                    skip_suffix,
-                    |span, scan| dirty_spans.push((span, scan)),
-                );
+                let res = if skip_span_count > 0 {
+                    let all_clean = prefix::UploadCleanSpans::from_edges_and_spans(
+                        skip_prefix,
+                        &skip_spans
+                            [..(skip_span_count as usize).min(prefix::MAX_UPLOAD_CLEAN_SPANS)],
+                        skip_suffix,
+                        instances.len().min(prev_len),
+                        instances.len() == prev_len,
+                    );
+                    spans::diff_with_shadow_clean_spans(
+                        held,
+                        instances,
+                        occ_valid,
+                        occ_empty_valid,
+                        layer_scopes,
+                        all_clean,
+                        |span, scan| dirty_spans.push((span, scan)),
+                    )
+                } else {
+                    block_hash::diff_with_shadow_from_occ_spans(
+                        held,
+                        instances,
+                        occ_valid,
+                        occ_empty_valid,
+                        layer_scopes,
+                        skip_prefix,
+                        skip_suffix,
+                        |span, scan| dirty_spans.push((span, scan)),
+                    )
+                };
                 let wide_skipped = self
                     .compact_glyphs
                     .active()
