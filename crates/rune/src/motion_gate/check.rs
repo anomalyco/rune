@@ -12,15 +12,21 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
+mod anchors;
+pub mod codec;
 mod commits;
+mod contracts;
 mod evidence;
 pub(super) mod excursion;
+mod exits;
+mod folds;
 mod handovers;
 mod jitter;
 mod kicks;
 mod lifecycle;
 pub(super) mod loops;
 pub(super) mod overlap;
+mod ownership;
 pub mod paint;
 mod painted;
 pub mod raster;
@@ -28,15 +34,25 @@ mod recording;
 mod regions;
 mod rules;
 mod scroll;
+mod seams;
 pub(super) mod series;
+mod viewport;
+pub mod witness;
 
+pub use codec::{RECORDING_VERSION, check_json};
 pub use evidence::dump;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use evidence::sheet;
 pub use handovers::Handover;
-pub use recording::{Recording, Snap, Track};
+pub(crate) use recording::NodeMotionProbe;
+pub use recording::{FrameMeta, LumaFrame, PoseSample, Recording, Snap, Track, semantic_id_of};
 pub use rules::{RULES, Rule, rule};
 pub use scroll::ScrollSample;
+pub use witness::{
+    ActionContract, AlphaWitness, AnchorExemption, AnchorWitness, EdgePortSpec, ExclusiveInkSpec,
+    ExpectedEffect, FoldWitness, RasterSeamSpec, RevealGateSpec, RevealPredicate, ViewportWitness,
+    WitnessSet,
+};
 use paint::Paint;
 
 /// Isolate controls draw no words: appending inside an isolate still grows the same text.
@@ -301,6 +317,9 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             entering && b.op >= rule("faint") && b.flags & INK != 0 && b.flags & (GROWING | EXITING) == 0
         }).count()
     };
+    // Witnessed anchor checks run before generic geometry heuristics and survive loads/intents/dedup.
+    let mut witnessed: Vec<Finding> = Vec::new();
+    anchors::check(rec, &mut witnessed);
     let mut geo: Vec<(usize, Finding)> = painted::painted(rec, &loops);
     for (i, t) in tr.iter().enumerate() {
         if loops.contains(&i) || t.frames.len() < 3 { continue; }
@@ -521,6 +540,13 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     out.retain(|f| !(["pop-in", "pop-out", "jump", "step-snap", "offset-jump", "appear-then-jump", "fade-snap"].contains(&f.kind)
         && rec.loads.iter().any(|&l| f.frame >= l && f.frame <= l + 2)));
     painted::intended(rec, &mut out);
+    folds::check(rec, &loops, &mut witnessed);
+    viewport::check(rec, &mut witnessed);
+    exits::check(rec, &mut witnessed);
+    ownership::check(rec, &mut witnessed);
+    seams::check(rec, &mut witnessed);
+    contracts::check(rec, &mut witnessed);
+    out.extend(witnessed);
     let pixels = regions::regions(rec, &loops, &out);
     out.extend(pixels);
     for (frame, element, detail, more) in &rec.invariants {
@@ -539,6 +565,8 @@ fn last_seg(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+#[cfg(test)]
+mod detectors_tests;
 #[cfg(test)]
 #[path = "check_tests.rs"]
 mod tests;

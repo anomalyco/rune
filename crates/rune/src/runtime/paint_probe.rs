@@ -167,6 +167,7 @@ impl RuntimeCore {
                 image: v.pixels.as_ref().map(crate::pixels::Pixels::signature),
                 rank: self.paint.paint_rank(i),
                 intent,
+                own_intent: n.vis.motion_intent.bits(),
                 instant: n.instant_changes(),
                 at_once: crate::motion_gate::check::paint::at_once(v.instant_motion, v.blur_motion.as_deref().map(|a| a.curve == rune_motion::Curve::Instant)),
                 pointer,
@@ -175,6 +176,246 @@ impl RuntimeCore {
                 glyph_px: probe.and_then(|p| p.glyph_px.clone()),
             };
             out.entry((n.path.to_string(), self.subtree_exiting(i))).or_insert(paint);
+        }
+        out
+    }
+    /// Per-node presented motion probes (post-keep ancestor clip, effective opacity, velocities,
+    /// opacity target, and active spring tag) for `rune::motion_gate`.
+    pub(crate) fn motion_probes(
+        &self,
+    ) -> HashMap<(String, bool), crate::motion_gate::check::NodeMotionProbe> {
+        let mut out = HashMap::default();
+        let s = self.env.scale.max(1e-3);
+        let store = self.scene.store();
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            let Some(p) = self.scene.presented(n.id) else { continue };
+            let exiting = self.subtree_exiting(i);
+            let drawn = self.offset_xywh_for_presented(
+                i,
+                self.paint.drawn.get(i).copied().unwrap_or_else(|| {
+                    [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]
+                }),
+            );
+            let clip_px = self.presented_node_clip_px(i, drawn[1]);
+            let ancestor_clip = if clip_px[0] > -1e6
+                && clip_px[1] > -1e6
+                && clip_px[2] < 1e6
+                && clip_px[3] < 1e6
+            {
+                let (x0, y0) = (clip_px[0] / s, clip_px[1] / s);
+                let (x1, y1) = (clip_px[2] / s, clip_px[3] / s);
+                [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+            } else {
+                [0.0, 0.0, self.viewport.0, self.viewport.1]
+            };
+            let base_op = self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity);
+            let eff_opacity = base_op * self.tree.effective_layer_opacity(i) * n.vis.paint_alpha;
+
+            let fv = store
+                .sample_velocity(n.id, prop::FRAME)
+                .map_or([0.0; 4], |r| [r.x, r.y, r.w, r.h]);
+            let ov = store
+                .sample_velocity(n.id, prop::OFFSET)
+                .map_or([0.0; 2], |v| [v.x, v.y]);
+            let (mut anc_vx, mut anc_vy, mut anc_anim) = (0.0_f32, 0.0_f32, false);
+            let mut anc = n.parent();
+            while let Some(pi) = anc {
+                let pn = &self.tree.nodes[pi];
+                if let Some(af) = store.sample_velocity(pn.id, prop::FRAME) {
+                    anc_vx += af.x;
+                    anc_vy += af.y;
+                }
+                if let Some(ao) = store.sample_velocity(pn.id, prop::OFFSET) {
+                    anc_vx += ao.x;
+                    anc_vy += ao.y;
+                }
+                if store.is_animating(pn.id, prop::FRAME) || store.is_animating(pn.id, prop::OFFSET) {
+                    anc_anim = true;
+                }
+                anc = pn.parent();
+            }
+            let gv = self.motion.grows.get(&n.id).map_or(0.0, |g| g.v);
+            let velocity = [
+                fv[0] + ov[0] + anc_vx,
+                fv[1] + ov[1] + anc_vy,
+                fv[2],
+                if gv.abs() > fv[3].abs() { gv } else { fv[3] },
+            ];
+
+            let (target_op, vel_op, op_active) = if store.is_animating(n.id, prop::PRESENCE_OPACITY)
+            {
+                (
+                    store.target(n.id, prop::PRESENCE_OPACITY).unwrap_or(f32::NAN),
+                    store.sample_velocity(n.id, prop::PRESENCE_OPACITY).unwrap_or(0.0),
+                    true,
+                )
+            } else if store.is_animating(n.id, prop::OPACITY) {
+                (
+                    store.target(n.id, prop::OPACITY).unwrap_or(f32::NAN),
+                    store.sample_velocity(n.id, prop::OPACITY).unwrap_or(0.0),
+                    true,
+                )
+            } else {
+                (f32::NAN, 0.0, false)
+            };
+
+            let mut active_mask = u32::from(anc_anim) * 16;
+            if store.is_animating(n.id, prop::FRAME) {
+                active_mask |= 1;
+            }
+            if store.is_animating(n.id, prop::OFFSET) {
+                active_mask |= 2;
+            }
+            if self.motion.grows.get(&n.id).is_some_and(|g| g.moving()) {
+                active_mask |= 4;
+            }
+            if op_active {
+                active_mask |= 8;
+            }
+            let spring_id = if active_mask != 0 {
+                ((n.id.0 as u32).wrapping_mul(0x9e37_79b1) ^ active_mask).max(1)
+            } else {
+                0
+            };
+
+            out.entry((n.path.to_string(), exiting)).or_insert(
+                crate::motion_gate::check::NodeMotionProbe {
+                    ancestor_clip,
+                    eff_opacity,
+                    velocity,
+                    target_op,
+                    vel_op,
+                    spring_id,
+                },
+            );
+        }
+        out
+    }
+
+    /// Per-frame timing, scale, and wake/deadline metadata captured after `RuntimeCore::frame`.
+    pub(crate) fn frame_meta(
+        &self,
+        why: u16,
+        script_step: Option<String>,
+    ) -> crate::motion_gate::check::FrameMeta {
+        let wake_sources = if self.animating { self.anim_sources() } else { 0 };
+        let wake_deadline_s = self.wake_deadline();
+        let has_pending_wakes = self.has_pending_wakes();
+        let mut reasons: Vec<&str> = Vec::new();
+        if wake_sources != 0 {
+            reasons.extend(AnimSource::names(wake_sources));
+        }
+        if self.frame.pending.has_arming_wakes() {
+            reasons.push("pending-wake");
+        }
+        if self.motion.loop_wake().is_some() {
+            reasons.push("loop-deadline");
+        }
+        if self.poll_wake_deadline().is_some() {
+            reasons.push("poll-timer");
+        }
+        let wake_reason = (!reasons.is_empty()).then(|| reasons.join(","));
+        crate::motion_gate::check::FrameMeta {
+            timestamp_s: self.now_clock(),
+            scale: self.env.scale,
+            script_step,
+            wake_sources,
+            wake_reason,
+            wake_deadline_s,
+            has_pending_wakes,
+            animating: self.animating,
+            commit_why: why,
+        }
+    }
+
+    /// Rich post-keep vertical scroll viewport snapshots (including painted scrollbar rail & thumb)
+    /// for `rune::motion_gate`.
+    pub(crate) fn rich_scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
+        let mut out = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
+                continue;
+            }
+            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
+            let offset_y = match st.drawn {
+                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
+                other => other.y() as f32,
+            };
+            let viewport_rect = self.paint.drawn.get(i).copied().unwrap_or_else(|| {
+                self.scene.presented(n.id).map_or(
+                    [n.local.x, n.local.y, n.local.w, n.local.h],
+                    |p| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h],
+                )
+            });
+
+            // Locate any visible companion vertical scrollbar track & thumb under the scroll-area wrapper.
+            let (mut painted_track, mut painted_thumb) = (None, None);
+            if let Some(area_idx) = n.parent() {
+                for (j, cn) in self.tree.nodes.iter().enumerate() {
+                    if j == i || self.subtree_exiting(j) {
+                        continue;
+                    }
+                    let Some(k) = cn.key.as_deref() else { continue };
+                    if !matches!(k, "scroll-bar" | "v-scroll-bar" | "thumb") {
+                        continue;
+                    }
+                    let under_area = std::iter::successors(cn.parent(), |&p| self.tree.nodes[p].parent())
+                        .any(|anc| anc == area_idx && anc != i);
+                    let inside_vp = std::iter::successors(cn.parent(), |&p| self.tree.nodes[p].parent())
+                        .any(|anc| anc == i);
+                    if !under_area || inside_vp {
+                        continue;
+                    }
+                    let Some(cp) = self.scene.presented(cn.id) else { continue };
+                    let cop = self.paint.inh_scratch.get(j).map_or(cp.opacity, |h| h.opacity)
+                        * self.tree.effective_layer_opacity(j);
+                    if cop <= 0.02 {
+                        continue;
+                    }
+                    let crect = self.paint.drawn.get(j).copied().unwrap_or([
+                        cp.rect.x,
+                        cp.rect.y + self.root_y_offset(),
+                        cp.rect.w,
+                        cp.rect.h,
+                    ]);
+                    if crect[2] <= 0.0 || crect[3] <= 0.0 {
+                        continue;
+                    }
+                    if k == "thumb" {
+                        // Prefer a vertical thumb (taller than wide or inside a vertical bar).
+                        if painted_thumb.is_none() || crect[3] >= crect[2] {
+                            painted_thumb = Some(crect);
+                        }
+                    } else if painted_track.is_none() || crect[3] >= crect[2] {
+                        painted_track = Some(crect);
+                    }
+                }
+            }
+
+            let thumb_spec = n
+                .cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.scroll_chrome.as_ref())
+                .and_then(|d| d.snapshot_vertical_native(self.clock))
+                .map(|snap| (snap.spec.min_thumb, snap.spec.device_pixels));
+
+            out.push(crate::motion_gate::check::ScrollSample {
+                path: n.path.to_string(),
+                offset_y,
+                max_y: st.max as f32,
+                pinned: st.pinned(),
+                raw_offset_y: st.offset as f32,
+                slack_y: st.slack.height(),
+                viewport_h: viewport_rect[3],
+                viewport_rect,
+                input_delta_y: 0.0,
+                committed_keep_y: 0.0,
+                user_scrolling: st.user_scrolling || st.user_direct,
+                painted_thumb,
+                painted_track,
+                thumb_spec,
+            });
         }
         out
     }

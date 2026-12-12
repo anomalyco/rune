@@ -28,6 +28,7 @@ fn make_snap(rect: [f32; 4], flags: u8) -> Snap {
         phase: f32::NAN,
         scrolled: [0.0; 2],
         stuck: 0.0,
+        ..Snap::default()
     }
 }
 
@@ -42,6 +43,7 @@ fn push_track(rec: &mut Recording, path: &str, parent: Option<usize>, role: &'st
         words: Vec::new(),
         edits: Vec::new(),
         paint: Vec::new(),
+        ..Track::default()
     });
     idx
 }
@@ -65,6 +67,7 @@ fn scroll_fight_catches_opposing_and_rapid_flip_and_ignores_delayed_reversal() {
             offset_y,
             max_y,
             pinned: true,
+            ..ScrollSample::default()
         }]);
     }
     assert!(kinds(&r).contains(&"scroll-fight"), "{:?}", motion_gate::check(&r));
@@ -87,6 +90,7 @@ fn scroll_fight_catches_opposing_and_rapid_flip_and_ignores_delayed_reversal() {
             offset_y: off,
             max_y: off,
             pinned: true,
+            ..ScrollSample::default()
         }]);
     }
     assert!(kinds(&flip).contains(&"scroll-fight"), "{:?}", motion_gate::check(&flip));
@@ -111,6 +115,7 @@ fn scroll_fight_catches_opposing_and_rapid_flip_and_ignores_delayed_reversal() {
             offset_y: off,
             max_y: off,
             pinned: true,
+            ..ScrollSample::default()
         }]);
     }
     assert!(!kinds(&delayed).contains(&"scroll-fight"), "{:?}", motion_gate::check(&delayed));
@@ -208,6 +213,7 @@ fn pinned_tail_jitter_catches_footer_jump_and_sibling_lurch_while_scrolling() {
                 offset_y: 500.0 - (k as f32) * 4.0,
                 max_y: 500.0 - (k as f32) * 4.0,
                 pinned: true,
+                ..ScrollSample::default()
             }]);
         }
         r
@@ -275,3 +281,106 @@ fn fold_header_overlap_catches_1px_sliver_at_2x_dpi_and_passes_clean_clip() {
     // 2. Body cleanly clipped flush at header top (28.0 pt): clean.
     assert!(!kinds(&make_fold([0.0, 28.0, 400.0, 18.0])).contains(&"fold-header-overlap"));
 }
+#[test]
+fn live_runtime_run_captures_frame_meta_action_contracts_drain_sleep_and_offline_json_replay() {
+    use rune::Spring;
+    use rune::motion_gate::{ActionContract, AnchorWitness, ExpectedEffect, check_json};
+
+    #[derive(Default)]
+    struct Disclosure {
+        open: bool,
+    }
+
+    fn view(state: &Disclosure, _: &mut Cx<Disclosure>) -> El {
+        let x = if state.open { 120.0 } else { 0.0 };
+        let panel = col()
+            .key("panel")
+            .size(200.0, 48.0)
+            .ml(x)
+            .fill(Color::srgb(0x282d38))
+            .motion(Spring::new(0.22, 0.0))
+            .child(text("Toggle").key("toggle"));
+        col().w_full().h_full().child(panel)
+    }
+
+    let rt = Runtime::new(Disclosure::default(), view, (400.0, 300.0), Env::new(true, 2.0));
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.5);
+    run.step(); // frame 0: settled start
+    run.watch_anchor(AnchorWitness::new("toggle", "panel/toggle"));
+    let press_frame = run.rec.frames;
+    run.act("tap-toggle", |rt| rt.update(|s, _| s.open = !s.open));
+    run.expect_action(ActionContract::new(
+        "tap-toggle",
+        press_frame,
+        36,
+        ExpectedEffect::GeometryDelta {
+            selector: "panel".into(),
+            min_delta_pt: 80.0,
+        },
+    ));
+    run.play(0.8);
+    run.drain(120);
+
+    assert_eq!(run.rec.frame_meta.len(), run.rec.frames);
+    assert!((run.rec.scale_at(0) - 2.0).abs() < 1e-6);
+    assert!(run.rec.frame_meta.windows(2).all(|w| w[1].timestamp_s > w[0].timestamp_s));
+
+    let findings = run.finish();
+    let v2_failures: Vec<_> = findings
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind,
+                "missing-effect" | "wake-after-drain" | "anchor-break" | "lost-visible-anchor"
+            )
+        })
+        .collect();
+    assert!(v2_failures.is_empty(), "clean live disclosure + 120-tick drain failed: {findings:?}");
+
+    let json = run.rec.to_json();
+    let replayed = check_json(&json).expect("round-trip live Recording JSON");
+    assert_eq!(
+        findings.iter().map(|f| (f.kind, f.frame, &f.element)).collect::<Vec<_>>(),
+        replayed.iter().map(|f| (f.kind, f.frame, &f.element)).collect::<Vec<_>>(),
+    );
+
+    // Positive live-Runtime checks: an instant cut on a witnessed anchor flags `anchor-break`
+    // despite `tx.instant()`, and a no-op action flags `missing-effect`.
+    let mut bad_run = Run::new(
+        Runtime::new(Disclosure::default(), view, (400.0, 300.0), Env::new(true, 2.0)),
+        120.0,
+    );
+    bad_run.idle(0.5);
+    bad_run.step();
+    bad_run.watch_anchor(AnchorWitness::new("toggle", "panel/toggle"));
+    bad_run.act("instant-cut", |rt| {
+        rt.update(|s, tx| {
+            s.open = true;
+            tx.instant();
+        });
+    });
+    let noop_frame = bad_run.rec.frames;
+    bad_run.act("noop-press", |_rt| {});
+    bad_run.expect_action(ActionContract::new(
+        "noop-press",
+        noop_frame,
+        6,
+        ExpectedEffect::GeometryDelta {
+            selector: "panel".into(),
+            min_delta_pt: 20.0,
+        },
+    ));
+    bad_run.step_n(8);
+    let bad_findings = bad_run.finish();
+    assert!(
+        bad_findings.iter().any(|f| f.kind == "anchor-break"),
+        "witnessed live anchor must flag instant cut: {bad_findings:?}"
+    );
+    assert!(
+        bad_findings.iter().any(|f| f.kind == "missing-effect" && f.frame == noop_frame),
+        "no-op live action must flag missing-effect: {bad_findings:?}"
+    );
+}
+#[path = "motion_gate_v2_tests.rs"]
+mod v2_tests;
