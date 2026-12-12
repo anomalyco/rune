@@ -175,10 +175,10 @@ impl RuntimeCore {
                 if r > 0.0 {
                     restored.push((ci, *id, r));
                 }
-                if let Some(share) = g.give {
-                    gave.push((*id, (h0 - g.h) * share));
-                }
                 let now_moving = g.moving();
+                if let Some(share) = g.give {
+                    gave.push((*id, (h0 - g.h) * share, !now_moving));
+                }
                 g.rested_at = (!now_moving && g.paced()).then_some(self.clock);
                 if !now_moving {
                     g.give = None;
@@ -239,8 +239,8 @@ impl RuntimeCore {
         for (ci, id, r) in restored {
             self.restore_above(ci, id, r);
         }
-        for (id, d) in gave {
-            self.lower_hold(id, d);
+        for (id, d, finished) in gave {
+            self.lower_hold(id, d, finished);
         }
         moving
     }

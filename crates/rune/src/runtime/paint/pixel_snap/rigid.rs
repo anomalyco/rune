@@ -24,13 +24,17 @@ enum RigidPhase {
     Moving {
         /// Correction active when motion began (or when `to_corr` last changed).
         from_corr: f32,
-        /// Target correction blended toward over `RIGID_RELEASE_PX` (`0.0` for standard release,
+        /// Target correction blended toward over `release_px` (`0.0` for standard release,
         /// `from_corr` when holding the starting grid phase, or `round(target_raw) - target_raw`
         /// when target-locked to a known resting end).
         to_corr: f32,
         /// Cumulative travel (device px) since leaving `Rest` or retargeting `to_corr`
-        /// (clamped at `RIGID_RELEASE_PX`).
+        /// (clamped at `release_px`).
         travel: f32,
+        /// Travel span (device px) over which `from_corr -> to_corr` completes (`RIGID_RELEASE_PX`
+        /// for normal travel, or `|target_raw - prev_raw|.min(RIGID_RELEASE_PX)` when target-locked
+        /// so late retargets with small remaining travel converge cleanly before landing).
+        release_px: f32,
     },
     Settling {
         /// Correction drawn when motion stopped.
@@ -171,7 +175,14 @@ impl Glides {
                     // integer grid and release smoothly over the first `RIGID_RELEASE_PX`.
                     let from_corr = if rest_corr[a].abs() < RIGID_EPS { 0.0 } else { rest_corr[a] };
                     let to_corr = if hold_corr[a] { target_corr[a].unwrap_or(from_corr) } else { 0.0 };
-                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0 };
+                    let release_px = if hold_corr[a] {
+                        target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .map_or(RIGID_RELEASE_PX, |traw| ((traw - raw[a]).abs() * 0.5).min(RIGID_RELEASE_PX))
+                    } else {
+                        RIGID_RELEASE_PX
+                    };
+                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0, release_px };
                     corr[a] = from_corr;
                     out_corr[a] = from_corr;
                     gliding[a] = true;
@@ -194,21 +205,36 @@ impl Glides {
                     // Seed `from_corr = round(prev_rigid) - rigid_now` so motion crossing a
                     // half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) continues from
                     // 10.0 px with zero jump and releases smoothly over the first 1 px.
-                    let (from_corr, to_corr, travel) = if hold_corr[a] {
+                    let target_span = if hold_corr[a] {
+                        target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .map_or(RIGID_RELEASE_PX, |traw| ((traw - prev_raw).abs() * 0.5).min(RIGID_RELEASE_PX))
+                    } else {
+                        RIGID_RELEASE_PX
+                    };
+                    let (from_corr, to_corr, travel, release_px) = if hold_corr[a] {
                         let fc = if rc.abs() < RIGID_EPS { 0.0 } else { rc };
                         let tc = target_corr[a].unwrap_or(fc);
-                        let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(RIGID_RELEASE_PX) };
-                        (fc, tc, trv)
+                        let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(target_span) };
+                        (fc, tc, trv, target_span)
                     } else if delta < RIGID_RELEASE_PX {
                         let fc = round(prev_raw) - raw[a];
-                        (if fc.abs() < RIGID_EPS { 0.0 } else { fc }, 0.0, 0.0)
+                        (if fc.abs() < RIGID_EPS { 0.0 } else { fc }, 0.0, 0.0, RIGID_RELEASE_PX)
                     } else {
-                        (0.0, 0.0, RIGID_RELEASE_PX)
+                        (0.0, 0.0, RIGID_RELEASE_PX, RIGID_RELEASE_PX)
                     };
-                    let u = (travel / RIGID_RELEASE_PX).clamp(0.0, 1.0);
+                    let arrived = hold_corr[a]
+                        && target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .is_some_and(|traw| (traw - raw[a]).abs() < RIGID_EPS);
+                    let u = if arrived || release_px <= RIGID_EPS {
+                        1.0
+                    } else {
+                        (travel / release_px).clamp(0.0, 1.0)
+                    };
                     let c = from_corr + (to_corr - from_corr) * u;
                     let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel };
+                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px };
                     tr.corr[a] = c;
                     out_corr[a] = c;
                     gliding[a] = true;
@@ -227,32 +253,47 @@ impl Glides {
                 continue;
             }
             if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a]) {
-                let (from_corr, to_corr, travel) = match tr.phase[a] {
+                let target_span = if hold_corr[a] {
+                    target_raw[a]
+                        .filter(|v| v.is_finite())
+                        .map_or(RIGID_RELEASE_PX, |traw| ((traw - prev_raw).abs() * 0.5).min(RIGID_RELEASE_PX))
+                } else {
+                    RIGID_RELEASE_PX
+                };
+                let (from_corr, to_corr, travel, release_px) = match tr.phase[a] {
                     RigidPhase::Rest | RigidPhase::Settling { .. } => {
                         let fc = tr.corr[a];
                         let tc = if hold_corr[a] { target_corr[a].unwrap_or(fc) } else { 0.0 };
                         let trv = if (tc - fc).abs() < RIGID_EPS {
                             0.0
                         } else {
-                            delta.min(RIGID_RELEASE_PX)
+                            delta.min(target_span)
                         };
-                        (fc, tc, trv)
+                        (fc, tc, trv, target_span)
                     }
-                    RigidPhase::Moving { from_corr, to_corr, travel } => {
+                    RigidPhase::Moving { from_corr, to_corr, travel, release_px } => {
                         let next_to = if hold_corr[a] { target_corr[a].unwrap_or(to_corr) } else { 0.0 };
                         if (next_to - to_corr).abs() >= RIGID_EPS {
-                            (tr.corr[a], next_to, delta.min(RIGID_RELEASE_PX))
+                            (tr.corr[a], next_to, delta.min(target_span), target_span)
                         } else if (to_corr - from_corr).abs() < RIGID_EPS {
-                            (from_corr, to_corr, 0.0)
+                            (from_corr, to_corr, 0.0, release_px)
                         } else {
-                            (from_corr, to_corr, (travel + delta).min(RIGID_RELEASE_PX))
+                            (from_corr, to_corr, (travel + delta).min(release_px), release_px)
                         }
                     }
                 };
-                let u = (travel / RIGID_RELEASE_PX).clamp(0.0, 1.0);
+                let arrived = hold_corr[a]
+                    && target_raw[a]
+                        .filter(|v| v.is_finite())
+                        .is_some_and(|traw| (traw - raw[a]).abs() < RIGID_EPS);
+                let u = if arrived || release_px <= RIGID_EPS {
+                    1.0
+                } else {
+                    (travel / release_px).clamp(0.0, 1.0)
+                };
                 let c = from_corr + (to_corr - from_corr) * u;
                 let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel };
+                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px };
                 tr.corr[a] = c;
                 out_corr[a] = c;
                 gliding[a] = true;
@@ -427,7 +468,7 @@ impl Glides {
         self.rigid_tracks.entry(id).or_insert(RigidTrack {
             last_raw: raw,
             corr: [0.0; 2],
-            phase: [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX }; 2],
+            phase: [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX, release_px: RIGID_RELEASE_PX }; 2],
             seen: self.frame,
             snapped: [false; 2],
             snapped_y_frame: None,

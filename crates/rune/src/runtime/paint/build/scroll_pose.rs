@@ -398,25 +398,19 @@ impl RuntimeCore {
             ) || st.slack.height() != 0.0
                 || touch_y);
         let hand_y = st.mode.hand().scrolling || st.mode.hand().direct;
-        let user_source = matches!(
-            st.mode.hand().source,
-            crate::ScrollSource::Direct
-                | crate::ScrollSource::Momentum
-                | crate::ScrollSource::EdgeReturn
-        );
-        let giving_y = n.scroll.is_some() && stack_moving && !user_source && self.viewport_giving_way(i);
-        let keep_y = n.scroll.is_some()
-            && stack_moving
-            && !user_source
-            && self.scroll.requests.has_keeps()
-            && self.scroll.requests.keeps().any(|k| k.viewport == n.path);
-        let user_hand_y = hand_y && !(keep_y || (st.pinned() && !user_source));
+        let user_hand_y = st.user_hand_moving();
+        let giving_y = n.scroll.is_some() && stack_moving && !user_hand_y && self.viewport_giving_way(i);
         let hold_corr_y = n.scroll.is_some() && !scroll_driven && !user_hand_y && stack_moving;
         let y_driven = scroll_driven || (n.scroll.is_some() && (st.pinned() || giving_y) && stack_moving);
         let target_y_end = hold_corr_y && (st.pinned() || giving_y);
         let reflow_only_y =
             !y_driven && !hand_y && !stack_moving && self.scene.store().active_len() == 0;
         (y_driven, reflow_only_y, hold_corr_y, target_y_end)
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn debug_scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
+        self.scroll_rigid_motion_y(i, st)
     }
 
     /// Whether any enclosing vertical scroll viewport above node `i` snapped Y to `Rest` on this

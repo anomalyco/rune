@@ -108,7 +108,7 @@ fn session_view(s: &SessionTimeline, _: &mut Cx<SessionTimeline>) -> El {
                     .w_full()
                     .h(68.0)
                     .fill(Color::WHITE)
-                    .child(text("Check nested fold animation").color(Color::BLACK)),
+                    .child(text("Check nested fold animation").key("user-text").color(Color::BLACK)),
                 2 => context_group(open, shell_count, extra_body_h),
                 _ => row()
                     .w_full()
@@ -417,52 +417,127 @@ fn give_way_fractional_height_125x_no_post_settle_jump() {
                 );
 
                 let last_frame = run.rec.frames - 1;
-                let tail_start = settle_frame.saturating_sub((fps * 0.10).round() as usize);
-                for suffix in ["/user", "/group-head", "/thought-head", "/shell-text-0", "/working-text"] {
+                assert!(settle_frame >= 5, "expected at least 5 active frames before settle_frame={settle_frame}");
+                let window_start = settle_frame - 5;
+
+                // Assert strict box_px stability across the active-to-settled window (f_settle-5..=f_settle+30)
+                // without silently skipping missing samples.
+                for suffix in ["/user", "/group-head", "/thought-head"] {
                     let track = run
                         .rec
                         .tracks
                         .iter()
                         .find(|t| t.path.ends_with(suffix))
-                        .unwrap_or_else(|| panic!("missing track ending with `{suffix}`"));
+                        .unwrap_or_else(|| panic!("missing box track ending with `{suffix}`"));
                     let sp = track
                         .paint_at(settle_frame)
                         .unwrap_or_else(|| panic!("missing paint at settle_frame={settle_frame} for `{suffix}`"));
-                    let settle_y = sp
-                        .box_px
-                        .map(|b| b[1])
-                        .or_else(|| sp.glyph_px.as_ref().map(|g| g.bounds[1]))
-                        .unwrap_or_else(|| panic!("missing box_px/glyph_px for `{suffix}` at settle_frame"));
-                    let settle_exact_y = sp.exact_px.map(|e| e[1]).unwrap_or(settle_y);
-                    // 0.00 px post-settle jump across settle_frame and all 30 frames after.
-                    for f in settle_frame..=last_frame {
+                    let settle_y = sp.box_px.unwrap_or_else(|| panic!("missing box_px at settle_frame for `{suffix}`"))[1];
+                    let settle_exact_y = sp.exact_px.unwrap_or_else(|| panic!("missing exact_px at settle_frame for `{suffix}`"))[1];
+
+                    let mut prev = None::<(f32, f32)>;
+                    let mut checked_pre_settle = 0usize;
+                    for f in window_start..=last_frame {
                         let p = track
                             .paint_at(f)
                             .unwrap_or_else(|| panic!("missing paint at frame={f} for `{suffix}`"));
-                        let y = p
-                            .box_px
-                            .map(|b| b[1])
-                            .or_else(|| p.glyph_px.as_ref().map(|g| g.bounds[1]))
-                            .unwrap_or_else(|| panic!("missing box_px/glyph_px at frame={f} for `{suffix}`"));
-                        assert!(
-                            (y - settle_y).abs() < 1e-4,
-                            "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` post-settle jump at frame={f} (settle={settle_frame}): {settle_y} -> {y}"
-                        );
-                    }
-                    // No late RigidPhase::Settling pop across the visually-still tail into settle_frame.
-                    for f in tail_start..settle_frame {
-                        if let Some(p) = track.paint_at(f)
-                            && let Some(ex) = p.exact_px
-                            && (ex[1] - settle_exact_y).abs() < 0.05
-                            && let Some(y) = p.box_px.map(|b| b[1]).or_else(|| p.glyph_px.as_ref().map(|g| g.bounds[1]))
-                        {
+                        let y = p.box_px.unwrap_or_else(|| panic!("missing box_px at frame={f} for `{suffix}`"))[1];
+                        let ex = p.exact_px.unwrap_or_else(|| panic!("missing exact_px at frame={f} for `{suffix}`"))[1];
+                        if let Some((py, pex)) = prev {
+                            let step_err = ((y - py) - (ex - pex)).abs();
                             assert!(
-                                (y - settle_y).abs() < 0.10,
-                                "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` post-stillness jump at frame={f}->{settle_frame}: painted {y} -> {settle_y} (exact {} -> {settle_exact_y})",
-                                ex[1]
+                                step_err < 0.10,
+                                "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` box step jump at {f}: box {py}->{y}, exact {pex}->{ex} (err={step_err:.3} px)"
                             );
                         }
+                        if f < settle_frame {
+                            checked_pre_settle += 1;
+                            if (ex - settle_exact_y).abs() < 0.05 {
+                                assert!(
+                                    (y - settle_y).abs() < 0.10,
+                                    "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` post-stillness box jump {f}->{settle_frame}: {y} -> {settle_y}"
+                                );
+                            }
+                        } else {
+                            assert!(
+                                (y - settle_y).abs() < 1e-4,
+                                "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` post-settle box jump at {f} (settle={settle_frame}): {settle_y} -> {y}"
+                            );
+                        }
+                        prev = Some((y, ex));
                     }
+                    assert_eq!(checked_pre_settle, 5, "expected 5 pre-settle box samples for `{suffix}`");
+                }
+
+                // Assert strict glyph bounds AND per-glyph origins across f_settle-5..=f_settle+30
+                // on both rows above the fold and pinned-tail rows below the fold.
+                for suffix in ["/user-text", "/group-title", "/thought-title", "/shell-text-0", "/working-text"] {
+                    let track = run
+                        .rec
+                        .tracks
+                        .iter()
+                        .find(|t| t.path.ends_with(suffix))
+                        .unwrap_or_else(|| panic!("missing glyph track ending with `{suffix}`"));
+                    let sp = track
+                        .paint_at(settle_frame)
+                        .unwrap_or_else(|| panic!("missing paint at settle_frame={settle_frame} for `{suffix}`"));
+                    let sg = sp.glyph_px.as_ref().unwrap_or_else(|| panic!("missing glyph_px at settle_frame for `{suffix}`"));
+                    assert!(!sg.origins.is_empty(), "empty glyph origins at settle_frame for `{suffix}`");
+                    let settle_y = sg.bounds[1];
+                    let settle_exact_y = sp.exact_px.unwrap_or_else(|| panic!("missing exact_px at settle_frame for `{suffix}`"))[1];
+
+                    let mut prev = None::<(f32, f32)>;
+                    let mut checked_pre_settle = 0usize;
+                    for f in window_start..=last_frame {
+                        let p = track
+                            .paint_at(f)
+                            .unwrap_or_else(|| panic!("missing paint at frame={f} for `{suffix}`"));
+                        let g = p.glyph_px.as_ref().unwrap_or_else(|| panic!("missing glyph_px at frame={f} for `{suffix}`"));
+                        assert_eq!(g.origins.len(), sg.origins.len(), "glyph count changed at frame={f} for `{suffix}`");
+                        let y = g.bounds[1];
+                        let ex = p.exact_px.unwrap_or_else(|| panic!("missing exact_px at frame={f} for `{suffix}`"))[1];
+                        if let Some((py, pex)) = prev {
+                            // Allow up to 0.25 px GLIDE_PHASES=4 bucket rounding during active motion,
+                            // while catching any >= 0.50-1.00 px settle pop.
+                            let step_err = ((y - py) - (ex - pex)).abs();
+                            assert!(
+                                step_err < 0.30,
+                                "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` glyph step jump at {f}: glyph {py}->{y}, exact {pex}->{ex} (err={step_err:.3} px)"
+                            );
+                        }
+                        if f < settle_frame {
+                            checked_pre_settle += 1;
+                            if (ex - settle_exact_y).abs() < 0.05 {
+                                assert!(
+                                    (y - settle_y).abs() < 0.10,
+                                    "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` post-stillness glyph bounds jump {f}->{settle_frame}: {y} -> {settle_y}"
+                                );
+                                for (k, (cur, settled)) in g.origins.iter().zip(sg.origins.iter()).enumerate() {
+                                    assert!(
+                                        (cur[1] - settled[1]).abs() < 0.10,
+                                        "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` glyph[{k}] post-stillness jump {f}->{settle_frame}: {} -> {}",
+                                        cur[1],
+                                        settled[1]
+                                    );
+                                }
+                            }
+                        } else {
+                            assert!(
+                                (y - settle_y).abs() < 1e-4,
+                                "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` post-settle glyph bounds jump at {f}: {settle_y} -> {y}"
+                            );
+                            for (k, (cur, settled)) in g.origins.iter().zip(sg.origins.iter()).enumerate() {
+                                assert!(
+                                    (cur[1] - settled[1]).abs() < 1e-4,
+                                    "extra={extra_body_h} scroll_up={scroll_up_pt} fps={fps} `{suffix}` glyph[{k}] post-settle jump at {f}: {} -> {}",
+                                    cur[1],
+                                    settled[1]
+                                );
+                            }
+                        }
+                        prev = Some((y, ex));
+                    }
+                    assert_eq!(checked_pre_settle, 5, "expected 5 pre-settle glyph samples for `{suffix}`");
                 }
             }
         }

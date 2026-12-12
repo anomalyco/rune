@@ -794,3 +794,7 @@ mod rigid_glide_tests;
 #[cfg(test)]
 #[path = "pixel_snap/rigid_wheel_tests.rs"]
 mod rigid_wheel_tests;
+
+#[cfg(test)]
+#[path = "pixel_snap/rigid_target_tests.rs"]
+mod rigid_target_tests;
