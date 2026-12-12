@@ -244,7 +244,7 @@ impl Retained {
     fn behind_release_frames(&self, policy: RetainedDamagePolicy) -> u32 {
         let size = (self.texture.width(), self.texture.height());
         let format = self.texture.format();
-        if policy.gates_target_for(size, format) {
+        if policy.shortens_behind_release_for(size, format) {
             APPLE_TBDR_BEHIND_RELEASE_FRAMES
         } else if policy == RetainedDamagePolicy::Standard
             && RetainedSpec::logical_bytes_for(size, format) > LARGE_STANDARD_MIN_BYTES
@@ -406,7 +406,7 @@ impl RetainedState {
         armed_pixels: u64,
         policy: RetainedDamagePolicy,
     ) -> (RetainedEffect, Option<Retained>) {
-        let gated = policy.gates_target_for(spec.size, spec.format);
+        let gated = policy.gates_small_area_for(spec.size, spec.format);
         let eligible = !gated || spec.is_small_area(armed_pixels);
         if policy.exceeds_cap_for(spec.size, spec.format) {
             return (RetainedEffect::None, self.release());

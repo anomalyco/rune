@@ -9,7 +9,8 @@ use std::sync::Arc;
 /// Cumulative per-reason counts for GPU frames that drew whole instead of partial damage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DamageWholeReasons {
-    /// Changed area exceeded the partial-damage threshold (`"most of it changed"`).
+    /// Changed area exceeded the partial-damage threshold (`"most of it changed"`,
+    /// `"apple tbdr area"`, `"low fill rate uma area"`).
     pub most_changed: u64,
     /// Too many disjoint dirty rectangles changed (`"many changed"`).
     pub many_changed: u64,
@@ -39,15 +40,15 @@ impl DamageWholeReasons {
     #[inline]
     pub fn record_reason(&mut self, reason: &str) {
         match reason {
-            "most of it changed" => self.most_changed = self.most_changed.saturating_add(1),
+            "most of it changed" | "apple tbdr area" | "low fill rate uma area" => {
+                self.most_changed = self.most_changed.saturating_add(1);
+            }
             "many changed" => self.many_changed = self.many_changed.saturating_add(1),
             "reordered" | "layer" | "backdrop blur" | "effect" | "surface" => {
                 self.reordered = self.reordered.saturating_add(1);
             }
             "surface forces whole"
-            | "apple tbdr area"
             | "apple tbdr size"
-            | "low fill rate uma area"
             | "damage gate"
             | "legacy intel dx12"
             | "dx12 warp"

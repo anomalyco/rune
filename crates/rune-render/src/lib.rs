@@ -339,6 +339,7 @@ macro_rules! def_renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             $vis compact_glyphs_enabled: bool,
             $vis count: u32,
+            $vis span_run_policy: draw::SpanRunPolicy,
             $vis ground: Option<draw::ground::GroundFill>,
             $vis layers: layers::Layers,
             $vis srgb_blend: bool,

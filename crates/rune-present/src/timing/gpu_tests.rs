@@ -47,10 +47,10 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
     }
     r.record_reason("whole");
 
-    assert_eq!(r.most_changed, 1);
+    assert_eq!(r.most_changed, 3);
     assert_eq!(r.many_changed, 1);
     assert_eq!(r.reordered, 5);
-    assert_eq!(r.surface_forces_whole, 13);
+    assert_eq!(r.surface_forces_whole, 11);
     assert_eq!(r.kept_behind_or_init, 11);
     assert_eq!(r.glyph_atlas, 4);
     assert_eq!(r.image, 1);
@@ -66,6 +66,23 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
     assert_eq!(delta.many_changed, 1);
     assert_eq!(delta.total(), 2);
     assert_eq!(r.checked_delta_since(&next), None);
+}
+
+#[test]
+fn damage_whole_reasons_buckets_area_gates_as_most_changed_and_tbdr_size_as_surface() {
+    let mut r = DamageWholeReasons::default();
+    r.record_reason("apple tbdr area");
+    assert_eq!(r.most_changed, 1);
+    assert_eq!(r.surface_forces_whole, 0);
+
+    r.record_reason("low fill rate uma area");
+    assert_eq!(r.most_changed, 2);
+    assert_eq!(r.surface_forces_whole, 0);
+
+    r.record_reason("apple tbdr size");
+    assert_eq!(r.most_changed, 2);
+    assert_eq!(r.surface_forces_whole, 1);
+    assert_eq!(r.total(), 3);
 }
 
 #[test]

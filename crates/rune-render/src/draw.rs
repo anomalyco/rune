@@ -17,7 +17,8 @@ pub use glyph_pack::{
     GlyphPackStats, LogicalGlyphStats, WIDE_INSTANCE_BYTES, classify_logical_instances,
 };
 pub use runs::{
-    RunKind, RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask,
+    RunKind, RunPipeline, SpanRunPolicy, can_use_pinned, emit_span_draws, has_draw_pinned,
+    pinned_mask,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use runs::{
@@ -362,7 +363,7 @@ impl Renderer {
                             // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
                             // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
                             // per run cost more than the smaller shader saves.
-                            let wide_split = emit_span_draws(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, |run, slot| {
+                            let wide_split = emit_span_draws(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, self.span_run_policy, |run, slot| {
                             let resolve_lcd = |r: &std::ops::Range<u32>| {
                                 if let Some(atlas_pipe) = lcd_atlas_pipeline
                                     && self

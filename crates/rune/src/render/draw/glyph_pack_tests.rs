@@ -8,7 +8,7 @@ use super::glyph_pack::{
     GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket, GlyphPackRecorder, GlyphPackStats,
     WIDE_INSTANCE_BYTES, classify_logical_instances,
 };
-use super::{RunKind, RunPipeline, emit_span_draws};
+use super::{RunKind, RunPipeline, SpanRunPolicy, emit_span_draws};
 use crate::render::{
     ClipCurve, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_RADIAL, KIND_RECT,
     NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_fade, shader_consts,
@@ -105,7 +105,7 @@ fn emit_and_record(
     let mut stats = GlyphPackStats::new();
     let span = 0..instances.len() as u32;
     let span_len = span.len();
-    let is_split = emit_span_draws(&kinds, span, pinned, lcd_pass, false, |run, slot| {
+    let is_split = emit_span_draws(&kinds, span, pinned, lcd_pass, false, SpanRunPolicy::Standard, |run, slot| {
         stats.record_emitted_draw(instances, run, slot, eligible_window_pass, expected_page);
     });
     if span_len > 0 {

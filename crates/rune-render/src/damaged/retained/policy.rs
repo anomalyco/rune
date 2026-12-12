@@ -4,10 +4,11 @@
 //!   targets, gates `> 8 MiB` targets behind `8` consecutive small-area (`<= 20%`) frames, and
 //!   releases gated `Behind` textures after `30` whole frames.
 //! - **Low-fill-rate UMA and software GPUs** (`RetainedDamagePolicy::LowFillRateUma`, e.g. Intel
-//!   Gen7.5–Gen11 HD/UHD/Iris non-Xe and CPU/WARP rasterizers): gates `>= 4 MiB` viewports
-//!   (including `1920×1080` at `7.91 MiB`) behind `8` consecutive small-area frames and releases
-//!   gated `Behind` textures after `30` whole frames instead of pinning a full-window copy across
-//!   `360` whole frames of tab switches and sidebar toggles.
+//!   Gen7.5–Gen11 HD/UHD/Iris non-Xe and CPU/WARP rasterizers): keeps standard two-frame priming
+//!   and reuses `"last frame"` across all partial-damage areas (no `<= 20%` TBDR small-area
+//!   rejection, avoiding double whole-frame overdraw on immediate-mode GPUs), while shortening
+//!   `Behind` release for `>= 4 MiB` viewports (including `1920×1080` at `7.91 MiB`) to `30` whole
+//!   frames instead of pinning a full-window copy across `360` whole frames of tab switches.
 //! - **Discrete GPUs and modern Iris Xe / Arc** (`RetainedDamagePolicy::Standard`): keep the
 //!   standard two-frame priming path and `360`-frame `Behind` release unchanged.
 
@@ -15,12 +16,12 @@
 
 use super::{APPLE_TBDR_GATE_MIN_BYTES, RetainedSpec, USE_TBDR_RETAINED_GATE};
 
-/// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs gate `"last frame"`
-/// allocation behind [`super::APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive small-area frames
-/// (`<= 20%` viewport) and shorten `Behind` release to [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`].
+/// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs shorten
+/// `RetainedState::Behind` release to [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`30` frames).
 ///
-/// At `4 MiB`, standard `1920×1080` SDR viewports (`7.91 MiB`) are gated while small `< 4 MiB`
-/// popups and overlays (`<= 1280×720` = `3.52 MiB`) remain on fast 2-frame priming.
+/// At `4 MiB`, standard `1920×1080` SDR viewports (`7.91 MiB`) release `Behind` VRAM after `30`
+/// consecutive whole frames while small `< 4 MiB` popups and overlays (`<= 1280×720` = `3.52 MiB`)
+/// keep the standard `360`-frame `Behind` window.
 pub const LOW_FILL_RATE_UMA_GATE_MIN_BYTES: u64 = 4 << 20;
 const _: () = assert!(LOW_FILL_RATE_UMA_GATE_MIN_BYTES < APPLE_TBDR_GATE_MIN_BYTES);
 
@@ -128,8 +129,9 @@ pub enum RetainedDamagePolicy {
     /// behind `8` consecutive small-area (`<= 20%`) frames, and releases gated `Behind` textures
     /// after `30` whole frames.
     AppleTbdr,
-    /// Low-fill-rate UMA / software GPU policy: gates `>= 4 MiB` viewports behind `8` consecutive
-    /// small-area (`<= 20%`) frames and releases gated `Behind` textures after `30` whole frames.
+    /// Low-fill-rate UMA / software GPU policy: keeps standard 2-frame priming and full-area
+    /// partial reuse without TBDR small-area rejection, and shortens `Behind` release for
+    /// `>= 4 MiB` viewports to `30` whole frames.
     LowFillRateUma,
 }
 
@@ -187,9 +189,25 @@ impl RetainedDamagePolicy {
     }
 
     /// Whether this policy gates `(size, format)` behind [`super::TbdrDamageGate`] (`8` consecutive
-    /// `<= 20%` small-area frames) and shortens `Behind` release to `30` frames.
+    /// `<= 20%` small-area frames, rejecting `> 20%` partial frames).
+    ///
+    /// Active only on [`Self::AppleTbdr`] (`> 8 MiB`). Immediate-mode GPUs (`Standard` and
+    /// `LowFillRateUma`) return `false`, keeping 2-frame priming and full-area partial reuse.
     #[inline]
-    pub fn gates_target_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+    pub fn gates_small_area_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+        matches!(self, Self::AppleTbdr)
+            && RetainedSpec::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES
+    }
+
+    /// Whether this policy shortens `RetainedState::Behind` release for `(size, format)` to
+    /// [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`30` frames / `0.5 s` at 60 Hz) across
+    /// sustained whole-frame bursts.
+    #[inline]
+    pub fn shortens_behind_release_for(
+        self,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> bool {
         let bytes = RetainedSpec::logical_bytes_for(size, format);
         match self {
             Self::Standard => false,
