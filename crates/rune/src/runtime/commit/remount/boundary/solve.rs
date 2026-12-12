@@ -244,6 +244,10 @@ impl Measurement<'_> {
             nodes,
             new_scroll_idx,
             new_scroll_end,
+        ) || emit_boundary.interior_shadows_exterior_above(
+            nodes,
+            new_scroll_idx,
+            new_scroll_end,
         ) {
             return Err((
                 RemountBoundaryBlocker::CrossBoundary(CrossBoundarySubreason::ShadowCheck),

@@ -40,7 +40,7 @@ impl Measurement<'_> {
         let mut can_skip_solve = old_len > 0
             && start_text_epoch == self.text_epoch
             && !self.content_sizing.fits_any()
-            && !boundary_env.has_above_fit_styles
+            && boundary_env.above_fit_indices.is_empty()
             && self.viewport.0.is_finite()
             && self.viewport.0 > 0.0
             && self.viewport.1.is_finite()
