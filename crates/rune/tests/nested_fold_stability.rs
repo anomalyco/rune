@@ -328,7 +328,7 @@ fn give_way_fractional_height_125x_no_post_settle_jump() {
     // follow_keeps injecting moving give_way steps into SnapPhase::AnchorShift and against
     // RigidGlide releasing a 0.5-1.0 px settle shift after GrowTrack::moving() flips false.
     const SCALE: f32 = 1.25;
-    for extra_body_h in [1.4_f32, 3.0] {
+    for extra_body_h in [1.0_f32, 2.0, 3.0] {
         for scroll_up_pt in [0.0_f32, 40.0] {
             for fps in RATES {
                 let mut rt = Runtime::new(

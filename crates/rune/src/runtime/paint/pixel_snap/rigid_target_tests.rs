@@ -118,12 +118,11 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
     rt.frame(0.0);
     rt.pointer_move(150.0, 160.0);
 
-    // 1. Historical wheel scroll up and back down on observer-less viewport leaves `hand.source`
-    //    latched as `Direct` forever, yet after idle frames `user_hand_moving()` must be false so
-    //    a later collapse still enables `hold_corr_y` and `target_y_end`.
+    // 1. Historical wheel scroll up (leaving unpinned slack < fold travel for give_way) on an
+    //    observer-less viewport leaves `hand.source` latched as `Direct` forever, yet after idle
+    //    frames `user_hand_moving()` must be false so a later unpinned give_way collapse still
+    //    enables `hold_corr_y` and `target_y_end`.
     rt.wheel_event(WheelEvent::new(0.0, 20.0).at(150.0, 160.0).notch(true));
-    rt.frame(1.0 / 60.0);
-    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(150.0, 160.0).notch(true));
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
@@ -137,10 +136,11 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
     let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
     let scroll_id = rt.tree.nodes[scroll_idx].id;
     let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
+    assert!(!st.pinned(), "scrolled-up viewport must be unpinned for give_way target-lock");
     assert_eq!(st.mode.hand().source, crate::ScrollSource::Direct, "observer-less viewport keeps latched hand.source");
     assert!(!st.user_hand_moving(), "old wheel scroll on observer-less viewport must clear user_hand_moving");
     let (y_driven, _, hold_corr_y, target_y_end) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
-    assert!(y_driven && hold_corr_y && target_y_end, "collapse after historical wheel must still target-lock hold_corr_y");
+    assert!(y_driven && hold_corr_y && target_y_end, "unpinned give_way after historical wheel must target-lock hold_corr_y");
 
     // 2. Live non-gliding wheel notch during active collapse must immediately drop `hold_corr_y`
     //    and `target_y_end` even without `ScrollMode::Wheel` or any scroll observer.
@@ -149,6 +149,24 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
     assert!(st.user_hand_moving(), "live wheel notch must mark user_hand_moving immediately");
     let (_, _, hold_corr_after_wheel, target_after_wheel) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
     assert!(!hold_corr_after_wheel && !target_after_wheel, "live wheel interruption must disable hold_corr_y and target_y_end");
+
+    // 3. Pinned collapse (`st.pinned() == true`) keeps `hold_corr_y == true` and `target_y_end == false`
+    //    so `from_corr` stays locked while `SnapPhase` anchors the pinned tail.
+    let mut rt_pin = Runtime::new(State { open: true }, view, (300.0, 320.0), Env::new(true, 1.25));
+    rt_pin.set_system_reduced_motion(false);
+    rt_pin.frame(0.0);
+    rt_pin.frame(1.0 / 60.0);
+    rt_pin.update(|s, tx| {
+        s.open = false;
+        tx.keep_on_screen("hdr");
+    });
+    rt_pin.frame(1.0 / 60.0);
+    let pin_idx = rt_pin.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let pin_id = rt_pin.tree.nodes[pin_idx].id;
+    let st_pin = rt_pin.core().scroll.scrolls.get(&pin_id).unwrap();
+    assert!(st_pin.pinned());
+    let (py_driven, _, phold_corr_y, ptarget_y_end) = rt_pin.core().debug_scroll_rigid_motion_y(pin_idx, st_pin);
+    assert!(py_driven && phold_corr_y && !ptarget_y_end, "pinned collapse must hold from_corr without target_y_end");
 }
 
 #[test]

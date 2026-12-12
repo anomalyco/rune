@@ -377,9 +377,10 @@ impl RuntimeCore {
     /// Computes vertical rigid-motion flags `(y_driven, reflow_only_y, hold_corr_y, target_y_end)`
     /// for scroll viewport `i`. `hold_corr_y` is true when scroll moves solely to track a
     /// growing/folding stack (pinned tail, `give_way` collapse, or `keep_on_screen` anchor, with
-    /// no user scroll/glide/momentum/touch). When `target_y_end` is also true (pinned end or
-    /// active `give_way` converging to `st.laid()`), `RigidGlide` aligns `corr` to the resting
-    /// target pixel grid during early motion so `Moving -> Rest` lands with zero post-settle jump.
+    /// no user scroll/glide/momentum/touch). When `target_y_end` is also true (unpinned active
+    /// `give_way` converging to `st.laid()`, where `SnapPhase` holds constant), `RigidGlide`
+    /// aligns `corr` to the resting target pixel grid during early motion; pinned viewports keep
+    /// `from_corr` locked while `SnapPhase` absorbs the pinned reflow so `rc == from_corr` at rest.
     fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
         let n = &self.tree.nodes[i];
         let id = n.id;
@@ -402,7 +403,7 @@ impl RuntimeCore {
         let giving_y = n.scroll.is_some() && stack_moving && !user_hand_y && self.viewport_giving_way(i);
         let hold_corr_y = n.scroll.is_some() && !scroll_driven && !user_hand_y && stack_moving;
         let y_driven = scroll_driven || (n.scroll.is_some() && (st.pinned() || giving_y) && stack_moving);
-        let target_y_end = hold_corr_y && (st.pinned() || giving_y);
+        let target_y_end = hold_corr_y && giving_y && !st.pinned();
         let reflow_only_y =
             !y_driven && !hand_y && !stack_moving && self.scene.store().active_len() == 0;
         (y_driven, reflow_only_y, hold_corr_y, target_y_end)
