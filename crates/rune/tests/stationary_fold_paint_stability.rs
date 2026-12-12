@@ -661,6 +661,7 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
         (1.8125, 83.0, 120.0, 16.0, 0.0),
         (1.0, 64.0, 60.0, 0.0, 8.0),
         (1.8125, 83.0, 120.0, 0.0, 8.0),
+        (1.0, 64.0, 60.0, 16.0, 8.0),
     ] {
         let mut r = Runtime::new(
             StyledFoldState { open: false, hs, feather, round_r },
@@ -713,6 +714,9 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
                 for inst in &r.instances {
                     if inst.params[1] == KIND_LAYER {
                         layer_clips.push(inst.clip[3]);
+                        if feather > 0.0 && unpack_fade(inst.fade).0[3] > 0.0 {
+                            saw_feather = true;
+                        }
                         if (actively_clipping || round_r > 0.0) && inst.clip[3] < 1e5 && inst.clip[1] < next_top_px {
                             assert!(
                                 inst.clip[3] <= next_top_px,
