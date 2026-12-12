@@ -249,6 +249,19 @@ pub(super) fn can_offload_surface_present(
     surface_presented && can_offload_present(backend, submits_plainly, gpu_lost)
 }
 
+/// Whether an Android page frame should step `Runtime` before calling `get_current_texture()`
+/// and skip swapchain acquisition + presentation when the stepped frame produced zero visual
+/// change. Enabled once the attached `ANativeWindow` has presented at least one frame and no
+/// custom compositor draws outside the UI instance stream.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) const fn can_skip_unchanged_before_acquire(
+    surface_presented: bool,
+    has_compositor: bool,
+    gpu_lost: bool,
+) -> bool {
+    surface_presented && !has_compositor && !gpu_lost
+}
+
 /// Converts a Choreographer `System.nanoTime() - frameTimeNanos` offset into an `Instant`
 /// anchored to `now`, returning `None` when `lag_nanos` is zero or outside sane vsync bounds.
 #[cfg(any(target_os = "android", test))]
@@ -342,6 +355,12 @@ pub(crate) struct AndroidSurface {
     gpu_generation: u64,
     has_presented: bool,
     surface_presented: bool,
+    presented: Option<crate::window::Presented>,
+    active_page_slot: Option<usize>,
+    last_frame_skipped_unchanged: bool,
+    wants_gpu_timing: bool,
+    gpu_timer_seq: u64,
+    last_gpu_nanos: Option<u64>,
     suspended: bool,
     surface_health: EmbedSurfaceHealth,
     last_submit_nanos: Arc<AtomicU64>,
@@ -394,6 +413,12 @@ impl AndroidSurface {
             gpu_generation: 1,
             has_presented: false,
             surface_presented: false,
+            presented: None,
+            active_page_slot: None,
+            last_frame_skipped_unchanged: false,
+            wants_gpu_timing: false,
+            gpu_timer_seq: 0,
+            last_gpu_nanos: None,
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             surface_health: EmbedSurfaceHealth::default(),
             last_submit_nanos: Arc::new(AtomicU64::new(0)),
@@ -459,13 +484,41 @@ impl AndroidSurface {
         self.present.as_ref().and_then(|w| w.android_tid())
     }
 
-    /// Drains the last frame's `wait_present` duration and reads the latest `PresentWorker`
-    /// `encoder.finish() + queue.submit()` duration in nanoseconds for ADPF reporting.
-    pub(crate) fn take_frame_timing_nanos(&mut self) -> (u64, u64) {
+    /// Drains the last frame's `wait_present` duration, reads the latest `PresentWorker`
+    /// `encoder.finish() + queue.submit()` duration, and drains any newly completed GPU render-pass
+    /// timestamp duration in nanoseconds for ADPF reporting.
+    pub(crate) fn take_frame_timing_nanos(&mut self) -> (u64, u64, Option<u64>) {
         (
             std::mem::take(&mut self.last_wait_present_nanos),
             self.last_submit_nanos.load(Ordering::Acquire),
+            self.last_gpu_nanos.take(),
         )
+    }
+
+    /// Enables or disables lightweight asynchronous GPU timestamp sampling (used when ADPF API 35+
+    /// `reportActualWorkDuration2` is available and the adapter supports `TIMESTAMP_QUERY`).
+    pub(crate) fn set_wants_gpu_timing(&mut self, enabled: bool) {
+        self.wants_gpu_timing = enabled;
+    }
+
+    /// Invalidates the cached presented-frame snapshot so the next frame always acquires and draws.
+    pub(super) fn invalidate_presented(&mut self) {
+        crate::window::Presented::invalidate(&mut self.presented);
+    }
+
+    /// Tracks which stacked page slot is drawing onto this shared swapchain, invalidating the
+    /// presented-frame snapshot whenever the active page changes.
+    pub(crate) fn note_active_page(&mut self, slot: usize) {
+        if self.active_page_slot != Some(slot) {
+            self.active_page_slot = Some(slot);
+            self.invalidate_presented();
+        }
+    }
+
+    /// Whether the most recent `draw_page` call cleanly skipped swapchain acquisition/present after
+    /// verifying zero visual change.
+    pub(crate) fn last_frame_skipped_unchanged(&self) -> bool {
+        self.last_frame_skipped_unchanged
     }
 
     /// Reattaches a fresh `ANativeWindow *` after [`Self::detach_surface`].
@@ -525,6 +578,8 @@ impl AndroidSurface {
         self.effective_transparent = effective_transparent;
         self.generation = self.generation.wrapping_add(1).max(1);
         self.surface_presented = false;
+        self.invalidate_presented();
+        self.last_gpu_nanos = None;
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
         Ok((size, scale))
@@ -586,6 +641,7 @@ impl AndroidSurface {
         self.effective_transparent = alpha.transparent;
         let target_format = crate::window::blend_target(attached.config.format, srgb_blend);
         self.alpha = crate::window::alpha_pass(&self.gpu, alpha.transparent, &attached.config, target_format);
+        crate::window::Presented::invalidate(&mut self.presented);
         self.effective_transparent
     }
 
@@ -608,6 +664,8 @@ impl AndroidSurface {
         self.surface = None;
         self.alpha = None;
         self.surface_presented = false;
+        self.invalidate_presented();
+        self.last_gpu_nanos = None;
         self.suspended = true;
     }
 
@@ -642,6 +700,7 @@ impl AndroidSurface {
             if let Some(alpha) = &mut self.alpha {
                 alpha.resize(&self.gpu.device, (attached.config.width, attached.config.height));
             }
+            crate::window::Presented::invalidate(&mut self.presented);
             (attached.config.width, attached.config.height)
         } else {
             (px_w, px_h)

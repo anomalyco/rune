@@ -397,7 +397,33 @@ impl Host {
         Some((obj, view.set_exclude_from_capture, want))
     }
 
+    pub(super) fn present_worker_tid(&self) -> Option<i32> {
+        self.surface.as_ref().and_then(|s| s.present_worker_tid())
+    }
+
+    pub(super) fn dispatch_touch_with_perf(
+        &mut self,
+        id: u64,
+        phase: crate::TouchPhase,
+        x: f32,
+        y: f32,
+        time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
+    ) {
+        let now = crate::time::now();
+        let present_tid = self.present_worker_tid();
+        let was_gesture = self.stack.top_touch_gesture_active();
+        if phase == crate::TouchPhase::Started {
+            self.perf_hint.on_gesture_wake(now, present_tid);
+        }
+        self.stack.touch_with_telemetry(id, phase, x, y, time_secs, telemetry);
+        if !was_gesture && self.stack.top_touch_gesture_active() {
+            self.perf_hint.on_gesture_start(now, present_tid);
+        }
+    }
+
     fn release_native_window(&mut self) {
+        self.perf_hint.clear_native_window();
         if !self.native_window.is_null() {
             let win = self.native_window;
             self.native_window = ptr::null_mut();

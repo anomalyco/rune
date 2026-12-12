@@ -127,6 +127,8 @@ pub(super) trait AndroidPage {
     fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn cursor(&self) -> crate::el::Cursor;
+    #[cfg(any(target_os = "android", test))]
+    fn touch_gesture_active(&self) -> bool;
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(target_os = "android")]
@@ -448,6 +450,11 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     fn cursor(&self) -> crate::el::Cursor {
         self.rt.as_ref().map_or(crate::el::Cursor::Default, |rt| rt.core().cursor())
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn touch_gesture_active(&self) -> bool {
+        self.rt.as_ref().is_some_and(|rt| rt.core().touch_gesture_active())
     }
 
     #[cfg(target_os = "android")]
