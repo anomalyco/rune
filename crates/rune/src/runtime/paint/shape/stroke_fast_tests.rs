@@ -423,10 +423,10 @@ fn continuous_pan_of_200_gradient_style_miter_strokes_keeps_cache_and_scratch_bo
     );
 
     // End-to-end Runtime continuous pan of 200 miter-joined translucent bezier paths without rest.
-    let color = Color { r: 0.05, g: 0.6, b: 1.0, a: 0.7 };
     let mut rt = Runtime::new(
         0usize,
-        move |&frame, _| {
+        |&frame, _| {
+            let color = Color { r: 0.05, g: 0.6, b: 1.0, a: 0.7 };
             let pan_x = 10.0 + (frame as f32 * 0.2).sin() * 40.0;
             let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
             let mut shape = Shape::new();
