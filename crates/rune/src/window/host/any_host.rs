@@ -6,13 +6,17 @@ use winit::window::WindowId;
 
 use super::Host;
 use crate::time::Instant;
+#[cfg(target_os = "linux")]
+use crate::window::DriverBridge;
 use crate::window::file_drop::DROP_SAMPLE;
 use crate::window::surface::Win;
 use crate::window::{AnyHost, WakeEvent};
 
 mod turn;
 
-pub(in crate::window) use turn::{Turn, queued_input_needs_redraw, quit_hook_core};
+pub(in crate::window) use turn::Turn;
+#[cfg(test)]
+pub(in crate::window) use turn::{queued_input_needs_redraw, quit_hook_core};
 use turn::{dxgi_present_deadline, look_deadline, wayland_activation_deadline, wayland_drop_deadline};
 
 impl AnyHost for Host {
