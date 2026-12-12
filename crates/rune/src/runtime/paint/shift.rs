@@ -514,7 +514,7 @@ pub(super) fn plan(
     }
 
     let contain_plan = contain::verify_shift(
-        rt, sr, pinh, pcold, old_entering_cold,
+        rt, sr, pinh, pcold, old_entering_cold, old_h.rigid[0],
         (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
         has_scroll_err, s, is_pow2_scale(s),
     )?;

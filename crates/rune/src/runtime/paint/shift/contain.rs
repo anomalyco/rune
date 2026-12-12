@@ -40,8 +40,12 @@ pub(super) fn classify_node(rt: &RuntimeCore, i: usize, info: ShiftNode, c: &Inh
             let parent_contain_x = n
                 .parent()
                 .map_or(0.0, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]).snap_contain[0]);
-            let q = o[0] * s * 64.0;
-            let quant_safe = pow2 || grid(o[0], s) == o[0] || (q - q.round()).abs() < 0.49;
+            let next_rigid_x = rt.paint.inh_scratch[i].rigid[0];
+            let away_from_half_q = |x: f32| {
+                let q = x * s * 64.0;
+                grid(x, s) == x || (q - q.round()).abs() < 0.49
+            };
+            let quant_safe = away_from_half_q(o[0]) && away_from_half_q(next_rigid_x);
             let nested_safe = parent_contain_x == 0.0
                 || (grid(o[0], s) == o[0] && grid(parent_contain_x, s) == parent_contain_x);
             if o[0].is_finite()
@@ -98,12 +102,29 @@ pub(super) fn fold_contain(parent_node: &Node, parent_contain: u8, child_contain
     out
 }
 
+/// Verifies `old_x -> new_x` (points) quantizes on the 1/64 px grid with an exact `ddx_px`
+/// delta and preserves fractional rounding phase (`floor(q + 0.5) - q`), rejecting half-quantum
+/// tie-break flips across zero under `f32::round()` (e.g. `0.4921875 -> -0.5078125` at 1x).
+#[inline(always)]
+fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
+    let old_q = pixel_snap::quantize_px(old_x * s);
+    let new_q = pixel_snap::quantize_px(new_x * s);
+    if new_q - old_q != ddx_px {
+        return false;
+    }
+    let old_eff = (old_q + 0.5).floor();
+    let new_eff = (new_q + 0.5).floor();
+    new_eff - old_eff == ddx_px && (old_eff - old_q).to_bits() == (new_eff - new_q).to_bits()
+}
+
 /// Verifies strict pixel-equivalence invariants for shifting a subtree that either contains
 /// `paint_contain` roots, inherits a shifted horizontal containment origin, or sits inside a
 /// settled `snap_layer != 0`.
 ///
 /// Outside those three cases (`sr.contain == 0`, unchanged entering containment X, and
-/// `snap_layer == 0`), returns immediately without constraining ordinary scroll shifts.
+/// `snap_layer == 0`), returns immediately without constraining ordinary scroll shifts
+/// (except guarding horizontal shifts inside a `paint_contained` ancestor against half-quantum
+/// zero-crossing phase divergence).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_shift(
     rt: &RuntimeCore,
@@ -111,6 +132,7 @@ pub(super) fn verify_shift(
     pinh: &Inh,
     pcold: &InhCold,
     old_entering_cold: &InhCold,
+    old_out_rigid_x: f32,
     (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y): (f32, f32, f32, f32, f32, f32),
     has_scroll_err: bool,
     s: f32,
@@ -122,7 +144,20 @@ pub(super) fn verify_shift(
         pcold.snap_contain[0].to_bits() != old_entering_cold.snap_contain[0].to_bits();
     let contain_x_shifted = steady_moved || contain_moved;
     let has_layer = pcold.snap_layer != 0 || old_entering_cold.snap_layer != 0;
+    let in_contained_x = pcold.snap_contain[0] != 0.0
+        || pcold.snap_steady[0] != 0.0
+        || old_entering_cold.snap_contain[0] != 0.0
+        || old_entering_cold.snap_steady[0] != 0.0;
     if sr.contain == 0 && !contain_x_shifted && !has_layer {
+        if ddx != 0.0
+            && in_contained_x
+            && (!ddx_px.is_finite()
+                || ddx_px != ddx_px.trunc()
+                || shift_x != ddx_px
+                || !rigid_quant_x_shift_ok(sr.origin[2], pinh.rigid[0], ddx_px, s))
+        {
+            return None;
+        }
         return Some(ContainPlan {
             contain_x_shifted: false,
             outer_snap_steady_x: pcold.snap_steady[0],
@@ -144,6 +179,8 @@ pub(super) fn verify_shift(
         || old_entering_cold.rigid_gliding[0]
         || pcold.rigid_corr[0] != 0.0
         || old_entering_cold.rigid_corr[0] != 0.0
+        || !rigid_quant_x_shift_ok(sr.origin[2], pinh.rigid[0], ddx_px, s)
+        || !rigid_quant_x_shift_ok(old_out_rigid_x, shift_offset(old_out_rigid_x, ddx, s, pow2), ddx_px, s)
     {
         return None;
     }

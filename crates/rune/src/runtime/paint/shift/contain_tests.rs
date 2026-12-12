@@ -62,7 +62,7 @@ fn contained_panes_view(_: &(), _: &mut Cx<()>) -> El {
         .key("origin-pane")
         .absolute(100.0, 20.0)
         .size(160.0, 180.0)
-        .p(8.0)
+        .padding(8.0)
         .gap(8.0)
         .fill(rgb(0.14, 0.16, 0.20))
         .border(1.0, rgb(0.32, 0.36, 0.44))
@@ -91,7 +91,7 @@ fn contained_panes_view(_: &(), _: &mut Cx<()>) -> El {
         .key("self-pane")
         .absolute(280.0, 20.0)
         .size(150.0, 180.0)
-        .p(8.0)
+        .padding(8.0)
         .gap(8.0)
         .fill(rgb(0.16, 0.14, 0.20))
         .border(1.0, rgb(0.40, 0.34, 0.48))
@@ -400,7 +400,7 @@ fn shifted_paint_contained_self_ancestor_reuses_clean_children_bit_exact() {
                         .key("self-ancestor")
                         .absolute(100.0, 20.0)
                         .size(220.0, 160.0)
-                        .p(8.0)
+                        .padding(8.0)
                         .gap(8.0)
                         .fill(bg)
                         .paint_contained_self()
@@ -601,4 +601,82 @@ fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_l
         assert!(strict.paint.keep.verify_shift[ci].is_none(), "changed snap_layer must bail");
     }
     assert_bit_exact(&copy, &fresh, "snap_layer_changed_bail");
+}
+
+#[test]
+fn paint_contained_half_quantum_zero_crossing_bails_and_matches_fresh() {
+    // At 1x, `0.4921875` (`31.5 / 64`) quantizes via `f32::round()` (ties away from zero) to
+    // `+0.5`, while shifting by `-1 px` produces `-0.5078125` (`-32.5 / 64`) which quantizes to
+    // `-0.515625` instead of `-0.5`. An uncentered child at `x = 120` therefore snaps `121 -> 119`
+    // under fresh paint (`-2 px` instead of `-1 px`), so both the containment root and its child
+    // must bail out of shifted `PaintKeep` reuse and repaint identically to fresh paint.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(400.0, 200.0).child(
+            col().key("vp").size(400.0, 200.0).scroll_x().child(
+                el().size(700.0, 180.0).child(
+                    el().key("half-q-pane")
+                        .absolute(60.0, 20.0)
+                        .size(200.0, 120.0)
+                        .fill(rgb(0.16, 0.18, 0.24))
+                        .paint_contained([0.4921875, 0.0])
+                        .child(
+                            el().key("uncentered-child")
+                                .absolute(60.0, 20.0)
+                                .size(40.0, 20.0)
+                                .fill(Color::BLACK.alpha(0.9)),
+                        ),
+                ),
+            ),
+        )
+    }
+
+    let mut strict = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    let mut copy = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+    }
+    copy.paint.keep.force_copy = true;
+
+    let child_x = |rt: &Runtime<()>| {
+        rt.instances
+            .iter()
+            .find(|q| q.params[1] == crate::render::KIND_RECT && (q.rect[2] - 40.0).abs() < 0.5 && (q.fill[3] - 0.9).abs() < 0.02)
+            .expect("uncentered-child rect instance")
+            .rect[0]
+    };
+    assert_eq!(child_x(&fresh), 121.0, "pre-shift child at x=120 snaps to 121 under origin 0.4921875");
+
+    for (step, (scroll_x, expected_x)) in [(1.0f32, 119.0f32), (0.0, 121.0)].into_iter().enumerate() {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update_if(|_, tx| {
+                tx.scroll_to_instant("vp", scroll_x, 0.0);
+                false
+            });
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+
+        assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
+        #[cfg(debug_assertions)]
+        {
+            let pi = node_idx_by_key(&strict, "half-q-pane");
+            let ci = node_idx_by_key(&strict, "uncentered-child");
+            assert!(
+                strict.paint.keep.verify_shift[pi].is_none(),
+                "step={step}: half-quantum zero-crossing pane must bail",
+            );
+            assert!(
+                strict.paint.keep.verify_shift[ci].is_none(),
+                "step={step}: half-quantum zero-crossing child must bail",
+            );
+        }
+        assert_eq!(child_x(&fresh), expected_x, "step={step}: fresh child snapped x");
+        assert_eq!(child_x(&copy), expected_x, "step={step}: copied child must match fresh snapped x without 1px drift");
+        assert_bit_exact(&copy, &fresh, &format!("half_quantum_zero_crossing step={step}"));
+    }
 }
