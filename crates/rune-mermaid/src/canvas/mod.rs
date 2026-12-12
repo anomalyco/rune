@@ -16,6 +16,7 @@ mod ink;
 pub(crate) mod model;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod parts;
+pub(crate) mod fences;
 mod scene;
 pub(crate) mod scenes;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

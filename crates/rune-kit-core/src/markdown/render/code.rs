@@ -319,6 +319,9 @@ impl Renderer<'_> {
     /// (or for a type it doesn't draw), its source as a code block. While [`Renderer::streaming`],
     /// a fence whose header may yet draw shows nothing until it does, so the source never
     /// flashes before the diagram.
+    ///
+    /// Only a live open fence is drawn from complete lines: a closed fence, or an open one whose
+    /// stream ended, is final and draws all its bytes, last unfinished line included.
     pub(in crate::markdown) fn mermaid(
         &self,
         src: &str,
@@ -328,7 +331,8 @@ impl Renderer<'_> {
         avail_width: Option<f32>,
     ) -> El {
         let open = source.is_some_and(|s| s.open);
-        let lines = if open { &src[..source.map_or(src.len(), |s| s.coloured.min(src.len()))] } else { src };
+        let live = self.streaming && open;
+        let lines = if live { source.and_then(|s| src.get(..s.coloured)).unwrap_or(src) } else { src };
         let ctx = FenceContext {
             language: "mermaid",
             style: self.s,
@@ -347,7 +351,20 @@ impl Renderer<'_> {
         } else {
             #[cfg(feature = "mermaid")]
             {
-                Some((true, crate::mermaid::diagram(lines, &self.s.diagram, self.has_streaming_motion(), open)))
+                let fence = self.fence_doc.map(|document| rune_mermaid::FenceId {
+                    document,
+                    index,
+                    offset: map.and_then(|m| m.0.first()).map_or(0, |entry| entry.src_start as usize),
+                });
+                Some((
+                    true,
+                    crate::mermaid::diagram(
+                        lines,
+                        &self.s.diagram,
+                        crate::mermaid::FenceState { streaming: self.streaming, open },
+                        fence,
+                    ),
+                ))
             }
             #[cfg(not(feature = "mermaid"))]
             {
@@ -359,7 +376,9 @@ impl Renderer<'_> {
         let holder = || col().w_full().transition(rune::Transition::none());
         match rendered {
             Some((_, Some(d))) => {
-                let card = if self.streaming_motion { d } else { d.instant_changes() }.key("card");
+                // Motion off: every change lands at once, and so does every node, edge and frame
+                // the drawing gains (its own transition would otherwise draw or grow them in).
+                let card = if self.streaming_motion { d } else { d.instant_changes().instant_entrances() }.key("card");
                 let card = match &self.diagram_frame {
                     Some(f) => f(card, &DiagramFrame { index, source: lines, open }),
                     None => card,
@@ -368,7 +387,7 @@ impl Renderer<'_> {
             }
             Some((_builtin, None)) => {
                 #[cfg(feature = "mermaid")]
-                if _builtin && open && self.streaming && crate::mermaid::may_draw(lines) {
+                if _builtin && live && crate::mermaid::may_draw(lines) {
                     return holder();
                 }
                 // Mermaid source fallback stays unwrapped; wrapping applies to regular code blocks.

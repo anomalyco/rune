@@ -233,6 +233,7 @@ fn align_clusters(layers: &mut [Vec<usize>], chains: &[&[usize]], parents: &[Opt
     }
 }
 
+#[cfg(test)]
 pub(super) fn crossings(layers: &[Vec<usize>], nodes: &[LNode]) -> usize {
     let mut pos = vec![0usize; nodes.len()];
     crossings_with(layers, nodes, &mut pos, &mut Vec::new(), &mut Vec::new())

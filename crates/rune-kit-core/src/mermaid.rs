@@ -94,6 +94,15 @@ pub fn try_drawing(src: &str, style: &MarkdownStyle, max_width: f32) -> Result<D
     Ok(d)
 }
 
+/// How a `mermaid` fence is being drawn this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FenceState {
+    /// The document is still arriving: the fence may grow again.
+    pub(crate) streaming: bool,
+    /// The fence's closing line has not arrived.
+    pub(crate) open: bool,
+}
+
 fn hover(paint: &DiagramPaint) -> Hover {
     match (paint.hover.a > 0.0, paint.hover_neighbours) {
         (false, _) => Hover::Off,
@@ -102,17 +111,39 @@ fn hover(paint: &DiagramPaint) -> Hover {
     }
 }
 
-/// `streaming`: the reply is still arriving, so what's new since the last build comes in on its
-/// own; `open`: `src` is the complete lines of a fence still arriving, so the diagram only grows
-/// ([`rune_mermaid::render_streaming`]) until the fence closes and it settles
-/// ([`rune_mermaid::render_streamed`]).
-pub(crate) fn diagram(src: &str, paint: &DiagramPaint, streaming: bool, open: bool) -> Option<El> {
-    let render = match (streaming, open) {
-        (false, _) => rune_mermaid::render_with_hover,
-        (true, true) => rune_mermaid::render_streaming,
-        (true, false) => rune_mermaid::render_streamed,
-    };
-    let card = render(src, &style(paint), hover(paint), paint.hover)?;
+/// `src` drawn as a diagram card for a fence in `state`.
+///
+/// An open fence in a live stream only grows ([`rune_mermaid::render_streaming`]), holding its
+/// layout to the last line, and with a `fence` identity keeps its last good drawing over complete
+/// lines that draw nothing. A closed fence, or an open one whose stream has ended, is final and
+/// lays out once ([`rune_mermaid::render_streamed`]), so its source shows when it does not draw.
+/// Motion only chooses transitions (`El::instant_changes`, applied by the caller): an open fence
+/// still grows line by line with it off.
+pub(crate) fn diagram(
+    src: &str,
+    paint: &DiagramPaint,
+    state: FenceState,
+    fence: Option<rune_mermaid::FenceId>,
+) -> Option<El> {
+    let card = if state.streaming && state.open {
+        match fence {
+            Some(fence) => {
+                rune_mermaid::try_render_streaming_fence(src, &style(paint), hover(paint), paint.hover, fence)
+                    .ok()
+                    .map(|d| d.el)
+            }
+            None => rune_mermaid::render_streaming(src, &style(paint), hover(paint), paint.hover),
+        }
+    } else {
+        if let Some(fence) = fence {
+            rune_mermaid::forget_fence(fence);
+        }
+        if state.streaming {
+            rune_mermaid::render_streamed(src, &style(paint), hover(paint), paint.hover)
+        } else {
+            rune_mermaid::render_with_hover(src, &style(paint), hover(paint), paint.hover)
+        }
+    }?;
     // A drawing says nothing to a screen reader: it reads the diagram's kind, then its source.
     Some(card.role("figure").label(kind(src)).description(src.trim()))
 }
@@ -222,8 +253,9 @@ mod tests {
     fn markdown_mermaid_fence_rendering_and_fallback_remain_unchanged() {
         let md = MarkdownStyle::neutral(false);
         // Valid fence renders a diagram card; invalid fence returns None so Markdown falls back to code block.
-        assert!(diagram("flowchart LR\n  A --> B", &md.diagram, false, false).is_some());
-        assert!(diagram("kanban\n  todo", &md.diagram, false, false).is_none());
+        let final_fence = FenceState { streaming: false, open: false };
+        assert!(diagram("flowchart LR\n  A --> B", &md.diagram, final_fence, None).is_some());
+        assert!(diagram("kanban\n  todo", &md.diagram, final_fence, None).is_none());
         let doc = "```mermaid\nflowchart LR\n  A --> B\n```\n\n```mermaid\nkanban\n  todo\n```\n".to_owned();
         let mut rt = rune::Runtime::new(
             doc,

@@ -59,6 +59,25 @@ pub enum MermaidError {
     ModuleUnavailable,
 }
 
+impl MermaidError {
+    /// Whether a fence still arriving may keep the drawing it last painted instead of showing
+    /// its source: the lines read as a diagram of a known kind but drew nothing yet, or passed a
+    /// size or nesting bound the fence can still grow out of. A source freshly replaced is never
+    /// held: the caller drops the drawing when the fence's text no longer extends it.
+    ///
+    /// An unknown header, an empty source, an internal panic or a browser module still loading is
+    /// not recoverable: those say something about the fence itself, not about one line of it.
+    pub(crate) fn recoverable(&self) -> bool {
+        matches!(
+            self,
+            Self::NoItems { .. }
+                | Self::ItemLimitExceeded { .. }
+                | Self::DepthLimitExceeded { .. }
+                | Self::LayoutLimitExceeded { .. }
+        )
+    }
+}
+
 impl fmt::Display for MermaidError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

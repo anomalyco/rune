@@ -662,9 +662,19 @@ impl Hasher for PairHasher {
 #[inline]
 #[doc(hidden)]
 pub fn build_scope() -> Option<(u64, u64)> {
+    build_scope_pass().map(|(_, scope, row)| (scope, row))
+}
+
+/// Returns `(pass, scope_hash, virtual_row)` for the active non-verifying memo build scope,
+/// matching the exact pass and scope identity used by [`cached`]. Returns `None` outside a
+/// view build or during a debug stale-memo verification probe.
+#[inline]
+#[doc(hidden)]
+pub fn build_scope_pass() -> Option<(u64, u64, u64)> {
     SCOPES.with_borrow(|scopes| {
         let s = scopes.last().filter(|s| !s.verifying)?;
         Some((
+            s.cache.pass,
             current_scope_hash(&s.path, s.retained_region),
             s.virtual_row,
         ))
