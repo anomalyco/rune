@@ -15,44 +15,44 @@ use super::{
 use crate::machine::Effects;
 use crate::time::Instant;
 
-// API 33–34 core symbols (`android/performance_hint.h`).
+// API 33–34 core symbols (`android/performance_hint.h`, Android 13–14).
 type GetManagerFn = unsafe extern "C" fn() -> *mut c_void;
 type CreateSessionFn =
-    unsafe extern "C" fn(*mut c_void, *const libc::pid_t, usize, i64) -> *mut c_void;
+    unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void;
 type UpdateTargetFn = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
 type ReportDurationFn = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
 type CloseSessionFn = unsafe extern "C" fn(*mut c_void);
 type SetThreadsFn = unsafe extern "C" fn(*mut c_void, *const libc::pid_t, usize) -> c_int;
 
-// API 35 `AWorkDuration` + `reportActualWorkDuration2` symbols.
+// API 35 `AWorkDuration` + `reportActualWorkDuration2` symbols (Android 15).
 type WorkDurationCreateFn = unsafe extern "C" fn() -> *mut c_void;
 type WorkDurationReleaseFn = unsafe extern "C" fn(*mut c_void);
 type WorkDurationSetI64Fn = unsafe extern "C" fn(*mut c_void, i64);
 type ReportDuration2Fn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 
-// API 36 workload hints, graphics-pipeline session config, and native surface binding.
+// API 36 workload hints, graphics-pipeline session config, and native surface binding (Android 16).
 type NotifyWorkloadFn = unsafe extern "C" fn(*mut c_void, bool, bool, *const c_char) -> c_int;
 type SessionConfigCreateFn = unsafe extern "C" fn() -> *mut c_void;
 type SessionConfigReleaseFn = unsafe extern "C" fn(*mut c_void);
 type SessionConfigSetTidsFn =
-    unsafe extern "C" fn(*mut c_void, *const libc::pid_t, usize) -> c_int;
-type SessionConfigSetTargetFn = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
-type SessionConfigSetBoolFn = unsafe extern "C" fn(*mut c_void, bool) -> c_int;
+    unsafe extern "C" fn(*mut c_void, *const libc::pid_t, usize);
+type SessionConfigSetTargetFn = unsafe extern "C" fn(*mut c_void, i64);
+type SessionConfigSetBoolFn = unsafe extern "C" fn(*mut c_void, bool);
 type SessionConfigSetNativeSurfacesFn = unsafe extern "C" fn(
     *mut c_void,
     *mut *mut c_void,
-    c_int,
+    usize,
     *mut *mut c_void,
-    c_int,
-) -> c_int;
+    usize,
+);
 type CreateSessionUsingConfigFn =
-    unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> c_int;
 type SetNativeSurfacesFn = unsafe extern "C" fn(
     *mut c_void,
     *mut *mut c_void,
-    c_int,
+    usize,
     *mut *mut c_void,
-    c_int,
+    usize,
 ) -> c_int;
 
 struct WorkDurationV2Fns {
@@ -351,20 +351,30 @@ impl AndroidPerfHint {
         draw_wall_ns: u64,
         wait_present_ns: u64,
         submit_ns: u64,
-        gpu_ns: Option<u64>,
+        armed_gpu_seq: Option<u64>,
+        completed_gpu: &[(u64, u64)],
     ) {
         if self.unavailable {
             return;
         }
+        let start_ns = if self.frame_start_mono_ns > 0 {
+            self.frame_start_mono_ns
+        } else {
+            monotonic_nanos()
+                .saturating_sub(draw_wall_ns.min(i64::MAX as u64) as i64)
+                .max(1)
+        };
         let fx = self.tracker.on_frame_complete(
             now,
             drew,
             current_tid(),
             present_tid,
+            start_ns,
             draw_wall_ns,
             wait_present_ns,
             submit_ns,
-            gpu_ns,
+            armed_gpu_seq,
+            completed_gpu,
         );
         self.apply(fx);
     }
@@ -396,6 +406,7 @@ impl AndroidPerfHint {
     fn try_open_using_config(
         mgr: *mut c_void,
         cfg_fns: &SessionConfigFns,
+        close_session: CloseSessionFn,
         pids: &[libc::pid_t],
         target_nanos: i64,
         native_window: *mut c_void,
@@ -406,33 +417,34 @@ impl AndroidPerfHint {
             return ptr::null_mut();
         }
         let cfg = SessionConfigGuard { ptr: raw_cfg, release: cfg_fns.release };
-        // SAFETY: `cfg.ptr` is non-null and `pids` holds valid process TIDs.
-        let tids_rc = unsafe { (cfg_fns.set_tids)(cfg.ptr, pids.as_ptr(), pids.len()) };
-        if tids_rc != 0 {
-            return ptr::null_mut();
-        }
-        // SAFETY: `cfg.ptr` is non-null and `target_nanos > 0`.
-        let target_rc = unsafe { (cfg_fns.set_target)(cfg.ptr, target_nanos) };
-        if target_rc != 0 {
-            return ptr::null_mut();
-        }
-        // SAFETY: `cfg.ptr` is non-null; enable graphics-pipeline tracking for this render session.
-        let gfx_rc = unsafe { (cfg_fns.set_graphics_pipeline)(cfg.ptr, true) };
-        if gfx_rc != 0 {
-            return ptr::null_mut();
+        // SAFETY: `cfg.ptr` is non-null, `pids` holds valid process TIDs, `target_nanos > 0`.
+        unsafe {
+            (cfg_fns.set_tids)(cfg.ptr, pids.as_ptr(), pids.len());
+            (cfg_fns.set_target)(cfg.ptr, target_nanos);
+            (cfg_fns.set_graphics_pipeline)(cfg.ptr, true);
         }
         if !native_window.is_null() {
             let mut win = native_window;
             // SAFETY: `cfg.ptr` is non-null and `win` is a live `ANativeWindow*` for count 1.
-            let surf_rc = unsafe {
-                (cfg_fns.set_native_surfaces)(cfg.ptr, &mut win, 1, ptr::null_mut(), 0)
-            };
-            if surf_rc != 0 {
-                return ptr::null_mut();
+            unsafe {
+                (cfg_fns.set_native_surfaces)(cfg.ptr, &mut win, 1, ptr::null_mut(), 0);
             }
         }
-        // SAFETY: `mgr` and `cfg.ptr` are non-null and fully configured; `cfg` releases on return.
-        unsafe { (cfg_fns.create_session_using_config)(mgr, cfg.ptr) }
+        let mut session_out: *mut c_void = ptr::null_mut();
+        // SAFETY: `mgr`, `cfg.ptr`, and `&mut session_out` are valid per NDK API 36
+        // `int APerformanceHint_createSessionUsingConfig(manager, config, sessionOut)`;
+        // `cfg` releases on return.
+        let rc = unsafe { (cfg_fns.create_session_using_config)(mgr, cfg.ptr, &mut session_out) };
+        if rc == 0 && !session_out.is_null() {
+            return session_out;
+        }
+        // On `EBUSY` (graphics-pipeline thread budget exceeded), Android still allocates
+        // `session_out`; close it cleanly and fall back to `APerformanceHint_createSession`.
+        if !session_out.is_null() {
+            // SAFETY: `session_out` was created by `createSessionUsingConfig` and is closed once.
+            unsafe { close_session(session_out) };
+        }
+        ptr::null_mut()
     }
 
     fn open_raw(&mut self, fns: &AdpfFns, tids: &[i32], target_nanos: i64) {
@@ -460,15 +472,16 @@ impl AndroidPerfHint {
             session = Self::try_open_using_config(
                 mgr,
                 cfg_fns,
+                fns.close_session,
                 pid_slice,
                 target_nanos,
                 self.native_window,
             );
         }
         if session.is_null() {
-            // SAFETY: `mgr` is non-null, `pid_slice` holds valid Linux TIDs, `target_nanos > 0`.
+            // SAFETY: `mgr` is non-null, `tids` holds valid Linux TIDs (`int32_t`), `target_nanos > 0`.
             session = unsafe {
-                (fns.create_session)(mgr, pid_slice.as_ptr(), pid_slice.len(), target_nanos)
+                (fns.create_session)(mgr, tids.as_ptr(), tids.len(), target_nanos)
             };
         }
         if session.is_null() {
@@ -490,11 +503,7 @@ impl AndroidPerfHint {
             let raw_wd = unsafe { (v2.create)() };
             if !raw_wd.is_null() {
                 let wd = WorkDurationGuard { ptr: raw_wd, release: v2.release };
-                let start_ns = if self.frame_start_mono_ns > 0 {
-                    self.frame_start_mono_ns
-                } else {
-                    monotonic_nanos().saturating_sub(sample.total_ns).max(1)
-                };
+                let start_ns = sample.work_period_start_ns.max(1);
                 // SAFETY: `wd.ptr` is non-null; `start_ns > 0`, `total_ns > 0`, `cpu_ns > 0`, `gpu_ns >= 0`.
                 unsafe {
                     (v2.set_work_period_start)(wd.ptr, start_ns);

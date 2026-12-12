@@ -262,6 +262,47 @@ pub(super) const fn can_skip_unchanged_before_acquire(
     surface_presented && !has_compositor && !gpu_lost
 }
 
+/// Hardened post-step unchanged-frame predicate for Android's pre-acquire path.
+///
+/// Requires a presented, healthy, non-compositor surface, zero active animation
+/// (`!step_animating`), zero pending/just-completed async element shaders, zero stale runtime /
+/// pull-video / uncomposited-retained / busy-retained / dirty-shape / compositor-marker state,
+/// and a full `Presented::unchanged_surface` match (128-bit packed instance digest plus atlas,
+/// image, native-surface, shader, mask, blur, shadow, backdrop, and capture checks).
+///
+/// Note: `ACTION_DOWN` and sub-slop `ACTION_MOVE` hold `any_button_down() == true`, which
+/// bypasses `try_skip_idle_build` and advances `paint_count` even when `rt.instances` is
+/// bit-identical; `Presented::unchanged_surface` re-hashes `rt.instances` whenever
+/// `(build_gen, paint_count, loop_steps, len)` changes so real repaints never skip while
+/// visually identical touch-down / sub-slop frames do.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn android_frame_is_unchanged(
+    surface_presented: bool,
+    has_compositor: bool,
+    gpu_lost: bool,
+    step_animating: bool,
+    async_pipelines_pending: bool,
+    shader_statuses_changed: bool,
+    presented: Option<&crate::window::Presented>,
+    rt: &crate::runtime::RuntimeCore,
+    config: &wgpu::SurfaceConfiguration,
+    surface: crate::window::PresentedSurface,
+) -> bool {
+    can_skip_unchanged_before_acquire(surface_presented, has_compositor, gpu_lost)
+        && !step_animating
+        && !async_pipelines_pending
+        && !shader_statuses_changed
+        && !rt.stale()
+        && !rt.has_pull_video_surface()
+        && !rt.has_uncomposited_retained_frame()
+        && !rt.has_busy_retained_layers()
+        && !rt.has_dirty_versioned_shape()
+        && !rt.paint.has_compositor_markers()
+        && presented.is_some_and(|p| p.unchanged_surface(rt, config, surface, step_animating, None))
+}
+
 /// Converts a Choreographer `System.nanoTime() - frameTimeNanos` offset into an `Instant`
 /// anchored to `now`, returning `None` when `lag_nanos` is zero or outside sane vsync bounds.
 #[cfg(any(target_os = "android", test))]
@@ -331,6 +372,24 @@ pub(super) fn apply_alpha_config(
     Ok(())
 }
 
+/// Per-frame timing snapshot drained from [`AndroidSurface`] for ADPF reporting.
+#[cfg(target_os = "android")]
+pub(crate) struct AndroidFrameTiming {
+    pub(crate) wait_present_ns: u64,
+    pub(crate) submit_ns: u64,
+    pub(crate) armed_gpu_seq: Option<u64>,
+    completed_gpu: [(u64, u64); 4],
+    completed_gpu_len: usize,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidFrameTiming {
+    #[inline]
+    pub(crate) fn completed_gpu(&self) -> &[(u64, u64)] {
+        &self.completed_gpu[..self.completed_gpu_len]
+    }
+}
+
 #[cfg(target_os = "android")]
 struct AttachedSurface {
     surface: wgpu::Surface<'static>,
@@ -360,7 +419,9 @@ pub(crate) struct AndroidSurface {
     last_frame_skipped_unchanged: bool,
     wants_gpu_timing: bool,
     gpu_timer_seq: u64,
-    last_gpu_nanos: Option<u64>,
+    last_armed_gpu_seq: Option<u64>,
+    completed_gpu_samples: [(u64, u64); 4],
+    completed_gpu_len: usize,
     suspended: bool,
     surface_health: EmbedSurfaceHealth,
     last_submit_nanos: Arc<AtomicU64>,
@@ -418,7 +479,9 @@ impl AndroidSurface {
             last_frame_skipped_unchanged: false,
             wants_gpu_timing: false,
             gpu_timer_seq: 0,
-            last_gpu_nanos: None,
+            last_armed_gpu_seq: None,
+            completed_gpu_samples: [(0, 0); 4],
+            completed_gpu_len: 0,
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             surface_health: EmbedSurfaceHealth::default(),
             last_submit_nanos: Arc::new(AtomicU64::new(0)),
@@ -485,14 +548,17 @@ impl AndroidSurface {
     }
 
     /// Drains the last frame's `wait_present` duration, reads the latest `PresentWorker`
-    /// `encoder.finish() + queue.submit()` duration, and drains any newly completed GPU render-pass
-    /// timestamp duration in nanoseconds for ADPF reporting.
-    pub(crate) fn take_frame_timing_nanos(&mut self) -> (u64, u64, Option<u64>) {
-        (
-            std::mem::take(&mut self.last_wait_present_nanos),
-            self.last_submit_nanos.load(Ordering::Acquire),
-            self.last_gpu_nanos.take(),
-        )
+    /// `encoder.finish() + queue.submit()` duration, and returns this frame's armed GPU timestamp
+    /// `frame_seq` plus any completed `(frame_seq, gpu_ns)` samples harvested before drawing.
+    pub(crate) fn take_frame_timing_nanos(&mut self) -> AndroidFrameTiming {
+        let len = std::mem::take(&mut self.completed_gpu_len);
+        AndroidFrameTiming {
+            wait_present_ns: std::mem::take(&mut self.last_wait_present_nanos),
+            submit_ns: self.last_submit_nanos.load(Ordering::Acquire),
+            armed_gpu_seq: self.last_armed_gpu_seq.take(),
+            completed_gpu: self.completed_gpu_samples,
+            completed_gpu_len: len,
+        }
     }
 
     /// Enables or disables lightweight asynchronous GPU timestamp sampling (used when ADPF API 35+
@@ -579,7 +645,8 @@ impl AndroidSurface {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.surface_presented = false;
         self.invalidate_presented();
-        self.last_gpu_nanos = None;
+        self.last_armed_gpu_seq = None;
+        self.completed_gpu_len = 0;
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
         Ok((size, scale))
@@ -665,7 +732,8 @@ impl AndroidSurface {
         self.alpha = None;
         self.surface_presented = false;
         self.invalidate_presented();
-        self.last_gpu_nanos = None;
+        self.last_armed_gpu_seq = None;
+        self.completed_gpu_len = 0;
         self.suspended = true;
     }
 

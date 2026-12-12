@@ -54,10 +54,17 @@ pub(crate) fn frame_work_duration_nanos(
     combined.clamp(1, MAX_REPORTED_NANOS as u64) as i64
 }
 
+/// Capacity of the fixed-size ring pairing completed GPU timestamp samples back to their exact
+/// originating frame's `(frame_seq, work_period_start_ns, cpu_ns)` entry.
+pub(crate) const GPU_TIMING_RING_CAP: usize = 8;
+
 /// Bounded CPU/GPU work-duration sample for ADPF `reportActualWorkDuration` (API 33) and
 /// `AWorkDuration` + `reportActualWorkDuration2` (API 35+).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkDurationSample {
+    /// `CLOCK_MONOTONIC` start timestamp in nanoseconds (`> 0`) of the exact work period
+    /// described by this sample.
+    pub(crate) work_period_start_ns: i64,
     /// Combined end-to-end work duration in nanoseconds (`1..=MAX_REPORTED_NANOS`).
     pub(crate) total_ns: i64,
     /// CPU work duration in nanoseconds (`1..=MAX_REPORTED_NANOS`).
@@ -67,14 +74,17 @@ pub(crate) struct WorkDurationSample {
 }
 
 /// Builds a bounded [`WorkDurationSample`] combining UI CPU work, `PresentWorker` submit time,
-/// and optional measured GPU render-pass duration (`gpu_ns`) per NDK `performance_hint.h`.
+/// and optional measured GPU render-pass duration (`gpu_ns`) for a single frame starting at
+/// `work_period_start_ns` per NDK `performance_hint.h`.
 #[inline]
 pub(crate) fn frame_work_duration_sample(
+    work_period_start_ns: i64,
     draw_wall_ns: u64,
     wait_present_ns: u64,
     submit_ns: u64,
     gpu_ns: Option<u64>,
 ) -> WorkDurationSample {
+    let start_ns = work_period_start_ns.max(1);
     let ui_cpu = draw_wall_ns.saturating_sub(wait_present_ns);
     match gpu_ns.filter(|&g| g > 0) {
         Some(raw_gpu) => {
@@ -86,6 +96,7 @@ pub(crate) fn frame_work_duration_sample(
                 .max(cpu_u64.saturating_add(gpu_u64))
                 .clamp(1, MAX_REPORTED_NANOS as u64);
             WorkDurationSample {
+                work_period_start_ns: start_ns,
                 total_ns: total_u64 as i64,
                 cpu_ns: cpu_u64 as i64,
                 gpu_ns: gpu_u64 as i64,
@@ -93,8 +104,103 @@ pub(crate) fn frame_work_duration_sample(
         }
         None => {
             let cpu_ns = frame_work_duration_nanos(draw_wall_ns, wait_present_ns, submit_ns);
-            WorkDurationSample { total_ns: cpu_ns, cpu_ns, gpu_ns: 0 }
+            WorkDurationSample { work_period_start_ns: start_ns, total_ns: cpu_ns, cpu_ns, gpu_ns: 0 }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PendingFrameTiming {
+    occupied: bool,
+    frame_seq: u64,
+    work_period_start_ns: i64,
+    draw_wall_ns: u64,
+    cpu_ns: i64,
+    wait_present_ns: u64,
+    submit_ns: u64,
+}
+
+/// Fixed-capacity ring matching asynchronous GPU timestamp completions `(frame_seq, gpu_ns)` back
+/// to the exact frame that recorded them so an earlier frame's GPU time is never combined with a
+/// newer frame's CPU duration or start timestamp.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GpuTimingRing {
+    slots: [PendingFrameTiming; GPU_TIMING_RING_CAP],
+    next: usize,
+}
+
+impl GpuTimingRing {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [PendingFrameTiming {
+                occupied: false,
+                frame_seq: 0,
+                work_period_start_ns: 1,
+                draw_wall_ns: 0,
+                cpu_ns: 1,
+                wait_present_ns: 0,
+                submit_ns: 0,
+            }; GPU_TIMING_RING_CAP],
+            next: 0,
+        }
+    }
+
+    /// Records a drawn frame whose GPU timestamp query `frame_seq` is in flight. Returns a
+    /// CPU-only fallback sample if recording evicts an older uncompleted slot so no frame is lost.
+    pub(crate) fn record(
+        &mut self,
+        frame_seq: u64,
+        work_period_start_ns: i64,
+        draw_wall_ns: u64,
+        wait_present_ns: u64,
+        submit_ns: u64,
+    ) -> Option<WorkDurationSample> {
+        let evicted = self.slots[self.next];
+        let fallback = evicted.occupied.then_some(WorkDurationSample {
+            work_period_start_ns: evicted.work_period_start_ns,
+            total_ns: evicted.cpu_ns,
+            cpu_ns: evicted.cpu_ns,
+            gpu_ns: 0,
+        });
+        let cpu_ns = frame_work_duration_nanos(draw_wall_ns, wait_present_ns, submit_ns);
+        self.slots[self.next] = PendingFrameTiming {
+            occupied: true,
+            frame_seq,
+            work_period_start_ns: work_period_start_ns.max(1),
+            draw_wall_ns,
+            cpu_ns,
+            wait_present_ns,
+            submit_ns,
+        };
+        self.next = (self.next + 1) % GPU_TIMING_RING_CAP;
+        fallback
+    }
+
+    /// Pairs a completed GPU timestamp sample `(frame_seq, gpu_ns)` with its exact recorded frame
+    /// entry, consuming the slot so each frame is reported at most once.
+    pub(crate) fn take_matched(&mut self, frame_seq: u64, gpu_ns: u64) -> Option<WorkDurationSample> {
+        if gpu_ns == 0 {
+            return None;
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.occupied && s.frame_seq == frame_seq)?;
+        slot.occupied = false;
+        Some(frame_work_duration_sample(
+            slot.work_period_start_ns,
+            slot.draw_wall_ns,
+            slot.wait_present_ns,
+            slot.submit_ns,
+            Some(gpu_ns),
+        ))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for slot in &mut self.slots {
+            slot.occupied = false;
+        }
+        self.next = 0;
     }
 }
 
@@ -225,6 +331,7 @@ pub(crate) struct PerfHintTracker {
     last_wake_boost: Option<Instant>,
     last_gesture_boost: Option<Instant>,
     last_spike_boost: Option<Instant>,
+    gpu_ring: GpuTimingRing,
 }
 
 impl Default for PerfHintTracker {
@@ -245,6 +352,7 @@ impl PerfHintTracker {
             last_wake_boost: None,
             last_gesture_boost: None,
             last_spike_boost: None,
+            gpu_ring: GpuTimingRing::new(),
         }
     }
 
@@ -390,9 +498,11 @@ impl PerfHintTracker {
         fx
     }
 
-    /// Called after a frame finishes; updates the thread set if `PresentWorker` just spawned and
-    /// reports the combined actual CPU/GPU work duration to ADPF. Skips reporting completely when
-    /// `drew == false` so unchanged frames never poison PowerHAL's PID loop downward.
+    /// Called after a frame finishes; updates the thread set if `PresentWorker` just spawned,
+    /// pairs any completed asynchronous GPU timestamps `(frame_seq, gpu_ns)` back to their exact
+    /// originating frame's `(work_period_start_ns, cpu_ns)`, and reports CPU-only durations
+    /// immediately when no GPU timestamp query was armed for this frame. Skips reporting completely
+    /// when `drew == false` so unchanged frames never poison PowerHAL's PID loop downward.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_frame_complete(
         &mut self,
@@ -400,10 +510,12 @@ impl PerfHintTracker {
         drew: bool,
         ui_tid: i32,
         present_tid: Option<i32>,
+        work_period_start_ns: i64,
         draw_wall_ns: u64,
         wait_present_ns: u64,
         submit_ns: u64,
-        gpu_ns: Option<u64>,
+        armed_gpu_seq: Option<u64>,
+        completed_gpu: &[(u64, u64)],
     ) -> Effects<PerfHintAction> {
         let mut fx = Effects::none();
         if !drew {
@@ -413,8 +525,31 @@ impl PerfHintTracker {
             return fx;
         }
         self.last_activity = Some(now);
-        let sample = frame_work_duration_sample(draw_wall_ns, wait_present_ns, submit_ns, gpu_ns);
-        fx.push(PerfHintAction::ReportWorkDuration(sample));
+        for &(done_seq, gpu_ns) in completed_gpu {
+            if let Some(matched) = self.gpu_ring.take_matched(done_seq, gpu_ns) {
+                fx.push(PerfHintAction::ReportWorkDuration(matched));
+            }
+        }
+        if let Some(seq) = armed_gpu_seq {
+            if let Some(evicted) = self.gpu_ring.record(
+                seq,
+                work_period_start_ns,
+                draw_wall_ns,
+                wait_present_ns,
+                submit_ns,
+            ) {
+                fx.push(PerfHintAction::ReportWorkDuration(evicted));
+            }
+        } else {
+            let sample = frame_work_duration_sample(
+                work_period_start_ns,
+                draw_wall_ns,
+                wait_present_ns,
+                submit_ns,
+                None,
+            );
+            fx.push(PerfHintAction::ReportWorkDuration(sample));
+        }
         fx
     }
 
@@ -425,6 +560,7 @@ impl PerfHintTracker {
         self.last_wake_boost = None;
         self.last_gesture_boost = None;
         self.last_spike_boost = None;
+        self.gpu_ring.clear();
         self.tids = [0; 2];
         self.tid_count = 0;
         if self.active {

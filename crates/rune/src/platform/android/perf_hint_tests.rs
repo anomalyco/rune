@@ -2,11 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::perf_hint::{
-    DEFAULT_TARGET_NANOS, IDLE_WAKE_THRESHOLD, MAX_REPORTED_NANOS, MAX_TARGET_NANOS,
-    MIN_RESET_INTERVAL, MIN_TARGET_NANOS, PerfHintAction, PerfHintTracker, SessionCreateApi,
-    WorkDurationApi, WorkDurationSample, WorkloadHintApi, frame_work_duration_nanos,
-    frame_work_duration_sample, select_create_api, select_increase_api, select_report_api,
-    select_spike_api, target_duration_nanos_from_hz,
+    DEFAULT_TARGET_NANOS, GPU_TIMING_RING_CAP, GpuTimingRing, IDLE_WAKE_THRESHOLD,
+    MAX_REPORTED_NANOS, MAX_TARGET_NANOS, MIN_RESET_INTERVAL, MIN_TARGET_NANOS, PerfHintAction,
+    PerfHintTracker, SessionCreateApi, WorkDurationApi, WorkDurationSample, WorkloadHintApi,
+    frame_work_duration_nanos, frame_work_duration_sample, select_create_api, select_increase_api,
+    select_report_api, select_spike_api, target_duration_nanos_from_hz,
 };
 use super::stack::PageStack;
 use crate::{App, AppSpec, ScrollSpec, TouchPhase, WindowSpec, col, el};
@@ -41,32 +41,152 @@ fn frame_work_duration_combines_ui_and_present_without_double_counting_wait_pres
 fn frame_work_duration_sample_folds_optional_gpu_duration_and_bounds() {
     // Without GPU timing (None or Some(0)), gpu_ns is 0 and total/cpu match legacy folding.
     assert_eq!(
-        frame_work_duration_sample(3_000_000, 0, 1_500_000, None),
-        WorkDurationSample { total_ns: 4_500_000, cpu_ns: 4_500_000, gpu_ns: 0 },
+        frame_work_duration_sample(100, 3_000_000, 0, 1_500_000, None),
+        WorkDurationSample { work_period_start_ns: 100, total_ns: 4_500_000, cpu_ns: 4_500_000, gpu_ns: 0 },
     );
     assert_eq!(
-        frame_work_duration_sample(3_000_000, 0, 1_500_000, Some(0)),
-        WorkDurationSample { total_ns: 4_500_000, cpu_ns: 4_500_000, gpu_ns: 0 },
+        frame_work_duration_sample(0, 3_000_000, 0, 1_500_000, Some(0)),
+        WorkDurationSample { work_period_start_ns: 1, total_ns: 4_500_000, cpu_ns: 4_500_000, gpu_ns: 0 },
     );
     // With measured GPU time (4 ms) alongside UI CPU (3 ms) + submit (1 ms): total = 8 ms, cpu = 4 ms, gpu = 4 ms.
     assert_eq!(
-        frame_work_duration_sample(3_000_000, 0, 1_000_000, Some(4_000_000)),
-        WorkDurationSample { total_ns: 8_000_000, cpu_ns: 4_000_000, gpu_ns: 4_000_000 },
+        frame_work_duration_sample(500, 3_000_000, 0, 1_000_000, Some(4_000_000)),
+        WorkDurationSample { work_period_start_ns: 500, total_ns: 8_000_000, cpu_ns: 4_000_000, gpu_ns: 4_000_000 },
     );
     // Backpressured wall time (14 ms, 10 ms wait_present, 1 ms submit) + 2 ms GPU: cpu = 5 ms, gpu = 2 ms, total = 14 ms.
     assert_eq!(
-        frame_work_duration_sample(14_000_000, 10_000_000, 1_000_000, Some(2_000_000)),
-        WorkDurationSample { total_ns: 14_000_000, cpu_ns: 5_000_000, gpu_ns: 2_000_000 },
+        frame_work_duration_sample(900, 14_000_000, 10_000_000, 1_000_000, Some(2_000_000)),
+        WorkDurationSample { work_period_start_ns: 900, total_ns: 14_000_000, cpu_ns: 5_000_000, gpu_ns: 2_000_000 },
     );
     // Extreme GPU timing clamps cleanly to MAX_REPORTED_NANOS.
     assert_eq!(
-        frame_work_duration_sample(2_000_000, 0, 1_000_000, Some(5_000_000_000)),
+        frame_work_duration_sample(1200, 2_000_000, 0, 1_000_000, Some(5_000_000_000)),
         WorkDurationSample {
+            work_period_start_ns: 1200,
             total_ns: MAX_REPORTED_NANOS,
             cpu_ns: 3_000_000,
             gpu_ns: MAX_REPORTED_NANOS,
         },
     );
+}
+
+#[test]
+fn gpu_timing_ring_matches_frame_seq_to_exact_originating_frame_and_evicts_cleanly() {
+    let t0 = crate::time::now();
+    let mut tracker = PerfHintTracker::new();
+    let _ = tracker.on_gesture_wake(t0, 101, Some(202));
+
+    // Frame 0 (seq=0, start=1_000_000_000, cpu=3 ms) and Frame 1 (seq=1, start=1_008_000_000, cpu=5 ms)
+    // arm GPU timestamps; no completions yet so neither mis-attributes a stale GPU sample.
+    assert!(
+        tracker
+            .on_frame_complete(t0 + Duration::from_millis(3), true, 101, Some(202), 1_000_000_000, 2_000_000, 0, 1_000_000, Some(0), &[])
+            .is_empty()
+    );
+    assert!(
+        tracker
+            .on_frame_complete(t0 + Duration::from_millis(13), true, 101, Some(202), 1_008_000_000, 4_000_000, 0, 1_000_000, Some(1), &[])
+            .is_empty()
+    );
+
+    // Frame 2 (seq=2, start=1_016_000_000, cpu=2 ms) harvests GPU completion for seq=0 (4 ms):
+    // MUST pair with Frame 0's exact start timestamp (1_000_000_000) and CPU (3 ms), NOT Frame 2's!
+    let f2_fx: Vec<_> = tracker
+        .on_frame_complete(
+            t0 + Duration::from_millis(18),
+            true,
+            101,
+            Some(202),
+            1_016_000_000,
+            1_500_000,
+            0,
+            500_000,
+            Some(2),
+            &[(0, 4_000_000)],
+        )
+        .into_iter()
+        .collect();
+    assert_eq!(
+        f2_fx,
+        vec![PerfHintAction::ReportWorkDuration(WorkDurationSample {
+            work_period_start_ns: 1_000_000_000,
+            total_ns: 7_000_000,
+            cpu_ns: 3_000_000,
+            gpu_ns: 4_000_000,
+        })],
+    );
+
+    // Frame 3 harvests seq=1 (6 ms), a duplicate seq=0 (ignored), and unknown seq=99 (ignored):
+    // MUST emit only Frame 1's exact (start=1_008_000_000, cpu=5 ms, gpu=6 ms, total=11 ms).
+    let f3_fx: Vec<_> = tracker
+        .on_frame_complete(
+            t0 + Duration::from_millis(25),
+            true,
+            101,
+            Some(202),
+            1_024_000_000,
+            1_000_000,
+            0,
+            0,
+            Some(3),
+            &[(0, 9_000_000), (1, 6_000_000), (99, 3_000_000)],
+        )
+        .into_iter()
+        .collect();
+    assert_eq!(
+        f3_fx,
+        vec![PerfHintAction::ReportWorkDuration(WorkDurationSample {
+            work_period_start_ns: 1_008_000_000,
+            total_ns: 11_000_000,
+            cpu_ns: 5_000_000,
+            gpu_ns: 6_000_000,
+        })],
+    );
+
+    // Suspend clears the ring so stale pre-suspend GPU completions never match after resume.
+    let _ = tracker.on_suspend();
+    let _ = tracker.on_gesture_wake(t0 + Duration::from_secs(2), 101, Some(202));
+    let post_resume: Vec<_> = tracker
+        .on_frame_complete(
+            t0 + Duration::from_secs(2) + Duration::from_millis(4),
+            true,
+            101,
+            Some(202),
+            3_000_000_000,
+            2_000_000,
+            0,
+            500_000,
+            None,
+            &[(2, 4_000_000), (3, 4_000_000)],
+        )
+        .into_iter()
+        .collect();
+    assert_eq!(
+        post_resume,
+        vec![PerfHintAction::ReportWorkDuration(WorkDurationSample {
+            work_period_start_ns: 3_000_000_000,
+            total_ns: 2_500_000,
+            cpu_ns: 2_500_000,
+            gpu_ns: 0,
+        })],
+    );
+
+    // Direct ring eviction test: overwriting an uncompleted slot returns a CPU-only fallback.
+    let mut ring = GpuTimingRing::new();
+    for i in 0..GPU_TIMING_RING_CAP {
+        assert_eq!(ring.record(i as u64, (i as i64 + 1) * 1_000, 2_000_000, 0, 500_000), None);
+    }
+    let evicted = ring.record(GPU_TIMING_RING_CAP as u64, 99_000, 3_000_000, 0, 0);
+    assert_eq!(
+        evicted,
+        Some(WorkDurationSample {
+            work_period_start_ns: 1_000,
+            total_ns: 2_500_000,
+            cpu_ns: 2_500_000,
+            gpu_ns: 0,
+        })
+    );
+    assert_eq!(ring.take_matched(0, 4_000_000), None, "evicted seq 0 must not match later");
 }
 
 #[test]
@@ -97,17 +217,19 @@ fn gesture_wake_after_idle_opens_session_boosts_workload_and_deduplicates_with_f
         .collect();
     assert!(start_fx.is_empty());
 
-    // Frame completes after PresentWorker spawns (TID 202): updates threads and reports duration.
+    // Frame completes after PresentWorker spawns (TID 202): updates threads and reports CPU-only duration.
     let done_fx: Vec<_> = tracker
         .on_frame_complete(
             t0 + Duration::from_millis(7),
             true,
             101,
             Some(202),
+            10_000_000,
             3_000_000,
             0,
             1_500_000,
-            Some(2_000_000),
+            None,
+            &[],
         )
         .into_iter()
         .collect();
@@ -116,9 +238,10 @@ fn gesture_wake_after_idle_opens_session_boosts_workload_and_deduplicates_with_f
         vec![
             PerfHintAction::SetThreads { tids: [101, 202], count: 2 },
             PerfHintAction::ReportWorkDuration(WorkDurationSample {
-                total_ns: 6_500_000,
+                work_period_start_ns: 10_000_000,
+                total_ns: 4_500_000,
                 cpu_ns: 4_500_000,
-                gpu_ns: 2_000_000,
+                gpu_ns: 0,
             }),
         ],
     );
@@ -132,16 +255,19 @@ fn gesture_wake_after_idle_opens_session_boosts_workload_and_deduplicates_with_f
             true,
             101,
             Some(202),
+            26_000_000,
             2_500_000,
             0,
             1_000_000,
             None,
+            &[],
         )
         .into_iter()
         .collect();
     assert_eq!(
         next_fx,
         vec![PerfHintAction::ReportWorkDuration(WorkDurationSample {
+            work_period_start_ns: 26_000_000,
             total_ns: 3_500_000,
             cpu_ns: 3_500_000,
             gpu_ns: 0,
@@ -168,7 +294,7 @@ fn gesture_wake_after_idle_opens_session_boosts_workload_and_deduplicates_with_f
     // Undrawn frame reports nothing.
     assert!(
         tracker
-            .on_frame_complete(t_after_idle, false, 101, Some(202), 1_000_000, 0, 0, None)
+            .on_frame_complete(t_after_idle, false, 101, Some(202), 50_000_000, 1_000_000, 0, 0, None, &[])
             .is_empty()
     );
 
@@ -212,7 +338,7 @@ fn pan_or_transition_gesture_start_is_not_suppressed_by_action_down_wake_and_rat
     // 2. Unchanged ACTION_DOWN frame skips draw and reports nothing to ADPF.
     assert!(
         tracker
-            .on_frame_complete(t0 + Duration::from_millis(6), false, 101, Some(202), 1_200_000, 0, 0, None)
+            .on_frame_complete(t0 + Duration::from_millis(6), false, 101, Some(202), 1_000, 1_200_000, 0, 0, None, &[])
             .is_empty()
     );
 
@@ -311,7 +437,7 @@ fn unavailable_session_never_retries_open_on_subsequent_frames_or_touches() {
     assert!(tracker.on_frame_start(t0 + Duration::from_millis(8), 101, Some(202)).is_empty());
     assert!(
         tracker
-            .on_frame_complete(t0 + Duration::from_millis(12), true, 101, Some(202), 3_000_000, 0, 1_000_000, None)
+            .on_frame_complete(t0 + Duration::from_millis(12), true, 101, Some(202), 1_000, 3_000_000, 0, 1_000_000, None, &[])
             .is_empty()
     );
     assert!(tracker.on_gesture_wake(t0 + Duration::from_secs(2), 101, Some(202)).is_empty());

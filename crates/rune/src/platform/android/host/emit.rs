@@ -476,15 +476,16 @@ pub(super) fn dispatch_with_target(
                             && outcome.drew
                         {
                             let draw_wall_ns = frame_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                            let (wait_present_ns, submit_ns, gpu_ns) = surface.take_frame_timing_nanos();
+                            let timing = surface.take_frame_timing_nanos();
                             host.perf_hint.on_frame_complete(
                                 crate::time::now(),
                                 true,
                                 surface.present_worker_tid(),
                                 draw_wall_ns,
-                                wait_present_ns,
-                                submit_ns,
-                                gpu_ns,
+                                timing.wait_present_ns,
+                                timing.submit_ns,
+                                timing.armed_gpu_seq,
+                                timing.completed_gpu(),
                             );
                         }
                         res

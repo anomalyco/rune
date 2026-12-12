@@ -15,8 +15,8 @@ use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
 use super::{
-    AcquireOutcome, AndroidSurface, acquire_guarded, can_offload_surface_present,
-    can_skip_unchanged_before_acquire,
+    AcquireOutcome, AndroidSurface, acquire_guarded, android_frame_is_unchanged,
+    can_offload_surface_present, can_skip_unchanged_before_acquire,
 };
 
 struct PreparedPageFrame {
@@ -45,6 +45,8 @@ impl AndroidSurface {
     ) -> EmbedFrame {
         self.last_wait_present_nanos = 0;
         self.last_frame_skipped_unchanged = false;
+        self.last_armed_gpu_seq = None;
+        self.completed_gpu_len = 0;
         let mut draw = PageDraw { surface: self, renderer, damage, clock, compositor, rt, capture_sink };
         embed_frame::run_embed_frame_at(&mut draw, target).into()
     }
@@ -135,12 +137,18 @@ impl AndroidSurface {
                 self.gpu.is_lost(),
                 mode,
             );
-            if let Some(sample) = completed.iter().last() {
-                self.last_gpu_nanos = Some(u64::from(sample.gpu_us).saturating_mul(1_000));
+            for sample in completed.iter() {
+                if self.completed_gpu_len < self.completed_gpu_samples.len() {
+                    let gpu_ns = u64::from(sample.gpu_us).saturating_mul(1_000);
+                    self.completed_gpu_samples[self.completed_gpu_len] = (sample.frame_seq, gpu_ns);
+                    self.completed_gpu_len += 1;
+                }
             }
             let seq = self.gpu_timer_seq;
             self.gpu_timer_seq = seq.wrapping_add(1);
-            let _ = renderer.begin_gpu_timer(&self.gpu.device, &self.gpu.queue, seq, false);
+            if renderer.begin_gpu_timer(&self.gpu.device, &self.gpu.queue, seq, false) {
+                self.last_armed_gpu_seq = Some(seq);
+            }
         }
         #[cfg(feature = "media")]
         let mut pre_surface_revs = Vec::new();
@@ -233,25 +241,34 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
             self.surface.gpu.is_lost(),
         )
     }
-    fn is_unchanged(&mut self, _info: &StepInfo) -> bool {
-        if !can_skip_unchanged_before_acquire(
-            self.surface.surface_presented,
-            self.compositor.is_some(),
-            self.surface.gpu.is_lost(),
-        ) || self.rt.core().has_pull_video_surface()
-        {
-            return false;
-        }
-        let unchanged = match (&self.surface.surface, &self.surface.presented) {
-            (Some(attached), Some(presented)) => {
+    fn is_unchanged(&mut self, info: &StepInfo) -> bool {
+        let shader_statuses_changed = host_step::flush_element_shader_statuses(
+            self.renderer,
+            &self.surface.gpu,
+            self.rt.core_mut(),
+        );
+        let async_pipelines_pending = self.renderer.async_pipelines_pending();
+        let unchanged = match &self.surface.surface {
+            Some(attached) => {
                 let ps = PresentedSurface {
                     swap: crate::window::surface_generation(&attached.surface),
                     has_alpha: self.surface.alpha.is_some(),
                     corners: 0.0,
                 };
-                presented.unchanged_tick_surface(self.rt.core(), &attached.config, ps)
+                android_frame_is_unchanged(
+                    self.surface.surface_presented,
+                    self.compositor.is_some(),
+                    self.surface.gpu.is_lost(),
+                    info.animating,
+                    async_pipelines_pending,
+                    shader_statuses_changed,
+                    self.surface.presented.as_ref(),
+                    self.rt.core(),
+                    &attached.config,
+                    ps,
+                )
             }
-            _ => false,
+            None => false,
         };
         if unchanged {
             self.surface.last_frame_skipped_unchanged = true;
