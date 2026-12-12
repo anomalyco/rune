@@ -237,19 +237,19 @@ impl Measurement<'_> {
                 .as_ref()
                 .is_some_and(|c| c.flags.has(crate::el::ElFlags::HAS_VIRTUAL))
         });
-        let mut checkpoint = (any_plan_has_virtual
-            || !self.virtuals.is_empty()
-            || !self.virtual_items.is_empty())
-        .then(|| VirtualSpliceCheckpoint::capture(&self, &plans));
+        let any_dirty_virtual = any_plan_has_virtual
+            || self.virtuals.keys().any(|p| plans.iter().any(|plan| path_eq_or_under(p, &plan.path)))
+            || self.virtual_items.keys().any(|p| plans.iter().any(|plan| path_eq_or_under(p, &plan.path)));
+        self.splice_undo = (any_dirty_virtual || !self.virtual_culled.is_empty())
+            .then(|| VirtualSpliceCheckpoint::capture(&self, &plans));
 
-        // Anchor scrolled virtual lists while `self.nodes` still holds live scroll viewports, so
-        // exterior untouched lists keep their anchor and interior lists overwrite `v.anchor` in
-        // `window()` before key/extent updates for exact `anchor_delta()` compensation.
-        if !self.virtuals.is_empty() {
-            self.anchor_virtuals();
+        // Anchor only virtual lists under dirty plans while `self.nodes` still holds live scroll
+        // viewports, leaving exterior untouched lists completely unmutated.
+        if any_dirty_virtual && !self.virtuals.is_empty() {
+            self.anchor_virtuals_matching(|p| plans.iter().any(|plan| path_eq_or_under(p, &plan.path)));
         }
         // Clear stale culled virtual row paths from prior commits before windowing/splicing
-        // (matching `measure.rs`, `relayout/measure.rs`, and `remount.rs`).
+        // (saved in `splice_undo` for atomic rollback on fallback or discard).
         self.virtual_culled.clear();
 
         if any_plan_has_virtual {
@@ -261,7 +261,7 @@ impl Measurement<'_> {
                     Ok(res) => res,
                     Err(payload) => {
                         drop((memo_guard, view_time));
-                        if let Some(cp) = checkpoint.take() {
+                        if let Some(cp) = self.splice_undo.take() {
                             cp.rollback_measurement(&mut self);
                         }
                         self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), None, payload);
@@ -277,7 +277,7 @@ impl Measurement<'_> {
                 let (memo, _) = memo_guard.finish();
                 drop(view_time);
                 *self.memo = memo;
-                if let Some(cp) = checkpoint.take() {
+                if let Some(cp) = self.splice_undo.take() {
                     cp.rollback_measurement(&mut self);
                 }
                 self.retained.note_fallback(reason);
@@ -547,7 +547,7 @@ impl Measurement<'_> {
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             *self.layout = taffy;
-            if let Some(cp) = checkpoint.take() {
+            if let Some(cp) = self.splice_undo.take() {
                 cp.rollback_measurement(&mut self);
             }
             self.retained.note_fallback(reason);
@@ -608,11 +608,10 @@ impl Measurement<'_> {
             });
         }
         if bounds_ok && (!self.virtuals.is_empty() || !self.virtual_items.is_empty()) {
-            if self.measure_virtuals(&nodes, tx.commit.pins_bottom(), Some(tx))
-                || self.windows_move_excluding(&nodes, |p| {
-                    plans.iter().any(|plan| path_eq_or_under(p, &plan.path))
-                })
-            {
+            let in_dirty = |p: &str| plans.iter().any(|plan| path_eq_or_under(p, &plan.path));
+            let dirty_retry = any_dirty_virtual
+                && self.measure_virtuals_matching(&nodes, tx.commit.pins_bottom(), Some(tx), in_dirty);
+            if dirty_retry || self.windows_move_excluding(&nodes, in_dirty) {
                 bounds_ok = false;
             }
         }
@@ -634,7 +633,7 @@ impl Measurement<'_> {
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             *self.layout = layout;
-            if let Some(cp) = checkpoint.take() {
+            if let Some(cp) = self.splice_undo.take() {
                 cp.rollback_measurement(&mut self);
             }
             self.retained
@@ -689,7 +688,7 @@ impl Measurement<'_> {
             root_authored_height: None,
             retained_rebuilt,
             retained_window_reads,
-            virtual_splice_rollback: checkpoint.map(Box::new),
+            virtual_splice_rollback: self.splice_undo.take().map(Box::new),
             #[cfg(debug_assertions)]
             retained_snapshots,
         })

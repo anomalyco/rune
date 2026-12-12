@@ -146,6 +146,43 @@ impl StampSlot {
     }
 
     #[inline]
+    pub(in crate::el::virtual_list) fn would_skip(
+        &self,
+        heights_id: NonZeroU64,
+        key: KnownHeightsKey,
+        item_count: usize,
+        grid_cols: usize,
+        same_keys: bool,
+        allow_unchanged_skip: bool,
+    ) -> bool {
+        same_keys
+            && self.stamp.as_ref().is_some_and(|stamp| {
+                stamp.item_count == item_count
+                    && stamp.env_and_shape_match(key, grid_cols)
+                    && stamp.version == key.version
+                    && (key.version.is_some()
+                        || (allow_unchanged_skip && stamp.heights_id == heights_id))
+            })
+    }
+
+    #[inline]
+    pub(in crate::el::virtual_list) fn would_suffix(
+        &self,
+        start: usize,
+        key: KnownHeightsKey,
+        grid_cols: usize,
+    ) -> bool {
+        grid_cols == 0
+            && key.version.is_some()
+            && self.stamp.as_ref().is_some_and(|s| {
+                s.version == key.version
+                    && s.item_count == start
+                    && s.suffix_reads.len() < MAX_SUFFIX_READS
+                    && s.env_and_shape_match(key, 0)
+            })
+    }
+
+    #[inline]
     pub(in crate::el::virtual_list) fn try_skip(
         &mut self,
         heights_id: NonZeroU64,

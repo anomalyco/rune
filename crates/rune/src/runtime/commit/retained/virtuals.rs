@@ -4,6 +4,7 @@
 use taffy::style::{Display, FlexDirection, FlexWrap};
 
 use crate::el::ElFlags;
+use crate::el::virtual_list::{VirtualList, VirtualListUndo};
 use crate::memo::retained::RetainedFallbackReason;
 use crate::runtime::commit::path::node_path;
 
@@ -13,21 +14,23 @@ use super::*;
 /// Pre-splice snapshot of virtual-list and scroll state mutated by interior virtual windowing
 /// and `measure_virtuals`, so both in-pass fallbacks and `CommitState::discard_measured`
 /// restore exact pre-splice state before full `Rebuild` runs.
+///
+/// Dirty `VirtualList` entries start as `O(visible)` [`VirtualListUndo::Delta`] journals and
+/// only promote to a full clone lazily before an `O(total_rows)` destructive mutation.
 pub(in crate::runtime) struct VirtualSpliceCheckpoint {
     dirty_prefixes: Vec<String>,
-    saved_virtuals: Vec<(String, crate::el::virtual_list::VirtualList)>,
-    exterior_anchors: Vec<(String, Option<(String, f64)>)>,
+    saved_virtuals: HashMap<String, VirtualListUndo>,
     saved_recent: Option<parked_virtuals::RecentVirtuals>,
     saved_items: Vec<(String, virtual_items::ItemContainer)>,
     saved_scrolls: HashMap<NodeId, ScrollState>,
     saved_touch_scroll: Option<scroll_touch::TouchScroll>,
     saved_resize_proportions: measure::ResizeProportions,
     saved_virtual_inputs: Vec<(String, Box<InputSpec>)>,
+    saved_virtual_culled: HashSet<String>,
 }
 
 impl VirtualSpliceCheckpoint {
-    /// Captures all pre-splice virtual and scroll state that windowing or `measure_virtuals`
-    /// may mutate for dirty `plans`.
+    /// Captures all pre-splice virtual and scroll state for dirty `plans` in `O(visible)`.
     pub(super) fn capture(m: &Measurement<'_>, plans: &[SplicePlan]) -> Self {
         let dirty_prefixes: Vec<String> = plans.iter().map(|p| p.path.clone()).collect();
         let is_dirty = |path: &str| {
@@ -36,13 +39,10 @@ impl VirtualSpliceCheckpoint {
                 .any(|prefix| path_eq_or_under(path, prefix))
         };
 
-        let mut saved_virtuals = Vec::new();
-        let mut exterior_anchors = Vec::new();
+        let mut saved_virtuals = HashMap::default();
         for (path, v) in m.virtuals.iter() {
             if is_dirty(path) {
-                saved_virtuals.push((path.clone(), v.clone()));
-            } else {
-                exterior_anchors.push((path.clone(), v.anchor.clone()));
+                saved_virtuals.insert(path.clone(), VirtualListUndo::capture(v));
             }
         }
         let saved_recent = m.recent_virtuals.snapshot_if_any_under(is_dirty);
@@ -57,13 +57,50 @@ impl VirtualSpliceCheckpoint {
         Self {
             dirty_prefixes,
             saved_virtuals,
-            exterior_anchors,
             saved_recent,
             saved_items,
             saved_scrolls: m.scrolls.clone(),
             saved_touch_scroll: *m.touch_scroll,
             saved_resize_proportions: m.resize_proportions.clone(),
             saved_virtual_inputs,
+            saved_virtual_culled: m.virtual_culled.clone(),
+        }
+    }
+
+    /// Promotes `path`'s rollback entry from `Delta` to a full pre-splice clone immediately
+    /// before an `O(total_rows)` destructive mutation runs on `v`.
+    #[inline]
+    pub(in crate::runtime::commit) fn promote_full(&mut self, path: &str, v: &VirtualList) {
+        if let Some(undo) = self.saved_virtuals.get_mut(path) {
+            undo.promote_full(v);
+        }
+    }
+
+    /// Records the pre-splice measured height & explicit extent of mounted row `row` while in
+    /// `Delta` mode (`O(1)` per visible row).
+    #[inline]
+    pub(in crate::runtime::commit) fn record_measured_row(
+        &mut self,
+        path: &str,
+        v: &VirtualList,
+        row: usize,
+    ) {
+        if let Some(undo) = self.saved_virtuals.get_mut(path) {
+            undo.record_measured_row(v, row);
+        }
+    }
+
+    /// Records the pre-splice `row_no_anchor[index]` bit before mutating it while in `Delta` mode.
+    #[inline]
+    pub(in crate::runtime::commit) fn record_no_anchor(
+        &mut self,
+        path: &str,
+        v: &VirtualList,
+        index: usize,
+        next: bool,
+    ) {
+        if let Some(undo) = self.saved_virtuals.get_mut(path) {
+            undo.record_no_anchor(v, index, next);
         }
     }
 
@@ -71,7 +108,7 @@ impl VirtualSpliceCheckpoint {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn rollback(
         self,
-        virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
+        virtuals: &mut HashMap<String, VirtualList>,
         recent_virtuals: &mut parked_virtuals::RecentVirtuals,
         virtual_items: &mut virtual_items::VirtualItemsState,
         scrolls: &mut HashMap<NodeId, ScrollState>,
@@ -87,13 +124,12 @@ impl VirtualSpliceCheckpoint {
                 .any(|prefix| path_eq_or_under(path, prefix))
         };
 
-        virtuals.retain(|path, _| !is_dirty(path));
-        for (path, list) in self.saved_virtuals {
-            virtuals.insert(path, list);
-        }
-        for (path, anchor) in self.exterior_anchors {
+        virtuals.retain(|path, _| !is_dirty(path) || self.saved_virtuals.contains_key(path));
+        for (path, undo) in self.saved_virtuals {
             if let Some(v) = virtuals.get_mut(&path) {
-                v.anchor = anchor;
+                undo.restore(v);
+            } else if let VirtualListUndo::Full(orig) = undo {
+                virtuals.insert(path, orig);
             }
         }
         if let Some(recent) = self.saved_recent {
@@ -107,7 +143,7 @@ impl VirtualSpliceCheckpoint {
         for (path, input) in self.saved_virtual_inputs {
             virtual_inputs.insert(path, input);
         }
-        virtual_culled.clear();
+        *virtual_culled = self.saved_virtual_culled;
     }
 
     /// Rolls back pre-splice virtual and scroll state directly on an active [`Measurement`].
@@ -138,9 +174,29 @@ struct SpineWindowCtx {
     flow: crate::el::Flow,
 }
 
+/// Whether `n` carries a `live_width` or `live_height` binding whose Taffy style was substituted
+/// after `window_tree` ran on the last `Rebuild` (so committed Taffy style may differ from the
+/// authored style `window_tree` sees on `Rebuild`).
+#[inline]
+fn node_has_live_size(n: &Node) -> bool {
+    n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
+        r.live.iter().any(|b| {
+            matches!(
+                b.property,
+                crate::live::Property::Width | crate::live::Property::Height
+            )
+        })
+    })
+}
+
 /// Walks the committed ancestor spine `0 -> ... -> container_idx` in `nodes` + `layout` to
 /// reconstruct the exact `window_tree` context (`bounds_xy`, inherited focus/selection/secure
 /// flags, selection group, and `Flow`) that full `Rebuild` passes to `plan.child`.
+///
+/// Fails closed with `UnsupportedSubtree` when any spine ancestor or flex sibling carries
+/// `live_width`/`live_height`, or when a spine ancestor scrolls horizontally (whose children
+/// underwent `apply_scroll_x_child` post-`window_tree` style rewrites), preserving bit-exact
+/// `KnownHeightsKey` parity with full `Rebuild`.
 fn reconstruct_spine_ctx(
     nodes: &[Node],
     layout: &LayoutEngine,
@@ -148,7 +204,7 @@ fn reconstruct_spine_ctx(
     content_sizing: crate::ContentSizing,
     container_idx: usize,
     child: &El,
-) -> SpineWindowCtx {
+) -> Result<SpineWindowCtx, RetainedFallbackReason> {
     let mut spine = Vec::new();
     let mut cur = Some(container_idx);
     while let Some(idx) = cur {
@@ -173,6 +229,9 @@ fn reconstruct_spine_ctx(
 
     for (step, &idx) in spine.iter().enumerate() {
         let node = &nodes[idx];
+        if node_has_live_size(node) {
+            return Err(RetainedFallbackReason::UnsupportedSubtree);
+        }
         disabled |= node.focus.disabled;
         if node.selection_group() {
             group = Some(node.path.as_str().to_owned());
@@ -186,8 +245,10 @@ fn reconstruct_spine_ctx(
             let next_style = layout.style(nodes[next_idx].taffy);
             let scrolls_x = node.scroll.is_some() && node.scroll_axes.x();
             let scrolls_y = node.scroll.is_some() && node.scroll_axes.y();
-            let row_flex = !scrolls_x
-                && style.display() == Display::Flex
+            if scrolls_x {
+                return Err(RetainedFallbackReason::UnsupportedSubtree);
+            }
+            let row_flex = style.display() == Display::Flex
                 && style.flex_wrap() == FlexWrap::NoWrap
                 && matches!(
                     style.flex_direction(),
@@ -205,6 +266,9 @@ fn reconstruct_spine_ctx(
                 let mut scan = idx + 1;
                 while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= idx) {
                     if nodes[scan].parent() == Some(idx) {
+                        if node_has_live_size(&nodes[scan]) {
+                            return Err(RetainedFallbackReason::UnsupportedSubtree);
+                        }
                         child_styles.push(layout.style(nodes[scan].taffy));
                     }
                     scan += 1;
@@ -212,7 +276,7 @@ fn reconstruct_spine_ctx(
             }
             let bx = crate::el::virtual_list::child_bounds_x_styles(
                 style,
-                scrolls_x,
+                false,
                 bound_w,
                 &child_styles,
             );
@@ -234,7 +298,7 @@ fn reconstruct_spine_ctx(
     }
 
     let container = &nodes[container_idx];
-    SpineWindowCtx {
+    Ok(SpineWindowCtx {
         bounds_xy: (avail_w, avail_h),
         inert: container.inert(),
         disabled,
@@ -243,7 +307,7 @@ fn reconstruct_spine_ctx(
         in_secure: container.in_secure(),
         group,
         flow: container.flow(),
-    }
+    })
 }
 
 /// Records every virtual list and `virtual_items` path populated during `window_tree_inner`, so
@@ -284,14 +348,20 @@ impl Measurement<'_> {
             if !child.flags.has(ElFlags::HAS_VIRTUAL) {
                 continue;
             }
-            let ctx = reconstruct_spine_ctx(
+            let ctx = match reconstruct_spine_ctx(
                 self.nodes,
                 self.layout,
                 self.viewport,
                 self.content_sizing,
                 plan.old_idx,
                 child,
-            );
+            ) {
+                Ok(ctx) => ctx,
+                Err(reason) => {
+                    result = Err(reason);
+                    break;
+                }
+            };
             let ((), row_window_reads) =
                 crate::memo::in_retained_region_window_reads(plan.id, || {
                     self.window_tree_inner(

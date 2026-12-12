@@ -180,6 +180,27 @@ impl Places {
         self.keys_heap_bytes = self.keys_heap_bytes.saturating_add(key.heap_bytes());
     }
 
+    /// Removes all keys appended at `prev_len..keys.len()` in `O(added)` during delta rollback.
+    pub(super) fn remove_tail(&mut self, keys: &[RowKey], prev_len: usize) {
+        for key in keys[prev_len..].iter().rev() {
+            let heap = key.heap_bytes();
+            self.keys_heap_bytes = self.keys_heap_bytes.saturating_sub(heap);
+            if self.collided.remove(key.as_str()).is_some() {
+                self.collided_heap_bytes = self.collided_heap_bytes.saturating_sub(heap);
+            } else {
+                let hash = Self::hash(key);
+                if self
+                    .by_hash
+                    .get(&hash)
+                    .copied()
+                    .is_some_and(|idx| idx as usize >= prev_len)
+                {
+                    self.by_hash.remove(&hash);
+                }
+            }
+        }
+    }
+
     /// Cached sum of spilled heap bytes owned by indexed [`RowKey`] values (`0` for inline keys).
     #[inline]
     pub(super) fn keys_heap_bytes(&self) -> usize {

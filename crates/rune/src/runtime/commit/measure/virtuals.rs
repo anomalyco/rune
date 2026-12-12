@@ -15,9 +15,20 @@ impl Measurement<'_> {
     /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
     /// above the viewport adjust the scroll offset by exactly the same amount.
     pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
+        self.measure_virtuals_matching(nodes, pin_bottom, tx, |_| true)
+    }
+
+    pub(in crate::runtime) fn measure_virtuals_matching(
+        &mut self,
+        nodes: &[Node],
+        pin_bottom: bool,
+        tx: Option<&Tx>,
+        mut include: impl FnMut(&str) -> bool,
+    ) -> bool {
         let mut retry = false;
         let park_env = self.committing.then(|| keeps::park_env(self));
         for (path, v) in self.virtuals.iter_mut() {
+            if !include(path) { continue; }
             let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list()) else { continue };
             if nodes[ci].hidden() { continue; }
             if v.is_grid() {
@@ -28,11 +39,17 @@ impl Measurement<'_> {
                             let r = v.row_of_item(idx);
                             let entry = row_max.entry(r).or_insert(0.0);
                             *entry = entry.max(n.local.h);
+                            if let Some(undo) = self.splice_undo.as_mut() {
+                                undo.record_no_anchor(path, v, idx, n.scroll_edges.no_anchor);
+                            }
                         }
                         v.set_no_anchor(key, n.scroll_edges.no_anchor);
                     }
                 }
                 for (r, h) in row_max {
+                    if let Some(undo) = self.splice_undo.as_mut() {
+                        undo.record_measured_row(path, v, r);
+                    }
                     v.set_row_height(r, h);
                 }
                 let actual_w = nodes[ci].local.w;
@@ -54,6 +71,12 @@ impl Measurement<'_> {
             } else {
                 for n in children(nodes, ci).map(|c| &nodes[c]) {
                     if let Some(key) = n.key.as_deref() {
+                        if let Some(undo) = self.splice_undo.as_mut()
+                            && let Some(idx) = v.index_of(key)
+                        {
+                            undo.record_measured_row(path, v, v.row_of_item(idx));
+                            undo.record_no_anchor(path, v, idx, n.scroll_edges.no_anchor);
+                        }
                         v.set_height(key, if v.horizontal { n.local.w } else { n.local.h });
                         v.set_no_anchor(key, n.scroll_edges.no_anchor);
                     }
@@ -390,6 +413,9 @@ impl Measurement<'_> {
                 el.flags.propagate_from(row_flags);
             });
             for (i, row) in v.mounted_indices().zip(&el.children) {
+                if let Some(undo) = self.splice_undo.as_mut() {
+                    undo.record_no_anchor(path, v, i, row.cold.scroll_edges.no_anchor);
+                }
                 v.set_row_no_anchor(i, row.cold.scroll_edges.no_anchor);
             }
             v.reanchor_if_excluded();
@@ -409,6 +435,9 @@ impl Measurement<'_> {
             crate::tooling::perf_warn::overbuilt(path, el.cold.virtual_source, el.children.len(), v.range.len());
             let pinned = unmounted_pinned_indices(v);
             for (i, child) in el.children.iter().enumerate() {
+                if let Some(undo) = self.splice_undo.as_mut() {
+                    undo.record_no_anchor(path, v, i, child.cold.scroll_edges.no_anchor);
+                }
                 v.set_row_no_anchor(i, child.cold.scroll_edges.no_anchor);
             }
             v.reanchor_if_excluded();

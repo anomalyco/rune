@@ -327,6 +327,13 @@ impl RowExtentIndex {
         Some(if raw < 0.0 { self.default_extent } else { raw })
     }
 
+    /// Explicit per-row extent of `index` in `O(log N)`, or `None` if it inherits the default.
+    #[inline]
+    pub(crate) fn explicit_extent_of(&self, index: usize) -> Option<f64> {
+        let (raw, _) = self.raw_extent_and_gen_of(index)?;
+        (raw >= 0.0).then_some(raw)
+    }
+
     /// Whether row `index` carries an explicit extent rather than inheriting
     /// [`Self::default_extent`], in `O(log N)`.
     #[cfg(test)]

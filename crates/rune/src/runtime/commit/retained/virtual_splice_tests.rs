@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::memo::{cached, digest};
 use crate::{
-    Color, Cx, El, Env, GrowthSpec, RetainedFallbackReason, RetainedRegion, Runtime, ScrollSpec,
-    TextEdit, TextStyle, VirtualItems, col, el, memo, row, text, text_input,
+    Color, Cx, El, Env, GrowthSpec, Live, RetainedFallbackReason, RetainedRegion, Runtime,
+    ScrollSpec, TextEdit, TextStyle, VirtualItems, col, el, memo, row, text, text_input,
 };
 
 const DT: f64 = 1.0 / 60.0;
@@ -556,8 +556,8 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
         struct SelState { count: usize, tag: u32, region: RetainedRegion, root_views: Arc<AtomicUsize> }
         fn sel_view(s: &SelState, _: &mut Cx<SelState>) -> El {
             s.root_views.fetch_add(1, Ordering::Relaxed);
-            let total = s.count;
             let pane = s.region.view("sel-pane", |s: &SelState, _| {
+                let total = s.count;
                 col().key("sel-vp").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
                     col().key("sel-list").role("feed").label("Messages").w_full().growth(GrowthSpec::default())
                         .virtual_rows(
@@ -609,7 +609,7 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
     {
         struct FocusState { tick: u32, edit: TextEdit, region: RetainedRegion }
         fn focus_view(s: &FocusState, _: &mut Cx<FocusState>) -> El {
-            let pane = s.region.view("f-pane", |s: &FocusState, _| {
+            let pane = s.region.view("f-pane", |_: &FocusState, _| {
                 col().key("f-vp").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
                     col().key("f-list").w_full().growth(GrowthSpec::default()).virtual_rows(
                         40, 28.0,
@@ -703,5 +703,105 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
         assert_eq!(rt_iso.retained_stats().fallbacks, 1, "mode={mode} must record fallback");
         assert_eq!(rt_iso.retained_stats().last_fallback, Some(RetainedFallbackReason::LayoutBoundsChanged));
         assert_full_parity(&rt_iso, &rt_full, &format!("atomic rollback parity mode={mode}"));
+    }
+
+    // 5D. Append-only `Delta` rollback via `settle_layout_reads` discard + spine `live_width`
+    //     fail-closed guard (preserving `KnownHeightsKey` parity).
+    {
+        struct AppendRollbackState {
+            rows: Vec<usize>,
+            expanded: bool,
+            region: RetainedRegion,
+        }
+        fn ar_view(s: &AppendRollbackState, _: &mut Cx<AppendRollbackState>) -> El {
+            let pane = s.region.view("ar-pane", |s: &AppendRollbackState, cx: &mut Cx<AppendRollbackState>| {
+                let r = cx.layout("ar-probe");
+                let h = if s.expanded { 40.0 } else { 20.0 };
+                let probe = el().key("ar-probe").w_full().h(h).fill(HEADER_BG)
+                    .child(text(format!("h={:.0}", r.map_or(0.0, |b| b[3]))).color(Color::WHITE));
+                let vp = col().key("ar-vp").w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                    col().key("ar-list").w_full().growth(GrowthSpec::default())
+                        .virtual_rows(
+                            s.rows.len(), 20.0,
+                            |s: &AppendRollbackState, i| Cow::Owned(format!("ar-{}", s.rows[i])),
+                            |s: &AppendRollbackState, i| el().w_full().h(20.0).fill(BG).child(text(format!("A{}", s.rows[i])).color(Color::WHITE)),
+                        )
+                        .virtual_rows_version(1u64)
+                        .virtual_rows_append_only(),
+                );
+                col().w_full().h_full().child(probe).child(vp)
+            }).size(260.0, 180.0);
+            col().size(260.0, 180.0).child(pane)
+        }
+        let make = || {
+            let mut rt = Runtime::new(
+                AppendRollbackState { rows: (0..80usize).collect(), expanded: false, region: RetainedRegion::new() },
+                ar_view, (260.0, 180.0), Env::new(true, 1.0),
+            );
+            rt.set_paint_keep_strict(true);
+            rt.frame(0.0);
+            rt
+        };
+        let (mut rt_iso, mut rt_full) = (make(), make());
+        settle_pair(&mut rt_iso, &mut rt_full, 8);
+        let mutate = |s: &mut AppendRollbackState| {
+            s.expanded = true;
+            for k in 80..86usize { s.rows.push(k); }
+        };
+        rt_iso.update_retained(|s, tx| { mutate(s); tx.instant(); s.region.invalidate(); });
+        rt_full.update(|s, tx| { mutate(s); tx.instant(); });
+        settle_pair(&mut rt_iso, &mut rt_full, 8);
+        assert_eq!(rt_iso.retained_stats().splices, 0, "layout read move must discard append-only splice");
+        assert_eq!(rt_iso.retained_stats().last_fallback, Some(RetainedFallbackReason::LayoutBoundsChanged));
+        assert_full_parity(&rt_iso, &rt_full, "append-only Delta rollback via discard_measured");
+    }
+
+    {
+        struct LiveSpineState { count: usize, width: Live<f32>, region: RetainedRegion }
+        fn live_spine_view(s: &LiveSpineState, _: &mut Cx<LiveSpineState>) -> El {
+            let pane = s.region.view("ls-pane", |s: &LiveSpineState, _| {
+                col().key("ls-vp").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+                    col().key("ls-list").w_full().growth(GrowthSpec::default()).virtual_rows(
+                        s.count, 24.0,
+                        |_: &LiveSpineState, i| Cow::Owned(format!("ls-{i}")),
+                        |_: &LiveSpineState, i| el().w_full().h(24.0).fill(BG).child(text(format!("L{i}")).color(Color::WHITE)),
+                    ),
+                )
+            }).size(220.0, 160.0);
+            col().size(300.0, 200.0).child(col().key("live-wrap").w(260.0).live_width(&s.width).h(160.0).child(pane))
+        }
+        let mut rt = Runtime::new(
+            LiveSpineState { count: 40, width: Live::new(240.0), region: RetainedRegion::new() },
+            live_spine_view, (300.0, 200.0), Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update_retained(|s, tx| { s.count = 44; tx.instant(); s.region.invalidate(); });
+        rt.frame(DT);
+        assert_eq!(rt.retained_stats().splices, 0, "spine live_width ancestor must fail closed");
+        assert_eq!(rt.retained_stats().last_fallback, Some(RetainedFallbackReason::UnsupportedSubtree));
+    }
+
+    // 5E. Direct unit check of `VirtualListUndo` delta capture/restore (stays `is_delta()` across
+    //     tail appends & mounted-row height edits without cloning `O(total_rows)` buffers).
+    {
+        use crate::el::virtual_list::{VirtualList, VirtualListUndo};
+        let mut list = VirtualList::default();
+        list.set_estimate(24.0);
+        let init_keys: Vec<String> = (0..1_000usize).map(|i| format!("r-{i}")).collect();
+        let _ = list.set_keys(init_keys, 1, None);
+        list.set_height("r-10", 42.0);
+        let extent_before = list.extent();
+        let mut undo = VirtualListUndo::capture(&list);
+        assert!(undo.is_delta(), "capture must stay in O(visible) Delta mode");
+        let _ = list.append_keys((1_000..1_005usize).map(|i| format!("r-{i}")).collect(), 2, None);
+        undo.record_measured_row(&list, 10);
+        list.set_height("r-10", 68.0);
+        assert!(undo.is_delta(), "append + mounted-row measurement must stay in Delta mode");
+        assert_eq!(list.keys.len(), 1_005);
+        undo.restore(&mut list);
+        assert_eq!(list.keys.len(), 1_000);
+        assert_eq!(list.index_of("r-1000"), None);
+        assert_eq!(list.index_of("r-999"), Some(999));
+        assert_eq!(list.extent().to_bits(), extent_before.to_bits());
     }
 }

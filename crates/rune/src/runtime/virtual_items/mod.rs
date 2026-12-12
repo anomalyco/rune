@@ -269,9 +269,9 @@ impl ItemContainer {
         })
     }
 
-    fn commit_staged(&mut self) {
+    fn commit_staged(&mut self) -> bool {
         let Some(s) = self.staged.take() else {
-            return;
+            return false;
         };
         self.seen_version = Some(s.seen_version);
         self.desired_keys = s.desired_keys;
@@ -279,6 +279,7 @@ impl ItemContainer {
         self.mounted_set = s.next_mounted.into_iter().collect();
         self.pending = s.next_pending;
         self.pinned_unlisted = s.pinned_unlisted;
+        true
     }
 }
 
@@ -406,11 +407,14 @@ impl VirtualItemsState {
         plans
     }
 
-    /// Commits staged window state for all containers after `apply` succeeds.
-    pub(crate) fn commit_staged(&mut self) {
+    /// Commits staged window state for all containers after `apply` succeeds, returning whether
+    /// at least one container committed a staged window.
+    pub(crate) fn commit_staged(&mut self) -> bool {
+        let mut committed = false;
         for entry in self.containers.values_mut() {
-            entry.commit_staged();
+            committed |= entry.commit_staged();
         }
+        committed
     }
 
     /// Snapshots containers matching `matches` so an isolated `RetainedRegion` splice can roll

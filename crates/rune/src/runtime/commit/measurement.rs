@@ -108,6 +108,8 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) windowed: HashMap<String, measure::Window>,
     /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.
     pub(in crate::runtime) kept_lists: Vec<(String, Vec<bool>)>,
+    /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
+    pub(in crate::runtime::commit) splice_undo: Option<retained::VirtualSpliceCheckpoint>,
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     pub(in crate::runtime) caret_read: bool,
     pub(in crate::runtime) window_size_read: cx::WindowSizeRead,

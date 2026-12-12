@@ -110,7 +110,19 @@ impl Measurement<'_> {
     /// Anchors each virtual list's reader to the first row in view, as a commit's window pass
     /// does, so rows above it that rewrap leave it in place.
     pub(in crate::runtime::commit) fn anchor_virtuals(&mut self) {
-        for v in self.virtuals.values_mut() {
+        self.anchor_virtuals_matching(|_| true);
+    }
+
+    /// Anchors only virtual lists whose path satisfies `include`, leaving exterior untouched lists
+    /// completely unmutated during isolated `RetainedRegion` splices.
+    pub(in crate::runtime::commit) fn anchor_virtuals_matching(
+        &mut self,
+        mut include: impl FnMut(&str) -> bool,
+    ) {
+        for (path, v) in self.virtuals.iter_mut() {
+            if !include(path) {
+                continue;
+            }
             let scroll = self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id));
             let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };

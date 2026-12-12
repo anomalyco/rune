@@ -449,7 +449,7 @@ impl Measurement<'_> {
                             if !plan.mounted_items.contains_key(key) {
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
-                                let build_item = || virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
+                                let mut build_item = || virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
                                 let item = match enclosing {
                                     Some(region_id) => crate::memo::in_retained_region(region_id, build_item),
                                     None => build_item(),

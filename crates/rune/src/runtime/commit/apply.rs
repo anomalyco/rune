@@ -69,7 +69,10 @@ impl RuntimeCore {
         for v in self.commit.virtuals.values_mut() {
             v.commit_mounted();
         }
-        self.commit.virtual_items.commit_staged();
+        let committed_items = self.commit.virtual_items.commit_staged();
+        if kind == relayout::CommitKind::Retained && committed_items {
+            self.commit.virtual_items.reset_fill();
+        }
         // A row scrolled into view mounts settled with its subtree. Content added later under a
         // row already on screen is a live change and keeps its own entrance.
         // Parents precede children, so a remounting row passes its flag down its whole subtree.

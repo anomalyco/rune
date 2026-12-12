@@ -395,11 +395,6 @@ impl RuntimeCore {
                 let (m, text) = this.reused_measurement(app, true);
                 match m.splice_retained(text, tx) {
                     commit::retained::SpliceOutcome::Measured(measured) => {
-                        if !this.commit.virtual_items.is_empty()
-                            && measured.virtual_splice_rollback.is_some()
-                        {
-                            this.commit.virtual_items.reset_fill();
-                        }
                         this.stats.layout_total_nodes = measured.nodes.len();
                         this.stats.layout_commit_kind = Some("retained");
                         if this.stats.layout_solver_visits == 0 {
