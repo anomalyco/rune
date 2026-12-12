@@ -1,4 +1,5 @@
-//! Image-atlas GPU uploads, page pruning, and oversized GPU instance-buffer shrinking.
+//! O(changed) image-atlas GPU uploads, O(1) refcounted page pruning, and oversized GPU
+//! instance-buffer shrinking.
 
 use rune_image::pixels::ImageAtlas;
 use crate::{Instance, Renderer};
@@ -8,11 +9,9 @@ use crate::{Instance, Renderer};
 const INSTANCE_BUFFER_MIN_BYTES: u64 = 256 * std::mem::size_of::<Instance>() as u64;
 
 impl Renderer {
-    /// Uploads changed rectangles of the runtime's image atlas (`El::pixels`), creating its
-    /// texture on first use, then releases any retained CPU `ImagePage::data` shadow buffers so
-    /// steady GPU frames hold zero full-page CPU copies. Note: `ImageCache` decodes on CPU only;
-    /// `upload_images`, `FillPass`, and `build_surfaces` run strictly inside frame preparation,
-    /// which is unreachable once `GpuLossPolicy::Terminal` latches.
+    /// Uploads changed rectangles and adopts off-thread GPU textures for the runtime's image atlas
+    /// in O(changed) time (independent of the total number of tracked images, #6505), then
+    /// releases any retained CPU `ImagePage::data` shadow buffers.
     pub fn upload_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas) {
         self.upload_images_inner(device, queue, images, false);
     }
@@ -47,22 +46,81 @@ impl Renderer {
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
             self.uploads.block_images.keys.clear();
+            self.uploads.block_images.page_kinds.clear();
+            self.uploads.block_images.retry_pages.clear();
+            self.uploads.block_images.needs_full_sync = true;
             images.invalidate();
         }
+
+        let atlas_id = images.atlas_id();
+        let full_sync_epoch = images.full_sync_epoch();
+        let dirty_epoch = images.dirty_epoch();
+        let old_len = self.images.len();
+        let new_len = images.pages.len();
+
+        let full_sync = self.uploads.block_images.needs_full_sync
+            || self.uploads.block_images.last_atlas_id != Some(atlas_id)
+            || self.uploads.block_images.last_full_sync_epoch != full_sync_epoch;
+
+        // Fast O(1) steady-state exit when nothing changed since the previous frame.
+        if !full_sync
+            && old_len == new_len
+            && self.uploads.block_images.last_dirty_epoch == dirty_epoch
+            && self.uploads.block_images.retry_pages.is_empty()
+        {
+            if !retain_cpu {
+                images.release_cpu_pages();
+            }
+            return self.refresh_layer_bindings(device);
+        }
+
         let mut dropped_or_replaced = false;
-        for index in images.pages.len()..self.images.len() {
-            if self.images[index].is_some() {
-                self.layers.invalidate_caches_for_image_page(index);
-                self.layers.bump_image_page_content(index);
-                dropped_or_replaced = true;
+        if new_len < old_len {
+            for index in new_len..old_len {
+                if self.unbind_image_page(index) {
+                    self.layers.invalidate_caches_for_image_page(index);
+                    self.layers.bump_image_page_content(index);
+                    dropped_or_replaced = true;
+                }
             }
         }
-        self.images.resize_with(images.pages.len(), || None);
-        self.uploads.block_images.mip_levels.resize(images.pages.len(), 0);
-        self.uploads.block_images.keys.resize(images.pages.len(), None);
-        self.layers.resize_image_versions(images.pages.len());
-        for index in 0..images.pages.len() {
-            let (active, width, height, block_meta, standalone_meta, tail_meta) = {
+        if old_len != new_len {
+            self.images.resize_with(new_len, || None);
+            self.uploads.block_images.mip_levels.resize(new_len, 0);
+            self.uploads.block_images.keys.resize(new_len, None);
+            self.uploads.block_images.page_kinds.resize(new_len, None);
+            self.layers.resize_image_versions(new_len);
+        }
+
+        let mut to_visit = std::mem::take(&mut self.uploads.block_images.dirty_scratch);
+        to_visit.clear();
+        if full_sync {
+            images.take_dirty_pages(&mut to_visit);
+            to_visit.clear();
+            to_visit.extend(0..new_len);
+            self.uploads.block_images.retry_pages.clear();
+        } else {
+            images.take_dirty_pages(&mut to_visit);
+            if !self.uploads.block_images.retry_pages.is_empty() {
+                to_visit.extend(self.uploads.block_images.retry_pages.drain(..));
+            }
+            if new_len > old_len {
+                to_visit.extend(old_len..new_len);
+            }
+            if to_visit.len() > 1 {
+                to_visit.sort_unstable();
+                to_visit.dedup();
+            }
+        }
+
+        let mut next_retry: Vec<usize> = Vec::new();
+        for &index in &to_visit {
+            if index >= new_len {
+                continue;
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::upload::worker::note_upload_page_visited();
+            let (active, width, height, block_meta, standalone_meta, tail_meta, shared_tail) = {
                 let page = &images.pages[index];
                 (
                     page.is_active(),
@@ -71,24 +129,22 @@ impl Renderer {
                     page.block_meta(),
                     page.standalone_meta(),
                     page.tail_meta(),
+                    page.shared_tail_ref().cloned(),
                 )
             };
-            // A page past the device's largest texture (placed before this renderer said its limit)
-            // draws nothing rather than failing validation.
+            // A page past the device's largest texture draws nothing rather than failing validation.
             if !active || width.max(height) > self.max_texture_dim {
-                if self.images[index].take().is_some() {
+                if self.unbind_image_page(index) {
                     self.layers.clear_image_version(index);
                     self.layers.invalidate_caches_for_image_page(index);
                     self.layers.bump_image_page_content(index);
                     dropped_or_replaced = true;
                 }
-                self.uploads.block_images.mip_levels[index] = 0;
-                self.uploads.block_images.keys[index] = None;
                 images.clear_page_uploads(index);
                 continue;
             }
             if let Some(meta) = block_meta {
-                self.upload_block_page(
+                let retry = self.upload_block_page(
                     device,
                     queue,
                     images,
@@ -98,10 +154,13 @@ impl Renderer {
                     uploader_key,
                     &mut dropped_or_replaced,
                 );
+                if retry {
+                    next_retry.push(index);
+                }
                 continue;
             }
             if let Some(meta) = standalone_meta {
-                self.upload_standalone_page(
+                let retry = self.upload_standalone_page(
                     device,
                     queue,
                     images,
@@ -111,8 +170,24 @@ impl Renderer {
                     uploader_key,
                     &mut dropped_or_replaced,
                 );
+                if retry {
+                    next_retry.push(index);
+                }
                 continue;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(shared) = shared_tail {
+                self.adopt_shared_tail_page(
+                    device,
+                    images,
+                    index,
+                    &shared,
+                    &mut dropped_or_replaced,
+                );
+                continue;
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = shared_tail;
             if let Some(rune_image::TailPageMeta::Block { format, srgb, .. }) = tail_meta {
                 self.upload_block_tail_page(
                     device,
@@ -125,10 +200,10 @@ impl Renderer {
                 );
                 continue;
             }
-            if self.uploads.block_images.keys[index].take().is_some() {
-                let prev = self.images[index].take();
-                dropped_or_replaced |= prev.is_some();
-                self.uploads.block_images.mip_levels[index] = 0;
+            if self.uploads.block_images.keys[index].is_some()
+                || self.uploads.block_images.page_kinds[index].is_some()
+            {
+                dropped_or_replaced |= self.unbind_image_page(index);
             }
             let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
                 t.width() != width || t.height() != height || t.format() != wgpu::TextureFormat::Rgba8UnormSrgb
@@ -152,6 +227,8 @@ impl Renderer {
                 let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((texture, bind));
                 self.uploads.block_images.mip_levels[index] = 0;
+                self.uploads.block_images.keys[index] = None;
+                self.uploads.block_images.page_kinds[index] = None;
                 self.layers.bump_image_version(index);
             }
             let texture = &self.images[index].as_ref().unwrap().0;
@@ -168,7 +245,14 @@ impl Renderer {
                 self.layers.bump_image_page_content(index);
             }
         }
-        self.prune_block_textures(images);
+        to_visit.clear();
+        self.uploads.block_images.dirty_scratch = to_visit;
+        self.uploads.block_images.retry_pages = next_retry;
+        self.uploads.block_images.last_atlas_id = Some(atlas_id);
+        self.uploads.block_images.last_full_sync_epoch = images.full_sync_epoch();
+        self.uploads.block_images.last_dirty_epoch = images.dirty_epoch();
+        self.uploads.block_images.needs_full_sync = false;
+
         if !retain_cpu {
             images.release_cpu_pages();
         }
@@ -216,7 +300,7 @@ impl Renderer {
     /// Drops every uploaded image page's GPU texture and any layer bind groups referencing them,
     /// clears drawn instance counts/batches, and shrinks an oversized GPU instance buffer back to
     /// its floor. Returns whether any texture was held. The next `upload_images` recreates
-    /// textures for pages still present in `ImageAtlas`.
+    /// textures/bind groups for pages still present in `ImageAtlas`.
     pub fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
         self.count = 0;
@@ -233,8 +317,11 @@ impl Renderer {
             self.images.clear();
             self.uploads.block_images.mip_levels.clear();
             self.uploads.block_images.keys.clear();
+            self.uploads.block_images.page_kinds.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
+            self.uploads.block_images.retry_pages.clear();
+            self.uploads.block_images.needs_full_sync = true;
             self.layers.clear_images();
             if had { self.layers.bump_image_content_gen(); }
         }
@@ -260,36 +347,57 @@ impl Renderer {
         let mut dropped = false;
         let mut changed = self.images.len() > images.pages.len();
         if changed {
-            dropped = self.images[images.pages.len()..].iter().any(Option::is_some);
+            for index in images.pages.len()..self.images.len() {
+                dropped |= self.unbind_image_page(index);
+            }
             self.images.truncate(images.pages.len());
             self.uploads.block_images.mip_levels.truncate(images.pages.len());
             self.uploads.block_images.keys.truncate(images.pages.len());
+            self.uploads.block_images.page_kinds.truncate(images.pages.len());
             self.layers.resize_image_versions(images.pages.len());
         }
-        for (index, (slot, page)) in self.images.iter_mut().zip(&images.pages).enumerate() {
+        for index in 0..self.images.len() {
+            let page = &images.pages[index];
             let mismatch = if let Some(meta) = page.block_meta() {
                 !page.is_active()
                     || self.uploads.block_images.keys.get(index).copied().flatten()
-                        != Some((meta.source_id, meta.mip_level, meta.generation))
+                        != Some((meta.source_id, meta.mip_level, meta.generation, meta.gpu_alloc_id))
             } else if let Some(meta) = page.standalone_meta() {
                 !page.is_active()
                     || self.uploads.block_images.keys.get(index).copied().flatten()
-                        != Some((meta.source_id, meta.mip_level, meta.generation))
+                        != Some((meta.source_id, meta.mip_level, meta.generation, meta.gpu_alloc_id))
+            } else if let Some(shared) = page.shared_tail_ref() {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    !page.is_active()
+                        || !shared.is_live()
+                        || self.uploads.block_images.page_kinds.get(index).copied().flatten()
+                            != Some(crate::upload::compressed::PageTexKind::SharedTail(
+                                shared.device_key,
+                                shared.tail_page_id,
+                            ))
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = shared;
+                    !page.is_active()
+                }
             } else {
                 !page.is_active()
                     || self.uploads.block_images.keys.get(index).copied().flatten().is_some()
-                    || slot.as_ref().is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height)
+                    || self.uploads.block_images.page_kinds.get(index).copied().flatten().is_some()
+                    || self.images[index]
+                        .as_ref()
+                        .is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height)
             };
-            if mismatch && slot.take().is_some() {
-                if let Some(m) = self.uploads.block_images.mip_levels.get_mut(index) { *m = 0; }
-                if let Some(k) = self.uploads.block_images.keys.get_mut(index) { *k = None; }
+            if mismatch && self.unbind_image_page(index) {
                 self.layers.clear_image_version(index);
                 dropped = true;
                 changed = true;
             }
         }
-        self.prune_block_textures(images);
         if changed {
+            self.uploads.block_images.needs_full_sync = true;
             self.layers.prune_stale_image_bindings();
             self.layers.bump_image_content_gen();
         }

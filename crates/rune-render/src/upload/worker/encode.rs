@@ -1,4 +1,5 @@
-//! Off-UI-thread GPU texture creation and mip-level upload helpers for [`super::ImageUploadWorker`].
+//! Off-UI-thread GPU texture creation, zero-blit Apple Silicon `replaceRegion` uploads, and
+//! batched shared-`CommandEncoder` uploads for non-Shared backends (`ImageUploadWorker`).
 
 use std::sync::Arc;
 
@@ -8,6 +9,55 @@ use super::{ImageUploadWorker, UploadedImageTexture};
 use crate::Renderer;
 use crate::upload::compressed::{all_mip_block_grids_match, block_wgpu_format};
 
+/// Maximum staging bytes packed into a single batched `CommandEncoder` submission on non-Shared
+/// backends (DX12, Vulkan, wgpu Metal, Intel/paravirtual Metal).
+const MAX_BATCH_STAGING_BYTES: usize = 8 * 1024 * 1024;
+/// Sub-allocation offset alignment inside a shared staging buffer (multiple of 256, 16, 8, and 4).
+const STAGING_SLICE_ALIGN: usize = 512;
+
+/// Uploads a batch of queued `GpuUploadPayload`s off the UI thread.
+///
+/// - On physical Apple Silicon native Metal (`uses_shared_textures == true`), every head and tail
+///   texture uses `MTLStorageMode::Shared` and lands via direct `replaceRegion` with zero
+///   `MTLBlitCommandEncoder`s and zero staging buffers.
+/// - On all other backends (DX12, Vulkan, wgpu Metal, Intel/paravirtual Metal), multiple images'
+///   mip uploads are packed into a single staging buffer and recorded into ONE shared
+///   `CommandEncoder` per batch flush instead of opening an encoder per texture/mip (#6505).
+pub(super) fn upload_batch(
+    worker: &ImageUploadWorker,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    batch: &[GpuUploadPayload],
+) {
+    if batch.is_empty() {
+        return;
+    }
+    if rune_gpu::uses_shared_textures(device) || any_half_write_hook(worker.device_key(), batch) {
+        for payload in batch {
+            if !worker.is_live() || !payload.is_alive() {
+                payload.cancel(worker.device_key());
+                continue;
+            }
+            upload_payload(worker, device, queue, payload);
+        }
+        return;
+    }
+    super::batch::upload_batch_shared_encoder(worker, device, queue, batch);
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn any_half_write_hook(device_key: u64, batch: &[GpuUploadPayload]) -> bool {
+    batch
+        .iter()
+        .any(|p| super::lookup_half_write_hook(device_key, p.id).is_some())
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline]
+fn any_half_write_hook(_device_key: u64, _batch: &[GpuUploadPayload]) -> bool {
+    false
+}
+
 pub(super) fn upload_payload(
     worker: &ImageUploadWorker,
     device: &wgpu::Device,
@@ -15,6 +65,18 @@ pub(super) fn upload_payload(
     payload: &GpuUploadPayload,
 ) {
     let device_key = worker.device_key();
+    if let Some(level) = payload.target_tail_level {
+        if worker.ensure_tail_level(device, queue, payload, level) {
+            payload.notify_tail_published();
+        } else {
+            payload.cancel(device_key);
+        }
+        return;
+    }
+    let budgeted = rune_image::gpu_budget_active();
+    if budgeted && !payload.has_live_tail(device_key) {
+        let _ = worker.ensure_tail(device, queue, payload);
+    }
     if payload.is_blocks() {
         upload_block_payload(worker, device, queue, payload);
         return;
@@ -24,13 +86,15 @@ pub(super) fn upload_payload(
         payload.cancel(device_key);
         return;
     }
-    let budgeted = rune_image::gpu_budget_active();
     let effective_mips = if budgeted {
         rune_image::head_mip_count(payload.size(), total_mips)
     } else {
         total_mips
     };
     if effective_mips == 0 {
+        if budgeted {
+            payload.release_gpu_only_cpu();
+        }
         payload.cancel(device_key);
         return;
     }
@@ -174,6 +238,9 @@ fn upload_block_payload(
         info.mip_count
     };
     if effective_mips == 0 {
+        if budgeted {
+            payload.release_gpu_only_cpu();
+        }
         payload.cancel(device_key);
         return;
     }

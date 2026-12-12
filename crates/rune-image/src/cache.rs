@@ -62,8 +62,20 @@ const MIN_SWEEP_INTERVAL: usize = 64;
 /// Divisor for scaling the dead-entry sweep interval with the current map size (`len / 8`).
 const SWEEP_DIVISOR: usize = 8;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct Ktx2HeaderEntry {
+    header: crate::ktx2::Ktx2FileHeader,
+    /// All currently live `State` handles across mip levels of this path; the cached header stays
+    /// valid while ANY level remains alive and is dropped once all handles drop.
+    live: Vec<Weak<State>>,
+}
+
 pub(crate) struct CacheEntries {
     map: HashMap<ImageId, Weak<State>>,
+    /// Cached KTX2 mip-chain headers keyed by file path so `file_scaled*` resolves widths that
+    /// pick the same start level to one `Image` (#6505).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    ktx2_headers: HashMap<std::path::PathBuf, Ktx2HeaderEntry>,
     inserts_since_sweep: usize,
     gauge: procwatch::Lease,
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
@@ -74,6 +86,8 @@ impl CacheEntries {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            ktx2_headers: HashMap::new(),
             inserts_since_sweep: 0,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
@@ -83,9 +97,15 @@ impl CacheEntries {
 
     #[inline]
     pub(crate) fn map_bytes(&self) -> usize {
-        self.map
+        let base = self
+            .map
             .capacity()
-            .saturating_mul(std::mem::size_of::<(ImageId, Weak<State>)>() + 1)
+            .saturating_mul(std::mem::size_of::<(ImageId, Weak<State>)>() + 1);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let base = base.saturating_add(self.ktx2_headers.capacity().saturating_mul(
+            std::mem::size_of::<(std::path::PathBuf, Ktx2HeaderEntry)>() + 1,
+        ));
+        base
     }
 
     #[inline]
@@ -124,6 +144,13 @@ impl CacheEntries {
         let threshold = (self.map.len() / SWEEP_DIVISOR).max(MIN_SWEEP_INTERVAL);
         if self.inserts_since_sweep >= threshold {
             self.map.retain(|_, value| value.strong_count() > 0);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                self.ktx2_headers.retain(|_, entry| {
+                    entry.live.retain(|w| w.strong_count() > 0);
+                    !entry.live.is_empty()
+                });
+            }
             let max_cap = self.map.len().saturating_mul(4).max(MIN_SWEEP_INTERVAL * 4);
             if self.map.capacity() > max_cap {
                 self.map.shrink_to(self.map.len().saturating_mul(2).max(MIN_SWEEP_INTERVAL));
@@ -137,18 +164,84 @@ impl CacheEntries {
         self.map.insert(id, state);
         self.sync_gauge();
     }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn lookup_live_ktx2_header(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Option<crate::ktx2::Ktx2FileHeader> {
+        let mut remove = false;
+        let out = if let Some(entry) = self.ktx2_headers.get_mut(path) {
+            entry.live.retain(|w| w.strong_count() > 0);
+            if entry.live.is_empty() {
+                remove = true;
+                None
+            } else {
+                Some(entry.header)
+            }
+        } else {
+            None
+        };
+        if remove {
+            self.ktx2_headers.remove(path);
+        }
+        out
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn register_ktx2_header_live(
+        &mut self,
+        path: &std::path::Path,
+        header: crate::ktx2::Ktx2FileHeader,
+        state: Weak<State>,
+    ) {
+        if state.strong_count() == 0 {
+            return;
+        }
+        let entry = self
+            .ktx2_headers
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Ktx2HeaderEntry { header, live: Vec::new() });
+        entry.header = header;
+        entry.live.retain(|w| w.strong_count() > 0);
+        if !entry.live.iter().any(|w| Weak::ptr_eq(w, &state)) {
+            entry.live.push(state);
+        }
+        self.sync_gauge();
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn register_ktx2_level(
+        &mut self,
+        path: &std::path::Path,
+        limits: Option<ImageLimits>,
+        header: crate::ktx2::Ktx2FileHeader,
+        start_level: usize,
+        state: Weak<State>,
+    ) {
+        if state.strong_count() == 0 {
+            return;
+        }
+        self.register_ktx2_header_live(path, header, state.clone());
+        let level_id = load::file_scaled_level_id(path, start_level, limits);
+        // Only bind `level_id` if no other live `State` already owns it.
+        if self.map.get(&level_id).and_then(Weak::upgrade).is_none() {
+            self.map.insert(level_id, state);
+        }
+        self.sync_gauge();
+    }
 }
 
 /// Construct once during app setup. The cache deduplicates by content, not a path or pointer;
 /// dropping all handles releases decoded pixels. Its images decode on the process's decoder
 /// threads, which every cache shares. The waker should be the one supplied by `AppSpec::setup`.
 pub struct ImageCache {
-    pub(crate) entries: Mutex<CacheEntries>,
+    pub(crate) entries: Arc<Mutex<CacheEntries>>,
     waker: rune_core::Waker,
 }
 impl ImageCache {
     pub fn new(waker: rune_core::Waker) -> Self {
-        Self { entries: Mutex::new(CacheEntries::new()), waker }
+        Self { entries: Arc::new(Mutex::new(CacheEntries::new())), waker }
     }
 
     /// Sets or clears the process-wide GPU texture residency budget for all images loaded through
@@ -291,6 +384,7 @@ impl ImageCache {
                 target: JobTarget::Pixels { target: target.downgrade(), ticket },
                 input,
                 waker: self.waker.clone(),
+                ktx2_register: None,
             }) {
                 return Err(RgbaError::WorkerStopped);
             }
@@ -339,6 +433,7 @@ impl ImageCache {
             target: JobTarget::Pixels { target: target.downgrade(), ticket },
             input,
             waker: self.waker.clone(),
+            ktx2_register: None,
         }));
         ticket
     }
@@ -357,12 +452,67 @@ impl ImageCache {
     }
 
     pub(crate) fn request(&self, id: ImageId, input: Input) -> Image {
-        self.request_set(id, input, None)
+        self.request_set_inner(
+            id,
+            input,
+            None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            None,
+        )
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn request_with_ktx2(
+        &self,
+        id: ImageId,
+        input: Input,
+        ktx2_register: Option<crate::decode::Ktx2LevelRegister>,
+    ) -> Image {
+        self.request_set_inner(id, input, None, ktx2_register, None)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn request_with_ktx2_header(
+        &self,
+        id: ImageId,
+        input: Input,
+        path: &std::path::Path,
+        header: crate::ktx2::Ktx2FileHeader,
+        ktx2_register: Option<crate::decode::Ktx2LevelRegister>,
+    ) -> Image {
+        self.request_set_inner(id, input, None, ktx2_register, Some((path, header)))
     }
 
     pub(crate) fn request_set(&self, id: ImageId, input: Input, srcset: Option<Arc<str>>) -> Image {
+        self.request_set_inner(
+            id,
+            input,
+            srcset,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            None,
+        )
+    }
+
+    fn request_set_inner(
+        &self,
+        id: ImageId,
+        input: Input,
+        srcset: Option<Arc<str>>,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        ktx2_register: Option<crate::decode::Ktx2LevelRegister>,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        ktx2_header: Option<(&std::path::Path, crate::ktx2::Ktx2FileHeader)>,
+    ) -> Image {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            if let Some((path, hdr)) = ktx2_header {
+                entries.register_ktx2_header_live(path, hdr, Arc::downgrade(&state));
+            }
             return Image::new(state);
         }
         // A small straight RGBA image (a 16 pt tile at 2x) is ready at once: its mips take
@@ -420,9 +570,13 @@ impl ImageCache {
             .map(|input| ReloadSpec { input, waker: self.waker.clone() });
         let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(url, srcset), reload, Some(self.waker.clone()))));
         entries.insert(id, Arc::downgrade(image.state()));
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some((path, hdr)) = ktx2_header {
+            entries.register_ktx2_header_live(path, hdr, Arc::downgrade(image.state()));
+        }
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone() }) {
+        if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone(), ktx2_register }) {
             image.state().decoded.set(Err(DecodeFailure::from(ImageError("image worker stopped".into())))).ok();
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

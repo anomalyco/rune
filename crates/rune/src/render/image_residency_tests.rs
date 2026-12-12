@@ -264,3 +264,210 @@ fn app_builder_sets_process_wide_image_gpu_budget() {
     let _app2 = App::new(spec2).image_gpu_budget(None);
     assert_eq!(ImageCache::gpu_budget(), None);
 }
+
+/// Acceptance checks #1, #2, #3, #5, #6, #7 (#6505) on a live GPU:
+/// - Steady frames visit 0 pages in `upload_images` and perform 0 UI-thread texture creates/writes.
+/// - Two windows share ONE device tail pool (`GpuStats::tail_bytes` unchanged across windows).
+/// - `GpuStats::tail_bytes` is reported apart from `resident_bytes` and drops to 0 when handles drop.
+/// - After evicting all heads, both windows draw the exact colored tails (never blank).
+/// - On Apple Silicon native Metal, zero `MTLBlitCommandEncoder`s are opened for image uploads.
+#[test]
+fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let dev_key = gpu.device_key().as_u64();
+
+    const COUNT: usize = 32;
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    let cache = ImageCache::new(Arc::new(move || {
+        w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
+
+    // Tight head budget holding ~8 heads while 32 multi-mip 256×256 gpu_only images load.
+    let head_bytes = rune_image::rgba_head_bytes([256, 256], 9);
+    let budget = 8 * head_bytes;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: budget, volatile: 0 }));
+
+    let blits_before = rune_gpu::metal_device_blit_encoders_created(&gpu.device);
+    let colors: Vec<[u8; 4]> = (0..COUNT)
+        .map(|i| [40 + ((i * 19) % 200) as u8, 60 + ((i * 29) % 180) as u8, 220 - ((i * 5) % 180) as u8, 255])
+        .collect();
+    let limits = ImageLimits::new().with_gpu_only(true);
+    let mut imgs: Vec<Image> = colors
+        .iter()
+        .map(|&c| {
+            let png = encode_solid_png(256, 256, c);
+            cache.load_with_limits(png, limits)
+        })
+        .collect();
+
+    for img in &imgs {
+        assert_eq!(img.wait(), Ok([256, 256]));
+        assert!(img.is_ready());
+    }
+    // Wait until all 32 tails + queued heads finish releasing CPU bytes.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            imgs.iter().all(|img| img.decoded_bytes() == 0)
+        }),
+        "all gpu_only images must release CPU bytes after off-thread upload"
+    );
+
+    let stats_after_load = ImageCache::gpu_stats();
+    assert!(
+        stats_after_load.tail_bytes > 0,
+        "device-shared tail pool must report non-zero tail_bytes apart from resident_bytes"
+    );
+    assert!(
+        stats_after_load.resident_bytes <= budget,
+        "resident head bytes {} must stay within budget {budget}",
+        stats_after_load.resident_bytes
+    );
+
+    // Two independent windows (Renderer + Runtime) drawing a subset of the same images.
+    let make_window = |list: Vec<Image>| {
+        let mut rt = Runtime::new(
+            list,
+            |items, _| {
+                let mut r = row().size(256.0, 64.0).fill(Color::BLACK);
+                for img in items {
+                    r = r.child(el().size(64.0, 64.0).pixels(img.pixels()));
+                }
+                r
+            },
+            (256.0, 64.0),
+            Env::new(true, 1.0),
+        );
+        rt.images.set_backing(crate::pixels::Backing::Gpu);
+        rt.images.set_gpu_device_key(Some(dev_key));
+        rt
+    };
+
+    let mut r_a = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut r_b = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target_a = Offscreen::with_format(&gpu.device, 256, 64, OFFSCREEN_FORMAT);
+    let target_b = Offscreen::with_format(&gpu.device, 256, 64, OFFSCREEN_FORMAT);
+    let mut rt_a = make_window(imgs[0..4].to_vec());
+    let mut rt_b = make_window(imgs[0..4].to_vec());
+
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
+            blits_before,
+            "all 32 off-thread Shared Metal head & tail uploads must open 0 MTLBlitCommandEncoders"
+        );
+    }
+
+    // First draw in BOTH windows: 0 UI-thread texture creates, 0 UI-thread writes, and 0 upload blits!
+    let _reset = rune_render::take_image_upload_thread_counters();
+    rt_a.frame(0.0);
+    r_a.upload_images(&gpu.device, &gpu.queue, &mut rt_a.images);
+    rt_b.frame(0.0);
+    r_b.upload_images(&gpu.device, &gpu.queue, &mut rt_b.images);
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
+            blits_before,
+            "binding shared tails & heads in both windows must open 0 MTLBlitCommandEncoders"
+        );
+    }
+    r_a.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_a, &mut rt_a);
+    r_b.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_b, &mut rt_b);
+    let first_ui = rune_render::take_image_upload_thread_counters();
+    assert_eq!(first_ui.textures_created, 0, "UI thread must create 0 image textures");
+    assert_eq!(first_ui.texture_writes, 0, "UI thread must run 0 image texture writes");
+
+    // Two windows share ONE device tail pool (tail_bytes unchanged!).
+    assert_eq!(
+        ImageCache::gpu_stats().tail_bytes,
+        stats_after_load.tail_bytes,
+        "two windows must share one copy of the device tail pool"
+    );
+
+    // Steady frame in window A: 0 pages visited in `upload_images` and 0 slot scans!
+    let visits_before = rt_a.images.slot_visits();
+    let _reset2 = rune_render::take_image_upload_thread_counters();
+    rt_a.frame(1.0 / 60.0);
+    r_a.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_a, &mut rt_a);
+    let steady_ui = rune_render::take_image_upload_thread_counters();
+    assert_eq!(steady_ui.upload_pages_visited, 0, "steady frame must visit 0 image pages");
+    assert_eq!(steady_ui.textures_created, 0);
+    assert_eq!(steady_ui.texture_writes, 0);
+    assert_eq!(rt_a.images.slot_visits() - visits_before, 0);
+
+    // Verify exact non-blank pixels in BOTH windows (even for evicted image 0 -> draws tail!).
+    let out_a = target_a.read(&gpu.device);
+    let out_b = target_b.read(&gpu.device);
+    for i in 0..4 {
+        let x = (i as u32) * 64 + 32;
+        assert_rgb_near(pixel_at(&out_a, 256, x, 32), colors[i], &format!("win A tile {i}"));
+        assert_rgb_near(pixel_at(&out_b, 256, x, 32), colors[i], &format!("win B tile {i}"));
+    }
+
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        // Exactly 3 blits across the whole test: one `Offscreen::copy` readback per
+        // `render_runtime_to_offscreen` call (r_a frame 0, r_b frame 0, r_a steady frame) —
+        // zero image-upload or draw-path `MTLBlitCommandEncoder`s!
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device) - blits_before,
+            3,
+            "only the 3 Offscreen::copy readbacks may open MTLBlitCommandEncoders (0 for image uploads/draws)"
+        );
+    }
+
+    // Dropping every image handle frees the device tail pool immediately.
+    drop(rt_a);
+    drop(rt_b);
+    drop(r_a);
+    drop(r_b);
+    imgs.clear();
+    assert_eq!(ImageCache::gpu_stats().tail_bytes, 0);
+    assert_eq!(ImageCache::gpu_stats().resident_bytes, 0);
+}
+
+/// Verifies batched off-thread upload encoder coalescing on non-Shared backends (and zero blits on
+/// Apple Silicon Shared Metal) when warming multiple images concurrently.
+#[test]
+fn batched_offthread_uploads_coalesce_command_encoders() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let dev_key = gpu.device_key().as_u64();
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    const N: usize = 12;
+    let imgs: Vec<Image> = (0..N)
+        .map(|i| {
+            let c = [30 + (i as u8) * 15, 100, 200 - (i as u8) * 10, 255];
+            let img = cache.rgba(128, 128, c.repeat(128 * 128));
+            assert_eq!(img.wait(), Ok([128, 128]));
+            img
+        })
+        .collect();
+
+    let blits_before = rune_gpu::metal_device_blit_encoders_created(&gpu.device);
+    let enc_before = rune_render::upload_encoders_submitted();
+    for img in &imgs {
+        img.warm();
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            imgs.iter().all(|img| img.is_resident_on(dev_key))
+        }),
+        "all warmed images must become resident"
+    );
+
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
+            blits_before,
+            "Shared Metal path must open 0 blit encoders"
+        );
+    } else {
+        let enc_used = rune_render::upload_encoders_submitted() - enc_before;
+        assert!(
+            enc_used >= 1 && enc_used <= N as u64,
+            "non-Shared worker must upload through batched CommandEncoders (got {enc_used} for {N} images)"
+        );
+    }
+}

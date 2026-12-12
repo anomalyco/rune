@@ -160,6 +160,9 @@ pub struct BlockPageMeta {
     pub total_block_bytes: usize,
     /// Owning `Pixels` frame generation at placement time.
     pub generation: u64,
+    /// Monotonic GPU head allocation identity (`0` when unbudgeted or pre-upload) so cross-window
+    /// atlases always detect eviction + same-generation reload.
+    pub gpu_alloc_id: u64,
     /// Caller's effective `ImageLimits::max_alloc` cap (clamped to `MAX_ALLOC`).
     pub(crate) max_alloc: u64,
 }

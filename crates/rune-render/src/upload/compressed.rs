@@ -1,9 +1,11 @@
 //! Per-image GPU block-compressed (ASTC LDR and BC7) texture upload, mip-view binding,
-//! software RGBA8 fallback when the device lacks the format's feature, and unique-texture
-//! accounting for [`Renderer`].
+//! software RGBA8 fallback when the device lacks the format's feature, O(1) refcounted texture
+//! pruning, and unique-texture accounting for [`Renderer`].
+
+mod standalone;
 
 use rune_image::pixels::ImageAtlas;
-use rune_image::{BlockFormat, BlockPageMeta, StandalonePageMeta};
+use rune_image::{BlockFormat, BlockPageMeta};
 
 use crate::Renderer;
 
@@ -14,17 +16,38 @@ use crate::Renderer;
 pub(crate) struct BlockGpuTexture {
     pub(crate) texture: wgpu::Texture,
     pub(crate) generation: u64,
+    pub(crate) alloc_id: u64,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) base_mip: u32,
     pub(crate) mip_count: u32,
+    /// Active `Renderer::images` slots currently binding a view of this texture (O(1) pruning).
+    pub(crate) ref_count: u32,
 }
 
-/// Per-renderer block-compressed and standalone multi-mip image binding state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageTexKind {
+    Block,
+    Standalone,
+    #[cfg(not(target_arch = "wasm32"))]
+    SharedTail(u64, u64),
+}
+
+/// Per-renderer block-compressed, standalone multi-mip, and O(changed) dirty-sync image state.
 pub(crate) struct BlockImageState {
     pub(crate) mip_levels: Vec<u32>,
-    pub(crate) keys: Vec<Option<(u64, u32, u64)>>,
+    pub(crate) keys: Vec<Option<(u64, u32, u64, u64)>>,
+    pub(crate) page_kinds: Vec<Option<PageTexKind>>,
     pub(crate) textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     pub(crate) standalone_textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
+    /// Dirty-page incremental sync cursor matching the last uploaded `ImageAtlas`.
+    pub(crate) last_atlas_id: Option<u64>,
+    pub(crate) last_full_sync_epoch: u64,
+    pub(crate) last_dirty_epoch: u64,
+    pub(crate) needs_full_sync: bool,
+    /// Page indices that could not bind on a prior frame (e.g. awaiting async reload/upload).
+    pub(crate) retry_pages: Vec<usize>,
+    /// Reusable scratch buffer for draining `ImageAtlas::take_dirty_pages` with 0 allocations.
+    pub(crate) dirty_scratch: Vec<usize>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) disabled_compression_features: wgpu::Features,
 }
@@ -34,8 +57,15 @@ impl Default for BlockImageState {
         Self {
             mip_levels: Vec::new(),
             keys: Vec::new(),
+            page_kinds: Vec::new(),
             textures: rustc_hash::FxHashMap::default(),
             standalone_textures: rustc_hash::FxHashMap::default(),
+            last_atlas_id: None,
+            last_full_sync_epoch: 0,
+            last_dirty_epoch: 0,
+            needs_full_sync: true,
+            retry_pages: Vec::new(),
+            dirty_scratch: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             disabled_compression_features: wgpu::Features::empty(),
         }
@@ -125,6 +155,131 @@ impl Renderer {
         self.uploads.block_images.disabled_compression_features = features;
     }
 
+    /// Releases the binding at `self.images[index]` and decrements its shared texture refcount
+    /// in O(1), immediately dropping unused shared block/standalone textures with zero scans.
+    pub(crate) fn unbind_image_page(&mut self, index: usize) -> bool {
+        let had = self.images.get_mut(index).and_then(Option::take).is_some();
+        if let Some(m) = self.uploads.block_images.mip_levels.get_mut(index) {
+            *m = 0;
+        }
+        let old_key = self.uploads.block_images.keys.get_mut(index).and_then(Option::take);
+        let old_kind = self
+            .uploads
+            .block_images
+            .page_kinds
+            .get_mut(index)
+            .and_then(Option::take);
+        if let (Some(kind), Some((source_id, _, generation, alloc_id))) = (old_kind, old_key) {
+            match kind {
+                PageTexKind::Block => {
+                    if let Some(bt) = self.uploads.block_images.textures.get_mut(&source_id)
+                        && bt.generation == generation
+                        && bt.alloc_id == alloc_id
+                    {
+                        bt.ref_count = bt.ref_count.saturating_sub(1);
+                        if bt.ref_count == 0 {
+                            self.uploads.block_images.textures.remove(&source_id);
+                        }
+                    }
+                }
+                PageTexKind::Standalone => {
+                    if let Some(st) = self.uploads.block_images.standalone_textures.get_mut(&source_id)
+                        && st.generation == generation
+                        && st.alloc_id == alloc_id
+                    {
+                        st.ref_count = st.ref_count.saturating_sub(1);
+                        if st.ref_count == 0 {
+                            self.uploads.block_images.standalone_textures.remove(&source_id);
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                PageTexKind::SharedTail(_, _) => {}
+            }
+        }
+        had
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ensure_shared_standalone_entry(
+        &mut self,
+        source_id: u64,
+        texture: wgpu::Texture,
+        generation: u64,
+        alloc_id: u64,
+        format: wgpu::TextureFormat,
+        base_mip: u32,
+        mip_count: u32,
+    ) {
+        let replace = self
+            .uploads
+            .block_images
+            .standalone_textures
+            .get(&source_id)
+            .is_none_or(|st| {
+                st.generation != generation
+                    || st.alloc_id != alloc_id
+                    || st.format != format
+                    || st.base_mip != base_mip
+                    || st.mip_count != mip_count
+                    || st.texture != texture
+            });
+        if replace {
+            self.uploads.block_images.standalone_textures.insert(
+                source_id,
+                BlockGpuTexture {
+                    texture,
+                    generation,
+                    alloc_id,
+                    format,
+                    base_mip,
+                    mip_count,
+                    ref_count: 0,
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_shared_block_entry(
+        &mut self,
+        source_id: u64,
+        texture: wgpu::Texture,
+        generation: u64,
+        alloc_id: u64,
+        format: wgpu::TextureFormat,
+        base_mip: u32,
+        mip_count: u32,
+    ) {
+        let replace = self
+            .uploads
+            .block_images
+            .textures
+            .get(&source_id)
+            .is_none_or(|bt| {
+                bt.generation != generation
+                    || bt.alloc_id != alloc_id
+                    || bt.format != format
+                    || bt.base_mip != base_mip
+                    || bt.mip_count != mip_count
+                    || bt.texture != texture
+            });
+        if replace {
+            self.uploads.block_images.textures.insert(
+                source_id,
+                BlockGpuTexture {
+                    texture,
+                    generation,
+                    alloc_id,
+                    format,
+                    base_mip,
+                    mip_count,
+                    ref_count: 0,
+                },
+            );
+        }
+    }
+
     /// Calls `f(page_index, texture)` once per distinct underlying GPU image texture (deduplicating
     /// shared multi-mip block textures bound across sibling mip pages).
     pub(crate) fn for_each_unique_image_texture(&self, mut f: impl FnMut(usize, &wgpu::Texture)) {
@@ -141,7 +296,7 @@ impl Renderer {
             Vec::with_capacity(blocks.textures.len() + blocks.standalone_textures.len());
         for (idx, slot) in self.images.iter().enumerate() {
             let Some((tex, _)) = slot else { continue };
-            if let Some(Some((source_id, _, _))) = blocks.keys.get(idx)
+            if let Some(Some((source_id, _, _, _))) = blocks.keys.get(idx)
                 && (blocks.textures.contains_key(source_id)
                     || blocks.standalone_textures.contains_key(source_id))
             {
@@ -151,208 +306,6 @@ impl Renderer {
                 seen.push(*source_id);
             }
             f(idx, tex);
-        }
-    }
-
-    /// Adopts an off-UI-thread uploaded standalone multi-mip RGBA8 texture for `index` in O(1),
-    /// or uploads synchronously on `wasm32` / frame-0 headless draws where no worker texture was
-    /// pre-published (#6107).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn upload_standalone_page(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        images: &mut ImageAtlas,
-        index: usize,
-        meta: StandalonePageMeta,
-        #[cfg(not(target_arch = "wasm32"))] uploader_key: Option<u64>,
-        dropped_or_replaced: &mut bool,
-    ) {
-        let key = (meta.source_id, meta.mip_level, meta.generation);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(dev_key) = uploader_key
-            && let Some(handle) = images.page_gpu_handle(index, dev_key)
-            && let Ok(uploaded) = handle.downcast::<crate::upload::worker::UploadedImageTexture>()
-            && uploaded.device_key == dev_key
-            && uploaded.generation == meta.generation
-            && !uploaded.is_block_native
-            && meta.mip_level >= uploaded.base_mip
-            && meta.mip_level - uploaded.base_mip < uploaded.mip_count
-        {
-            let view_mip = meta.mip_level - uploaded.base_mip;
-            images.mark_standalone_page_uploaded(index);
-            self.uploads.block_images.standalone_textures.insert(
-                meta.source_id,
-                BlockGpuTexture {
-                    texture: uploaded.texture.clone(),
-                    generation: meta.generation,
-                    format: uploaded.format,
-                    base_mip: uploaded.base_mip,
-                    mip_count: uploaded.mip_count,
-                },
-            );
-            let same_binding = self.uploads.block_images.keys[index] == Some(key)
-                && self.uploads.block_images.mip_levels[index] == view_mip
-                && self.images[index]
-                    .as_ref()
-                    .is_some_and(|(t, _)| *t == uploaded.texture);
-            if !same_binding {
-                let prev = self.images[index].take();
-                *dropped_or_replaced |= prev.is_some();
-                let bind = Self::image_bind_group_mip(
-                    device,
-                    &self.bind_layout,
-                    &self.globals,
-                    self.uber.outlines(),
-                    &self.atlas,
-                    &uploaded.texture,
-                    &self.image_sampler,
-                    None,
-                    view_mip,
-                );
-                self.images[index] = Some((uploaded.texture.clone(), bind));
-                self.uploads.block_images.mip_levels[index] = view_mip;
-                self.uploads.block_images.keys[index] = Some(key);
-                self.layers.bump_image_version(index);
-                self.layers.sync_uploaded_image_slots(index, images);
-                self.layers.invalidate_caches_for_image_page(index);
-                self.layers.bump_image_page_content(index);
-                #[cfg(any(test, feature = "test-hooks"))]
-                crate::upload::worker::note_texture_adopted();
-            }
-            return;
-        }
-
-        let need_upload = self
-            .uploads
-            .block_images
-            .standalone_textures
-            .get(&meta.source_id)
-            .is_none_or(|st| {
-                st.generation != meta.generation
-                    || meta.mip_level < st.base_mip
-                    || meta.mip_level - st.base_mip >= st.mip_count
-            });
-        if need_upload {
-            let Some(upload) = images.take_standalone_upload(index) else {
-                images.request_standalone_reload(index);
-                return;
-            };
-            let total_mips = if rune_image::gpu_budget_active() {
-                upload.mip_count().min(meta.mip_count as usize)
-            } else {
-                upload.mip_count()
-            };
-            let mut base_mip = 0usize;
-            let mut base_dims = (0u32, 0u32);
-            while base_mip < total_mips {
-                if let Some((w, h, _)) = upload.mip(base_mip)
-                    && w > 0
-                    && h > 0
-                    && w.max(h) <= self.max_texture_dim
-                {
-                    base_dims = (w, h);
-                    break;
-                }
-                base_mip += 1;
-            }
-            if base_dims.0 == 0 || base_dims.1 == 0 {
-                images.clear_page_uploads(index);
-                return;
-            }
-            let gpu_mips = (total_mips - base_mip) as u32;
-            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-            let texture = Self::standalone_image_texture(
-                device,
-                format,
-                base_dims.0,
-                base_dims.1,
-                gpu_mips,
-            );
-            for lv in 0..gpu_mips {
-                if let Some((w, h, bytes)) = upload.mip(base_mip + lv as usize) {
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    crate::upload::worker::note_texture_write();
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: lv,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytes,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(w * 4),
-                            rows_per_image: Some(h),
-                        },
-                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    );
-                }
-            }
-            if rune_image::gpu_budget_active() {
-                let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-                let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                let control = crate::upload::head_control::ManagedHeadTexture::new(
-                    texture.clone(),
-                    None,
-                    self.device_key.as_u64(),
-                    supports_purgeable,
-                );
-                images.attach_budget_head_control(
-                    meta.source_id,
-                    meta.generation,
-                    logical_bytes,
-                    control,
-                    supports_purgeable,
-                );
-            }
-            self.uploads.block_images.standalone_textures.insert(
-                meta.source_id,
-                BlockGpuTexture {
-                    texture,
-                    generation: meta.generation,
-                    format,
-                    base_mip: base_mip as u32,
-                    mip_count: gpu_mips,
-                },
-            );
-            images.finish_standalone_upload(index, upload);
-        } else {
-            images.mark_standalone_page_uploaded(index);
-        }
-        let Some(st) = self.uploads.block_images.standalone_textures.get(&meta.source_id) else {
-            return;
-        };
-        if meta.mip_level < st.base_mip || meta.mip_level - st.base_mip >= st.mip_count {
-            return;
-        }
-        let view_mip = meta.mip_level - st.base_mip;
-        let same_binding = self.uploads.block_images.keys[index] == Some(key)
-            && self.uploads.block_images.mip_levels[index] == view_mip
-            && self.images[index].as_ref().is_some_and(|(t, _)| *t == st.texture);
-        if !same_binding {
-            let tex = st.texture.clone();
-            let prev = self.images[index].take();
-            *dropped_or_replaced |= prev.is_some();
-            let bind = Self::image_bind_group_mip(
-                device,
-                &self.bind_layout,
-                &self.globals,
-                self.uber.outlines(),
-                &self.atlas,
-                &tex,
-                &self.image_sampler,
-                None,
-                view_mip,
-            );
-            self.images[index] = Some((tex, bind));
-            self.uploads.block_images.mip_levels[index] = view_mip;
-            self.uploads.block_images.keys[index] = Some(key);
-            self.layers.bump_image_version(index);
-            self.layers.sync_uploaded_image_slots(index, images);
-            self.layers.invalidate_caches_for_image_page(index);
-            self.layers.bump_image_page_content(index);
         }
     }
 
@@ -369,7 +322,7 @@ impl Renderer {
         meta: BlockPageMeta,
         #[cfg(not(target_arch = "wasm32"))] uploader_key: Option<u64>,
         dropped_or_replaced: &mut bool,
-    ) {
+    ) -> bool {
         let (bw, bh) = meta.format.block_dimensions();
         let phys_base_w = meta.base_size[0].next_multiple_of(bw);
         let phys_base_h = meta.base_size[1].next_multiple_of(bh);
@@ -393,7 +346,7 @@ impl Renderer {
                     bh,
                 ));
 
-        let key = (meta.source_id, meta.mip_level, meta.generation);
+        let key = (meta.source_id, meta.mip_level, meta.generation, meta.gpu_alloc_id);
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(dev_key) = uploader_key
@@ -408,24 +361,23 @@ impl Renderer {
         {
             let view_mip = meta.mip_level - uploaded.base_mip;
             images.mark_block_page_uploaded(index);
-            self.uploads.block_images.textures.insert(
+            self.ensure_shared_block_entry(
                 meta.source_id,
-                BlockGpuTexture {
-                    texture: uploaded.texture.clone(),
-                    generation: meta.generation,
-                    format: uploaded.format,
-                    base_mip: uploaded.base_mip,
-                    mip_count: uploaded.mip_count,
-                },
+                uploaded.texture.clone(),
+                meta.generation,
+                meta.gpu_alloc_id,
+                uploaded.format,
+                uploaded.base_mip,
+                uploaded.mip_count,
             );
             let same_binding = self.uploads.block_images.keys[index] == Some(key)
+                && self.uploads.block_images.page_kinds[index] == Some(PageTexKind::Block)
                 && self.uploads.block_images.mip_levels[index] == view_mip
                 && self.images[index]
                     .as_ref()
                     .is_some_and(|(t, _)| *t == uploaded.texture);
             if !same_binding {
-                let prev = self.images[index].take();
-                *dropped_or_replaced |= prev.is_some();
+                *dropped_or_replaced |= self.unbind_image_page(index);
                 let bind = Self::image_bind_group_mip(
                     device,
                     &self.bind_layout,
@@ -440,6 +392,10 @@ impl Renderer {
                 self.images[index] = Some((uploaded.texture.clone(), bind));
                 self.uploads.block_images.mip_levels[index] = view_mip;
                 self.uploads.block_images.keys[index] = Some(key);
+                self.uploads.block_images.page_kinds[index] = Some(PageTexKind::Block);
+                if let Some(bt) = self.uploads.block_images.textures.get_mut(&meta.source_id) {
+                    bt.ref_count = bt.ref_count.saturating_add(1);
+                }
                 self.layers.bump_image_version(index);
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
@@ -447,19 +403,20 @@ impl Renderer {
                 #[cfg(any(test, feature = "test-hooks"))]
                 crate::upload::worker::note_texture_adopted();
             }
-            return;
+            return false;
         }
 
         if multi_mip_ok {
             let need_upload = self.uploads.block_images.textures.get(&meta.source_id).is_none_or(|bt| {
                 bt.generation != meta.generation
+                    || (meta.gpu_alloc_id != 0 && bt.alloc_id != meta.gpu_alloc_id)
                     || bt.format != target_format
                     || bt.mip_count != meta.mip_count
             });
             if need_upload {
                 let Some(upload) = images.take_block_upload(index) else {
                     images.request_block_reload(index);
-                    return;
+                    return true;
                 };
                 let texture = Self::block_image_texture(
                     device,
@@ -514,29 +471,26 @@ impl Renderer {
                         supports_purgeable,
                     );
                 }
-                self.uploads.block_images.textures.insert(
+                self.ensure_shared_block_entry(
                     meta.source_id,
-                    BlockGpuTexture {
-                        texture,
-                        generation: meta.generation,
-                        format: target_format,
-                        base_mip: 0,
-                        mip_count: meta.mip_count,
-                    },
+                    texture,
+                    meta.generation,
+                    meta.gpu_alloc_id,
+                    target_format,
+                    0,
+                    meta.mip_count,
                 );
                 images.finish_block_upload(index, upload);
             } else {
                 images.mark_block_page_uploaded(index);
             }
+            let bt_tex = self.uploads.block_images.textures.get(&meta.source_id).unwrap().texture.clone();
             let same_binding = self.uploads.block_images.keys[index] == Some(key)
+                && self.uploads.block_images.page_kinds[index] == Some(PageTexKind::Block)
                 && self.uploads.block_images.mip_levels[index] == meta.mip_level
-                && self.images[index]
-                    .as_ref()
-                    .is_some_and(|(t, _)| t.format() == target_format && t.mip_level_count() == meta.mip_count);
+                && self.images[index].as_ref().is_some_and(|(t, _)| *t == bt_tex);
             if !same_binding {
-                let bt_tex = self.uploads.block_images.textures.get(&meta.source_id).unwrap().texture.clone();
-                let prev = self.images[index].take();
-                *dropped_or_replaced |= prev.is_some();
+                *dropped_or_replaced |= self.unbind_image_page(index);
                 let bind = Self::image_bind_group_mip(
                     device,
                     &self.bind_layout,
@@ -551,18 +505,21 @@ impl Renderer {
                 self.images[index] = Some((bt_tex, bind));
                 self.uploads.block_images.mip_levels[index] = meta.mip_level;
                 self.uploads.block_images.keys[index] = Some(key);
+                self.uploads.block_images.page_kinds[index] = Some(PageTexKind::Block);
+                if let Some(bt) = self.uploads.block_images.textures.get_mut(&meta.source_id) {
+                    bt.ref_count = bt.ref_count.saturating_add(1);
+                }
                 self.layers.bump_image_version(index);
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
             }
-            return;
+            return false;
         }
 
         if native_ok {
-            // Single-mip native compressed texture when non-block-multiple level 0 cannot share
-            // a single WebGPU mip pyramid.
             let same_binding = self.uploads.block_images.keys[index] == Some(key)
+                && self.uploads.block_images.page_kinds[index].is_none()
                 && images.pages[index].dirty.is_none()
                 && self.images[index].as_ref().is_some_and(|(t, _)| {
                     t.format() == target_format
@@ -571,18 +528,17 @@ impl Renderer {
                         && t.mip_level_count() == 1
                 });
             if same_binding {
-                return;
+                return false;
             }
             let Some(upload) = images.take_block_upload(index) else {
                 images.request_block_reload(index);
-                return;
+                return true;
             };
             let Some((_, _, bytes)) = upload.level(meta.mip_level as usize) else {
                 images.clear_page_uploads(index);
-                return;
+                return false;
             };
-            let prev = self.images[index].take();
-            *dropped_or_replaced |= prev.is_some();
+            *dropped_or_replaced |= self.unbind_image_page(index);
             let texture = Self::block_image_texture(device, target_format, phys_page_w, phys_page_h, 1);
             let row_bytes = (phys_page_w / bw) * 16;
             let rows = phys_page_h / bh;
@@ -638,39 +594,39 @@ impl Renderer {
             self.images[index] = Some((texture, bind));
             self.uploads.block_images.mip_levels[index] = 0;
             self.uploads.block_images.keys[index] = Some(key);
+            self.uploads.block_images.page_kinds[index] = None;
             images.finish_block_upload(index, upload);
             self.layers.bump_image_version(index);
             self.layers.sync_uploaded_image_slots(index, images);
             self.layers.invalidate_caches_for_image_page(index);
             self.layers.bump_image_page_content(index);
-            return;
+            return false;
         }
 
-        // Software fallback: device lacks ASTC/BC7 (or test hook disabled it). Decode only the
-        // drawn mip level to RGBA8 so the image never draws blank.
+        // Software fallback: device lacks ASTC/BC7 (or test hook disabled it).
         let fallback_format = if meta.srgb {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
             wgpu::TextureFormat::Rgba8Unorm
         };
         let same_fallback = self.uploads.block_images.keys[index] == Some(key)
+            && self.uploads.block_images.page_kinds[index].is_none()
             && images.pages[index].dirty.is_none()
             && self.images[index].as_ref().is_some_and(|(t, _)| {
                 t.format() == fallback_format && t.width() == page_w && t.height() == page_h
             });
         if same_fallback {
-            return;
+            return false;
         }
         let Some(upload) = images.take_block_upload(index) else {
             images.request_block_reload(index);
-            return;
+            return true;
         };
         let Some((w, h, rgba)) = upload.decode_level_rgba(meta.mip_level as usize) else {
             images.clear_page_uploads(index);
-            return;
+            return false;
         };
-        let prev = self.images[index].take();
-        *dropped_or_replaced |= prev.is_some();
+        *dropped_or_replaced |= self.unbind_image_page(index);
         let texture = if meta.srgb {
             Self::image_texture(device, w, h)
         } else {
@@ -707,43 +663,12 @@ impl Renderer {
         self.images[index] = Some((texture, bind));
         self.uploads.block_images.mip_levels[index] = 0;
         self.uploads.block_images.keys[index] = Some(key);
+        self.uploads.block_images.page_kinds[index] = None;
         images.finish_block_upload(index, upload);
         self.layers.bump_image_version(index);
         self.layers.sync_uploaded_image_slots(index, images);
         self.layers.invalidate_caches_for_image_page(index);
         self.layers.bump_image_page_content(index);
-    }
-
-    /// Drops shared block and standalone GPU textures no longer referenced by any active page.
-    pub(crate) fn prune_block_textures(&mut self, images: &ImageAtlas) {
-        let gpu_images = &self.images;
-        if !self.uploads.block_images.textures.is_empty() {
-            self.uploads.block_images.textures.retain(|&source_id, bt| {
-                images.pages.iter().enumerate().any(|(idx, p)| {
-                    p.is_active()
-                        && p.block_meta().is_some_and(|m| {
-                            m.source_id == source_id
-                                && m.generation == bt.generation
-                                && gpu_images.get(idx).and_then(Option::as_ref).is_some_and(|(t, _)| {
-                                    t.format() == bt.format && t.mip_level_count() == bt.mip_count
-                                })
-                        })
-                })
-            });
-        }
-        if !self.uploads.block_images.standalone_textures.is_empty() {
-            self.uploads.block_images.standalone_textures.retain(|&source_id, st| {
-                images.pages.iter().enumerate().any(|(idx, p)| {
-                    p.is_active()
-                        && p.standalone_meta().is_some_and(|m| {
-                            m.source_id == source_id
-                                && m.generation == st.generation
-                                && gpu_images.get(idx).and_then(Option::as_ref).is_some_and(|(t, _)| {
-                                    t.format() == st.format && t.mip_level_count() == st.mip_count
-                                })
-                        })
-                })
-            });
-        }
+        false
     }
 }

@@ -87,7 +87,7 @@ pub use from_url::font_file;
 #[doc(hidden)]
 pub use gpu_upload::{
     BlockUploadInfo, GpuImageHandle, GpuImageUploader, GpuResidentSlot, GpuUploadPayload,
-    STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, register_gpu_uploader,
+    PublishedTail, STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, register_gpu_uploader,
     unregister_gpu_uploader,
 };
 pub use heif::HeifError;
@@ -112,9 +112,10 @@ pub use residency::{BUDGET_HEAD_THRESHOLD, GpuBudget, GpuStats};
 #[doc(hidden)]
 pub use residency::{
     GpuHeadControl, HeadLookup, HeadRegistration, HeadState, block_head_bytes, device_scope,
-    evict_device as evict_budget_device, first_tail_level, gpu_budget_active, head_mip_count,
-    is_budget_head_level, is_budget_tail_level, pin_atlas_for_submit, rgba_head_bytes,
-    unpin_atlas_after_submit,
+    evict_device as evict_budget_device, evict_device_tails, first_tail_level, gpu_budget_active,
+    head_mip_count, is_budget_head_level, is_budget_tail_level, pin_atlas_for_submit,
+    register_device_tail_page, rgba_head_bytes, unpin_atlas_after_submit,
+    unregister_device_tail_page,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
@@ -123,7 +124,10 @@ pub use residency::{
     set_mock_purgeable_for_test,
 };
 #[doc(hidden)]
-pub use shelf::TailPageMeta;
+pub use shelf::{
+    SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions,
+    tail_page_logical_bytes,
+};
 pub use svg::sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };

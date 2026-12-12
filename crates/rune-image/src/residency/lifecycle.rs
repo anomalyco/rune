@@ -1,11 +1,12 @@
-//! Global GPU residency promotion, frame-end enforcement, idle/unseen rest demotion, OS memory
-//! pressure eviction, scope migration, and test hooks for [`super::BudgetCoordinator`].
+//! Global GPU residency promotion, O(visible) frame-end enforcement, idle/unseen rest demotion, OS
+//! memory-pressure eviction, device-shared tail accounting, scope migration, and test hooks for
+//! [`super::BudgetCoordinator`].
 
 use std::sync::Arc;
 
 use super::{
     DeferredAction, EndFrameBudgetPlan, GpuHeadControl, HeadKey, HeadLookup, HeadState,
-    atlas_scope, coordinator, device_scope, gpu_budget_active, run_actions,
+    ResidencyEvent, atlas_scope, coordinator, device_scope, gpu_budget_active, run_actions,
 };
 
 /// Touches `(scope, source_id, generation)` for `atlas_id`, promoting it from `Volatile` back to
@@ -24,26 +25,31 @@ pub fn touch_or_promote_head(
     let key = HeadKey { scope, source_id };
     let promote_ctrl = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        let touch = c.next_clock();
-        let Some(rec) = c.heads.get_mut(&key) else {
+        let Some((state, alloc_id)) = c
+            .heads
+            .get(&key)
+            .filter(|r| r.generation == generation)
+            .map(|r| (r.state, r.alloc_id))
+        else {
             return HeadLookup::Missing;
         };
-        if rec.generation != generation {
-            return HeadLookup::Missing;
-        }
-        match rec.state {
+        match state {
             HeadState::Resident => {
-                rec.last_touch = touch;
-                rec.drawn_this_frame.insert(atlas_id);
-                return HeadLookup::Resident;
+                let touch = c.next_clock();
+                c.set_head_state(key, HeadState::Resident, Some(touch));
+                c.note_drawn(key, atlas_id);
+                return HeadLookup::Resident(alloc_id);
             }
             HeadState::Volatile => {
                 #[cfg(any(test, feature = "test-hooks"))]
-                if rec.control.is_none() && rec.mock_purged {
-                    let _removed = c.heads.remove(&key);
+                if c.heads
+                    .get(&key)
+                    .is_some_and(|r| r.control.is_none() && r.mock_purged)
+                {
+                    let _removed = c.remove_head_rec(&key, true);
                     return HeadLookup::Purged;
                 }
-                rec.control.clone()
+                c.heads.get(&key).and_then(|r| r.control.clone())
             }
         }
     };
@@ -57,20 +63,22 @@ pub fn touch_or_promote_head(
     let result = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if intact {
-            let touch = c.next_clock();
-            if let Some(rec) = c.heads.get_mut(&key)
-                && rec.generation == generation
-            {
-                rec.state = HeadState::Resident;
-                rec.last_touch = touch;
-                rec.drawn_this_frame.insert(atlas_id);
+            let alloc_id = c
+                .heads
+                .get(&key)
+                .filter(|r| r.generation == generation)
+                .map(|r| r.alloc_id);
+            if let Some(alloc_id) = alloc_id {
+                let touch = c.next_clock();
+                c.set_head_state(key, HeadState::Resident, Some(touch));
+                c.note_drawn(key, atlas_id);
                 let _excess = c.enforce_locked(Some(key), &mut actions);
-                HeadLookup::Resident
+                HeadLookup::Resident(alloc_id)
             } else {
                 HeadLookup::Missing
             }
         } else {
-            if let Some(rec) = c.heads.remove(&key)
+            if let Some(rec) = c.remove_head_rec(&key, true)
                 && let Some(ctrl) = rec.control
             {
                 actions.push(DeferredAction::Release(ctrl));
@@ -85,22 +93,30 @@ pub fn touch_or_promote_head(
 }
 
 /// Counts [`crate::Image::warm`] as a recency use for any resident/volatile head of `source_id`,
-/// promoting a volatile head back to resident when possible.
+/// promoting a volatile head back to resident when possible, in O(scopes_for_source) time.
 pub(crate) fn touch_warm_source(source_id: u64) {
     if !gpu_budget_active() {
         return;
     }
     let to_promote: Vec<(HeadKey, u64, Option<Arc<dyn GpuHeadControl>>)> = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(scopes) = c.scopes_by_source.get(&source_id).cloned() else {
+            return;
+        };
         let touch = c.next_clock();
         let mut promote = Vec::new();
-        for (&key, rec) in c.heads.iter_mut() {
-            if key.source_id != source_id {
+        for scope in scopes {
+            let key = HeadKey { scope, source_id };
+            let Some((state, generation, ctrl)) = c
+                .heads
+                .get(&key)
+                .map(|r| (r.state, r.generation, r.control.clone()))
+            else {
                 continue;
-            }
-            rec.last_touch = touch;
-            if rec.state == HeadState::Volatile {
-                promote.push((key, rec.generation, rec.control.clone()));
+            };
+            c.set_head_state(key, state, Some(touch));
+            if state == HeadState::Volatile {
+                promote.push((key, generation, ctrl));
             }
         }
         promote
@@ -113,18 +129,16 @@ pub(crate) fn touch_warm_source(source_id: u64) {
         let intact = ctrl.as_ref().is_none_or(|h| h.make_non_volatile());
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if intact {
-            let touch = c.next_clock();
-            if let Some(rec) = c.heads.get_mut(&key)
-                && rec.generation == generation
-            {
-                rec.state = HeadState::Resident;
-                rec.last_touch = touch;
+            let matches = c.heads.get(&key).is_some_and(|r| r.generation == generation);
+            if matches {
+                let touch = c.next_clock();
+                c.set_head_state(key, HeadState::Resident, Some(touch));
                 // Do not protect an undrawn head promoted by `warm()`: `last_touch` already gives
                 // it newest-LRU priority when `budget.resident` can fit it, while `resident == 0`
                 // stays strictly bounded.
                 let _excess = c.enforce_locked(None, &mut actions);
             }
-        } else if let Some(rec) = c.heads.remove(&key)
+        } else if let Some(rec) = c.remove_head_rec(&key, true)
             && let Some(old_ctrl) = rec.control
         {
             actions.push(DeferredAction::Release(old_ctrl));
@@ -133,10 +147,96 @@ pub(crate) fn touch_warm_source(source_id: u64) {
     run_actions(actions);
 }
 
-/// Completes a frame for `atlas_id`: reaps dead handles, enforces the global `resident` and
-/// `volatile` caps (never evicting heads drawn in this frame), and shifts `drawn_this_frame` into
-/// `shown_last_frame` (and `pinned_for_submit` when `defer_unpin_until_submit` is true so GPU
-/// textures stay pinned until `queue.submit` finishes).
+/// Immediately releases any undrawn head belonging to a dropped `FrameInner` (`source_id`), or
+/// queues it for O(dead) end-of-frame reaping if currently drawn/pinned, and logs a `SourceDropped`
+/// event for atlases in O(1).
+pub(crate) fn on_source_dropped(source_id: u64) {
+    if !gpu_budget_active() {
+        return;
+    }
+    let mut actions = Vec::new();
+    {
+        let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(scopes) = c.scopes_by_source.get(&source_id).cloned() {
+            for scope in scopes {
+                let key = HeadKey { scope, source_id };
+                if let Some(rec) = c.heads.get(&key) {
+                    if rec.is_drawn_now() {
+                        c.dead_heads.push(key);
+                    } else if let Some(removed) = c.remove_head_rec(&key, false)
+                        && let Some(ctrl) = removed.control
+                    {
+                        actions.push(DeferredAction::Release(ctrl));
+                    }
+                }
+            }
+        }
+        c.push_event(ResidencyEvent::SourceDropped { source_id });
+    }
+    run_actions(actions);
+}
+
+/// Returns whether the configured budget can retain an undrawn head of `head_bytes` (in either
+/// `resident` or `volatile`), avoiding useless eager uploads when `budget == { 0, 0 }`.
+pub(crate) fn can_retain_undrawn_head(head_bytes: u64) -> bool {
+    if !gpu_budget_active() {
+        return false;
+    }
+    let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(budget) = c.budget else {
+        return false;
+    };
+    budget.resident >= head_bytes || budget.volatile >= head_bytes
+}
+
+/// Returns the current monotonic residency event sequence number (used to initialize new atlases).
+pub(crate) fn current_event_seq() -> u64 {
+    if !gpu_budget_active() {
+        return 0;
+    }
+    let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    c.next_event_seq
+}
+
+/// Drains head-eviction (for `scope`) and source-drop events since `*cursor`, advancing `*cursor`.
+/// Returns `Err(())` only if `*cursor` fell behind the bounded event ring, signalling the caller
+/// to perform a one-shot resync scan.
+pub(crate) fn drain_events_since(cursor: &mut u64, scope: u64) -> Result<Vec<ResidencyEvent>, ()> {
+    if !gpu_budget_active() {
+        return Ok(Vec::new());
+    }
+    let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    if *cursor >= c.next_event_seq {
+        return Ok(Vec::new());
+    }
+    let oldest = c.events.front().map_or(c.next_event_seq, |&(seq, _)| seq);
+    if *cursor + 1 < oldest {
+        *cursor = c.next_event_seq;
+        return Err(());
+    }
+    let mut out = Vec::new();
+    for &(seq, ev) in &c.events {
+        if seq <= *cursor {
+            continue;
+        }
+        match ev {
+            ResidencyEvent::HeadEvicted { scope: ev_scope, .. } if ev_scope == scope => {
+                out.push(ev);
+            }
+            ResidencyEvent::SourceDropped { .. } => {
+                out.push(ev);
+            }
+            ResidencyEvent::HeadEvicted { .. } => {}
+        }
+    }
+    *cursor = c.next_event_seq;
+    Ok(out)
+}
+
+/// Completes a frame for `atlas_id` in O(visible + evicted + dead) time: reaps dead handles,
+/// enforces the global `resident` and `volatile` caps (never evicting heads drawn in this frame),
+/// and shifts `drawn_this_frame` into `shown_last_frame` (and `pinned_for_submit` when
+/// `defer_unpin_until_submit` is true so GPU textures stay pinned until `queue.submit` finishes).
 #[doc(hidden)]
 pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndFrameBudgetPlan {
     if !gpu_budget_active() {
@@ -145,20 +245,48 @@ pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndF
     let mut actions = Vec::new();
     let excess_tail_bytes = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        for rec in c.heads.values_mut() {
-            rec.pinned_for_submit.remove(atlas_id);
+        if let Some(prev_pinned) = c.atlas_pinned.remove(&atlas_id) {
+            for key in prev_pinned {
+                if let Some(rec) = c.heads.get_mut(&key) {
+                    rec.pinned_for_submit.remove(atlas_id);
+                }
+            }
         }
         // Enforce BEFORE clearing `drawn_this_frame` so anything drawn in this frame is strictly
         // protected from eviction on this frame's `end_frame`.
         let excess = c.enforce_locked(None, &mut actions);
-        for rec in c.heads.values_mut() {
-            if rec.drawn_this_frame.remove(atlas_id) {
-                rec.shown_last_frame.insert(atlas_id);
-                if defer_unpin_until_submit {
-                    rec.pinned_for_submit.insert(atlas_id);
-                }
-            } else {
+
+        let old_shown = c.atlas_shown.remove(&atlas_id).unwrap_or_default();
+        for key in old_shown {
+            if let Some(rec) = c.heads.get_mut(&key) {
                 rec.shown_last_frame.remove(atlas_id);
+            }
+        }
+        let drawn = c.atlas_drawn.remove(&atlas_id).unwrap_or_default();
+        if !drawn.is_empty() {
+            let mut next_shown = Vec::with_capacity(drawn.len());
+            let mut next_pinned = if defer_unpin_until_submit {
+                Vec::with_capacity(drawn.len())
+            } else {
+                Vec::new()
+            };
+            for key in drawn {
+                if let Some(rec) = c.heads.get_mut(&key)
+                    && rec.drawn_this_frame.remove(atlas_id)
+                {
+                    if rec.shown_last_frame.insert(atlas_id) {
+                        next_shown.push(key);
+                    }
+                    if defer_unpin_until_submit && rec.pinned_for_submit.insert(atlas_id) {
+                        next_pinned.push(key);
+                    }
+                }
+            }
+            if !next_shown.is_empty() {
+                c.atlas_shown.insert(atlas_id, next_shown);
+            }
+            if !next_pinned.is_empty() {
+                c.atlas_pinned.insert(atlas_id, next_pinned);
             }
         }
         excess
@@ -169,29 +297,44 @@ pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndF
 
 /// Pins heads shown in `atlas_id`'s latest finished frame until GPU submission finishes so
 /// concurrent background uploads cannot evict or volatilize textures referenced by the frame about
-/// to submit.
+/// to submit. Strictly O(visible).
 #[doc(hidden)]
 pub fn pin_atlas_for_submit(atlas_id: u64) {
     if !gpu_budget_active() {
         return;
     }
     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    for rec in c.heads.values_mut() {
-        if rec.shown_last_frame.0.contains(&atlas_id) {
-            rec.pinned_for_submit.insert(atlas_id);
+    let Some(shown) = c.atlas_shown.get(&atlas_id).cloned() else {
+        return;
+    };
+    let mut newly_pinned = Vec::new();
+    for key in shown {
+        if let Some(rec) = c.heads.get_mut(&key)
+            && rec.pinned_for_submit.insert(atlas_id)
+        {
+            newly_pinned.push(key);
         }
+    }
+    if !newly_pinned.is_empty() {
+        c.atlas_pinned.entry(atlas_id).or_default().extend(newly_pinned);
     }
 }
 
-/// Releases `atlas_id`'s GPU-submission draw pins once `queue.submit` completes (or on renderer drop).
+/// Releases `atlas_id`'s GPU-submission draw pins once `queue.submit` completes (or on renderer
+/// drop). Strictly O(visible).
 #[doc(hidden)]
 pub fn unpin_atlas_after_submit(atlas_id: u64) {
     if !gpu_budget_active() {
         return;
     }
     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    for rec in c.heads.values_mut() {
-        rec.pinned_for_submit.remove(atlas_id);
+    let Some(pinned) = c.atlas_pinned.remove(&atlas_id) else {
+        return;
+    };
+    for key in pinned {
+        if let Some(rec) = c.heads.get_mut(&key) {
+            rec.pinned_for_submit.remove(atlas_id);
+        }
     }
 }
 
@@ -211,6 +354,24 @@ pub fn demote_all_heads_for_atlas(atlas_id: u64, scope: u64) {
     demote_heads_for_atlas_inner(atlas_id, scope, true);
 }
 
+fn clear_atlas_refs_locked(c: &mut super::BudgetCoordinator, atlas_id: u64) {
+    let shown = c.atlas_shown.remove(&atlas_id);
+    let drawn = c.atlas_drawn.remove(&atlas_id);
+    let pinned = c.atlas_pinned.remove(&atlas_id);
+    for key in shown
+        .into_iter()
+        .flatten()
+        .chain(drawn.into_iter().flatten())
+        .chain(pinned.into_iter().flatten())
+    {
+        if let Some(rec) = c.heads.get_mut(&key) {
+            rec.shown_last_frame.remove(atlas_id);
+            rec.drawn_this_frame.remove(atlas_id);
+            rec.pinned_for_submit.remove(atlas_id);
+        }
+    }
+}
+
 fn demote_heads_for_atlas_inner(atlas_id: u64, scope: u64, include_shown: bool) {
     if !gpu_budget_active() {
         return;
@@ -221,11 +382,7 @@ fn demote_heads_for_atlas_inner(atlas_id: u64, scope: u64, include_shown: bool) 
         let Some(budget) = c.budget else { return };
         c.reap_dead_heads(&mut actions);
         if include_shown {
-            for rec in c.heads.values_mut() {
-                rec.shown_last_frame.remove(atlas_id);
-                rec.drawn_this_frame.remove(atlas_id);
-                rec.pinned_for_submit.remove(atlas_id);
-            }
+            clear_atlas_refs_locked(&mut c, atlas_id);
         }
         let targets: Vec<HeadKey> = c
             .heads
@@ -241,12 +398,13 @@ fn demote_heads_for_atlas_inner(atlas_id: u64, scope: u64, include_shown: bool) 
         for key in targets {
             let can_volatile = budget.volatile > 0 && c.heads[&key].supports_purgeable;
             if can_volatile {
-                let rec = c.heads.get_mut(&key).unwrap();
-                rec.state = HeadState::Volatile;
-                if let Some(ctrl) = rec.control.clone() {
+                c.set_head_state(key, HeadState::Volatile, None);
+                if let Some(rec) = c.heads.get(&key)
+                    && let Some(ctrl) = rec.control.clone()
+                {
                     actions.push(DeferredAction::SetVolatile(key, rec.generation, ctrl));
                 }
-            } else if let Some(rec) = c.heads.remove(&key)
+            } else if let Some(rec) = c.remove_head_rec(&key, true)
                 && let Some(ctrl) = rec.control
             {
                 actions.push(DeferredAction::Release(ctrl));
@@ -268,11 +426,7 @@ pub fn evict_heads_on_critical_pressure(atlas_id: u64, scope: u64, unseen: bool)
     {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if unseen {
-            for rec in c.heads.values_mut() {
-                rec.shown_last_frame.remove(atlas_id);
-                rec.drawn_this_frame.remove(atlas_id);
-                rec.pinned_for_submit.remove(atlas_id);
-            }
+            clear_atlas_refs_locked(&mut c, atlas_id);
         }
         let targets: Vec<HeadKey> = c
             .heads
@@ -284,7 +438,7 @@ pub fn evict_heads_on_critical_pressure(atlas_id: u64, scope: u64, unseen: bool)
             .map(|(&k, _)| k)
             .collect();
         for key in targets {
-            if let Some(rec) = c.heads.remove(&key)
+            if let Some(rec) = c.remove_head_rec(&key, true)
                 && let Some(ctrl) = rec.control
             {
                 actions.push(DeferredAction::Release(ctrl));
@@ -308,7 +462,7 @@ pub fn evict_device(device_key: u64) {
             .filter(|k| k.scope == scope)
             .collect();
         for key in keys {
-            if let Some(rec) = c.heads.remove(&key)
+            if let Some(rec) = c.remove_head_rec(&key, true)
                 && let Some(ctrl) = rec.control
             {
                 actions.push(DeferredAction::Release(ctrl));
@@ -316,6 +470,42 @@ pub fn evict_device(device_key: u64) {
         }
     }
     run_actions(actions);
+    evict_device_tails(device_key);
+}
+
+/// Registers a device-shared fixed-size tail page in [`crate::GpuStats::tail_bytes`].
+#[doc(hidden)]
+pub fn register_device_tail_page(device_key: u64, page_id: u64, bytes: u64) {
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = c.device_tail_pages.insert((device_key, page_id), bytes) {
+        c.device_tail_bytes = c.device_tail_bytes.saturating_sub(prev);
+    }
+    c.device_tail_bytes = c.device_tail_bytes.saturating_add(bytes);
+}
+
+/// Unregisters a freed device-shared tail page from [`crate::GpuStats::tail_bytes`].
+#[doc(hidden)]
+pub fn unregister_device_tail_page(device_key: u64, page_id: u64) {
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = c.device_tail_pages.remove(&(device_key, page_id)) {
+        c.device_tail_bytes = c.device_tail_bytes.saturating_sub(prev);
+    }
+}
+
+/// Clears all device-shared tail pages belonging to `device_key` (on device loss or shutdown).
+#[doc(hidden)]
+pub fn evict_device_tails(device_key: u64) {
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    let mut removed = 0u64;
+    c.device_tail_pages.retain(|&(dk, _), &mut bytes| {
+        if dk == device_key {
+            removed = removed.saturating_add(bytes);
+            false
+        } else {
+            true
+        }
+    });
+    c.device_tail_bytes = c.device_tail_bytes.saturating_sub(removed);
 }
 
 /// Migrates atlas-scoped head records to `new_scope` when an `ImageAtlas` binds to a live GPU
@@ -334,27 +524,48 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
             .filter(|k| k.scope == old_scope)
             .collect();
         for old_key in old_keys {
-            let Some(old_rec) = c.heads.remove(&old_key) else { continue };
+            let Some(old_rec) = c.remove_head_rec(&old_key, false) else { continue };
             let new_key = HeadKey { scope: new_scope, source_id: old_key.source_id };
-            if let Some(existing) = c.heads.get_mut(&new_key) {
-                existing.last_touch = existing.last_touch.max(old_rec.last_touch);
+            if c.heads.contains_key(&new_key) {
+                let merged_touch = c.heads[&new_key].last_touch.max(old_rec.last_touch);
+                let cur_state = c.heads[&new_key].state;
+                c.set_head_state(new_key, cur_state, Some(merged_touch));
                 for aid in old_rec.drawn_this_frame.0 {
-                    existing.drawn_this_frame.insert(aid);
+                    c.note_drawn(new_key, aid);
                 }
                 for aid in old_rec.pinned_for_submit.0 {
-                    existing.pinned_for_submit.insert(aid);
+                    if let Some(existing) = c.heads.get_mut(&new_key)
+                        && existing.pinned_for_submit.insert(aid)
+                    {
+                        c.atlas_pinned.entry(aid).or_default().push(new_key);
+                    }
                 }
                 for aid in old_rec.shown_last_frame.0 {
-                    existing.shown_last_frame.insert(aid);
+                    if let Some(existing) = c.heads.get_mut(&new_key)
+                        && existing.shown_last_frame.insert(aid)
+                    {
+                        c.atlas_shown.entry(aid).or_default().push(new_key);
+                    }
                 }
-                if existing.control.is_none() && old_rec.control.is_some() {
-                    existing.control = old_rec.control;
-                    existing.supports_purgeable = old_rec.supports_purgeable;
-                } else if let Some(ctrl) = old_rec.control {
-                    actions.push(DeferredAction::Release(ctrl));
+                if let Some(existing) = c.heads.get_mut(&new_key) {
+                    if existing.control.is_none() && old_rec.control.is_some() {
+                        existing.control = old_rec.control;
+                        existing.supports_purgeable = old_rec.supports_purgeable;
+                    } else if let Some(ctrl) = old_rec.control {
+                        actions.push(DeferredAction::Release(ctrl));
+                    }
                 }
             } else {
-                c.heads.insert(new_key, old_rec);
+                for &aid in &old_rec.drawn_this_frame.0 {
+                    c.atlas_drawn.entry(aid).or_default().push(new_key);
+                }
+                for &aid in &old_rec.pinned_for_submit.0 {
+                    c.atlas_pinned.entry(aid).or_default().push(new_key);
+                }
+                for &aid in &old_rec.shown_last_frame.0 {
+                    c.atlas_shown.entry(aid).or_default().push(new_key);
+                }
+                c.insert_head_rec(new_key, old_rec);
             }
         }
         let _excess = c.enforce_locked(None, &mut actions);
@@ -369,15 +580,34 @@ pub(crate) fn unregister_atlas(atlas_id: u64, scope: u64, evict_scope_offscreen:
     let mut actions = Vec::new();
     {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        c.tail_pages.retain(|&(aid, _), _| aid != atlas_id);
-        c.unmanaged_pages.retain(|&(aid, _), _| aid != atlas_id);
+        let mut removed_tails = 0u64;
+        c.atlas_tail_pages.retain(|&(aid, _), &mut bytes| {
+            if aid == atlas_id {
+                removed_tails = removed_tails.saturating_add(bytes);
+                false
+            } else {
+                true
+            }
+        });
+        c.atlas_tail_bytes = c.atlas_tail_bytes.saturating_sub(removed_tails);
+
+        let mut removed_unmanaged = 0u64;
+        c.unmanaged_pages.retain(|&(aid, _), &mut bytes| {
+            if aid == atlas_id {
+                removed_unmanaged = removed_unmanaged.saturating_add(bytes);
+                false
+            } else {
+                true
+            }
+        });
+        c.unmanaged_bytes = c.unmanaged_bytes.saturating_sub(removed_unmanaged);
+
+        clear_atlas_refs_locked(&mut c, atlas_id);
+
         let drop_keys: Vec<HeadKey> = c
             .heads
-            .iter_mut()
+            .iter()
             .filter_map(|(&k, r)| {
-                r.drawn_this_frame.remove(atlas_id);
-                r.pinned_for_submit.remove(atlas_id);
-                r.shown_last_frame.remove(atlas_id);
                 let drop_local = k.scope == local_scope;
                 let drop_device_offscreen = evict_scope_offscreen
                     && k.scope == scope
@@ -387,7 +617,7 @@ pub(crate) fn unregister_atlas(atlas_id: u64, scope: u64, evict_scope_offscreen:
             })
             .collect();
         for key in drop_keys {
-            if let Some(rec) = c.heads.remove(&key)
+            if let Some(rec) = c.remove_head_rec(&key, true)
                 && let Some(ctrl) = rec.control
             {
                 actions.push(DeferredAction::Release(ctrl));
@@ -397,39 +627,53 @@ pub(crate) fn unregister_atlas(atlas_id: u64, scope: u64, evict_scope_offscreen:
     run_actions(actions);
 }
 
-/// Synchronizes `atlas_id`'s active tail pages and unmanaged `Pixels` pages with the global stats.
+/// Synchronizes `atlas_id`'s fallback per-atlas tail pages and unmanaged `Pixels` pages with the
+/// global stats. Device-shared tail pages are accounted via [`register_device_tail_page`].
 pub(crate) fn sync_atlas_pages(
     atlas_id: u64,
     tail_pages: &[(u64, u64)],
     unmanaged_pages: &[(u64, u64)],
 ) {
     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    c.tail_pages.retain(|&(aid, _), _| aid != atlas_id);
+    let mut removed_tails = 0u64;
+    c.atlas_tail_pages.retain(|&(aid, _), &mut bytes| {
+        if aid == atlas_id {
+            removed_tails = removed_tails.saturating_add(bytes);
+            false
+        } else {
+            true
+        }
+    });
+    c.atlas_tail_bytes = c.atlas_tail_bytes.saturating_sub(removed_tails);
     for &(page_id, bytes) in tail_pages {
-        c.tail_pages.insert((atlas_id, page_id), bytes);
+        if let Some(prev) = c.atlas_tail_pages.insert((atlas_id, page_id), bytes) {
+            c.atlas_tail_bytes = c.atlas_tail_bytes.saturating_sub(prev);
+        }
+        c.atlas_tail_bytes = c.atlas_tail_bytes.saturating_add(bytes);
     }
-    c.unmanaged_pages.retain(|&(aid, _), _| aid != atlas_id);
+
+    let mut removed_unmanaged = 0u64;
+    c.unmanaged_pages.retain(|&(aid, _), &mut bytes| {
+        if aid == atlas_id {
+            removed_unmanaged = removed_unmanaged.saturating_add(bytes);
+            false
+        } else {
+            true
+        }
+    });
+    c.unmanaged_bytes = c.unmanaged_bytes.saturating_sub(removed_unmanaged);
     for &(page_id, bytes) in unmanaged_pages {
-        c.unmanaged_pages.insert((atlas_id, page_id), bytes);
+        if let Some(prev) = c.unmanaged_pages.insert((atlas_id, page_id), bytes) {
+            c.unmanaged_bytes = c.unmanaged_bytes.saturating_sub(prev);
+        }
+        c.unmanaged_bytes = c.unmanaged_bytes.saturating_add(bytes);
     }
 }
 
-/// Returns total non-volatile resident bytes currently tracked for `scope` plus `atlas_id`'s tail
-/// pages.
-pub(crate) fn resident_bytes_for_atlas(atlas_id: u64, scope: u64) -> u64 {
+/// Returns total non-volatile resident head bytes currently tracked for `scope` in O(1).
+pub(crate) fn resident_bytes_for_atlas(_atlas_id: u64, scope: u64) -> u64 {
     let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    let mut total = 0u64;
-    for (&(aid, _), &bytes) in &c.tail_pages {
-        if aid == atlas_id {
-            total = total.saturating_add(bytes);
-        }
-    }
-    for (k, rec) in &c.heads {
-        if k.scope == scope && rec.state == HeadState::Resident {
-            total = total.saturating_add(rec.bytes);
-        }
-    }
-    total
+    c.resident_bytes_by_scope.get(&scope).copied().unwrap_or(0)
 }
 
 /// Test hook: asks Metal (`setPurgeableState(.empty)`) or the CPU mock to empty every currently
@@ -477,10 +721,8 @@ pub fn set_mock_purgeable_for_test(enabled: bool) {
 #[doc(hidden)]
 pub fn head_state_for_test(source_id: u64) -> Option<HeadState> {
     let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    c.heads
-        .iter()
-        .find(|(k, _)| k.source_id == source_id)
-        .map(|(_, r)| r.state)
+    let scope = c.scopes_by_source.get(&source_id)?.first().copied()?;
+    c.heads.get(&HeadKey { scope, source_id }).map(|r| r.state)
 }
 
 /// Test hook: clears the process-wide budget and all tracked residency entries between tests.
@@ -494,8 +736,24 @@ pub fn reset_residency_for_test() {
         super::BUDGET_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
         c.clock = 0;
         c.mock_purgeable = false;
-        c.tail_pages.clear();
+        c.resident_lru.clear();
+        c.volatile_lru.clear();
+        c.scopes_by_source.clear();
+        c.resident_head_bytes = 0;
+        c.volatile_head_bytes = 0;
+        c.resident_bytes_by_scope.clear();
+        c.atlas_drawn.clear();
+        c.atlas_shown.clear();
+        c.atlas_pinned.clear();
+        c.dead_heads.clear();
+        c.events.clear();
+        c.next_event_seq = 0;
+        c.device_tail_pages.clear();
+        c.device_tail_bytes = 0;
+        c.atlas_tail_pages.clear();
+        c.atlas_tail_bytes = 0;
         c.unmanaged_pages.clear();
+        c.unmanaged_bytes = 0;
         for (_, rec) in c.heads.drain() {
             if let Some(ctrl) = rec.control {
                 actions.push(DeferredAction::Release(ctrl));

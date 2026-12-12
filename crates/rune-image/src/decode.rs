@@ -28,6 +28,13 @@ use crate::MAX_ALLOC;
 use crate::from_url;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct Ktx2LevelRegister {
+    pub(crate) cache: Weak<Mutex<crate::cache::CacheEntries>>,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) limits: Option<ImageLimits>,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) enum JobTarget {
     Image(Weak<State>),
     Pixels { target: pixels::WeakPixels, ticket: u64 },
@@ -38,6 +45,7 @@ pub(crate) struct Job {
     pub(crate) target: JobTarget,
     pub(crate) input: Input,
     pub(crate) waker: rune_core::Waker,
+    pub(crate) ktx2_register: Option<Ktx2LevelRegister>,
 }
 /// Decoder threads for the process, at most one per core.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -149,13 +157,29 @@ fn decode_jobs() {
                     continue;
                 }
                 let alive = || wanted(&state);
-                let Some(decoded) = job.input.decode_caught(&alive) else {
+                let ktx2_reg = job.ktx2_register;
+                let state_ref = &state;
+                let on_ktx2 = |header: crate::ktx2::Ktx2FileHeader, start_level: usize| {
+                    if let Some(reg) = &ktx2_reg
+                        && let Some(cache) = reg.cache.upgrade()
+                    {
+                        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        entries.register_ktx2_level(
+                            &reg.path,
+                            reg.limits,
+                            header,
+                            start_level,
+                            state_ref.clone(),
+                        );
+                    }
+                };
+                let Some(decoded) = job.input.decode_caught_with_ktx2_hook(&alive, &on_ktx2) else {
                     continue;
                 };
                 let Some(state) = state.upgrade() else {
                     continue;
                 };
-                Image::new(state).finish(decoded);
+                Image::new(state).finish_from_worker(decoded);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
             }
             JobTarget::Pixels { target, ticket } => {

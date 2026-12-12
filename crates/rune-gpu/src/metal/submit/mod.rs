@@ -22,6 +22,7 @@ use wgpu::custom::*;
 use self::pace::PaceWaiter;
 use super::{Obj, Shared};
 
+pub(super) use self::encoders::blit_encoders_created;
 pub(super) use self::pace::{FrameEntry, IN_FLIGHT, PaceWake};
 
 /// Emptied keep lists kept for the next encoders, so a steady frame allocates none.

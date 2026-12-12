@@ -278,6 +278,7 @@ impl GpuOnlyImage {
                 target: crate::decode::JobTarget::Reload(Arc::clone(self)),
                 input,
                 waker: self.reload.waker.clone(),
+                ktx2_register: None,
             }) {
                 self.clear_reloading();
             }

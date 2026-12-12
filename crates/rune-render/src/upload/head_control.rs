@@ -178,6 +178,69 @@ impl GpuHeadControl for ManagedHeadTexture {
 }
 
 impl Renderer {
+    /// Adopts a device-shared GPU tail pool page in O(1) with zero UI-thread texture creation and
+    /// zero UI-thread pixel writes (#6505).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn adopt_shared_tail_page(
+        &mut self,
+        device: &wgpu::Device,
+        images: &ImageAtlas,
+        index: usize,
+        shared: &rune_image::SharedTailPageRef,
+        dropped_or_replaced: &mut bool,
+    ) {
+        if !shared.is_live() {
+            if self.unbind_image_page(index) {
+                self.layers.clear_image_version(index);
+                self.layers.invalidate_caches_for_image_page(index);
+                self.layers.bump_image_page_content(index);
+                *dropped_or_replaced = true;
+            }
+            return;
+        }
+        let Ok(uploaded) = std::sync::Arc::clone(&shared.texture)
+            .downcast::<crate::upload::tail_pool::UploadedTailTexture>()
+        else {
+            return;
+        };
+        if uploaded.device_key != shared.device_key || uploaded.page_id != shared.tail_page_id {
+            return;
+        }
+        let kind = crate::upload::compressed::PageTexKind::SharedTail(
+            shared.device_key,
+            shared.tail_page_id,
+        );
+        let same_binding = self.uploads.block_images.page_kinds[index] == Some(kind)
+            && self.images[index]
+                .as_ref()
+                .is_some_and(|(t, _)| *t == uploaded.texture);
+        if same_binding {
+            return;
+        }
+        *dropped_or_replaced |= self.unbind_image_page(index);
+        let bind = Self::image_bind_group_mip(
+            device,
+            &self.bind_layout,
+            &self.globals,
+            self.uber.outlines(),
+            &self.atlas,
+            &uploaded.texture,
+            &self.image_sampler,
+            None,
+            0,
+        );
+        self.images[index] = Some((uploaded.texture.clone(), bind));
+        self.uploads.block_images.mip_levels[index] = 0;
+        self.uploads.block_images.keys[index] = None;
+        self.uploads.block_images.page_kinds[index] = Some(kind);
+        self.layers.bump_image_version(index);
+        self.layers.sync_uploaded_image_slots(index, images);
+        self.layers.invalidate_caches_for_image_page(index);
+        self.layers.bump_image_page_content(index);
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::upload::worker::note_texture_adopted();
+    }
+
     /// Uploads pending `<= 64 px` block-compressed tails into a fixed-size shared compressed
     /// texture (or a shared RGBA8 fallback texture when the GPU lacks ASTC/BC7).
     #[allow(clippy::too_many_arguments)]
@@ -191,10 +254,10 @@ impl Renderer {
         srgb: bool,
         dropped_or_replaced: &mut bool,
     ) {
-        if self.uploads.block_images.keys[index].take().is_some() {
-            let prev = self.images[index].take();
-            *dropped_or_replaced |= prev.is_some();
-            self.uploads.block_images.mip_levels[index] = 0;
+        if self.uploads.block_images.keys[index].is_some()
+            || self.uploads.block_images.page_kinds[index].is_some()
+        {
+            *dropped_or_replaced |= self.unbind_image_page(index);
         }
         let (width, height) = {
             let page = &images.pages[index];

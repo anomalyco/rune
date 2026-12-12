@@ -190,6 +190,8 @@ pub use upload::worker::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use upload::worker::{ImageUploadThreadCounters, take_image_upload_thread_counters};
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub use upload::worker::upload_encoders_submitted;
 #[cfg(not(target_arch = "wasm32"))]
 pub use upload::worker::evict_image_uploader_by_key;
 pub use upload::worker::ImageUploadGuard;

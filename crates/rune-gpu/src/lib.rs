@@ -65,6 +65,88 @@ pub use memory::GpuMemoryPolicy;
 pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 pub use purgeable::{PurgeableState, set_texture_purgeable, supports_purgeable_textures};
 
+/// Whether `device` belongs to Rune's native Apple Metal backend and allocates sampled textures
+/// in `MTLStorageMode::Shared` (physical Apple Silicon unified memory).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::uses_shared_textures(device)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
+/// Writes texels into a disjoint, never-yet-sampled region of a `Shared` texture directly via
+/// `replaceRegion` on physical Apple Silicon native Metal with zero GPU wait and zero
+/// `MTLBlitCommandEncoder` (#6505). Returns `false` on all other backends so callers fall back
+/// to `queue.write_texture`.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn write_shared_texture_disjoint(
+    texture: &wgpu::Texture,
+    mip_level: u32,
+    origin: wgpu::Origin3d,
+    data: &[u8],
+    layout: wgpu::TexelCopyBufferLayout,
+    size: wgpu::Extent3d,
+) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::write_shared_texture_disjoint(texture, mip_level, origin, data, layout, size)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
+/// Non-blocking check for whether a shared texture has zero in-flight or recorded GPU references.
+/// Always returns `true` on non-Shared backends (where `queue.write_texture` is GPU-ordered).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn is_shared_texture_idle(texture: &wgpu::Texture) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::is_shared_texture_idle(texture)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        true
+    }
+}
+
+/// Process-wide count of `MTLBlitCommandEncoder` instances created on Rune's native Metal backend.
+#[doc(hidden)]
+pub fn metal_blit_encoders_created() -> u64 {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::blit_encoders_created()
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        0
+    }
+}
+
+/// Per-device count of `MTLBlitCommandEncoder` instances created on `device` when it belongs to
+/// Rune's native Metal backend (0 otherwise).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn metal_device_blit_encoders_created(device: &wgpu::Device) -> u64 {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::device_blit_encoders_created(device)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        0
+    }
+}
+
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one
 /// clear line (or use wgpu's noop backend when `test-gpu-noop` is enabled for non-pixel tests)

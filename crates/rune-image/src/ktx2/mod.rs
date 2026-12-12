@@ -495,9 +495,47 @@ pub(crate) fn decode_bytes_with_limits(
     Some(BlockMipChain::from_blocks(blocks, limits))
 }
 
+/// Minimal KTX2 mip-chain dimensions cached by [`crate::ImageCache`] after reading the 80-byte
+/// header so subsequent `file_scaled*` widths picking the same start level share one `Image` (#6505).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ktx2FileHeader {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) level_count: usize,
+}
+
+/// Reads only the 80-byte KTX2 header of a regular file (zero body I/O) so cold concurrent
+/// `file_scaled*` calls at different widths picking the same start level resolve to one `Image`
+/// and one decode immediately (#6505). Returns `None` for non-KTX2, missing, or invalid files.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn probe_ktx2_file_header(path: &std::path::Path) -> Option<Ktx2FileHeader> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() < HEADER_BYTES as u64 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hdr_arr = [0u8; HEADER_BYTES];
+    file.read_exact(&mut hdr_arr).ok()?;
+    if hdr_arr[..12] != KTX2_IDENTIFIER {
+        return None;
+    }
+    let hdr = parse_header(&hdr_arr).ok()?;
+    Some(Ktx2FileHeader {
+        width: hdr.width,
+        height: hdr.height,
+        level_count: hdr.level_count,
+    })
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) enum FileOrKtx2 {
-    Ktx2(Decoded),
+    Ktx2 {
+        decoded: Decoded,
+        header: Ktx2FileHeader,
+        start_level: usize,
+    },
     Bytes(Vec<u8>),
 }
 
@@ -674,7 +712,16 @@ pub(crate) fn read_file_or_ktx2(
         srgb: dfd.srgb,
         premultiplied: dfd.premultiplied,
     };
-    Some(BlockMipChain::from_blocks(blocks, limits).map(FileOrKtx2::Ktx2).map_err(DecodeFailure::from))
+    let header = Ktx2FileHeader {
+        width: hdr.width,
+        height: hdr.height,
+        level_count: hdr.level_count,
+    };
+    Some(
+        BlockMipChain::from_blocks(blocks, limits)
+            .map(|decoded| FileOrKtx2::Ktx2 { decoded, header, start_level: first_level })
+            .map_err(DecodeFailure::from),
+    )
 }
 
 /// Software-decodes a block-compressed mip level (`ASTC` LDR or `BC7`) into tightly packed
