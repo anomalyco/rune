@@ -2,10 +2,11 @@
 //! platform, and on web for the full Inter faces and `App::font_url_later`.
 //!
 //! A web app without Inter of its own embeds Inter cut to Latin, Greek and Cyrillic text
-//! (`scripts/web-fonts.sh`) and fetches the full faces after its first frame. The cut faces keep
-//! each of their glyphs' outline, advance, kerning and layout features, so text they cover stays
-//! where it is and only text they lacked moves. When faces arrive, every text system registers
-//! them in place of any with the same family, width, style and weight, and drops what it shaped.
+//! (`scripts/web-fonts.sh`) and fetches the full faces after its first frame only once shaped
+//! text actually uses the cut faces or explicitly names Inter. The cut faces keep each of their
+//! glyphs' outline, advance, kerning and layout features, so text they cover stays where it is
+//! and only text they lacked moves. When faces arrive, every text system registers them in place
+//! of any with the same family, width, style and weight, and drops what it shaped.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
@@ -15,6 +16,18 @@ use std::sync::{Arc, Mutex};
 use parley::fontique::{Blob, Collection, CollectionOptions, FamilyId};
 
 use crate::TextSystem;
+
+mod inter_demand;
+
+#[cfg(any(
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+    test,
+))]
+pub use inter_demand::EmbeddedInterFetcher;
+#[cfg(test)]
+pub(crate) use inter_demand::EmbeddedInterDemand;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
+pub use inter_demand::{FILES, embedded_inter, set_embedded_inter_fetcher};
 
 /// Maximum byte length accepted for a single font blob registered at runtime (64 MiB).
 pub(crate) const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
@@ -141,28 +154,6 @@ impl Registry {
 static ARRIVED: Mutex<Registry> = Mutex::new(Registry { faces: Vec::new() });
 /// `ARRIVED`'s length, read without the lock on every frame and by [`crate::font_epoch`].
 static COUNT: AtomicUsize = AtomicUsize::new(0);
-/// A text system registered the embedded Inter, so the full faces are worth fetching.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-static EMBEDDED_INTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The full faces' files, which a web build serves beside its `app.js`.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-#[doc(hidden)]
-pub const FILES: &[&str] = &["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf"];
-
-/// Notes that a text system set text in the embedded Inter: no font of the app's is Inter.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-pub(crate) fn note_embedded_inter() {
-    EMBEDDED_INTER.store(true, Ordering::Relaxed);
-}
-
-/// Whether the full Inter faces would replace any: an app that brings its own Inter has none of
-/// the cut ones registered.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-#[doc(hidden)]
-pub fn embedded_inter() -> bool {
-    EMBEDDED_INTER.load(Ordering::Relaxed)
-}
 
 fn content_hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -465,18 +456,20 @@ impl TextSystem {
         }
         if let Some(shared) = self.shared_fonts.clone() {
             let mut state = shared.faces_applied.lock().unwrap_or_else(|e| e.into_inner());
-            let (total, to_swap) = {
+            let (total, to_swap, batch_replaced_inter) = {
                 let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
                 let total = arrived.faces.len();
-                let to_swap = if total > state.applied {
-                    arrived.faces[state.applied..total]
-                        .iter()
-                        .map(|f| (f.blob.clone(), f.mode))
-                        .collect::<Vec<_>>()
+                if total > state.applied {
+                    let slice = &arrived.faces[state.applied..total];
+                    let replaced_inter = slice.iter().any(|f| {
+                        f.mode == RegisterMode::Replace
+                            && f.families.iter().any(|name| name.eq_ignore_ascii_case("Inter"))
+                    });
+                    let to_swap = slice.iter().map(|f| (f.blob.clone(), f.mode)).collect::<Vec<_>>();
+                    (total, to_swap, replaced_inter)
                 } else {
-                    Vec::new()
-                };
-                (total, to_swap)
+                    (total, Vec::new(), false)
+                }
             };
             if !to_swap.is_empty() {
                 let declared = super::face_weights::declared_snapshot();
@@ -486,12 +479,13 @@ impl TextSystem {
                         state.families.push(id);
                     }
                 }
+                state.replaced_inter |= batch_replaced_inter;
                 state.applied = total;
             }
-            let shared_families = if total > self.faces_taken {
-                state.families.clone()
+            let (shared_families, replaced_inter) = if total > self.faces_taken {
+                (state.families.clone(), state.replaced_inter)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
             drop(state);
             if total <= self.faces_taken {
@@ -500,6 +494,9 @@ impl TextSystem {
                     return true;
                 }
                 return false;
+            }
+            if replaced_inter {
+                self.has_embedded_inter = false;
             }
             for id in shared_families {
                 if !self.fallbacks.own_families.contains(&id) {
@@ -580,6 +577,15 @@ impl TextSystem {
             };
             ids.sort_unstable();
             for id in ids {
+                if *mode == RegisterMode::Replace
+                    && self
+                        .font_cx
+                        .collection
+                        .family_name(id)
+                        .is_some_and(|name| name.eq_ignore_ascii_case("Inter"))
+                {
+                    self.has_embedded_inter = false;
+                }
                 if !self.fallbacks.own_families.contains(&id) {
                     self.fallbacks.own_families.push(id);
                 }

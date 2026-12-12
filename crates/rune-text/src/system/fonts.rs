@@ -82,35 +82,15 @@ impl TextSystem {
             Some(parts.state),
             families,
             is_default,
+            parts.has_embedded_inter,
         )
     }
 
     fn new_isolated(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = fonts::aliases::FamilyAliases::default();
-        let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
-        let mut registered = Vec::new();
-        for data in list {
-            let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
-            added.sort_unstable();
-            registered.extend(added);
-        }
-        // A web app's own fonts first: the embedded faces fill in only a family it brought none
-        // of, so they never stand in for its own, and the full Inter faces are fetched only when
-        // the embedded Inter is in use.
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-        {
-            let fill: Vec<bool> = default_fonts::DEFAULT_FAMILIES
-                .iter()
-                .map(|f| fonts.is_empty() || family_aliases.resolve_id(&mut collection, f).is_none())
-                .collect();
-            for (data, _) in DEFAULT_FONTS.iter().zip(&fill).filter(|(_, fill)| **fill && !fonts.is_empty()) {
-                face_weights::register(&mut collection, &mut family_aliases, data);
-            }
-            if fill[0] {
-                full_faces::note_embedded_inter();
-            }
-        }
+        let (registered, has_embedded_inter) =
+            fonts::default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
         // In a browser, the face the page draws what no other font has (`platform_face`).
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         platform_face::register(&mut collection);
@@ -123,6 +103,7 @@ impl TextSystem {
             None,
             families,
             fonts.is_empty(),
+            has_embedded_inter,
         )
     }
 
@@ -136,6 +117,7 @@ impl TextSystem {
         shared_fonts: Option<std::sync::Arc<super::shared_fonts::SharedCollectionState>>,
         families: (&str, &str),
         is_default: bool,
+        has_embedded_inter: bool,
     ) -> Self {
         let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
         let (family_features_epoch, family_features) = fonts::family_features::chosen_snapshot();
@@ -156,6 +138,7 @@ impl TextSystem {
             None,
             None,
         );
+        text.has_embedded_inter = has_embedded_inter;
         text.script_fonts_epoch = script_fonts_epoch;
         text.family_features_epoch = family_features_epoch;
         text.lazy_pua_reg_epoch = fonts::lazy_pua::reg_epoch();
@@ -250,6 +233,9 @@ impl TextSystem {
             language: None,
             language_epoch: 0,
             faces_taken: 0,
+            has_embedded_inter: false,
+            #[cfg(test)]
+            local_embedded_inter: None,
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             platform_font_gen: platform_face::generation(),
             sans: String::new(),

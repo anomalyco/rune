@@ -12,12 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use parley::fontique::{Collection, CollectionOptions, FamilyId, SourceCache};
 
 use crate::fonts::aliases::FamilyAliases;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-use crate::fonts::default_fonts::DEFAULT_FAMILIES;
-use crate::fonts::default_fonts::DEFAULT_FONTS;
-use crate::fonts::face_weights;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-use crate::fonts::full_faces;
+use crate::fonts::default_fonts;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::fonts::platform_face;
 use crate::fonts::system_fonts::LoadedFiles;
@@ -41,6 +36,7 @@ fn slice_identity(data: &'static [u8]) -> (usize, usize) {
 pub(crate) struct SharedRuntimeFaces {
     pub(crate) applied: usize,
     pub(crate) families: Vec<FamilyId>,
+    pub(crate) replaced_inter: bool,
 }
 
 /// Coordinates collection-wide mutations across every `TextSystem` sharing one
@@ -89,6 +85,7 @@ pub(crate) struct SharedFontParts {
     pub(crate) family_aliases: FamilyAliases,
     pub(crate) font_files: LoadedFiles,
     pub(crate) state: Arc<SharedCollectionState>,
+    pub(crate) has_embedded_inter: bool,
 }
 
 /// Process-wide template holding default bundled faces (`DEFAULT_FONTS`) or a cached custom
@@ -102,6 +99,7 @@ pub(crate) struct SharedDefaultFonts {
     family_aliases: FamilyAliases,
     font_files: LoadedFiles,
     state: Arc<SharedCollectionState>,
+    has_embedded_inter: bool,
 }
 
 impl SharedDefaultFonts {
@@ -117,31 +115,8 @@ impl SharedDefaultFonts {
         let mut collection =
             Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = FamilyAliases::new_shared();
-        let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
-        let mut registered = Vec::with_capacity(list.len());
-        for data in list {
-            let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
-            added.sort_unstable();
-            registered.extend(added);
-        }
-        // A web app's own fonts first: the embedded faces fill in only a family it brought none
-        // of, so they never stand in for its own, and the full Inter faces are fetched only when
-        // the embedded Inter is in use.
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-        {
-            let fill: Vec<bool> = DEFAULT_FAMILIES
-                .iter()
-                .map(|f| fonts.is_empty() || family_aliases.resolve_id(&mut collection, f).is_none())
-                .collect();
-            for (data, _) in
-                DEFAULT_FONTS.iter().zip(&fill).filter(|(_, fill)| **fill && !fonts.is_empty())
-            {
-                face_weights::register(&mut collection, &mut family_aliases, data);
-            }
-            if fill[0] {
-                full_faces::note_embedded_inter();
-            }
-        }
+        let (registered, has_embedded_inter) =
+            default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         platform_face::register(&mut collection);
         // Promote to a shared collection after initial registration so the template's local
@@ -154,6 +129,7 @@ impl SharedDefaultFonts {
             family_aliases,
             font_files: LoadedFiles::new_shared(),
             state: Arc::new(SharedCollectionState::default()),
+            has_embedded_inter,
         }
     }
 
@@ -183,6 +159,7 @@ impl SharedDefaultFonts {
             family_aliases: self.family_aliases.clone(),
             font_files: self.font_files.clone(),
             state: Arc::clone(&self.state),
+            has_embedded_inter: self.has_embedded_inter,
         }
     }
 }

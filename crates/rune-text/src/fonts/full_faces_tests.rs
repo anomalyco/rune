@@ -322,3 +322,292 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
         "overridden effective weight (599) must not unregister an existing face at native weight (400)",
     );
 }
+
+/// Builds an isolated native `TextSystem` wired like a web build with `embedded-fonts`: app
+/// `fonts` registered first, bundled cut-Inter blobs registered via `embedded_inter_blob` whenever
+/// the app did not supply `"Inter"`, web slot fallback suffixes (`web_slot_families`), OS system
+/// fonts disabled for determinism, and a per-test `EmbeddedInterDemand` latch.
+fn web_like_text_system(
+    fonts: &[&'static [u8]],
+    families: (&str, &str),
+) -> (TextSystem, Arc<super::EmbeddedInterDemand>) {
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(fonts)
+            .bundled_fonts(false)
+            .families(families.0, families.1)
+            .system_fonts(false),
+    );
+    let app_supplied_inter = ts
+        .family_aliases
+        .resolve_id(&mut ts.font_cx.collection, "Inter")
+        .is_some();
+    if !app_supplied_inter {
+        for i in 0..crate::fonts::default_fonts::EMBEDDED_INTER_COUNT {
+            crate::fonts::face_weights::register_blob_normalized(
+                &mut ts.font_cx.collection,
+                &mut ts.family_aliases,
+                crate::fonts::default_fonts::embedded_inter_blob(i).clone(),
+            );
+        }
+        ts.has_embedded_inter = true;
+    }
+    let (sans, mono) = crate::fonts::web_fallback::web_slot_families(families.0, families.1, true);
+    ts.sans = sans;
+    ts.mono = mono;
+    ts.drop_shaped();
+    let demand = Arc::new(super::EmbeddedInterDemand::new());
+    ts.local_embedded_inter = Some(Arc::clone(&demand));
+    (ts, demand)
+}
+
+#[test]
+fn embedded_inter_demand_stays_idle_for_custom_primary_with_ascii_and_uncovered_cjk() {
+    let (mut ts, demand) = web_like_text_system(&[GEIST, PLEX], ("Geist", "IBM Plex Mono"));
+    assert!(ts.has_embedded_inter);
+    assert!(!demand.is_requested());
+
+    let sans = TextStyle::new(14.0, 400.0).family(Family::Sans);
+    let mono = TextStyle::new(13.0, 400.0).family(Family::Mono);
+    let _ = ts.layout_rich("Hello, Geist! 0123456789", &[], sans, 2.0, None);
+    let _ = ts.layout_rich("fn main() { let x = 42; }", &[], mono, 2.0, None);
+    assert!(!demand.is_requested(), "ASCII covered by Geist/IBM Plex Mono must not demand Inter");
+
+    // Uncovered CJK falls through to `.notdef` (or `platform_face` on web); the synthetic `", Inter"`
+    // tail added by `web_slot_families` must NOT be mistaken for an explicit Inter request.
+    let cjk = ts.layout_rich("你好世界", &[], sans, 2.0, None);
+    let has_notdef = cjk.lines().any(|line| {
+        line.items().any(|item| match item {
+            PositionedLayoutItem::GlyphRun(gr) => gr.glyphs().any(|g| g.id == 0),
+            _ => false,
+        })
+    });
+    assert!(has_notdef, "CJK sample must exercise the uncovered fallback branch");
+    assert!(
+        !demand.is_requested(),
+        "uncovered CJK under custom primary Geist must not latch Inter demand",
+    );
+
+    let span_styles = [SpanStyle::new(0, "你好".len()).family("Geist")];
+    let _ = ts.layout_rich_styled(
+        "你好",
+        &[],
+        &span_styles,
+        sans,
+        2.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert!(!demand.is_requested());
+}
+
+#[test]
+fn embedded_inter_demand_latches_when_missing_primary_falls_back_to_cut_inter() {
+    let (mut ts, demand) = web_like_text_system(&[PLEX], ("MissingSans", "IBM Plex Mono"));
+    assert!(ts.has_embedded_inter);
+    assert!(!demand.is_requested());
+
+    let layout = ts.layout_rich("Hello fallback", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    let used_cut_inter = layout.lines().any(|line| {
+        line.items().any(|item| match item {
+            PositionedLayoutItem::GlyphRun(gr) => {
+                crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
+            }
+            _ => false,
+        })
+    });
+    assert!(used_cut_inter, "missing primary sans must resolve to a cached cut-Inter blob");
+    assert!(demand.is_requested(), "falling back to cut-Inter must latch full-Inter demand");
+}
+
+#[test]
+fn embedded_inter_demand_latches_for_explicit_inter_on_uncovered_vietnamese() {
+    // `U+1EBF` (`ế`) is absent from both Geist and cut-Inter (present in full Inter).
+    // Case 1: explicit `Family::Named("Geist, Inter")` produces an uncovered `.notdef` run whose
+    // font is Geist (NOT cut-Inter), proving the explicit-family fallback check triggers demand.
+    let (mut ts, demand) = web_like_text_system(&[GEIST], ("Geist", "Geist"));
+    let layout = ts.layout_rich(
+        "\u{1EBF}",
+        &[],
+        TextStyle::new(14.0, 400.0).family(Family::Named("Geist, Inter")),
+        2.0,
+        None,
+    );
+    let saw_uncovered_non_inter = layout.lines().any(|line| {
+        line.items().any(|item| match item {
+            PositionedLayoutItem::GlyphRun(gr) => {
+                !crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
+                    && gr.glyphs().any(|g| g.id == 0)
+            }
+            _ => false,
+        })
+    });
+    assert!(saw_uncovered_non_inter, "expected uncovered .notdef run with non-Inter font");
+    assert!(
+        demand.is_requested(),
+        "explicit `Geist, Inter` on uncovered U+1EBF must latch full-Inter demand",
+    );
+
+    // Case 2: explicit `Family::Named("Inter")` on uncovered `U+1EBF`.
+    let (mut ts2, demand2) = web_like_text_system(&[GEIST], ("Geist", "Geist"));
+    let _ = ts2.layout_rich(
+        "\u{1EBF}",
+        &[],
+        TextStyle::new(14.0, 400.0).family(Family::Named("Inter")),
+        2.0,
+        None,
+    );
+    assert!(demand2.is_requested(), "explicit `Family::Named(\"Inter\")` on U+1EBF must latch");
+
+    // Case 3: lowercase `SpanFamily::Named("inter")` on uncovered `U+1EBF` inside a Geist run.
+    let (mut ts3, demand3) = web_like_text_system(&[GEIST], ("Geist", "Geist"));
+    let text = "Hi \u{1EBF}";
+    let span_styles = [SpanStyle::new(3, text.len()).family("inter")];
+    let _ = ts3.layout_rich_styled(
+        text,
+        &[],
+        &span_styles,
+        TextStyle::new(14.0, 400.0),
+        2.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert!(
+        demand3.is_requested(),
+        "ASCII case-insensitive `SpanFamily::Named(\"inter\")` on U+1EBF must latch",
+    );
+}
+
+#[test]
+fn embedded_inter_demand_invokes_fetcher_hook_once_for_late_frame2_or_frame1_demand() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Late Frame 2 demand: hook installed after Frame 1 does not fire until Frame 2 uses Inter,
+    // and subsequent Inter runs never re-fire the hook.
+    let (mut ts, demand) = web_like_text_system(&[GEIST, PLEX], ("Geist", "IBM Plex Mono"));
+    let _ = ts.layout_rich("Frame 1 in Geist", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    assert!(!demand.is_requested());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = Arc::clone(&calls);
+    demand.set_fetcher(Arc::new(move || {
+        hook_calls.fetch_add(1, Ordering::AcqRel);
+    }));
+    assert_eq!(calls.load(Ordering::Acquire), 0, "hook must stay idle when Frame 1 never used Inter");
+
+    let inter_style = TextStyle::new(14.0, 400.0).family(Family::Named("Inter"));
+    let _ = ts.layout_rich("Frame 2 uses Inter", &[], inter_style, 2.0, None);
+    assert!(demand.is_requested());
+    assert_eq!(calls.load(Ordering::Acquire), 1, "late Frame 2 Inter run must invoke hook once");
+
+    let _ = ts.layout_rich("Frame 3 uses Inter again", &[], inter_style, 2.0, None);
+    assert_eq!(calls.load(Ordering::Acquire), 1, "subsequent Inter runs must not re-invoke hook");
+
+    // Frame 1 demand before hook installation: installing the post-Frame-1 hook fires it at once.
+    let (mut ts2, demand2) = web_like_text_system(&[PLEX], ("Inter", "IBM Plex Mono"));
+    let _ = ts2.layout_rich("Frame 1 uses Inter", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    assert!(demand2.is_requested());
+
+    let immediate_calls = Arc::new(AtomicUsize::new(0));
+    let immediate_hook = Arc::clone(&immediate_calls);
+    demand2.set_fetcher(Arc::new(move || {
+        immediate_hook.fetch_add(1, Ordering::AcqRel);
+    }));
+    assert_eq!(
+        immediate_calls.load(Ordering::Acquire),
+        1,
+        "installing hook after Frame 1 demand latched must fire immediately",
+    );
+}
+
+#[test]
+fn embedded_inter_demand_never_latches_for_app_supplied_inter_or_after_runtime_replacement() {
+    // App supplied its own Inter faces at boot: cut-Inter is never registered and demand stays idle.
+    let (mut own, own_demand) =
+        web_like_text_system(&[FULL[0], FULL[1], FULL[2], PLEX], ("Inter", "IBM Plex Mono"));
+    assert!(!own.has_embedded_inter);
+    let _ = own.layout_rich("Hello \u{1EBF} 你好", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    assert!(!own_demand.is_requested(), "app-supplied Inter must never latch embedded-Inter demand");
+
+    // App replaces Inter at runtime before cut-Inter is ever demanded: `has_embedded_inter` clears.
+    let (mut replaced, replaced_demand) =
+        web_like_text_system(&[GEIST, PLEX], ("Geist", "IBM Plex Mono"));
+    assert!(replaced.has_embedded_inter);
+    replaced.swap_faces(&FULL.map(|f| Blob::new(Arc::new(f))));
+    assert!(
+        !replaced.has_embedded_inter,
+        "replacing Inter via runtime faces must clear has_embedded_inter",
+    );
+    replaced.drop_shaped();
+    let _ = replaced.layout_rich(
+        "Hello \u{1EBF} 你好",
+        &[],
+        TextStyle::new(14.0, 400.0).family(Family::Named("Inter")),
+        2.0,
+        None,
+    );
+    assert!(
+        !replaced_demand.is_requested(),
+        "replaced Inter faces must never latch embedded-Inter demand",
+    );
+}
+
+#[test]
+fn embedded_inter_demand_latches_for_explicit_inter_when_plex_covers_vietnamese() {
+    // Bundled `IBM Plex Mono` covers `U+1EBF` (`ế`) while cut-Inter does not. Explicit Inter
+    // requests must still promote to full Inter even when fallback resolves to `IBM Plex Mono`
+    // with `gid != 0` instead of `.notdef` or `platform_face`.
+    let (mut ts, demand) = web_like_text_system(&[GEIST, PLEX], ("Geist", "IBM Plex Mono"));
+    let layout = ts.layout_rich(
+        "\u{1EBF}",
+        &[],
+        TextStyle::new(14.0, 400.0).family(Family::Named("Inter, IBM Plex Mono")),
+        2.0,
+        None,
+    );
+    let resolved_to_plex = layout.lines().any(|line| {
+        line.items().any(|item| match item {
+            PositionedLayoutItem::GlyphRun(gr) => {
+                let font = gr.run().font();
+                !crate::fonts::default_fonts::is_embedded_inter_font(font)
+                    && std::ptr::eq(font.data.as_ref().as_ptr(), PLEX.as_ptr())
+                    && gr.glyphs().all(|g| g.id != 0)
+            }
+            _ => false,
+        })
+    });
+    assert!(
+        resolved_to_plex,
+        "expected U+1EBF to resolve from bundled IBM Plex Mono (gid != 0) when cut-Inter lacks it",
+    );
+    assert!(
+        demand.is_requested(),
+        "explicit Inter falling back to bundled IBM Plex Mono on U+1EBF must latch full-Inter demand",
+    );
+
+    // Same regression with default web-like `("Inter", "IBM Plex Mono")` slot and `IBM Plex Mono`
+    // registered alongside cut-Inter.
+    let (mut default_ts, default_demand) =
+        web_like_text_system(&[PLEX], ("Inter", "IBM Plex Mono"));
+    let _ = default_ts.layout_rich("\u{1EBF}", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    assert!(
+        default_demand.is_requested(),
+        "explicit Inter sans slot with IBM Plex Mono present must latch on U+1EBF",
+    );
+
+    // Explicit `Family::Named("Geist")` covered by Geist must NOT spuriously latch Inter even when
+    // the default sans slot is `"Inter"`.
+    let (mut named_geist, named_demand) =
+        web_like_text_system(&[GEIST, PLEX], ("Inter", "IBM Plex Mono"));
+    let _ = named_geist.layout_rich(
+        "Hello Geist",
+        &[],
+        TextStyle::new(14.0, 400.0).family(Family::Named("Geist")),
+        2.0,
+        None,
+    );
+    assert!(
+        !named_demand.is_requested(),
+        "explicit Family::Named(\"Geist\") covered by Geist must not demand Inter",
+    );
+}

@@ -451,8 +451,6 @@ use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, Icon
 use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-use fonts::default_fonts;
 use fonts::default_fonts::DEFAULT_FONTS;
 use fonts::hidden_axes::hidden_axes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -526,6 +524,12 @@ pub struct TextSystem {
     language_epoch: u64,
     /// How many of the faces a web app adds after its first frame it registered (`full_faces`).
     faces_taken: usize,
+    /// Whether this text system has the bundled cut-Inter fallback faces registered (cleared once
+    /// full or app-supplied `"Inter"` faces replace them via `full_faces`).
+    has_embedded_inter: bool,
+    /// Optional per-instance embedded-Inter demand latch for parallel native unit tests.
+    #[cfg(test)]
+    local_embedded_inter: Option<std::sync::Arc<fonts::full_faces::EmbeddedInterDemand>>,
     /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     platform_font_gen: u32,

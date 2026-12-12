@@ -759,6 +759,7 @@ impl TextSystem {
             &scratch.resolved_styles.scripts,
             &scratch.routes,
         );
+        self.check_embedded_inter_demand(&layout, text, style, spans, &flat_styles);
         if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout)
         {
             self.has_unresolved_fallback = true;
