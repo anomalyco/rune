@@ -521,3 +521,116 @@ fn cpu_painter_composites_in_canvas_window_over_primary_buffer() {
     let fg_off = (50 * 160 + 70) * 4;
     assert_eq!(&dst[fg_off..fg_off + 4], &[255, 255, 255, 255]);
 }
+
+#[test]
+fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle() {
+    use std::time::Duration;
+    use crate::window::{RestEffect, RestEvent, rest};
+
+    struct Counts {
+        trims: Arc<AtomicUsize>,
+        rests: Arc<AtomicUsize>,
+        dirty_on_trim: bool,
+        dirty_on_rest: bool,
+    }
+
+    let trims = Arc::new(AtomicUsize::new(0));
+    let rests = Arc::new(AtomicUsize::new(0));
+    let trims_c = Arc::clone(&trims);
+    let rests_c = Arc::clone(&rests);
+
+    let mut main_app = App::new(AppSpec::new("Main", (800.0, 600.0), || (), |_, _| el()));
+    let sec_spec = WindowSpec::new(
+        "inspector",
+        AppSpec::new(
+            "Inspector",
+            (300.0, 200.0),
+            move || Counts {
+                trims: Arc::clone(&trims_c),
+                rests: Arc::clone(&rests_c),
+                dirty_on_trim: false,
+                dirty_on_rest: true,
+            },
+            |_, _| el().w_full().h_full().fill(Color::WHITE),
+        ),
+    )
+    .on_active_trim(|s, _| {
+        s.trims.fetch_add(1, Ordering::SeqCst);
+        s.dirty_on_trim
+    })
+    .on_rest(|s, _| {
+        s.rests.fetch_add(1, Ordering::SeqCst);
+        s.dirty_on_rest
+    });
+    let (_sec_app_handle, sec_win_handle) = main_app.window(sec_spec);
+    let raw = std::mem::take(&mut main_app.windows);
+
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    let slot = mgr
+        .open_spec(raw.into_iter().next().expect("secondary window spec"))
+        .expect("in-canvas window opened");
+    let _ = mgr.drain_all(None);
+    let _ = mgr.step_all(0.0);
+
+    // Mount a visible overlay alongside to verify overlays do not interfere with WindowSpec rest.
+    let ov_spec = OverlaySpec::new("hud", (100.0, 40.0), |_: &(), _| el().size(100.0, 40.0));
+    let (ov_pending, ov_handle) = PendingWebOverlay::new(ov_spec, (), &WebOverlayDefaults::default());
+    let _ = mgr.add_overlay(ov_pending);
+    ov_handle.show();
+    let _ = mgr.drain_all(None);
+
+    let t0 = crate::time::now();
+    assert!(mgr.step_rest_windows(RestEvent::Drew { now: t0, low: false }).actions.is_empty());
+    assert!(mgr.rest_wake_deadline(false, t0).is_some());
+    assert!(mgr.rest_wake_deadline(true, t0).is_none());
+
+    // Continuous drawing every 5 s for 35 s fires on_active_trim once at 30 s and never on_rest.
+    let mut active_trim_secs = Vec::new();
+    for sec in (5..=35).step_by(5) {
+        let now = t0 + Duration::from_secs(sec);
+        let woke = mgr.step_rest_windows(RestEvent::Woke { now });
+        if !woke.actions.is_empty() {
+            assert_eq!(woke.actions.len(), 1);
+            assert_eq!(woke.actions[0].slot, slot);
+            assert_eq!(woke.actions[0].effect, RestEffect::TrimUnused);
+            assert!(!woke.needs_redraw, "on_active_trim returned false");
+            active_trim_secs.push(sec);
+        }
+        assert!(mgr.step_rest_windows(RestEvent::Drew { now, low: false }).actions.is_empty());
+    }
+    assert_eq!(active_trim_secs, vec![30]);
+    assert_eq!(trims.load(Ordering::SeqCst), 1);
+    assert_eq!(rests.load(Ordering::SeqCst), 0);
+
+    // Stopping draws for REST_AFTER (10 s) fires on_rest (GiveBackUnused) and propagates needs_redraw.
+    let idle_at = t0 + Duration::from_secs(35) + rest::REST_AFTER;
+    let idle = mgr.step_rest_windows(RestEvent::Woke { now: idle_at });
+    assert_eq!(idle.actions.len(), 1);
+    assert_eq!(idle.actions[0].slot, slot);
+    assert_eq!(idle.actions[0].effect, RestEffect::GiveBackUnused);
+    assert!(idle.needs_redraw, "on_rest returning true must request redraw");
+    assert_eq!(rests.load(Ordering::SeqCst), 1);
+    assert_eq!(mgr.rest_wake_deadline(false, idle_at), None);
+
+    // Host canvas going unseen (Occluded(true) / document.hidden) fires GiveBackAll once and is idempotent.
+    let unseen = mgr.step_rest_windows(RestEvent::Unseen);
+    assert_eq!(unseen.actions.len(), 1);
+    assert_eq!(unseen.actions[0].effect, RestEffect::GiveBackAll);
+    assert!(unseen.dirty_unseen);
+    assert_eq!(rests.load(Ordering::SeqCst), 2);
+    assert!(mgr.step_rest_windows(RestEvent::Unseen).actions.is_empty());
+    assert_eq!(rests.load(Ordering::SeqCst), 2);
+
+    // Covered background-tab trim sweeps started in-canvas windows via on_active_trim without rAF.
+    assert!(!mgr.trim_unused_covered());
+    assert_eq!(trims.load(Ordering::SeqCst), 2);
+
+    // Drawing again and then hiding the secondary window via WindowHandle::hide fires on_rest (Unseen)
+    // and records the slot for GPU/CPU cache give-back.
+    let t2 = idle_at + Duration::from_secs(5);
+    assert!(mgr.step_rest_windows(RestEvent::Drew { now: t2, low: false }).actions.is_empty());
+    sec_win_handle.hide();
+    let _ = mgr.drain_all(None);
+    assert_eq!(rests.load(Ordering::SeqCst), 3);
+    assert_eq!(mgr.take_hidden_slots(), vec![slot]);
+}

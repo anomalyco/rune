@@ -5,7 +5,7 @@ use crate::el::Tx;
 use super::App;
 
 impl<S: 'static> App<S> {
-    /// Runs periodically while a desktop window stays continuously active without reaching
+    /// Runs periodically while a window stays continuously active without reaching
     /// [`Self::on_rest`], piggybacking on Rune's existing 30 s sustained active trim cadence
     /// (`RestEffect::TrimUnused`).
     ///
@@ -15,15 +15,19 @@ impl<S: 'static> App<S> {
     /// active loop wake so the app can run a short, bounded sweep over its own caches without
     /// spawning a background thread or adding a repeating timer.
     ///
-    /// **Zero idle wakeups:** this hook adds no wakeup deadline of its own. Once the window stops
-    /// drawing, Rune schedules only the idle rest deadline (`10 s`, or `1 s` under low memory); if
-    /// no earlier wakeup occurs and that deadline arrives first, [`Self::on_rest`] runs instead
-    /// and `on_active_trim` does not fire. However, unrelated event-loop wakes during the pre-rest
-    /// window (such as input or another window's animation) can still fire `on_active_trim` once
-    /// if the 30 s sustained deadline has passed before rest is reached. Once the window reaches
-    /// idle rest or goes unseen, zero timers or wakeups are scheduled and `on_active_trim` never
-    /// fires. Each active trim, idle rest, or unseen transition starts a fresh 30 s interval when
-    /// drawing resumes.
+    /// **Zero idle wakeups:** while visible, this hook adds no wakeup deadline of its own. Once
+    /// the window stops drawing, Rune schedules only the idle rest deadline (`10 s`, or `1 s`
+    /// under low memory); if no earlier wakeup occurs and that deadline arrives first,
+    /// [`Self::on_rest`] runs instead and `on_active_trim` does not fire. However, unrelated
+    /// event-loop wakes during the pre-rest window (such as input or another window's animation)
+    /// can still fire `on_active_trim` once if the 30 s sustained deadline has passed before rest
+    /// is reached. Once the window reaches idle rest or goes unseen without further activity, zero
+    /// timers or wakeups are scheduled and `on_active_trim` never fires. On web (`wasm32`),
+    /// sustained covered wakes (such as background-tab SSE streaming while `document.hidden` or
+    /// occluded) arm a 30 s trim timer while wakes keep arriving so caches still sweep without
+    /// waking `requestAnimationFrame` or the GPU, and disarm immediately once covered wakes stop.
+    /// Each active trim, idle rest, or unseen transition starts a fresh 30 s interval when drawing
+    /// or covered activity resumes.
     ///
     /// **Ordering & scope:** runs on the UI thread inside an update transaction (under
     /// [`Self::turn_scope`], with panic recovery reporting [`crate::PanicPhase::Update`] when
@@ -40,10 +44,13 @@ impl<S: 'static> App<S> {
     /// using [`Tx::clock`] and [`Tx::window_key`]) and leave full compaction or aggressive
     /// flushing to [`Self::on_rest`].
     ///
-    /// **Supported hosts:** invoked only for desktop primary and secondary windows (`App`,
-    /// [`crate::WindowSpec`], and opt-in [`crate::SharedWindowSpec`]). Overlays do not invoke
-    /// `on_active_trim`, and on web (`wasm32`), mobile, and headless hosts that do not drive the
-    /// desktop rest state machine, this builder compiles cleanly and is never called.
+    /// **Supported hosts:** invoked for desktop primary and secondary windows (`App`,
+    /// [`crate::WindowSpec`], and opt-in [`crate::SharedWindowSpec`]) and on web (`wasm32`) for
+    /// primary apps, multi-canvas islands (`App::web_island` / `web::mount_island`), and in-canvas
+    /// [`crate::WindowSpec`] secondary windows across visible drawing and sustained covered
+    /// background wakes. Overlays do not invoke `on_active_trim`, and on mobile and headless
+    /// hosts that do not drive the rest state machine, this builder compiles cleanly and is never
+    /// called.
     ///
     /// Calling `on_active_trim` again replaces any earlier `on_active_trim` hook on this `App`;
     /// call [`Self::clear_on_active_trim`] to remove it.

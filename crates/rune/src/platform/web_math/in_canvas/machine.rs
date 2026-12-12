@@ -3,8 +3,12 @@
 
 use crate::el::Cursor;
 use crate::machine::Effects;
+use crate::time::Instant;
+use crate::window::{RestEffect, RestEvent};
 use crate::ResizeEdge;
 
+use super::host::InCanvasManager;
+use super::slot::Slot;
 use super::{HitRegion, apply_resize_edge, clamp_origin, point_in_rect};
 
 /// Active chrome pointer interaction on an in-canvas window.
@@ -215,5 +219,161 @@ pub(crate) const fn hover_cursor(hit: HitRegion) -> Option<Cursor> {
         HitRegion::TitleBar => Some(Cursor::Grab),
         HitRegion::Resize(edge) => Some(edge.cursor()),
         HitRegion::Content => None,
+    }
+}
+
+/// Per-slot renderer action emitted when stepping an in-canvas window's [`crate::window::Rest`]
+/// state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotRestAction {
+    pub(crate) slot: usize,
+    pub(crate) effect: RestEffect,
+}
+
+/// Aggregated result of stepping in-canvas window [`crate::window::Rest`] machines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InCanvasRestOutcome {
+    /// Slots whose CPU/GPU renderer caches must run `trim_unused` or `give_back`.
+    pub(crate) actions: Vec<SlotRestAction>,
+    /// True when a visible `on_rest` or `on_active_trim` callback mutated view state.
+    pub(crate) needs_redraw: bool,
+    /// True when an unseen `on_rest` or image drop invalidated a window for reveal.
+    pub(crate) dirty_unseen: bool,
+}
+
+impl InCanvasManager {
+    /// Returns a mutable reference to slot `idx`'s live [`crate::runtime::RuntimeCore`], if started.
+    pub(crate) fn slot_rt_mut(&mut self, idx: usize) -> Option<&mut crate::runtime::RuntimeCore> {
+        self.slots.get_mut(idx)?.as_mut()?.rt_mut()
+    }
+
+    /// Earliest visible `Rest` idle-trim deadline across all live in-canvas secondary windows.
+    pub(crate) fn rest_wake_deadline(&self, paced: bool, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for slot in self.slots.iter().flatten() {
+            let Slot::Window(win) = slot else { continue };
+            if !win.visible() {
+                continue;
+            }
+            if let Some(due) = win.rest().wake_deadline(paced, now) {
+                earliest = Some(match earliest {
+                    Some(best) => best.min(due),
+                    None => due,
+                });
+            }
+        }
+        earliest
+    }
+
+    /// Steps one in-canvas secondary window slot's `Rest` machine (overlays do not invoke
+    /// `on_rest` / `on_active_trim`).
+    pub(crate) fn step_rest_slot(&mut self, idx: usize, event: RestEvent) -> InCanvasRestOutcome {
+        let mut out = InCanvasRestOutcome::default();
+        let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
+            return out;
+        };
+        if !win.is_started() {
+            return out;
+        }
+        for effect in crate::window::rest::step(win.rest_mut(), event) {
+            match effect {
+                RestEffect::TrimUnused => {
+                    if let Some(rt) = win.rt_mut() {
+                        rt.trim_unused();
+                    }
+                    let stale = win.run_on_active_trim();
+                    if stale {
+                        out.needs_redraw = true;
+                    } else if let Some(rt) = win.rt_mut() {
+                        rt.schedule_pending_wakes();
+                    }
+                    out.actions.push(SlotRestAction { slot: idx, effect });
+                }
+                RestEffect::GiveBackUnused => {
+                    if let Some(rt) = win.rt_mut() {
+                        rt.rest();
+                    }
+                    let stale = win.run_on_rest();
+                    if stale {
+                        out.needs_redraw = true;
+                    } else if let Some(rt) = win.rt_mut() {
+                        rt.schedule_pending_wakes();
+                    }
+                    out.actions.push(SlotRestAction { slot: idx, effect });
+                }
+                RestEffect::GiveBackAll => {
+                    let mut invalidated = false;
+                    if let Some(rt) = win.rt_mut() {
+                        let had_images = !rt.images.pages.is_empty();
+                        rt.drop_images();
+                        if had_images {
+                            rt.invalidate();
+                            invalidated = true;
+                        }
+                        rt.rest();
+                    }
+                    let stale = win.run_on_rest();
+                    if let Some(rt) = win.rt_mut() {
+                        rt.schedule_pending_wakes();
+                    }
+                    if stale || invalidated {
+                        out.dirty_unseen = true;
+                    }
+                    out.actions.push(SlotRestAction { slot: idx, effect });
+                }
+            }
+        }
+        if out.needs_redraw || out.dirty_unseen {
+            self.dirty_composite = true;
+        }
+        out
+    }
+
+    /// Steps `Rest` across all eligible in-canvas secondary windows: every started window for
+    /// `RestEvent::Unseen`, or every visible window for `RestEvent::Drew` / `RestEvent::Woke`.
+    pub(crate) fn step_rest_windows(&mut self, event: RestEvent) -> InCanvasRestOutcome {
+        let mut merged = InCanvasRestOutcome::default();
+        let include_hidden = matches!(event, RestEvent::Unseen);
+        let len = self.slots.len();
+        for idx in 0..len {
+            let eligible = matches!(
+                self.slots.get(idx).and_then(Option::as_ref),
+                Some(Slot::Window(win)) if win.is_started() && (include_hidden || win.visible())
+            );
+            if !eligible {
+                continue;
+            }
+            let one = self.step_rest_slot(idx, event);
+            merged.needs_redraw |= one.needs_redraw;
+            merged.dirty_unseen |= one.dirty_unseen;
+            merged.actions.extend(one.actions);
+        }
+        merged
+    }
+
+    /// Sweeps runtime caches and invokes `on_active_trim` across all started in-canvas secondary
+    /// windows during a covered 30 s background-tab trim without touching GPU renderers or rAF.
+    pub(crate) fn trim_unused_covered(&mut self) -> bool {
+        let mut dirty = false;
+        for slot in self.slots.iter_mut().flatten() {
+            let Slot::Window(win) = slot else { continue };
+            if !win.is_started() {
+                continue;
+            }
+            if let Some(rt) = win.rt_mut() {
+                rt.trim_unused();
+            }
+            let stale = win.run_on_active_trim();
+            if let Some(rt) = win.rt_mut() {
+                rt.schedule_pending_wakes();
+            }
+            if stale {
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.dirty_composite = true;
+        }
+        dirty
     }
 }

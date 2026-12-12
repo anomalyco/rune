@@ -7,7 +7,6 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::Duration;
 
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::EventLoopProxy;
@@ -15,14 +14,16 @@ use winit::window::Window;
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{Instance, Renderer};
+use crate::window::{RestEffect, RestEvent};
 use crate::Waker;
 
 use super::gpu::GpuSide;
 use super::web_math::in_canvas::{
     InCanvasManager, PendingWebOverlay, WebOverlayDefaults,
     compose::{build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
+    machine::InCanvasRestOutcome,
 };
-use super::{Running, Wake, after, input, web_math};
+use super::{Running, Wake, input, web_math};
 
 thread_local! {
     static OPENED_WAKE: RefCell<Option<EventLoopProxy<Wake>>> = const { RefCell::new(None) };
@@ -58,6 +59,40 @@ struct SlotGpu {
     srgb_blend: bool,
 }
 
+impl SlotGpu {
+    fn finish_cache_trim(
+        rt: &mut crate::runtime::RuntimeCore,
+        caches_before: usize,
+        tiles_before: usize,
+    ) -> bool {
+        let atlas = &mut rt.text.atlas;
+        let resident = &atlas.resident_caches;
+        atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+        let evicted = atlas.resident_caches.len() != caches_before
+            || atlas.resident_cache_tiles.len() != tiles_before;
+        if evicted {
+            rt.invalidate();
+        }
+        evicted
+    }
+
+    fn trim_unused(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        let (cb, tb) = (rt.text.atlas.resident_caches.len(), rt.text.atlas.resident_cache_tiles.len());
+        self.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+        self.renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
+        Self::finish_cache_trim(rt, cb, tb)
+    }
+
+    fn give_back(&mut self, all: bool, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        let (cb, tb) = (rt.text.atlas.resident_caches.len(), rt.text.atlas.resident_cache_tiles.len());
+        self.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+        let _ = self.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        let _ = self.renderer.core.shrink_empty_glyph_atlas(&rt.text.atlas);
+        self.renderer.trim_uploads();
+        Self::finish_cache_trim(rt, cb, tb)
+    }
+}
+
 struct SlotCpu {
     painter: CpuPainter,
     buffer: Vec<u8>,
@@ -74,7 +109,7 @@ impl SlotCpu {
 #[derive(Default)]
 pub(super) struct WebWindows {
     pub(super) manager: InCanvasManager,
-    overlay_defaults: WebOverlayDefaults,
+    pub(super) overlay_defaults: WebOverlayDefaults,
     gpu: Vec<Option<SlotGpu>>,
     cpu: Vec<Option<SlotCpu>>,
     staged: Vec<Instance>,
@@ -83,7 +118,7 @@ pub(super) struct WebWindows {
     last_live_pending: bool,
     last_deadline: Option<f64>,
     /// True for the primary canvas that drains global [`crate::open_window`] calls.
-    owns_global_opened: bool,
+    pub(super) owns_global_opened: bool,
 }
 
 impl WebWindows {
@@ -149,34 +184,87 @@ impl WebWindows {
         }
     }
 
-    /// Releases retained GPU layer targets, image pages, backdrops, shaders, and upload staging
-    /// chunks on every live in-canvas window/overlay slot when the browser tab is hidden.
-    pub(super) fn give_back_gpu(&mut self) {
-        if !self.gpu.iter().any(Option::is_some) {
-            return;
+    fn give_back_slot_renderers(&mut self, idx: usize, all: bool) -> bool {
+        let Some(rt) = self.manager.slot_rt_mut(idx) else { return false };
+        let mut evicted = false;
+        if let Some(cpu) = self.cpu.get_mut(idx).and_then(Option::as_mut)
+            && cpu.painter.give_back(all, &mut rt.text.atlas.resident_caches)
+        {
+            rt.invalidate();
+            evicted = true;
         }
-        let gpu_slots = &mut self.gpu;
-        self.manager.for_each_slot_rt_mut(|idx, rt| {
-            let Some(slot) = gpu_slots.get_mut(idx).and_then(Option::as_mut) else {
-                return;
+        if let Some(gpu) = self.gpu.get_mut(idx).and_then(Option::as_mut) {
+            evicted |= gpu.give_back(all, rt);
+        }
+        evicted
+    }
+
+    fn apply_rest_outcome(&mut self, outcome: InCanvasRestOutcome) -> (bool, bool) {
+        let (mut needs_redraw, mut dirty_unseen) = (outcome.needs_redraw, outcome.dirty_unseen);
+        for action in outcome.actions {
+            let all = matches!(action.effect, RestEffect::GiveBackAll);
+            let evicted = match action.effect {
+                RestEffect::TrimUnused => self
+                    .gpu
+                    .get_mut(action.slot)
+                    .and_then(Option::as_mut)
+                    .zip(self.manager.slot_rt_mut(action.slot))
+                    .is_some_and(|(gpu, rt)| gpu.trim_unused(rt)),
+                RestEffect::GiveBackUnused | RestEffect::GiveBackAll => {
+                    self.give_back_slot_renderers(action.slot, all)
+                }
             };
-            let had_images = !rt.images.pages.is_empty();
-            let caches_before = rt.text.atlas.resident_caches.len();
-            let tiles_before = rt.text.atlas.resident_cache_tiles.len();
-            rt.drop_images();
-            rt.rest();
-            slot.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
-            let _ = slot.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
-            slot.renderer.trim_uploads();
-            let atlas = &mut rt.text.atlas;
-            let resident = &atlas.resident_caches;
-            atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
-            let evicted = atlas.resident_caches.len() != caches_before
-                || atlas.resident_cache_tiles.len() != tiles_before;
-            if had_images || evicted {
-                rt.invalidate();
+            if evicted {
+                if all {
+                    dirty_unseen = true;
+                } else {
+                    needs_redraw = true;
+                }
             }
-        });
+        }
+        (needs_redraw, dirty_unseen)
+    }
+
+    /// Steps visible `Rest` (`Woke` / `Drew`) on all visible in-canvas secondary windows.
+    pub(super) fn step_rest(&mut self, event: RestEvent) -> bool {
+        let outcome = self.manager.step_rest_windows(event);
+        self.apply_rest_outcome(outcome).0
+    }
+
+    /// Steps `RestEvent::Unseen` on all started in-canvas secondary windows; returns whether any
+    /// callback or cache/image eviction invalidated a window for reveal.
+    pub(super) fn step_rest_unseen(&mut self) -> bool {
+        let outcome = self.manager.step_rest_windows(RestEvent::Unseen);
+        self.apply_rest_outcome(outcome).1
+    }
+
+    /// Runs covered 30 s `trim_unused` + `on_active_trim` on started in-canvas secondary windows.
+    pub(super) fn trim_unused_covered(&mut self) -> bool {
+        self.manager.trim_unused_covered()
+    }
+
+    /// Releases CPU/GPU renderer caches for windows that just hid individually.
+    pub(super) fn give_back_slots(&mut self, slots: &[usize]) {
+        for &idx in slots {
+            let _ = self.give_back_slot_renderers(idx, true);
+        }
+    }
+
+    /// Releases retained GPU caches on every live in-canvas slot when the browser tab is hidden.
+    pub(super) fn give_back_gpu(&mut self) {
+        let _ = self.step_rest_unseen();
+        if self.gpu.iter().any(Option::is_some) {
+            let gpu_slots = &mut self.gpu;
+            self.manager.for_each_slot_rt_mut(|idx, rt| {
+                let Some(slot) = gpu_slots.get_mut(idx).and_then(Option::as_mut) else { return };
+                let had_images = !rt.images.pages.is_empty();
+                rt.drop_images();
+                rt.rest();
+                if had_images | slot.give_back(true, rt) {
+                    rt.invalidate();
+                }
+            });
+        }
         self.staged = Vec::new();
     }
 
@@ -379,62 +467,6 @@ impl WebWindows {
 }
 
 impl Running {
-    /// Drains queued `AppHandle::overlay` builders, global `open_window` specs (on the primary
-    /// host), `WindowHandle` requests, per-window `AppHandle` requests/updates, and cross-window
-    /// focus changes. Returns `(changed, should_quit)`.
-    pub(super) fn drain_in_canvas(&mut self) -> (bool, bool) {
-        let mut added_overlay = false;
-        let builders = self.shared.take_web_overlays();
-        for build in builders {
-            let pending = build(&self.in_canvas.overlay_defaults);
-            self.in_canvas.manager.add_overlay(pending);
-            added_overlay = true;
-        }
-        let primary_focus_req = self.app.rt_mut().host.pending_focus_window.take();
-        if !self.in_canvas.owns_global_opened
-            && self.in_canvas.manager.is_empty()
-            && primary_focus_req.is_none()
-        {
-            return (added_overlay, false);
-        }
-        if self.in_canvas.owns_global_opened && self.in_canvas.manager.drain_opened() {
-            added_overlay = true;
-        }
-        let res = self.in_canvas.manager.drain_all(primary_focus_req);
-        if !res.removed_slots.is_empty() {
-            self.in_canvas.drop_slot_caches(&res.removed_slots);
-            self.input.invalidate_copy_stamp();
-        }
-        if res.focus_changed {
-            self.app.set_window_focus(res.primary_focused);
-            self.input.mirror.invalidate();
-            self.input.invalidate_copy_stamp();
-        }
-        if added_overlay || res.changed {
-            self.last_presented = None;
-            self.frame_touch.mark_full();
-        }
-        (added_overlay || res.changed, res.should_quit)
-    }
-
-    /// Runs a catch-up drain + `step(0.0)` right after primary stepped so windows/overlays opened
-    /// inside this frame's handlers render on the same frame without a one-frame flash.
-    pub(super) fn drain_and_catch_up_in_canvas(&mut self) -> bool {
-        let (changed, quit) = self.drain_in_canvas();
-        if changed && self.in_canvas.manager.has_visible() {
-            let _ = self.in_canvas.step(0.0);
-        }
-        quit
-    }
-
-    /// Notifies newly presented in-canvas windows/overlays and schedules their `on_ready` hooks.
-    pub(super) fn finish_in_canvas_present(&mut self) {
-        let ready = self.in_canvas.manager.mark_presented();
-        for (handle, mut cb) in ready {
-            after(Duration::ZERO, move || cb(&handle));
-        }
-    }
-
     /// Routes winit window input to visible/focused in-canvas windows before the primary app sees
     /// it. Returns `Some(redraw)` when handled here, or `None` to fall through to the primary app.
     pub(super) fn in_canvas_window_input(

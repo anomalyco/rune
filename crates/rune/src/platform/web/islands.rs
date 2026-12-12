@@ -247,20 +247,22 @@ impl IslandManager {
         }
         if let WindowEvent::Occluded(occluded) = event {
             self.slots[idx].occluded = occluded;
-            if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
-                let had_deferred = r.frame_cap.deferred();
-                if occluded {
-                    r.frame_cap.clear_deferred();
-                } else {
-                    r.frame_cap.reset_timing();
-                }
-                let reveal_redraw = r.note_occluded(occluded);
-                if occluded && had_deferred {
-                    r.note_covered_dirty();
-                }
-                if reveal_redraw {
+            let should_unmount = if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
+                let (reveal_redraw, should_end) = r.handle_occluded(
+                    occluded,
+                    !self.slots[idx].shared.is_visible(),
+                    &self.slots[idx].window,
+                );
+                if reveal_redraw && !should_end {
                     r.request_redraw_uncapped(&self.slots[idx].window);
                 }
+                should_end
+            } else {
+                false
+            };
+            if should_unmount {
+                let id = self.slots[idx].id;
+                self.unmount_island(id);
             }
             return true;
         }
@@ -390,11 +392,15 @@ impl IslandManager {
                 let Some(r) = &mut *running else { continue };
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
-                if !web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended)
-                    && r.step_rest(crate::window::RestEvent::Woke { now })
-                {
-                    r.note_redraw_requested();
-                    needs_redraw = true;
+                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
+                if !covered {
+                    r.reset_covered_trim();
+                    if r.step_rest(crate::window::RestEvent::Woke { now }) {
+                        r.note_redraw_requested();
+                        needs_redraw = true;
+                    }
+                } else if r.step_covered_trim_tick(now) {
+                    r.commit_requests(&slot.window);
                 }
                 let rt = r.app.rt();
                 let Some(wall_start) = rt.wall_start else { continue };
@@ -406,6 +412,7 @@ impl IslandManager {
                     r.merged_wake_deadline(),
                     r.frame_cap_deadline_s(now),
                     r.rest_wake_deadline_s(now),
+                    r.covered_trim_deadline_s(),
                     r.frame_cap_next_allowed_s(now),
                     elapsed,
                     rt.polled_at(),
@@ -445,18 +452,7 @@ impl IslandManager {
                 r.suspended,
             );
             if covered {
-                let rt = r.app.rt();
-                let Some(wall_start) = rt.wall_start else { continue };
-                let Some(deadline) = r.merged_wake_deadline() else { continue };
-                let target = web_math::web_hidden_timer_target(deadline, rt.polled_at());
-                if target > now.saturating_duration_since(wall_start).as_secs_f64() + 1e-4 {
-                    continue;
-                }
-                if r.app.covered_wake() || r.app.rt().needs_commit() {
-                    r.note_covered_dirty();
-                }
-                r.commit_requests(&slot.window);
-                if r.app.rt_mut().shell_request.take().is_some() {
+                if r.handle_covered_timer_wake(&slot.window, now) {
                     to_unmount.push(slot.id);
                 }
             } else if r.handle_visible_timer_wake(&slot.window, now) {
