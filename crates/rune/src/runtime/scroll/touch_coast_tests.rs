@@ -2,8 +2,8 @@ use crate::present::{
     PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
 };
 use crate::runtime::input::touch_machine::TOUCH_MIN_FLING_VEL;
-use crate::runtime::scroll::snap::fling_distance;
-use crate::runtime::scroll::touch::TOUCH_END_COAST_VEL;
+use crate::runtime::scroll::snap::{fling_distance, fling_distance_to};
+use crate::runtime::scroll::touch::{DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL, TouchScroll};
 use crate::runtime::{SCROLL_DECAY, TouchPhase};
 use crate::{
     Color, Cx, Direction, El, Env, GesturePhase, Runtime, ScrollSnapAlign, ScrollSnapType,
@@ -331,7 +331,14 @@ fn slow_paging_lift_snaps_to_nearest_while_deliberate_fling_advances() {
 #[test]
 fn fling_distance_matches_settled_touch_coast_distance() {
     for dead in [0.0_f32, 5.0, -5.0, TOUCH_END_COAST_VEL, -TOUCH_END_COAST_VEL, f32::NAN, f32::INFINITY] {
-        assert_eq!(fling_distance(dead), 0.0, "dead/non-finite velocity {dead} must predict 0.0 pt");
+        assert_eq!(
+            fling_distance_to(dead, TOUCH_END_COAST_VEL),
+            0.0,
+            "dead/non-finite touch velocity {dead} must predict 0.0 pt"
+        );
+    }
+    for dead in [0.0_f32, 0.5, -0.5, DEFAULT_END_COAST_VEL, -DEFAULT_END_COAST_VEL, f32::NAN, f32::INFINITY] {
+        assert_eq!(fling_distance(dead), 0.0, "dead/non-finite default velocity {dead} must predict 0.0 pt");
     }
 
     for v in [253.0_f32, 500.0, 1200.0, -700.0] {
@@ -345,12 +352,74 @@ fn fling_distance_matches_settled_touch_coast_distance() {
         rt.touch_scroll_end(Some(list), -v); // finger velocity = -offset_vel
         let _ = settle_frames(&mut rt, 400);
         let actual = rt.scroll.scrolls[&list].offset - 2000.0;
-        let predicted = fling_distance(v);
+        let predicted = fling_distance_to(v, TOUCH_END_COAST_VEL);
         assert!(
             (actual - predicted).abs() < 0.25,
-            "v={v}: fling_distance {predicted:.3} must match actual settled coast {actual:.3}"
+            "v={v}: touch fling_distance_to {predicted:.3} must match actual settled coast {actual:.3}"
         );
     }
+}
+
+#[test]
+fn programmatic_fling_and_touch_fling_use_distinct_snap_projections() {
+    fn paging_view(_: &(), _: &mut Cx<()>) -> El {
+        let pages = (0..5usize).fold(col().w_full(), |c, i| {
+            c.child(
+                el().key(format!("p{i}"))
+                    .w_full()
+                    .h(200.0)
+                    .scroll_snap_align(ScrollSnapAlign::Start),
+            )
+        });
+        col()
+            .key("pager")
+            .size(300.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_snap_type(ScrollSnapType::y_mandatory())
+            .child(pages)
+    }
+
+    // 1. Programmatic Runtime::fling at 605 pt/s projects to 1.0 pt/s:
+    //    (605 - 1) / 2.002 ~= 301.7 pt -> closer to page 2 (400.0) than page 1 (200.0).
+    let mut rt_prog = Runtime::new((), paging_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt_prog.frame(0.0);
+    let pager_prog = node_id(&rt_prog, "pager");
+    rt_prog.fling(150.0, 100.0, -605.0);
+    let _ = settle_frames(&mut rt_prog, 180);
+    assert!(
+        (rt_prog.scroll.scrolls[&pager_prog].offset - 400.0).abs() < 0.25,
+        "programmatic 605 pt/s fling must still project to 1.0 pt/s and land on page 2 (400.0), got {}",
+        rt_prog.scroll.scrolls[&pager_prog].offset
+    );
+
+    // 2. Touchscreen fling at 605 pt/s projects to TOUCH_END_COAST_VEL (10.0 pt/s):
+    //    (605 - 10) / 2.002 ~= 297.2 pt -> closer to page 1 (200.0) than page 2 (400.0).
+    let mut rt_touch = Runtime::new((), paging_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt_touch.frame(0.0);
+    let pager_touch = node_id(&rt_touch, "pager");
+    let v = rt_touch.touch_scroll_start(150.0, 100.0);
+    rt_touch.touch_scroll_pan(150.0, 100.0, false, v);
+    rt_touch.touch_scroll_end(Some(pager_touch), -605.0);
+    let _ = settle_frames(&mut rt_touch, 180);
+    assert!(
+        (rt_touch.scroll.scrolls[&pager_touch].offset - 200.0).abs() < 0.25,
+        "touchscreen 605 pt/s fling must project to 10.0 pt/s and land on page 1 (200.0), got {}",
+        rt_touch.scroll.scrolls[&pager_touch].offset
+    );
+
+    // 3. Phased trackpad release at 605 pt/s keeps 1.0 pt/s projection -> lands on page 2 (400.0).
+    let mut rt_tp = Runtime::new((), paging_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt_tp.frame(0.0);
+    let pager_tp = node_id(&rt_tp, "pager");
+    let v = rt_tp.touch_scroll_start(150.0, 100.0);
+    rt_tp.touch_scroll_pan(150.0, 100.0, false, v);
+    rt_tp.core_mut().trackpad_scroll_end(Some(pager_tp), -605.0);
+    let _ = settle_frames(&mut rt_tp, 180);
+    assert!(
+        (rt_tp.scroll.scrolls[&pager_tp].offset - 400.0).abs() < 0.25,
+        "trackpad 605 pt/s release must keep 1.0 pt/s projection and land on page 2 (400.0), got {}",
+        rt_tp.scroll.scrolls[&pager_tp].offset
+    );
 }
 
 #[test]
@@ -446,7 +515,19 @@ fn pose_only_touch_coast_hands_back_and_stops_on_exact_10_pt_per_sec_crossing() 
     assert_eq!(
         rt.core().can_pose_only_frame_with_touch_coast(),
         Err(PoseRejectReason::UnrelatedDirtyOrCommit),
-        "velocity below TOUCH_END_COAST_VEL must fail closed in can_pose_only_touch_coast"
+        "touchscreen velocity below TOUCH_END_COAST_VEL must fail closed in can_pose_only_touch_coast"
+    );
+
+    // Phased trackpad coast (touch_origin: false) at 9.5 pt/s stays above 1.0 pt/s and remains PoseOnly-eligible.
+    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting {
+        id: vp,
+        horizontal: false,
+        touch_origin: false,
+    });
+    assert_eq!(
+        rt.core().can_pose_only_frame_with_touch_coast(),
+        Ok(()),
+        "trackpad coast at 9.5 pt/s (> 1.0 pt/s) must remain PoseOnly-eligible"
     );
     rt.present_shutdown();
 }
@@ -491,9 +572,9 @@ fn phased_trackpad_coasting_between_40_and_250_pt_per_sec_stays_intact() {
     let frames = settle_frames(&mut rt, 300);
     assert!(frames > 10, "trackpad 120 pt/s coast should animate across frames (got {frames})");
     let coasted = rt.scroll.scrolls[&list].offset - lift_offset;
-    let expected = f64::from(lift_v - TOUCH_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+    let expected = f64::from(lift_v - DEFAULT_END_COAST_VEL) / f64::from(SCROLL_DECAY);
     assert!(
         (coasted - expected).abs() < 0.5,
-        "trackpad coast distance {coasted:.2} should match (v - 10) / 2.002 ({expected:.2})"
+        "trackpad coast distance {coasted:.2} should preserve full 1.0 pt/s coast ({expected:.2} pt, ~59.4 pt)"
     );
 }

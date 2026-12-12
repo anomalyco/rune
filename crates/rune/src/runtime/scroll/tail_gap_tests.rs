@@ -856,7 +856,7 @@ fn slack_zero_dt_frames_unhide_due_boundary_growth_land_and_closing_never_strand
     let c_sid = coast_rt.tree.nodes[coast_rt.core().scroll_viewport("scroll").unwrap()].id;
     let at = coast_rt.scroll.scrolls[&c_sid].slack.hold_wake_at().unwrap();
     *coast_rt.core_mut().pointer.touch_scroll_mut() = Some(
-        crate::runtime::scroll_touch::TouchScroll::Coasting { id: c_sid, horizontal: false },
+        crate::runtime::scroll_touch::TouchScroll::Coasting { id: c_sid, horizontal: false, touch_origin: true },
     );
     coast_rt.core_mut().motion.clear_loop_wake();
     coast_rt.core_mut().t = at;

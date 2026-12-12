@@ -12,7 +12,7 @@ use crate::present::{
 };
 use crate::runtime::scroll_mode::{self, Event as ModeEvent, ScrollMode};
 use crate::runtime::scroll_nudge::Nudge;
-use crate::runtime::scroll_touch::{TOUCH_END_COAST_VEL, TouchScroll};
+use crate::runtime::scroll_touch::{TouchScroll, coast_vel_stopped};
 use crate::runtime::{AnimSource, RuntimeCore, SCROLL_DECAY, XMotion};
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -161,7 +161,7 @@ impl RuntimeCore {
         &self,
         armed: &ArmedPoseLayer,
     ) -> Result<(), PoseRejectReason> {
-        let Some(TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() else {
+        let Some(TouchScroll::Coasting { id, horizontal, touch_origin }) = self.pointer.touch_scroll() else {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         };
         if id != armed.root_node {
@@ -210,7 +210,7 @@ impl RuntimeCore {
             return Err(PoseRejectReason::UnsupportedSubtree);
         }
         let v = if horizontal { st.x.coast() } else { st.coast() };
-        if !v.is_finite() || v.abs() < TOUCH_END_COAST_VEL {
+        if !v.is_finite() || coast_vel_stopped(v, touch_origin) {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let other_axis_idle = if horizontal {
@@ -329,7 +329,7 @@ impl RuntimeCore {
         else {
             return Ok(None);
         };
-        let Some(TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() else {
+        let Some(TouchScroll::Coasting { id, horizontal, touch_origin }) = self.pointer.touch_scroll() else {
             return Ok(None);
         };
         self.can_pose_only_touch_coast(&armed)?;
@@ -355,7 +355,7 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
-        if next_v.abs() < TOUCH_END_COAST_VEL {
+        if coast_vel_stopped(next_v, touch_origin) {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let (next_x, next_y) = if horizontal {

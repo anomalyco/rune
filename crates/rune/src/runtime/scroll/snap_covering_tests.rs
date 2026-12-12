@@ -275,7 +275,7 @@ fn directional_flings_steps_and_always_stop_entering_reading_and_exiting_coverin
     rt.update(|_, tx| tx.focus("vp", false));
     rt.frame(1.0 / 60.0);
 
-    // Forward fling from s0 (0) landing inside tall ([200, 600]): natural coast ~ 344.7pt.
+    // Forward fling from s0 (0) landing inside tall ([200, 600]): natural coast ~ 349.1pt.
     let exp_enter = fling_distance(700.0);
     rt.fling(100.0, 100.0, -700.0);
     run_frames(&mut rt, 90);
@@ -292,7 +292,7 @@ fn directional_flings_steps_and_always_stop_entering_reading_and_exiting_coverin
     // Forward fling inside tall landing slightly past cov_hi (600): snaps to boundary 600 (not 800).
     rt.update(|_, tx| tx.scroll_to_y("vp", 450.0));
     run_frames(&mut rt, 2);
-    rt.fling(100.0, 100.0, -380.0); // 450 + ~184.8 = ~634.8 -> closer to 600 than 800
+    rt.fling(100.0, 100.0, -380.0); // 450 + ~189.3 = ~639.3 -> closer to 600 than 800
     run_frames(&mut rt, 90);
     assert_eq!(off_y(&rt), 600.0);
 
@@ -302,7 +302,7 @@ fn directional_flings_steps_and_always_stop_entering_reading_and_exiting_coverin
     assert_eq!(off_y(&rt), 800.0);
     assert_eq!(rt.state.snaps.last().cloned(), Some(Some("s2".into())));
 
-    // Backward fling from s2 (800) landing inside tall ([200, 600]): settles smoothly at ~455.3.
+    // Backward fling from s2 (800) landing inside tall ([200, 600]): settles smoothly at ~450.9.
     let exp_back = 800.0 - fling_distance(700.0);
     rt.fling(100.0, 100.0, 700.0);
     run_frames(&mut rt, 90);
@@ -416,13 +416,21 @@ fn covering_range_with_scroll_padding_margin_and_2d_both() {
 }
 
 #[test]
-fn fling_distance_matches_touch_end_coast_threshold_for_covering_flings() {
-    use crate::runtime::scroll::touch::TOUCH_END_COAST_VEL;
+fn fling_distance_matches_programmatic_and_touch_stop_thresholds() {
+    use crate::runtime::scroll::touch::{DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL};
 
+    // Programmatic/wheel/trackpad projection keeps the 1.0 pt/s stop threshold.
     assert_eq!(fling_distance(0.0), 0.0);
-    assert_eq!(fling_distance(TOUCH_END_COAST_VEL), 0.0);
-    assert_eq!(fling_distance(-TOUCH_END_COAST_VEL), 0.0);
-    let expected_700 = f64::from(700.0 - TOUCH_END_COAST_VEL) / f64::from(SCROLL_DECAY);
-    assert!((fling_distance(700.0) - expected_700).abs() < 1e-6);
-    assert!((fling_distance(-700.0) + expected_700).abs() < 1e-6);
+    assert_eq!(fling_distance(DEFAULT_END_COAST_VEL), 0.0);
+    assert_eq!(fling_distance(-DEFAULT_END_COAST_VEL), 0.0);
+    let expected_default = f64::from(700.0 - DEFAULT_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+    assert!((fling_distance(700.0) - expected_default).abs() < 1e-6);
+    assert!((fling_distance(-700.0) + expected_default).abs() < 1e-6);
+
+    // Touchscreen projection stops at TOUCH_END_COAST_VEL (10.0 pt/s).
+    assert_eq!(fling_distance_to(TOUCH_END_COAST_VEL, TOUCH_END_COAST_VEL), 0.0);
+    assert_eq!(fling_distance_to(-TOUCH_END_COAST_VEL, TOUCH_END_COAST_VEL), 0.0);
+    let expected_touch = f64::from(700.0 - TOUCH_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+    assert!((fling_distance_to(700.0, TOUCH_END_COAST_VEL) - expected_touch).abs() < 1e-6);
+    assert!((fling_distance_to(-700.0, TOUCH_END_COAST_VEL) + expected_touch).abs() < 1e-6);
 }
