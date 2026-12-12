@@ -86,7 +86,7 @@ impl Host {
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         self.set_desktop_frame_cap_focused(focused);
         if let Some((_, renderer)) = &mut self.gpu {
-            renderer.core.set_window_focused(focused);
+            renderer.core.on_window_focus(focused);
         }
         self.observability.report_focus(focused);
         #[cfg(target_os = "windows")]

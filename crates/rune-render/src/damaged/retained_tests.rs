@@ -866,6 +866,10 @@ fn active_trim_expires_sparse_damage_at_4s_and_unfocus_at_2s() {
     assert!(step(&mut st, trim, 22_100).is_some(), ">= 2 s unfocus releases retained texture");
     assert!(matches!(st, RetainedState::ColdUnfocused { .. }));
     assert_eq!(st.step_with_clock(arm_px(s64, 128), policy, || at(25_000)).0, RetainedEffect::None);
+    // Explicit Release (e.g. format change / hidden rest) preserves ColdUnfocused until focus returns.
+    assert!(step(&mut st, RetainedEvent::Release, 25_500).is_none());
+    assert!(matches!(st, RetainedState::ColdUnfocused { .. }));
+    assert_eq!(st.step_with_clock(arm_px(s64, 128), policy, || at(25_600)).0, RetainedEffect::None);
     assert!(step(&mut st, RetainedEvent::WindowFocus { focused: true }, 26_000).is_none());
     assert!(matches!(st, RetainedState::Cold));
     assert_eq!(st.step_with_clock(arm_px(s64, 128), policy, || at(26_016)).0, RetainedEffect::PrimeDirect);

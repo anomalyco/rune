@@ -6,41 +6,7 @@ use rune_staging::Staging;
 
 use super::*;
 
-/// Consecutive slow UI ticks (`dt >= SHADOW_QUIET_AFTER`) in `Baseline::Shadow` before
-/// auto-demoting to compact `Baseline::Hashes` (`24 B / 64 inst`).
-pub const SHADOW_SPARSE_DEMOTE_TICKS: u8 = 2;
-
-/// Explicit cadence state for `Baseline::Shadow` detecting sustained low-frequency UI ticks
-/// (such as 1 Hz `PerfPanel` or 2 Hz caret blink) separated by at least `SHADOW_QUIET_AFTER`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShadowCadence {
-    /// UI uploads are arriving faster than `SHADOW_QUIET_AFTER` (scrolling, animation, typing).
-    #[default]
-    Active,
-    /// `streak` consecutive UI uploads arrived at least `SHADOW_QUIET_AFTER` apart.
-    Sparse { streak: u8 },
-}
-
-impl ShadowCadence {
-    /// Steps cadence state for an upload arriving `gap` after the previous UI upload, returning
-    /// `true` once sustained sparse ticks should demote `Shadow` -> `Hashes`.
-    #[inline]
-    pub fn note_upload(&mut self, gap: std::time::Duration) -> bool {
-        if gap >= super::block_hash::SHADOW_QUIET_AFTER {
-            let streak = match *self {
-                Self::Active => 1,
-                Self::Sparse { streak } => streak.saturating_add(1),
-            };
-            *self = Self::Sparse { streak };
-            streak >= SHADOW_SPARSE_DEMOTE_TICKS
-        } else {
-            *self = Self::Active;
-            false
-        }
-    }
-}
-
-/// Wake phase for `Baseline::Hashes` governing promotion back to `Baseline::Shadow`.
+/// Wake phase for `Baseline::Hashes` on identical no-op UI redraws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HashesWake {
     /// Freshly demoted or updated: one identical no-op UI wake redraw stays in `Hashes` (`0 B` shadow).
@@ -49,50 +15,21 @@ pub enum HashesWake {
     /// One identical no-op UI redraw already passed: a second consecutive UI redraw restores
     /// `Baseline::Shadow` so continuous frames (animations, image-atlas updates) regain partial `Damage`.
     SeenNoop,
-    /// Demoted after sustained sparse ticks (`dt >= SHADOW_QUIET_AFTER`, e.g. 1 Hz `PerfPanel` or
-    /// 2 Hz caret blink): stays in compact `Hashes` across same-length sparse ticks and restores
-    /// `Baseline::Shadow` immediately when frames arrive faster than `SHADOW_QUIET_AFTER` or
-    /// the instance list changes length.
-    Sparse { last_tick: rune_core::time::Instant },
 }
 
 impl HashesWake {
     /// Steps wake state for a UI frame and returns `true` when `Baseline::Shadow` should be restored.
     #[inline]
     pub fn on_ui_frame(&mut self, changed: bool) -> bool {
-        self.on_ui_frame_at(changed, true, rune_core::time::now())
-    }
-
-    /// Steps wake state for a UI frame at `now` with explicit `same_len`, returning `true` when
-    /// `Baseline::Shadow` should be restored.
-    #[inline]
-    pub fn on_ui_frame_at(
-        &mut self,
-        changed: bool,
-        same_len: bool,
-        now: rune_core::time::Instant,
-    ) -> bool {
+        if changed {
+            return true;
+        }
         match *self {
             Self::Fresh => {
-                if changed || !same_len {
-                    true
-                } else {
-                    *self = Self::SeenNoop;
-                    false
-                }
+                *self = Self::SeenNoop;
+                false
             }
             Self::SeenNoop => true,
-            Self::Sparse { last_tick } => {
-                if !same_len
-                    || now.saturating_duration_since(last_tick)
-                        < super::block_hash::SHADOW_QUIET_AFTER
-                {
-                    true
-                } else {
-                    *self = Self::Sparse { last_tick: now };
-                    false
-                }
-            }
         }
     }
 }

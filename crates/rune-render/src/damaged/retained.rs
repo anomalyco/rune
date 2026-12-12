@@ -475,7 +475,7 @@ impl RetainedState {
     }
 
     #[inline]
-    fn unfocused_since(&self) -> Option<Instant> {
+    pub(super) fn unfocused_since(&self) -> Option<Instant> {
         match self {
             Self::ColdUnfocused { since } => Some(*since),
             Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
@@ -590,10 +590,7 @@ impl RetainedState {
                     }
                 }
             }
-            RetainedEvent::Release => {
-                return (RetainedEffect::None, self.release());
-            }
-            RetainedEvent::IdleTrim => {
+            RetainedEvent::Release | RetainedEvent::IdleTrim => {
                 return (RetainedEffect::None, self.release_preserving_focus());
             }
             RetainedEvent::ActiveTrim => {

@@ -15,11 +15,14 @@ fn sustained_unfocus_releases_retained_damage_and_spare_layers_and_recovers_on_r
             .fill(Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
             .child(el().absolute(8.0, 8.0).size(24.0, 24.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }));
         if *layer_on {
+            // An opaque-parent container with overlapping painted children isolates into a real
+            // offscreen layer target (`runtime/paint/build.rs`), parking a spare when hidden.
             root = root.child(
                 el().absolute(4.0, 4.0)
-                    .size(32.0, 32.0)
+                    .size(40.0, 40.0)
                     .opacity(0.6)
-                    .fill(Color { r: 0.8, g: 0.3, b: 0.2, a: 1.0 }),
+                    .child(el().absolute(0.0, 0.0).size(24.0, 24.0).fill(Color { r: 0.8, g: 0.3, b: 0.2, a: 1.0 }))
+                    .child(el().absolute(10.0, 10.0).size(24.0, 24.0).fill(Color { r: 0.2, g: 0.8, b: 0.4, a: 1.0 })),
             );
         }
         root
@@ -54,33 +57,39 @@ fn sustained_unfocus_releases_retained_damage_and_spare_layers_and_recovers_on_r
             OFFSCREEN_FORMAT,
             true,
         );
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        let mut enc = renderer.create_command_encoder(&gpu.device, &Default::default());
         renderer.draw(&mut enc, &tex_view, clear);
         let drawn = renderer.damage_drawn();
-        renderer.submit(&gpu.queue, enc);
+        renderer.submit_tracked(&gpu.queue, enc);
         drawn
     };
 
-    // Allocate an isolated layer then hide it so one spare layer target sits parked.
-    let clear = rt.clear_color();
+    // Frame 1: allocate a real isolated layer target, then hide it so a spare layer parks.
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+    assert!(
+        renderer.layers.targets.iter().any(Option::is_some),
+        "overlapping children under opacity(0.6) must allocate an isolated layer target",
+    );
     rt.update(|on, tx| {
         *on = false;
         tx.instant();
     });
     rt.frame(0.0);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+    assert!(renderer.spare_layers() > 0, "hiding isolated layer must park a spare layer before unfocus");
+
     assert_eq!(draw_armed(&mut renderer, &mut rt), Ok(KeptDraw::Whole));
     assert_eq!(draw_armed(&mut renderer, &mut rt), Ok(KeptDraw::Whole));
     assert_eq!(draw_armed(&mut renderer, &mut rt), Ok(KeptDraw::Partial));
     assert!(renderer.has_retained_damage());
-    assert!(renderer.spare_layers() >= 1, "hidden layer should park a spare layer");
+    assert!(renderer.spare_layers() > 0);
 
     let t0 = crate::time::now();
     // Brief unfocus (< 2 s): keeps retained_damage and warm spare layers.
     assert!(!renderer.core.set_window_focused_at(false, t0));
     assert!(!renderer.core.trim_unfocused_resources(t0 + Duration::from_millis(1_999)));
     assert!(renderer.has_retained_damage());
-    assert!(renderer.spare_layers() >= 1);
+    assert!(renderer.spare_layers() > 0);
 
     // Regaining focus before 2 s cancels the unfocus release timer cleanly.
     assert!(!renderer.core.set_window_focused_at(true, t0 + Duration::from_millis(1_500)));
@@ -95,7 +104,9 @@ fn sustained_unfocus_releases_retained_damage_and_spare_layers_and_recovers_on_r
     assert_eq!(renderer.spare_layers(), 0, "sustained unfocus >= 2 s must release spare layers");
     assert!(matches!(lock(&renderer.damage).retained, RetainedState::ColdUnfocused { .. }));
 
-    // While still unfocused, background ticks do not re-allocate retained_damage.
+    // Explicit release / format invalidation while unfocused preserves ColdUnfocused.
+    renderer.release_damage_copy();
+    assert!(matches!(lock(&renderer.damage).retained, RetainedState::ColdUnfocused { .. }));
     assert!(draw_armed(&mut renderer, &mut rt).is_err());
     assert!(!renderer.has_retained_damage());
 
@@ -106,5 +117,4 @@ fn sustained_unfocus_releases_retained_damage_and_spare_layers_and_recovers_on_r
     assert_eq!(draw_armed(&mut renderer, &mut rt), Ok(KeptDraw::Whole));
     assert_eq!(draw_armed(&mut renderer, &mut rt), Ok(KeptDraw::Partial));
     assert!(renderer.has_retained_damage());
-    let _ = clear;
 }

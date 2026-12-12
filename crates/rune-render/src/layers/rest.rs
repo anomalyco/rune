@@ -612,20 +612,6 @@ impl Renderer {
         }
     }
 
-    /// Releases retained partial damage and all spare layer targets once the window has been
-    /// unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`).
-    pub fn trim_unfocused_resources(&mut self, now: rune_core::time::Instant) -> bool {
-        let sustained = self.is_damage_sustained_unfocused_at(now);
-        let dropped_damage = self.trim_damage_active_at(now);
-        let had_spares = !self.layers.spare.is_empty();
-        if sustained || dropped_damage {
-            self.layers.trim_spare(0);
-            self.trim_layer_slabs();
-            self.sync_layers_and_staging_gauges();
-        }
-        dropped_damage || (sustained && had_spares)
-    }
-
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
     /// expired `El::cache` textures, evicts spares older than [`SPARE_TRIM_GRACE_FRAMES`] and caps
     /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`] (or drains spares when
@@ -663,10 +649,7 @@ impl Renderer {
         }
         let now = rune_core::time::now();
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
-        let damage_dropped = self.trim_damage_active_at(now);
-        if damage_dropped || self.is_damage_sustained_unfocused_at(now) {
-            self.layers.trim_spare(0);
-        } else {
+        if !self.trim_unfocused_resources(now) {
             self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
         }
         self.prune_images(images);
@@ -687,10 +670,15 @@ impl Renderer {
         self.disarm_pose();
         self.uploads.trim_oversized();
         #[cfg(not(target_arch = "wasm32"))]
-        let pinned_ready = self.pinned.is_some() && !self.pinned_building.is_building();
+        let startup_settled = self.pinned.is_some()
+            && !self.pinned_building.is_building()
+            && matches!(
+                self.effect_warm.state,
+                crate::effect_warm::State::Ready(_) | crate::effect_warm::State::Consumed
+            );
         #[cfg(target_arch = "wasm32")]
-        let pinned_ready = true;
-        if pinned_ready && let Some(cache) = self.shader_cache_for_trim() {
+        let startup_settled = true;
+        if startup_settled && let Some(cache) = self.shader_cache_for_trim() {
             cache.trim_shader_modules(now, |effect| self.apply_shader_purge(effect));
         }
         let demoted = self.uploads.trim_unused_shadow(now);
