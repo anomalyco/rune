@@ -121,7 +121,7 @@ impl FillPass {
             for (slot, &h) in heights.iter().enumerate() {
                 let off = fill_projection_offset(slot, projection_stride) as usize;
                 let vals = [0.0f32, 0.0, ATLAS_SIZE as f32, h as f32];
-                range[off..off + FILL_PROJECTION_BYTES as usize].copy_from_slice(bytemuck::cast_slice(&vals));
+                range.slice(off..off + FILL_PROJECTION_BYTES as usize).copy_from_slice(bytemuck::cast_slice(&vals));
             }
         }
         buf.unmap();
