@@ -417,7 +417,7 @@ impl OverlayCore {
                         }
                         if source == InputSource::Native {
                             if !self.take_titlebar_action(app) {
-                                self.position_owner.step(input::PositionEvent::LeftReleased);
+                                self.step_position_owner(input::PositionEvent::LeftReleased);
                             }
                         } else {
                             self.refuse_injected_os_drags(app.rt_mut());
@@ -428,7 +428,7 @@ impl OverlayCore {
                         app.pointer_up(vx, vy);
                     }
                     if source == InputSource::Native {
-                        self.position_owner.step(input::PositionEvent::LeftReleased);
+                        self.step_position_owner(input::PositionEvent::LeftReleased);
                     }
                 }
             }

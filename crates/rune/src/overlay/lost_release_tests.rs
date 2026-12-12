@@ -368,7 +368,7 @@ fn run(overlay: &mut Overlay<u32>, plan: Plan, sequence: &[Letter]) -> Outcome {
     overlay.rt.end_click_run();
     overlay.rt.pointer_move(start.0, start.1);
     overlay.rt.take_queued_pointer();
-    let pointer = PointerState::new(OverlayInput::All, false);
+    let pointer = PointerState::new(OverlayInput::All, crate::input::pointer_observer::FollowMode::None, None);
     let base = crate::time::now();
     let mut model = Reference::new(plan, start);
     let (buttons, at, clock) = model.read();
@@ -475,7 +475,7 @@ fn overlay_press_that_beats_a_lost_release_ends_the_old_drag_first() {
 #[test]
 fn overlay_cursor_move_for_the_next_press_cancels_the_old_drag_first() {
     let mut overlay = lost_release_overlay();
-    let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, false);
+    let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, crate::input::pointer_observer::FollowMode::None, None);
     pointer.record_click(true, 10.0, 10.0);
     overlay.native_left(&pointer, true);
     pointer.read(0, crate::time::now(), (12.0, 10.0), true, false);

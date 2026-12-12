@@ -35,9 +35,14 @@ fn overlay_handlerless_hit_releases_native_ownership_in_every_input_mode() {
 fn a_click_through_overlay_that_follows_nothing_never_samples_the_pointer() {
     let pointer = PointerState { input: Cell::new(OverlayInput::None), ..Default::default() };
     assert!(!pointer.wanted());
-    pointer.follow.set(true);
-    assert!(pointer.wanted(), "following the pointer reads it");
-    pointer.follow.set(false);
+    assert!(!pointer.needs_poll());
+    pointer.follow.set(FollowMode::DisplayChange);
+    assert!(pointer.wanted(), "following display changes reads the pointer");
+    assert!(!pointer.needs_poll(), "120 Hz region poll stays off under OverlayInput::None");
+    pointer.follow.set(FollowMode::Continuous);
+    assert!(pointer.wanted(), "continuous FollowPointer reads the pointer");
+    assert!(!pointer.needs_poll(), "120 Hz region poll stays off under OverlayInput::None + FollowPointer");
+    pointer.follow.set(FollowMode::None);
     pointer.step(Event::Seen { down: true, at: (0.0, 0.0), over: true });
     assert!(pointer.wanted(), "a press it holds still needs its release");
     pointer.step(Event::Stopped);
@@ -200,7 +205,7 @@ fn a_press_lost_before_any_sample_cancels_at_its_own_down_and_keeps_the_run() {
 
 #[test]
 fn regions_without_hit_areas_rest_the_poll_and_resume_when_one_arrives() {
-    let pointer = PointerState::new(OverlayInput::Regions, false);
+    let pointer = PointerState::new(OverlayInput::Regions, FollowMode::None, None);
     let now = crate::time::now();
     pointer.sync_poll(true, now);
     assert_eq!(pointer.poll_deadline(false), None, "an idle Regions overlay with no hit areas does not poll");
@@ -244,7 +249,7 @@ fn regions_without_hit_areas_rest_the_poll_and_resume_when_one_arrives() {
 
 #[test]
 fn regions_poll_holds_through_capture_and_cursor_then_disarms_once_cleared() {
-    let pointer = PointerState::new(OverlayInput::Regions, false);
+    let pointer = PointerState::new(OverlayInput::Regions, FollowMode::None, None);
     let now = crate::time::now();
     assert!(pointer.set_regions(&[[10.0, 10.0, 30.0, 30.0]], true, now));
     pointer.record_click(true, 20.0, 20.0);

@@ -38,7 +38,7 @@ fn a_release_past_the_threshold_does_not_start_a_drag_out() {
     #[cfg(target_os = "macos")]
     {
         let mut overlay = drag_overlay("native flick", OverlayInput::All);
-        let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, false);
+        let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, crate::input::pointer_observer::FollowMode::None, None);
         pointer.record_click(true, 10.0, 10.0);
         overlay.native_moved(&pointer, 10.0, 10.0);
         overlay.native_left(&pointer, true);
@@ -56,7 +56,7 @@ fn a_release_past_the_threshold_does_not_start_a_drag_out() {
 #[test]
 fn overlay_a_stale_up_ahead_of_an_unmatched_press_leaves_its_drag_out_armed() {
     let mut overlay = drag_overlay("drag out", OverlayInput::All);
-    let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, false);
+    let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, crate::input::pointer_observer::FollowMode::None, None);
     pointer.record_click(true, 10.0, 10.0);
     overlay.native_moved(&pointer, 10.0, 10.0);
     overlay.native_left(&pointer, true);
@@ -75,7 +75,7 @@ fn overlay_a_stale_up_ahead_of_an_unmatched_press_leaves_its_drag_out_armed() {
 #[test]
 fn overlay_a_stale_click_taken_for_the_next_press_leaves_its_drag_out_armed() {
     let mut overlay = drag_overlay("drag out", OverlayInput::All);
-    let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, false);
+    let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, crate::input::pointer_observer::FollowMode::None, None);
     let click = |overlay: &mut Overlay<Drags>, down: bool| {
         pointer.record_click(down, 10.0, 10.0);
         overlay.native_moved(&pointer, 10.0, 10.0);
@@ -97,7 +97,7 @@ fn overlay_a_stale_click_taken_for_the_next_press_leaves_its_drag_out_armed() {
 #[test]
 fn overlay_drag_past_the_threshold_with_the_button_down_starts_an_os_drag() {
     let mut overlay = drag_overlay("drag out", OverlayInput::All);
-    let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, false);
+    let pointer = crate::platform::macos::PointerState::new(OverlayInput::All, crate::input::pointer_observer::FollowMode::None, None);
     pointer.record_click(true, 10.0, 10.0);
     overlay.native_moved(&pointer, 10.0, 10.0);
     overlay.native_left(&pointer, true);

@@ -42,7 +42,7 @@ pub(crate) mod window_shape;
 
 pub(crate) use geometry::{backing_scale, content_origin, content_rect_for_outer, current_outer_size, display_bounds, display_wide_color, display_work_area, outer_rect_for_content, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, primary_screen_height, screen_bounds, set_outer_frame, set_window_frame, visible_area_for_rect, window_geometry};
 pub(crate) use aspect_ratio::AspectRatio;
-pub(crate) use pointer::{MouseMonitors, PointerState};
+pub(crate) use pointer::{FollowTrack, MouseMonitors, PointerState};
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]
 pub(crate) use surface::layer_occluded;
@@ -454,7 +454,7 @@ pub(crate) struct Panel {
     monitors: RefCell<Option<MouseMonitors>>,
     pointer: Rc<PointerState>,
     options: OverlayOptions,
-    follow_pointer: Cell<bool>,
+    follow_mode: Cell<crate::input::pointer_observer::FollowMode>,
     /// Prewarmed, shown or fading, under one fence, and the requested capture exclusion,
     /// applied only while shown. While a fade runs the panel reads as visible, so a fading-out
     /// overlay can still draw its exit.
@@ -551,7 +551,9 @@ impl Panel {
         if panel.windowNumber() <= 0 { return None; }
         ns_window.setContentView(None);
         panel.setContentView(Some(&view));
-        let pointer = Rc::new(PointerState::new(options.input.resolved(interactive), options.follow_pointer));
+        let follow_mode = crate::input::pointer_observer::FollowMode::from_options(options);
+        let follow_track = FollowTrack::from_options(options, true);
+        let pointer = Rc::new(PointerState::new(options.input.resolved(interactive), follow_mode, follow_track));
         let bridge = if ordinary { crate::platform::macos::panel_bridge::Bridge::new_window(&ns_window, &panel, &view) }
             else { crate::platform::macos::panel_bridge::Bridge::new(&ns_window, &panel, &view, Some(pointer.clone())) };
         if bridge.is_none() {
@@ -560,7 +562,7 @@ impl Panel {
             return None;
         }
         panel.setDelegate(ns_window.delegate().as_deref());
-        Some(Panel { bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_pointer: Cell::new(options.follow_pointer), presence, wake, ordinary, panel, window: ns_window, view })
+        Some(Panel { bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_mode: Cell::new(follow_mode), presence, wake, ordinary, panel, window: ns_window, view })
     }
 
     /// On the primary screen (the one with the menu bar), in AppKit's bottom-left coordinates.

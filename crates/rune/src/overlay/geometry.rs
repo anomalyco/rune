@@ -162,13 +162,61 @@ impl OverlayCore {
         }
     }
 
+    /// Advances `position_owner` and refreshes native pointer monitors whenever ownership changes.
+    pub(in crate::overlay) fn step_position_owner(&mut self, event: input::PositionEvent) {
+        let before = self.position_owner;
+        self.position_owner.step(event);
+        if self.position_owner != before {
+            self.sync_native_follow();
+        }
+    }
+
+    /// Synchronizes native global pointer monitors with the current `OverlayOptions` and
+    /// `PositionOwner`. While user-dragged (`PositionOwner::User`), continuous tracking pauses
+    /// until an explicit placement or `refollow_pointer` request restores `Managed` ownership.
+    pub(in crate::overlay) fn sync_native_follow(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "windows", x11))]
+        let mode = if self.position_owner.is_managed() {
+            crate::input::pointer_observer::FollowMode::from_options(&self.options)
+        } else {
+            crate::input::pointer_observer::FollowMode::None
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel {
+            let track = crate::platform::macos::FollowTrack::from_options(
+                &self.options,
+                self.position_owner.is_managed(),
+            );
+            panel.set_follow_mode(mode, track);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(native) = &mut self.native {
+            native.set_follow_mode(mode);
+        }
+        #[cfg(x11)]
+        if let Some(x11) = &self.x11 {
+            x11.set_follow_mode(mode);
+        }
+    }
+
     fn position_window(&self, event_loop: &ActiveEventLoop, window: &Window) {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {
             panel.place_sized(self.at, &self.options, self.sizing.mode);
             return;
         }
-        if let Some(p) = position(event_loop, self.at, &self.options) {
+        let pos = if self.presence.shown() {
+            placement::position_for_live_window(
+                event_loop,
+                window,
+                self.at,
+                &self.options,
+                self.last_pointer,
+            )
+        } else {
+            placement::position_with_pointer(event_loop, self.at, &self.options, self.last_pointer)
+        };
+        if let Some(p) = pos {
             window.set_outer_position(p);
         }
         #[cfg(x11)]
@@ -372,10 +420,66 @@ impl OverlayCore {
         event_loop: &ActiveEventLoop,
         point: (i32, i32),
     ) {
-        if !self.position_owner.is_managed() || !self.options.follow_pointer {
+        if !self.position_owner.is_managed() {
             return;
         }
-        self.move_to_pointer_display(app, event_loop, point);
+        self.last_pointer = Some(point);
+        let migrated = self.options.follow_pointer
+            && self.move_to_pointer_display(app, event_loop, point);
+        if !migrated
+            && self
+                .options
+                .placement
+                .is_some_and(OverlayPlacement::is_follow_pointer)
+        {
+            self.reposition_at_pointer(app, event_loop, point);
+        }
+    }
+
+    /// Repositions a `FollowPointer` overlay within its resolved display without marking the
+    /// view dirty or triggering a rebuild/draw when `OverlayInput::None` and no screen-layout
+    /// watchers exist.
+    #[cfg(any(target_os = "windows", x11))]
+    pub(in crate::overlay) fn reposition_at_pointer(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        event_loop: &ActiveEventLoop,
+        point: (i32, i32),
+    ) {
+        if !self.position_owner.is_managed() {
+            return;
+        }
+        self.last_pointer = Some(point);
+        let Some(window) = self.live_window().cloned() else {
+            return;
+        };
+        let Some(pos) = placement::position_for_live_window(
+            event_loop,
+            &window,
+            self.at,
+            &self.options,
+            Some(point),
+        ) else {
+            return;
+        };
+        if self.origin == Some(pos) {
+            return;
+        }
+        window.set_outer_position(pos);
+        #[cfg(x11)]
+        if let Some(x11) = &self.x11 {
+            x11.update_geometry();
+        }
+        self.sync_origin(app.rt_mut(), &window);
+        if let Some(before) = self.origin.replace(pos)
+            && before != pos
+            && self.options.input.resolved(self.interactive) != OverlayInput::None
+        {
+            let scale = window.scale_factor();
+            let points = |a: i32, b: i32| (f64::from(a - b) / scale) as f32;
+            app.rt_mut()
+                .window_moved(points(pos.x, before.x), points(pos.y, before.y));
+        }
     }
 
     /// The display containing `point` when a window-backed `UnderPointer` overlay isn't on it.
@@ -423,16 +527,19 @@ impl OverlayCore {
         app: &mut dyn OverlayApp,
         event_loop: &ActiveEventLoop,
         point: (i32, i32),
-    ) {
-        if let Some(target) = self.pointer_display_away(event_loop, point) {
-            // Pin the sampled target across size and position resolution, then resume following.
-            self.options.display = DisplayTarget::Id(crate::DisplayId::from_monitor(
-                target,
-                crate::window::is_wayland(event_loop),
-            ));
-            self.resolve_size(event_loop);
-            self.resized(app, event_loop);
-            self.options.display = DisplayTarget::UnderPointer;
-        }
+    ) -> bool {
+        let Some(target) = self.pointer_display_away(event_loop, point) else {
+            return false;
+        };
+        self.last_pointer = Some(point);
+        // Pin the sampled target across size and position resolution, then resume following.
+        self.options.display = DisplayTarget::Id(crate::DisplayId::from_monitor(
+            target,
+            crate::window::is_wayland(event_loop),
+        ));
+        self.resolve_size(event_loop);
+        self.resized(app, event_loop);
+        self.options.display = DisplayTarget::UnderPointer;
+        true
     }
 }

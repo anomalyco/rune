@@ -312,18 +312,6 @@ impl OverlayCore {
         }
         if let Some(follow) = requests.follow_pointer {
             self.options.follow_pointer = follow;
-            #[cfg(target_os = "macos")]
-            if let Some(panel) = &self.panel {
-                panel.set_follow_pointer(follow);
-            }
-            #[cfg(target_os = "windows")]
-            if let Some(native) = &mut self.native {
-                native.set_follow_pointer(follow);
-            }
-            #[cfg(x11)]
-            if let Some(x11) = &self.x11 {
-                x11.set_follow_pointer(follow);
-            }
         }
         let reset_position = self.position_owner.apply_requests(&requests);
         let prev_stretched = self.compositor_sized_axes();
@@ -408,6 +396,14 @@ impl OverlayCore {
         }
         if let Some(display) = requests.display {
             self.options.display = display;
+        }
+        if requests.follow_pointer.is_some()
+            || requests.placement.is_some()
+            || requests.display.is_some()
+            || requests.refollow
+            || reset_position
+        {
+            self.sync_native_follow();
         }
         self.apply_wake(app, requests.woken);
         let mut at = self.at;
@@ -595,11 +591,28 @@ impl OverlayCore {
             self.dirty = true;
             self.release_frame_hold();
         }
-        if requests.refollow
-            && self.presence.shown()
-            && let Some(point) = super::placement::sample_pointer(event_loop)
-        {
-            self.refollow(app, event_loop, point);
+        if requests.refollow && self.presence.shown() {
+            if let Some(point) = super::placement::sample_pointer(event_loop) {
+                self.refollow(app, event_loop, point);
+                #[cfg(any(target_os = "windows", x11))]
+                if self
+                    .options
+                    .placement
+                    .is_some_and(OverlayPlacement::is_follow_pointer)
+                {
+                    self.reposition_at_pointer(app, event_loop, point);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if self
+                .options
+                .placement
+                .is_some_and(OverlayPlacement::is_follow_pointer)
+                && let Some(panel) = &self.panel
+            {
+                panel.place_sized(self.at, &self.options, self.sizing.mode);
+                self.sync_live_origin(app.rt_mut());
+            }
         }
         self.apply_input(app.rt());
         self.drain_injected_pointers(app);

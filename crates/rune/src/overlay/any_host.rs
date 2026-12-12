@@ -385,14 +385,25 @@ impl AnyHost for OverlayHost {
             return core.a11y_turn(app.rt_mut()) || more;
         }
         #[cfg(x11)]
-        if let Some(live) = core.surface.live() && let Some(x11) = &core.x11 && let Some((point, desktop)) = x11.take_pointer(live.scale) {
-            core.observe_pointer(app, point.0, point.1);
+        if let Some(live) = core.surface.live()
+            && let Some(x11) = &core.x11
+            && let Some((point, desktop)) = x11.take_pointer(live.scale)
+        {
+            if let Some(point) = point {
+                core.observe_pointer(app, point.0, point.1);
+            }
             core.follow_pointer(app, _event_loop, desktop);
         }
         #[cfg(target_os = "windows")]
-        if core.is_live() && let Some(point) = core.native.as_ref().and_then(|p| p.take_pointer()) && app.rt().pointer() != Some(point) {
-            core.observe_pointer(app, point.0, point.1);
-            if let Some(point) = crate::platform::win32::pointer_position() { core.follow_pointer(app, _event_loop, point); }
+        if core.is_live()
+            && let Some((point, desktop)) = core.native.as_ref().and_then(|p| p.take_pointer())
+        {
+            if let Some(point) = point
+                && app.rt().pointer() != Some(point)
+            {
+                core.observe_pointer(app, point.0, point.1);
+            }
+            core.follow_pointer(app, _event_loop, desktop);
         }
         // Covering or sleeping displays can come without an event the overlay sees.
         #[cfg(target_os = "macos")]
@@ -402,15 +413,43 @@ impl AnyHost for OverlayHost {
             // Covered or asleep, the 120 Hz regions poll rests; input events still sample.
             panel.observe_pointer(crate::time::now(), !core.presence.occluded());
             let pointer = panel.pointer_state();
-            if let Some((x, y)) = core.turn_position(app, &pointer) && app.rt().pointer() != Some((x, y)) {
+            let origin_moved = panel.take_origin_dirty();
+            let display_changed = panel.take_display_changed();
+            let turned = core.turn_position(app, &pointer);
+            if let Some((x, y)) = turned
+                && app.rt().pointer() != Some((x, y))
+            {
                 core.observe_pointer(app, x, y);
-                if core.position_owner.is_managed() && core.options.follow_pointer && core.options.display == DisplayTarget::UnderPointer {
-                    let size = core.at.size;
-                    core.resolve_size(_event_loop);
-                    if size != core.at.size { core.resized(app, _event_loop); }
-                    else if let Some(panel) = &core.panel { panel.place(core.at, &core.options); }
-                    core.sync_live_origin(app.rt_mut());
+            }
+            let is_follow_placement = core
+                .options
+                .placement
+                .is_some_and(OverlayPlacement::is_follow_pointer);
+            if core.position_owner.is_managed()
+                && core.options.follow_pointer
+                && core.options.display == DisplayTarget::UnderPointer
+                && (display_changed || (!is_follow_placement && turned.is_some()))
+            {
+                let size = core.at.size;
+                core.resolve_size(_event_loop);
+                if size != core.at.size {
+                    core.resized(app, _event_loop);
+                } else if let Some(panel) = &core.panel {
+                    panel.place_sized(core.at, &core.options, core.sizing.mode);
                 }
+                core.sync_live_origin(app.rt_mut());
+            } else if core.position_owner.is_managed()
+                && is_follow_placement
+                && (origin_moved || turned.is_some())
+            {
+                if !origin_moved
+                    && let Some(panel) = &core.panel
+                {
+                    panel.place_follow(core.at, &core.options, core.sizing.mode);
+                }
+                core.sync_live_origin(app.rt_mut());
+            } else if origin_moved {
+                core.sync_live_origin(app.rt_mut());
             }
         }
         core.flush_files(app);

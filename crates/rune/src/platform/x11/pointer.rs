@@ -36,9 +36,9 @@ impl MouseWatch {
     }
     pub fn supported(&self) -> bool { self.running.load(Ordering::Acquire) }
     pub fn take(&self) -> Option<(i32, i32)> { self.observer.take() }
-    pub fn geometry(&self, canvas: [i32; 4], follow: bool) {
+    pub fn geometry(&self, canvas: [i32; 4], follow: crate::input::pointer_observer::FollowMode) {
         if !self.observer.needs_geometry(canvas, follow) { return; }
-        let displays = if follow {
+        let displays = if follow.needs_displays() {
             self.connection.randr_get_monitors(self.root, true).ok().and_then(|r| r.reply().ok()).map(|r| {
                 r.monitors.iter().map(|m| [i32::from(m.x), i32::from(m.y), i32::from(m.x) + i32::from(m.width), i32::from(m.y) + i32::from(m.height)]).collect()
             }).unwrap_or_default()

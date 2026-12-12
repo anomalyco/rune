@@ -361,8 +361,9 @@ impl HeadlessOverlay {
     /// Resolves and applies the overlay's global logical frame on `desktop` (or `virtual_area`
     /// when `--size` overrides the virtual display for a single-window overlay run).
     pub(crate) fn resolve_frame(&mut self, desktop: &VirtualDesktop, scale: f32) {
+        let project_outside = self.host.core.options.placement.is_some_and(OverlayPlacement::is_follow_pointer);
         let (display_id, origin, area, local_pointer) =
-            resolve_display(desktop, &self.host.core.options.display, self.virtual_area);
+            resolve_display(desktop, &self.host.core.options.display, self.virtual_area, project_outside);
         let core = &mut self.host.core;
         let mode = core.sizing.mode;
         let mut at = Placement { size: core.canvas_size, ..core.at };
@@ -600,7 +601,9 @@ impl HeadlessOverlay {
             self.apply_presence_effects(eff);
             changes.release_keys = true;
         }
-        if self.placement_dirty || (self.host.core.options.follow_pointer && self.presence.drawing()) {
+        let follows = self.host.core.options.follow_pointer
+            || self.host.core.options.placement.is_some_and(OverlayPlacement::is_follow_pointer);
+        if self.placement_dirty || (follows && self.presence.drawing()) {
             let scale = self.host.app.rt().window_scale();
             self.resolve_frame(desktop, scale);
         }
@@ -634,11 +637,12 @@ fn resolve_display(
     desktop: &VirtualDesktop,
     target: &DisplayTarget,
     virtual_area: Option<(f32, f32)>,
+    project_outside: bool,
 ) -> (u32, (f32, f32), (f32, f32), Option<(f32, f32)>) {
     if let Some((w, h)) = virtual_area {
         let local_ptr = desktop.pointer.and_then(|(px, py)| {
             let (px, py) = (px as f32, py as f32);
-            (px >= 0.0 && py >= 0.0 && px < w && py < h).then_some((px, py))
+            (project_outside || (px >= 0.0 && py >= 0.0 && px < w && py < h)).then_some((px, py))
         });
         return (desktop.primary().id, (0.0, 0.0), (w.max(1.0), h.max(1.0)), local_ptr);
     }
@@ -662,7 +666,7 @@ fn resolve_display(
             && py >= d.frame[1]
             && px < d.frame[0] + d.frame[2]
             && py < d.frame[1] + d.frame[3];
-        inside.then_some(((px - d.frame[0]) as f32, (py - d.frame[1]) as f32))
+        (project_outside || inside).then_some(((px - d.frame[0]) as f32, (py - d.frame[1]) as f32))
     });
     (
         d.id,

@@ -177,6 +177,42 @@ pub enum OverlayPlacement {
     /// pointer position observed on any Rune window or layer-shell surface on that output; when
     /// no pointer position is known on the selected display, centers on the display.
     AtPointer { offset: (f32, f32) },
+    /// Continuously tracks the pointer's logical position on the resolved display while shown,
+    /// shifted by `offset` (`(dx, dy)` in logical points) and clamped inside the display's
+    /// logical bounds (or work area on Windows).
+    ///
+    /// Unlike [`Self::AtPointer`], which places the overlay once when shown or re-placed,
+    /// `FollowPointer` repositions the overlay on every pointer movement without rebuilding or
+    /// redrawing the view, including when [`OverlayInput::None`] is active. Pairing it with
+    /// [`DisplayTarget::UnderPointer`] and `OverlayOptions::follow_pointer == true` also migrates
+    /// and rescales the overlay onto the new display when the cursor crosses monitors; otherwise,
+    /// moving onto another monitor pins the overlay smoothly against the nearest edge of its
+    /// display instead of centering (centering occurs only when no pointer position is known).
+    ///
+    /// On platforms without global pointer tracking (Wayland, web), degrades to [`Self::AtPointer`]
+    /// placement semantics; headless runs re-resolve against the virtual desktop pointer while
+    /// visible. One-shot `WindowHandle::place` / `AppHandle::place` treats `FollowPointer` like
+    /// `AtPointer`.
+    FollowPointer { offset: (f32, f32) },
+}
+
+impl OverlayPlacement {
+    /// Whether this placement continuously tracks the pointer while the overlay is shown.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) const fn is_follow_pointer(self) -> bool {
+        matches!(self, Self::FollowPointer { .. })
+    }
+
+    /// Pointer offset `(dx, dy)` for pointer-anchored placements (`AtPointer` or `FollowPointer`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) const fn pointer_offset(self) -> Option<(f32, f32)> {
+        match self {
+            Self::AtPointer { offset } | Self::FollowPointer { offset } => Some(offset),
+            Self::Edge { .. } | Self::Rect { .. } | Self::FullScreen => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -547,7 +583,7 @@ pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: 
     let (edge, margin, align, inset) = match placement {
         Some(OverlayPlacement::FullScreen) => return [0.0, 0.0, area.0, area.1],
         Some(OverlayPlacement::Rect { x, y, width, height }) => return [x, y, width.max(1.0), height.max(1.0)],
-        Some(OverlayPlacement::AtPointer { offset }) => {
+        Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
             let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
             let (x, y) = clamp_at_pointer((w, h), offset, pointer, area);
             return [x, y, w, h];
