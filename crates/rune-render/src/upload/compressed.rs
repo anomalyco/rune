@@ -38,6 +38,9 @@ pub(crate) struct BlockImageState {
     pub(crate) keys: Vec<Option<(u64, u32, u64, u64)>>,
     pub(crate) page_kinds: Vec<Option<PageTexKind>>,
     pub(crate) page_rings: Vec<Option<crate::upload::page_ring::PageTextureRing>>,
+    /// Monotonic bind-group generation bumped by `Renderer::rebind_all` so parked ring spares
+    /// lazily rebuild obsolete bind groups on rotation instead of restoring stale atlas/outline binds.
+    pub(crate) bind_gen: u64,
     pub(crate) textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     pub(crate) standalone_textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     /// Dirty-page incremental sync cursor matching the last uploaded `ImageAtlas`.
@@ -60,6 +63,7 @@ impl Default for BlockImageState {
             keys: Vec::new(),
             page_kinds: Vec::new(),
             page_rings: Vec::new(),
+            bind_gen: 0,
             textures: rustc_hash::FxHashMap::default(),
             standalone_textures: rustc_hash::FxHashMap::default(),
             last_atlas_id: None,

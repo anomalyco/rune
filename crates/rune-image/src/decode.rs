@@ -216,19 +216,33 @@ fn decode_jobs() {
                         }
                     }
                     crate::image::DecodeOutcome::Followed(canonical) => {
-                        let attached = {
+                        enum AttachState { Decoding, AwaitingTail, Done }
+                        let attach = {
                             let mut followers = canonical.followers.lock().unwrap_or_else(|e| e.into_inner());
                             match &mut *followers {
-                                crate::Followers::Pending(list) => {
+                                crate::Followers::Decoding(list) => {
                                     state.set_following(Some(Arc::clone(&canonical)));
                                     list.push((Arc::downgrade(&state), job.waker.clone()));
-                                    true
+                                    AttachState::Decoding
                                 }
-                                crate::Followers::Done => false,
+                                crate::Followers::AwaitingTail(list) => {
+                                    state.set_following(Some(Arc::clone(&canonical)));
+                                    list.push((Arc::downgrade(&state), job.waker.clone()));
+                                    AttachState::AwaitingTail
+                                }
+                                crate::Followers::Done => AttachState::Done,
                             }
                         };
-                        if !attached && Image::new(state).finish_from_canonical(&canonical) {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                        match attach {
+                            AttachState::Decoding => {}
+                            AttachState::AwaitingTail => {
+                                Image::new(state).populate_decoded_from_canonical(&canonical);
+                            }
+                            AttachState::Done => {
+                                if Image::new(state).finish_from_canonical(&canonical) {
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                                }
+                            }
                         }
                     }
                 }

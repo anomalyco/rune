@@ -13,8 +13,10 @@ use rune_staging::Staging;
 
 use crate::Renderer;
 
-/// Maximum ring slots per shelf page (`IN_FLIGHT (3) + 1 = 4`): active slot plus up to 3 spares.
-pub(crate) const MAX_RING_SLOTS: usize = 4;
+/// Steady-state ring slot target per shelf page (`IN_FLIGHT (3) + 1 = 4`: 1 active + up to 3 spares).
+/// Transient deep bursts > 4 frames in flight allocate an overflow slot rather than blocking on
+/// `wait_idle`, and excess idle spares immediately trim back to `<= STEADY_RING_SPARES`.
+pub(crate) const STEADY_RING_SPARES: usize = 3;
 /// Maximum distinct write rectangles kept in the catch-up log before falling back to used-rows.
 const MAX_WRITE_LOG: usize = 64;
 /// Upper bound on split sub-rectangles during 2D subtraction before falling back to used-rows.
@@ -23,6 +25,7 @@ const MAX_SPLIT_RECTS: usize = 64;
 struct RingSpare {
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
+    bind_gen: u64,
     synced_seq: u64,
 }
 
@@ -68,6 +71,24 @@ impl PageTextureRing {
         self.spares
             .retain(|s| !rune_gpu::is_shared_texture_idle(&s.texture));
         self.spares.len() != before
+    }
+
+    /// Trims excess idle spares above `STEADY_RING_SPARES` (oldest-synced first) after a deep
+    /// burst so steady-state memory returns promptly to `<= 4` slots per page.
+    fn trim_excess_idle_spares(&mut self) {
+        while self.spares.len() > STEADY_RING_SPARES {
+            let oldest_idle = self
+                .spares
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| rune_gpu::is_shared_texture_idle(&s.texture))
+                .min_by_key(|(_, s)| s.synced_seq)
+                .map(|(i, _)| i);
+            let Some(idx) = oldest_idle else {
+                break;
+            };
+            self.spares.swap_remove(idx);
+        }
     }
 
     /// Records a write rectangle applied to the currently active texture, dropping older entries
@@ -333,11 +354,28 @@ impl Renderer {
             self.uploads.block_images.page_rings[index] = Some(PageTextureRing::new(width, height));
         }
 
-        let spare = {
+        let current_bind_gen = self.uploads.block_images.bind_gen;
+        let next = {
             let ring = self.uploads.block_images.page_rings[index].as_mut().unwrap();
-            if let Some(s) = ring.take_best_idle_spare() {
-                Some(s)
-            } else if 1 + ring.spares.len() < MAX_RING_SLOTS {
+            if let Some(mut s) = ring.take_best_idle_spare() {
+                if s.bind_gen != current_bind_gen {
+                    s.bind = Self::image_bind_group(
+                        device,
+                        &self.bind_layout,
+                        &self.globals,
+                        self.uber.outlines(),
+                        &self.atlas,
+                        &s.texture,
+                        &self.image_sampler,
+                        None,
+                    );
+                    s.bind_gen = current_bind_gen;
+                }
+                s
+            } else {
+                // Lazily allocate a fresh idle slot (normally up to 4 total slots on frames 1..3;
+                // transient bursts > 4 frames in flight overflow here rather than blocking on
+                // `wait_idle`, and `trim_excess_idle_spares` trims back to <= 4 once idle).
                 let texture = Self::image_texture(device, width, height);
                 let bind = Self::image_bind_group(
                     device,
@@ -349,39 +387,8 @@ impl Renderer {
                     &self.image_sampler,
                     None,
                 );
-                Some(RingSpare { texture, bind, synced_seq: 0 })
-            } else {
-                None
+                RingSpare { texture, bind, bind_gen: current_bind_gen, synced_seq: 0 }
             }
-        };
-
-        let Some(next) = spare else {
-            // All `MAX_RING_SLOTS` slots are concurrently in flight (synthetic burst > 4 frames):
-            // fall back without allocating past cap 4.
-            let texture = &self.images[index].as_ref().unwrap().0;
-            let mut uploaded = false;
-            let mut written_rects = Vec::new();
-            images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
-                uploaded = true;
-                #[cfg(any(test, feature = "test-hooks"))]
-                crate::upload::worker::note_texture_write();
-                staging.write_texture_rect(texture, x, y, w, h, bytes);
-                if !force_full {
-                    written_rects.push([x, y, w, h]);
-                }
-            });
-            if uploaded
-                && let Some(ring) = self.uploads.block_images.page_rings[index].as_mut()
-            {
-                if force_full {
-                    ring.record_full_overwrite(width, height);
-                } else {
-                    for r in written_rects {
-                        ring.record_write(r);
-                    }
-                }
-            }
-            return uploaded;
         };
 
         // Catch up any missed rects from the previous active texture into the idle `next` texture
@@ -418,8 +425,10 @@ impl Renderer {
             ring.spares.push(RingSpare {
                 texture: prev_tex,
                 bind: prev_bind,
+                bind_gen: current_bind_gen,
                 synced_seq: prev_seq,
             });
+            ring.trim_excess_idle_spares();
         }
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_ring_rotation();

@@ -104,22 +104,49 @@ pub fn write_shared_texture_disjoint(
     }
 }
 
+/// Atomic per-encoder submission state cell shared between a Metal `Keep` and any
+/// `SharedTextureFence` captured while that encoder was still unsubmitted:
+/// `0` = pending encode, `1..u64::MAX` = submitted serial, `u64::MAX` = dropped unsubmitted.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) type SubmitSlot = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
 /// Non-blocking completion fence captured when a region of a shared GPU texture is freed.
 ///
 /// Allows callers such as fixed-size tail pools to reclaim freed sub-rectangles as soon as every
-/// GPU submission that existed at free time completes, even while newer frames keep sampling
-/// other slots on the same texture.
+/// GPU submission and open encoder that existed at free time finishes, even while newer encoders
+/// and frames keep sampling other slots on the same texture.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum SharedTextureFence {
     /// No GPU work referenced the texture at capture time; immediately reusable.
     Idle,
     /// All references at capture time were already submitted up through queue serial `serial`.
     Submission(u64),
-    /// At least one unsubmitted encoder or queued upload referenced the texture at capture time;
-    /// once `drain_gen` advances (unsubmitted count reaches 0), transitions to `Submission` or `Idle`.
-    PendingEncode { drain_gen: u64 },
+    /// One or more specific unsubmitted encoders/uploads referenced the texture at capture time;
+    /// promotes to `Submission(max_serial)` or `Idle` as soon as THOSE encoders submit or drop,
+    /// without waiting for overlapping newer encoders to drain to zero.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    PendingEncode {
+        base_serial: u64,
+        slots: Vec<SubmitSlot>,
+    },
 }
+
+impl PartialEq for SharedTextureFence {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Idle, Self::Idle) => true,
+            (Self::Submission(a), Self::Submission(b)) => a == b,
+            #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+            (
+                Self::PendingEncode { base_serial: a, slots: sa },
+                Self::PendingEncode { base_serial: b, slots: sb },
+            ) => a == b && sa.len() == sb.len() && sa.iter().zip(sb).all(|(x, y)| std::sync::Arc::ptr_eq(x, y)),
+            _ => false,
+        }
+    }
+}
+impl Eq for SharedTextureFence {}
 
 /// Captures a non-blocking completion fence for `texture`. Non-Shared backends return `Idle`.
 #[doc(hidden)]

@@ -220,6 +220,25 @@ fn texture_uses_fence_tracks_submission_serials_without_waiting_for_idle() {
     assert_eq!(abort_fence, SharedTextureFence::Submission(11));
     assert!(uses.is_fence_complete(11, &mut abort_fence));
 
+    // Overlapping-encoder non-starvation: Encoder A is open when fence is captured; Encoder B
+    // opens BEFORE Encoder A submits (keeping global unsubmitted > 0 continuously). Submitting
+    // Encoder A must promote the fence to Submission(12) immediately without waiting on Encoder B!
+    let mut enc_a = Keep::default();
+    enc_a.use_texture(&uses);
+    let mut overlap_fence = uses.capture_fence();
+    assert!(matches!(overlap_fence, SharedTextureFence::PendingEncode { .. }));
+
+    let mut enc_b = Keep::default();
+    enc_b.use_texture(&uses);
+    enc_a.stamp_submit(12);
+    // Encoder B is STILL unsubmitted, yet overlap_fence promotes to Submission(12)!
+    assert!(!uses.is_fence_complete(11, &mut overlap_fence));
+    assert_eq!(overlap_fence, SharedTextureFence::Submission(12));
+    assert!(uses.is_fence_complete(12, &mut overlap_fence));
+    assert_eq!(overlap_fence, SharedTextureFence::Idle);
+
+    enc_a.clear();
+    enc_b.clear();
     f1.clear();
     f2.clear();
     assert_eq!(uses.active(), 0);

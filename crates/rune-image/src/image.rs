@@ -348,6 +348,7 @@ impl Image {
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if on_worker && still_non_empty && budget_plan.is_none() && crate::residency::gpu_budget_active() {
+            self.notify_followers_decoded();
             crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
             return false;
         }
@@ -367,6 +368,32 @@ impl Image {
         won
     }
 
+    /// Transitions `followers` from `Decoding` -> `AwaitingTail` and populates every follower's
+    /// `pixels` & `decoded` immediately on CPU decode completion so pure-CPU `wait()` never
+    /// deadlocks while tail publication is deferred before device registration.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn notify_followers_decoded(&self) {
+        let snapshot: Vec<std::sync::Weak<State>> = {
+            let mut guard = self.0.followers.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *guard, crate::Followers::Done) {
+                crate::Followers::Decoding(list) => {
+                    let weaks = list.iter().map(|(w, _)| w.clone()).collect();
+                    *guard = crate::Followers::AwaitingTail(list);
+                    weaks
+                }
+                other => {
+                    *guard = other;
+                    return;
+                }
+            }
+        };
+        for weak in snapshot {
+            if let Some(follower) = weak.upgrade() {
+                Image::new(follower).populate_decoded_from_canonical(&self.0);
+            }
+        }
+    }
+
     /// Transitions `followers` to `Done` and copies this canonical decode + published tails into
     /// every live follower `State`, waking each follower once.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -374,7 +401,7 @@ impl Image {
         let list = {
             let mut guard = self.0.followers.lock().unwrap_or_else(|e| e.into_inner());
             match std::mem::replace(&mut *guard, crate::Followers::Done) {
-                crate::Followers::Pending(v) => v,
+                crate::Followers::Decoding(v) | crate::Followers::AwaitingTail(v) => v,
                 crate::Followers::Done => return,
             }
         };
@@ -387,12 +414,15 @@ impl Image {
         }
     }
 
-    /// Populates a follower `State` directly from a finished canonical `State`, sharing the
-    /// canonical `Arc<Decoded>` / `Arc<GpuOnlyImage>` and cloning `PublishedTail` (`Arc` texture
-    /// + `Arc` lease) so concurrent KTX2 widths decode once and occupy one tail slot.
+    /// Populates a follower's `pixels` and `decoded` from `canonical` (idempotently) while keeping
+    /// a strong `Arc<State>` reference to `canonical` for the follower's lifetime so dropping the
+    /// original handle never expires `level_id` dedup while any follower stays alive.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn finish_from_canonical(&self, canonical: &Arc<State>) -> bool {
-        self.0.set_following(None);
+    pub(crate) fn populate_decoded_from_canonical(&self, canonical: &Arc<State>) -> bool {
+        self.0.set_following(Some(Arc::clone(canonical)));
+        if self.0.decoded.get().is_some() {
+            return matches!(self.0.decoded.get(), Some(Ok(_)));
+        }
         let _ = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (slot, has_mips) = match canonical.decoded.get() {
             Some(Ok(DecodedSlot::Retained(decoded))) => {
@@ -407,15 +437,27 @@ impl Image {
             Some(Err(f)) => (Err(DecodeFailure { error: f.error.clone(), not_found: f.not_found }), false),
             None => (Err(DecodeFailure::from(ImageError("canonical decode cancelled".into()))), false),
         };
+        if self.0.decoded.set(slot).is_ok()
+            && has_mips
+            && !crate::gpu_upload::has_any_live_uploader()
+        {
+            self.0.pixels.notify_all();
+        }
+        matches!(self.0.decoded.get(), Some(Ok(_)))
+    }
+
+    /// Finalizes a follower `State` from a ready canonical `State`, sharing the canonical
+    /// `Arc<Decoded>` / `Arc<GpuOnlyImage>` and cloning `PublishedTail` (`Arc` texture + `Arc`
+    /// lease) so concurrent KTX2 widths decode once and occupy one tail slot.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn finish_from_canonical(&self, canonical: &Arc<State>) -> bool {
+        let has_mips = self.populate_decoded_from_canonical(canonical);
         if has_mips {
-            let gen = self.0.pixels.inner.generation.load(std::sync::atomic::Ordering::Acquire);
+            let pixel_gen = self.0.pixels.inner.generation.load(std::sync::atomic::Ordering::Acquire);
             for mut tail in canonical.gpu.clone_live_tails() {
-                tail.generation = gen;
+                tail.generation = pixel_gen;
                 self.0.gpu.publish_tail(tail);
             }
-        }
-        if self.0.decoded.set(slot).is_err() {
-            return false;
         }
         let won = self.0.mark_ready();
         if won && has_mips {

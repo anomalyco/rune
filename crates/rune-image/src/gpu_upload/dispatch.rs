@@ -93,18 +93,25 @@ pub(crate) fn has_any_live_uploader() -> bool {
     found
 }
 
-/// Records `state` as awaiting first device registration (under `gpu_budget_active()`), flushing
-/// immediately if an uploader registered or the budget cleared concurrently.
+/// Parks `state` in `PENDING_PRE_DEVICE_TAILS` without immediately flushing (used when every
+/// currently registered uploader rejected tail publication so we wait for a new/recovered uploader
+/// or budget clear instead of busy-spinning).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn park_pending_tail_no_flush(state: Weak<State>) {
+    let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|w| w.strong_count() > 0);
+    if !pending.iter().any(|w| Weak::ptr_eq(w, &state)) {
+        pending.push(state);
+    }
+}
+
+/// Records `state` as awaiting device tail publication (under `gpu_budget_active()`), flushing
+/// immediately if an uploader registered concurrently after a pre-device miss or budget cleared.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn defer_pre_device_tail(state: Weak<State>) {
-    {
-        let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
-        pending.retain(|w| w.strong_count() > 0);
-        if !pending.iter().any(|w| Weak::ptr_eq(w, &state)) {
-            pending.push(state);
-        }
-    }
-    if !crate::residency::gpu_budget_active() || has_any_live_uploader() {
+    let had_uploader = has_any_live_uploader();
+    park_pending_tail_no_flush(state);
+    if !crate::residency::gpu_budget_active() || (!had_uploader && has_any_live_uploader()) {
         flush_pending_pre_device_tails();
     }
 }
@@ -228,7 +235,10 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
         }
     };
     let Some(plan) = publish_budget_tails_on_decode(&state, &decoded, gpu_only.as_ref()) else {
-        if crate::residency::gpu_budget_active() && !has_any_live_uploader() {
+        if crate::residency::gpu_budget_active() {
+            // Either no uploader is registered yet OR every live uploader rejected tail
+            // publication: never lie with `is_ready() == true`; park until a live uploader
+            // registers or the budget is cleared.
             defer_pre_device_tail(Arc::downgrade(&state));
             return;
         }
@@ -304,10 +314,16 @@ pub(crate) fn publish_budget_tails_on_decode(
         gpu_only.cloned(),
         false,
     );
+    let has_tail_level = crate::residency::first_tail_level(base_size, mip_count).is_some();
     let mut any_tail_published = false;
-    for uploader in &uploaders {
-        if uploader.publish_tail_sync(&payload) {
-            any_tail_published = true;
+    if has_tail_level {
+        for uploader in &uploaders {
+            if uploader.publish_tail_sync(&payload) {
+                any_tail_published = true;
+            }
+        }
+        if !any_tail_published {
+            return None;
         }
     }
     Some(BudgetDecodeUploadPlan {

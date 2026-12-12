@@ -215,7 +215,12 @@ pub(crate) enum DecodedSlot {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) enum Followers {
-    Pending(Vec<(std::sync::Weak<State>, rune_core::Waker)>),
+    /// Canonical has not finished CPU decode yet.
+    Decoding(Vec<(std::sync::Weak<State>, rune_core::Waker)>),
+    /// Canonical finished CPU decode (`pixels` & `decoded` set) and populated followers'
+    /// `pixels`/`decoded` so pure-CPU `wait()` never deadlocks, while awaiting GPU tail publish.
+    AwaitingTail(Vec<(std::sync::Weak<State>, rune_core::Waker)>),
+    /// Canonical is ready and all followers have been finalized.
     Done,
 }
 
@@ -260,7 +265,7 @@ impl State {
             gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
             waker,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            followers: std::sync::Mutex::new(Followers::Pending(Vec::new())),
+            followers: std::sync::Mutex::new(Followers::Decoding(Vec::new())),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             following: std::sync::Mutex::new(None),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

@@ -269,6 +269,7 @@ impl Renderer {
 
     /// Every bind group again, for a new shader or outline texture.
     pub fn rebind_all(&mut self, device: &wgpu::Device) {
+        self.uploads.block_images.bind_gen = self.uploads.block_images.bind_gen.wrapping_add(1);
         let outlines = self.uber.outlines();
         self.bind_group = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, &self.stand_in, &self.image_sampler, None);
         for page in 0..self.atlas_pages.len() {
