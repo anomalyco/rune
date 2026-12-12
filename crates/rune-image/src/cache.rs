@@ -15,8 +15,8 @@ use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
 use crate::image::{Image, Input};
 use crate::pixels::Pixels;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-use crate::Decoded;
-use crate::{DecodeFailure, ImageError, ImageId, ImageLimits, ReloadSpec, State, MAX_SIDE};
+use crate::{DecodeFailure, Decoded};
+use crate::{ImageError, ImageId, ImageLimits, ReloadSpec, State, MAX_SIDE};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::from_url;
 

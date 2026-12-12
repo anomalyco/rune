@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::gpu_upload::GLOBAL_GPU_TEST_LOCK;
 use crate::{
     BlockFormat, Blocks, ColorGamut, GpuBudget, GpuImageUploader, GpuUploadPayload, ImageCache,
-    ImageLimits, PublishedTail, TailPageMeta, ktx2_body_decodes, register_gpu_uploader,
+    PublishedTail, TailPageMeta, ktx2_body_decodes, register_gpu_uploader,
     reset_residency_for_test, take_fs_ops_on_current_thread, unregister_gpu_uploader,
 };
 
