@@ -87,7 +87,7 @@ pub(crate) enum WebFrameDecision {
 
 /// Host conditions allowing an untouched web GPU frame woken only by loops to run
 /// `RuntimeCore::loop_step` and `Renderer::arm_loop` instead of a full frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WebLoopGate {
     pub(crate) draw: WebDrawKind,
     pub(crate) touch: WebFrameTouch,

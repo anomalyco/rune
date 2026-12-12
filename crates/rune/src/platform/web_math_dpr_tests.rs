@@ -139,7 +139,7 @@ fn webgpu_pause_for_restore_and_cpu_fallback_recovery_transitions_stay_consisten
     assert_eq!(
         cpu_mode.step(WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: true }),
         Effects::one(WebDrawEffect::EnterCpu {
-            reason: CpuReason::Recovering,
+            reason: CpuReason::WebGpuRecovering,
             clear_last_presented: true,
         }),
     );
