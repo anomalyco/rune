@@ -702,3 +702,138 @@ fn two_axis_sticky_tracks_distinct_nested_scroll_viewports_and_exempts_both_fade
     assert!((widths[0] - 16.0).abs() < 0.05, "left non-sticking edge keeps fade: {widths:?}");
     assert!((widths[3] - 16.0).abs() < 0.05, "bottom non-sticking edge keeps fade: {widths:?}");
 }
+
+#[test]
+fn explicit_keep_on_screen_fold_rearms_stick_bottom_when_closed_doc_fits_viewport() {
+    struct Page {
+        open: bool,
+        tail: f32,
+    }
+    fn view(p: &Page, _: &mut Cx<Page>) -> El {
+        let fold = col()
+            .w_full()
+            .key("fold")
+            .fold_glide(rune_motion::Spring::new(0.2, 0.0))
+            .child(el().key("head").h(28.0).sticky_top(0.0))
+            .child(el().h(if p.open { 1600.0 } else { 0.0 }));
+        let rows = col()
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("above").h(300.0))
+            .child(fold)
+            .child(el().key("after").h(p.tail));
+        col()
+            .key("v")
+            .size(400.0, 600.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(rows)
+    }
+    let settle = |rt: &mut Runtime<Page>, dt: f32| {
+        let frames = (2.0 / dt).ceil() as usize;
+        for _ in 0..frames {
+            rt.frame(dt);
+        }
+    };
+    let head_y = |rt: &Runtime<Page>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("head"))
+            .unwrap()
+            .rect[1]
+    };
+
+    // Boundary table across 60 Hz and 30 Hz: closed documents that exhaust available space
+    // beneath the kept header (428..=778 pt, including shorter-than-viewport st.max == 0)
+    // re-arm `stick_bottom`, while the 1278 pt control (tail = 950) stays detached.
+    for dt in [1.0 / 60.0, 1.0 / 30.0] {
+        for (tail, expect_pin) in [
+            (100.0_f32, true),
+            (260.0, true),
+            (272.0, true),
+            (273.0, true),
+            (450.0, true),
+            (950.0, false),
+        ] {
+            let mut rt = Runtime::new(Page { open: true, tail }, view, (400.0, 600.0), Env::new(true, 1.25));
+            rt.frame(0.0);
+            settle(&mut rt, dt);
+            rt.wheel(120.0, 220.0, 800.0);
+            settle(&mut rt, dt);
+            assert_eq!(rt.scroll_pinned("v"), Some(false), "dt={dt} tail={tail}: detached after wheel");
+            assert!(head_y(&rt).abs() < 0.05, "dt={dt} tail={tail}: header stuck before close");
+
+            rt.update(|p, tx| {
+                p.open = false;
+                tx.keep_on_screen("head");
+                tx.animated();
+            });
+            settle(&mut rt, dt);
+            let want_y = (600.0 - tail - 28.0).clamp(0.0, 300.0);
+            assert!(
+                (head_y(&rt) - want_y).abs() < 0.05,
+                "dt={dt} tail={tail}: header landed at {}, expected {want_y}",
+                head_y(&rt)
+            );
+            assert_eq!(
+                rt.scroll_pinned("v"),
+                Some(expect_pin),
+                "dt={dt} tail={tail}: pinned after explicit keep_on_screen fold"
+            );
+
+            rt.update(|p, tx| {
+                p.tail += 800.0;
+                tx.animated();
+            });
+            settle(&mut rt, dt);
+            assert_eq!(
+                rt.scroll_pinned("v"),
+                Some(expect_pin),
+                "dt={dt} tail={tail}: pinned after subsequent growth"
+            );
+            assert_eq!(
+                rt.scroll_at_bottom("v"),
+                Some(expect_pin),
+                "dt={dt} tail={tail}: at_bottom after subsequent growth"
+            );
+        }
+    }
+
+    // Same 428 pt vs 600 pt boundary after programmatic `scroll_to_instant` at offset 560.
+    for tail in [100.0_f32, 272.0] {
+        let mut rt = Runtime::new(Page { open: true, tail }, view, (400.0, 600.0), Env::new(true, 1.25));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("v", 0.0, 560.0));
+        settle(&mut rt, 1.0 / 60.0);
+        assert_eq!(rt.scroll_pinned("v"), Some(false));
+        assert!(head_y(&rt).abs() < 0.05);
+
+        rt.update(|p, tx| {
+            p.open = false;
+            tx.keep_on_screen("head");
+            tx.animated();
+        });
+        settle(&mut rt, 1.0 / 60.0);
+        assert_eq!(rt.scroll_pinned("v"), Some(true), "scroll_to_instant tail={tail}: re-arms stick_bottom");
+    }
+
+    // Ordinary shrink without `keep_on_screen` must still leave a detached reader unpinned.
+    let mut rt = Runtime::new(Page { open: true, tail: 100.0 }, view, (400.0, 600.0), Env::new(true, 1.25));
+    rt.frame(0.0);
+    settle(&mut rt, 1.0 / 60.0);
+    rt.wheel(120.0, 220.0, 800.0);
+    settle(&mut rt, 1.0 / 60.0);
+    assert_eq!(rt.scroll_pinned("v"), Some(false));
+    rt.update(|p, tx| {
+        p.open = false;
+        tx.instant();
+    });
+    settle(&mut rt, 1.0 / 60.0);
+    assert_eq!(rt.scroll_pinned("v"), Some(false), "ordinary shrink without keep_on_screen does not pin");
+    rt.update(|p, tx| {
+        p.tail += 800.0;
+        tx.instant();
+    });
+    settle(&mut rt, 1.0 / 60.0);
+    assert_eq!(rt.scroll_pinned("v"), Some(false), "ordinary shrink stays detached on subsequent growth");
+    assert_eq!(rt.scroll_at_bottom("v"), Some(false), "ordinary shrink does not jump to bottom on growth");
+}

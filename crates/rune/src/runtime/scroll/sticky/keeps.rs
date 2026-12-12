@@ -253,24 +253,43 @@ impl RuntimeCore {
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.nodes[s].path == k.viewport) else { continue };
             if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
             let delta = keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s) - k.was;
-            if delta.abs() < 1.0 / 64.0 { continue; }
-            let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
-            let growing = self.viewport_growing(s);
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
+            if delta.abs() < 1.0 / 64.0 {
+                // An explicit `Tx::keep_on_screen` whose fold gave way has exhausted all slack
+                // below the viewport; re-arm `stick_bottom` if `step_scroll` already clamped
+                // `offset` onto `st.max` (setting `let_down`) right at `k.was`.
+                if k.explicit
+                    && giving
+                    && self.tree.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom)
+                    && !self.viewport_growing(s)
+                    && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id)
+                    && st.offset >= st.max - 0.5
+                {
+                    st.keep_land(true);
+                }
+                continue;
+            }
+            let stick = self.tree.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom);
+            let growing = self.viewport_growing(s);
             let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
             let want = st.offset + f64::from(delta);
             let to = want.clamp(0.0, st.max);
             let end_clamped = stick && want > st.max + 0.5;
+            // When `give_way` lowers `k.was` on a fold that exhausts all space below its kept
+            // header (including `st.max == 0.0` when the closed document fits the viewport),
+            // `delta` is negative and `step_scroll` may clamp `offset` into `let_down` early;
+            // re-arm `stick_bottom` once the explicit keep lands at `st.max`.
+            let give_end = stick && k.explicit && giving && !growing && to >= st.max - 0.5;
             let actual = to - st.offset;
             if actual.abs() < 1e-5 {
-                if end_clamped { st.keep_land(true); }
+                if end_clamped || give_end { st.keep_land(true); }
                 continue;
             }
             st.offset = to;
             if !giving {
                 st.note_anchor_shift(actual);
             }
-            st.keep_land(stick && delta >= 0.0 && (!growing || end_clamped));
+            st.keep_land(stick && (!growing || end_clamped) && (delta >= 0.0 || (k.explicit && giving)));
             st.keep_moved();
             st.note_source(crate::ScrollSource::Programmatic);
             moved = true;
