@@ -14,6 +14,7 @@ import {
     WORKER_ERR_TRAPPED,
     buildMermaidWorkerScript,
     cancelMermaidTimer,
+    nowMermaidMs,
     postMermaidWorkerRequest,
     registerMermaidPageLifecycle,
     scheduleMermaidTimer,
@@ -104,6 +105,7 @@ test('mermaid worker constants enforce 256 KiB input, 2 MiB output, and 500 ms d
     assert.equal(MERMAID_MAX_INPUT_BYTES, 256 * 1024);
     assert.equal(MERMAID_MAX_OUTPUT_BYTES, 2 * 1024 * 1024);
     assert.equal(MERMAID_REQUEST_DEADLINE_MS, 500);
+    assert.ok(typeof nowMermaidMs() === 'number' && nowMermaidMs() > 0);
 });
 
 test('worker script instantiates zero-import wasm, balances alloc/dealloc, and handles NEED_MEASURES -> SUPPLY_AND_RENDER', async () => {

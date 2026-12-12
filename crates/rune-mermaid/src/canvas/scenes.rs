@@ -390,7 +390,7 @@ pub(super) fn cached(k: &Lookup<'_>) -> Option<Built> {
 /// Returns the epoch to tag a freshly built scene with, or `None` if `font_epoch()` changed
 /// mid-build (outside cold global font initialization `0 -> 1`, which runs in `ensure_fonts`
 /// before the first text measurement) so a potentially stale or torn build is not cached.
-pub(super) fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
+pub(crate) fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
     if post == pre || (pre == 0 && post == 1) {
         Some(post)
     } else {
@@ -425,6 +425,8 @@ pub(crate) fn built(
     hover: Option<(Hover, Color)>,
     prev: Option<Option<Rc<SteadyMemory>>>,
 ) -> Built {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::wasm_host::drain_worker_inbox();
     let key = Lookup::new(src, style, hover, prev.is_some());
     if let Some(b) = cached(&key) {
         return b;
@@ -576,6 +578,8 @@ pub(super) fn growing_built(
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
 ) -> Built {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::wasm_host::drain_worker_inbox();
     let mut chain = vec![src.trim_end()];
     let mut prev = None;
     if let Some(b) = cached(&Lookup::new(chain[0], style, hover, true)) {

@@ -749,6 +749,7 @@ fn worker_rpc_requests_replies_and_compact_need_measures_round_trip() {
         weight: 400.0f32.to_bits(),
         line_height: 18.0f32.to_bits(),
         italic: false,
+        font_fp: 0x0123_4567_89ab_cdef,
     };
 
     let q_plain = MeasureQuery {
@@ -793,6 +794,7 @@ fn worker_rpc_requests_replies_and_compact_need_measures_round_trip() {
         WorkerRequest::RenderScene {
             flags: FLAG_GROWING | FLAG_USE_FENCE_SLOT,
             font_epoch: 3,
+            base_font_fp: 0xdead_beef_cafe_babe,
             fence: Some(fence),
             src: "flowchart TD\n  A --> B".into(),
             style_bytes: style_bytes.clone(),
@@ -801,6 +803,7 @@ fn worker_rpc_requests_replies_and_compact_need_measures_round_trip() {
         WorkerRequest::RenderScene {
             flags: FLAG_GROWING | FLAG_USE_FENCE_SLOT,
             font_epoch: 3,
+            base_font_fp: 0xdead_beef_cafe_babe,
             fence: Some(fence),
             src: "flowchart TD\n  A --> B".into(),
             style_bytes: style_bytes.clone(),
@@ -838,6 +841,7 @@ fn worker_rpc_requests_replies_and_compact_need_measures_round_trip() {
         WorkerRequest::RenderSvg {
             flags: super::FLAG_SVG_FRAMED,
             font_epoch: 3,
+            base_font_fp: 0xdead_beef_cafe_babe,
             src: "flowchart TD\n  A --> B".into(),
             style_bytes,
             supplied: Vec::new(),

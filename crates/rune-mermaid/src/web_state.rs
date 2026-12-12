@@ -56,13 +56,19 @@ pub(crate) const MAX_MEASURE_ROUNDS: u8 = 8;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const WASM_MAGIC: [u8; 4] = *b"\0asm";
 
-/// Bitmask requiring the 6 base exported functions (`bits 0..6`) plus exported `"memory"` (`bit 6`).
+/// Bitmask requiring the 6 legacy exported functions (`bits 0..6`) plus exported `"memory"` (`bit 6`).
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 7) - 1;
 
 /// Additional export bit identifying a zero-import Worker-capable guest (`handle_request`).
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const WORKER_EXPORT_BIT: u32 = 1 << 7;
+
+/// Bitmask requiring the zero-import Worker guest exports (`alloc`, `dealloc`, `out_ptr`,
+/// `is_supported`, `memory`, `handle_request`) without legacy `render_scene`/`render_svg`.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) const WORKER_EXPORTS_MASK: u32 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | WORKER_EXPORT_BIT;
 
 /// Configures the URL from which browser `wasm32-unknown-unknown` builds fetch `mermaid.wasm`
 /// (defaults to `"mermaid.wasm"`). No-op on native and non-browser targets.
@@ -177,11 +183,12 @@ pub(crate) fn classify_module_abi(
     import_count: usize,
     all_imports_supported: bool,
 ) -> Option<ModuleAbi> {
+    if import_count == 0 {
+        return ((export_mask & WORKER_EXPORTS_MASK) == WORKER_EXPORTS_MASK)
+            .then_some(ModuleAbi::ZeroImportWorker);
+    }
     if (export_mask & ALL_EXPORTS_MASK) != ALL_EXPORTS_MASK {
         return None;
-    }
-    if import_count == 0 {
-        return ((export_mask & WORKER_EXPORT_BIT) != 0).then_some(ModuleAbi::ZeroImportWorker);
     }
     all_imports_supported.then_some(ModuleAbi::LegacyImports)
 }

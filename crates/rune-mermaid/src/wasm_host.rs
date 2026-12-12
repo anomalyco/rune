@@ -20,8 +20,8 @@ use crate::canvas::model::Hover;
 use crate::error::MermaidError;
 use crate::fetch::{CompiledModule, fetch_and_compile};
 use crate::measure::{
-    FontGuard, host_measure_lines, host_measure_text, measure_queries_on_main_thread,
-    read_guest_bytes, write_guest_bytes,
+    FontGuard, base_font_fingerprint, host_measure_lines, host_measure_text,
+    measure_queries_on_main_thread, read_guest_bytes, write_guest_bytes,
 };
 use crate::steady_mem::SteadyMemory;
 use crate::web_state::{
@@ -183,6 +183,10 @@ pub(crate) fn is_ready() -> bool {
 
 pub(crate) fn is_failed() -> bool {
     LOADER.with(|cell| cell.borrow().machine.is_failed())
+}
+
+pub(crate) fn drain_worker_inbox() {
+    bridge::drain_inbox();
 }
 
 pub(crate) fn is_worker_mode() -> bool {
@@ -501,6 +505,8 @@ pub(crate) fn render_scene_or_enqueue(
             font_epoch,
             module_gen,
             rounds: 0,
+            deadline_ms: None,
+            last_missing_sig: None,
             diagram_hint: diagram_hint.to_owned(),
         };
         if bridge::submit_job(job_key, content_hash, job) {
@@ -577,11 +583,13 @@ fn render_scene_sync(
                     flags |= FLAG_RESET_FENCE_SLOT;
                 }
             }
+            let base_font_fp = base_font_fingerprint(style.font);
             let mut supplied = Vec::new();
             for _ in 0..=MAX_MEASURE_ROUNDS {
                 let req = WorkerRequest::RenderScene {
                     flags,
                     font_epoch,
+                    base_font_fp,
                     fence: fence_key,
                     src: src.to_owned(),
                     style_bytes: style_bytes.clone(),
@@ -596,6 +604,7 @@ fn render_scene_sync(
                             &WorkerRequest::RenderScene {
                                 flags,
                                 font_epoch,
+                                base_font_fp,
                                 fence: fence_key,
                                 src: src.to_owned(),
                                 style_bytes: style_bytes.clone(),
@@ -673,11 +682,13 @@ pub(crate) fn render_svg(
             read_guest_bytes(&leg.memory, ptr, out_len)
         }
         JsInstance::ZeroImport(_) => {
+            let base_font_fp = base_font_fingerprint(style.font);
             let mut supplied = Vec::new();
             for _ in 0..=MAX_MEASURE_ROUNDS {
                 let req = WorkerRequest::RenderSvg {
                     flags,
                     font_epoch,
+                    base_font_fp,
                     src: src.to_owned(),
                     style_bytes: style_bytes.clone(),
                     supplied: supplied.clone(),
@@ -691,6 +702,7 @@ pub(crate) fn render_svg(
                             &WorkerRequest::RenderSvg {
                                 flags,
                                 font_epoch,
+                                base_font_fp,
                                 src: src.to_owned(),
                                 style_bytes: style_bytes.clone(),
                                 supplied: Vec::new(),

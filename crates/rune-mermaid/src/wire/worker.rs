@@ -65,6 +65,7 @@ pub(crate) struct FontBits {
     pub weight: u32,
     pub line_height: u32,
     pub italic: bool,
+    pub font_fp: u64,
 }
 
 /// One monospace inline code span inside a measured label.
@@ -120,6 +121,7 @@ pub(crate) enum WorkerRequest {
     RenderScene {
         flags: u32,
         font_epoch: u64,
+        base_font_fp: u64,
         fence: Option<FenceKey>,
         src: String,
         style_bytes: Vec<u8>,
@@ -128,6 +130,7 @@ pub(crate) enum WorkerRequest {
     RenderSvg {
         flags: u32,
         font_epoch: u64,
+        base_font_fp: u64,
         src: String,
         style_bytes: Vec<u8>,
         supplied: Vec<SuppliedMeasure>,
@@ -283,6 +286,7 @@ impl<'a> Writer<'a> {
         self.push_u32(q.font.size)?;
         self.push_u32(q.font.weight)?;
         self.push_u32(q.font.line_height)?;
+        self.push_u64(q.font.font_fp)?;
         if let Some(mw) = q.max_w_bits {
             self.push_u32(mw)?;
         }
@@ -418,21 +422,20 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
-    fn read_bytes(&mut self, max_len: usize) -> Result<Vec<u8>, WireError> {
+    fn read_slice(&mut self, max_len: usize) -> Result<&'a [u8], WireError> {
         let n = self.read_u32()? as usize;
         if n > max_len {
             return Err(WireError::LimitExceeded);
         }
-        Ok(self.take(n)?.to_vec())
+        self.take(n)
     }
-
+    fn read_bytes(&mut self, max_len: usize) -> Result<Vec<u8>, WireError> {
+        Ok(self.read_slice(max_len)?.to_vec())
+    }
     fn read_string(&mut self, max_len: usize) -> Result<String, WireError> {
-        let n = self.read_u32()? as usize;
-        if n > max_len {
-            return Err(WireError::LimitExceeded);
-        }
-        let s = std::str::from_utf8(self.take(n)?).map_err(|_| WireError::InvalidUtf8)?;
-        Ok(s.to_owned())
+        std::str::from_utf8(self.read_slice(max_len)?)
+            .map(str::to_owned)
+            .map_err(|_| WireError::InvalidUtf8)
     }
 
     fn read_fence(&mut self) -> Result<FenceKey, WireError> {
@@ -454,6 +457,7 @@ impl<'a> Reader<'a> {
             weight: self.read_u32()?,
             line_height: self.read_u32()?,
             italic: (qflags & QUERY_FLAG_ITALIC) != 0,
+            font_fp: self.read_u64()?,
         };
         let max_w_bits = if (qflags & QUERY_FLAG_MAX_W) != 0 {
             Some(self.read_u32()?)
@@ -584,6 +588,7 @@ pub(crate) fn encode_worker_request(
         WorkerRequest::RenderScene {
             flags,
             font_epoch,
+            base_font_fp,
             fence,
             src,
             style_bytes,
@@ -597,6 +602,7 @@ pub(crate) fn encode_worker_request(
             w.push_u8(op)?;
             w.push_u32(*flags)?;
             w.push_u64(*font_epoch)?;
+            w.push_u64(*base_font_fp)?;
             match fence {
                 Some(f) => {
                     w.push_u8(1)?;
@@ -613,6 +619,7 @@ pub(crate) fn encode_worker_request(
         WorkerRequest::RenderSvg {
             flags,
             font_epoch,
+            base_font_fp,
             src,
             style_bytes,
             supplied,
@@ -625,6 +632,7 @@ pub(crate) fn encode_worker_request(
             w.push_u8(op)?;
             w.push_u32(*flags)?;
             w.push_u64(*font_epoch)?;
+            w.push_u64(*base_font_fp)?;
             w.push_bytes(src.as_bytes(), MAX_SRC_BYTES.min(MAX_WORKER_INPUT_BYTES))?;
             w.push_bytes(style_bytes, MAX_WORKER_INPUT_BYTES)?;
             if op == OP_SUPPLY_AND_SVG {
@@ -661,13 +669,8 @@ pub(crate) fn decode_worker_request(bytes: &[u8]) -> Result<WorkerRequest, WireE
     let op = r.read_u8()?;
     let req = match op {
         OP_RENDER_SCENE | OP_SUPPLY_AND_RENDER => {
-            let flags = r.read_u32()?;
-            let font_epoch = r.read_u64()?;
-            let fence = if r.read_bool()? {
-                Some(r.read_fence()?)
-            } else {
-                None
-            };
+            let (flags, font_epoch, base_font_fp) = (r.read_u32()?, r.read_u64()?, r.read_u64()?);
+            let fence = r.read_bool()?.then(|| r.read_fence()).transpose()?;
             let src = r.read_string(MAX_SRC_BYTES.min(MAX_WORKER_INPUT_BYTES))?;
             let style_bytes = r.read_bytes(MAX_WORKER_INPUT_BYTES)?;
             let supplied = if op == OP_SUPPLY_AND_RENDER {
@@ -678,6 +681,7 @@ pub(crate) fn decode_worker_request(bytes: &[u8]) -> Result<WorkerRequest, WireE
             WorkerRequest::RenderScene {
                 flags,
                 font_epoch,
+                base_font_fp,
                 fence,
                 src,
                 style_bytes,
@@ -685,8 +689,7 @@ pub(crate) fn decode_worker_request(bytes: &[u8]) -> Result<WorkerRequest, WireE
             }
         }
         OP_RENDER_SVG | OP_SUPPLY_AND_SVG => {
-            let flags = r.read_u32()?;
-            let font_epoch = r.read_u64()?;
+            let (flags, font_epoch, base_font_fp) = (r.read_u32()?, r.read_u64()?, r.read_u64()?);
             let src = r.read_string(MAX_SRC_BYTES.min(MAX_WORKER_INPUT_BYTES))?;
             let style_bytes = r.read_bytes(MAX_WORKER_INPUT_BYTES)?;
             let supplied = if op == OP_SUPPLY_AND_SVG {
@@ -697,6 +700,7 @@ pub(crate) fn decode_worker_request(bytes: &[u8]) -> Result<WorkerRequest, WireE
             WorkerRequest::RenderSvg {
                 flags,
                 font_epoch,
+                base_font_fp,
                 src,
                 style_bytes,
                 supplied,

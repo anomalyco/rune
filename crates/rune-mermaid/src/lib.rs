@@ -153,6 +153,8 @@ mod wasm_host;
 mod web_state;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 mod wire;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod worker;
 
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
 

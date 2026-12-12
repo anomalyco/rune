@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use js_sys::{Uint8Array, WebAssembly};
+use rune::tok::{Family, OpticalSize};
 use rune::{Span, TextStyle};
 
 use crate::wire::worker::{
@@ -70,6 +71,50 @@ pub(crate) fn write_guest_bytes(
     Ok(())
 }
 
+/// Deterministic 64-bit FNV-1a fingerprint over all base-font styling attributes not carried in
+/// `size`/`weight`/`line_height`/`italic` (family, tracking, variations, features, optical size)
+/// so switching faces or font settings at the same `font_epoch` never collides in the guest
+/// `MeasureCache`.
+pub(crate) fn base_font_fingerprint(font: TextStyle) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let norm = |v: f32| -> u32 {
+        if !v.is_finite() || v == 0.0 {
+            0
+        } else {
+            v.to_bits()
+        }
+    };
+    match font.family {
+        Family::Sans => mix(&[0]),
+        Family::Mono => mix(&[1]),
+        Family::SystemMono => mix(&[2]),
+        Family::Named(name) => {
+            mix(&[3]);
+            mix(&(name.len() as u32).to_le_bytes());
+            mix(name.as_bytes());
+        }
+    }
+    mix(&norm(font.tracking).to_le_bytes());
+    mix(&(font.variations.len() as u32).to_le_bytes());
+    mix(font.variations.as_bytes());
+    mix(&(font.features.len() as u32).to_le_bytes());
+    mix(font.features.as_bytes());
+    match font.optical_size {
+        OpticalSize::Auto => mix(&[0]),
+        OpticalSize::FontDefault => mix(&[1]),
+        OpticalSize::Fixed(sz) => {
+            mix(&[2]);
+            mix(&norm(sz).to_le_bytes());
+        }
+    }
+    h
+}
 /// Computes bit-exact text measurements on the browser main thread using `rune::text::{measure,
 /// measure_lines}`, matching `canvas/builder.rs` (`measure_wrap`, `measure_balanced`) and
 /// `canvas/svg.rs` (`measure_lines`) identically.
@@ -201,7 +246,10 @@ fn decode_legacy_style(bytes: &[u8]) -> Option<(TextStyle, Option<f32>)> {
         return None;
     }
     let max_w = if has_max_w {
-        max_w_val.is_finite().then_some(max_w_val)?
+        if !max_w_val.is_finite() {
+            return None;
+        }
+        Some(max_w_val)
     } else {
         None
     };

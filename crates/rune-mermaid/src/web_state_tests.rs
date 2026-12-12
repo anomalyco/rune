@@ -263,22 +263,27 @@ use super::{
     CompleteOutcome, INIT_DEADLINE_MS, JobKey, LatestCoalescer, MAX_COALESCER_SLOTS,
     MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, MermaidWorkerEffect, MermaidWorkerEvent,
     MermaidWorkerMachine, MermaidWorkerState, ModuleAbi, REQUEST_DEADLINE_MS, SlotState,
-    SubmitOutcome, WORKER_EXPORT_BIT, classify_module_abi, web_module_generation,
+    SubmitOutcome, WORKER_EXPORT_BIT, WORKER_EXPORTS_MASK, classify_module_abi,
+    web_module_generation,
 };
 use crate::FenceId;
 
 #[test]
 fn module_abi_classification_supports_zero_import_worker_and_legacy_fallback() {
-    let base_and_worker = ALL_EXPORTS_MASK | WORKER_EXPORT_BIT;
     assert_eq!(
         required_export_bit("handle_request", "function"),
         WORKER_EXPORT_BIT
     );
     assert_eq!(required_export_bit("handle_request", "memory"), 0);
 
-    // New zero-import guest exporting handle_request -> ZeroImportWorker.
+    // Zero-import guest exports WORKER_EXPORTS_MASK (without legacy render_scene/render_svg) so
+    // older hosts cannot silently invoke direct rendering without measurement imports.
     assert_eq!(
-        classify_module_abi(base_and_worker, 0, true),
+        classify_module_abi(WORKER_EXPORTS_MASK, 0, true),
+        Some(ModuleAbi::ZeroImportWorker)
+    );
+    assert_eq!(
+        classify_module_abi(ALL_EXPORTS_MASK | WORKER_EXPORT_BIT, 0, true),
         Some(ModuleAbi::ZeroImportWorker)
     );
     // Zero-import module missing handle_request -> rejected.
@@ -289,18 +294,15 @@ fn module_abi_classification_supports_zero_import_worker_and_legacy_fallback() {
         classify_module_abi(ALL_EXPORTS_MASK, 2, true),
         Some(ModuleAbi::LegacyImports)
     );
-    assert_eq!(
-        classify_module_abi(base_and_worker, 2, true),
-        Some(ModuleAbi::LegacyImports)
-    );
+    // Legacy imports missing render_scene/render_svg -> rejected.
+    assert_eq!(classify_module_abi(WORKER_EXPORTS_MASK, 2, true), None);
 
-    // Unexpected import or missing base export -> rejected.
-    assert_eq!(classify_module_abi(base_and_worker, 1, false), None);
+    // Unexpected import or missing memory export -> rejected.
+    assert_eq!(classify_module_abi(ALL_EXPORTS_MASK, 1, false), None);
     assert_eq!(
-        classify_module_abi(base_and_worker & !(1 << 6), 0, true),
+        classify_module_abi(WORKER_EXPORTS_MASK & !(1 << 6), 0, true),
         None
     );
-
     // Budget constants match design limits.
     assert_eq!(MAX_WASM_BYTES, 16 * 1024 * 1024);
     assert_eq!(MAX_INPUT_BYTES, 256 * 1024);
@@ -587,6 +589,14 @@ fn latest_coalescer_enforces_one_in_flight_plus_one_latest_slot_per_key() {
     assert_eq!(c.forget(s1), Some(r_s1));
     assert!(c.complete(r_s1).is_none());
 
+    let s3 = JobKey::Scene(33);
+    let r_s3 = match c.submit(s3, 4, "c") {
+        SubmitOutcome::DispatchNow { req_id } => req_id,
+        _ => panic!("dispatch s3"),
+    };
+    // Isolating faulting s3 removes only s3 and leaves sibling s2 intact for retry/drain.
+    assert_eq!(c.take_by_req_id(r_s3), Some((s3, "c")));
+    assert_eq!(c.len(), 1);
     let drained = c.drain_in_flight_only();
     assert_eq!(drained, vec![(s2, "b")]);
     assert!(c.is_empty());

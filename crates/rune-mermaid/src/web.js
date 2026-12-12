@@ -335,3 +335,7 @@ export function cancelMermaidTimer(token) {
         try { globalThis.clearTimeout(raw); } catch {}
     }
 }
+
+export function nowMermaidMs() {
+    return Date.now();
+}

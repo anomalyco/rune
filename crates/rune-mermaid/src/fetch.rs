@@ -1,7 +1,7 @@
-//! Bounded browser fetch, `\0asm` header validation, `WebAssembly.compileStreaming` /
-//! `WebAssembly.compile` fallback, and export/import ABI classification for `mermaid.wasm`.
+//! Bounded browser fetch enforcing the 16 MiB decoded-byte limit, `\0asm` header validation,
+//! `WebAssembly.compile`, and export/import ABI classification for `mermaid.wasm`.
 
-use js_sys::{ArrayBuffer, Function, Promise, Reflect, Uint8Array, WebAssembly};
+use js_sys::{ArrayBuffer, Reflect, Uint8Array, WebAssembly};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, ReadableStreamDefaultReader, RequestInit, RequestMode, Response};
@@ -15,18 +15,6 @@ use crate::web_state::{
 pub(crate) struct CompiledModule {
     pub(crate) module: WebAssembly::Module,
     pub(crate) abi: ModuleAbi,
-}
-
-fn supports_compile_streaming() -> bool {
-    let global = js_sys::global();
-    let Ok(wasm_ns) = Reflect::get(&global, &JsValue::from_str("WebAssembly")) else {
-        return false;
-    };
-    if !wasm_ns.is_object() {
-        return false;
-    }
-    Reflect::get(&wasm_ns, &JsValue::from_str("compileStreaming"))
-        .is_ok_and(|v| v.is_instance_of::<Function>())
 }
 
 fn validate_compiled_module(module: &WebAssembly::Module) -> Option<ModuleAbi> {
@@ -92,6 +80,17 @@ fn declared_content_length(headers: &Headers) -> Option<u64> {
     raw.split(',')
         .filter_map(|part| part.trim().parse::<u64>().ok())
         .max()
+}
+
+fn has_content_encoding(headers: &Headers) -> bool {
+    headers
+        .get("content-encoding")
+        .ok()
+        .flatten()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
+        })
 }
 
 async fn read_response_bounded(response: &Response, limit: usize) -> Option<Vec<u8>> {
@@ -171,23 +170,14 @@ pub(crate) async fn fetch_and_compile(url: String) -> Option<CompiledModule> {
         return None;
     }
 
-    let content_len = declared_content_length(&headers);
-    if let Some(len) = content_len {
-        if len < MIN_WASM_BYTES as u64 || len > MAX_WASM_BYTES as u64 {
-            return None;
-        }
-        if supports_compile_streaming()
-            && let Ok(cloned) = response.clone()
-        {
-            let cloned_val: &JsValue = cloned.as_ref();
-            let resolved = Promise::resolve(cloned_val);
-            let stream_promise = WebAssembly::compile_streaming(&resolved);
-            if let Ok(val) = JsFuture::from(stream_promise).await
-                && let Ok(module) = val.dyn_into::<WebAssembly::Module>()
-            {
-                return validate_compiled_module(&module).map(|abi| CompiledModule { module, abi });
-            }
-        }
+    // Fast-reject declared uncompressed bodies outside [MIN_WASM_BYTES, MAX_WASM_BYTES], then
+    // always stream decoded bytes through `read_response_bounded` so compressed responses can
+    // never bypass the 16 MiB decoded limit (unlike `WebAssembly.compileStreaming`).
+    if !has_content_encoding(&headers)
+        && let Some(len) = declared_content_length(&headers)
+        && (len < MIN_WASM_BYTES as u64 || len > MAX_WASM_BYTES as u64)
+    {
+        return None;
     }
 
     let bytes = read_response_bounded(&response, MAX_WASM_BYTES).await?;

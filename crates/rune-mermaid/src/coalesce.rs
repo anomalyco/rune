@@ -270,6 +270,18 @@ impl<P> LatestCoalescer<P> {
         }
     }
 
+    /// Removes only the active in-flight job matching `req_id`, returning its key and payload
+    /// (dropping any unstarted replacement for that same key while leaving all sibling keys intact).
+    pub(crate) fn take_by_req_id(&mut self, req_id: u32) -> Option<(JobKey, P)> {
+        let key = self.by_req.remove(&req_id)?;
+        let existing = self.slots.remove(&key)?;
+        match existing {
+            SlotState::InFlight { payload, .. } | SlotState::InFlightWithLatest { payload, .. } => {
+                Some((key, payload))
+            }
+        }
+    }
+
     pub(crate) fn forget(&mut self, key: JobKey) -> Option<u32> {
         let existing = self.slots.remove(&key)?;
         let req_id = existing.req_id();

@@ -17,9 +17,9 @@ use crate::canvas::model::Hover;
 use crate::error::MermaidError;
 use crate::steady_mem::SteadyMemory;
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 pub(crate) use decode::{decode_scene_result, decode_style_request, decode_svg_result};
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 pub(crate) use encode::{encode_scene_result, encode_style_request, encode_svg_result};
 
 /// Magic prefix identifying version 1 of the Mermaid binary wire format.

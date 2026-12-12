@@ -76,7 +76,7 @@ use wire::worker::{
 };
 use wire::{
     FLAG_GROWING, FLAG_INCLUDE_OPS, FLAG_RESET_FENCE_SLOT, FLAG_SVG_FRAMED, FLAG_USE_FENCE_SLOT,
-    MAX_SRC_BYTES, MAX_STYLE_BYTES, decode_style_request, encode_scene_result, encode_svg_result,
+    MAX_SRC_BYTES, decode_style_request, encode_scene_result, encode_svg_result,
 };
 
 const MAX_ALLOC_BYTES: usize = 4 * 1024 * 1024;
@@ -274,6 +274,7 @@ fn apply_supplied(items: Vec<SuppliedMeasure>) {
             weight_bits: item.query.font.weight,
             line_height_bits: item.query.font.line_height,
             italic: item.query.font.italic,
+            font_fp: item.query.font.font_fp,
             max_w_bits: item.query.max_w_bits,
             spans: item
                 .query
@@ -301,6 +302,7 @@ fn take_missing_queries() -> Vec<MeasureQuery> {
                 weight: k.weight_bits,
                 line_height: k.line_height_bits,
                 italic: k.italic,
+                font_fp: k.font_fp,
             },
             max_w_bits: k.max_w_bits,
             spans: k
@@ -381,18 +383,35 @@ pub extern "C" fn handle_request(in_ptr: u32, in_len: u32) -> u32 {
         WorkerRequest::RenderScene {
             flags,
             font_epoch,
+            base_font_fp,
             fence,
             src,
             style_bytes,
             supplied,
-        } => handle_render_scene(flags, font_epoch, fence, &src, &style_bytes, supplied),
+        } => handle_render_scene(
+            flags,
+            font_epoch,
+            base_font_fp,
+            fence,
+            &src,
+            &style_bytes,
+            supplied,
+        ),
         WorkerRequest::RenderSvg {
             flags,
             font_epoch,
+            base_font_fp,
             src,
             style_bytes,
             supplied,
-        } => handle_render_svg(flags, font_epoch, &src, &style_bytes, supplied),
+        } => handle_render_svg(
+            flags,
+            font_epoch,
+            base_font_fp,
+            &src,
+            &style_bytes,
+            supplied,
+        ),
         WorkerRequest::IsSupported { max_items, src } => {
             let ok = parser::parse_with(&src, max_items as usize).is_some();
             finish_reply(&WorkerReply::Supported(ok))
@@ -410,7 +429,7 @@ pub extern "C" fn handle_request(in_ptr: u32, in_len: u32) -> u32 {
             font_epoch,
             supplied,
         } => {
-            rune::text::begin_pass(font_epoch);
+            rune::text::ensure_font_epoch(font_epoch);
             apply_supplied(supplied);
             finish_reply(&WorkerReply::Ack)
         }
@@ -420,6 +439,7 @@ pub extern "C" fn handle_request(in_ptr: u32, in_len: u32) -> u32 {
 fn handle_render_scene(
     flags: u32,
     font_epoch: u64,
+    base_font_fp: u64,
     fence: Option<FenceKey>,
     src: &str,
     style_bytes: &[u8],
@@ -432,7 +452,7 @@ fn handle_render_scene(
         style_req.style.font.family = intern_family(&name);
     }
 
-    rune::text::begin_pass(font_epoch);
+    rune::text::begin_pass(font_epoch, base_font_fp);
     apply_supplied(supplied);
 
     let growing = (flags & FLAG_GROWING) != 0;
@@ -519,6 +539,7 @@ fn handle_render_scene(
 fn handle_render_svg(
     flags: u32,
     font_epoch: u64,
+    base_font_fp: u64,
     src: &str,
     style_bytes: &[u8],
     supplied: Vec<SuppliedMeasure>,
@@ -530,7 +551,7 @@ fn handle_render_svg(
         style_req.style.font.family = intern_family(&name);
     }
 
-    rune::text::begin_pass(font_epoch);
+    rune::text::begin_pass(font_epoch, base_font_fp);
     apply_supplied(supplied);
 
     let framed = (flags & FLAG_SVG_FRAMED) != 0;
@@ -553,94 +574,6 @@ fn handle_render_svg(
         std::mem::take(&mut st.scratch)
     };
     finish_reply(&WorkerReply::Svg(md01))
-}
-
-/// Legacy direct `MD01` scene export retained for export-table compatibility. Uses the current
-/// internal `MeasureCache` without host imports.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_scene(
-    src_ptr: u32,
-    src_len: u32,
-    style_ptr: u32,
-    style_len: u32,
-    flags: u32,
-) -> u32 {
-    // SAFETY: Host staged immutable UTF-8 source and style request buffers via `alloc`.
-    let Some(src_bytes) = (unsafe { guest_slice(src_ptr, src_len, MAX_SRC_BYTES) }) else {
-        return 0;
-    };
-    let Ok(src) = core::str::from_utf8(src_bytes) else {
-        return 0;
-    };
-    // SAFETY: Host staged the immutable `MD01` style request via `alloc`.
-    let Some(style_bytes) = (unsafe { guest_slice(style_ptr, style_len, MAX_STYLE_BYTES) }) else {
-        return 0;
-    };
-    let Ok(mut req) = decode_style_request(style_bytes) else {
-        return 0;
-    };
-    if let Some(name) = req.family_name.take() {
-        req.style.font.family = intern_family(&name);
-    }
-
-    let growing = (flags & FLAG_GROWING) != 0;
-    let include_ops = (flags & FLAG_INCLUDE_OPS) != 0;
-    let (result, next_steady) = if growing {
-        let (res, mem) = layout::steady::build(req.prev_steady.map(Rc::new), || {
-            try_scene(src, &req.style, req.hover)
-        });
-        (res, Some(mem))
-    } else {
-        (try_scene(src, &req.style, req.hover), None)
-    };
-
-    let mut st = STATE.0.borrow_mut();
-    prepare_buf(&mut st.output);
-    if encode_scene_result(&result, next_steady.as_ref(), include_ops, &mut st.output).is_err() {
-        st.output.clear();
-        return 0;
-    }
-    st.output.len() as u32
-}
-
-/// Legacy direct `MD01` SVG export retained for export-table compatibility.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_svg(
-    src_ptr: u32,
-    src_len: u32,
-    style_ptr: u32,
-    style_len: u32,
-    flags: u32,
-) -> u32 {
-    // SAFETY: Host staged immutable UTF-8 source and style request buffers via `alloc`.
-    let Some(src_bytes) = (unsafe { guest_slice(src_ptr, src_len, MAX_SRC_BYTES) }) else {
-        return 0;
-    };
-    let Ok(src) = core::str::from_utf8(src_bytes) else {
-        return 0;
-    };
-    // SAFETY: Host staged the immutable `MD01` style request via `alloc`.
-    let Some(style_bytes) = (unsafe { guest_slice(style_ptr, style_len, MAX_STYLE_BYTES) }) else {
-        return 0;
-    };
-    let Ok(mut req) = decode_style_request(style_bytes) else {
-        return 0;
-    };
-    if let Some(name) = req.family_name.take() {
-        req.style.font.family = intern_family(&name);
-    }
-
-    let framed = (flags & FLAG_SVG_FRAMED) != 0;
-    let result = try_scene(src, &req.style, None)
-        .map(|scene| canvas::svg::render(&scene, &req.style, framed));
-
-    let mut st = STATE.0.borrow_mut();
-    prepare_buf(&mut st.output);
-    if encode_svg_result(&result, &mut st.output).is_err() {
-        st.output.clear();
-        return 0;
-    }
-    st.output.len() as u32
 }
 
 /// Returns `1` if `src_ptr[..src_len]` parses as a supported Mermaid diagram under `max_items`,
