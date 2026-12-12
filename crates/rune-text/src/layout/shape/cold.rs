@@ -566,7 +566,11 @@ impl TextSystem {
         } else {
             Vec::new()
         };
-        let mut layout = Layout::default();
+        let mut layout = if keep == Keep::Secret {
+            Layout::default()
+        } else {
+            self.layouts.take_recycled(text.len())
+        };
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
         build_into(
             &mut layout,

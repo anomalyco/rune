@@ -184,11 +184,11 @@ impl CachePinned for u32 {}
 /// entries pinned live by mounted nodes (`CachePinned::is_pinned`, i.e. `Rc::strong_count > 1`).
 /// A view's layouts all share the commit it was last shown in, so the outgoing view enters the
 /// `budget` LRU immediately instead of stacking unbudgeted on top of it.
-pub(super) fn evict_to<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usize) {
+fn evict_cutoff<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usize) -> Option<(u32, usize)> {
     // Stale entry payloads + map table overhead are a subset of `heap_bytes()`; skip the bucket
     // scan when the whole cache fits inside `budget`.
     if cache.heap_bytes() <= budget {
-        return;
+        return None;
     }
     shrink_oversized_map(cache, budget);
     let stale = |e: &Entry<T>| g.wrapping_sub(e.used) >= 1 && !e.value.is_pinned();
@@ -199,7 +199,7 @@ pub(super) fn evict_to<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usi
         .map(|e| e.cost as usize)
         .sum();
     if total <= entry_budget {
-        return;
+        return None;
     }
     let mut ages: Vec<(u32, usize)> = cache
         .values()
@@ -218,8 +218,40 @@ pub(super) fn evict_to<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usi
             break;
         }
     }
-    let mut room = entry_budget.saturating_sub(younger);
+    Some((cutoff, entry_budget.saturating_sub(younger)))
+}
+
+pub(super) fn evict_to<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usize) {
+    let Some((cutoff, mut room)) = evict_cutoff(cache, g, budget) else {
+        return;
+    };
     cache.retain(|_, e| {
+        if e.value.is_pinned() {
+            return true;
+        }
+        let (age, cost) = (g.wrapping_sub(e.used), e.cost as usize);
+        age < cutoff
+            || age == cutoff && cost <= room && {
+                room -= cost;
+                true
+            }
+    });
+    shrink_oversized_map(cache, budget);
+}
+
+/// Like [`evict_to`], but recycles evicted single-owner `parley::Layout<Ink>` backing buffers and
+/// updates `shapes` in `O(evicted)` so streaming evictions avoid full `shapes` scans.
+pub(super) fn evict_to_recycling(
+    cache: &mut Cache<std::rc::Rc<crate::Layout<crate::Ink>>>,
+    shapes: &mut super::ShapeIndex,
+    layout_ids: &mut crate::layout::id::LayoutIds,
+    g: u32,
+    budget: usize,
+) {
+    let Some((cutoff, mut room)) = evict_cutoff(cache, g, budget) else {
+        return;
+    };
+    cache.retain_recycling(shapes, layout_ids, |_, e| {
         if e.value.is_pinned() {
             return true;
         }

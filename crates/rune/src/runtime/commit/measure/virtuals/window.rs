@@ -174,9 +174,20 @@ impl Measurement<'_> {
         v.keys_version = version;
         let mut renamed_children = Vec::new();
         let prev_len = v.keys.len();
-        let appended = source
-            .filter(|_| el.cold.virtual_rows_append_only && version == prev_version)
-            .and_then(|rows| v.try_append_rows(path, rows, state, self.commits, (!pinned && !v.passed()).then_some(offset)));
+        let appended = source.filter(|_| el.cold.virtual_rows_append_only).and_then(|rows| {
+            let anchor_offset = (!pinned && !v.passed()).then_some(offset);
+            if version == prev_version {
+                v.try_append_rows(path, rows, state, self.commits, anchor_offset)
+            } else if !v.keys.is_empty()
+                && rows.count > prev_len
+                && v.mismatch_before_append(rows, state).is_none()
+            {
+                let new = rows.collect_keys_range(state, prev_len..rows.count);
+                v.append_row_keys(new, self.commits, anchor_offset)
+            } else {
+                None
+            }
+        });
         let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor = if same {
             if pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }

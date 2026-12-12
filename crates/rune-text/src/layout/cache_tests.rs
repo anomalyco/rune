@@ -203,11 +203,11 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     assert_eq!(take_shapes_retains(), 0, "within STALE_BYTES -> shapes.retain skipped");
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
 
-    // Superseding a layout that was not used this commit shrinks `layouts` and runs `shapes.retain`.
+    // Superseding a single layout removes its `shapes` entry in O(1) without sweeping `shapes`.
     let gone_shape = crate::shape_key("steady label 1", &[], style, 1.0, false, &[]);
     text.supersede(gone_shape);
     text.end_commit();
-    assert_eq!(take_shapes_retains(), 1, "superseded layout removed -> shapes.retain runs");
+    assert_eq!(take_shapes_retains(), 0, "single superseded eviction amortises shapes.retain");
     assert!(!text.shapes.contains_key(&gone_shape));
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
 
