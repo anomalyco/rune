@@ -398,6 +398,7 @@ pub(super) fn clean_spans_layers_valid(
             } else if !proof.prefix_has_layers
                 || depth == 0
                 || !span_inside_top_scope(scopes, s, e)
+                || !tail_layers_valid(&instances[s..e])
             {
                 return false;
             }

@@ -236,6 +236,7 @@ impl RuntimeCore {
             else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && (has_icons || !has_running_loops)) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
+            else if self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall))) { "caret blink due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else { waiting.unwrap_or_default() };
         if !why.is_empty() { return Err(why); }
@@ -565,6 +566,9 @@ impl RuntimeCore {
         if let Some(at) = icon_wake && self.time_scale > 0.0 {
             let wake = self.clock + (at - self.t).max(0.0) / f64::from(self.time_scale);
             self.motion.arm_loop_wake(wake, at);
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due() {
+            self.wake_for_caret_blink(blink_due);
         }
     }
 

@@ -37,11 +37,14 @@ fn self_layer_container_descends_and_certifies_interior_clean_spans() {
             .gap(2.0)
             .child(clean_block("top", 40))
             .child(
-                row()
-                    .key("dirty-mid")
-                    .w_full()
-                    .h(18.0)
-                    .child(text(&s.mid).font(font).color(Color::WHITE)),
+                row().key("dirty-mid").w_full().h(18.0).child(
+                    text("seed")
+                        .key("dirty-mid-text")
+                        .size(200.0, 18.0)
+                        .font(font)
+                        .color(Color::WHITE)
+                        .live_text(&s.mid),
+                ),
             )
             .child(clean_block("bot", 40));
         let mut shell = col()
@@ -55,8 +58,8 @@ fn self_layer_container_descends_and_certifies_interior_clean_spans() {
         shell.child(inner)
     }
 
-    // 1. Balanced in-place `SELF_LAYER` (opacity 0.92) descends and certifies both 40-instance
-    //    clean blocks (`>= MIN_CLEAN_SPAN_INSTANCES = 32`) as interior clean spans!
+    // 1. Balanced in-place `SELF_LAYER` (layer_opacity 0.92) descends and certifies both
+    //    40-instance clean blocks (`>= MIN_CLEAN_SPAN_INSTANCES = 32`) as interior clean spans.
     let mut rt = Runtime::new(
         LayerShellScene {
             mid: LiveText::new("v1"),
@@ -66,9 +69,10 @@ fn self_layer_container_descends_and_certifies_interior_clean_spans() {
         (320.0, 600.0),
         Env::new(true, 1.0),
     );
+    rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     let prev_insts = rt.instances.clone();
-    rt.update(|s, tx| s.mid.set("v2", tx));
+    rt.state.mid.set("v2");
     rt.frame(1.0 / 60.0);
 
     let proof = rt
@@ -105,8 +109,9 @@ fn self_layer_container_descends_and_certifies_interior_clean_spans() {
         (320.0, 600.0),
         Env::new(true, 1.0),
     );
+    rotated.set_paint_keep_strict(true);
     rotated.frame(0.0);
-    rotated.update(|s, tx| s.mid.set("b2", tx));
+    rotated.state.mid.set("b2");
     rotated.frame(1.0 / 60.0);
     let rot_proof = rotated
         .upload_prefix_proof()
@@ -128,11 +133,14 @@ fn interior_clean_spans_support_more_than_four_32_instance_spans() {
         let mut root = col().key("root").size(320.0, 2400.0).gap(1.0);
         for (k, m) in s.markers.iter().enumerate() {
             root = root.child(
-                row()
-                    .key(format!("m-{k}"))
-                    .w_full()
-                    .h(12.0)
-                    .child(text(m).font(font).color(Color::WHITE)),
+                row().key(format!("m-{k}")).w_full().h(12.0).child(
+                    text("seed")
+                        .key(format!("m-text-{k}"))
+                        .size(120.0, 12.0)
+                        .font(font)
+                        .color(Color::WHITE)
+                        .live_text(m),
+                ),
             );
             if k + 1 < s.markers.len() {
                 root = root.child(clean_block(&format!("blk-{k}"), 36));
@@ -150,13 +158,12 @@ fn interior_clean_spans_support_more_than_four_32_instance_spans() {
         (320.0, 2400.0),
         Env::new(true, 1.0),
     );
+    rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     let prev = rt.instances.clone();
-    rt.update(|s, tx| {
-        for (k, m) in s.markers.iter_mut().enumerate() {
-            m.set(format!("b{k}"), tx);
-        }
-    });
+    for (k, m) in rt.state.markers.iter().enumerate() {
+        m.set(format!("b{k}"));
+    }
     rt.frame(1.0 / 60.0);
 
     let proof = rt.upload_prefix_proof().expect("multi-span proof");

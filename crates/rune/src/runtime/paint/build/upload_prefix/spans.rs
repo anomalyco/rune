@@ -256,7 +256,8 @@ impl RuntimeCore {
                 && let Some(first_child) = self.first_paint_child(tree_order, Some(i), n)
             {
                 if now_self_layer {
-                    if let Some((opened_layers, cmp)) = self.self_layer_descent_ok(i, o, first_child)
+                    if let Some((opened_layers, cmp)) =
+                        self.self_layer_descent_ok(i, o, first_child, tree_order)
                     {
                         *proof_compared += cmp;
                         flush_open_span(&mut open, &mut best, &mut best_len);

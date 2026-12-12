@@ -339,6 +339,10 @@ fn join_shadow_span(
     compared: &mut u64,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) {
+    // Keep the `BLOCK` (64-instance) staging coalesce gap in exact parity with
+    // `block_hash::join_shadow_span`: 32..64-instance clean spans still skip shadow comparisons
+    // in `scan_gap` and avoid GPU re-upload whenever neighboring dirty edits stay `> BLOCK` apart
+    // or sit on only one side of the span.
     match open {
         Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
         _ => {

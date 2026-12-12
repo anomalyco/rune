@@ -94,7 +94,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
     let build0 = fast.core().tree.build_gen;
     let patches0 = fast.core().paint.fast.quiet_loop_patches;
 
-    // Quiet frames while `self.clock < blink_due` must patch in place instead of vetoing.
+    // 1. Quiet frames while `self.clock < blink_due` (Visible phase) patch in place without vetoing.
     for step in 1..=5u64 {
         reference.core_mut().paint.fast.idle_stamp = None;
         assert!(fast.frame(DT));
@@ -105,13 +105,56 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
             "step {step}: focused composer must not veto quiet loop patch before blink_due"
         );
         assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + step);
-        assert_bit_identical(&fast, &reference, &format!("hard blink quiet step {step}"));
+        assert_bit_identical(&fast, &reference, &format!("hard blink visible step {step}"));
         assert_eq!(
             fast.core().edit.caret_blink.due().map(|(_, d)| d),
             Some(blink_due),
             "caret_blink.due() must remain armed across quiet loop patches"
         );
     }
+
+    // 2. Crossing the first blink deadline (`Visible -> Hidden`) triggers an ordinary rebuild and
+    //    arms the next blink deadline without marking `cycles.mixed`.
+    let dt_to_toggle = (blink_due - fast.core().clock) + 0.01;
+    reference.core_mut().paint.fast.idle_stamp = None;
+    assert!(fast.frame(dt_to_toggle));
+    assert!(reference.frame(dt_to_toggle));
+    assert!(
+        fast.core().tree.build_gen > build0,
+        "blink toggle frame must run ordinary build to flip caret visibility"
+    );
+    assert_bit_identical(&fast, &reference, "hard blink toggle visible->hidden");
+    let (_, blink_due_2) = fast
+        .core()
+        .edit
+        .caret_blink
+        .due()
+        .expect("Hidden phase must arm next blink_due");
+    assert!(blink_due_2 > fast.core().clock + 0.1);
+
+    // 3. Consecutive quiet frames during the Hidden phase also patch in place without vetoing.
+    let build1 = fast.core().tree.build_gen;
+    let patches1 = fast.core().paint.fast.quiet_loop_patches;
+    for step in 1..=5u64 {
+        reference.core_mut().paint.fast.idle_stamp = None;
+        assert!(fast.frame(DT));
+        assert!(reference.frame(DT));
+        assert_eq!(
+            fast.core().tree.build_gen,
+            build1,
+            "hidden step {step}: quiet loop patch must stay active across Hidden phase"
+        );
+        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches1 + step);
+        assert_bit_identical(&fast, &reference, &format!("hard blink hidden step {step}"));
+    }
+
+    // 4. Crossing the second blink deadline (`Hidden -> Visible`) flips the caret back on cleanly.
+    let dt_to_toggle_2 = (blink_due_2 - fast.core().clock) + 0.01;
+    reference.core_mut().paint.fast.idle_stamp = None;
+    assert!(fast.frame(dt_to_toggle_2));
+    assert!(reference.frame(dt_to_toggle_2));
+    assert!(fast.core().tree.build_gen > build1);
+    assert_bit_identical(&fast, &reference, "hard blink toggle hidden->visible");
 }
 
 #[test]

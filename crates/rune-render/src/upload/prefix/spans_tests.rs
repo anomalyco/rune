@@ -484,4 +484,31 @@ fn validate_clean_spans_admits_16_spans_and_balanced_interior_layer_descent() {
             guard_compared: 0,
         }
     );
+
+    // Rejects an interior span carrying an unclosed nested `Kind::Layer` even when its matching
+    // `Kind::LayerEnd` was removed in a later dirty gap (leaving outer depth balanced at 0).
+    let mut nested_held = held.clone();
+    nested_held[40].params[1] = KIND_LAYER;
+    nested_held[75].params[1] = KIND_LAYER_END;
+    let mut nested_live = nested_held.clone();
+    nested_live[75].params[1] = KIND_RECT; // closing marker removed in dirty gap!
+    let mut nested_proof = proof;
+    nested_proof.span_count = 1;
+    nested_proof.clean_spans[0] = UploadCleanSpan::new(32, 64);
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&nested_proof),
+            true,
+            Some((&nested_held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            &nested_live,
+            false,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
 }

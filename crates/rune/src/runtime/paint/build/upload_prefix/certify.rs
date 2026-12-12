@@ -526,6 +526,7 @@ impl RuntimeCore {
         i: usize,
         o: usize,
         first_child: usize,
+        tree_order: bool,
     ) -> Option<(usize, u64)> {
         let k = &self.paint.keep;
         let (now, was) = (k.recs[i], k.prev[o]);
@@ -539,6 +540,26 @@ impl RuntimeCore {
             || was_end > k.instances.len()
             || child_inst0 > was_end
         {
+            return None;
+        }
+        // Confirm `o`'s first child in the previous frame also started at `child_inst0`, so `was`
+        // could not have opened extra `Kind::Layer` markers past `open_start..child_inst0`.
+        let prev_first_child_ok = if k.old[first_child] != NONE {
+            let co = k.old[first_child] as usize;
+            k.prev.get(co).is_some_and(|wfc| {
+                wfc.up != 0
+                    && co >= wfc.up as usize
+                    && co - wfc.up as usize == o
+                    && wfc.inst[0] as usize == child_inst0
+            })
+        } else if !tree_order {
+            k.prev
+                .get(o + 1)
+                .is_some_and(|wfc| wfc.up == 1 && wfc.inst[0] as usize == child_inst0)
+        } else {
+            false
+        };
+        if !prev_first_child_ok {
             return None;
         }
         let open_len = child_inst0 - open_start;

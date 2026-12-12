@@ -177,17 +177,20 @@ impl RuntimeCore {
         if let Some(cp) = caret_plan {
             self.apply_caret_pulse(cp, wall, &mut patched);
         }
+        let spliced_shape = shape_plan.is_some();
         if let Some(sp) = shape_plan {
             self.apply_loop_shape_splices(sp);
         }
         for range in &self.paint.keep.cycles.spliced_shape_ranges {
             patched.extend(range.start..range.end);
         }
+        if spliced_shape {
+            // Advance `cycles.paint` so `Renderer::arm_cycle`'s `(paint, size)` cull cache never
+            // reuses pre-splice geometry when a spliced shape moves into a cycle's dirty region.
+            self.paint.keep.cycles.bump_paint();
+        }
         self.paint.icon_anim_wake = icon_wake;
         self.rearm_loop_wake(icon_wake);
-        if let Some((_, blink_due)) = self.edit.caret_blink.due() {
-            self.wake_for_clock(blink_due);
-        }
         if rewind_active {
             let empty_opacity = fast::OpacityPlan {
                 track_updates: Vec::new(),

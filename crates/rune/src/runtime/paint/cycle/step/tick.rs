@@ -53,6 +53,7 @@ impl RuntimeCore {
             || !self.motion.rewind_can_record_unchanged(self.viewport)
             || self.motion.rewind().is_some_and(|r| !r.is_paused() && keep.has_inexact_rewind_cycle)
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
+            || self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || self.loop_wake_due(d, wall))
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
         if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }
@@ -95,6 +96,9 @@ impl RuntimeCore {
         self.sync_loop_step_upload_prefix(&patched, spliced_shape.then_some((pre_paint, pre_len)));
         if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) {
             self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due() {
+            self.wake_for_caret_blink(blink_due);
         }
         true
     }
