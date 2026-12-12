@@ -317,13 +317,14 @@ pub(crate) fn build_waterfall_segment_shape(
     {
         return Shape::new();
     }
-    let x0 = (left_frac.clamp(0.0, 1.0) * w).min((w - 1.5).max(0.0));
-    let avail = (w - x0).max(0.0);
-    let seg_w = (width_frac * w).clamp(2.0f32.min(avail), avail);
+    let x0 = (left_frac.clamp(0.0, 1.0) * w).clamp(0.0, (w - 1.5).max(0.0));
+    let avail = (w - x0).clamp(0.0, w);
+    let seg_w = (width_frac.clamp(0.0, 1.0) * w).clamp(2.0f32.min(avail), avail);
     if seg_w <= 0.0 {
         return Shape::new();
     }
-    Shape::new().rounded_rect([x0, 0.0, seg_w, h], 1.5, fill)
+    let radius = (h * 0.5).min(2.0);
+    Shape::new().rounded_rect([x0, 0.0, seg_w, h], radius, fill)
 }
 
 /// Draws a 45-degree hatched horizontal waterfall segment for residual `Unattributed` work.
@@ -345,13 +346,14 @@ pub(crate) fn build_waterfall_hatch_shape(
     {
         return Shape::new();
     }
-    let x0 = (left_frac.clamp(0.0, 1.0) * w).min((w - 1.5).max(0.0));
-    let avail = (w - x0).max(0.0);
-    let seg_w = (width_frac * w).clamp(2.0f32.min(avail), avail);
+    let x0 = (left_frac.clamp(0.0, 1.0) * w).clamp(0.0, (w - 1.5).max(0.0));
+    let avail = (w - x0).clamp(0.0, w);
+    let seg_w = (width_frac.clamp(0.0, 1.0) * w).clamp(2.0f32.min(avail), avail);
     if seg_w <= 0.0 {
         return Shape::new();
     }
-    push_hatch_rect(Shape::new(), [x0, 0.0, seg_w, h], 1.5, bg, stroke, 4.2)
+    let radius = (h * 0.5).min(2.0);
+    push_hatch_rect(Shape::new(), [x0, 0.0, seg_w, h], radius, bg, stroke, 4.2)
 }
 
 /// Draws ONE continuous vertical dashed vsync hairline spanning all waterfall tracks at `budget_frac`.

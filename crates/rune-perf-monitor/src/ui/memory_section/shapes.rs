@@ -291,6 +291,7 @@ fn build_composition_bar_shape(
         return shape;
     }
     let gap = 1.5f32;
+    let bar_radius = (h * 0.5).min(3.0);
     let peak = theme.stage_peak();
     let surf2 = theme.surface_2();
     let hatch = theme.hatch_stroke();
@@ -298,24 +299,34 @@ fn build_composition_bar_shape(
         Some(frac) => {
             let f = frac.clamp(0.0, 1.0);
             if f <= 0.01 {
-                return push_hatch_rect(shape, [0.0, 0.0, w, h], 1.5, surf2, hatch, 4.2);
+                return push_hatch_rect(shape, [0.0, 0.0, w, h], bar_radius, surf2, hatch, 4.2);
             }
             if f >= 0.99 {
-                return shape.rounded_rect([0.0, 0.0, w, h], 1.5, peak);
+                return shape.rounded_rect([0.0, 0.0, w, h], bar_radius, peak);
             }
-            let avail = (w - gap).max(2.0);
-            let heap_w = (avail * f).clamp(3.0, (avail - 3.0).max(3.0));
-            let native_x = (heap_w + gap).min(w);
-            let native_w = (w - native_x).max(0.0);
-            let s = shape.rounded_rect([0.0, 0.0, heap_w, h], 1.5, peak);
+            let avail = (w - gap).max(0.0);
+            let min_seg = 3.0f32.min(avail * 0.5);
+            let heap_w = (avail * f)
+                .clamp(min_seg, (avail - min_seg).max(min_seg))
+                .clamp(0.0, w);
+            let native_x = (heap_w + gap).clamp(0.0, w);
+            let native_w = (w - native_x).clamp(0.0, w);
+            let s = shape.rounded_rect([0.0, 0.0, heap_w, h], bar_radius, peak);
             if native_w > 0.5 {
-                push_hatch_rect(s, [native_x, 0.0, native_w, h], 1.5, surf2, hatch, 4.2)
+                push_hatch_rect(
+                    s,
+                    [native_x, 0.0, native_w, h],
+                    bar_radius,
+                    surf2,
+                    hatch,
+                    4.2,
+                )
             } else {
                 s
             }
         }
-        None if trimmed_heap => shape.rounded_rect([0.0, 0.0, w, h], 1.5, peak),
-        _ => push_hatch_rect(shape, [0.0, 0.0, w, h], 1.5, surf2, hatch, 4.2),
+        None if trimmed_heap => shape.rounded_rect([0.0, 0.0, w, h], bar_radius, peak),
+        _ => push_hatch_rect(shape, [0.0, 0.0, w, h], bar_radius, surf2, hatch, 4.2),
     }
 }
 
@@ -449,7 +460,6 @@ impl MemoryShapes {
             .w_full()
             .h(6.0)
             .radius(3.0)
-            .clip_rounded(3.0)
             .fill(bg)
             .shrink_by(0.0)
             .help(tip)

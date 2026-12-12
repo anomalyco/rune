@@ -98,9 +98,9 @@ pub(super) fn middle_union_with_occlude(
         max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32,
         check_max: s.suffix_occluders.is_empty(),
     };
-    if fallback == Area::Many && prefix_clip.is_none() {
+    if fallback == Area::Many {
         let (old_mid, new_mid) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
-        match primitive_clusters::try_cluster_middle(old_mid, new_mid, size, ctx.max_area, &s.suffix_occluders, &mut s.sub_scratch) {
+        match primitive_clusters::try_cluster_middle(old_mid, new_mid, size, prefix_clip, ctx.max_area, &s.suffix_occluders, &mut s.sub_scratch) {
             primitive_clusters::ClusterOutcome::Clustered(rects) => return Area::Rects(rects),
             primitive_clusters::ClusterOutcome::Many => return fallback,
             primitive_clusters::ClusterOutcome::Unsafe => return Area::All,

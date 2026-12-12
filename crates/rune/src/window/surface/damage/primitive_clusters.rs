@@ -1,54 +1,149 @@
-//! Bounded spatial clustering for dense plain-root primitive changes (`> MANY` instances).
+//! Bounded spatial clustering for dense primitive changes (`> MANY` instances).
 //!
-//! When dense charts or sparklines (`Shape`, `Kind::Triangle`, `Kind::Segment`, `Kind::Rect`)
-//! change more than `MANY` plain root primitives across disjoint screen regions (for example top
-//! dashboard cards and bottom process-table sparklines), folding the differing middle slice into a
-//! single bounding box can span more than `MOST` of the target and force a full-window redraw.
+//! When dense charts, sparklines, or perf dashboards (`Shape`, `Kind::Triangle`, `Kind::Segment`,
+//! `Kind::Rect`, plus mixed `Kind::Glyph` readouts) change more than `MANY` primitives across
+//! disjoint screen regions (for example a live performance overlay and a timeline indicator),
+//! folding the differing middle slice into a single bounding box can span more than `MOST` of the
+//! target and force a full-window redraw.
 //!
-//! This module runs only on the `Area::Many` middle-union fallback when no enclosing layer is open
-//! across `start`. It validates and bounds every changed old and new record directly into a fixed
-//! `8x8` stack grid under a strict work cap and merges clusters into at most `RECTS` strictly
-//! non-overlapping dirty rectangles. Any layer, effect, backdrop blur, unknown kind, non-finite
-//! geometry, work-cap overrun, or `> MOST` coverage fails closed cleanly.
+//! This module runs only on the `Area::Many` middle-union fallback after `prefix_layer_clip` has
+//! validated any open enclosing `Kind::Layer` scopes. It tracks an inline clip stack across
+//! balanced pointwise (`layer_is_in_place`) `Kind::Layer .. Kind::LayerEnd` markers, bins every
+//! changed old and new record into a fixed `8x8` stack grid under a strict work cap, and merges
+//! clusters into at most `RECTS` strictly non-overlapping dirty rectangles. Any non-pointwise
+//! layer (blur, rotation, custom shader, transform, filter), unbalanced or overflowing layer
+//! depth, effect, backdrop blur, unknown kind, non-finite geometry, work-cap overrun, or `> MOST`
+//! coverage fails closed cleanly.
 
 use crate::render::{Instance, Kind};
 
 use super::super::{MANY, RECTS};
-use super::{area_u64, bounds_from_quad, join, push_near};
+use super::{
+    area_u64, bounds_from_quad, clip_bounds, intersect_rect, join, layer_is_in_place, push_near,
+};
 
 /// Coarse spatial grid dimension (`GRID * GRID = 64` stack buckets; bounded `O(1)` merge).
 const GRID: usize = 8;
 /// Hard cap on total old + new middle-slice instances scanned before delegating to `middle_union`.
 const MAX_CLUSTER_INSTANCES: usize = 32_768;
+/// Maximum balanced `Kind::Layer` nesting depth tracked inline inside `try_cluster_middle`.
+const MAX_LAYER_DEPTH: usize = 8;
 
-/// Outcome of attempting to spatially cluster a `> MANY` plain-root middle slice.
+/// Outcome of attempting to spatially cluster a `> MANY` middle slice.
 pub(super) enum ClusterOutcome {
     /// Strictly non-overlapping dirty rectangles (`<= RECTS`) whose total area is `<= MOST`.
     Clustered(Vec<[u32; 4]>),
     /// Total dirty area exceeds `MOST` of the target; escalate directly to `Area::Many`.
     Many,
-    /// Encountered a non-local hazard (`Kind::Effect`, `Kind::BackdropBlur`, unknown kind, or
-    /// non-finite geometry); fail closed directly to `Area::All`.
+    /// Encountered a non-local hazard (non-pointwise `Kind::Layer`, `Kind::Effect`,
+    /// `Kind::BackdropBlur`, unknown kind, or non-finite geometry); fail closed directly to
+    /// `Area::All`.
     Unsafe,
-    /// Not eligible for plain-root dense-primitive clustering (layer marker, work-cap overrun, or
-    /// non-geometric bulk change); delegate cleanly to the existing `middle_union` path.
+    /// Not eligible for dense-primitive clustering (unbalanced or too-deep layer scope, work-cap
+    /// overrun, or non-geometric bulk change); delegate cleanly to the existing `middle_union`
+    /// path.
     Fallback,
 }
 
-enum PlainBounds {
-    Layer,
-    Unsafe,
+#[derive(Clone, Copy)]
+struct ClipStack {
+    prefix: Option<[u32; 4]>,
+    clips: [[u32; 4]; MAX_LAYER_DEPTH],
+    depth: usize,
+}
+
+impl ClipStack {
+    #[inline]
+    const fn new(prefix: Option<[u32; 4]>) -> Self {
+        Self {
+            prefix,
+            clips: [[0; 4]; MAX_LAYER_DEPTH],
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> Option<[u32; 4]> {
+        if self.depth > 0 {
+            Some(self.clips[self.depth - 1])
+        } else {
+            self.prefix
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, clip: [u32; 4]) -> Option<[u32; 4]> {
+        if self.depth >= MAX_LAYER_DEPTH {
+            return None;
+        }
+        let next = self
+            .active()
+            .map_or(clip, |p| intersect_rect(p, clip).unwrap_or([0; 4]));
+        self.clips[self.depth] = next;
+        self.depth += 1;
+        Some(next)
+    }
+
+    #[inline]
+    fn pop(&mut self) -> bool {
+        if self.depth == 0 {
+            return false;
+        }
+        self.depth -= 1;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BinCtx {
+    w2: u64,
+    h2: u64,
+    max_area: f32,
+    check_max: bool,
+}
+
+enum Step {
+    Layer(Option<[u32; 4]>),
+    LayerEnd,
     Plain { is_geom: bool, rect: Option<[u32; 4]> },
+    Fallback,
+    Unsafe,
 }
 
 #[inline]
-fn checked_plain_bounds(inst: &Instance, size: (u32, u32)) -> PlainBounds {
+fn step_instance(inst: &Instance, size: (u32, u32), stack: &mut ClipStack) -> Step {
     let Some(kind) = inst.kind() else {
-        return PlainBounds::Unsafe;
+        return Step::Unsafe;
     };
     let is_geom = match kind {
-        Kind::Layer | Kind::LayerEnd => return PlainBounds::Layer,
-        Kind::Effect | Kind::BackdropBlur => return PlainBounds::Unsafe,
+        Kind::Layer => {
+            if !layer_is_in_place(inst)
+                || !inst.rect.iter().all(|v| v.is_finite())
+                || !inst.clip.iter().all(|v| v.is_finite())
+            {
+                return Step::Unsafe;
+            }
+            let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() else {
+                return Step::Unsafe;
+            };
+            if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                return Step::Unsafe;
+            }
+            let Some(next_clip) = stack.push(clip_bounds(inst.clip, size)) else {
+                return Step::Fallback;
+            };
+            let rect = bounds_from_quad(x0, y0, x1, y1, inst.clip, size)
+                .and_then(|r| intersect_rect(r, next_clip));
+            return Step::Layer(rect);
+        }
+        Kind::LayerEnd => {
+            return if stack.pop() {
+                Step::LayerEnd
+            } else {
+                Step::Fallback
+            };
+        }
+        Kind::Effect | Kind::BackdropBlur => return Step::Unsafe,
         Kind::Rect
         | Kind::Segment
         | Kind::Triangle
@@ -58,44 +153,74 @@ fn checked_plain_bounds(inst: &Instance, size: (u32, u32)) -> PlainBounds {
         Kind::Shadow | Kind::Inset | Kind::Glyph | Kind::Image => false,
     };
     if !inst.rect.iter().all(|v| v.is_finite()) || !inst.clip.iter().all(|v| v.is_finite()) {
-        return PlainBounds::Unsafe;
+        return Step::Unsafe;
     }
     if matches!(kind, Kind::Rect | Kind::Shadow)
         && inst.uv[2] < 0.0
         && !inst.uv.iter().all(|v| v.is_finite())
     {
-        return PlainBounds::Unsafe;
+        return Step::Unsafe;
     }
     let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() else {
-        return PlainBounds::Unsafe;
+        return Step::Unsafe;
     };
     if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
-        return PlainBounds::Unsafe;
+        return Step::Unsafe;
     }
-    PlainBounds::Plain {
-        is_geom,
-        rect: bounds_from_quad(x0, y0, x1, y1, inst.clip, size),
-    }
+    let rect = bounds_from_quad(x0, y0, x1, y1, inst.clip, size)
+        .and_then(|r| stack.active().map_or(Some(r), |c| intersect_rect(r, c)));
+    Step::Plain { is_geom, rect }
 }
 
 #[inline]
 fn bin_rect(
     buckets: &mut [Option<[u32; 4]>; GRID * GRID],
     r: [u32; 4],
-    w2: u64,
-    h2: u64,
-    max_area: f32,
-    check_max: bool,
+    bin: BinCtx,
 ) -> bool {
-    let bx = (((u64::from(r[0]) + u64::from(r[2])) * GRID as u64) / w2).min((GRID - 1) as u64) as usize;
-    let by = (((u64::from(r[1]) + u64::from(r[3])) * GRID as u64) / h2).min((GRID - 1) as u64) as usize;
+    let bx = (((u64::from(r[0]) + u64::from(r[2])) * GRID as u64) / bin.w2)
+        .min((GRID - 1) as u64) as usize;
+    let by = (((u64::from(r[1]) + u64::from(r[3])) * GRID as u64) / bin.h2)
+        .min((GRID - 1) as u64) as usize;
     let slot = &mut buckets[by * GRID + bx];
     let next = slot.map_or(r, |b| join(b, r));
-    if check_max && area_u64(next) as f32 > max_area {
+    if bin.check_max && area_u64(next) as f32 > bin.max_area {
         return false;
     }
     *slot = Some(next);
     true
+}
+
+#[inline]
+fn apply_step(
+    step: Step,
+    buckets: &mut [Option<[u32; 4]>; GRID * GRID],
+    geom_count: &mut usize,
+    other_count: &mut usize,
+    bin: BinCtx,
+) -> Option<ClusterOutcome> {
+    match step {
+        Step::Layer(rect) => {
+            if let Some(r) = rect && !bin_rect(buckets, r, bin) {
+                return Some(ClusterOutcome::Many);
+            }
+            None
+        }
+        Step::LayerEnd => None,
+        Step::Plain { is_geom, rect } => {
+            if is_geom {
+                *geom_count += 1;
+            } else {
+                *other_count += 1;
+            }
+            if let Some(r) = rect && !bin_rect(buckets, r, bin) {
+                return Some(ClusterOutcome::Many);
+            }
+            None
+        }
+        Step::Fallback => Some(ClusterOutcome::Fallback),
+        Step::Unsafe => Some(ClusterOutcome::Unsafe),
+    }
 }
 
 #[inline]
@@ -125,15 +250,16 @@ fn collapse_overlaps(rects: &mut Vec<[u32; 4]>) {
     }
 }
 
-/// Attempts to cluster the differing plain-root middle slices `old_mid` and `new_mid` into at most
-/// `RECTS` strictly non-overlapping dirty rectangles whose total area stays within `max_area`.
+/// Attempts to cluster the differing middle slices `old_mid` and `new_mid` into at most `RECTS`
+/// strictly non-overlapping dirty rectangles whose total area stays within `max_area`.
 ///
-/// Caller must have already verified `fallback == Area::Many` and that no `Kind::Layer` remains
-/// open across `start` (`prefix_clip.is_none()`).
+/// Caller must have already verified `fallback == Area::Many` and validated any open enclosing
+/// prefix `Kind::Layer` scopes via `prefix_layer_clip`, passing their intersected `prefix_clip`.
 pub(super) fn try_cluster_middle(
     old_mid: &[Instance],
     new_mid: &[Instance],
     size: (u32, u32),
+    prefix_clip: Option<[u32; 4]>,
     max_area: f32,
     suffix_occluders: &[[u32; 4]],
     sub_scratch: &mut Vec<[u32; 4]>,
@@ -146,49 +272,73 @@ pub(super) fn try_cluster_middle(
     }
 
     let check_max = suffix_occluders.is_empty();
-    let (w2, h2) = (u64::from(size.0) * 2, u64::from(size.1) * 2);
+    let bin = BinCtx {
+        w2: u64::from(size.0) * 2,
+        h2: u64::from(size.1) * 2,
+        max_area,
+        check_max,
+    };
     let mut buckets: [Option<[u32; 4]>; GRID * GRID] = [None; GRID * GRID];
     let (mut geom_count, mut other_count) = (0usize, 0usize);
 
     if old_mid.len() == new_mid.len() {
+        let mut old_stack = ClipStack::new(prefix_clip);
+        let mut new_stack = ClipStack::new(prefix_clip);
+        let mut synced_depth = 0usize;
         for (o, n) in old_mid.iter().zip(new_mid) {
-            let (o_geom, o_rect) = match checked_plain_bounds(o, size) {
-                PlainBounds::Layer => return ClusterOutcome::Fallback,
-                PlainBounds::Unsafe => return ClusterOutcome::Unsafe,
-                PlainBounds::Plain { is_geom, rect } => (is_geom, rect),
-            };
-            if bytemuck::bytes_of(o) == bytemuck::bytes_of(n) {
+            if old_stack.depth == synced_depth
+                && new_stack.depth == synced_depth
+                && bytemuck::bytes_of(o) == bytemuck::bytes_of(n)
+            {
+                match step_instance(o, size, &mut old_stack) {
+                    Step::Layer(_) => {
+                        new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
+                        new_stack.depth += 1;
+                        synced_depth += 1;
+                    }
+                    Step::LayerEnd => {
+                        new_stack.pop();
+                        synced_depth -= 1;
+                    }
+                    Step::Plain { .. } => {}
+                    Step::Fallback => return ClusterOutcome::Fallback,
+                    Step::Unsafe => return ClusterOutcome::Unsafe,
+                }
                 continue;
             }
-            let (n_geom, n_rect) = match checked_plain_bounds(n, size) {
-                PlainBounds::Layer => return ClusterOutcome::Fallback,
-                PlainBounds::Unsafe => return ClusterOutcome::Unsafe,
-                PlainBounds::Plain { is_geom, rect } => (is_geom, rect),
-            };
-            if o_geom { geom_count += 1; } else { other_count += 1; }
-            if n_geom { geom_count += 1; } else { other_count += 1; }
-            if let Some(r) = o_rect && !bin_rect(&mut buckets, r, w2, h2, max_area, check_max) {
-                return ClusterOutcome::Many;
+            let o_step = step_instance(o, size, &mut old_stack);
+            synced_depth = synced_depth.min(old_stack.depth);
+            if let Some(stop) = apply_step(o_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                return stop;
             }
-            if let Some(r) = n_rect && !bin_rect(&mut buckets, r, w2, h2, max_area, check_max) {
-                return ClusterOutcome::Many;
+            let n_step = step_instance(n, size, &mut new_stack);
+            synced_depth = synced_depth.min(new_stack.depth);
+            if let Some(stop) = apply_step(n_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                return stop;
             }
         }
+        if old_stack.depth != 0 || new_stack.depth != 0 {
+            return ClusterOutcome::Fallback;
+        }
     } else {
-        for inst in old_mid.iter().chain(new_mid) {
-            let (is_geom, rect) = match checked_plain_bounds(inst, size) {
-                PlainBounds::Layer => return ClusterOutcome::Fallback,
-                PlainBounds::Unsafe => return ClusterOutcome::Unsafe,
-                PlainBounds::Plain { is_geom, rect } => (is_geom, rect),
-            };
-            if is_geom { geom_count += 1; } else { other_count += 1; }
-            if let Some(r) = rect && !bin_rect(&mut buckets, r, w2, h2, max_area, check_max) {
-                return ClusterOutcome::Many;
+        for slice in [old_mid, new_mid] {
+            let mut stack = ClipStack::new(prefix_clip);
+            for inst in slice {
+                let step = step_instance(inst, size, &mut stack);
+                if let Some(stop) = apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                    return stop;
+                }
+            }
+            if stack.depth != 0 {
+                return ClusterOutcome::Fallback;
             }
         }
     }
 
-    if !(geom_count > MANY / 2 || (geom_count > 0 && geom_count >= other_count)) {
+    if !(geom_count > MANY / 4
+        || (geom_count > 0 && geom_count >= other_count)
+        || (geom_count >= 16 && geom_count.saturating_mul(8) >= other_count))
+    {
         return ClusterOutcome::Fallback;
     }
 
@@ -209,7 +359,9 @@ pub(super) fn try_cluster_middle(
             let area_a = area_u64(rects[a]);
             for b in a + 1..rects.len() {
                 let union_area = area_u64(join(rects[a], rects[b]));
-                let waste = union_area.saturating_sub(area_a).saturating_sub(area_u64(rects[b]));
+                let waste = union_area
+                    .saturating_sub(area_a)
+                    .saturating_sub(area_u64(rects[b]));
                 if (waste, union_area) < (best.0, best.1) {
                     best = (waste, union_area, a, b);
                     if waste == 0 {

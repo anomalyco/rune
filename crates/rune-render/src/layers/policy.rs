@@ -85,10 +85,72 @@ pub const fn default_cache_budget_for_bpp(bpp: u64) -> u64 {
     (DEFAULT_CACHE_BUDGET / BUDGET_REF_BPP).saturating_mul(bpp)
 }
 
+/// Spare layer target pool ceiling at 8 B/px on integrated GPUs (`DeviceType::IntegratedGpu`:
+/// `4 MiB` at 8 B/px HDR, `2 MiB` at 4 B/px SDR via [`SparePolicy::max_bytes_for_bpp`]).
+pub const IGPU_SPARE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum spare layer targets kept on integrated GPUs (`DeviceType::IntegratedGpu`).
+pub const IGPU_MAX_SPARE_TARGETS: usize = 6;
+/// Drawn frames before excess spares above `WARM_SPARE_TARGETS` are trimmed on integrated GPUs
+/// (`16` frames instead of waiting `120` drawn frames).
+pub const IGPU_EXCESS_SPARE_GRACE_FRAMES: u64 = 16;
+
 /// Scales [`SPARE_BYTES`] proportionally to `bpp` (8 MiB at 4 B/px SDR, 16 MiB at 8 B/px HDR).
 #[inline]
 pub const fn spare_bytes_for_bpp(bpp: u64) -> u64 {
     (SPARE_BYTES / BUDGET_REF_BPP).saturating_mul(bpp)
+}
+
+/// Device-tier spare layer pool retention policy (`DeviceType::IntegratedGpu` vs discrete/other).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparePolicy {
+    /// Maximum parked spare targets kept in [`Layers::spare`].
+    pub max_targets: usize,
+    /// Reference spare pool byte ceiling at [`BUDGET_REF_BPP`] (`8 B/px`).
+    pub max_bytes_at_ref_bpp: u64,
+    /// Drawn frames before spares exceeding `WARM_SPARE_TARGETS` are trimmed on frame cadence
+    /// (`None` uses only the standard `SPARE_TRIM_GRACE_FRAMES` expiry).
+    pub excess_trim_grace_frames: Option<u64>,
+}
+
+impl SparePolicy {
+    /// Standard policy for discrete GPUs and non-integrated adapters.
+    pub const STANDARD: Self = Self {
+        max_targets: MAX_SPARE_TARGETS,
+        max_bytes_at_ref_bpp: SPARE_BYTES,
+        excess_trim_grace_frames: None,
+    };
+
+    /// Tighter retention policy for integrated GPUs (`DeviceType::IntegratedGpu`): caps spares to
+    /// `6` targets / `2 MiB` (at 4 B/px SDR; `4 MiB` at 8 B/px HDR) and trims spares above
+    /// `WARM_SPARE_TARGETS` (`4`) after `16` drawn frames.
+    pub const INTEGRATED_GPU: Self = Self {
+        max_targets: IGPU_MAX_SPARE_TARGETS,
+        max_bytes_at_ref_bpp: IGPU_SPARE_BYTES,
+        excess_trim_grace_frames: Some(IGPU_EXCESS_SPARE_GRACE_FRAMES),
+    };
+
+    /// Selects the spare retention policy for `device_type`.
+    #[inline]
+    pub const fn for_device_type(device_type: wgpu::DeviceType) -> Self {
+        match device_type {
+            wgpu::DeviceType::IntegratedGpu => Self::INTEGRATED_GPU,
+            _ => Self::STANDARD,
+        }
+    }
+
+    /// Scales [`Self::max_bytes_at_ref_bpp`] proportionally to `bpp` (`2 MiB` at 4 B/px SDR and
+    /// `4 MiB` at 8 B/px HDR on integrated GPUs; `8 MiB` / `16 MiB` on discrete GPUs).
+    #[inline]
+    pub const fn max_bytes_for_bpp(self, bpp: u64) -> u64 {
+        (self.max_bytes_at_ref_bpp / BUDGET_REF_BPP).saturating_mul(bpp)
+    }
+}
+
+impl Default for SparePolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::STANDARD
+    }
 }
 
 /// Whether `Layers::cache_budget` tracks the format-scaled default or a caller override.
