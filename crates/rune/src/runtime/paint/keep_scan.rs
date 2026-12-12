@@ -160,6 +160,7 @@ pub(super) struct ScanCtx {
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
     has_row_mask: bool,
+    has_reveals: bool,
     has_loops: bool,
     has_active_growth: bool,
     has_active_rigid: bool,
@@ -169,9 +170,9 @@ pub(super) struct ScanCtx {
 }
 
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
-/// `keep_begin`'s `0..n` walk — covering collapsed caret-browse focus, fading reveals, settling
-/// static scales, retreating shadows, held sticky headers, and fold headers — and builds
-/// [`ScanCtx`] for the remaining dense per-node checks.
+/// `keep_begin`'s `0..n` walk — covering collapsed caret-browse focus, settling static scales,
+/// retreating shadows, held sticky headers, and fold headers — and builds [`ScanCtx`] for the
+/// remaining per-node checks.
 pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     let n = rt.tree.nodes.len();
     let collapsed_caret = rt
@@ -186,18 +187,6 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
         && fi < n
     {
         rt.paint.keep.scan_flags[fi] |= SCAN_DYNAMIC_EXCL;
-    }
-    if !rt.motion.reveals_is_empty() {
-        let node_index = &rt.tree.node_index;
-        let scan_flags = &mut rt.paint.keep.scan_flags;
-        for (&id, phase) in rt.motion.reveals_map() {
-            if phase.fading()
-                && let Some(&i) = node_index.get(&id)
-                && i < n
-            {
-                scan_flags[i] |= SCAN_DYNAMIC_EXCL;
-            }
-        }
     }
     if !rt.paint.static_scales.is_empty() {
         let node_index = &rt.tree.node_index;
@@ -252,6 +241,7 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     let has_dissolve = rt.tree.has_dissolve;
     let has_modal = rt.active_modal().is_some();
     let has_versioned_shape = rt.tree.has_versioned_shapes();
+    let has_reveals = !rt.motion.reveals_is_empty();
     let has_loops = !rt.motion.loops_is_empty();
     let has_active_growth = rt.motion.has_active_growth;
     let has_active_rigid = rt.paint.pixel_snap.has_any_active_rigid();
@@ -270,14 +260,19 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
             h.write_u8(1 << 1);
             h.finish()
         });
-    let any_per_node_dynamic =
-        has_row_mask || has_loops || has_active_growth || has_active_rigid || has_exits;
+    let any_per_node_dynamic = has_row_mask
+        || has_reveals
+        || has_loops
+        || has_active_growth
+        || has_active_rigid
+        || has_exits;
     ScanCtx {
         has_dissolve,
         has_modal,
         has_versioned_shape,
         passive_shape_mode: rt.paint.passive_shape_mode,
         has_row_mask,
+        has_reveals,
         has_loops,
         has_active_growth,
         has_active_rigid,
@@ -381,8 +376,13 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     if ctx.has_row_mask && rt.paint.row_mask_at(i) >= 0.0 {
         return false;
     }
-    if ctx.has_loops && rt.motion.has_loop(rt.tree.nodes[i].id) {
-        return false;
+    if ctx.has_reveals || ctx.has_loops {
+        let id = rt.tree.nodes[i].id;
+        if (ctx.has_reveals && rt.motion.reveal_fading(id))
+            || (ctx.has_loops && rt.motion.has_loop(id))
+        {
+            return false;
+        }
     }
     if (ctx.has_active_growth || ctx.has_active_rigid)
         && rt.tree.nodes[i].growth.is_some()

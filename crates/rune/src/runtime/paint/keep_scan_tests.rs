@@ -816,13 +816,17 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
         *f &= SCAN_FITS;
     }
     let ctx = super::prepare_scan_ctx(copy.core_mut());
-    for &excluded in &[r0, r1, r2, r3, r4] {
+    for &excluded in &[r1, r2, r3, r4] {
         assert_ne!(
             copy.core().paint.keep.scan_flags[excluded] & SCAN_DYNAMIC_EXCL,
             0,
             "node {excluded} must be pre-marked with SCAN_DYNAMIC_EXCL"
         );
     }
+    assert!(
+        !super::own_and_dynamic(copy.core(), &ctx, r0).1,
+        "fading reveal node r0 must be excluded by own_and_dynamic"
+    );
     assert_eq!(
         copy.core().paint.keep.scan_flags[r5] & SCAN_DYNAMIC_EXCL,
         0,
