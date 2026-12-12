@@ -401,11 +401,11 @@ fn received_launch(source: NodeId, receiver: NodeId) -> Launches {
 }
 
 /// The visible rects of the flight's bubble and the receiving editor.
-fn seen(bubble: [f32; 4], editor: [f32; 4]) -> impl Fn(NodeId) -> Option<[f32; 4]> {
+fn seen(bubble: [f32; 4], editor: [f32; 4]) -> impl Fn(NodeId) -> VisibleRect {
     move |id| match id {
-        NodeId(10) => Some(bubble),
-        NodeId(2) => Some(editor),
-        _ => None,
+        NodeId(10) => VisibleRect::Rect(bubble),
+        NodeId(2) => VisibleRect::Rect(editor),
+        _ => VisibleRect::Missing,
     }
 }
 
@@ -422,14 +422,15 @@ fn the_receiver_clears_only_once_the_presented_bubble_is_disjoint_by_four_points
     let (source, receiver) = (NodeId(1), NodeId(2));
     let mut launches = received_launch(source, receiver);
     let bubble = [0.0, 0.0, 100.0, 40.0];
+    let mounted = |id| id == receiver;
     // The bubble still overlaps the editor: the placeholder stays hidden.
-    launches.update_placeholder_clearance(seen(bubble, [0.0, 30.0, 100.0, 70.0]), 0.10);
+    launches.update_placeholder_clearance(seen(bubble, [0.0, 30.0, 100.0, 70.0]), mounted, 0.10);
     assert!(launches.recent_sources[0].cleared_at.is_none(), "overlap holds the placeholder");
     // Three points of air is not four: the bubble has not really cleared it.
-    launches.update_placeholder_clearance(seen(bubble, [0.0, 43.0, 100.0, 83.0]), 0.11);
+    launches.update_placeholder_clearance(seen(bubble, [0.0, 43.0, 100.0, 83.0]), mounted, 0.11);
     assert!(launches.recent_sources[0].cleared_at.is_none(), "3 pt gap is still too close");
     // Exactly four points of clearance, presented: now it may return.
-    launches.update_placeholder_clearance(seen(bubble, [0.0, 44.0, 100.0, 84.0]), 0.12);
+    launches.update_placeholder_clearance(seen(bubble, [0.0, 44.0, 100.0, 84.0]), mounted, 0.12);
     let cleared = launches.recent_sources[0].cleared_at.expect("a disjoint presented frame releases");
     assert_eq!(cleared, 0.12, "the 80 ms minimum has already passed");
     assert!(launches.placeholder_alpha(receiver, 0.12, false) < 0.001, "the fade starts at zero");
@@ -443,19 +444,66 @@ fn the_receiver_clears_only_once_the_presented_bubble_is_disjoint_by_four_points
 fn missing_geometry_keeps_the_placeholder_hidden_until_landing() {
     let (source, receiver) = (NodeId(1), NodeId(2));
     let mut launches = received_launch(source, receiver);
+    let mounted = |id| id == receiver;
     // The receiver has not presented and then the bubble has not either: neither proves a
     // clear frame, so the placeholder waits rather than flashing under the text.
-    launches.update_placeholder_clearance(seen([0.0, 0.0, 100.0, 40.0], [0.0, 0.0, 0.0, 0.0]), 5.0);
+    launches.update_placeholder_clearance(
+        |id| if id == NodeId(10) { VisibleRect::Rect([0.0, 0.0, 100.0, 40.0]) } else { VisibleRect::Missing },
+        mounted,
+        5.0,
+    );
     assert!(launches.recent_sources[0].cleared_at.is_none());
     assert_eq!(launches.placeholder_alpha(receiver, 5.0, false), 0.0);
-    launches.update_placeholder_clearance(|id| (id == receiver).then_some([0.0, 200.0, 100.0, 240.0]), 5.1);
+    launches.update_placeholder_clearance(
+        |id| if id == receiver { VisibleRect::Rect([0.0, 200.0, 100.0, 240.0]) } else { VisibleRect::Missing },
+        mounted,
+        5.1,
+    );
     assert!(launches.recent_sources[0].cleared_at.is_none(), "no bubble rect yet");
     assert_eq!(launches.placeholder_alpha(receiver, 5.1, false), 0.0);
     // It lands: no launch owns it, and the visible receiver clears on this pass.
     launches.keep(&[], false);
-    launches.update_placeholder_clearance(|id| (id == receiver).then_some([0.0, 200.0, 100.0, 240.0]), 5.2);
+    launches.update_placeholder_clearance(
+        |id| if id == receiver { VisibleRect::Rect([0.0, 200.0, 100.0, 240.0]) } else { VisibleRect::Missing },
+        mounted,
+        5.2,
+    );
     assert_eq!(launches.recent_sources[0].cleared_at, Some(5.2), "landing releases it");
     assert_eq!(launches.placeholder_alpha(receiver, 5.33, false), 1.0);
+}
+
+#[test]
+fn clipped_out_geometry_counts_as_disjoint_and_keeps_mounted_receiver_live() {
+    let (source, receiver) = (NodeId(1), NodeId(2));
+    let mut launches = received_launch(source, receiver);
+    let mounted = |id| id == receiver;
+    // Disjoint visible rects start the 120 ms return.
+    launches.update_placeholder_clearance(seen([0.0, 20.0, 100.0, 60.0], [0.0, 120.0, 100.0, 160.0]), mounted, 0.12);
+    assert_eq!(launches.recent_sources[0].cleared_at, Some(0.12));
+    let a1 = launches.placeholder_alpha(receiver, 0.18, false);
+    assert!(a1 > 0.0 && a1 < 1.0);
+    // The still-airborne bubble now clips completely behind a sticky header (`ClippedOut`):
+    // zero visible pixels are disjoint, so `cleared_at` never resets and alpha keeps rising.
+    launches.update_placeholder_clearance(
+        |id| match id {
+            NodeId(10) => VisibleRect::ClippedOut,
+            NodeId(2) => VisibleRect::Rect([0.0, 120.0, 100.0, 160.0]),
+            _ => VisibleRect::Missing,
+        },
+        mounted,
+        0.20,
+    );
+    assert_eq!(launches.recent_sources[0].cleared_at, Some(0.12), "ClippedOut bubble never wipes cleared_at");
+    let a2 = launches.placeholder_alpha(receiver, 0.20, false);
+    assert!(a2 > a1, "placeholder fade continues smoothly ({a1} -> {a2}) without snapping back to 0");
+
+    // Once the flight lands, a mounted receiver that happens to be clipped out stays live
+    // through its remaining fade window instead of looking unmounted.
+    launches.keep(&[], false);
+    launches.update_placeholder_clearance(|_| VisibleRect::ClippedOut, mounted, 0.21);
+    assert_eq!(launches.recent_sources.len(), 1, "mounted clipped-out receiver stays live mid-fade");
+    launches.update_placeholder_clearance(|_| VisibleRect::ClippedOut, mounted, 0.25);
+    assert!(launches.recent_sources.is_empty(), "evicted cleanly once the 120 ms fade completes");
 }
 
 #[test]
@@ -481,11 +529,15 @@ fn a_receiver_that_left_the_tree_or_rolled_back_drops_its_binding() {
     // A flight still in the air keeps the binding while its receiver is gone, and drops it once
     // there is nothing left to receive on landing.
     let mut launches = received_launch(source, receiver);
-    launches.update_placeholder_clearance(|id| (id == NodeId(10)).then_some([0.0, 0.0, 100.0, 40.0]), 1.0);
+    launches.update_placeholder_clearance(
+        |id| if id == NodeId(10) { VisibleRect::Rect([0.0, 0.0, 100.0, 40.0]) } else { VisibleRect::Missing },
+        |_| false,
+        1.0,
+    );
     assert_eq!(launches.recent_sources.len(), 1, "the flight still owns it");
     assert_eq!(launches.placeholder_alpha(receiver, 1.0, false), 0.0);
     launches.keep(&[], false);
-    launches.update_placeholder_clearance(|_| None, 1.1);
+    launches.update_placeholder_clearance(|_| VisibleRect::Missing, |_| false, 1.1);
     assert!(launches.recent_sources.is_empty(), "a binding whose receiver left is dropped");
 
     // A rolled-back launch that never took off leaves no guard behind.
@@ -493,7 +545,7 @@ fn a_receiver_that_left_the_tree_or_rolled_back_drops_its_binding() {
     launches.wait(source, "nowhere".into(), [0.0; 2], None, [0.0; 4], None, false);
     let asked = mounts(&mut launches);
     launches.miss(asked[0].0, "target_not_found", false);
-    launches.update_placeholder_clearance(|_| None, 1.0);
+    launches.update_placeholder_clearance(|_| VisibleRect::Missing, |_| false, 1.0);
     assert!(launches.recent_sources.is_empty());
 }
 
@@ -501,16 +553,17 @@ fn a_receiver_that_left_the_tree_or_rolled_back_drops_its_binding() {
 fn a_retarget_that_overlaps_the_receiver_again_resets_clearance_to_zero() {
     let (source, receiver) = (NodeId(1), NodeId(2));
     let mut launches = received_launch(source, receiver);
+    let mounted = |id| id == receiver;
     // Disjoint presented frame starts the 120 ms return.
-    launches.update_placeholder_clearance(seen([0.0, 0.0, 100.0, 40.0], [0.0, 44.0, 100.0, 84.0]), 0.12);
+    launches.update_placeholder_clearance(seen([0.0, 0.0, 100.0, 40.0], [0.0, 44.0, 100.0, 84.0]), mounted, 0.12);
     assert_eq!(launches.recent_sources[0].cleared_at, Some(0.12));
     assert!(launches.placeholder_alpha(receiver, 0.16, false) > 0.0);
     // Mid-flight retarget brings the still-airborne bubble back within 4 pt of the editor.
-    launches.update_placeholder_clearance(seen([0.0, 20.0, 100.0, 60.0], [0.0, 62.0, 100.0, 102.0]), 0.17);
+    launches.update_placeholder_clearance(seen([0.0, 20.0, 100.0, 60.0], [0.0, 62.0, 100.0, 102.0]), mounted, 0.17);
     assert!(launches.recent_sources[0].cleared_at.is_none(), "re-overlap clears the stamp");
     assert_eq!(launches.placeholder_alpha(receiver, 0.17, false), 0.0, "alpha snaps back to 0 while overlapping");
     // Once it clears by 4 pt again, the 120 ms smoothstep restarts cleanly from 0.
-    launches.update_placeholder_clearance(seen([0.0, 0.0, 100.0, 40.0], [0.0, 44.0, 100.0, 84.0]), 0.20);
+    launches.update_placeholder_clearance(seen([0.0, 0.0, 100.0, 40.0], [0.0, 44.0, 100.0, 84.0]), mounted, 0.20);
     assert_eq!(launches.recent_sources[0].cleared_at, Some(0.20));
     assert!(launches.placeholder_alpha(receiver, 0.20, false) < 0.001);
     assert_eq!(launches.placeholder_alpha(receiver, 0.33, false), 1.0);

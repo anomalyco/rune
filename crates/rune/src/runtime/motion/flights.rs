@@ -1,7 +1,7 @@
 //! Elements that fly to their place on one screen path: `El::matched` pairs and `Tx::launch`.
 
 pub(crate) use super::launches::LaunchTraceEvent;
-pub(in crate::runtime) use super::launches::Launches;
+pub(in crate::runtime) use super::launches::{Launches, VisibleRect};
 use super::launches::{Airborne, LaunchEffect, LaunchPhase, Launched};
 use super::*;
 
@@ -111,32 +111,31 @@ impl tracks::MotionState {
         // transition (a crossfade in place) and with the parents it leaves or enters with.
         if instant || tx.commit.lands() || reduced_motion { return; }
         // While both trees are available, a pending input launch whose source left with a paired
-        // ancestor moves its placeholder receiver to the arriving input; the binding itself commits
-        // only at `launched_from` (takeoff).
-        if self.launches.pending() {
-            let mut pairs = Vec::new();
-            for (key, from) in &old {
-                if let Some(&(i, true, _)) = by_id.get(&**key) {
-                    let to = nodes[i].id;
-                    let is_exiting = matches!(scene.phase(*from), Some(PresencePhase::Exiting { .. }));
-                    if *from != to && !tree.node_index.contains_key(from) && scene.contains(*from) && !is_exiting {
-                        pairs.push((*from, i));
-                    }
+        // element moves its placeholder receiver to the arriving input (committing at takeoff), and
+        // an already-airborne launch whose bubble stays live carries its guard across card re-matches.
+        if self.launches.pending() || self.launches.has_live_airborne_source(&tree.node_index) {
+            let pairs: Vec<(NodeId, usize)> = old
+                .iter()
+                .filter_map(|(key, from)| {
+                    matched_arrival_index(&by_id, key, *from, nodes, tree, scene).map(|i| (*from, i))
+                })
+                .collect();
+            if !pairs.is_empty() {
+                for source in self.launches.waiting_sources() {
+                    let receiver = placeholder_receiver(tree, nodes, &pairs, source);
+                    self.launches.set_waiting_receiver(source, receiver);
                 }
-            }
-            for source in self.launches.waiting_sources() {
-                let receiver = placeholder_receiver(tree, nodes, &pairs, source);
-                self.launches.set_waiting_receiver(source, receiver);
+                self.launches.rebind_recent_receivers(&tree.node_index, |receiver| {
+                    placeholder_receiver(tree, nodes, &pairs, receiver)
+                });
             }
         }
         let mut old_index: Option<HashMap<NodeId, usize>> = None;
         let mut built_index: Option<HashMap<NodeId, usize>> = None;
         // Descendants first: matching an element unmounts its old subtree, matched ones included.
         for (key, from) in old.into_iter().rev() {
-            let Some(&(i, true, _)) = by_id.get(&*key) else { continue };
+            let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) else { continue };
             let to = nodes[i].id;
-            let is_exiting = matches!(scene.phase(from), Some(PresencePhase::Exiting { .. }));
-            if from == to || tree.node_index.contains_key(&from) || !scene.contains(from) || is_exiting { continue; }
             let index = old_index.get_or_insert_with(|| tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect());
             let Some(&from_i) = index.get(&from) else { continue };
             // Scroll offsets and ancestor zoom live outside the scene: start where `from` was seen
@@ -579,40 +578,69 @@ impl RuntimeCore {
     }
 
     /// Visible screen rect `[l, t, r, b]` (logical points) of live node `id` after a paint pass,
-    /// clipped to the bounds it actually painted under, or `None` when exiting or unrendered.
-    pub(in crate::runtime) fn visible_node_rect(&self, id: NodeId) -> Option<[f32; 4]> {
-        let &i = self.tree.node_index.get(&id)?;
-        if !self.motion.launches().flying(id) && self.subtree_exiting(i) {
-            return None;
+    /// distinguishing missing/unpainted geometry from a painted box clipped to zero visible area.
+    pub(in crate::runtime) fn visible_node_rect(&self, id: NodeId) -> VisibleRect {
+        if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
+            return VisibleRect::Missing;
         }
-        let raw = *self.paint.drawn.get(i)?;
+        let Some(&i) = self.tree.node_index.get(&id) else { return VisibleRect::Missing };
+        if !self.motion.launches().flying(id) && self.subtree_exiting(i) {
+            return VisibleRect::Missing;
+        }
+        let Some(&raw) = self.paint.drawn.get(i) else { return VisibleRect::Missing };
         if raw[2] <= 0.0 || raw[3] <= 0.0 {
-            return None;
+            return VisibleRect::Missing;
         }
         let rect = self.offset_xywh_for_presented(i, raw);
         let s = self.env.scale.max(1e-6);
         let clip = self.presented_node_clip_px(i, rect[1]);
         let [l, t] = [rect[0].max(clip[0] / s), rect[1].max(clip[1] / s)];
         let [rr, bb] = [(rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s)];
-        (rr > l && bb > t).then_some([l, t, rr, bb])
+        if rr > l && bb > t { VisibleRect::Rect([l, t, rr, bb]) } else { VisibleRect::ClippedOut }
+    }
+
+    pub(in crate::runtime) fn receiver_mounted(&self, id: NodeId) -> bool {
+        self.tree.node_index.get(&id).is_some_and(|&i| !self.subtree_exiting(i))
     }
 
     pub(in crate::runtime) fn step_placeholder_clearance(&mut self) {
         if !self.motion.launches().has_recent_sources() {
             return;
         }
+        if self.reduced_motion {
+            self.motion.launches_mut().clear_recent_sources();
+            return;
+        }
         let mut recent = self.motion.launches_mut().take_recent_sources();
-        self.motion
-            .launches()
-            .step_recent_sources(&mut recent, |id| self.visible_node_rect(id), self.t);
+        self.motion.launches().step_recent_sources(
+            &mut recent,
+            |id| self.visible_node_rect(id),
+            |id| self.receiver_mounted(id),
+            self.t,
+        );
         self.motion.launches_mut().restore_recent_sources(recent);
     }
 }
 
+fn matched_arrival_index(
+    by_id: &HashMap<&str, (usize, bool, &Rc<str>)>,
+    key: &str,
+    from: NodeId,
+    nodes: &[Node],
+    tree: &types::TreeState,
+    scene: &Scene,
+) -> Option<usize> {
+    let Some(&(i, true, _)) = by_id.get(key) else { return None };
+    let is_exiting = matches!(scene.phase(from), Some(PresencePhase::Exiting { .. }));
+    (from != nodes[i].id && !tree.node_index.contains_key(&from) && scene.contains(from) && !is_exiting)
+        .then_some(i)
+}
+
 /// The editor whose placeholder must wait for an input launch from `source`: `source` itself
 /// while it stays mounted, else the one empty input holding the same relative keyed path under
-/// the nearest paired ancestor that carried the input across (the card it was drawn in). Scoped
-/// strictly to that ancestor's subtree so a leaf key shared by an unrelated editor elsewhere
+/// the nearest paired element that carried it across (including direct `El::matched` on the
+/// input). Scoped strictly to that paired subtree—and, after climbing past an inert childless
+/// flight anchor, to that anchor's host container—so a shared leaf key or outer matched shell
 /// never receives the guard.
 fn placeholder_receiver(
     tree: &types::TreeState,
@@ -620,32 +648,37 @@ fn placeholder_receiver(
     pairs: &[(NodeId, usize)],
     source: NodeId,
 ) -> NodeId {
-    if pairs.is_empty()
-        || tree
-            .node_index
-            .get(&source)
-            .is_some_and(|&i| nodes.get(i).is_some_and(|n| n.id == source))
-        || nodes.iter().any(|n| n.id == source)
-    {
+    if pairs.is_empty() || tree.node_index.contains_key(&source) {
         return source;
     }
     let Some(si) = tree.nodes.iter().position(|n| n.id == source) else { return source };
     if tree.nodes[si].input.is_none() {
         return source;
     }
-    let mut ancestor = tree.nodes[si].parent();
+    let mut anchor_host: Option<usize> = None;
+    let mut ancestor = Some(si);
     while let Some(p) = ancestor {
         let old = &tree.nodes[p];
         let Some(&(_, ni)) = pairs.iter().find(|&&(from, _)| from == old.id) else {
             ancestor = old.parent();
             continue;
         };
+        if let Some(host) = anchor_host
+            && ni != host
+            && !is_descendant(nodes, ni, host)
+            && !is_descendant(nodes, host, ni)
+        {
+            return source;
+        }
         let rel = keyed_path(&tree.nodes, p, si);
         let mut matched_input = None;
         let mut ambiguous = false;
-        for j in (ni + 1)..nodes.len() {
-            if !is_descendant(nodes, ni, j) {
+        for j in ni..nodes.len() {
+            if j > ni && !is_descendant(nodes, ni, j) {
                 break;
+            }
+            if anchor_host.is_some_and(|host| j != host && !is_descendant(nodes, host, j)) {
+                continue;
             }
             if nodes[j].input.is_none() || keyed_path(nodes, ni, j) != rel {
                 continue;
@@ -667,11 +700,15 @@ fn placeholder_receiver(
                 source
             };
         }
-        // Only climb past an inert childless anchor (`{card}/editor` -> `editor-flight-anchor`);
-        // never climb out of a real paired container into an outer matched shell.
-        if nodes.get(ni + 1).is_some_and(|c| c.parent() == Some(ni)) {
+        // Only climb past an inert childless flight anchor (`{card}/editor` ->
+        // `editor-flight-anchor`), locking any outer match to that anchor's host container;
+        // never climb out of a real paired card (even when empty) into an outer matched shell.
+        let has_children = nodes.get(ni + 1).is_some_and(|c| c.parent() == Some(ni));
+        if anchor_host.is_some() || !nodes[ni].inert() || has_children {
             return source;
         }
+        let Some(host) = nodes[ni].parent() else { return source };
+        anchor_host = Some(host);
         ancestor = old.parent();
     }
     source

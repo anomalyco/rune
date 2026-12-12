@@ -26,6 +26,39 @@ pub(crate) struct LaunchTraceEvent {
     pub reason: Option<&'static str>,
 }
 
+impl LaunchTraceEvent {
+    pub(super) fn miss(target: String, reason: &'static str) -> Self {
+        Self { ev: "miss", target, from: None, from_clip: None, start: None, to: None, reason: Some(reason) }
+    }
+
+    fn land(target: String) -> Self {
+        Self { ev: "land", target, from: None, from_clip: None, start: None, to: None, reason: None }
+    }
+
+    fn ask(target: String, from: [f32; 2], from_clip: Option<[f32; 4]>) -> Self {
+        Self { ev: "ask", target, from: Some(from), from_clip, start: None, to: None, reason: None }
+    }
+}
+
+/// Presented visibility of a node after a paint pass, separating missing/unpainted geometry
+/// (fail-closed) from a painted box clipped to zero visible area (disjoint).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) enum VisibleRect {
+    Missing,
+    ClippedOut,
+    Rect([f32; 4]),
+}
+
+impl VisibleRect {
+    #[cfg(test)]
+    pub(in crate::runtime) fn rect(self) -> Option<[f32; 4]> {
+        match self {
+            Self::Rect(r) => Some(r),
+            Self::Missing | Self::ClippedOut => None,
+        }
+    }
+}
+
 /// Placeholder fade state for the editor that receives launched text: stays at alpha 0 while
 /// a launch from `source` still intersects the receiving editor's visible box, then fades in.
 ///
@@ -273,6 +306,39 @@ impl Launches {
         }
     }
 
+    /// Whether any active placeholder guard belongs to an airborne launch whose bubble is still
+    /// mounted in `node_index`, so a mid-flight card re-match can carry its receiver along.
+    pub(super) fn has_live_airborne_source(&self, node_index: &NodeIndex) -> bool {
+        !self.recent_sources.is_empty()
+            && self.recent_sources.iter().any(|e| self.has_live_airborne_from(e.source, node_index))
+    }
+
+    fn has_live_airborne_from(&self, source: NodeId, node_index: &NodeIndex) -> bool {
+        self.launches.iter().any(|l| {
+            matches!(&l.phase, LaunchPhase::Airborne(Airborne::Launched(f)) if f.source == source && node_index.contains_key(&f.id))
+        })
+    }
+
+    /// Re-binds active placeholder guards when a paired card re-matches mid-flight while its
+    /// launched bubble is still live in `node_index`.
+    pub(super) fn rebind_recent_receivers(&mut self, node_index: &NodeIndex, mut map: impl FnMut(NodeId) -> NodeId) {
+        for idx in 0..self.recent_sources.len() {
+            let source = self.recent_sources[idx].source;
+            if self.has_live_airborne_from(source, node_index) {
+                self.recent_sources[idx].receiver = map(self.recent_sources[idx].receiver);
+            }
+        }
+        let mut i = 0;
+        while i < self.recent_sources.len() {
+            let r = self.recent_sources[i].receiver;
+            if self.recent_sources[i + 1..].iter().any(|later| later.receiver == r) {
+                self.recent_sources.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub(super) fn push_trace(&mut self, tracing: bool, ev: LaunchTraceEvent) {
         if tracing && self.trace_events.len() < MAX_TRACE_EVENTS {
             self.trace_events.push(ev);
@@ -345,18 +411,7 @@ impl Launches {
                 if let Some(g) = &gate {
                     g.set(0.0);
                 }
-                self.push_trace(
-                    tracing,
-                    LaunchTraceEvent {
-                        ev: "ask",
-                        target: target.clone(),
-                        from: Some(from),
-                        from_clip,
-                        start: None,
-                        to: None,
-                        reason: None,
-                    },
-                );
+                self.push_trace(tracing, LaunchTraceEvent::ask(target.clone(), from, from_clip));
                 let attempt = self.seq.next();
                 self.launches.push(Launch {
                     attempt,
@@ -425,18 +480,7 @@ impl Launches {
                     !drop_it
                 });
                 for target in missed_targets {
-                    self.push_trace(
-                        tracing,
-                        LaunchTraceEvent {
-                            ev: "miss",
-                            target,
-                            from: None,
-                            from_clip: None,
-                            start: None,
-                            to: None,
-                            reason: Some(reason),
-                        },
-                    );
+                    self.push_trace(tracing, LaunchTraceEvent::miss(target, reason));
                 }
                 let flipped = self.release_gates(released);
                 (Effects::none(), flipped)
@@ -465,18 +509,7 @@ impl Launches {
                     keep
                 });
                 for target in landed_targets {
-                    self.push_trace(
-                        tracing,
-                        LaunchTraceEvent {
-                            ev: "land",
-                            target,
-                            from: None,
-                            from_clip: None,
-                            start: None,
-                            to: None,
-                            reason: None,
-                        },
-                    );
+                    self.push_trace(tracing, LaunchTraceEvent::land(target));
                 }
                 let flipped = self.release_gates(released);
                 (Effects::none(), flipped)
@@ -535,59 +568,58 @@ impl Launches {
         Some([crate::render::NO_CLIP[0], top_px, crate::render::NO_CLIP[2], bot_px])
     }
 
-    pub(in crate::runtime) fn has_recent_sources(&self) -> bool {
-        !self.recent_sources.is_empty()
-    }
-
-    pub(in crate::runtime) fn take_recent_sources(&mut self) -> Vec<PlaceholderClear> {
-        std::mem::take(&mut self.recent_sources)
-    }
-
-    pub(in crate::runtime) fn restore_recent_sources(&mut self, recent: Vec<PlaceholderClear>) {
-        self.recent_sources = recent;
-    }
+    pub(in crate::runtime) fn has_recent_sources(&self) -> bool { !self.recent_sources.is_empty() }
+    pub(in crate::runtime) fn clear_recent_sources(&mut self) { self.recent_sources.clear(); }
+    pub(in crate::runtime) fn take_recent_sources(&mut self) -> Vec<PlaceholderClear> { std::mem::take(&mut self.recent_sources) }
+    pub(in crate::runtime) fn restore_recent_sources(&mut self, recent: Vec<PlaceholderClear>) { self.recent_sources = recent; }
 
     /// Updates placeholder clearance after each paint pass: keeps the receiving editor's
     /// placeholder invisible while a launch from `source` overlaps its visible rect plus 4 pt,
     /// then starts the 120 ms smoothstep fade-in once a presented frame is disjoint. Missing
-    /// geometry keeps it hidden until landing rather than releasing early, and a mid-flight
-    /// retarget back across the editor holds alpha at zero again until it re-clears.
+    /// geometry keeps it hidden until landing rather than releasing early, a painted box clipped
+    /// to zero area counts as disjoint, and a mid-flight retarget back across the editor holds
+    /// alpha at zero again until it re-clears.
     #[cfg(test)]
     pub(in crate::runtime) fn update_placeholder_clearance(
         &mut self,
-        visible: impl Fn(NodeId) -> Option<[f32; 4]>,
+        visible: impl Fn(NodeId) -> VisibleRect,
+        mounted: impl Fn(NodeId) -> bool,
         now: f64,
     ) {
         if self.recent_sources.is_empty() {
             return;
         }
         let mut recent = std::mem::take(&mut self.recent_sources);
-        self.step_recent_sources(&mut recent, visible, now);
+        self.step_recent_sources(&mut recent, visible, mounted, now);
         self.recent_sources = recent;
     }
 
     pub(in crate::runtime) fn step_recent_sources(
         &self,
         recent: &mut Vec<PlaceholderClear>,
-        visible: impl Fn(NodeId) -> Option<[f32; 4]>,
+        visible: impl Fn(NodeId) -> VisibleRect,
+        mounted: impl Fn(NodeId) -> bool,
         now: f64,
     ) {
         for entry in recent.iter_mut() {
             let still_overlapping = self.launches.iter().any(|l| match &l.phase {
                 LaunchPhase::Waiting(w) => w.source == entry.source,
                 LaunchPhase::Airborne(Airborne::Launched(f)) if f.source == entry.source => {
-                    // A bubble or receiver with no presented rect proves nothing: hold the
-                    // placeholder until the flight lands rather than flashing it under the text.
-                    let (Some(bubble), Some(editor)) = (visible(f.id), visible(entry.receiver)) else { return true };
-                    let [fl, ft, fr, fb] = bubble;
-                    let [el, et, er, eb] = editor;
-                    if fr <= fl || fb <= ft || er <= el || eb <= et {
-                        return true;
+                    // Missing/unpainted geometry proves nothing (fail-closed); a painted box
+                    // clipped to zero visible pixels has nothing on screen to overlap (disjoint).
+                    match (visible(f.id), visible(entry.receiver)) {
+                        (VisibleRect::Missing, _) | (_, VisibleRect::Missing) => true,
+                        (VisibleRect::ClippedOut, _) | (_, VisibleRect::ClippedOut) => false,
+                        (VisibleRect::Rect([fl, ft, fr, fb]), VisibleRect::Rect([el, et, er, eb])) => {
+                            if fr <= fl || fb <= ft || er <= el || eb <= et {
+                                return true;
+                            }
+                            fl < er + PLACEHOLDER_CLEARANCE
+                                && fr > el - PLACEHOLDER_CLEARANCE
+                                && ft < eb + PLACEHOLDER_CLEARANCE
+                                && fb > et - PLACEHOLDER_CLEARANCE
+                        }
                     }
-                    fl < er + PLACEHOLDER_CLEARANCE
-                        && fr > el - PLACEHOLDER_CLEARANCE
-                        && ft < eb + PLACEHOLDER_CLEARANCE
-                        && fb > et - PLACEHOLDER_CLEARANCE
                 }
                 _ => false,
             });
@@ -600,7 +632,7 @@ impl Launches {
         recent.retain(|e| {
             // A binding whose receiving editor left the tree is stale (removal, rollback or a
             // replacement); keep it only while its flight is still landing somewhere.
-            let live = self.has_active_launch_from(e.source) || visible(e.receiver).is_some();
+            let live = self.has_active_launch_from(e.source) || mounted(e.receiver);
             live && e.cleared_at.is_none_or(|c| now - c < f64::from(PLACEHOLDER_FADE_IN))
         });
     }
@@ -652,20 +684,12 @@ impl Launches {
     /// clears, and takeoffs whose fade is over are forgotten without evicting active peers. A new
     /// launch for the same flight or receiver replaces the old binding, so a retarget keeps one owner.
     pub(super) fn launched_from(&mut self, source: NodeId, receiver: NodeId, now: f64) {
-        let launches = &self.launches;
-        let is_active = |s: NodeId| {
-            launches.iter().any(|l| match &l.phase {
-                LaunchPhase::Waiting(w) => w.source == s,
-                LaunchPhase::Airborne(Airborne::Launched(f)) => f.source == s,
-                _ => false,
-            })
-        };
         self.recent_sources.retain(|e| {
             e.source != source
                 && e.receiver != receiver
                 && e.cleared_at.is_none_or(|c| now - c < f64::from(PLACEHOLDER_FADE_IN))
         });
-        let cleared_at = (!is_active(source)).then_some(now + f64::from(PLACEHOLDER_CLEAR));
+        let cleared_at = (!self.has_active_launch_from(source)).then_some(now + f64::from(PLACEHOLDER_CLEAR));
         self.recent_sources.push(PlaceholderClear { source, receiver, launched_at: now, cleared_at });
     }
 
